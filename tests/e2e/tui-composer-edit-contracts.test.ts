@@ -2,16 +2,18 @@ import { afterEach, expect, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
+  type FSWatcher,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   realpathSync,
   rmSync,
+  watch,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 import {
   composerContains,
@@ -55,8 +57,11 @@ let stderrPath: string | null = null;
 let gateway: ReturnType<typeof startFakeGateway> | null = null;
 let fixtureImagePath: string | null = null;
 let ptyFx: ReturnType<typeof Bun.spawn> | null = null;
+let exitWatcher: FSWatcher | null = null;
 
 afterEach(async () => {
+  exitWatcher?.close();
+  exitWatcher = null;
   await session?.kill();
   session = null;
   ptyFx?.kill();
@@ -77,6 +82,8 @@ async function startFx(
   traceScopes?: string,
   tapePath?: (root: string) => string,
   extraEnv: Record<string, string> = {},
+  /// Words that run fx, such as a wrapper that blocks a signal.
+  launchPrefix = "",
 ): Promise<TmuxSession> {
   root = realpathSync(mkdtempSync(join(tmpdir(), "fx-edit-contracts-")));
   const home = join(root, "home");
@@ -130,7 +137,7 @@ async function startFx(
     `---\nname: review\ndescription: Review the current change\n---\n${MANAGED_REVIEW_BODY}\n`,
   );
   if (duplicateReview) {
-    const workspaceSkillRoot = join(workspace, "skills", "review-workspace");
+    const workspaceSkillRoot = join(workspace, ".fx", "skills", "review-workspace");
     mkdirSync(workspaceSkillRoot, { recursive: true });
     writeFileSync(
       join(workspaceSkillRoot, "SKILL.md"),
@@ -158,7 +165,7 @@ async function startFx(
   }
 
   session = await TmuxSession.create({
-    cmd: shellQuote(FX_BIN),
+    cmd: launchPrefix ? `${launchPrefix} ${shellQuote(FX_BIN)}` : shellQuote(FX_BIN),
     cwd: workspace,
     env: {
       HOME: home,
@@ -494,6 +501,67 @@ tmuxTest(
   },
   TIMEOUT,
 );
+
+// fx can end while it drops what a stalled paste still sends. Its exit says
+// how many bytes the drop took, never what they were (R3.8).
+
+/// Words that run fx under a wrapper that waits for it and then writes its
+/// exit status to `exitPath`, so the file's arrival is fx's exit. With
+/// `blockSighup`, the wrapper and fx start with SIGHUP blocked: fx sees its
+/// terminal close first, as it often does when a window closes, and the
+/// wrapper outlives the closed pane.
+function exitRecordingLaunch(exitPath: string, blockSighup: boolean): string {
+  const block = blockSighup ? "signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP}); " : "";
+  return `python3 -c 'import signal, subprocess, sys; ${block}status = subprocess.run(sys.argv[2:]).returncode; open(sys.argv[1], "w").write(str(status))' ${shellQuote(exitPath)}`;
+}
+
+/// Resolves once `path` exists. The test's own timeout bounds the wait.
+function fileAppears(path: string): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      exitWatcher?.close();
+      exitWatcher = null;
+      resolve();
+    };
+    exitWatcher = watch(dirname(path), () => {
+      if (existsSync(path)) done();
+    });
+    if (existsSync(path)) done();
+  });
+}
+
+for (const quit of ["ctrl_c", "hang_up"] as const) {
+  test.skipIf(!HAS_TMUX || !Bun.which("python3"))(
+    `fx's exit by ${quit} traces the late rest of a stalled paste that it was dropping`,
+    async () => {
+      const exitDir = realpathSync(mkdtempSync(join(tmpdir(), "fx-late-exit-")));
+      try {
+        const exitPath = join(exitDir, "status");
+        const active = await startFx(true, 1, false, "input", undefined, {}, exitRecordingLaunch(exitPath, quit === "hang_up"));
+        await active.sendHexBytes([...PASTE_START, ...textHex("hello")]);
+        await waitForTraceOrExit(active, "composer paste dropped bytes=5 reason=stalled");
+        // The late rest, and the exit within a stall of it, so the drop goes on.
+        await active.sendHexBytes(textHex("LATE"));
+        if (quit === "ctrl_c") {
+          await active.sendHexBytes(["03"]);
+          await active.sendHexBytes(["03"]);
+        } else {
+          active.killPane();
+        }
+        // fx has exited, so its trace is whole.
+        await fileAppears(exitPath);
+        const trace = readFileSync(join(root!, "trace.log"), "utf8");
+        expect(trace).toContain("composer paste late input dropped bytes=4 reason=shutdown");
+        expect(trace).not.toContain("LATE");
+        expect(trace).not.toContain("late input dropped bytes=4 reason=stalled");
+        expect(gateway!.requests).toHaveLength(0);
+      } finally {
+        rmSync(exitDir, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+}
 
 tmuxTest(
   "a paste whose rest waits unread while fx is stopped lands whole and sends nothing",
@@ -1609,7 +1677,7 @@ tmuxTest(
     await active.waitForPane(
       (pane) =>
         composerContains(pane, "review") &&
-        !composerContains(pane, "review · workspace skills/"),
+        !composerContains(pane, "review · workspace .fx"),
       TIMEOUT,
     );
     await active.sendLiteralText("history skill");
@@ -1628,7 +1696,7 @@ tmuxTest(
       (pane) =>
         composerContains(pane, "history skill") &&
         composerContains(pane, "review") &&
-        !composerContains(pane, "review · workspace skills/"),
+        !composerContains(pane, "review · workspace .fx"),
       TIMEOUT,
     );
     await active.sendKeys("Enter");

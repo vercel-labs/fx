@@ -1518,6 +1518,13 @@ test "a yielded command that prints after its subagent's run returns never reach
         }
     };
 
+    // Last, after the run, its command, and the managed runtime ended: with
+    // the child_cooperation experiment on, the run's command registers with
+    // the bridge, and its end ends the bridge's last registration, whose stop
+    // the test's end collects, as the bridge's owner does at its end.
+    defer if (comptime mcp_call_bridge.supported) {
+        if (!mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + 5_000)) std.debug.panic("the fx mcp call bridge did not settle after the subagent's command", .{});
+    };
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();

@@ -4,7 +4,8 @@
 # require each config's expected verdict.
 #
 # design-ashadow.cfg is the code now: design a's floor and memo with today's
-# shadow copies and frozen prefix key. It must pass, while limit-ashadow-scan
+# shadow copies and frozen prefix key; command output writes already apply in
+# place, as design a's do. It must pass, while limit-ashadow-scan
 # and limit-ashadow-copy show the hashing and the copies it still pays.
 #
 # design-a.cfg and current-holds.cfg must pass. design-b.cfg must pass its

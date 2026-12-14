@@ -260,14 +260,29 @@ describe("eval helpers", () => {
         );
       });
 
+      let setupHome: string | undefined;
+      let requestsAtSetup: number | undefined;
+      let settingsAtSetup = false;
+      const homeSetup = async (home: string) => {
+        setupHome = home;
+        requestsAtSetup = modelRequests;
+        settingsAtSetup = existsSync(join(home, ".fx", "settings.json"));
+      };
+
       try {
         await expect(
           Promise.race([
-            runEval("hello", { model: "fake/model", timeoutSec: 1 }),
+            runEval("hello", { model: "fake/model", timeoutSec: 1, homeSetup }),
             deadline,
           ]),
         ).rejects.toThrow("fx ask did not finish within 1s");
         expect(modelRequests).toBeGreaterThan(0);
+        // homeSetup gets the eval's own home, after its settings exist and
+        // before fx sends anything.
+        expect(basename(setupHome ?? "")).toStartWith("fx-eval-home-");
+        expect(settingsAtSetup).toBe(true);
+        expect(requestsAtSetup).toBe(0);
+        expect(existsSync(setupHome!)).toBe(false);
         expect([...evalHomes()].filter((name) => !homesBefore.has(name))).toEqual([]);
       } finally {
         clearTimeout(deadlineTimer);
@@ -284,6 +299,30 @@ describe("eval helpers", () => {
     },
     15_000,
   );
+
+  test("a homeSetup that throws fails the eval before setup or fx runs, and removes its home", async () => {
+    const homesBefore = evalHomes();
+    const cwd = mkdtempSync(join(tmpdir(), "fx-eval-helpers-home-setup-"));
+    let setupRan = false;
+    try {
+      await expect(
+        runEval("hello", {
+          cwd,
+          model: "fake/model",
+          homeSetup: async () => {
+            throw new Error("home setup failed");
+          },
+          setup: async () => {
+            setupRan = true;
+          },
+        }),
+      ).rejects.toThrow("home setup failed");
+      expect(setupRan).toBe(false);
+      expect([...evalHomes()].filter((name) => !homesBefore.has(name))).toEqual([]);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
 
   test("does not load repository dotenv files in a hermetic run", () => {
     expect(shouldLoadDotEnv({ FX_E2E_DISABLE_DOTENV: "1" })).toBe(false);

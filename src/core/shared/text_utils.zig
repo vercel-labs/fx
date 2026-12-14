@@ -875,21 +875,40 @@ pub fn terminalSafeVisibleWidth(raw: []const u8) usize {
     return width;
 }
 
+/// `text` when it fits in `max_len` columns. Otherwise the characters that
+/// fit in `max_len - 3` columns and "...", written to `buf`. When those
+/// characters and "..." are longer than `buf`, as wide characters can be,
+/// whole characters come off the end until they fit, so the label never
+/// ends inside a character and keeps its "...". A `max_len` too small for
+/// "..." returns a prefix of `text`.
 pub fn clippedLabel(buf: []u8, text: []const u8, max_len: usize) []const u8 {
     if (buf.len == 0 or max_len == 0) return "";
     if (display_width.visibleWidth(text) <= max_len) return text;
 
     const keep_limit = if (max_len > 3) max_len - 3 else 0;
     const prefix = display_width.prefixByWidth(text, keep_limit);
-    const keep = @min(prefix.len, buf.len);
-    if (keep == 0) return display_width.prefixByWidth(text, max_len);
+    if (prefix.len == 0) return display_width.prefixByWidth(text, max_len);
 
+    const keep = wholeCharactersLen(prefix, if (buf.len > 3) buf.len - 3 else buf.len);
     @memcpy(buf[0..keep], prefix[0..keep]);
     if (keep + 3 <= buf.len) {
         @memcpy(buf[keep .. keep + 3], "...");
         return buf[0 .. keep + 3];
     }
     return buf[0..keep];
+}
+
+/// The bytes of the whole characters at the start of `text` that fit in
+/// `max_bytes`: each is a display unit, such as an emoji sequence, with the
+/// zero-width marks after it, so a cut never splits one or leaves a mark off.
+fn wholeCharactersLen(text: []const u8, max_bytes: usize) usize {
+    var end: usize = 0;
+    while (end < text.len) {
+        const next = display_width.zeroWidthMarksEnd(text, end + display_width.displayUnitAt(text, end).byte_len);
+        if (next > max_bytes) break;
+        end = next;
+    }
+    return end;
 }
 
 pub fn sanitizeModelText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
@@ -2898,7 +2917,7 @@ fn cutShortSecretStart(text: []const u8, floor: usize, end: usize) ?usize {
         var search = run_start;
         while (std.mem.find(u8, text[search..end], prefix)) |relative| {
             const at = search + relative;
-            if (at == run_start or !isTokenChar(text[at - 1])) {
+            if (at == run_start or startsToken(text, at)) {
                 if (earliest == null or at < earliest.?) earliest = at;
                 break;
             }
@@ -3317,8 +3336,11 @@ const inline_token_shapes = [_]TokenShape{
     .{ .prefix = "xoxb-", .min_bytes = 16 },
     .{ .prefix = "xoxp-", .min_bytes = 16 },
     // AI Gateway API keys and Vercel access tokens: the start and 56 letters
-    // and digits, which some scanners let hold `_` and `-` too.
-    .{ .prefix = "vck_", .body = .random, .min_bytes = 28 },
+    // and digits, which some scanners let hold `_` and `-` too. `vck_`, `AIza`,
+    // and `xai-` start the keys of fx's own providers, AI Gateway, Google, and
+    // xAI, so a provider's error text that holds one is masked even when it
+    // is not the key the request sent. A short AI Gateway key is masked too.
+    .{ .prefix = "vck_", .body = .random, .min_bytes = 16 },
     .{ .prefix = "vca_", .body = .random, .min_bytes = 28 },
     // Google API keys: `AIza` and exactly 35 bytes.
     .{ .prefix = "AIza", .body = .random, .min_bytes = 39, .max_bytes = 39 },
@@ -3327,6 +3349,8 @@ const inline_token_shapes = [_]TokenShape{
     // Google OAuth refresh tokens start `1//0`, never `1//` and a letter, so
     // Python's `1//name` stays unmasked, and hold no dot, so `1//0.5` does.
     .{ .prefix = "1//0", .body = .random, .min_bytes = 30 },
+    // xAI API keys.
+    .{ .prefix = "xai-", .min_bytes = 16 },
 };
 
 /// The end of the token of `shape` that starts at `start` with its prefix, or
@@ -3402,14 +3426,30 @@ fn matchesInlineKey(text: []const u8, start: usize) ?SecretSpan {
     const shapes = inline_shapes_by_first_byte[text[start]];
     const github = github_token_first_bytes[text[start]];
     if (shapes.len == 0 and !github) return null;
-    if (start > 0 and isTokenChar(text[start - 1])) return null;
+    if (!startsToken(text, start)) return null;
     for (shapes) |shape| {
         if (start + shape.prefix.len < text.len and std.mem.startsWith(u8, text[start..], shape.prefix)) {
-            if (tokenEnd(text, start, shape)) |end| return .{ .prefix_end = start, .value_len = end - start, .kind = "token" };
+            if (tokenEnd(text, start, shape)) |end| return throughAssignment(text, .{ .prefix_end = start, .value_len = end - start, .kind = "token" });
         }
     }
-    if (github) if (matchesGithubToken(text, start)) |span| return span;
+    if (github) if (matchesGithubToken(text, start)) |span| return throughAssignment(text, span);
     return null;
+}
+
+/// `token`, run on to the end of a sensitive assignment's value when the
+/// token's last word is that assignment's name, as in
+/// `Bearer OPENAI_API_KEY=...`: a token stops at `=`, and the scan goes on
+/// past the name, so it would not find the value, which need not look like
+/// a token.
+fn throughAssignment(text: []const u8, token: SecretSpan) SecretSpan {
+    const end = token.prefix_end + token.value_len;
+    if (end >= text.len or text[end] != '=') return token;
+    var key_start = end;
+    while (key_start > token.prefix_end and isAssignmentKeyChar(text[key_start - 1])) key_start -= 1;
+    const assignment = sensitiveAssignmentFrom(text, key_start) orelse return token;
+    const value_end = assignment.prefix_end + assignment.value_len;
+    if (value_end <= end) return token;
+    return .{ .prefix_end = token.prefix_end, .value_len = value_end - token.prefix_end, .kind = token.kind };
 }
 
 fn matchesGithubToken(text: []const u8, start: usize) ?SecretSpan {
@@ -3435,7 +3475,7 @@ fn matchesAwsAccessKey(text: []const u8, start: usize) ?SecretSpan {
         for (candidate) |c| {
             if (!(std.ascii.isUpper(c) or std.ascii.isDigit(c))) return null;
         }
-        if (start > 0 and isTokenChar(text[start - 1])) return null;
+        if (!startsToken(text, start)) return null;
         if (start + 20 < text.len and isTokenChar(text[start + 20])) return null;
         return .{ .prefix_end = start, .value_len = 20, .kind = "aws_access_key" };
     }
@@ -3463,7 +3503,12 @@ fn matchesBasicAuthUrl(text: []const u8, start: usize) ?SecretSpan {
 
 fn matchesSensitiveAssignment(text: []const u8, start: usize) ?SecretSpan {
     if (start > 0 and isAssignmentKeyChar(text[start - 1])) return null;
-    if (!isAssignmentKeyChar(text[start])) return null;
+    return sensitiveAssignmentFrom(text, start);
+}
+
+/// `matchesSensitiveAssignment` with no check of the byte before `start`.
+fn sensitiveAssignmentFrom(text: []const u8, start: usize) ?SecretSpan {
+    if (start >= text.len or !isAssignmentKeyChar(text[start])) return null;
 
     var eq = start;
     while (eq < text.len and isAssignmentKeyChar(text[eq])) : (eq += 1) {}
@@ -4739,6 +4784,96 @@ pub fn isSecretKey(key: []const u8) bool {
 const secret_key_names = [_][]const u8{ "passwd", "database_url" };
 const secret_key_parts = [_][]const u8{ "password", "api_key", "apikey", "secret", "token", "private_key", "access_key" };
 
+/// Whether a key under the key rule names a count, whose number holds no
+/// secret: it ends in `tokens`, such as `max_tokens`, or names a count after
+/// a separator or in camel case, such as `token_count`, `token-count`, or
+/// `tokenCount`. `account` does not, so the number under `account_pin` hides.
+pub fn isCountKey(key: []const u8) bool {
+    if (std.ascii.endsWithIgnoreCase(key, "tokens")) return true;
+    if (key.len > "Count".len and std.mem.endsWith(u8, key, "Count")) return true;
+    return std.ascii.endsWithIgnoreCase(key, "_count") or std.ascii.endsWithIgnoreCase(key, "-count");
+}
+
+test "isCountKey names counts, not words that end in count" {
+    for ([_][]const u8{ "max_tokens", "token_count", "token-count", "tokenCount", "INPUT_TOKEN_COUNT" }) |key| try std.testing.expect(isCountKey(key));
+    for ([_][]const u8{ "account", "account_pin", "token", "secretcount", "Count" }) |key| try std.testing.expect(!isCountKey(key));
+}
+
+/// Whether `word` holds a name or a part of the one key rule (`isSecretKey`),
+/// also written with `-` or with no separator in place of `_`, such as
+/// `x-api-key` or `privateKey`. Compared in any case. `fx ask --json` cuts
+/// free text before the first line that holds such a word.
+pub fn hasSecretKeyPart(word: []const u8) bool {
+    inline for (secret_key_words) |part| {
+        if (containsIgnoreCase(word, part)) return true;
+    }
+    return false;
+}
+
+/// Whether `text` ends with a name or a part of the key rule, as
+/// `hasSecretKeyPart` reads them; a scan that feeds a word one byte at a
+/// time asks this after each byte.
+pub fn endsWithSecretKeyPart(text: []const u8) bool {
+    if (text.len == 0 or !secret_key_word_last_bytes[std.ascii.toLower(text[text.len - 1])]) return false;
+    inline for (secret_key_words) |part| {
+        if (std.ascii.endsWithIgnoreCase(text, part)) return true;
+    }
+    return false;
+}
+
+/// The bytes, in lower case, that end a name or part of the key rule, so a
+/// byte-at-a-time scan compares only after one of them.
+const secret_key_word_last_bytes: [256]bool = blk: {
+    var last_bytes: [256]bool = @splat(false);
+    for (secret_key_words) |word| last_bytes[std.ascii.toLower(word[word.len - 1])] = true;
+    break :blk last_bytes;
+};
+
+/// The longest name or part, with its separators, of the key rule.
+pub const secret_key_word_max_bytes: usize = blk: {
+    var longest: usize = 0;
+    for (secret_key_words) |word| longest = @max(longest, word.len);
+    break :blk longest;
+};
+
+/// Each name and part of the key rule, also with `-` and with no separator
+/// in place of `_`, each spelling once, so a scan compares each only once.
+const secret_key_words: []const []const u8 = blk: {
+    var words: []const []const u8 = &.{};
+    for (secret_key_names ++ secret_key_parts) |name| {
+        for ([_][]const u8{ name, replaceUnderscores(name, "-"), replaceUnderscores(name, "") }) |spelling| {
+            if (!containsWord(words, spelling)) words = words ++ &[_][]const u8{spelling};
+        }
+    }
+    break :blk words;
+};
+
+fn containsWord(comptime words: []const []const u8, comptime word: []const u8) bool {
+    for (words) |known| {
+        if (std.mem.eql(u8, known, word)) return true;
+    }
+    return false;
+}
+
+fn replaceUnderscores(comptime name: []const u8, comptime separator: []const u8) []const u8 {
+    comptime var out: []const u8 = "";
+    inline for (name) |byte| out = out ++ if (byte == '_') separator else &[_]u8{byte};
+    return out;
+}
+
+test "the key rule's words hold each spelling once" {
+    for (secret_key_words, 0..) |word, index| {
+        for (secret_key_words[index + 1 ..]) |other| try std.testing.expect(!std.mem.eql(u8, word, other));
+    }
+}
+
+test "hasSecretKeyPart finds the key rule's names and parts with any separator and in any case" {
+    const secret = [_][]const u8{ "client_secret", "API_TOKEN", "x-api-key", "privateKey", "Access-Key", "db_passwd", "DATABASE_URL", "databaseUrl", "max_tokens" };
+    for (secret) |word| try std.testing.expect(hasSecretKeyPart(word));
+    const plain = [_][]const u8{ "name", "owner", "region", "api", "key", "private", "pass" };
+    for (plain) |word| try std.testing.expect(!hasSecretKeyPart(word));
+}
+
 fn firstDelimiter(text: []const u8, start: usize, delimiters: []const u8) usize {
     var index = start;
     while (index < text.len) : (index += 1) {
@@ -4753,6 +4888,39 @@ fn isAssignmentKeyChar(c: u8) bool {
 
 fn isTokenChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.';
+}
+
+/// Whether a key or token can start at `start`: it starts the text, or the
+/// byte before it is not a token byte, or a terminal escape sequence ends
+/// there, as `\x1b[1m` does before a styled key, though its last byte is a
+/// letter.
+fn startsToken(text: []const u8, start: usize) bool {
+    return start == 0 or !isTokenChar(text[start - 1]) or escapeSequenceEndsAt(text, start);
+}
+
+/// Whether a terminal escape sequence ends right before `end` (ECMA-48):
+/// `ESC`, intermediate bytes (0x20 to 0x2f), and a final byte (0x30 to
+/// 0x7e), such as `ESC 7`, `ESC ( B`, or `ESC ( 0`; or a control sequence,
+/// `ESC [` or C1 CSI, then parameter and intermediate bytes (0x20 to 0x3f),
+/// then a final byte (0x40 to 0x7e). Each walk back covers only the bytes
+/// its kind allows before a final byte, and a final byte is not one of
+/// them, so no two starts' walks cover the same byte: the checks of a
+/// text's starts stay linear.
+fn escapeSequenceEndsAt(text: []const u8, end: usize) bool {
+    const esc = 0x1b;
+    if (end < 2) return false;
+    const final = text[end - 1];
+    if (final < 0x30 or final > 0x7e) return false;
+    var at = end - 1;
+    while (at > 0 and text[at - 1] >= 0x20 and text[at - 1] <= 0x2f) at -= 1;
+    if (at > 0 and text[at - 1] == esc) return true;
+    if (final < 0x40) return false;
+    at = end - 1;
+    while (at > 0 and text[at - 1] >= 0x20 and text[at - 1] <= 0x3f) at -= 1;
+    if (at == 0) return false;
+    const before = text[at - 1];
+    // 0x9b is C1 CSI, alone or as the last byte of its UTF-8 form.
+    return before == esc or before == 0x9b or (before == '[' and at >= 2 and text[at - 2] == esc);
 }
 
 fn eqlIgnoreCase(a: []const u8, b: []const u8) bool {
@@ -5120,6 +5288,23 @@ test "maskSecrets masks a token of every known shape planted in fuzzed text" {
 
 test "every saved input of the mask_secrets fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mask_secrets, mask_input_capacity);
+}
+
+test "maskSecrets masks the keys of fx's own providers, whole or cut short" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // An AI Gateway key, a Google API key, and an xAI key.
+    for ([_][]const u8{ "vck_AbCdEf1234567890abcdef", "AIzaSyAbCdEf1234567890abcdefGHIJKLMNOPQ", "xai-AbCdEf1234567890abcdef" }) |key| {
+        const whole = try arena.print("Invalid key {s} for this team.", .{key});
+        try std.testing.expectEqualStrings("Invalid key [redacted] for this team.", try maskSecrets(arena, whole));
+        const cut = try arena.print("Invalid key {s}... for this team.", .{key[0..12]});
+        try std.testing.expectEqualStrings("Invalid key [redacted]... for this team.", try maskSecretsCutShort(arena, cut));
+    }
+    // A prefix inside a word starts no key, and a short word is no key.
+    for ([_][]const u8{ "header x-xai-token-auth-value-long", "run xai-grok-cli now", "see AIzaWord." }) |text| {
+        try std.testing.expectEqualStrings(text, try maskSecrets(arena, text));
+    }
 }
 
 test "maskSecrets preserves inline-key substrings inside ordinary tokens" {
@@ -6490,6 +6675,81 @@ test "maskSecretsCutShort masks a secret a cut marker ends and leaves other text
     _ = try maskSecretsCutShort(arena, long_partial);
 }
 
+test "a key right after a terminal escape sequence is masked, whole or cut short" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const github = "ghp_" ++ repeat("A", 36);
+    const whole_cases = [_]struct { text: []const u8, masked: []const u8 }{
+        .{ .text = "Key \x1b[1m" ++ github ++ "\x1b[0m was rejected.", .masked = "Key \x1b[1m[redacted]\x1b[0m was rejected." },
+        .{ .text = "\x1b[38;5;196msk-proj-abcdefghijklmnop\x1b[0m", .masked = "\x1b[38;5;196m[redacted]\x1b[0m" },
+        .{ .text = "id \x1b[4mAKIA1234567890ABCDEF\x1b[24m", .masked = "id \x1b[4m[redacted]\x1b[24m" },
+        .{ .text = "\u{9b}1m" ++ github, .masked = "\u{9b}1m[redacted]" },
+        .{ .text = "\x1b(B" ++ github, .masked = "\x1b(B[redacted]" },
+        .{ .text = "\x1b7" ++ github, .masked = "\x1b7[redacted]" },
+        .{ .text = "\x1b(0" ++ github, .masked = "\x1b(0[redacted]" },
+        .{ .text = "\x1b#8AKIA1234567890ABCDEF", .masked = "\x1b#8[redacted]" },
+    };
+    for (whole_cases) |case| {
+        try std.testing.expectEqualStrings(case.masked, try maskSecrets(arena, case.text));
+        try std.testing.expect(hasSecretToken(case.text));
+    }
+
+    const cut_cases = [_]struct { text: []const u8, masked: []const u8 }{
+        .{ .text = "Key \x1b[1mghp_AnsiKey123456...\x1b[0m", .masked = "Key \x1b[1m[redacted]...\x1b[0m" },
+        .{ .text = "\x1b[31;1mxoxb-12\u{2026}", .masked = "\x1b[31;1m[redacted]\u{2026}" },
+        .{ .text = "\x1b(Bsk-proj-abc...", .masked = "\x1b(B[redacted]..." },
+        .{ .text = "\x1b(0sk-proj-abc...", .masked = "\x1b(0[redacted]..." },
+    };
+    for (cut_cases) |case| {
+        try std.testing.expectEqualStrings(case.masked, try maskSecretsCutShort(arena, case.text));
+    }
+
+    // A long run of digits, which can sit inside a control sequence but
+    // cannot end one, is walked once, not once for each start in it.
+    const digits = try arena.alloc(u8, 400_000);
+    @memset(digits, '1');
+    try std.testing.expectEqualStrings(digits, try maskSecretsCutShort(arena, digits));
+    const styled = try std.mem.concat(arena, u8, &.{ "\x1b[", digits, "m", github });
+    try std.testing.expect(std.mem.endsWith(u8, try maskSecrets(arena, styled), "m[redacted]"));
+    // So is a long run of intermediate bytes before digits.
+    const spaces = try arena.alloc(u8, 400_000);
+    @memset(spaces, ' ');
+    const spaced = try std.mem.concat(arena, u8, &.{ spaces, digits });
+    try std.testing.expectEqualStrings(spaced, try maskSecretsCutShort(arena, spaced));
+    const designated = try std.mem.concat(arena, u8, &.{ "\x1b", spaces, "0", github });
+    try std.testing.expect(std.mem.endsWith(u8, try maskSecrets(arena, designated), " 0[redacted]"));
+
+    // A token that runs into the name of a sensitive assignment is masked
+    // with the assignment's value, which is not token-shaped.
+    for ([_][]const u8{
+        "\x1b[1mBearer OPENAI_API_KEY=opaque/secret+value\x1b[0m",
+        "curl -H Bearer OPENAI_API_KEY=opaque/secret+value",
+        "\x1b[1mAIza" ++ repeat("X", 12) ++ "_API_KEY=opaque/secret+value",
+        "sk-proj-abcdefghijklmnopOPENAI_API_KEY=opaque/secret+value",
+        "\x1b[1mBearer OPENAI_API_KEY=\"opaque secret+value\"\x1b[0m",
+        "\x1b[1mBearer OPENAI_API_KEY='opaque secret+value'",
+        "\x1b[1mBearer OPENAI_API_KEY=opaque/secret+value...",
+        "\x1b[1mBearer MY_TOKEN_X=opaque/secret+value",
+        "\x1b[1mghp_" ++ repeat("A", 36) ++ "_API_KEY=opaque/secret+value",
+        "\x1b[31m\x1b[1mBearer x.OPENAI_API_KEY=opaque/secret+value",
+        "{\"q\":\"\x1b[1mBearer OPENAI_API_KEY=opaque/secret+value\"}",
+        "{\"q\":\"\x1b[1mBearer OPENAI_API_KEY=opaque/secret+value\\u001b[0m and more\"}",
+    }) |text| {
+        for ([_][]const u8{ try maskSecrets(arena, text), try maskSecretsCutShort(arena, text) }) |masked| {
+            try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
+            try std.testing.expect(std.mem.find(u8, masked, "secret+value") == null);
+            try std.testing.expect(std.mem.find(u8, masked, "abcdefghijklmnop") == null);
+        }
+    }
+
+    // A key start inside a word is still not a key, escape or not.
+    for ([_][]const u8{ "Xghp_AnsiKey123456...", "[1mghp_AnsiKey123456...", "\x1b[1mXghp_AnsiKey123456..." }) |text| {
+        try std.testing.expectEqualStrings(text, try maskSecretsCutShort(arena, text));
+    }
+}
+
 test "maskSecretsCutShortCollect matches maskSecretsCutShort and collects each whole value in order" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -7107,6 +7367,29 @@ test "clippedLabel clips by display width with an ellipsis" {
 
     const fits = clippedLabel(&buf, "short", 5);
     try std.testing.expectEqualStrings("short", fits);
+}
+
+// FXC-4463: a label whose kept text was longer than its buffer was cut at the
+// buffer's last byte, inside a character, and lost its "...".
+test "clippedLabel keeps whole characters and its ellipsis when the kept text is longer than its buffer" {
+    var backing: [64]u8 = undefined;
+    const wide = "\u{65e5}";
+    const emoji = "\u{1f600}";
+    const sequence = "\u{1f469}\u{200d}\u{1f4bb}";
+    const accented = "e\u{301}";
+    const Case = struct { buf_len: usize, text: []const u8, max_len: usize, want: []const u8 };
+    for ([_]Case{
+        .{ .buf_len = 16, .text = repeat(wide, 9), .max_len = 12, .want = repeat(wide, 4) ++ "..." },
+        .{ .buf_len = 10, .text = repeat(wide, 9), .max_len = 12, .want = repeat(wide, 2) ++ "..." },
+        .{ .buf_len = 10, .text = repeat(emoji, 8), .max_len = 12, .want = emoji ++ "..." },
+        .{ .buf_len = 32, .text = repeat(sequence, 7), .max_len = 12, .want = repeat(sequence, 2) ++ "..." },
+        .{ .buf_len = 10, .text = repeat(accented, 20), .max_len = 12, .want = repeat(accented, 2) ++ "..." },
+    }) |case| {
+        errdefer std.debug.print("buffer {d}: {s}\n", .{ case.buf_len, case.want });
+        const label = clippedLabel(backing[0..case.buf_len], case.text, case.max_len);
+        try std.testing.expectEqualStrings(case.want, label);
+        try std.testing.expect(label.len <= case.buf_len);
+    }
 }
 
 test "encodeTerminalSafe visibly escapes controls line breaks and invalid UTF-8" {

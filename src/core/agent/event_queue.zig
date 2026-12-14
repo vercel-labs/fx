@@ -3,10 +3,14 @@
 //! handle: that part waits again in place, ahead of the events pushed since,
 //! and only those newer events are copied (`tests/tla/worker_queue/WorkerQueue.tla`
 //! BoundedCopy, InOrder, NoLoss). It does no locking; its owner does.
+//!
+//! `on_push`, when set, runs after each event a push adds, so whoever reads
+//! the queue can be woken from one place that no push can skip. A give-back
+//! is the reader's own and runs it not.
 
 const std = @import("std");
 
-pub fn EventQueue(comptime Event: type) type {
+pub fn EventQueue(comptime Event: type, comptime on_push: ?fn () void) type {
     return struct {
         const Queue = @This();
 
@@ -28,6 +32,7 @@ pub fn EventQueue(comptime Event: type) type {
 
         pub fn append(self: *Queue, alloc: std.mem.Allocator, event: Event) !void {
             try self.list.append(alloc, event);
+            if (on_push) |pushed| pushed();
         }
 
         pub fn ensureUnusedCapacity(self: *Queue, alloc: std.mem.Allocator, count: usize) !void {
@@ -36,6 +41,7 @@ pub fn EventQueue(comptime Event: type) type {
 
         pub fn appendAssumeCapacity(self: *Queue, event: Event) void {
             self.list.appendAssumeCapacity(event);
+            if (on_push) |pushed| pushed();
         }
 
         /// Frees the list; the caller frees the waiting events first.
@@ -84,7 +90,7 @@ pub fn EventQueue(comptime Event: type) type {
 }
 
 const testing = std.testing;
-const TestQueue = EventQueue(u32);
+const TestQueue = EventQueue(u32, null);
 
 fn pushAll(queue: *TestQueue, alloc: std.mem.Allocator, from: u32, to: u32) !void {
     var value = from;
@@ -150,4 +156,27 @@ test "a give-back that cannot grow the list changes nothing" {
     try testing.expectError(error.OutOfMemory, queue.giveBack(alloc, taken.events, 1));
     try testing.expectEqualSlices(u32, &.{4}, queue.pending());
     try testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3 }, taken.events.items);
+}
+
+var test_pushes: u32 = 0;
+
+fn countPush() void {
+    test_pushes += 1;
+}
+
+test "each push runs the queue's push hook once, and a give-back runs it not" {
+    const alloc = std.testing.allocator;
+    const Hooked = EventQueue(u32, countPush);
+    var queue: Hooked = .{};
+    defer queue.deinit(alloc);
+    test_pushes = 0;
+    try queue.append(alloc, 1);
+    try queue.ensureUnusedCapacity(alloc, 2);
+    queue.appendAssumeCapacity(2);
+    queue.appendAssumeCapacity(3);
+    try std.testing.expectEqual(@as(u32, 3), test_pushes);
+    const taken = queue.take();
+    try queue.giveBack(alloc, taken.events, taken.start + 1);
+    try std.testing.expectEqual(@as(u32, 3), test_pushes);
+    try std.testing.expectEqual(@as(usize, 2), queue.pending().len);
 }

@@ -270,6 +270,31 @@ scenario("the footer shows a running monitor beside a working subagent, and a sh
   }
 });
 
+scenario("the counts drop their verb before they cut a long model name", async (profile) => {
+  const prompt = "Watch and delegate with a long model.";
+  const child = heldFakeGatewayFinalText();
+  try {
+    profile.script(prompt, [
+      () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: "sleep 600", label: "watch" }),
+      () => fakeGatewayToolCall("s1", "subagent", { request: { action: "message", agent: "helper", message: "LONG_MODEL_CHILD_TASK" } }),
+      () => fakeGatewayFinalText("BOTH_STARTED"),
+    ]);
+    profile.route((body) => subagentRequest(body, "LONG_MODEL_CHILD_TASK", prompt), () => child.response);
+    // Eleven columns: wider than the eight a status may cut the model line to.
+    const shell = await profile.launch({ env: { ...TRACED, FX_MODEL: "openai/gpt-6-astra" } });
+    await shell.session.sendText(prompt);
+    await shell.session.waitForReplyAndTurnEnd("BOTH_STARTED", 30_000);
+    await shell.session.waitForPane((pane) => footerRow(pane).endsWith("1 subagent working · 1 monitor · main ↓"), 15_000);
+    // Fifty columns would cut the model name beside both whole counts.
+    await shell.session.resizeWindow(50, 48);
+    const short = await shell.session.waitForPane((pane) => footerRow(pane).endsWith("1 subagent · 1 monitor · main ↓"), 15_000);
+    expect(footerRow(short)).toMatch(/^gpt-6-astra +1 subagent · 1 monitor · main ↓$/);
+    expect(shell.stderrText()).toBe("");
+  } finally {
+    child.release("CHILD_DONE");
+  }
+});
+
 scenario("a command that ends at once starts no monitor, and the agent hears why", async (profile) => {
   profile.script("Watch the bad command.", [
     () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: "echo 'fatal: not a git repository' >&2; exit 128", label: "bad" }),
@@ -313,8 +338,9 @@ scenario("a quiet monitor costs no model request, and a command that ends sends 
 });
 
 scenario("a monitor that repeats its last words wakes no one", async (profile) => {
+  const finishGate = "while [ ! -e finish ]; do sleep 0.1; done";
   profile.script("Watch the heartbeat.", [
-    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: `${GATE}; echo alive; sleep 12; echo alive; sleep 12; echo alive; sleep 1; echo finished`, label: "beat" }),
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: `${GATE}; echo alive; sleep 12; echo alive; sleep 12; echo alive; ${finishGate}; echo finished`, label: "beat" }),
     () => fakeGatewayFinalText("BEAT_STARTED"),
     () => fakeGatewayFinalText("SAW_ALIVE"),
     () => fakeGatewayFinalText("SAW_FINISHED"),
@@ -323,6 +349,11 @@ scenario("a monitor that repeats its last words wakes no one", async (profile) =
   await shell.session.sendText("Watch the heartbeat.");
   await shell.session.waitForReplyAndTurnEnd("BEAT_STARTED", 30_000);
   openGate(profile);
+  // Wait for both repeat skips before letting the command print "finished" and
+  // exit, so a 1-second poll boundary cannot coalesce the third "alive" with
+  // "finished" into one non-repeat event.
+  await waitFor(() => monitorTrace(profile, "reason=repeat").length >= 2, "two repeat skips", 45_000);
+  writeFileSync(join(profile.workspace, "finish"), "");
   await shell.session.waitForText("SAW_FINISHED", 60_000);
   // The second and third "alive" were the same as the first: two events in all.
   expect(monitorTrace(profile, "event=event")).toHaveLength(2);

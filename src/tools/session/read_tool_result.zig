@@ -47,6 +47,10 @@ pub const Input = struct {
     }
 };
 
+/// The fields read_tool_result takes, in the order its schema advertises them
+/// (`src/builtins/tools.zig` pins the two lists equal).
+pub const fields = [_][]const u8{ "handle", "query", "start_byte", "byte_count", "search" };
+
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
     var decoder: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "read_tool_result" };
     var parsed = decoder.parse(args_json) catch |err| return .{ .failure = try decoder.takeFailure(err) };
@@ -55,6 +59,7 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     const args = (try tool_args.unwrapRequest(parsed.arena.allocator(), parsed.value.object)) orelse {
         return .{ .failure = try ctx.allocator.dupe(u8, "read_tool_result field \"request\" must be an object") };
     };
+    decoder.onlyFields(args, &fields) catch |err| return .{ .failure = try decoder.takeFailure(err) };
     if (args.get("search")) |value| {
         // search reads saved history and ignores a handle, so a call that
         // sends both meant to look inside the handle's output.
@@ -325,7 +330,8 @@ pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
 pub const presentation = read_result_presentation.presentation;
 
 test "read_tool_result decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
-    const arguments = "{\"handle\":\"result-1\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    // The null field's escaped name decodes to 8 KiB, which only the parse holds.
+    const arguments = "{\"handle\":\"result-1\",\"" ++ text_utils.repeat("\\u0070", 8 * 1024) ++ "\":null}";
     var turn: testing_allocator.TurnArena = .init();
     defer turn.deinit();
     const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {

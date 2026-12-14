@@ -961,7 +961,7 @@ describe("fx ask with hooks", () => {
       { name: "bad id", inherited: { FX_SESSION_ID: "bad/id", FX_PARENT_SESSION_ID: "stale-parent" }, parent: "unset" },
     ];
     for (const { name, inherited, parent } of cases) {
-      const root = createRoot({ experimental: { hooks: true } });
+      const root = createRoot({ experimental: { hooks: true, child_cooperation: true } });
       const report = join(root.workspace, "hook-env");
       writeProjectHooks(root, {
         hooks: {
@@ -994,7 +994,7 @@ describe("fx ask with hooks", () => {
   });
 
   test("a hook gets FX_BIN, the fx that runs it, in place of an inherited one", async () => {
-    const root = createRoot({ experimental: { hooks: true } });
+    const root = createRoot({ experimental: { hooks: true, child_cooperation: true } });
     const report = join(root.workspace, "hook-fx-bin");
     writeProjectHooks(root, {
       hooks: {
@@ -1297,7 +1297,7 @@ describe("fx ask with hooks in a subagent", () => {
   test(
     "a subagent's hook names the chat in FX_SESSION_ID and the subagent in FX_AGENT, and main's names only the chat",
     async () => {
-      const root = createRoot({ experimental: { hooks: true } });
+      const root = createRoot({ experimental: { hooks: true, child_cooperation: true } });
       const report = join(root.workspace, "hook-ids");
       // Each shell call's hook adds `S=<FX_SESSION_ID> A=<FX_AGENT> P=<FX_PARENT_SESSION_ID>`.
       writeProjectHooks(root, {
@@ -1429,7 +1429,11 @@ describe("fx ask with a deep updatedInput", () => {
     expect(sent).not.toContain(OTHER_MARK);
   }, TIMEOUT);
 
-  test("a toolbox run whose hook input nests 255 levels runs with the hook's input", async () => {
+  // read_file has no field "a", so its refusal of the hook's deep "a" shows
+  // that the hook's input, and not the model's, reached the tool.
+  const HOOK_INPUT_REFUSED = "read_file has no field \"a\"; its fields are path, start_line, line_count";
+
+  test("a toolbox run whose hook input nests 255 levels reaches read_file with the hook's input", async () => {
     const root = rootWithNoteAndOther(FITS_CARRIED);
 
     const { result, bodies } = await ask(root, "Read the note.", [
@@ -1438,13 +1442,14 @@ describe("fx ask with a deep updatedInput", () => {
     ]);
 
     expect(result.code, result.stderr).toBe(0);
+    expect(result.stderr).not.toContain("nests too deeply");
     expect(bodies).toHaveLength(2);
     const sent = promptText(bodies[1]!);
-    expect(sent).toContain(OTHER_MARK);
+    expect(sent).toContain(HOOK_INPUT_REFUSED);
     expect(sent).not.toContain("hello world");
   }, TIMEOUT);
 
-  test("a direct read_file whose hook input nests 256 levels runs with the hook's input", async () => {
+  test("a direct read_file whose hook input nests 256 levels reaches read_file with the hook's input", async () => {
     const root = rootWithNoteAndOther(TOO_DEEP_FOR_CARRIED);
 
     const { result, bodies } = await ask(root, "Read the note.", [
@@ -1453,9 +1458,10 @@ describe("fx ask with a deep updatedInput", () => {
     ]);
 
     expect(result.code, result.stderr).toBe(0);
+    expect(result.stderr).not.toContain("nests too deeply");
     expect(bodies).toHaveLength(2);
     const sent = promptText(bodies[1]!);
-    expect(sent).toContain(OTHER_MARK);
+    expect(sent).toContain(HOOK_INPUT_REFUSED);
     expect(sent).not.toContain("hello world");
   }, TIMEOUT);
 });
@@ -1681,6 +1687,31 @@ describe("fx ask with hooks on MCP tools", () => {
       const lines = result.stdout.trim().split("\n").map((line) => JSON.parse(line));
       const call = lines.at(-1).tool_calls.find((entry: { call_id: string }) => entry.call_id === "hooked");
       expect(call.result.text).toBe("REPLACED_BY_HOOK");
+    }
+  }, TIMEOUT * 2);
+
+  // A committed file change takes its own path through the tool batch, so a
+  // PostToolUse hook that replaces a write_file or edit_file result decides
+  // what leaves fx there too (deep review of #5908, B1).
+  test("fx ask JSON shows a write_file or edit_file result after a PostToolUse hook replaced it, never the tool's own output", async () => {
+    const replace = JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", updatedToolOutput: "REPLACED_BY_HOOK" } });
+    for (const mode of ["--json", "--stream-events"] as const) {
+      const root = createRoot({ experimental: { hooks: true } });
+      writeFileSync(join(root.workspace, "edit-me.txt"), "before\n");
+      writeProjectHooks(root, { hooks: { PostToolUse: [{ matcher: "write_file|edit_file", hooks: [{ type: "command", command: `cat > /dev/null; printf '%s' '${replace}'` }] }] } });
+      const { result, bodies } = await runAsk(root, "Write and edit the files.", startFakeGateway([
+        fakeGatewayToolCall("hooked_write", "write_file", { path: "new-file.txt", content: "OWN_WRITE_CONTENT\n" }),
+        fakeGatewayToolCall("hooked_edit", "edit_file", { path: "edit-me.txt", old_string: "before", new_string: "after" }),
+        fakeGatewayFinalText("DONE"),
+      ]), [mode, "--no-save", "--full-access"], true, false);
+      expect(result.code, result.stderr).toBe(0);
+      expect(String(bodies.at(-1))).toContain("REPLACED_BY_HOOK");
+      const lines = result.stdout.trim().split("\n").map((line) => JSON.parse(line));
+      for (const id of ["hooked_write", "hooked_edit"]) {
+        const call = lines.at(-1).tool_calls.find((entry: { call_id: string }) => entry.call_id === id);
+        expect(call.status, id).toBe("success");
+        expect(call.result.text, id).toBe("REPLACED_BY_HOOK");
+      }
     }
   }, TIMEOUT * 2);
 

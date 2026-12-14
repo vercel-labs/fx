@@ -3356,7 +3356,7 @@ describe("lean auto mode reliability", () => {
       await activeSession.sendText("Run the marker command.");
       // A 400 is not sent again: the person sees why and decides.
       await activeSession.waitForText(
-        "Safety review unavailable: the reviewer refused the request (HTTP 400). Allow or reject this action yourself.",
+        "Safety review unavailable: reviewer refused (HTTP 400). Allow or reject this action yourself.",
         TIMEOUT,
       );
       expect(existsSync(marker)).toBe(false);
@@ -3384,7 +3384,7 @@ describe("lean auto mode reliability", () => {
       });
       // The reviewer's error, for each send.
       expect(held!.attempts).toEqual([
-        { result: "permanent_failure", elapsed_ms: expect.any(Number), http_status: 400 },
+        { result: "permanent_failure", elapsed_ms: expect.any(Number), http_status: 400, gateway_reason: "reviewer refused (HTTP 400)" },
       ]);
       expect(held!.risk).toBeUndefined();
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -3439,7 +3439,7 @@ describe("lean auto mode reliability", () => {
       await activeSession.waitForText("Apply this change?", TIMEOUT);
       // The file review screen gives the same reason as the command prompt.
       await activeSession.waitForText(
-        "Safety review unavailable: the reviewer refused the request (HTTP 400). Allow or reject this action yourself.",
+        "Safety review unavailable: reviewer refused (HTTP 400). Allow or reject this action yourself.",
         TIMEOUT,
       );
       expect(readFileSync(startup, "utf8")).toBe(before);
@@ -3535,7 +3535,7 @@ describe("lean auto mode reliability", () => {
       const review = report.all("auto_review").find((entry) => entry.call_id === "trace_review_retried");
       expect(review).toMatchObject({ outcome: "clear", call_id: "trace_review_retried" });
       expect(review!.attempts).toEqual([
-        { result: "transient_failure", elapsed_ms: expect.any(Number), http_status: 503 },
+        { result: "transient_failure", elapsed_ms: expect.any(Number), http_status: 503, gateway_reason: "reviewer busy (HTTP 503)" },
         { result: "answered", elapsed_ms: expect.any(Number) },
       ]);
       expect(readFileSync(stderrPath, "utf8")).toBe("");

@@ -5,6 +5,7 @@ const auto_compact_percent = @import("auto_compact_percent.zig");
 const command_auth = if (build_options.libfx) struct {} else @import("../auth/command_auth.zig");
 const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const child_env = @import("../child_env/child_env.zig");
 const error_words = @import("../shared/error_words.zig");
 const experiments = @import("experiments.zig");
 const io_mod = @import("../shared/io.zig");
@@ -129,6 +130,10 @@ pub const Settings = struct {
     /// Owned absolute directories whose contents symlinked skills may resolve
     /// into. Profile-only; a later layer replaces the whole list. Freed in deinit.
     skill_symlink_authorities: ?[][]u8 = null,
+    /// Owned variable names that the agent's commands keep while the
+    /// `remove_env_secrets` experiment removes the others. Profile and
+    /// workspace only; a later layer replaces the whole list. Freed in deinit.
+    env_allow: ?[][]u8 = null,
 
     /// Hands a parse problem to the caller, who then owns its key.
     fn takeShortcutProblem(self: *Settings) ?[]u8 {
@@ -141,6 +146,7 @@ pub const Settings = struct {
         if (self.shortcuts) |map| alloc.destroy(map);
         if (self.shortcut_problem) |key| alloc.free(key);
         if (self.skill_symlink_authorities) |paths| freeStringSlice(alloc, paths);
+        if (self.env_allow) |names| freeStringSlice(alloc, names);
         self.models.deinit(alloc);
         if (self.providers) |*providers| providers.deinit(alloc);
         self.permission_rules.deinit(alloc);
@@ -329,6 +335,7 @@ pub const ConfigDiagnosticCause = enum {
     invalid_shortcuts,
     invalid_additional_directories,
     invalid_skill_symlink_authorities,
+    invalid_env_allow,
     /// An `FX_*` variable holds a value startup refuses, one cause for each
     /// `types.RefusedEnvOverride`, named after it (`refusedCause`).
     invalid_ultrafast_mode_override,
@@ -367,6 +374,7 @@ pub const ConfigDiagnostic = struct {
             .invalid_context_limits,
             .invalid_tool_placement,
             .invalid_skill_symlink_authorities,
+            .invalid_env_allow,
             => true,
             .invalid_additional_directories,
             .invalid_shortcuts,
@@ -481,6 +489,10 @@ fn writeDiagnosticProblem(writer: *std.Io.Writer, diagnostic: ConfigDiagnostic) 
             "skill_symlink_authorities must be a list of at most {d} absolute folder paths with no .. parts",
             .{max_skill_symlink_authorities},
         ),
+        .invalid_env_allow => try writer.print(
+            "env_allow must be a list of at most {d} variable names (letters, digits, and _, not starting with a digit)",
+            .{max_env_allow},
+        ),
         .reserved_provider_id => try writer.print("{f}", .{key}),
         // Their message is the whole problem.
         .mod_provider_problem, .unsupported_proxy, .refused_gateway_base_url => return writer.writeAll(diagnostic.message orelse ""),
@@ -498,6 +510,9 @@ fn writeDiagnosticProblem(writer: *std.Io.Writer, diagnostic: ConfigDiagnostic) 
 
 /// Upper bound on profile `skill_symlink_authorities` entries.
 const max_skill_symlink_authorities: usize = 32;
+
+/// Upper bound on `env_allow` entries.
+const max_env_allow: usize = 64;
 
 pub const DetailedSettings = struct {
     settings: Settings,
@@ -1857,6 +1872,7 @@ fn diagnosticCauseForParseError(err: anyerror) ConfigDiagnosticCause {
         error.InvalidToolPlacementValue,
         => .invalid_tool_placement,
         error.InvalidSkillSymlinkAuthorities => .invalid_skill_symlink_authorities,
+        error.InvalidEnvAllow => .invalid_env_allow,
         else => .malformed_settings,
     };
 }
@@ -2876,6 +2892,12 @@ fn parseProfileOnlyFields(
         settings.skill_symlink_authorities = paths;
     }
 
+    if (root.object.get("env_allow")) |value| {
+        const names = try parseEnvAllow(alloc, value);
+        if (settings.env_allow) |old| freeStringSlice(alloc, old);
+        settings.env_allow = names;
+    }
+
     if (root.object.get("prompt_history")) |prompt_history_value| {
         if (prompt_history_value != .object) return error.InvalidPromptHistoryType;
         if (prompt_history_value.object.get("enabled")) |enabled| {
@@ -3027,6 +3049,28 @@ fn parseSkillSymlinkAuthorities(alloc: Allocator, value: std.json.Value) ![][]u8
     return paths;
 }
 
+/// Parses `env_allow` into caller-owned name copies. A bad entry refuses the
+/// whole list, so a typo cannot silently keep or drop a secret.
+fn parseEnvAllow(alloc: Allocator, value: std.json.Value) ![][]u8 {
+    if (value != .array) return error.InvalidEnvAllow;
+    const items = value.array.items;
+    if (items.len > max_env_allow) return error.InvalidEnvAllow;
+    for (items) |item| {
+        if (item != .string or !child_env.isKeepableName(item.string)) return error.InvalidEnvAllow;
+    }
+    const names = try alloc.alloc([]u8, items.len);
+    var filled: usize = 0;
+    errdefer {
+        for (names[0..filled]) |name| alloc.free(name);
+        alloc.free(names);
+    }
+    for (items) |item| {
+        names[filled] = try alloc.dupe(u8, item.string);
+        filled += 1;
+    }
+    return names;
+}
+
 fn pathHasDotDotComponent(path: []const u8) bool {
     var it = std.Io.Dir.path.componentIterator(path);
     while (it.next()) |component| {
@@ -3167,6 +3211,11 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
         if (target.skill_symlink_authorities) |old| freeStringSlice(alloc, old);
         target.skill_symlink_authorities = value;
         incoming.skill_symlink_authorities = null;
+    }
+    if (incoming.env_allow) |value| {
+        if (target.env_allow) |old| freeStringSlice(alloc, old);
+        target.env_allow = value;
+        incoming.env_allow = null;
     }
     if (incoming.prompt_history_enabled) |value| target.prompt_history_enabled = value;
     if (incoming.experimental_hooks) |value| target.experimental_hooks = value;
@@ -3841,6 +3890,75 @@ test "skill_symlink_authorities is profile-only and workspace overrides replace 
     try std.testing.expectEqualStrings("/opt/global-skills", project_only_paths[0]);
 }
 
+test "env_allow parses, replaces on merge, and refuses anything but a short list of variable names" {
+    const alloc = std.testing.allocator;
+
+    var absent = try parseSettingsJson(alloc, "{}");
+    defer absent.deinit(alloc);
+    try std.testing.expect(absent.env_allow == null);
+
+    var first = try parseSettingsJson(alloc, "{\"env_allow\":[\"GH_TOKEN\",\"AI_GATEWAY_TEST_API_KEY\"]}");
+    defer first.deinit(alloc);
+    const names = first.env_allow.?;
+    try std.testing.expectEqual(@as(usize, 2), names.len);
+    try std.testing.expectEqualStrings("GH_TOKEN", names[0]);
+    try std.testing.expectEqualStrings("AI_GATEWAY_TEST_API_KEY", names[1]);
+
+    var second = try parseSettingsJson(alloc, "{\"env_allow\":[]}");
+    defer second.deinit(alloc);
+    try mergeSettings(&first, &second, alloc);
+    try std.testing.expectEqual(@as(usize, 0), first.env_allow.?.len);
+
+    const too_many = "{\"env_allow\":[" ++ text_utils.repeat("\"A\",", max_env_allow) ++ "\"A\"]}";
+    inline for (&.{
+        "{\"env_allow\":\"GH_TOKEN\"}",
+        "{\"env_allow\":[7]}",
+        "{\"env_allow\":[\"GH TOKEN\"]}",
+        "{\"env_allow\":[\"AWS_*\"]}",
+        "{\"env_allow\":[\"\"]}",
+        too_many,
+    }) |json| {
+        try std.testing.expectError(error.InvalidEnvAllow, parseSettingsJson(alloc, json));
+    }
+}
+
+test "env_allow comes from the profile and its workspace entry, never from a project's .fx.json" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.createDirPath(io_mod.getIo(), "project-only");
+
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+    const project_only_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "project-only");
+    defer alloc.free(project_only_root);
+
+    const user_settings = try alloc.print(
+        "{{\"env_allow\":[\"GH_TOKEN\"],\"workspaces\":{{\"{s}\":{{\"env_allow\":[\"STRIPE_SECRET_KEY\"]}}}}}}",
+        .{workspace_root},
+    );
+    defer alloc.free(user_settings);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
+    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"env_allow\":[\"PROJECT_TOKEN\"]}");
+    try writeFixtureFile(tmp.dir, "project-only/.fx.json", "{\"env_allow\":[\"PROJECT_TOKEN\"]}");
+
+    var workspace = try loadMergedSettingsFor(alloc, home_root, workspace_root, .resolve);
+    defer workspace.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), workspace.env_allow.?.len);
+    try std.testing.expectEqualStrings("STRIPE_SECRET_KEY", workspace.env_allow.?[0]);
+
+    // A repository must never keep a secret in the agent's commands.
+    var project_only = try loadMergedSettingsFor(alloc, home_root, project_only_root, .resolve);
+    defer project_only.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), project_only.env_allow.?.len);
+    try std.testing.expectEqualStrings("GH_TOKEN", project_only.env_allow.?[0]);
+}
+
 test "invalid skill_symlink_authorities reports a specific diagnostic" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -3866,6 +3984,35 @@ test "invalid skill_symlink_authorities reports a specific diagnostic" {
         var writer = std.Io.Writer.fixed(&buffer);
         try writeDiagnosticLine(&writer, diagnostic);
         try std.testing.expect(std.mem.find(u8, writer.buffered(), "skill_symlink_authorities must be a list of at most 32 absolute folder paths") != null);
+    }
+    try std.testing.expect(found);
+}
+
+test "invalid env_allow reports a specific diagnostic" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"env_allow\":[\"NPM_*\"]}");
+
+    var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer detailed.deinit(alloc);
+    try std.testing.expect(detailed.settings.env_allow == null);
+    var found = false;
+    for (detailed.diagnostics) |diagnostic| {
+        if (diagnostic.layer != .user) continue;
+        if (diagnostic.cause != .invalid_env_allow) continue;
+        found = true;
+        var buffer: [512]u8 = undefined;
+        var writer = std.Io.Writer.fixed(&buffer);
+        try writeDiagnosticLine(&writer, diagnostic);
+        try std.testing.expect(std.mem.find(u8, writer.buffered(), "env_allow must be a list of at most 64 variable names (letters, digits, and _, not starting with a digit)") != null);
     }
     try std.testing.expect(found);
 }
