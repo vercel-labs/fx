@@ -30,6 +30,7 @@ import {
   TmuxSession,
   tmuxAvailable,
   shellQuote,
+  type FakeGatewayOptions,
 } from "./tmux-helpers";
 import { endedLogLines } from "./saved-sessions";
 import { spawnFx } from "./fx-spawn";
@@ -1369,18 +1370,20 @@ const ALLOWANCE_PROMPT = "Answer after the allowance runs out";
 
 /// Starts fx on the Google plan, sends a prompt that gets the monthly
 /// allowance 429, and waits for the allowance question. `env` adds to fx's
-/// environment, such as a second instance, and `beforePrompt` runs on the
-/// session before the prompt goes.
+/// environment, such as a second instance, `beforePrompt` runs on the
+/// session before the prompt goes, and `gatewayOptions` shape the fake AI
+/// Gateway, such as its model list.
 async function startAtMonthlyAllowance(
   retryAfter: string,
   env: Record<string, string> = {},
   beforePrompt?: (session: TmuxSession) => Promise<void>,
+  gatewayOptions: FakeGatewayOptions = {},
 ) {
   const home = createIsolatedTestHome("fx-google-allowance-switch-");
   cleanups.push(() => cleanupIsolatedTestHome(home));
   const stderrPath = join(home, "stderr.log");
   writeFileSync(stderrPath, "");
-  const gateway = startFakeGateway([fakeGatewayFinalText("GATEWAY_AFTER_ALLOWANCE")]);
+  const gateway = startFakeGateway([fakeGatewayFinalText("GATEWAY_AFTER_ALLOWANCE")], gatewayOptions);
   cleanups.push(() => gateway.stop());
   const google = startFakeGoogleOAuth({ email: "allowance-switch@example.com", sub: "sub-allowance-switch-1" });
   cleanups.push(() => google.stop());
@@ -1557,6 +1560,78 @@ tmuxTest(
     });
     await run.session.sendKeys("2");
     await switchToGatewayAndSendAgain(run);
+  },
+  90_000,
+);
+
+// A switch is for the instance that asked for it. One still preparing when
+// the person moves to another instance is cancelled, with a notice on the
+// screen that asked, and its wait stays open for another /provider; it never
+// lands on the instance shown next.
+tmuxTest(
+  "TUI on the Google plan: a provider switch still preparing when the person leaves its instance is cancelled there, and the next /provider switches",
+  async () => {
+    const enterSecond = async (session: TmuxSession) => {
+      await session.sendKeys("C-x");
+      await session.waitForPane((value) => value.includes("fx 2"), TIMEOUT);
+      await session.sendKeys("Down");
+      await session.sendKeys("Enter");
+      await session.waitForText("fx 2/2", TIMEOUT);
+    };
+    // AI Gateway's model list, held once armed: the switch prepares until the
+    // test lets it go.
+    let armed = false;
+    let listAsked!: () => void;
+    const asked = new Promise<void>((resolve) => (listAsked = resolve));
+    let releaseList!: () => void;
+    const released = new Promise<void>((resolve) => (releaseList = resolve));
+    const run = await startAtMonthlyAllowance(
+      "86400",
+      { FX_TEST_INSTANCES: "2" },
+      async (session) => {
+        await session.waitForText("fx 1/2", TIMEOUT);
+        await enterSecond(session);
+      },
+      {
+        models: async () => {
+          if (armed) {
+            armed = false;
+            listAsked();
+            await released;
+          }
+          return [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }];
+        },
+      },
+    );
+    const { session } = run;
+    try {
+      await session.sendKeys("2");
+      await session.waitForPane((value) => value.includes("vercel") && value.includes("codex"), TIMEOUT);
+      await session.sendLiteral("vercel api-key");
+      await session.waitForText("/provider vercel api-key", TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForText("env · AI_GATEWAY_API_KEY", TIMEOUT);
+      armed = true;
+      await session.sendKeys("Enter");
+      await asked;
+      // To the first instance while the second's switch still prepares.
+      await session.sendKeys("C-x");
+      await session.waitForPane((value) => value.includes("fx 2"), TIMEOUT);
+      await session.sendKeys("Up");
+      await session.sendKeys("Enter");
+      await session.waitForText("fx 1/2", TIMEOUT);
+      releaseList();
+      await session.waitForComposer(TIMEOUT);
+      await enterSecond(session);
+      await session.waitForText("Provider not changed: you left this chat before the switch finished.", TIMEOUT);
+      const firstLeft = await session.captureFullScrollback();
+      expect(firstLeft).not.toContain("Switched to");
+      // The second instance's request still waits, so /provider switches it.
+      await session.sendText("/provider");
+      await switchToGatewayAndSendAgain(run);
+    } finally {
+      releaseList();
+    }
   },
   90_000,
 );

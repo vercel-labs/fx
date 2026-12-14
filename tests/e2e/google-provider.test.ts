@@ -937,6 +937,78 @@ describe("Google provider (Gemini API key)", () => {
     }
   }, TIMEOUT);
 
+  test.skipIf(!tmuxAvailable())("TUI a subagent at its daily limit goes on at once on the model the person picks", async () => {
+    // The limit resets in a day, so only the pick can send the request again
+    // before the test ends.
+    const dailyLimit = () => Response.json(
+      {
+        error: {
+          code: "too_many_requests",
+          message: "You've reached today's limit for gemini-4-hydrogen. Your daily limit refreshes in 24 hours. Until then, you can switch to other models.",
+          details: [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "86400s" }],
+        },
+      },
+      { status: 429 },
+    );
+    const payerModels: string[] = [];
+    let mainCalls = 0;
+    const f = createGeminiFixture((req) => {
+      if (req.rawBody.includes("You are the subagent") && req.rawBody.includes("payer")) {
+        payerModels.push(req.body.model);
+        return payerModels.length === 1 ? dailyLimit() : textTurnResponse("PAYER_DONE", { interactionId: "int_payer_done" });
+      }
+      mainCalls += 1;
+      if (mainCalls === 1) {
+        return functionCallReply({
+          model: MODEL,
+          id: "int_main_spawn",
+          callId: "call_payer",
+          name: "subagent",
+          signature: "sig-main-spawn",
+          args: { request: { action: "message", agent: "payer", message: "PAYER_TASK" } },
+        });
+      }
+      return textTurnResponse(`MAIN_DONE_${mainCalls}`, { interactionId: `int_main_${mainCalls}` });
+    });
+    const stderrPath = join(f.root, "subagent-daily-limit-stderr.log");
+    writeFileSync(stderrPath, "");
+    const session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      cwd: f.workspace,
+      env: { ...f.env, FX_PROVIDER: "google", FX_MODEL: MODEL, FX_PERMISSION_MODE: "full-access" },
+      stderrPath,
+      width: 120,
+      height: 40,
+    });
+    try {
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Start the payer.");
+      // The subagent's own daily-limit picker, lent to the screen.
+      const question = await session.waitForText("Switch to another model", TIMEOUT);
+      expect(payerModels).toEqual([MODEL]);
+      const digit = /(\d)\)\s+Switch to another model/.exec(question)?.[1];
+      expect(digit).toBeDefined();
+      await session.sendKeys(digit!);
+      await session.waitForText("gemini-4-carbon", TIMEOUT);
+      await session.sendLiteral("carbon");
+      await session.sendKeys("Enter");
+      // The picker's second stage: the effort, kept at its default.
+      await session.waitForPane((pane) => pane.includes("medium") && pane.includes("high"), TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForPane(() => payerModels.length >= 2, TIMEOUT);
+      // The pick sends the request at once, on the picked model, not at the
+      // reset on the model that hit the limit.
+      expect(payerModels).toEqual([MODEL, "gemini-4-carbon"]);
+      await session.waitForText("payer finished", TIMEOUT);
+    } catch (err) {
+      console.error(await session.captureFullScrollback());
+      throw err;
+    } finally {
+      await session.kill();
+    }
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  }, TIMEOUT * 3);
+
   test.skipIf(!tmuxAvailable())("TUI /model <name> typed before the model list loads waits for it off the input loop, then switches", async () => {
     let releaseList!: () => void;
     const listHeld = new Promise<void>((resolve) => (releaseList = resolve));

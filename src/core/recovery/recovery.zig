@@ -35,6 +35,7 @@ pub fn step(state: *State, event: Event, now_ms: u64) Plan {
         .failed => |failure| onFailed(state, failure, now_ms),
         .tick => onTick(state, now_ms),
         .user_continue => onUserContinue(state, now_ms),
+        .model_picked => onModelPicked(state, now_ms),
         .sign_in_closed => onSignInClosed(state, now_ms),
         .user_cancel => onUserCancel(state),
         .closing => onClosing(state, now_ms),
@@ -54,6 +55,11 @@ pub const Event = union(enum) {
     tick,
     /// Enter, a successful sign-in, or a picker choice that retries.
     user_continue,
+    /// The person picked another model for a subagent's request that waits
+    /// for them, on its card or in its view. It answers every wait, a daily
+    /// limit too: the limit was the old model's, and the resend goes to the
+    /// new one (`tests/tla/subagent/ViewWaits.tla` ModelChosen).
+    model_picked,
     /// The sign-in fx opened for this request closed without a new login,
     /// for example because its code expired. The saved login may still
     /// work, so a request that waits for a sign-in tries it once now.
@@ -185,6 +191,18 @@ pub const Status = struct {
         /// Bytes 6 and 7 were `crash_loop` and `stale`, the questions a
         /// resume no longer asks (`retired_need_bytes`).
         daily_limit = 8,
+
+        /// Whether a plain continue (Enter, or a retry) answers this
+        /// wait. A daily limit takes none: the same request would hit the
+        /// same limit, so only waiting for its reset, another model, a
+        /// switch, or Esc ends it. The one rule `usesAnswer`,
+        /// `onUserContinue`, and the status row read.
+        pub fn takesContinue(self: Need) bool {
+            return switch (self) {
+                .sign_in, .quota, .content_filter, .rejected, .too_long => true,
+                .daily_limit => false,
+            };
+        }
     };
 };
 
@@ -484,7 +502,8 @@ fn onTick(state: *State, now_ms: u64) Plan {
 /// an answer that would not, since that drops what the user did.
 pub fn usesAnswer(state: *const State, event: Event) bool {
     return switch (event) {
-        .user_continue => (state.phase == .need_user and state.need != .daily_limit) or (state.phase == .sending and state.polling),
+        .user_continue => (state.phase == .need_user and needTakesContinue(state.need)) or (state.phase == .sending and state.polling),
+        .model_picked => state.phase == .need_user,
         .sign_in_closed => state.phase == .need_user and state.need == .sign_in,
         else => true,
     };
@@ -537,15 +556,30 @@ fn onUserContinue(state: *State, now_ms: u64) Plan {
         state.continue_pending = true;
         return .{};
     }
-    if (state.phase != .need_user or state.need == .daily_limit) return .{};
+    if (state.phase != .need_user or !needTakesContinue(state.need)) return .{};
+    return answerWait(state, now_ms);
+}
+
+fn onModelPicked(state: *State, now_ms: u64) Plan {
+    if (state.phase != .need_user) return .{};
+    return answerWait(state, now_ms);
+}
+
+/// Whether a plain continue answers a wait for this need; a wait that
+/// names none takes any answer.
+fn needTakesContinue(need: ?Status.Need) bool {
+    return if (need) |value| value.takesContinue() else true;
+}
+
+/// The person answered the wait: the request goes out at once.
+fn answerWait(state: *State, now_ms: u64) Plan {
     // The user's answer starts the content filter's count over, so the
     // blocks after it get `content_filter_resends` resends again
     // (`tests/tla/recovery/Recovery.tla` AnswerGivesResends).
     if (state.streak_kind == .content_filter) state.streak = 0;
     const label: RetryLabel = if (state.need) |need| switch (need) {
         .sign_in => .after_sign_in,
-        .quota, .content_filter, .rejected, .too_long => .after_user,
-        .daily_limit => unreachable,
+        .quota, .content_filter, .rejected, .too_long, .daily_limit => .after_user,
     } else .after_user;
     state.need = null;
     state.retry_label = label;
@@ -1742,6 +1776,27 @@ test "a sign-in resend that fails on the way keeps the sign-in wait, so fx opens
     try testing.expectEqual(Status.Kind.waiting, fail(&ordinary, .dropped, 1_000).status.?.kind);
 }
 
+test "a daily limit takes a model pick at once, and no plain continue" {
+    var state: State = .{};
+    _ = startNew(&state, 0, false);
+    _ = step(&state, .{ .failed = .{ .kind = .daily_limit, .retry_after_ms = 19_104 * 1000 } }, 1_000);
+    try testing.expect(!usesAnswer(&state, .user_continue));
+    try testing.expect(usesAnswer(&state, .model_picked));
+    try testing.expectEqual(Plan{}, step(&state, .user_continue, 2_000));
+    const picked = step(&state, .model_picked, 3_000);
+    try testing.expect(picked.send != null);
+    try testing.expect(picked.save != null);
+    // The pick answered the wait, so it asks nothing more.
+    try testing.expect(!usesAnswer(&state, .model_picked));
+    try testing.expectEqual(Plan{}, step(&state, .model_picked, 4_000));
+}
+
+test "a plain continue answers every wait but a daily limit's" {
+    for (std.enums.values(Status.Need)) |need| {
+        try testing.expectEqual(need != .daily_limit, need.takesContinue());
+    }
+}
+
 test "an answer the module has no use for is one fx traces as dropped" {
     var state: State = .{};
     _ = startNew(&state, 0, false);
@@ -1858,7 +1913,7 @@ test "Esc ends the request from every active phase" {
 
 test "events that don't apply are ignored" {
     var idle: State = .{};
-    for ([_]Event{ .responding, .succeeded, .tick, .user_continue, .user_cancel, .closing }) |event| {
+    for ([_]Event{ .responding, .succeeded, .tick, .user_continue, .model_picked, .user_cancel, .closing }) |event| {
         try testing.expectEqual(Plan{}, step(&idle, event, 1_000));
     }
     try testing.expectEqual(Plan{}, fail(&idle, .dropped, 1_000));
@@ -1870,6 +1925,7 @@ test "events that don't apply are ignored" {
     try testing.expectEqual(Plan{}, step(&waiting, .succeeded, 1_200));
     try testing.expectEqual(Plan{}, fail(&waiting, .server, 1_300));
     try testing.expectEqual(Plan{}, step(&waiting, .user_continue, 1_400));
+    try testing.expectEqual(Plan{}, step(&waiting, .model_picked, 1_500));
 }
 
 test "a closed window resumes without a question" {

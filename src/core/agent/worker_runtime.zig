@@ -1115,6 +1115,10 @@ pub const WorkerRuntime = struct {
     /// their answer; the request's recovery reads and clears it
     /// (`RequestRecovery.end_flag`).
     recovery_end_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set when the person picks another model for a waiting subagent
+    /// request; the request's recovery reads and clears it
+    /// (`RequestRecovery.model_pick_flag`).
+    recovery_model_picked: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Set when the person answers a request that waits for them, and
     /// cleared when the main loop shows the worker's next recovery status, so
     /// a provider switch never reads an old wait on the status row while the
@@ -1756,6 +1760,18 @@ pub const WorkerRuntime = struct {
         self.began_work = true;
         self.recovery_answer_unread.store(true, .seq_cst);
         self.recovery_continue_requested.store(true, .seq_cst);
+    }
+
+    /// The person picked another model for a subagent request that waits
+    /// for them: the request goes on with it at once, a daily limit's too,
+    /// since that limit was the old model's. Its caller asks only while one
+    /// waits, so the turn goes on (`began_work`).
+    pub fn requestRecoveryModelPick(self: *WorkerRuntime) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        self.began_work = true;
+        self.recovery_answer_unread.store(true, .seq_cst);
+        self.recovery_model_picked.store(true, .seq_cst);
     }
 
     /// The sign-in fx opened for a request that waits for one closed without

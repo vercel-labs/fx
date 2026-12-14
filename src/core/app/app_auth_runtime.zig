@@ -2548,6 +2548,28 @@ pub fn Runtime(comptime App: type) type {
             holdPromptAfterPreparationFailure(app, agent);
         }
 
+        /// Cancels a provider switch still preparing when the screen moves
+        /// to another agent: the switch was for `agent`, the one leaving, and
+        /// its result would land on the agent shown next. The notice goes on
+        /// `agent`'s screen, still shown, and a wait for the person's answer
+        /// stays open for another /provider. A team change is the app's, so
+        /// it goes on. Never fails.
+        pub fn dropPreparationForScreenChange(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasDecl(@TypeOf(app.auth), "providerPreparationKind") or host_target.is_wasm) return;
+            if (app.auth.providerPreparationKind() != .provider) return;
+            if (!app.auth.cancelProviderPreparation()) return;
+            _ = app.auth.takeCancelledProviderPreparation();
+            holdPromptAfterPreparationFailure(app, agent);
+            debug_trace.logf("provider", "preparation dropped reason=screen_changed", .{});
+            app.writeDomainNotice(.{
+                .topic = "provider",
+                .tone = .warning,
+                .body = "Provider not changed: you left this chat before the switch finished. Run /provider again.",
+            }, true) catch |err| {
+                debug_trace.logf("provider", "preparation drop notice dropped err={s}", .{@errorName(err)});
+            };
+        }
+
         fn holdPromptAfterPreparationFailure(app: *App, agent: *AppAgent) void {
             if (comptime !agents.hasAgentField(App, "submission")) return;
             if (agent.submission.pending) |*pending| {
@@ -3570,8 +3592,9 @@ pub fn Runtime(comptime App: type) type {
             return agent.stream.active and !requestWaitsForAnswer(app, agent);
         }
 
-        /// Whether the main conversation's request waits for the person's
-        /// answer after a failure other than an expired sign-in, such as a
+        /// Whether `agent`'s request waits for the person's answer, in any
+        /// conversation but a subagent's, after a failure other than an
+        /// expired sign-in, such as a
         /// refusal or running out of credits, with no answer given yet. A
         /// subagent's wait continues on its own pick instead
         /// (`tests/tla/subagent/ViewWaits.tla` ModelChosen). The provider
