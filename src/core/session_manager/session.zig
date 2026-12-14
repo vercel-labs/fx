@@ -228,10 +228,6 @@ pub const Session = struct {
     identity: Identity,
     /// Under `mutex`.
     state: fold.State = .{},
-    /// The format version every line this handle frames has: the session's
-    /// own, read from its tail on open, taken from the lines a fork copies,
-    /// or raised by `raiseVersion`. Never lowered. Under `mutex`.
-    write_version: u32 = schema.first_version,
     phase: Phase,
     /// Import only (D8): keep the original timestamp of each event.
     import_ts: ?u64 = null,
@@ -442,16 +438,6 @@ pub const Session = struct {
 
     /// `append`, plus what the catalog needs to know. `ts_ms` stamps the
     /// batch with an original time (import only).
-    /// Writes every later line with format version `v` or newer, from the
-    /// next append on: the host does this before the first line a reader
-    /// of an older version would get wrong (`schema.version`).
-    pub fn raiseVersion(session: *Session, v: u32) void {
-        std.debug.assert(v <= schema.version);
-        session.mutex.lockUncancelable(session.env.s.io);
-        defer session.mutex.unlock(session.env.s.io);
-        session.write_version = @max(session.write_version, v);
-    }
-
     pub fn appendReport(session: *Session, events: []const fold.Event, ts_ms: ?u64) AppendError!Appended {
         const io = session.env.s.io;
         var sync_through: ?u64 = null;
@@ -1081,7 +1067,7 @@ pub const Session = struct {
         var fields: std.ArrayList(u8) = .empty;
         defer fields.deinit(gpa);
         try schema.appendBody(gpa, &fields, body);
-        log_mod.appendLine(gpa, out, session.write_version, seq, ts, std.meta.activeTag(body), fields.items) catch |err| switch (err) {
+        log_mod.appendLine(gpa, out, schema.first_version, seq, ts, std.meta.activeTag(body), fields.items) catch |err| switch (err) {
             error.TooLarge => return error.TooLarge,
             error.OutOfMemory => return error.OutOfMemory,
         };
@@ -1098,6 +1084,25 @@ pub const Session = struct {
         const start = session.batch.items.len;
         try session.frameMarked(seq, ts, body);
         try fold.apply(session.env.gpa, &session.state, fork_seq, .{ .seq = seq, .offset = start, .body = body, .continues = continuesTurn(session.env.options.continuation_types, body) });
+    }
+
+    /// Returns once every line written so far is synced, so a request fx
+    /// sends next never gets ahead of the log that holds its prompt
+    /// (`RULES.md` R3.4). A held session has nothing on disk, and its publish
+    /// syncs every line it writes (D2).
+    pub fn syncWritten(session: *Session) AppendError!void {
+        const io = session.env.s.io;
+        const seq = blk: {
+            session.mutex.lockUncancelable(io);
+            defer session.mutex.unlock(io);
+            switch (session.phase) {
+                .live => break :blk session.state.last_seq,
+                .held => return,
+                .closed => return error.SessionClosed,
+                .failed => return session.fault orelse error.Io,
+            }
+        };
+        try session.syncThrough(seq);
     }
 
     /// Returns once every line through `seq` is synced. Runs outside
@@ -1503,7 +1508,8 @@ fn needsSync(bodies: []const schema.Body) bool {
             .permissions, .usage, .moved_files => return true,
             .prefs, .title, .workspace, .language, .client_prompt, .tool_identities, .compaction_records, .v1_source => {},
         },
-        // Accepted input records stay unsynced on the input path; a process crash keeps written bytes.
+        // Accepted input records stay unsynced on the input path; a process crash keeps written bytes,
+        // and the turn syncs them before its request leaves (`syncWritten`).
         .input_accepted, .input_delivered, .input_withdrawn => {},
         else => {},
     };
@@ -1568,14 +1574,6 @@ const ResumeOptions = struct {
 pub fn openResume(env: *const Env, options: ResumeOptions) OpenError!*Session {
     var parts = try openParts(env, options);
     const upgrade = parts.loaded.upgrade;
-    // A raised session stays raised (`schema.first_version`): from its tail,
-    // and from its newest compacted line, whose checkpoint an older fx's
-    // lines after it, as on that fx's fork, do not change
-    // (`tests/tla/compaction/OpenTurnParts.tla` `RaiseKept`).
-    const compacted_version = if (parts.loaded.state.compaction_offset) |offset| parts.log.versionAt(offset) catch |err| {
-        parts.deinit(env);
-        return storage.ioFault(err);
-    } else schema.first_version;
     const session = env.gpa.create(Session) catch {
         parts.deinit(env);
         return error.OutOfMemory;
@@ -1586,7 +1584,6 @@ pub fn openResume(env: *const Env, options: ResumeOptions) OpenError!*Session {
         .identity = parts.loaded.identity,
         .state = parts.loaded.state,
         .phase = .{ .live = .{ .dir = parts.dir, .log = parts.log, .lock = parts.lock } },
-        .write_version = @max(parts.log.tail_version, compacted_version),
         .snapshot_base = parts.loaded.snapshot_end,
         .created_ms = parts.loaded.created_ms,
         .updated_ms = parts.loaded.updated_ms,
@@ -2969,9 +2966,11 @@ fn findForkPoint(env: *const Env, source: []const u8, src: storage.File, end: u6
 
 /// Pass 2 of a fork: appends the source's lines 2..S to the batch and folds
 /// each at its offset in the fork. Lines are copied byte for byte, so their
-/// crc holds, except snapshots: a snapshot records byte offsets, and the
-/// fork's line 1 has a different length, so each snapshot is encoded again
-/// from the fork's own fold at that point, with the same seq and time.
+/// crc holds, with two exceptions. A line of a version fx no longer writes
+/// is framed again with the version it writes. A snapshot records byte
+/// offsets, and the fork's line 1 has a different length, so each snapshot
+/// is encoded again from the fork's own fold at that point, with the same
+/// seq and time.
 /// Any `input_accepted` pending at S is withdrawn right after S so the fork
 /// does not inherit the source's queued prompts.
 fn copyFolded(
@@ -2995,14 +2994,22 @@ fn copyFolded(
         _ = arena.reset(.retain_capacity);
         const source_line = copied[at .. nl + 1];
         const source_header = log_mod.checkLine(source_line) catch |io_err| return storage.ioFault(io_err);
-        // The fork keeps the version of every line it copies.
-        session.write_version = @max(session.write_version, source_header.v);
         const start = session.batch.items.len;
         if (source_header.kind == .snapshot) {
             encoded.clearRetainingCapacity();
             try session.frameMarked(source_header.seq, source_header.ts_ms, try session.snapshotBody(&encoded));
         } else {
-            try session.batch.appendSlice(gpa, source_line);
+            if (source_header.v == schema.first_version) {
+                try session.batch.appendSlice(gpa, source_line);
+            } else {
+                // A line of a version fx no longer writes is copied with the
+                // first one, which it means the same in (`schema.version`),
+                // so an older fx reads the fork.
+                log_mod.appendWithVersion(gpa, &session.batch, source_line, schema.first_version) catch |err| return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    error.TooLarge, error.BadLine => error.Io,
+                };
+            }
             try session.bounds.append(gpa, session.batch.items.len);
         }
         const line = session.batch.items[start..];
@@ -3559,73 +3566,98 @@ const session_tests = struct {
         return versions.toOwnedSlice(gpa);
     }
 
-    test "a raised format version holds for every later line, through a resume and a fork (R3.5)" {
+    /// Rewrites lines `from` and later of session `id`'s log with format
+    /// version 2, as development builds wrote them after a compaction that
+    /// kept a turn in progress in part records.
+    fn raiseLines(t: *TestEnv, id: []const u8, from: usize) !void {
+        const path = try gpa.print("{s}/log.jsonl", .{id});
+        defer gpa.free(path);
+        const bytes = try t.tmp.dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
+        defer gpa.free(bytes);
+        var raised: std.ArrayList(u8) = .empty;
+        defer raised.deinit(gpa);
+        var at: usize = 0;
+        var number: usize = 1;
+        while (std.mem.findScalarPos(u8, bytes, at, '\n')) |nl| : ({
+            at = nl + 1;
+            number += 1;
+        }) {
+            const line = bytes[at .. nl + 1];
+            if (number < from) try raised.appendSlice(gpa, line) else try log_mod.appendWithVersion(gpa, &raised, line, 2);
+        }
+        try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = raised.items });
+    }
+
+    /// A closed root session whose log has a compaction inside a turn, and
+    /// version 2 from that line on.
+    fn raisedRootId(t: *TestEnv) ![]u8 {
+        const s = try newRoot(t);
+        _ = try s.append(&.{ .turn_started, item });
+        _ = try s.append(&.{ .{ .compacted = "{}" }, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        errdefer gpa.free(id);
+        try closeAndDestroy(s);
+        try raiseLines(t, id, 4);
+        const versions = try lineVersions(t, id);
+        defer gpa.free(versions);
+        try testing.expectEqual(@as(u32, 2), versions[versions.len - 1]);
+        return id;
+    }
+
+    test "a session whose last lines have version 2 resumes, and every line written after them has the first version (R3.5)" {
         var t: TestEnv = undefined;
         t.init(.{});
         defer t.deinit();
-        const s = try newRoot(&t);
-        _ = try s.append(&.{ .turn_started, item });
-        s.raiseVersion(schema.open_turn_version);
-        _ = try s.append(&.{item});
-        const id = try gpa.dupe(u8, s.id());
+        const id = try raisedRootId(&t);
         defer gpa.free(id);
-        crash(&t, s);
-        // The resume's repair and every later line keep the raised version.
+        const before = try lineVersions(&t, id);
+        defer gpa.free(before);
         const r = try resumeRoot(&t, id);
         _ = try r.append(&.{ .turn_started, item, .turn_committed });
-        try closeAndDestroy(r);
+        crash(&t, r);
+        // The resume's repair, the turn, and a later resume's lines all have
+        // the first version, so the last lines an older fx checks do too.
+        const again = try resumeRoot(&t, id);
+        _ = try again.append(&.{ .turn_started, item, .turn_committed });
+        try closeAndDestroy(again);
         const versions = try lineVersions(&t, id);
         defer gpa.free(versions);
-        // Line 1, the turn's start and its first item came before the raise.
-        try testing.expect(versions.len > 6);
-        for (versions[0..3]) |v| try testing.expectEqual(schema.first_version, v);
-        for (versions[3..]) |v| try testing.expectEqual(schema.open_turn_version, v);
-        // A fork that copies a raised line writes its own lines raised too.
+        try testing.expect(versions.len >= before.len + 6);
+        try testing.expectEqualSlices(u32, before, versions[0..before.len]);
+        for (versions[before.len..]) |v| try testing.expectEqual(schema.first_version, v);
+        // The raised lines in the middle still read.
+        _ = try verifySession(&t.env, id, .{});
+        const read = try t.kinds(id);
+        defer gpa.free(read);
+        try testing.expectEqual(versions.len, read.len);
+        try testing.expectEqual(schema.Kind.compacted, read[3]);
+    }
+
+    test "a fork of a session with lines of version 2 writes every line with the first version (R3.5)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const id = try raisedRootId(&t);
+        defer gpa.free(id);
         const f = try session_mod.openFork(&t.env, .{ .source = id, .at = .last_good, .workspace = "/w", .host = .app });
-        _ = try f.append(&.{ .turn_started, item, .turn_committed });
         const fork_id = try gpa.dupe(u8, f.id());
         defer gpa.free(fork_id);
         try closeAndDestroy(f);
         const forked = try lineVersions(&t, fork_id);
         defer gpa.free(forked);
-        for (forked[forked.len - 4 ..]) |v| try testing.expectEqual(schema.open_turn_version, v);
+        for (forked) |v| try testing.expectEqual(schema.first_version, v);
+        const fork_kinds = try t.kinds(fork_id);
+        defer gpa.free(fork_kinds);
+        try testing.expect(std.mem.findScalar(schema.Kind, fork_kinds, .compacted) != null);
+        _ = try verifySession(&t.env, fork_id, .{});
     }
 
-    test "a resume of a log whose raised compacted line an older fx's lines follow writes raised again (R3.5)" {
+    test "every line of a session has the first version, through a resume" {
         var t: TestEnv = undefined;
         t.init(.{});
         defer t.deinit();
         const s = try newRoot(&t);
-        _ = try s.append(&.{ .turn_started, item });
-        s.raiseVersion(schema.open_turn_version);
-        _ = try s.append(&.{ .{ .compacted = "{}" }, item });
-        const id = try gpa.dupe(u8, s.id());
-        defer gpa.free(id);
-        try closeAndDestroy(s);
-        // An older fx writes its own lines with the first version, as on its
-        // fork of the session, until none of the last lines is raised.
-        const older = try resumeRoot(&t, id);
-        older.write_version = schema.first_version;
-        _ = try older.append(&.{ .turn_started, item, .turn_committed });
-        try closeAndDestroy(older);
-        const before = try lineVersions(&t, id);
-        defer gpa.free(before);
-        for (before[before.len - 3 ..]) |v| try testing.expectEqual(schema.first_version, v);
-        // A newer fx takes the raise from the newest compacted line.
-        const r = try resumeRoot(&t, id);
-        _ = try r.append(&.{ .turn_started, item, .turn_committed });
-        try closeAndDestroy(r);
-        const versions = try lineVersions(&t, id);
-        defer gpa.free(versions);
-        for (versions[before.len..]) |v| try testing.expectEqual(schema.open_turn_version, v);
-    }
-
-    test "a session that never raises its format version keeps the first one" {
-        var t: TestEnv = undefined;
-        t.init(.{});
-        defer t.deinit();
-        const s = try newRoot(&t);
-        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        _ = try s.append(&.{ .turn_started, item, .{ .compacted = "{}" }, item, .turn_committed });
         const id = try gpa.dupe(u8, s.id());
         defer gpa.free(id);
         try closeAndDestroy(s);
@@ -7109,6 +7141,30 @@ const session_tests = struct {
             try testing.expect(entry.kind != null);
             try testing.expect(entry.body != null);
         }
+    }
+
+    test "syncWritten makes every line written so far durable, and a held session has nothing to sync" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{.{ .input_accepted = .{ .id = 1, .text = "held" } }});
+        try s.syncWritten();
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        // A prompt and its turn's start: written, not synced, until the
+        // request that carries them is about to leave.
+        _ = try s.append(&.{.{ .input_accepted = .{ .id = 2, .text = "next prompt" } }});
+        const started = try s.append(&.{ .turn_started, item });
+        s.sync_mutex.lockUncancelable(io);
+        const before = s.synced_seq;
+        s.sync_mutex.unlock(io);
+        try testing.expect(before < started);
+        try s.syncWritten();
+        s.sync_mutex.lockUncancelable(io);
+        const after = s.synced_seq;
+        s.sync_mutex.unlock(io);
+        try testing.expect(after >= started);
+        try closeAndDestroy(s);
     }
 
     test "input records are held before turn 1, published on turn 1, and do not sync" {

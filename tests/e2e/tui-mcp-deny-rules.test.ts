@@ -132,6 +132,43 @@ test.skipIf(!tmuxAvailable())("in the TUI a mode change takes effect at the next
   expect(got.run_3).toContain(SMALL_RESULT);
 }, 240_000);
 
+/** The first model request's prompt, as JSON text, so a menu line is matched with its `\n`. */
+function firstPromptJson(): string {
+  return JSON.stringify((JSON.parse(gateway!.requests[0]!.body) as { prompt: unknown }).prompt);
+}
+
+/** Waits until /mcp shows the fixture's list held, then closes it, so the next prompt's menu can name the tool. */
+async function waitForFixtureList(): Promise<void> {
+  await tui!.sendText("/mcp");
+  await tui!.waitForText("ready · 1 tool", STEP);
+  await tui!.sendKeys("Escape");
+  // Typed before the menu closes, the prompt's first key would follow Escape
+  // as Alt plus that key.
+  await tui!.waitForPane((pane) => !pane.includes("esc close"), STEP);
+  await tui!.waitForStableComposer(STEP);
+}
+
+// A server shown by name alone tells the model nothing of what it is for
+// (tests/evals/mcp-routing.test.ts), so the menu names the tools of a list fx
+// already holds, never waiting for one (src/core/mcp_host/model.zig menuTools).
+test.skipIf(!tmuxAvailable())("in the TUI the first menu names the tools of a server whose list fx holds", async () => {
+  await launch("auto", {}, [fakeGatewayFinalText("MENU_TOOLS_DONE")]);
+  await waitForFixtureList();
+  await tui!.sendText("Say hi.");
+  await tui!.waitForText("MENU_TOOLS_DONE", 45_000);
+  expect(firstPromptJson()).toContain("- fixture (1 tool): echo\\n");
+}, 120_000);
+
+test.skipIf(!tmuxAvailable())("in the TUI the menu leaves out a tool a deny rule hides, and names its server alone", async () => {
+  await launch("auto", { permission: { [SMALL_TOOL]: "deny" } }, [fakeGatewayFinalText("MENU_DENY_DONE")]);
+  await waitForFixtureList();
+  await tui!.sendText("Say hi.");
+  await tui!.waitForText("MENU_DENY_DONE", 45_000);
+  const prompt = firstPromptJson();
+  expect(prompt).toContain("- fixture\\n");
+  expect(prompt).not.toContain("- fixture (1 tool)");
+}, 120_000);
+
 // A rule saved for the session cannot name an MCP tool: /permissions remember
 // refuses it, so no saved rule reaches an MCP path, and full access runs the
 // tool as it does without one.

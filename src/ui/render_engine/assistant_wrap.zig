@@ -254,6 +254,27 @@ fn wrapAssistantTextWithBaseGutter(
     last_line: LastLine,
     row_limit: ?usize,
 ) ![]u8 {
+    return wrapAssistantTextFromRow(alloc, text, requested_cols, base_gutter, too_wide, literal, checkpoint, finalized_prefix_bytes, source_map, last_line, row_limit, false);
+}
+
+/// `wrapAssistantTextWithBaseGutter`, where `first_row_has_word` says that
+/// the first row goes on from a row of the same line with a word on it, as
+/// one that the zero-width bound starts does, so a space on it is a break
+/// from its start.
+fn wrapAssistantTextFromRow(
+    alloc: Allocator,
+    text: []const u8,
+    requested_cols: u16,
+    base_gutter: u16,
+    too_wide: TooWide,
+    literal: Literal,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    finalized_prefix_bytes: ?*usize,
+    source_map: ?*RetentionSourceMap,
+    last_line: LastLine,
+    row_limit: ?usize,
+    first_row_has_word: bool,
+) ![]u8 {
     const cols = @min(requested_cols, max_wrap_cols);
     const literal_command = literal != .prose;
     // Held words are cut from the output, which a source map does not follow.
@@ -305,7 +326,7 @@ fn wrapAssistantTextWithBaseGutter(
     var word_breaks: WordBreaks = .{};
     var row_tabs: RowTabs = .{};
     defer row_tabs.deinit(alloc);
-    var has_word_on_row = false;
+    var has_word_on_row = first_row_has_word;
     var row_has_content = false;
     var zero_width_run_bytes: usize = 0;
     // The escapes among the dropped blanks still go out.
@@ -981,10 +1002,24 @@ pub fn wrapLiteralToolOutputInterruptible(
     cols: u16,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) ![]u8 {
+    return wrapLiteralToolOutputFromRowInterruptible(alloc, text, cols, checkpoint, false);
+}
+
+/// `wrapLiteralToolOutputInterruptible` for the last rows of a longer line,
+/// as a paged command record hands them on: `first_row_has_word` says that
+/// the first of them goes on from a row with the line's word on it, as one
+/// that the zero-width bound starts does (FXC-4327).
+pub fn wrapLiteralToolOutputFromRowInterruptible(
+    alloc: Allocator,
+    text: []const u8,
+    cols: u16,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    first_row_has_word: bool,
+) ![]u8 {
     if (cols == 0) return alloc.alloc(u8, 0);
     // A screen too narrow for the indent and some text drops it.
     const gutter: u16 = if (cols > full_detail_indent + 1) full_detail_indent else 0;
-    return wrapAssistantTextWithBaseGutter(
+    return wrapAssistantTextFromRow(
         alloc,
         text,
         cols,
@@ -996,6 +1031,7 @@ pub fn wrapLiteralToolOutputInterruptible(
         null,
         .closed,
         null,
+        first_row_has_word,
     );
 }
 
@@ -2331,25 +2367,27 @@ fn markerOpenEnd(text: []const u8, start: usize, themed: []const u8) ?MarkerOpen
 
 /// The end of `close`, the close of a marker's open (`markerOpenEnd`), at
 /// `start`. The pacer's restores can come before it and, since a theme's
-/// close can be several SGRs, between them (FXC-4335). An unread restore
-/// runs on into the close (`MarkerRestores.skip`), which is then the run's
-/// last close (`pacerMarkerCloseStart`).
+/// close can be several SGRs, between them (FXC-4335). An unread restore,
+/// as after a log that passed its limit, runs on into the rest of the
+/// close (`MarkerRestores.skip`), which is then the run's last match
+/// (`pacerMarkerCloseStart`), also between two SGRs of the close
+/// (FXC-4358).
 fn markerCloseEnd(restores: *MarkerRestores, start: usize, close: []const u8) ?usize {
     const text = restores.text;
-    var i = restores.skipExact(start);
-    if (std.mem.startsWith(u8, text[i..], MarkerRestores.reset)) {
-        i = pacerMarkerCloseStart(text, i, close);
-        return if (std.mem.startsWith(u8, text[i..], close)) i + close.len else null;
-    }
+    var i = start;
     var rest = close;
-    while (sgrEnd(rest, 0)) |escape_len| {
+    while (true) {
+        i = restores.skipExact(i);
+        if (std.mem.startsWith(u8, text[i..], MarkerRestores.reset)) {
+            i = pacerMarkerCloseStart(text, i, rest);
+            return if (std.mem.startsWith(u8, text[i..], rest)) i + rest.len else null;
+        }
+        const escape_len = sgrEnd(rest, 0) orelse return null;
         if (!std.mem.startsWith(u8, text[i..], rest[0..escape_len])) return null;
         i += escape_len;
         rest = rest[escape_len..];
         if (rest.len == 0) return i;
-        i = restores.skipExact(i);
     }
-    return null;
 }
 
 /// Reads the pacer's restores in the markers at a line's start. A tick
