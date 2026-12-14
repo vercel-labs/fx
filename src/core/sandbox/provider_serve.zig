@@ -96,7 +96,8 @@ pub fn executeServe(
             if (line.len == 0) continue;
             var arena_state = std.heap.ArenaAllocator.init(alloc);
             defer arena_state.deinit();
-            try handleRequestFrame(arena_state.allocator(), &state, line, stdin_fd, stdout_fd, &read_buf);
+            const keep_running = try handleRequestFrame(arena_state.allocator(), &state, line, stdin_fd, stdout_fd, &read_buf);
+            if (!keep_running) return 0;
         }
         if (read_buf.items.len > wire.max_frame_bytes) {
             var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -117,6 +118,27 @@ fn shiftBuf(buf: *std.ArrayList(u8), consumed: usize) void {
     buf.items.len = rest;
 }
 
+fn valueContainsNul(val: std.json.Value) bool {
+    return switch (val) {
+        .string => |s| std.mem.findScalar(u8, s, 0) != null,
+        .array => |arr| blk: {
+            for (arr.items) |item| {
+                if (valueContainsNul(item)) break :blk true;
+            }
+            break :blk false;
+        },
+        .object => |obj| blk: {
+            var it = obj.iterator();
+            while (it.next()) |e| {
+                if (std.mem.findScalar(u8, e.key_ptr.*, 0) != null) break :blk true;
+                if (valueContainsNul(e.value_ptr.*)) break :blk true;
+            }
+            break :blk false;
+        },
+        else => false,
+    };
+}
+
 fn handleRequestFrame(
     arena: Allocator,
     state: *ServerState,
@@ -124,23 +146,27 @@ fn handleRequestFrame(
     stdin_fd: std.posix.fd_t,
     stdout_fd: std.posix.fd_t,
     read_buf: *std.ArrayList(u8),
-) Allocator.Error!void {
+) Allocator.Error!bool {
     const req = wire.parseRequestFrame(arena, line) catch |err| {
         const code: i64 = if (err == error.InvalidJson) wire.ErrorCode.parse_error else wire.ErrorCode.invalid_request;
         try sendError(arena, stdout_fd, null, code, wire.parseErrorText(err));
-        return;
+        return true;
     };
+    if (valueContainsNul(req.params)) {
+        try sendError(arena, stdout_fd, req.id, wire.ErrorCode.invalid_params, "parameter contains NUL byte");
+        return true;
+    }
     if (std.mem.eql(u8, req.method, "sandbox/exec")) {
         if (!state.initialized) {
             try sendError(arena, stdout_fd, req.id, wire.ErrorCode.invalid_request, "initialize must be called first");
-            return;
+            return true;
         }
-        try handleExecStreaming(arena, state, req, stdin_fd, stdout_fd, read_buf);
-        return;
+        return handleExecStreaming(arena, state, req, stdin_fd, stdout_fd, read_buf);
     }
     var out: std.Io.Writer.Allocating = .init(arena);
     dispatchUnary(arena, state, req, &out.writer) catch return error.OutOfMemory;
     _ = writeAllFd(stdout_fd, out.written());
+    return true;
 }
 
 fn dispatchUnary(arena: Allocator, state: *ServerState, req: wire.IncomingRequest, w: *std.Io.Writer) WriteErr!void {
@@ -521,11 +547,20 @@ noinline fn handleExecStreaming(
     stdin_fd: std.posix.fd_t,
     stdout_fd: std.posix.fd_t,
     read_buf: *std.ArrayList(u8),
-) Allocator.Error!void {
-    const box = getReqString(req.params, "sandbox") orelse return sendError(arena, stdout_fd, req.id, wire.ErrorCode.invalid_params, "missing sandbox");
+) Allocator.Error!bool {
+    const box = getReqString(req.params, "sandbox") orelse {
+        try sendError(arena, stdout_fd, req.id, wire.ErrorCode.invalid_params, "missing sandbox");
+        return true;
+    };
     const raw_argv = try getStringArray(arena, req.params, "argv");
-    if (raw_argv.len == 0) return sendError(arena, stdout_fd, req.id, wire.ErrorCode.invalid_params, "empty argv");
-    const exec_id = req.id orelse return sendError(arena, stdout_fd, null, wire.ErrorCode.invalid_request, "sandbox/exec requires an id");
+    if (raw_argv.len == 0) {
+        try sendError(arena, stdout_fd, req.id, wire.ErrorCode.invalid_params, "empty argv");
+        return true;
+    }
+    const exec_id = req.id orelse {
+        try sendError(arena, stdout_fd, null, wire.ErrorCode.invalid_request, "sandbox/exec requires an id");
+        return true;
+    };
     const timeout_ms = getOptI64(req.params, "timeoutMs");
     const env_pairs = try getEnvPairs(arena, req.params);
 
@@ -557,7 +592,7 @@ noinline fn handleExecStreaming(
         var out: std.Io.Writer.Allocating = .init(arena);
         writeSpawnErr(&out.writer, req.id, err) catch return error.OutOfMemory;
         _ = writeAllFd(stdout_fd, out.written());
-        return;
+        return true;
     };
     for (env_pairs) |p| {
         if (resolve_mod.isValidEnvName(p.key)) try prepared.environ_map.put(p.key, p.value);
@@ -576,7 +611,7 @@ noinline fn handleExecStreaming(
         var out: std.Io.Writer.Allocating = .init(arena);
         writeSpawnErr(&out.writer, req.id, err) catch return error.OutOfMemory;
         _ = writeAllFd(stdout_fd, out.written());
-        return;
+        return true;
     };
     defer process_group.release(spawned.slot);
     var child = spawned.child;
@@ -596,11 +631,21 @@ noinline fn handleExecStreaming(
     var stderr_tail: std.ArrayList(u8) = .empty;
     var saw_marker = false;
     var timed_out = false;
+    var stdin_eof_abort = false;
+    var frame_too_large = false;
     var active = ActiveExec{ .exec_id = exec_id, .sandbox = box, .kind = exec_kind, .child = &child };
     const start_ms = io_mod.milliTimestamp();
     var buf: [32 * 1024]u8 = undefined;
 
+    if (std.mem.findScalar(u8, read_buf.items, '\n') != null) {
+        try drainConcurrentStdin(arena, state, &active, stdout_fd, read_buf);
+    }
+
     while (out_open or err_open) {
+        if (active.killed_by_rpc) {
+            killLocalGroup(&child, std.posix.SIG.KILL);
+            break;
+        }
         if (timeout_ms) |lim| {
             if (io_mod.milliTimestamp() - start_ms >= lim) {
                 timed_out = true;
@@ -608,11 +653,6 @@ noinline fn handleExecStreaming(
                 killLocalGroup(&child, std.posix.SIG.KILL);
                 break;
             }
-        }
-        try drainConcurrentStdin(arena, state, &active, stdout_fd, read_buf);
-        if (active.killed_by_rpc) {
-            killLocalGroup(&child, std.posix.SIG.KILL);
-            break;
         }
 
         var pfds: [3]std.posix.pollfd = undefined;
@@ -643,11 +683,26 @@ noinline fn handleExecStreaming(
         if (idx_in) |ii| if (pfds[ii].revents != 0) {
             const n = readFd(stdin_fd, &buf);
             if (n <= 0) {
+                // Client closed stdin while exec was running: stop the remote process group (R2.4, R3.9).
                 stdin_open = false;
+                stdin_eof_abort = true;
+                _ = killActiveRemote(arena, state, &active);
+                killLocalGroup(&child, std.posix.SIG.KILL);
+                break;
             } else {
-                try read_buf.appendSlice(state.gpa, buf[0..@intCast(n)]);
-                try drainConcurrentStdin(arena, state, &active, stdout_fd, read_buf);
-                if (active.killed_by_rpc) {
+                const chunk_slice = buf[0..@intCast(n)];
+                try read_buf.appendSlice(state.gpa, chunk_slice);
+                if (std.mem.findScalar(u8, chunk_slice, '\n') != null) {
+                    try drainConcurrentStdin(arena, state, &active, stdout_fd, read_buf);
+                    if (active.killed_by_rpc) {
+                        killLocalGroup(&child, std.posix.SIG.KILL);
+                        break;
+                    }
+                }
+                if (read_buf.items.len > wire.max_frame_bytes) {
+                    // Enforce 1 MiB frame cap while exec is in flight (R3.7).
+                    frame_too_large = true;
+                    _ = killActiveRemote(arena, state, &active);
                     killLocalGroup(&child, std.posix.SIG.KILL);
                     break;
                 }
@@ -695,7 +750,15 @@ noinline fn handleExecStreaming(
     const term = child.wait(zio) catch std.process.Child.Term{ .exited = 1 };
     reaped = true;
 
-    if (timed_out) return sendError(arena, stdout_fd, req.id, wire.ErrorCode.exec_failed, "sandbox/exec timed out");
+    if (frame_too_large) {
+        try sendError(arena, stdout_fd, null, wire.ErrorCode.invalid_request, "frame too large");
+        return false;
+    }
+    if (stdin_eof_abort) return false;
+    if (timed_out) {
+        try sendError(arena, stdout_fd, req.id, wire.ErrorCode.exec_failed, "sandbox/exec timed out");
+        return true;
+    }
     const exit_code: i64 = switch (term) {
         .exited => |c| @intCast(c),
         .signal => |s| 128 + @as(i64, @intCast(@backingInt(s))),
@@ -703,8 +766,14 @@ noinline fn handleExecStreaming(
     };
     if (exit_code != 0 and !saw_marker) {
         switch (markers.classifyCliError(stderr_tail.items)) {
-            .not_found_or_stopped => return sendError(arena, stdout_fd, req.id, wire.ErrorCode.sandbox_not_found, firstNonEmptyLine(stderr_tail.items) orelse "sandbox not found or stopped"),
-            .unauthorized => return sendError(arena, stdout_fd, req.id, wire.ErrorCode.unauthorized, firstNonEmptyLine(stderr_tail.items) orelse "not signed in to Vercel"),
+            .not_found_or_stopped => {
+                try sendError(arena, stdout_fd, req.id, wire.ErrorCode.sandbox_not_found, firstNonEmptyLine(stderr_tail.items) orelse "sandbox not found or stopped");
+                return true;
+            },
+            .unauthorized => {
+                try sendError(arena, stdout_fd, req.id, wire.ErrorCode.unauthorized, firstNonEmptyLine(stderr_tail.items) orelse "not signed in to Vercel");
+                return true;
+            },
             else => {},
         }
     }
@@ -715,6 +784,7 @@ noinline fn handleExecStreaming(
     wire.writeI64(&out.writer, exit_code) catch return error.OutOfMemory;
     out.writer.writeAll("}}\n") catch return error.OutOfMemory;
     _ = writeAllFd(stdout_fd, out.written());
+    return true;
 }
 
 fn killLocalGroup(child: *const std.process.Child, sig: std.posix.SIG) void {
@@ -741,6 +811,10 @@ noinline fn drainConcurrentStdin(
             try sendError(arena, stdout_fd, null, code, wire.parseErrorText(err));
             continue;
         };
+        if (valueContainsNul(sub.params)) {
+            try sendError(arena, stdout_fd, sub.id, wire.ErrorCode.invalid_params, "parameter contains NUL byte");
+            continue;
+        }
         if (std.mem.eql(u8, sub.method, "sandbox/kill")) {
             const killed = killActiveRemote(arena, state, active);
             active.killed_by_rpc = true;
@@ -774,7 +848,7 @@ noinline fn killActiveRemote(arena: Allocator, state: *ServerState, active: *con
         .raw => |r| &.{
             "sh",
             "-c",
-            "d=\"${FX_SANDBOX_RUNS_DIR:-/tmp}\"; f=\"$d/$1\"; if [ -f \"$f\" ]; then p=$(cat \"$f\" 2>/dev/null || true); if [ -n \"$p\" ]; then kill -TERM -- -\"$p\" 2>/dev/null || kill -TERM \"$p\" 2>/dev/null || true; sleep 0.2; kill -KILL -- -\"$p\" 2>/dev/null || kill -KILL \"$p\" 2>/dev/null || true; fi; rm -f \"$f\"; fi",
+            "d=\"${FX_SANDBOX_RUNS_DIR:-/tmp}\"; f=\"$d/$1\"; if [ -f \"$f\" ]; then p=$(cat \"$f\" 2>/dev/null || true); if [ -n \"$p\" ] && [ \"$p\" -gt 1 ] 2>/dev/null; then kill -TERM \"-$p\" 2>/dev/null || kill -TERM \"$p\" 2>/dev/null || true; sleep 0.2; kill -KILL \"-$p\" 2>/dev/null || kill -KILL \"$p\" 2>/dev/null || true; fi; rm -f \"$f\"; fi",
             "_",
             r.pgid_name,
         },

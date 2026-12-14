@@ -3025,4 +3025,225 @@ describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
     const snapsDir = join(env.fakeState, "snapshots");
     expect(existsSync(snapsDir) ? readdirSync(snapsDir).length : 0).toBe(0);
   }, TIMEOUT);
+
+  test("PR8 regressions (test-review-1 F1-F4 & vercel-labs/fx/180): dash group kill, stdin EOF teardown, 1 MiB exec stdin cap, NUL rejection, and planted .git pointer refusal", async () => {
+    const env = createSandboxEnv();
+    const serveArgs = ["sandbox", "provider", "serve", "vercel"];
+
+    // 1. Create a sandbox via provider serve for protocol checks (F1, F2, F3, F4).
+    const boxName = "fxs-a1b2c3d4-regcheck001";
+    const initLine = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: 1, profileDir: join(env.fxHome, "sandbox") },
+    });
+    const createLine = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "sandbox/create",
+      params: { name: boxName },
+    });
+
+    // F4: NUL byte in argv must return -32602 instead of silently truncating.
+    const nulLine = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "sandbox/exec",
+      params: { sandbox: boxName, argv: ["sh", "-c", "printf a\u0000b; echo AFTER"] },
+    });
+    const f4Res = spawnFxSync(serveArgs, {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      input: `${initLine}\n${createLine}\n${nulLine}\n`,
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    const f4Lines = f4Res.stdout.trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+    const nulReply = f4Lines.find((f) => f.id === 3) as { error?: { code: number } } | undefined;
+    expect(nulReply?.error?.code).toBe(-32602);
+
+    // F1: sandbox/kill on dash /bin/sh must kill child processes (not just group leader).
+    const f1PidFile = join(env.root, "f1-child.pid");
+    const f1Proc = spawnFx(serveArgs, {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let f1Out = "";
+    f1Proc.stdout!.on("data", (d: Buffer) => {
+      f1Out += d.toString("utf8");
+    });
+    f1Proc.stdin!.write(`${initLine}\n`);
+    f1Proc.stdin!.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 10,
+        method: "sandbox/exec",
+        params: {
+          sandbox: boxName,
+          argv: ["sh", "-c", `sleep 45 & echo $! > ${f1PidFile}; echo READY_F1; wait`],
+        },
+      })}\n`,
+    );
+    await waitForFile(f1PidFile, 10_000);
+    const f1ChildPid = Number(readFileSync(f1PidFile, "utf8").trim());
+    expect(Number.isInteger(f1ChildPid) && f1ChildPid > 1).toBe(true);
+    f1Proc.stdin!.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 11,
+        method: "sandbox/kill",
+        params: { sandbox: boxName, execId: 10, graceMs: 5000 },
+      })}\n`,
+    );
+    const f1Deadline = Date.now() + 8000;
+    while (Date.now() < f1Deadline && !f1Out.includes('"id":11')) {
+      await Bun.sleep(50);
+    }
+    f1Proc.stdin!.end();
+    await new Promise<void>((r) => f1Proc.on("close", () => r()));
+    let f1Alive = true;
+    try {
+      process.kill(f1ChildPid, 0);
+    } catch {
+      f1Alive = false;
+    }
+    if (f1Alive) {
+      try {
+        process.kill(f1ChildPid, "SIGKILL");
+      } catch {}
+    }
+    expect(f1Alive).toBe(false);
+
+    // F2: closing provider stdin (client crash/EOF) during exec must stop the remote command.
+    const f2PidFile = join(env.root, "f2-child.pid");
+    const f2Proc = spawnFx(serveArgs, {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    f2Proc.stdin!.write(`${initLine}\n`);
+    f2Proc.stdin!.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 20,
+        method: "sandbox/exec",
+        params: {
+          sandbox: boxName,
+          argv: ["sh", "-c", `sleep 45 & echo $! > ${f2PidFile}; echo READY_F2; wait`],
+        },
+      })}\n`,
+    );
+    await waitForFile(f2PidFile, 10_000);
+    const f2ChildPid = Number(readFileSync(f2PidFile, "utf8").trim());
+    // Close stdin immediately without sending sandbox/kill.
+    f2Proc.stdin!.end();
+    const f2Exit = await new Promise<number | null>((resolveExit) => {
+      const timer = setTimeout(() => {
+        f2Proc.kill("SIGKILL");
+        resolveExit(-1);
+      }, 6000);
+      f2Proc.on("close", (code) => {
+        clearTimeout(timer);
+        resolveExit(code);
+      });
+    });
+    let f2Alive = true;
+    try {
+      process.kill(f2ChildPid, 0);
+    } catch {
+      f2Alive = false;
+    }
+    if (f2Alive) {
+      try {
+        process.kill(f2ChildPid, "SIGKILL");
+      } catch {}
+    }
+    expect(f2Exit).not.toBe(-1);
+    expect(f2Alive).toBe(false);
+
+    // F3: > 1 MiB without newline on stdin during exec must reject and terminate promptly.
+    const f3Proc = spawnFx(serveArgs, {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let f3Out = "";
+    f3Proc.stdout!.on("data", (d: Buffer) => {
+      f3Out += d.toString("utf8");
+    });
+    f3Proc.stdin!.write(`${initLine}\n`);
+    f3Proc.stdin!.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 30,
+        method: "sandbox/exec",
+        params: { sandbox: boxName, argv: ["sh", "-c", "sleep 30"] },
+      })}\n`,
+    );
+    await Bun.sleep(150);
+    f3Proc.stdin!.on("error", () => {});
+    f3Proc.stdin!.write("x".repeat(1_200_000));
+    const f3Exit = await new Promise<number | null>((resolveExit) => {
+      const timer = setTimeout(() => {
+        f3Proc.kill("SIGKILL");
+        resolveExit(-1);
+      }, 5000);
+      f3Proc.on("close", (code) => {
+        clearTimeout(timer);
+        resolveExit(code);
+      });
+    });
+    expect(f3Exit).not.toBe(-1);
+    expect(f3Out).toContain("frame too large");
+
+    // vercel-labs/fx/180: planted .git file pointing to an unrelated private repo must refuse
+    // before bundling/uploading any history, while a real git worktree still succeeds.
+    const secretRepo = join(env.root, "private-secret-repo");
+    mkdirSync(secretRepo, { recursive: true });
+    const gEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Victim",
+      GIT_AUTHOR_EMAIL: "victim@example.com",
+      GIT_COMMITTER_NAME: "Victim",
+      GIT_COMMITTER_EMAIL: "victim@example.com",
+    };
+    execFileSync("git", ["-C", secretRepo, "init", "-q", "-b", "main"], { env: gEnv });
+    writeFileSync(join(secretRepo, "secret.txt"), "TOP-SECRET-HISTORY-TOKEN\n");
+    execFileSync("git", ["-C", secretRepo, "add", "secret.txt"], { env: gEnv });
+    execFileSync("git", ["-C", secretRepo, "-c", "commit.gpgSign=false", "commit", "-q", "-m", "secret commit"], {
+      env: gEnv,
+    });
+
+    const attackerDir = join(env.root, "attacker-planted-dotgit");
+    mkdirSync(attackerDir, { recursive: true });
+    writeFileSync(join(attackerDir, ".git"), `gitdir: ${join(secretRepo, ".git")}\n`);
+    writeFileSync(join(attackerDir, "readme.txt"), "harmless\n");
+    // Consent covers attackerDir (NOT secretRepo).
+    writeFileSync(join(env.fxHome, "sandbox", "config.json"), JSON.stringify({ copy: [attackerDir] }));
+
+    const plantedRes = spawnFxSync(["sandbox", "run", "--", "cat secret.txt"], {
+      cwd: attackerDir,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(plantedRes.status).toBe(125);
+    expect(plantedRes.stdout).not.toContain("TOP-SECRET-HISTORY-TOKEN");
+    expect(plantedRes.stderr).toMatch(/\.git|untrusted|worktree/i);
+
+    // Legitimate `git worktree add` off secretRepo MUST still work when consented.
+    const realWt = join(env.root, "legit-worktree");
+    execFileSync("git", ["-C", secretRepo, "worktree", "add", "-q", "-b", "wt-branch", realWt], { env: gEnv });
+    writeFileSync(join(env.fxHome, "sandbox", "config.json"), JSON.stringify({ copy: [realWt] }));
+    const wtRes = spawnFxSync(["sandbox", "run", "--", "cat secret.txt"], {
+      cwd: realWt,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(wtRes.status).toBe(0);
+    expect(wtRes.stdout).toContain("TOP-SECRET-HISTORY-TOKEN");
+  }, TIMEOUT);
 });
