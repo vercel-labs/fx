@@ -501,6 +501,8 @@ test {
     _ = @import("core/session/js_host_session_store.zig");
     _ = @import("core/session/libfx_journal.zig");
     _ = @import("core/session/prompt_history_store.zig");
+    _ = @import("core/session/draft_file.zig");
+    _ = @import("core/session/draft_saver.zig");
     _ = @import("core/session/result_store.zig");
     _ = @import("core/session/resume_folder.zig");
     _ = @import("core/session/session.zig");

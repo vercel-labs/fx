@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
+const draft_saver = @import("draft_saver.zig");
 const builtin = @import("builtin");
 const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -940,6 +941,7 @@ pub const SessionPickerOpen = struct {
             // After `done`: wakes an exit that waits for handed-off tasks.
             defer noteHandedOffTaskEnded();
             defer self.done.store(true, .release);
+            if (comptime builtin.is_test) CloseTestHold.pause();
             switch (self.stage) {
                 .read => {
                     const started = io_mod.nanoTimestamp();
@@ -2339,6 +2341,7 @@ pub const PendingInputRestore = struct {
             // After `done`: wakes an exit that waits for handed-off tasks.
             defer noteHandedOffTaskEnded();
             defer self.done.store(true, .release);
+            if (comptime builtin.is_test) CloseTestHold.pause();
             var pending = self.reader.read(alloc, &self.cancel_requested) catch |err| {
                 self.failure = err;
                 return;
@@ -2693,6 +2696,8 @@ pub const Persistence = struct {
     transcript_archive_read: TranscriptArchiveRead = .{},
     /// The deferred, off-main-thread restore of undelivered accepted prompts.
     pending_input_restore: PendingInputRestore = .{},
+    /// The input box's unsent text, kept in the session's draft file.
+    draft: draft_saver.DraftSaver = .{},
     image_snapshot_temp_dir: ?[]u8 = null,
     resume_handoff_intent: ResumeHandoffIntent = .none,
     pending_live_session_policy: ?BackgroundSessionPolicy = null,
@@ -2723,7 +2728,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 55) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 56) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -2771,6 +2776,7 @@ pub const Persistence = struct {
         storage.resumed_archive_boundary = null;
         storage.transcript_archive_read = .{};
         storage.pending_input_restore = .{};
+        storage.draft = .{};
         storage.image_snapshot_temp_dir = null;
         storage.resume_handoff_intent = .none;
         storage.pending_live_session_policy = null;
@@ -3230,6 +3236,58 @@ const ArchiveReadHold = struct {
                 error.Canceled => {},
             };
         }
+    }
+};
+
+/// Tests only: holds the next session open or pending input restore before it
+/// works, while armed, until the test lets it go or `hold_ms` passed, so an
+/// agent's close finds it still running.
+const CloseTestHold = struct {
+    var armed: std.atomic.Value(bool) = .init(false);
+    /// 1 while a held task is inside.
+    var inside: std.atomic.Value(u32) = .init(0);
+    /// 1 once the test let it go.
+    var gate: std.atomic.Value(u32) = .init(0);
+    /// A bound for a test that fails before it lets the task go; each test lets it go itself.
+    const hold_ms: i64 = 10_000;
+
+    fn arm() void {
+        inside.store(0, .seq_cst);
+        gate.store(0, .seq_cst);
+        armed.store(true, .seq_cst);
+    }
+
+    fn pause() void {
+        if (!armed.swap(false, .seq_cst)) return;
+        const io = io_mod.getIo();
+        inside.store(1, .seq_cst);
+        io.futexWake(u32, &inside.raw, std.math.maxInt(u32));
+        const until = io_mod.awakeMilliTimestamp() + hold_ms;
+        while (gate.load(.seq_cst) == 0) {
+            const left_ms = until - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) break;
+            io.futexWaitTimeout(u32, &gate.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } }) catch |err| switch (err) {
+                // The loop looks at the gate again either way.
+                error.Canceled => {},
+            };
+        }
+        inside.store(0, .seq_cst);
+    }
+
+    fn waitInside() void {
+        const io = io_mod.getIo();
+        while (inside.load(.seq_cst) == 0) {
+            io.futexWaitTimeout(u32, &inside.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch |err| switch (err) {
+                // The loop looks again either way.
+                error.Canceled => {},
+            };
+        }
+    }
+
+    fn letGo() void {
+        armed.store(false, .seq_cst);
+        gate.store(1, .seq_cst);
+        io_mod.getIo().futexWake(u32, &gate.raw, std.math.maxInt(u32));
     }
 };
 
@@ -3701,6 +3759,9 @@ const OpenTestHome = struct {
 
     fn deinit(self: *OpenTestHome) void {
         const alloc = std.testing.allocator;
+        // A handed-off task can still read through the store: it ends first.
+        awaitHandedOffTasks(null);
+        expectNoHandedOffTasksForTest();
         alloc.free(self.id);
         self.store.deinit(alloc);
         alloc.free(self.home);
@@ -4331,4 +4392,96 @@ test "a pending input restore that a session switch retired is freed on the inpu
     try std.testing.expect(taken == null);
     try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
     try std.testing.expect(restore.retired_head == null);
+}
+
+test "closing an agent while its session open runs returns at once, and the open goes once it ended" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    var open: SessionPickerOpen = .{};
+    defer open.deinit();
+    defer CloseTestHold.letGo();
+
+    CloseTestHold.arm();
+    try std.testing.expect(try open.enter(&home.store, try home.request()));
+    CloseTestHold.waitInside();
+
+    // As `Persistence.deinit` does when an agent closes: the close hands the
+    // running open off and returns while it is still held.
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    open.deinit();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(open.task == null);
+    try std.testing.expectEqual(@as(u32, 1), CloseTestHold.inside.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 1), handedOffTasksForTest());
+
+    CloseTestHold.letGo();
+    awaitHandedOffTasks(null);
+    try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
+}
+
+test "closing an agent while its pending input restore runs returns at once, and the restore goes once it ended" {
+    if (comptime !runtime_profile.host.durable_sessions or builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    const session = try session_adapter.Session.resumeSessionWithoutWaiting(std.heap.c_allocator, &home.store, .{ .id = home.id }, "/w", .app);
+    const reader = session.pendingInputsReader();
+    session.close();
+    var restore: PendingInputRestore = .{};
+    defer restore.deinit();
+    defer CloseTestHold.letGo();
+
+    CloseTestHold.arm();
+    try restore.queue(home.id, reader);
+    try restore.startQueued();
+    CloseTestHold.waitInside();
+
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    restore.deinit();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expectEqual(@as(u32, 1), CloseTestHold.inside.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 1), handedOffTasksForTest());
+
+    CloseTestHold.letGo();
+    awaitHandedOffTasks(null);
+    try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
+}
+
+test "closing an agent while a pending input restore that a session switch retired still runs returns at once, and the restore goes once it ended" {
+    if (comptime !runtime_profile.host.durable_sessions or builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    var home: OpenTestHome = undefined;
+    try home.init(1);
+    defer home.deinit();
+    const session = try session_adapter.Session.resumeSessionWithoutWaiting(std.heap.c_allocator, &home.store, .{ .id = home.id }, "/w", .app);
+    const reader = session.pendingInputsReader();
+    session.close();
+    var restore: PendingInputRestore = .{};
+    defer restore.deinit();
+    defer CloseTestHold.letGo();
+
+    CloseTestHold.arm();
+    try restore.queue(home.id, reader);
+    try restore.startQueued();
+    CloseTestHold.waitInside();
+    restore.abandonActive("session_switch");
+    try std.testing.expect(restore.retired_head != null);
+
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    restore.deinit();
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(restore.retired_head == null);
+    try std.testing.expectEqual(@as(u32, 1), CloseTestHold.inside.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 1), handedOffTasksForTest());
+
+    CloseTestHold.letGo();
+    awaitHandedOffTasks(null);
+    try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
 }
