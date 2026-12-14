@@ -28,6 +28,10 @@ pub const UrlOpener = struct {
         std.mem.Allocator,
         []const u8,
     ) UrlOpenError!bool,
+    /// Whether `open` starts a child and waits for it, as the native opener
+    /// does on macOS and Linux. Only such an open is the input loop's listed
+    /// wait (`input_loop_guard.KnownWait`).
+    starts_child: bool = false,
 
     /// Borrows `url` for this call. The caller retains ownership. Returns
     /// `false` when the host cannot launch the URL so callers can keep a
@@ -86,6 +90,7 @@ pub const SecretStoreLoadError = std.mem.Allocator.Error || error{
 
 pub const SecretStoreWriteError = std.mem.Allocator.Error || error{
     StoredKeyWriteFailed,
+    StoredKeyUnsupportedForKeychain,
 };
 
 pub const SecretStorePresence = enum {
@@ -229,6 +234,10 @@ pub const Clipboard = struct {
         ?*anyopaque,
         std.mem.Allocator,
     ) ClipboardError!?[]u8 = read_text_unavailable,
+    /// Whether `copy` and `readText` start a child and wait for it, as the
+    /// native clipboard does on macOS and Linux. Only such a call is the
+    /// input loop's listed wait (`input_loop_guard.KnownWait`).
+    starts_child: bool = false,
 
     /// Borrows `text` for this call. The caller retains ownership. Returns
     /// `false` when the host has no clipboard implementation.

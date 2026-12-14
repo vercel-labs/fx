@@ -200,10 +200,10 @@ test "composer undo and redo apply the recorded transition and reset edit policy
 
     try fixture.edit.setText(alloc, "ab ");
     try fixture.record(alloc, 1, "", "b", 1, 2);
-    fixture.picker.effort_highlight = .auto;
-    fixture.picker.speed_highlight = "fast";
-    fixture.picker.file_completion_index = 3;
-    fixture.picker.file_completion_window_start = 1;
+    fixture.picker.draft.effort_highlight = .auto;
+    fixture.picker.draft.speed_highlight = "fast";
+    fixture.picker.draft.file_completion_index = 3;
+    fixture.picker.draft.file_completion_window_start = 1;
     fixture.entities.markFileCompletionSeparator(
         fixture.edit.input.items,
         fixture.edit.cursor,
@@ -224,9 +224,9 @@ test "composer undo and redo apply the recorded transition and reset edit policy
     try std.testing.expect(fixture.history.peekRedo() != null);
     try std.testing.expect(fixture.entities.pending_auto_separator == null);
     try std.testing.expect(fixture.vertical_navigation.preferredColumn() == null);
-    try std.testing.expect(fixture.picker.effort_highlight == null);
-    try std.testing.expectEqual(@as(usize, 0), fixture.picker.file_completion_index);
-    try std.testing.expectEqual(@as(usize, 0), fixture.picker.file_completion_window_start);
+    try std.testing.expect(fixture.picker.draft.effort_highlight == null);
+    try std.testing.expectEqual(@as(usize, 0), fixture.picker.draft.file_completion_index);
+    try std.testing.expectEqual(@as(usize, 0), fixture.picker.draft.file_completion_window_start);
     try std.testing.expect(fixture.input_limit_rejection.owner == null);
 
     try std.testing.expect(try fixture.state().redo(alloc));

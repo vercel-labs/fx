@@ -262,14 +262,13 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Hold this response.");
       await waitForCondition(() => held.started, "first request start");
-      await session.waitForText("Thinking", TIMEOUT);
+      await session.waitForText("Working", TIMEOUT);
 
       session.sendKeysImmediate(["C-c", "o", "k", "Enter"]);
       await waitForCondition(() => followUp.started, "follow-up request after tool completion");
-      await session.waitForText("Thinking", TIMEOUT);
-      const activeGrid = await session.capturePaneGrid();
-      expect(activeGrid.join("\n")).toContain("Read probe.txt");
-      expect(activeGrid.join("\n")).toContain("Thinking");
+      const activePane = await session.waitForAllText(["Read probe.txt", "Working"], TIMEOUT);
+      expect(activePane).toContain("Read probe.txt");
+      expect(activePane).toContain("Working");
       expect(gateway.requests[1]!.body).toContain("<turn_aborted>");
       expect(gateway.requests[1]!.body).not.toContain("<user_steering>");
       expect(countOccurrences(readTrace(tracePath), "event=worker_begin")).toBe(2);
@@ -277,7 +276,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       await session.sendKeys("C-o");
       await session.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
       await session.sendKeys("C-o");
-      await session.waitForText("Thinking", TIMEOUT);
+      await session.waitForText("Working", TIMEOUT);
       await session.sendKeys("C-c");
       await waitForCondition(() => followUp.cancelled, "follow-up cancellation");
       await waitForCondition(
@@ -293,7 +292,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       const scrollback = await session.captureFullScrollback();
       expect(scrollback).toContain("Read probe.txt");
       expect(countOccurrences(scrollback, "What can fx do differently?")).toBe(2);
-      expect((await session.capturePaneGrid()).join("\n")).not.toContain("Thinking");
+      expect((await session.capturePaneGrid()).join("\n")).not.toContain("Working");
       expect(gateway.requests).toHaveLength(4);
       expect(held.cancelCount).toBe(1);
       expect(followUp.cancelCount).toBe(1);
@@ -302,7 +301,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       const replay = bunSpawnFxSync(["replay", tapePath]);
       expect(replay.exitCode).toBe(0);
       expect(replay.stdout.toString()).toContain("CANCEL_NEXT_PROMPT_COMPLETE");
-      expect(replay.stdout.toString()).not.toContain("Thinking");
+      expect(replay.stdout.toString()).not.toContain("Working");
     },
     TIMEOUT * 2,
   );
@@ -551,8 +550,9 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       await session.sendKeys("Escape");
       await waitForCondition(() => held.cancelled, "gateway stream cancellation");
       await waitForTrace(tracePath, "event=interrupt_persisted", TIMEOUT);
-      await session.waitForText("What can fx do differently?", TIMEOUT);
-      const cancelledGrid = await session.capturePaneGrid();
+      const cancelledGrid = (await session.waitForAllText(["What can fx do differently?", "▪ Cancelled"], TIMEOUT))
+        .replace(/\n$/, "")
+        .split("\n");
       const footer = findFooterBlocks(cancelledGrid).at(-1);
       const cancelledRow = cancelledGrid.findIndex((row) => row.includes("▪ Cancelled"));
       expect(footer).toBeDefined();
@@ -738,8 +738,8 @@ while :; do sleep 1; done
       await Bun.sleep(150);
       const cancelStartedAt = Date.now();
       await session.sendKeys("Escape");
-      const immediateCancellation = await session.waitForText(
-        "What can fx do differently?",
+      const immediateCancellation = await session.waitForAllText(
+        ["What can fx do differently?", "▪ Cancelled"],
         TIMEOUT,
       );
       expect(Date.now() - cancelStartedAt).toBeLessThan(500);
@@ -855,7 +855,7 @@ while :; do sleep 1; done
 
       expect(session.paneStatus().status).toBe(0);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
-      expect(readTrace(tracePath)).toContain("stage name=complete");
+      expect(readTrace(tracePath)).toContain("stage name=save_and_stop");
       await waitForCondition(() => !processExists(commandPid), "held command termination");
     },
     TIMEOUT * 2,
@@ -921,12 +921,12 @@ while :; do sleep 1; done
       await Bun.sleep(150);
       const cancelStartedAt = Date.now();
       await session.sendKeys("Escape");
-      await session.waitForText("What can fx do differently?", TIMEOUT);
+      const cancelledPane = await session.waitForAllText(["What can fx do differently?", `Cancelled ${pattern}`], TIMEOUT);
       expect(Date.now() - cancelStartedAt).toBeLessThan(500);
       expect(readTrace(tracePath)).not.toContain(
         `event=after_tool_execution call_id=${callId}`,
       );
-      const shownRows = rowsNaming(await session.capturePane(), pattern);
+      const shownRows = rowsNaming(cancelledPane, pattern);
       expect(shownRows.join("\n")).toContain(`Cancelled ${pattern}`);
       writeFileSync(releasePath, "");
       await waitForTrace(tracePath, `event=after_tool_execution`, TIMEOUT);
@@ -1015,14 +1015,19 @@ while :; do sleep 1; done
       expect(readTrace(tracePath)).not.toContain("lifecycle_reduced kind=authoritative_started");
 
       await session.sendKeys("C-c");
-      // The long text can push the row above the pane.
+      // The long text can push the row above the pane. The turn's line names
+      // the call too, and can show before the call's own row, so the wait
+      // names both rows.
       const scrollback = () => session!.captureFullScrollback();
       const cancelDeadline = Date.now() + TIMEOUT;
-      while (!(await scrollback()).includes("What can fx do differently?")) {
+      const cancelledRows = ["What can fx do differently?", `● Cancelled ${pattern}`];
+      let cancelled = await scrollback();
+      while (!cancelledRows.every((text) => cancelled.includes(text))) {
         if (Date.now() > cancelDeadline) throw new Error("Timed out waiting for the cancelled row.");
         await Bun.sleep(50);
+        cancelled = await scrollback();
       }
-      const shownRows = rowsNaming(await scrollback(), pattern);
+      const shownRows = rowsNaming(cancelled, pattern);
       expect(shownRows.join("\n")).toContain(`Cancelled ${pattern}`);
       writeFileSync(releasePath, "");
       // The call's start reaches the transcript after the cancel.
@@ -1093,8 +1098,8 @@ while :; do sleep 1; done
       );
 
       await session.sendKeys("C-c");
-      await session.waitForText("What can fx do differently?", TIMEOUT);
-      const shownRows = rowsNaming(await session.capturePane(), "hold.sh");
+      const cancelledPane = await session.waitForAllText(["What can fx do differently?", "Cancelled ./hold.sh"], TIMEOUT);
+      const shownRows = rowsNaming(cancelledPane, "hold.sh");
       expect(shownRows.join("\n")).toContain("Cancelled ./hold.sh");
       // The command's own end, after its stop's grace period, reaches the
       // transcript, which keeps the row it showed.

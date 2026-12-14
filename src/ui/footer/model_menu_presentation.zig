@@ -1369,14 +1369,15 @@ test "model menu marks Fast mode with the footer's ⚡︎ and Ultrafast mode wit
     try std.testing.expect(grid.cellAt(5, marker_col).?.style.fg.eql(footer_yellow));
     try std.testing.expect(grid.cellAt(6, marker_col).?.style.fg.eql(footer_yellow));
 
-    // NO_COLOR keeps the ⚡︎ in its column and drops its color.
+    // NO_COLOR keeps the ⚡︎ in its column and draws it plain.
     vt_emulator.colors_enabled = false;
     defer vt_emulator.colors_enabled = true;
     var plain = try renderMenuGrid(alloc, projection, 100, 20);
     defer plain.deinit();
     for (4..7) |row| {
         try std.testing.expectEqual(@as(?usize, marker_column), try gridColumnOf(alloc, &plain, @intCast(row), "⚡︎"));
-        try std.testing.expect(plain.cellAt(@intCast(row), marker_col).?.style.fg.eql(.default));
+        const marker = plain.cellAt(@intCast(row), marker_col).?;
+        try std.testing.expect(marker.codepoint == 0x26a1 and marker.style.eql(.{}));
     }
 }
 

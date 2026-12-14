@@ -4,6 +4,7 @@ const question_prompt = @import("../agent/question_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
 const wait = @import("../wait/wait.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
+const app_auth_runtime = @import("app_auth_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const composer_menu = @import("composer_menu.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
@@ -43,12 +44,14 @@ const picker_presentation = @import("../../ui/footer/picker_presentation.zig");
 const footer_viewport = @import("../../ui/footer/viewport.zig");
 const render_request = @import("../../ui/render_request.zig");
 const ui_input = @import("../../ui/input/runtime.zig");
+const theme_monitor = @import("../../ui/terminal/theme_monitor.zig");
 const registered_entities = @import("../input/registered_entities.zig");
 const approval_screen = @import("../../ui/approval_screen.zig");
 const full_transcript_screen = @import("../../ui/full_transcript_screen.zig");
 const session_child_store = @import("../session/session_child_store.zig");
 const session_commands = @import("../session/session_commands.zig");
 const render_engine = @import("../../ui/render_engine.zig");
+const app_theme_preview_runtime = @import("app_theme_preview_runtime.zig");
 const build_checkpoint = @import("../../ui/render_engine/build_checkpoint.zig");
 const shell_runtime = @import("../../ui/shell_runtime.zig");
 const shimmer_runtime = @import("../../ui/transcript/shimmer_runtime.zig");
@@ -106,6 +109,7 @@ const SurfaceFrameShell = struct {
     shadow_vt: ?*vt_emulator.Grid,
     committed_frame_layout: render_engine.frame_layout.CommittedLayoutSnapshot,
     history_reset_uses_ris: bool,
+    frame_presentation: render_engine.frame_builder.FramePresentation,
     paste_events_enabled: bool,
 
     fn init(
@@ -120,6 +124,7 @@ const SurfaceFrameShell = struct {
             .shadow_vt = output.shadow_vt,
             .committed_frame_layout = committed_frame_layout,
             .history_reset_uses_ris = output.history_reset_uses_ris,
+            .frame_presentation = output.frame_presentation,
             .paste_events_enabled = paste_events_enabled,
         };
     }
@@ -295,6 +300,15 @@ fn buildPendingCardProjection(
 }
 
 /// The footer's hook working line: a running `/hook` command, or else a running `/trust` step.
+/// The status note to show, unless a newer MCP message took its place in the status line, so the newest message
+/// shows there whichever kind it is.
+fn statusNoteText(app: anytype) []const u8 {
+    const App = @TypeOf(app.*);
+    if (comptime !@hasField(App, "status_note")) return "";
+    const mcp_said_ms: i64 = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusSaidMs() else 0;
+    return app.status_note.textBefore(io_mod.milliTimestamp(), mcp_said_ms);
+}
+
 fn hookStatusText(app: anytype) []const u8 {
     const App = @TypeOf(app.*);
     if (comptime @hasField(App, "hook_job")) {
@@ -602,26 +616,21 @@ pub fn Runtime(comptime App: type) type {
         /// from a terminal of the other mode keeps, draws no theme the
         /// terminal's reply then changes. With nothing to read, returns the
         /// mode to apply at once, which the caller notes once its redraw
-        /// holds.
+        /// holds. During a paste or the native clear probe it writes no
+        /// theme byte, and the loop sends what it held once they end.
         fn watchTerminalMode(app: *App) ?bool {
             const unanswered = if (shared_theme.terminalLight() == null) ui_render.environmentTerminalMode() else null;
             if (comptime !@hasField(App, "terminal") or !@hasField(App, "terminal_input_runtime")) return unanswered;
             const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
             const now_ms = io_mod.milliTimestamp();
-            // As the loop asks nothing during a paste or the native clear
-            // probe (`main.zig` `collectThemeFacts`).
-            var may_ask = true;
-            if (comptime @hasField(App, "input_runtime")) may_ask = !app.input_runtime.paste.active();
-            if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "native_clear_probe")) {
-                const probe = &app.terminal_input_runtime.native_clear_probe;
-                if (probe.active() or probe.awaitingLateResponse()) may_ask = false;
-            }
+            const may_ask = !themeWritesHeld(app);
             // A frame since the loop last looked can hold fx's background,
             // and a query after it would read fx's color.
             if (comptime @hasDecl(App, "noteOwnBackground")) app.noteOwnBackground();
-            var settled: ?bool = null;
             switch (monitor.startBackgroundRead(unanswered, may_ask, now_ms)) {
-                .not_started => settled = unanswered,
+                // Nothing reads the terminal's replies, so fx asks it nothing,
+                // as the loop never rearms such a monitor.
+                .not_started => return unanswered,
                 .waiting => {},
                 .write_query => {
                     debug_trace.logf("theme", "theme_query_requested kind=background reason=pin_exit", .{});
@@ -631,13 +640,64 @@ pub fn Runtime(comptime App: type) type {
                     };
                 },
             }
+            if (!may_ask) {
+                // A reply would go into the paste or the probe (R3.8), so fx
+                // writes no theme byte now. Once they end, the loop turns the
+                // notifications on and asks for the color scheme, and then
+                // writes the read's query (`main.zig` `collectThemeFacts`).
+                debug_trace.logf("theme", "theme_writes_held reason=input_hold", .{});
+                monitor.holdSchemeRequest();
+                return null;
+            }
+            // A request a switch held during an earlier hold goes out now,
+            // so the loop does not send it again, as it would once a pin
+            // that came back in the hold ends.
+            _ = monitor.takeHeldSchemeRequest();
             app.terminal.enableThemeNotifications() catch |err| {
                 debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
             };
             app.terminal.requestThemeColorScheme() catch |err| {
                 debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
             };
-            return settled;
+            return null;
+        }
+
+        /// Whether fx writes no theme byte now: a paste or the native clear
+        /// probe holds its input, and a reply would go into the held bytes
+        /// (R3.8), as would tmux's color-scheme report, which follows the
+        /// background a frame sets. The loop asks nothing then either
+        /// (`main.zig` `collectThemeFacts`).
+        pub fn themeWritesHeld(app: *const App) bool {
+            if (comptime @hasField(App, "input_runtime")) {
+                if (app.input_runtime.paste.active()) return true;
+            }
+            if (comptime @hasField(App, "terminal_input_runtime")) {
+                if (comptime @hasField(@TypeOf(app.terminal_input_runtime), "native_clear_probe")) {
+                    const probe = &app.terminal_input_runtime.native_clear_probe;
+                    if (probe.active() or probe.awaitingLateResponse()) return true;
+                }
+            }
+            return false;
+        }
+
+        /// Whether the next frame keeps the terminal's background: a read of
+        /// the terminal's own waits to ask, and a frame that gave it fx's
+        /// first would make the read find fx's color, so fx would settle on
+        /// a guess (`theme_monitor.Monitor.keepsTerminalBackground`); or a
+        /// hold keeps theme writes (`themeWritesHeld`). Once neither does, a
+        /// frame gives the terminal the theme's (`flushRequestedFrame`).
+        /// Every frame asks it, also the `/new` scrollback handoff's
+        /// (`App.keepsTerminalBackground`).
+        pub fn keepsTerminalBackground(app: *App) bool {
+            if (comptime !@hasField(App, "terminal_input_runtime")) return false;
+            const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            // A frame since the loop last looked can have given the terminal
+            // its own background back, which owes a read, as when one loop
+            // pass draws a give-back and then a replayed switch.
+            if (comptime @hasDecl(App, "noteOwnBackground")) app.noteOwnBackground();
+            if (!monitor.keepsTerminalBackground() and !themeWritesHeld(app)) return false;
+            monitor.noteBackgroundKept();
+            return true;
         }
 
         /// Redraws after a switch out of a pin in `settled`, the mode that
@@ -814,6 +874,8 @@ pub fn Runtime(comptime App: type) type {
         ) render_input.RenderContext {
             const copy_query = app.input_runtime.picker.activeCopyPickerQuery(&app.input_runtime.edit_state);
             const model_query = input_completion_runtime.CompletionRuntime(App).modelPickerQuery(app);
+            // A switch ends a wait for the person's answer, so its pickers show during the turn.
+            const provider_picker_during_turn = app_auth_runtime.Runtime(App).requestWaitsForAnswer(app, agent);
             // `/effort ` lists the current model's levels.
             const effort_command = if (model_query) |query| query.command == .effort else false;
             // The model the open `/model` column picked in the text, which the
@@ -907,20 +969,20 @@ pub fn Runtime(comptime App: type) type {
                 provider_picker_annotations = provider_picker_column.annotations[0..count];
                 switch (picker_query.stage) {
                     .provider => {
-                        provider_picker_index = app.input_runtime.picker.provider_column_index;
-                        provider_picker_window_start = app.input_runtime.picker.provider_column_window_start;
+                        provider_picker_index = app.input_runtime.picker.draft.provider_column_index;
+                        provider_picker_window_start = app.input_runtime.picker.draft.provider_column_window_start;
                     },
                     .method => {
-                        provider_picker_index = app.input_runtime.picker.method_column_index;
-                        provider_picker_window_start = app.input_runtime.picker.method_column_window_start;
+                        provider_picker_index = app.input_runtime.picker.draft.method_column_index;
+                        provider_picker_window_start = app.input_runtime.picker.draft.method_column_window_start;
                     },
                     .team => {
-                        provider_picker_index = app.input_runtime.picker.team_column_index;
-                        provider_picker_window_start = app.input_runtime.picker.team_column_window_start;
+                        provider_picker_index = app.input_runtime.picker.draft.team_column_index;
+                        provider_picker_window_start = app.input_runtime.picker.draft.team_column_window_start;
                     },
                     .key_source => {
-                        provider_picker_index = app.input_runtime.picker.key_source_column_index;
-                        provider_picker_window_start = app.input_runtime.picker.key_source_column_window_start;
+                        provider_picker_index = app.input_runtime.picker.draft.key_source_column_index;
+                        provider_picker_window_start = app.input_runtime.picker.draft.key_source_column_window_start;
                     },
                     .api_key => {},
                 }
@@ -941,7 +1003,7 @@ pub fn Runtime(comptime App: type) type {
             const file_anchor = if (file_query) |fq| fq.at_offset else 0;
             const file_selection = if (file_view.receipt) |receipt| receipt.selected else null;
             const file_status: ?[]const u8 = switch (file_view.status) {
-                .unavailable => app.input_runtime.picker.file_completion.unavailableNotice(),
+                .unavailable => app.input_runtime.picker.draft.file_completion.unavailableNotice(),
                 .stale => "Selection unavailable. navigate to choose; tab to retry.",
                 .loading, .ready, .empty => null,
             };
@@ -1013,6 +1075,12 @@ pub fn Runtime(comptime App: type) type {
 
             const waits = agents.waitsOf(agent);
             var statusline = buildStatuslineItems(app, agent, visible_capabilities);
+            if (comptime agents.hasAgentField(App, "routed_model")) {
+                if (pending_model == null) {
+                    const shown_provider = provider_runtime.providerOf(app, agent);
+                    statusline.routed_model = agent.routed_model.routedFor(shown_provider.label(), visible_model);
+                }
+            }
             statusline.ultrafast_indicator_active = if (pending_model != null)
                 visible_capabilities.supports_ultrafast_mode and pickerSpeedPreview(app, model_query.?, visible_capabilities).ultrafast_mode
             else if (comptime @hasDecl(@TypeOf(agent.worker), "ultrafastMode"))
@@ -1028,11 +1096,15 @@ pub fn Runtime(comptime App: type) type {
                 app.subagentWaitStatus()
             else
                 @import("app_agents_runtime.zig").SubagentWait{};
-            // Shares the buffer: the footer shows it only without a waiting note.
-            const working_note: []const u8 = if (comptime @hasDecl(App, "hiddenAgentWorkingNote"))
-                (if (waiting_note.len == 0) app.hiddenAgentWorkingNote(waiting_note_buf) else "")
-            else
-                "";
+            // A waiting note takes the subagents' count's place, and the
+            // monitors stay beside it.
+            const background: render_input.BackgroundWork = .{
+                .working_subagents = if (comptime @hasDecl(App, "hiddenSubagentsWorking"))
+                    (if (waiting_note.len == 0) app.hiddenSubagentsWorking() else 0)
+                else
+                    0,
+                .monitors = monitorCount(app, agent),
+            };
             return .{
                 .slash_registry = app.slashRegistry(),
                 .stream = visible_stream,
@@ -1061,7 +1133,7 @@ pub fn Runtime(comptime App: type) type {
                 .copy_query_active = copy_query != null,
                 .model_picker_stage = model_picker_stage,
                 .model_completions_loading = if (model_query != null and model_picker_stage == .model) app.isModelCacheLoading() else false,
-                .model_completions_failed = copy_picker_failed or (copy_query != null and app.input_runtime.picker.copy_snapshot_stale) or (if (model_query != null and model_picker_stage == .model) app.isModelCacheFailed() else false),
+                .model_completions_failed = copy_picker_failed or (copy_query != null and app.input_runtime.picker.draft.copy_snapshot_stale) or (if (model_query != null and model_picker_stage == .model) app.isModelCacheFailed() else false),
                 .model_completions = picker_items,
                 .model_completion_index = picker_index,
                 .model_completion_window_start = picker_window_start,
@@ -1079,7 +1151,7 @@ pub fn Runtime(comptime App: type) type {
                 .file_completion_index = file_selection orelse 0,
                 .file_completion_has_selection = file_selection != null,
                 .file_completion_status = file_status,
-                .file_completion_window_start = app.input_runtime.picker.file_completion_window_start,
+                .file_completion_window_start = app.input_runtime.picker.draft.file_completion_window_start,
                 .file_completion_anchor = file_anchor,
                 .file_completions_loading = file_view.status == .loading,
                 .file_completions_failed = file_view.status == .unavailable,
@@ -1089,9 +1161,10 @@ pub fn Runtime(comptime App: type) type {
                     "",
                 .auth_picker = app.auth.pickerView(),
                 .auth_picker_during_turn = if (comptime @hasDecl(@TypeOf(app.shell), "worker_status_state"))
-                    app.shell.worker_status_state().waitsForSignIn()
+                    app.shell.worker_status_state().waitsForSignIn() or provider_picker_during_turn
                 else
                     false,
+                .provider_picker_during_turn = provider_picker_during_turn,
                 .skills_menu = if (comptime @hasField(App, "skills"))
                     render_input.skillsMenuProjection(&app.skills, app.input_runtime.edit_state.input.items)
                 else
@@ -1104,6 +1177,11 @@ pub fn Runtime(comptime App: type) type {
                     .notes = app.mcp.host_menu_notes,
                     .sign_in_url = app.mcp.hostMenuSignInUrl(),
                     .marker_phase = shimmer_pos,
+                    .reloading = app.mcp.reloading(),
+                } else .{},
+                .monitor_menu = if (comptime @hasField(App, "monitor_menu")) .{
+                    .state = app.monitor_menu,
+                    .filter = app.input_runtime.edit_state.input.items,
                 } else .{},
                 .help_menu = render_input.helpMenuProjection(
                     &app.input_runtime.help_menu,
@@ -1178,12 +1256,14 @@ pub fn Runtime(comptime App: type) type {
                 .upgrade_status = upgrade_label,
                 .agent_label = if (comptime @hasDecl(App, "footerAgentLabel")) app.footerAgentLabel() else "",
                 .waiting_note = waiting_note,
-                .working_note = working_note,
+                .background = background,
                 .subagent_wait = subagent_wait.label,
                 .subagent_wait_since_ms = subagent_wait.since_ms,
                 .mcp_status = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusText() else "",
                 .hook_status = hookStatusText(app),
                 .trace_status = if (comptime @hasField(App, "trace_job")) app.trace_job.statusText() else "",
+                .status_note = statusNoteText(app),
+                .status_note_warns = if (comptime @hasField(App, "status_note")) app.status_note.warns() else false,
                 .gate_status = if (comptime @hasField(App, "hook_gate")) app.hook_gate.statusText() else "",
                 .danger_status = if (yolo_warning_active)
                     app_permission_runtime.yolo_warning_text
@@ -1235,10 +1315,13 @@ pub fn Runtime(comptime App: type) type {
                     items.session_title = app_session_runtime.Runtime(App).cachedSessionTitle(agent);
                 }
             }
-            if (comptime @hasField(App, "monitor_enabled") and agents.hasAgentField(App, "monitors")) {
-                if (app.monitor_enabled) items.monitor_count = agent.monitors.count();
-            }
             return items;
+        }
+
+        /// The running monitors of the agent on screen.
+        fn monitorCount(app: *App, agent: *AppAgent) usize {
+            if (comptime !@hasField(App, "monitor_enabled") or !agents.hasAgentField(App, "monitors")) return 0;
+            return if (app.monitor_enabled) agent.monitors.count() else 0;
         }
 
         /// The speed the open `/model` column previews: the one Enter would
@@ -1256,14 +1339,23 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn flushRequestedFrame(app: *App, agent: *AppAgent) !void {
+            // A frame kept the terminal's background for a read or a hold
+            // that no longer needs it, so the theme's goes out now, also when
+            // the read's answer changes nothing.
+            if (comptime @hasField(App, "terminal_input_runtime")) {
+                if (!themeWritesHeld(app) and app.terminal_input_runtime.terminal_theme_monitor.takeBackgroundRelease()) {
+                    debug_trace.logf("theme", "theme_background_released", .{});
+                    app.shell.render_requests.request(.footer);
+                }
+            }
             // Owed bytes go out as soon as the terminal takes bytes, before
-            // and without any frame (`transcript_io.drainOwedBytes`).
-            if (comptime @hasDecl(@TypeOf(app.shell), "drainOwedBytes")) try app.shell.drainOwedBytes(&app.metrics);
-            // At most one frame is in flight: while an in-flight frame tail is
-            // still owed, plan no new frame; changes coalesce into the next
-            // frame once the tail lands.
-            if (comptime @hasDecl(@TypeOf(app.shell), "hasOwedFrameBytes")) {
-                if (app.shell.hasOwedFrameBytes()) return;
+            // and without any frame. At most one frame is in flight: while a
+            // frame's tail is still owed, or a busy terminal still cannot take
+            // bytes, plan no new frame; the requests stay, the loop keeps
+            // reading keys, and changes coalesce into the next frame
+            // (`transcript_io.frameMayGoOut`, which fx ask follows too).
+            if (comptime @hasDecl(@TypeOf(app.shell), "frameMayGoOut")) {
+                if (!try app.shell.frameMayGoOut(&app.metrics)) return;
             }
             if (comptime @hasDecl(@TypeOf(app.shell), "sessionScrollbackHandoffPending")) {
                 if (app.shell.sessionScrollbackHandoffPending()) return;
@@ -1274,12 +1366,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime has_resize_lifecycle) {
                 if (shell_runtime.resizeBlocksFrameCommit(&app.shell)) return;
             }
-            // A busy terminal that took only part of the last write gets no
-            // new frame until it can take bytes again; the requests stay, and
-            // the loop keeps reading keys.
-            if (comptime @hasDecl(@TypeOf(app.shell), "terminalTakesBytes")) {
-                if (!app.shell.terminalTakesBytes()) return;
-            }
+            // The `/theme` list's preview damages the screen before the
+            // frame reads its requests.
+            if (comptime @hasField(App, "theme_preview")) app_theme_preview_runtime.Runtime(App).sync(app, agent);
             const render_requests = activeRenderRequests(app);
             var attempt = (try render_requests.beginAttempt()) orelse return;
             const snapshot = attempt.snapshot;
@@ -2122,23 +2211,21 @@ pub fn Runtime(comptime App: type) type {
             const frame_diff_trace = debug_trace.isScopeEnabled("frame_diff");
             var counters: render_engine.frame_builder.TraceCounters = .{};
             try build_checkpoint.poll(checkpoint);
-            if (footer_frame.paint.reset_terminal) {
-                if (comptime @hasField(App, "terminal")) {
-                    if (app.terminal.alternate_screen_owner == .none) {
-                        app.terminal.clearTmuxScreenAndHistory(app.alloc);
-                    }
-                }
-            }
             const paste_events_enabled = if (comptime @hasField(App, "terminal_input_runtime"))
                 app.terminal_input_runtime.paste_events_enabled
             else
                 true;
+            const screen_theme = if (comptime @hasField(App, "theme_preview"))
+                (if (render_reconciliation.alternate_screen_owns_rendering) null else app_theme_preview_runtime.Runtime(App).screenTheme(app))
+            else
+                null;
             var frame_shell = SurfaceFrameShell.init(
                 &app.shell,
                 presentation_shell,
                 active_committed_layout,
                 paste_events_enabled,
             );
+            const keep_terminal_background = keepsTerminalBackground(app);
             const result = try render_engine.frame_builder.buildAndFlushFrame(
                 app.alloc,
                 &frame_shell,
@@ -2151,6 +2238,7 @@ pub fn Runtime(comptime App: type) type {
                     .scroll_plan = scroll_plan,
                     .document_append = document_append,
                     .terminal_transition = render_reconciliation.terminal_transition,
+                    .proven_clear_floor = if (transcript_transition) |*transition| transition.clear_floor else 0,
                     .body_painter = .{ .ctx = &frame_ctx, .paint = FramePaintContext(App).paintBody },
                     .transcript_tail_painter = if (pending_paint_ctx) |*paint_ctx| .{
                         .ctx = paint_ctx,
@@ -2158,6 +2246,8 @@ pub fn Runtime(comptime App: type) type {
                     } else null,
                     .footer_painter = .{ .ctx = &frame_ctx, .paint = FramePaintContext(App).paintFooter },
                     .activity_painter = .{ .ctx = &frame_ctx, .paint = FramePaintContext(App).paintActivity },
+                    .screen_theme = screen_theme,
+                    .keep_terminal_background = keep_terminal_background,
                     .trace_counters = if (frame_diff_trace) &counters else null,
                     .observation = .{
                         .observer = &presentation_shell.ui_observer,
@@ -2169,6 +2259,11 @@ pub fn Runtime(comptime App: type) type {
                 },
             );
             const scroll_commit = result.scrollCommit(scroll_plan);
+            if (comptime @hasField(App, "theme_preview")) {
+                if (screen_theme != null and scroll_commit.physical_terminal_scroll_rows > 0) {
+                    app_theme_preview_runtime.Runtime(App).noteScrolledIntoHistory(app);
+                }
+            }
             if (frame_diff_trace) {
                 debug_trace.logf(
                     "frame_diff",
@@ -2215,6 +2310,8 @@ pub fn Runtime(comptime App: type) type {
                 restore_footer_prepare_state = false;
                 presentation_shell.has_committed_frame = true;
                 app_session_runtime.Runtime(App).notePaintedSaveFailure(app, agent);
+                // The transcript this frame committed, the screen agent's, holds every notice written to it before.
+                if (comptime @hasField(App, "owed_notices")) app.owed_notices.painted(agents.screenAgentOf(app).screen_id);
                 presentation_shell.terminal_reset_pending = false;
                 if (footer_frame.paint.reset_terminal) {
                     app.shell.terminal_reset_pending = false;
@@ -3459,6 +3556,9 @@ const ThemeQueryTerminal = struct {
     notification_enables: u8 = 0,
     scheme_queries: u8 = 0,
     background_queries: u8 = 0,
+    /// Whether writing the background query fails, as on a terminal that
+    /// went away.
+    background_query_fails: bool = false,
 
     pub fn enableThemeNotifications(self: *ThemeQueryTerminal) !void {
         self.notification_enables += 1;
@@ -3470,6 +3570,7 @@ const ThemeQueryTerminal = struct {
 
     pub fn requestThemeBackground(self: *ThemeQueryTerminal) !void {
         self.background_queries += 1;
+        if (self.background_query_fails) return error.BrokenPipe;
     }
 };
 
@@ -3519,8 +3620,17 @@ const PinExitTestApp = struct {
     applied_themes: shared_theme.AppliedThemes = .{},
     terminal: ThemeQueryTerminal = .{},
     terminal_input_runtime: ui_input.Runtime = .{},
+    /// The paste the input loop reads, as the app's `input_runtime.paste`.
+    input_runtime: struct { paste: TestPaste = .{} } = .{},
     /// Whether the committed frames gave the terminal fx's background.
     shadow_background: bool = false,
+
+    const TestPaste = struct {
+        on: bool = false,
+        pub fn active(self: TestPaste) bool {
+            return self.on;
+        }
+    };
 
     /// Notes the shadow for the monitor, as `main.zig` does.
     pub fn noteOwnBackground(self: *PinExitTestApp) void {
@@ -3552,6 +3662,156 @@ const PinExitTestApp = struct {
         io_mod.resetEnvironForTest();
     }
 };
+
+test "a switch out of a pinned theme during a paste or the native clear probe writes no theme byte until it ends" {
+    // From #5329's deep review: a settings change that left a pin during a
+    // bracketed paste wrote the theme notifications and the color-scheme
+    // request, and the terminal's `CSI ?997;1n` went into the paste (R3.8).
+    // After the paste the loop sends what the switch held, and then the read's
+    // query, so the read's guess waits for the report.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    defer ui_render.initTheme(false, null);
+    for ([_]enum { paste, probe }{ .paste, .probe }) |hold| {
+        errdefer std.debug.print("hold {t}\n", .{hold});
+        var env = std.process.Environ.Map.init(alloc);
+        defer env.deinit();
+        try env.put("HOME", home);
+        var app = PinExitTestApp.startPinned(&env, .off, null);
+        defer app.deinit();
+        const probe = &app.terminal_input_runtime.native_clear_probe;
+        switch (hold) {
+            .paste => app.input_runtime.paste.on = true,
+            .probe => try probe.begin(alloc, 1, 'x'),
+        }
+
+        try std.testing.expect(try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist"));
+        try std.testing.expectEqual(@as(u8, 0), app.terminal.background_queries);
+        try std.testing.expectEqual(@as(u8, 0), app.terminal.notification_enables);
+        try std.testing.expectEqual(@as(u8, 0), app.terminal.scheme_queries);
+
+        switch (hold) {
+            .paste => app.input_runtime.paste.on = false,
+            .probe => _ = probe.settle(),
+        }
+        // The loop's pass after the hold (`main.zig` `collectThemeFacts`):
+        // what the switch held first, and then the read.
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+        const now = io_mod.milliTimestamp();
+        try std.testing.expect(monitor.takeHeldSchemeRequest());
+        try std.testing.expect(!monitor.takeHeldSchemeRequest());
+        try std.testing.expectEqual(theme_monitor.QueryRequest.response_fence, monitor.takeQueryRequest(now).?);
+        for ("\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
+        try std.testing.expectEqual(theme_monitor.QueryRequest.background, monitor.takeQueryRequest(now).?);
+        for ("\x1b]11;rgb:0000/0000/0000\x1b\\" ++ "\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
+        try std.testing.expect(!monitor.takeSettledUpdate().?.light);
+    }
+}
+
+test "a switch whose query cannot be written while a paste's switch holds its scheme request still reads the terminal for the guess" {
+    // From #5860's deep review: a switch during a paste held its scheme
+    // request, and after the paste a second switch's background query failed
+    // to write before that switch sent the held request. The failed read kept
+    // COLORFGBG's guess for the request's report but cleared the mark, so the
+    // loop never read the terminal again and nothing settled the guess
+    // (`tests/tla/theme/ThemeReads.tla` Deadline).
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    defer ui_render.initTheme(false, null);
+    for ([_]bool{ true, false }) |terminal_answers| {
+        errdefer std.debug.print("terminal answers: {}\n", .{terminal_answers});
+        var env = std.process.Environ.Map.init(alloc);
+        defer env.deinit();
+        try env.put("HOME", home);
+        try env.put("COLORFGBG", "0;15");
+        var app = PinExitTestApp.startPinned(&env, .off, null);
+        defer app.deinit();
+        const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+
+        app.input_runtime.paste.on = true;
+        try std.testing.expect(try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist"));
+        app.input_runtime.paste.on = false;
+        // Before the loop's next pass, the theme is pinned and left again,
+        // and that switch cannot write its query.
+        _ = try Runtime(PinExitTestApp).applyThemeSetting(&app, "off");
+        app.terminal.background_query_fails = true;
+        _ = try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist");
+        try std.testing.expectEqual(@as(u8, 1), app.terminal.background_queries);
+        try std.testing.expectEqual(@as(u8, 1), app.terminal.scheme_queries);
+        try std.testing.expect(monitor.takeSettledUpdate() == null);
+
+        // No report comes, so the loop reads the terminal for the guess.
+        app.terminal.background_query_fails = false;
+        const now = io_mod.milliTimestamp();
+        try std.testing.expect(!monitor.takeHeldSchemeRequest());
+        try std.testing.expectEqual(@as(?theme_monitor.QueryRequest, .response_fence), monitor.takeQueryRequest(now));
+        for ("\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
+        try std.testing.expectEqual(theme_monitor.QueryRequest.background, monitor.takeQueryRequest(now).?);
+        if (terminal_answers) {
+            for ("\x1b]11;rgb:0000/0000/0000\x1b\\" ++ "\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
+            try std.testing.expect(!monitor.takeSettledUpdate().?.light);
+        } else {
+            // With no answer, COLORFGBG's light guess settles at the read's
+            // deadline.
+            for ("\x1b[?1;2c") |byte| _ = monitor.feed(byte, now);
+            monitor.poll(now + 10_000);
+            try std.testing.expect(monitor.takeSettledUpdate().?.light);
+        }
+    }
+}
+
+test "a switch out of a pinned theme writes no theme byte while nothing reads the terminal's replies" {
+    // From #5329's deep review: with the monitor not started, a reply would
+    // be typed into the composer, and the loop never turns the notifications
+    // on for such a terminal either.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    defer ui_render.initTheme(false, null);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("COLORFGBG", "15;0");
+    var app = PinExitTestApp.startPinned(&env, .off, null);
+    defer app.deinit();
+    app.terminal_input_runtime.terminal_theme_monitor.enabled = false;
+    try std.testing.expect(try Runtime(PinExitTestApp).applyThemeSetting(&app, "geist"));
+    try std.testing.expectEqual(@as(u8, 0), app.terminal.background_queries);
+    try std.testing.expectEqual(@as(u8, 0), app.terminal.notification_enables);
+    try std.testing.expectEqual(@as(u8, 0), app.terminal.scheme_queries);
+    // COLORFGBG settles at once.
+    try std.testing.expect(!shared_theme.current().light);
+}
+
+test "a switch out of a pinned theme whose redraw fails notes no terminal mode" {
+    // From #5298's first follow-up: COLORFGBG settles at once with no
+    // terminal to read, but the failed redraw puts the pin back, so the mode
+    // stays unknown (`redrawLeavingPin`).
+    const alloc = std.testing.allocator;
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("COLORFGBG", "0;15");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    ui_render.resetTerminalModeForTest();
+    defer ui_render.resetTerminalModeForTest();
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.initTheme(false, null);
+    ui_render.applyTheme(shared_theme.off(false), null);
+    shared_theme.setSource(null, .off);
+    var app: RetintFailsApp = .{ .alloc = alloc };
+    try std.testing.expect(!try Runtime(RetintFailsApp).applyThemeSetting(&app, "fx"));
+    try std.testing.expectEqual(shared_theme.Pin.off, shared_theme.sourcePin());
+    try std.testing.expect(shared_theme.terminalLight() == null);
+}
 
 test "a switch out of a pinned theme takes the mode fx learned, else the terminal's, else COLORFGBG's, else the pinned theme's" {
     // From FXC-3652: a launch with the theme pinned never learns the
@@ -4265,6 +4525,7 @@ fn expectPendingCardFramesAfter(
         } },
         .steering => {
             app.agent().stream.active = true;
+            app.agent().stream.phase = .thinking;
             app.agent().worker.steering_messages = &.{message};
         },
     }
@@ -4295,11 +4556,12 @@ fn expectPendingCardFramesAfter(
 }
 
 /// The activity row under a pending card: a submitted prompt that waits to
-/// start shows only its bullet until its wait has lasted the grace
-/// (`wait.wait_grace_ms`), and steering joins a turn whose model runs.
+/// start says Working from its first frame, also before its wait has lasted
+/// the grace (`wait.wait_grace_ms`), and steering shows the word of the turn
+/// it joins, here one whose model thinks.
 inline fn pendingCardActivityRow(comptime kind: PendingCardKind) []const u8 {
     return switch (kind) {
-        .submitted_prompt => "•",
+        .submitted_prompt => "• Working",
         .steering => "• Thinking",
     };
 }
@@ -4591,8 +4853,8 @@ fn sentMessageRow(screen: *const vt_emulator.Grid) !u16 {
 }
 
 /// Every cell from the column after the rail to the column before the right
-/// edge has `fill`, and the rail's column and the last one keep the
-/// terminal's background.
+/// edge has `fill`, the rail's column keeps the terminal's background, and
+/// the last column stays an empty plain cell.
 fn expectSentMessageFill(screen: *const vt_emulator.Grid, fill: vt_emulator.Color) !void {
     const row = try sentMessageRow(screen);
     try std.testing.expect(screen.cellAt(row, 1).?.style.bg.eql(.default));
@@ -4600,7 +4862,8 @@ fn expectSentMessageFill(screen: *const vt_emulator.Grid, fill: vt_emulator.Colo
     while (col < screen.cols) : (col += 1) {
         try std.testing.expect(screen.cellAt(row, col).?.style.bg.eql(fill));
     }
-    try std.testing.expect(screen.cellAt(row, screen.cols).?.style.bg.eql(.default));
+    const gap = screen.cellAt(row, screen.cols).?;
+    try std.testing.expect(gap.codepoint == ' ' and gap.style.eql(.{}));
 }
 
 test "a new terminal background on the same side repaints sent messages in its fill" {
@@ -4676,7 +4939,7 @@ test "turning the message background on repaints the sent messages on screen at 
 
 test "pending steering keeps every row above the thinking row after a terminal reset" {
     const alloc = std.testing.allocator;
-    const activity_and_footer = "\n• Thinking\n\n┃\n\nrun /login · ask · test-model\n";
+    const activity_and_footer = "\n• Working\n\n┃\n\nrun /login · ask · test-model\n";
     // Two queued messages, stacked.
     const stacked = try pendingSteeringRowsAfterReset(alloc, 12, .turn_summary, &.{ "SKILL_3_OLDER", "SKILL_4_NEWER" });
     defer alloc.free(stacked);
@@ -4709,7 +4972,7 @@ test "pending steering after a reset keeps every row when the turn's prompt ends
     const alloc = std.testing.allocator;
     const wrapped_message = "let's take it further though, and have astra implement it. have it be super careful, with lots of tests";
     const prompt_to_footer = "\n┃ run the tests\n\n";
-    const activity_and_footer = "\n• Thinking\n\n┃\n\nrun /login · ask · test-model\n";
+    const activity_and_footer = "\n• Working\n\n┃\n\nrun /login · ask · test-model\n";
     const stacked_cards = "┃ SKILL_3_OLDER\n\n┃ SKILL_4_NEWER\n";
     const wrapped_card =
         "┃ let's take it further though, and have astra implement it. have it be super\n" ++
@@ -5292,26 +5555,26 @@ test "file picker receipt aborts preserve authority and uncertain writes revoke 
         defer app.input_runtime.deinit(alloc);
         try app.input_runtime.textReplacementState().replace(alloc, "@file");
         const picker = &app.input_runtime.picker;
-        _ = picker.file_completion.reconcile(picker.activeFilePickerQuery(&app.input_runtime.edit_state), 0, true);
+        _ = picker.draft.file_completion.reconcile(picker.activeFilePickerQuery(&app.input_runtime.edit_state), 0, true);
         const values = [_]file_index.SearchResult{.{ .path = "file.txt", .kind = .file, .matched_spans = &.{} }};
-        picker.file_completion.stage(alloc, .{}, .ready, try state_mod.Rows.copy(alloc, &values));
-        app.file_picker_receipt = picker.file_completion.view(0, 0).receipt;
+        picker.draft.file_completion.stage(alloc, .{}, .ready, try state_mod.Rows.copy(alloc, &values));
+        app.file_picker_receipt = picker.draft.file_completion.view(0, 0).receipt;
         app.shell.render_requests.request(.footer);
         try Runtime(CoordinatorFaultTestApp).flushRequestedFrame(&app, (&app).agent());
-        try std.testing.expect(picker.file_completion.selected(0) != null);
-        picker.file_completion.stage(alloc, .{}, .ready, try state_mod.Rows.copy(alloc, &values));
-        app.file_picker_receipt = picker.file_completion.view(0, 0).receipt;
+        try std.testing.expect(picker.draft.file_completion.selected(0) != null);
+        picker.draft.file_completion.stage(alloc, .{}, .ready, try state_mod.Rows.copy(alloc, &values));
+        app.file_picker_receipt = picker.draft.file_completion.view(0, 0).receipt;
         app.fault = fault;
         app.shell.render_requests.request(.footer);
         if (fault == .preparation_error) {
             try std.testing.expectError(error.TestPreparationFailure, Runtime(CoordinatorFaultTestApp).flushRequestedFrame(&app, (&app).agent()));
         } else try Runtime(CoordinatorFaultTestApp).flushRequestedFrame(&app, (&app).agent());
-        try std.testing.expect(picker.file_completion.prepared != null);
-        try std.testing.expectEqual(fault == .preparation_error or fault == .input_pending, picker.file_completion.selected(0) != null);
+        try std.testing.expect(picker.draft.file_completion.prepared != null);
+        try std.testing.expectEqual(fault == .preparation_error or fault == .input_pending, picker.draft.file_completion.selected(0) != null);
         app.fault = .committed;
         try Runtime(CoordinatorFaultTestApp).flushRequestedFrame(&app, (&app).agent());
-        try std.testing.expect(picker.file_completion.prepared == null);
-        try std.testing.expectEqualStrings("file.txt", picker.file_completion.selected(0).?.path);
+        try std.testing.expect(picker.draft.file_completion.prepared == null);
+        try std.testing.expectEqualStrings("file.txt", picker.draft.file_completion.selected(0).?.path);
     }
 }
 
@@ -5887,7 +6150,7 @@ const CoordinatorTestApp = struct {
 
     pub fn prepareDirectoryCompletion(self: *CoordinatorTestApp) void {
         const completion = @import("../input/file_completion_state.zig");
-        const state = &self.input_runtime.picker.file_completion;
+        const state = &self.input_runtime.picker.draft.file_completion;
         const rows = completion.Rows.copy(self.alloc, self.file_completion_values) catch {
             state.stage(self.alloc, .{ .state = .ready }, .unavailable, null);
             return;
@@ -6269,33 +6532,33 @@ test "file picker real frame receipt promotes only visible rows and preserves pr
     app.file_completion_values = &first;
     try app.input_runtime.textReplacementState().replace(alloc, "@txt");
     completion.prepareFilePicker(&app, (&app).agent());
-    try std.testing.expect(app.input_runtime.picker.file_completion.selected(0) == null);
+    try std.testing.expect(app.input_runtime.picker.draft.file_completion.selected(0) == null);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
-    try std.testing.expectEqualStrings("b.txt", app.input_runtime.picker.file_completion.selected(0).?.path);
+    try std.testing.expectEqualStrings("b.txt", app.input_runtime.picker.draft.file_completion.selected(0).?.path);
     var grid: std.ArrayList(u8) = .empty;
     defer grid.deinit(alloc);
     try app.shell.shadow_vt.?.snapshot(&grid);
     try std.testing.expect(std.mem.find(u8, grid.items, "c.txt") != null);
     const picker = &app.input_runtime.picker;
-    picker.file_completion.navigate(&picker.file_completion_index, &picker.file_completion_window_start, 1);
+    picker.draft.file_completion.navigate(&picker.draft.file_completion_index, &picker.draft.file_completion_window_start, 1);
     const next = [_]file_index.SearchResult{.{ .path = "a.txt", .kind = .file, .matched_spans = &.{} }} ++ first;
     app.file_completion_values = &next;
-    picker.file_completion.retry();
+    picker.draft.file_completion.retry();
     completion.prepareFilePicker(&app, (&app).agent());
-    try std.testing.expectEqualStrings("c.txt", picker.file_completion.selected(picker.file_completion_index).?.path);
+    try std.testing.expectEqualStrings("c.txt", picker.draft.file_completion.selected(picker.draft.file_completion_index).?.path);
     // A catalog owns the frame while the completion stays staged.
     app.input_runtime.help_menu.active = true;
     completion.reconcileFilePicker(&app, (&app).agent());
     const prepared_revision = completion.filePickerView(&app).receipt.?.revision;
     app.shell.render_requests.request(.footer);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
-    try std.testing.expect(picker.file_completion.prepared != null);
-    try std.testing.expect(picker.file_completion.selected(picker.file_completion_index) == null);
+    try std.testing.expect(picker.draft.file_completion.prepared != null);
+    try std.testing.expect(picker.draft.file_completion.selected(picker.draft.file_completion_index) == null);
     app.input_runtime.help_menu.active = false;
     app.shell.render_requests.request(.footer);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expectEqual(prepared_revision, completion.filePickerView(&app).receipt.?.revision);
-    try std.testing.expectEqualStrings("c.txt", picker.file_completion.selected(picker.file_completion_index).?.path);
+    try std.testing.expectEqualStrings("c.txt", picker.draft.file_completion.selected(picker.draft.file_completion_index).?.path);
     try std.testing.expectEqual(@as(usize, 2), app.file_completion_calls);
 }
 
@@ -7244,7 +7507,7 @@ test "core.app_render_runtime keeps a cancelled row painted through its late end
     const finished = try rewritePublicationText(alloc, &physical, history.items);
     defer alloc.free(finished);
     try std.testing.expectEqualStrings(cancelled, finished);
-    try std.testing.expect(app.shell.transcript_commit_state.stable.flow_materialized);
+    try std.testing.expect(try app.shell.stableViewShownForTest(alloc));
     try std.testing.expectEqual(@as(u32, 0), try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset));
     const quiet = try rewritePublicationText(alloc, &physical, history.items);
     defer alloc.free(quiet);
@@ -7661,7 +7924,7 @@ test "core.app_render_runtime a resumed history keeps the rows above fx's start 
         try std.testing.expectEqual(read_offset, try file.length(std.testing.io));
         try std.testing.expectEqual(case.origin, app.shell.owned_top_row);
         try std.testing.expectEqual(.invalid, app.shell.transcriptCommitDiagnostic().state);
-        try std.testing.expect(app.shell.installed_flow_unwritten);
+        try std.testing.expect(app.shell.flow_unwritten);
         try std.testing.expect(app.shell.render_requests.hasPending());
         app.terminal_input_runtime.resetEscapeDecoder();
 
@@ -7754,7 +8017,7 @@ const ResumeGrowth = enum {
 
 /// The resumed flow's first frame committed and no history row is owed.
 fn resumedHistoryWritten(app: *const CoordinatorTestApp) bool {
-    return !app.shell.installed_flow_unwritten and
+    return !app.shell.flow_unwritten and
         !app.shell.historyCatchupPending() and
         app.shell.transcriptCommitDiagnostic().state == .stable;
 }

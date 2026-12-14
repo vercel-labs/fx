@@ -1143,7 +1143,8 @@ pub fn executeShell(
     }
 
     if (is_plain_candidate) {
-        const plain_res = try plain.inspectPlainDir(alloc, arena, real_root, home, &state_dir);
+        const include_specs = try policy.includeFor(arena, real_root);
+        const plain_res = try plain.inspectPlainDir(alloc, arena, real_root, home, include_specs, &state_dir);
         switch (plain_res) {
             .ok => |snap| {
                 var needs_copy = true;

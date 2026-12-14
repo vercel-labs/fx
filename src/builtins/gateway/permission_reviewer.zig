@@ -9,6 +9,7 @@ const model_capabilities = @import("../../core/config/model_capabilities.zig");
 const typesafe_permission_reviewer = @import("typesafe_permission_reviewer.zig");
 const token_pass = @import("../../core/gateway/token_pass.zig");
 const token_pass_team = @import("../../core/gateway/token_pass_team.zig");
+const refusal_reason = @import("refusal_reason.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -141,8 +142,8 @@ fn buildGatewayReview(
     cancel_flag: *std.atomic.Value(bool),
 ) ![]u8 {
     const config: *const GatewayConfig = @ptrCast(@alignCast(raw_config));
-    // No later request shares a review's prefix: the review data sits inside
-    // the policy instructions. A cache write would only add its premium.
+    // The system policy is identical across reviews; cache only that prefix
+    // without Gateway automatic tail writes on per-action data.
     return vercel_protocol.buildGatewayPendingToolReviewRequestBodyWithMaxOutputTokens(
         alloc,
         tools_json,
@@ -151,7 +152,8 @@ fn buildGatewayReview(
         follow_up,
         target_call_id,
         config.routing.apply(.{
-            .skip_cache_writes = vercel_model_policy.takesPromptCacheOptions(model),
+            .explicit_prefix_caching = true,
+            .cache_markers = vercel_model_policy.cacheMarkers(model),
             .single_system_message = vercel_model_policy.singleSystemMessage(model),
         }, .side),
         2048,
@@ -211,7 +213,8 @@ fn sendGatewayReview(
         return .cancelled;
     }
     if (stream.status != .ok) {
-        const failure = permission_auto_classifier.TransportFailure.ofHttpStatus(@backingInt(stream.status), stream.retry_after_seconds);
+        var failure = permission_auto_classifier.TransportFailure.ofHttpStatus(@backingInt(stream.status), stream.retry_after_seconds);
+        failure.gateway_reason = try refusal_reason.of(alloc, stream.status, stream.err_body, config.api_key);
         debug_trace.logf(
             "permission",
             "event=auto_review_transport result=failed kind={s} http_status={d}",
@@ -309,7 +312,15 @@ const FakeOutcome = enum {
     /// No connection opened in time: the path to the gateway is down.
     offline_error,
     unauthorized_http,
+    /// AI Gateway's answer once the key's user budget is spent.
+    budget_http,
+    /// A refusal whose message quotes the key the request sent.
+    key_quoting_http,
 };
+
+const budget_exceeded_body =
+    \\{"error":{"code":"quota_for_entity_exceeded","message":"User budget exceeded."}}
+;
 
 const FakeStream = struct {
     outcomes: []const FakeOutcome,
@@ -361,6 +372,8 @@ const FakeStream = struct {
             .permanent_http => .{ .status = @fromBackingInt(@intCast(400)) },
             .offline_error => error.ConnectionSetupTimedOut,
             .unauthorized_http => .{ .status = @fromBackingInt(@intCast(401)) },
+            .budget_http => .{ .status = .payment_required, .err_body = try alloc.dupe(u8, budget_exceeded_body) },
+            .key_quoting_http => .{ .status = .payment_required, .err_body = try alloc.dupe(u8, "{\"error\":{\"message\":\"Key test-key has no budget left.\"}}") },
         };
     }
 };
@@ -497,28 +510,36 @@ test "gateway review offers the read tool only when the review has stored answer
     try std.testing.expect(plain.first_offers_decision);
 }
 
-test "gateway review asks GPT-5.6 and later to skip cache writes" {
+test "gateway review caches only the static policy prefix per model family" {
     var cancel = std.atomic.Value(bool).init(false);
     const deadline = std.Io.Clock.Timestamp.fromNow(std.testing.io, .{
         .clock = .awake,
         .raw = .fromMilliseconds(1000),
     });
-    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Review the pending call." }};
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Review the pending call.", .cache_breakpoint = true }};
     const messages = [_]types.ChatMessage{
         .{ .role = .user, .content = "review_context_kind: normal\n" },
         .{ .role = .assistant, .tool_calls = &.{.{ .id = "call", .name = "shell", .arguments_json = "{}" }} },
     };
-    for ([_]struct { model: []const u8, skip: bool }{
-        .{ .model = reviewer_model, .skip = true },
-        .{ .model = "openai/gpt-6.1-sol", .skip = true },
-        .{ .model = "openai/gpt-5", .skip = false },
-        .{ .model = "anthropic/claude-haiku-5.5", .skip = false },
+    for ([_]struct { model: []const u8, openai_mode: bool, marker: ?[]const u8 }{
+        .{ .model = reviewer_model, .openai_mode = true, .marker = "\"promptCacheBreakpoint\":{\"mode\":\"explicit\"}" },
+        .{ .model = "openai/gpt-6.1-sol", .openai_mode = true, .marker = "\"promptCacheBreakpoint\":{\"mode\":\"explicit\"}" },
+        .{ .model = "openai/gpt-5", .openai_mode = false, .marker = null },
+        .{ .model = "anthropic/claude-haiku-5.5", .openai_mode = false, .marker = "\"cacheControl\":{\"type\":\"ephemeral\"}" },
+        .{ .model = "amazon/nova-pro", .openai_mode = false, .marker = "\"cachePoint\":{\"type\":\"default\"}" },
     }) |case| {
         var config: GatewayConfig = .{ .api_key = null, .chat_url = "" };
         const body = try buildGatewayReview(@ptrCast(&config), std.testing.allocator, case.model, "[]", &instructions, &messages, &.{}, "call", deadline, &cancel);
         defer std.testing.allocator.free(body);
-        try std.testing.expectEqual(case.skip, std.mem.find(u8, body, "\"promptCacheOptions\":{\"mode\":\"explicit\"}") != null);
-        // A review never asks the Gateway to cache.
+        try std.testing.expectEqual(case.openai_mode, std.mem.find(u8, body, "\"promptCacheOptions\":{\"mode\":\"explicit\"}") != null);
+        if (case.marker) |needle| {
+            try std.testing.expect(std.mem.find(u8, body, needle) != null);
+        } else {
+            try std.testing.expect(std.mem.find(u8, body, "promptCacheBreakpoint") == null);
+            try std.testing.expect(std.mem.find(u8, body, "cacheControl") == null);
+            try std.testing.expect(std.mem.find(u8, body, "cachePoint") == null);
+        }
+        // A review never asks the Gateway for automatic tail caching.
         try std.testing.expect(std.mem.find(u8, body, "\"caching\"") == null);
     }
 }
@@ -777,4 +798,40 @@ test "gateway reviewer sends again when no connection opens, and never after a s
     try std.testing.expectEqual(permission_auto_classifier.InvalidReason.transport_permanent, unauthorized.invalid);
     try std.testing.expectEqual(@as(usize, 1), unauthorized_fake.calls);
     try std.testing.expectEqual(@as(u16, 401), log.last().?.http_status);
+}
+
+test "a refused review keeps AI Gateway's reason for the person" {
+    var fake = FakeStream{ .outcomes = &.{ .budget_http, .valid } };
+    var log: permission_auto_classifier.AttemptLog = .{};
+    var request = testRequest();
+    request.attempt_log = &log;
+    const outcome = try reviewGatewayConfig(testConfig(&fake, null), std.testing.allocator, request, reviewer_model);
+    try std.testing.expectEqual(permission_auto_classifier.InvalidReason.transport_permanent, outcome.invalid);
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    const attempt = log.last().?;
+    try std.testing.expectEqual(@as(u16, 402), attempt.http_status);
+    try std.testing.expectEqualStrings("User budget exceeded. (HTTP 402 · quota_for_entity_exceeded)", attempt.gateway_reason.text());
+}
+
+test "a refused review's reason masks the key the body quotes" {
+    var fake = FakeStream{ .outcomes = &.{.key_quoting_http} };
+    var log: permission_auto_classifier.AttemptLog = .{};
+    var request = testRequest();
+    request.attempt_log = &log;
+    _ = try reviewGatewayConfig(testConfig(&fake, null), std.testing.allocator, request, reviewer_model);
+    const attempt = log.last().?;
+    const reason = attempt.gateway_reason.text();
+    try std.testing.expect(std.mem.find(u8, reason, "has no budget left") != null);
+    try std.testing.expect(std.mem.find(u8, reason, "test-key") == null);
+}
+
+test "a refused review without a body keeps no reason" {
+    var fake = FakeStream{ .outcomes = &.{.permanent_http} };
+    var log: permission_auto_classifier.AttemptLog = .{};
+    var request = testRequest();
+    request.attempt_log = &log;
+    _ = try reviewGatewayConfig(testConfig(&fake, null), std.testing.allocator, request, reviewer_model);
+    const attempt = log.last().?;
+    try std.testing.expectEqual(@as(u16, 400), attempt.http_status);
+    try std.testing.expectEqualStrings("", attempt.gateway_reason.text());
 }

@@ -169,27 +169,41 @@ pub const Client = struct {
             return .{ .spawn_failed = try arena.print("could not start provider '{s}': {s}", .{ display_name, @errorName(err) }) };
         };
 
-        var owned_stripped: std.ArrayList([]u8) = .empty;
-        errdefer {
-            for (owned_stripped.items) |s| gpa.free(s);
-            owned_stripped.deinit(gpa);
-        }
-        for (custom_secret_envs) |env_name| {
-            try owned_stripped.append(gpa, try gpa.dupe(u8, env_name));
-        }
+        const client = blk: {
+            var owned_stripped: std.ArrayList([]u8) = .empty;
+            errdefer {
+                for (owned_stripped.items) |s| gpa.free(s);
+                owned_stripped.deinit(gpa);
+            }
+            for (custom_secret_envs) |env_name| {
+                try owned_stripped.append(gpa, try gpa.dupe(u8, env_name));
+            }
 
-        const client = try gpa.create(Client);
-        errdefer gpa.destroy(client);
-        client.* = .{
-            .gpa = gpa,
-            .display_name = try gpa.dupe(u8, display_name),
-            .provider_name = try gpa.dupe(u8, display_name),
-            .provider_version = try gpa.dupe(u8, ""),
-            .features = .{},
-            .child = spawned.child,
-            .pid = spawned.child.id.?,
-            .slot = spawned.slot,
-            .extra_stripped_envs = try owned_stripped.toOwnedSlice(gpa),
+            const owned_display_name = try gpa.dupe(u8, display_name);
+            errdefer gpa.free(owned_display_name);
+            const owned_provider_name = try gpa.dupe(u8, display_name);
+            errdefer gpa.free(owned_provider_name);
+            const owned_provider_version = try gpa.dupe(u8, "");
+            errdefer gpa.free(owned_provider_version);
+            const extra_stripped_envs = try owned_stripped.toOwnedSlice(gpa);
+            errdefer {
+                for (extra_stripped_envs) |s| gpa.free(s);
+                gpa.free(extra_stripped_envs);
+            }
+
+            const c = try gpa.create(Client);
+            c.* = .{
+                .gpa = gpa,
+                .display_name = owned_display_name,
+                .provider_name = owned_provider_name,
+                .provider_version = owned_provider_version,
+                .features = .{},
+                .child = spawned.child,
+                .pid = spawned.child.id.?,
+                .slot = spawned.slot,
+                .extra_stripped_envs = extra_stripped_envs,
+            };
+            break :blk c;
         };
         errdefer client.close();
 
@@ -209,10 +223,13 @@ pub const Client = struct {
                     client.close();
                     return .{ .protocol_failed = msg };
                 }
+                const new_name = try gpa.dupe(u8, info.name);
+                errdefer gpa.free(new_name);
+                const new_version = try gpa.dupe(u8, info.version);
                 gpa.free(client.provider_name);
-                client.provider_name = try gpa.dupe(u8, info.name);
+                client.provider_name = new_name;
                 gpa.free(client.provider_version);
-                client.provider_version = try gpa.dupe(u8, info.version);
+                client.provider_version = new_version;
                 client.features = info.features;
                 return .{ .ok = client };
             },
