@@ -156,7 +156,7 @@ pub const FrameInvalidationSet = struct {
     pub fn remove(self: *FrameInvalidationSet, range: FrameInvalidationRange) bool {
         for (self.ranges(), 0..) |held, index| {
             if (!std.meta.eql(held, range)) continue;
-            std.mem.copyForwards(FrameInvalidationRange, self.items[index .. self.len - 1], self.items[index + 1 .. self.len]);
+            @memmove(self.items[index .. self.len - 1], self.items[index + 1 .. self.len]);
             self.len -= 1;
             return true;
         }
