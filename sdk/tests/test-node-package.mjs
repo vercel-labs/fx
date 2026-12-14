@@ -84,6 +84,9 @@ try {
 
   const archiveValidator = packageJob.match(/- name: Validate package archive\n\s+run: \|\n\s+node -e '([\s\S]*?)'/)?.[1];
   assert.ok(archiveValidator, "publisher archive validation must exist");
+  // The publisher keeps its pack reports in the job's own $RUNNER_TEMP; the
+  // test points it at this run's folder, where it writes the same names.
+  assert.match(archiveValidator, /process\.env\.RUNNER_TEMP/, "the archive check reads its report from $RUNNER_TEMP");
   const reportPath = join(temp, "libfx-pack.json");
   // Every file, at its path in the package, as `npm pack` reports them.
   const archiveFiles = new Set((await readdir(packageDir, { recursive: true, withFileTypes: true }))
@@ -91,11 +94,11 @@ try {
     .map((entry) => relative(packageDir, join(entry.parentPath, entry.name)).split(sep).join("/")));
   const archiveReport = [{ name: manifest.name, version: manifest.version, size: 0, files: [...archiveFiles].map(path => ({ path })) }];
   await writeFile(reportPath, JSON.stringify(archiveReport));
-  run(process.execPath, ["-e", archiveValidator.replace("/tmp/libfx-pack.json", reportPath)]);
+  run(process.execPath, ["-e", archiveValidator], { env: { RUNNER_TEMP: temp } });
   archiveReport[0].files = archiveReport[0].files.filter(({ path }) => path !== "fetch-cleanup.js");
   await writeFile(reportPath, JSON.stringify(archiveReport));
   assert.throws(
-    () => run(process.execPath, ["-e", archiveValidator.replace("/tmp/libfx-pack.json", reportPath)]),
+    () => run(process.execPath, ["-e", archiveValidator], { env: { RUNNER_TEMP: temp } }),
     /unexpected package file count|package is missing/,
   );
 
@@ -103,6 +106,7 @@ try {
   // libfx pins, then on sets it must reject.
   const platformValidator = packageJob.match(/- name: Validate platform package archives\n\s+run: \|\n\s+node -e '([\s\S]*?)'/)?.[1];
   assert.ok(platformValidator, "publisher platform package validation must exist");
+  assert.match(platformValidator, /process\.env\.RUNNER_TEMP/, "the platform check reads its reports from $RUNNER_TEMP");
   const manifestPath = join(temp, "libfx-manifest.json");
   const platformReportPath = join(temp, "libfx-native-pack.json");
   await writeFile(manifestPath, JSON.stringify(manifest));
@@ -110,8 +114,7 @@ try {
   const platformReport = Object.keys(manifest.optionalDependencies).map((name) => ({ name, version: manifest.version, size: 0, files: platformFiles }));
   const validatePlatforms = async (report) => {
     await writeFile(platformReportPath, JSON.stringify(report));
-    const script = platformValidator.replace("/tmp/libfx-manifest.json", manifestPath).replace("/tmp/libfx-native-pack.json", platformReportPath);
-    return spawnSync(process.execPath, ["-e", script], { encoding: "utf8" });
+    return spawnSync(process.execPath, ["-e", platformValidator], { encoding: "utf8", env: { ...process.env, RUNNER_TEMP: temp } });
   };
   const accepted = await validatePlatforms(platformReport);
   assert.equal(accepted.status, 0, accepted.stderr);

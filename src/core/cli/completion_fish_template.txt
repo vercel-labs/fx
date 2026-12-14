@@ -1,0 +1,100 @@
+# fish completion for fx. Load it with:
+#   fx completion fish | source
+
+function __fx_words
+    switch $argv[1]
+@@WORDS@@    end
+end
+
+function __fx_flags
+    switch $argv[1]
+@@FLAGS@@    end
+end
+
+function __fx_values
+    switch $argv[1]
+@@VALUES@@    end
+end
+
+function __fx_takes_value
+    contains -- $argv[1] @@TAKES_VALUE@@
+end
+
+function __fx_takes_key
+    contains -- $argv[1] @@TAKES_KEY@@
+end
+
+set -g __fx_keys @@KEYS@@
+
+function __fx_takes_settable_key
+    contains -- $argv[1] @@TAKES_SETTABLE_KEY@@
+end
+
+set -g __fx_settable_keys @@SETTABLE_KEYS@@
+
+function __fx_complete
+    set -l tokens (commandline -opc)
+    set -l cur (commandline -ct)
+    set -e tokens[1]
+    set -l path ''
+    set -l extra 0
+    set -l skip 0
+    set -l prev ''
+    for word in $tokens
+        set prev $word
+        if test $skip = 1
+            set skip 0
+            continue
+        end
+        switch $word
+            case '--*=*'
+                continue
+            case '-*'
+                __fx_takes_value $word; and set skip 1
+                continue
+        end
+        set -l names (__fx_words "$path" | string replace -r '\t.*' '')
+        if test $extra = 0; and contains -- $word $names
+            if test -z "$path"
+                set path $word
+            else
+                set path "$path $word"
+            end
+        else
+            set extra (math $extra + 1)
+        end
+    end
+    if test $skip = 1
+        set -l values (__fx_values $prev)
+        if test (count $values) -gt 0
+            printf '%s\n' $values
+        else
+            __fish_complete_path $cur
+        end
+        return
+    end
+    if string match -q -- '-*' $cur
+        __fx_flags "$path"
+        return
+    end
+    if test $extra -gt 0
+        __fish_complete_path $cur
+        return
+    end
+    if __fx_takes_settable_key "$path"
+        printf '%s\n' $__fx_settable_keys
+        return
+    end
+    if __fx_takes_key "$path"
+        printf '%s\n' $__fx_keys
+        return
+    end
+    set -l words (__fx_words "$path")
+    if test (count $words) -gt 0
+        printf '%s\n' $words
+    else
+        __fish_complete_path $cur
+    end
+end
+
+complete -c fx -f -a '(__fx_complete)'

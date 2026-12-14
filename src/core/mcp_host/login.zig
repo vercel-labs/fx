@@ -138,19 +138,14 @@ fn connect(port: u16) !std.Io.net.Stream {
 /// a byte: a listener that stopped taking returns fails the test instead of
 /// hanging it.
 fn readReply(stream: std.Io.net.Stream, out: []u8) []const u8 {
+    if (out.len == 0) return out[0..0];
+    var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    if ((std.posix.poll(&fds, 5000) catch 0) == 0) return out[0..0];
     var in: [512]u8 = undefined;
     var reader = stream.reader(testing.io, &in);
-    var n: usize = 0;
-    while (n < out.len) {
-        if (reader.interface.bufferedLen() == 0) {
-            var fds = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-            if ((std.posix.poll(&fds, 5000) catch 0) == 0) break;
-        }
-        const got = reader.interface.readSliceShort(out[n..]) catch break;
-        if (got == 0) break;
-        n += got;
-    }
-    return out[0..n];
+    // `readSliceShort` reads until `out` is full or the stream ends, on a socket too.
+    const got = reader.interface.readSliceShort(out) catch 0;
+    return out[0..got];
 }
 
 /// Sends one GET and returns the reply, as much of it as fits in `out`.

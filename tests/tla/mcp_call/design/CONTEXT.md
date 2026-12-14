@@ -6,13 +6,13 @@ This describes the code on `6bb36a928` (`origin/main` when this workspace was ma
 
 | Entry point | Where | What it does |
 | --- | --- | --- |
-| A model's MCP tool call | `src/core/tooling/tool_mcp_runtime.zig:379-405` (`isAvailableDynamicTool`, `callAdvertisedDynamicTool`) | Runs a dynamic tool only if the model step advertised it, through the runtime's `call_tool` capability |
+| A model's MCP tool call | `src/core/tooling/tool_mcp_runtime.zig:379-405` (`isAvailableDynamicTool`) and `src/core/tooling/tool_mcp_registry.zig` (`resolve`, `call`) | Runs a dynamic tool only if the model step advertised it, through the runtime's `call_tool` capability |
 | The app's MCP call | `src/core/app/app_agent_runtime.zig:466` (`callMcpTool`) → `src/core/app/app_mcp_runtime.zig:920-931` (`State.callTool`) | Leases the MCP host and calls its catalog |
 | The catalog call | `src/core/mcp_host/model.zig:195-235` (`Catalog.callTool`) | Checks access and the runtime generation, finds the server, reports the call to the UI observer (`:219`), and runs it |
 | The engine call | `src/core/mcp_host/runtime.zig:647-667` (`call`, `callObserved`), `:708-735` (`submit`) | Queues the call to the runtime's owner thread, waits, and sends a cancel once when the cancel flag is set, then waits for that too |
 | `fx mcp` verbs | `src/core/cli/cli_surface.zig:587` (top-level `mcp`), `:2273` (`mcp_verbs.run`); `src/core/mcp_host/verbs.zig:259` (`run`), `:349` (`list`), `:483` (`show`); spec in `src/builtins/commands.zig:144-147` | `fx mcp list`, `fx mcp show`, and the login and config verbs. There is no verb that calls a tool |
 | The shell tool's environment | `src/tools/shell/shell.zig:1925-1936` (`commandEnvironment`), `src/core/execution/command_environment.zig:12-34` (`Environment`) | Chooses the clean, user, or workspace environment a command runs in. It adds no fx variables a command could use to reach the session |
-| The bridge core (this change) | `src/core/mcp_host/mcp_call.zig` (`step`, `abstract`) | The pure decision this workspace designs. Nothing imports it yet except the MCP host's test block (`src/core/mcp_host/host.zig:136-141`, this change) |
+| The bridge core (this change) | `src/core/tool_bridge/core.zig` (`step`, `abstract`) | The pure decision this workspace designs. Nothing imports it yet except the MCP host's test block (`src/core/mcp_host/host.zig:136-141`, this change) |
 
 ## Data flow of a direct MCP call
 
@@ -20,7 +20,7 @@ This describes the code on `6bb36a928` (`origin/main` when this workspace was ma
 2. **Admission.** `tool_admission.requestPermissionOutcome` (`src/core/tooling/tool_admission.zig:1278`) decides the call. An MCP tool never takes the fast paths that skip review (`:1114-1124`, `:1333`), so it always meets the configured rules, then a saved-session rule, then the prompt or, in auto mode, the reviewer. Subagent workers prompt through `workerPrompter` (`:2101`).
 3. **Execution.** `Catalog.callTool` refuses when `access` does not allow the tool (`model.zig:203`, `:566-573`), when the advertised binding changed (`:204`), or when the authority's runtime generation changed (`:205`). It then calls `runtime.callObserved`.
 4. **Result.** `render` (`model.zig:835-853`) wraps the engine's answer, and `tool_result.extract` (`src/core/mcp/tool_result.zig:29-60`) parses it under a cap of `max(max_tool_result_bytes, 8 MiB)` (`:35`, `src/core/images/image_data.zig:7`). `serialize_capped` cuts the model's copy to `max_tool_result_bytes` and marks it truncated (`tool_result.zig:245-267`). The default is 64 KiB (`src/core/tooling/tool_result_limits.zig:7`).
-5. **Context.** `prepareCapturedToolModelOutput` (`src/core/agent/runtime/execution_memory.zig:655`) hands the result to `result_store.prepare` (`src/core/session/result_store.zig:66-96`). Above 16 KiB the model sees a 4 KiB preview and a handle (`:14-15`, `:458-463`). By then the MCP result is at most 64 KiB, so a larger result is already cut.
+5. **Context.** `prepareCapturedToolModelOutput` (`src/core/agent/runtime/execution_memory.zig`) hands the result to `result_store.prepare` (`src/core/session/result_store.zig`, `prepare`). Above 16 KiB the model sees a 4 KiB preview and a handle (`large_result_threshold_bytes`, `preview_bytes`). By then the MCP result is at most 64 KiB, so a larger result is already cut.
 
 ## Who owns each piece of state
 
@@ -69,5 +69,5 @@ The drivers run the real core. The harness (`tests/tla/drivers/mcp_call/harness.
 
 The bridge runs real sockets, threads, and the real core. Its tests fake only what a tool call lends it:
 
-- **`FakeTool`** (`src/core/mcp_host/mcp_call_bridge.zig`): a capability whose permission check allows or denies, can wait behind a gate as a prompt does, and whose call echoes the tool and arguments. The Zig tests use it for the happy path, a forged token, a denial, a client that leaves while its prompt waits, and the socket's removal.
+- **`FakeTool`** (`src/core/tool_bridge/bridge.zig`): a capability whose permission check allows or denies, can wait behind a gate as a prompt does, and whose call echoes the tool and arguments. The Zig tests use it for the happy path, a forged token, a denial, a client that leaves while its prompt waits, and the socket's removal.
 - **The E2E tests** (`tests/e2e/mcp-stdio.test.ts`, `fx mcp call`) fake only the model, with the fake gateway, and the MCP server, with `tests/e2e/fixtures/mcp-modern-stdio.mjs`. Everything between them is the built `zig-out/bin/fx`.

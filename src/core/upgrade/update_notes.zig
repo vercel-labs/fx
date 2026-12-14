@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const update_target = @import("update_target.zig");
 
 pub const Kind = enum {
@@ -15,7 +16,8 @@ pub const Destination = struct {
 
     pub fn writeUrl(self: Destination, writer: *std.Io.Writer) !void {
         switch (self.channel) {
-            .stable => try writer.print(
+            .stable => try fmt_rt.print(
+                writer,
                 "https://fx.sh/changelog#v{s}",
                 .{update_target.normalizeVersion(self.version)},
             ),
@@ -25,14 +27,16 @@ pub const Destination = struct {
                 if (self.previous_revision) |previous| {
                     if (!update_target.isValidRevision(previous)) return error.InvalidRevision;
                     if (!update_target.revisionsEqual(previous, revision)) {
-                        try writer.print(
+                        try fmt_rt.print(
+                            writer,
                             "https://github.com/vercel-labs/fx/compare/{s}...{s}",
                             .{ previous, revision },
                         );
                         return;
                     }
                 }
-                try writer.print(
+                try fmt_rt.print(
+                    writer,
                     "https://github.com/vercel-labs/fx/commit/{s}",
                     .{revision},
                 );

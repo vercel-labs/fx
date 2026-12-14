@@ -28,7 +28,6 @@ const MODEL = "openai/gpt-5";
 const TOOL_NAME = "mcp_fixture_echo";
 // How the compact view names that tool: its server, then what the tool does.
 const TOOL_ROW = "Fixture to echo";
-const REPO_ROOT = realpathSync(join(import.meta.dirname, "..", ".."));
 const VERSIONS: LegacyStreamableVersion[] = [
   "2025-11-25",
   "2025-06-18",
@@ -480,13 +479,12 @@ describe("version-scoped legacy MCP remote transports", () => {
         ], {
           models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
         });
-        const binary = join(REPO_ROOT, "zig-out", "bin", "fx");
         tui = await TmuxSession.create({
           isolated: true,
           cwd: root.workspace,
           width: 110,
           height: 34,
-          cmd: `${JSON.stringify(binary)} ask --auto --no-save ${JSON.stringify("Call the legacy HTTP URL-required fixture.")}`,
+          cmd: `${JSON.stringify(FX_BIN)} ask --auto --no-save ${JSON.stringify("Call the legacy HTTP URL-required fixture.")}`,
           remainOnExit: true,
           env: {
             ...fixtureEnv(root, gateway),
@@ -914,7 +912,8 @@ describe("version-scoped legacy MCP remote transports", () => {
     expect(result.code).toBe(0);
     expect(streamable.toolCallCalls).toBe(1);
     expect(toolResultText(gateway.requests[2]!.body, "call_mcp")).toContain(
-      "MCP server 'fixture' needs a login. Ask the user to run fx mcp login fixture in a terminal, then try again.",
+      // The server asked for scopes, so the model hears why it needs a login.
+      "MCP server 'fixture' needs a login: fixture asks for more access. Ask the user to run fx mcp login fixture in a terminal, then try again.",
     );
   }, 30_000);
 

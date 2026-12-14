@@ -893,6 +893,19 @@ test "classifies answers by their content" {
     for (init_cases) |case| try testing.expectEqual(case[1], classifyInitialize(test_config, (try wire.decode(case[0])).response.body));
 }
 
+test "a version the server writes with escapes is listed all the same" {
+    const cases = [_]struct { []const u8, Event }{
+        .{ "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"supportedVersions\":[\"2027\\u002d01\\u002d01\",\"2025\\u002d11\\u002d25\"]}}", .{ .discover_result = .{ .preferred = 0b10, .legacy = true } } },
+        .{ "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32022,\"message\":\"x\",\"data\":{\"supported\":[\"2026\\u002d07\\u002d28\"]}}}", .{ .unsupported_version = .{ .preferred = 1 } } },
+    };
+    for (cases) |case| try testing.expectEqual(case[1], classifyDiscover(test_config, (try wire.decode(case[0])).response.body));
+
+    // An escape that is not valid, or a lone surrogate, spoils the list: an error, never a listed version.
+    for ([_][]const u8{ "[\"2027\\u00zz01\\u002d01\"]", "[\"2026\\u002d07\\u002d28\",\"\\ud800\"]" }) |bad| {
+        try testing.expectError(error.InvalidJson, listedIn(test_config, bad));
+    }
+}
+
 test "over HTTP, 404 with -32601 to the probe is a modern server without discovery" {
     const not_found = (try wire.decode("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")).response.body;
     try testing.expectEqual(Event.discover_not_implemented, classifyDiscoverHttp(test_config, 404, not_found));

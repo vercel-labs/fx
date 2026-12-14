@@ -1,9 +1,12 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
+const builtin_commands = @import("../../builtins/commands.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 const session = @import("session.zig");
 const session_codec = @import("session_codec.zig");
 const session_child_store = @import("session_child_store.zig");
@@ -65,6 +68,9 @@ fn latestCheckpointHistoryIndex(history: []const session.HistoryTurn) usize {
 }
 
 pub const ResumableSessionContinuation = store_types.ResumableSessionContinuation;
+pub const list_cursor_max_bytes = summary_codec.list_cursor_max_bytes;
+pub const formatListCursor = summary_codec.formatListCursor;
+pub const parseListCursor = summary_codec.parseListCursor;
 pub const ResumableSessionPage = store_types.ResumableSessionPage;
 pub const SessionListScope = store_types.SessionListScope;
 pub const SessionListPage = store_types.SessionListPage;
@@ -72,8 +78,11 @@ pub const LiveState = store_types.LiveState;
 pub const LiveAgent = store_types.LiveAgent;
 pub const LiveSession = store_types.LiveSession;
 pub const LiveSessionList = store_types.LiveSessionList;
-pub const session_list_default_limit: usize = 100;
-pub const session_list_max_limit: usize = 100;
+/// The most sessions one page returns, as `fx sessions --limit` takes it.
+pub const session_list_max_limit: usize = builtin_commands.sessions_limit_max;
+/// A page with no limit given is a full page, so it is never above the limit
+/// that the page check enforces.
+pub const session_list_default_limit: usize = session_list_max_limit;
 const automatic_legacy_max_bytes = store_types.automatic_legacy_max_bytes;
 const StoreContext = store_types.StoreContext;
 
@@ -171,22 +180,19 @@ pub const Store = struct {
         var directory = (try self.openRememberedDirectory(false)) orelse return null;
         defer directory.close();
         const name = self.rememberedSessionFilename();
-        const path_stat = directory.dir.statFile(io_mod.getIo(), &name, .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => return null,
-            else => return err,
-        };
-        if (path_stat.kind != .file) return error.InvalidRememberedSession;
-        var file = directory.dir.openFile(io_mod.getIo(), &name, .{
-            .mode = .read_only,
-            .allow_directory = false,
-            .follow_symlinks = false,
-            .resolve_beneath = true,
-        }) catch |err| switch (err) {
-            error.FileNotFound => return null,
-            else => return err,
-        };
+        var file = (try openRememberedFile(directory.dir, &name)) orelse return null;
         defer file.close(io_mod.getIo());
         return try readRememberedSessionFile(alloc, &file);
+    }
+
+    /// Opens the remembered selection read-only, never through a link. A link or
+    /// other non-regular file is an invalid selection, refused without a wait.
+    fn openRememberedFile(dir: std.Io.Dir, name: []const u8) !?std.Io.File {
+        return io_mod.openExistingReadOnlyRegularFile(dir, name, .no_follow) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            error.DurablePathUnsafe => return error.InvalidRememberedSession,
+            else => return err,
+        };
     }
 
     fn readRememberedSessionFile(alloc: Allocator, file: *std.Io.File) ![]u8 {
@@ -628,7 +634,7 @@ fn canonicalSnapshotLeaf(image: session.ImageAttachment, stored: []const u8) ![]
         }
     }
     var expected_buffer: [128]u8 = undefined;
-    const expected = std.mem.print(
+    const expected = fmt_rt.bufPrint(
         &expected_buffer,
         "image-{d}-{s}.bin",
         .{ image.id, digest[0..16] },
@@ -1112,6 +1118,48 @@ test "exact legacy read does not create state" {
         error.FileNotFound,
         std.Io.Dir.accessAbsolute(io_mod.getIo(), commit_lock, .{}),
     );
+}
+
+test "FXC-2762: a FIFO remembered selection is refused at once, and the read never waits for a writer" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const fifo = try arena.dupeSentinel(u8, try std.Io.Dir.path.join(arena, &.{ root, "remembered" }), 0);
+    try testing_fifo.makeFifo(fifo.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+    const opened = Store.openRememberedFile(tmp.dir, "remembered");
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectError(error.InvalidRememberedSession, opened);
+}
+
+test "FXC-2762: a regular remembered selection reads back through the regular-file helper" {
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "workspace");
+    _ = try tmp.dir.createDirPathStatus(io, "home/.fx/sessions", .fromMode(0o700));
+    const alloc = std.testing.allocator;
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var store = try Store.initReadOnlyFromHome(alloc, home, workspace);
+    defer store.deinit(alloc);
+
+    var directory = (try store.openRememberedDirectory(true)).?;
+    defer directory.close();
+    const name = store.rememberedSessionFilename();
+    try directory.dir.writeFile(io, .{ .sub_path = &name, .data = "session-1\n", .flags = .{ .permissions = .fromMode(0o600) } });
+    const id = (try store.readRememberedSessionId(alloc)).?;
+    defer alloc.free(id);
+    try std.testing.expectEqualStrings("session-1", id);
 }
 
 test "remembered session IDs are bounded and unambiguous" {

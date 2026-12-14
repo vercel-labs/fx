@@ -114,6 +114,9 @@ pub const PromptHistoryRuntime = struct {
     ) RecordOutcome {
         if (!self.enabled) return .skipped_disabled;
         if ((self.provider == null and self.store == null) or !self.writes_available) {
+            // A failure that stopped writes still owes its warning until it
+            // is shown.
+            if (self.last_append_error != null and !self.append_warning_active) return .warning;
             return .skipped_unavailable;
         }
 
@@ -130,10 +133,7 @@ pub const PromptHistoryRuntime = struct {
             if (err == error.PromptHistoryLockUnsupported) {
                 self.writes_available = false;
             }
-            if (!self.append_warning_active) {
-                self.append_warning_active = true;
-                return .warning;
-            }
+            if (!self.append_warning_active) return .warning;
             return .trace_only;
         };
 
@@ -160,6 +160,13 @@ pub const PromptHistoryRuntime = struct {
                 break :blk .appended;
             },
         };
+    }
+
+    /// Call after the `.warning` notice is shown, so later failures in the
+    /// same interval stay quiet. A notice that was not shown keeps the next
+    /// failure a `.warning`.
+    pub fn noteAppendWarningShown(self: *PromptHistoryRuntime) void {
+        self.append_warning_active = true;
     }
 
     pub fn clearWorkspace(
@@ -313,6 +320,11 @@ test "runtime emits one append warning per failure interval and resets after suc
         runtime.recordAccepted(alloc, 1, "/tmp/workspace", "one"),
     );
     try std.testing.expectEqual(
+        RecordOutcome.warning,
+        runtime.recordAccepted(alloc, 2, "/tmp/workspace", "one again"),
+    );
+    runtime.noteAppendWarningShown();
+    try std.testing.expectEqual(
         RecordOutcome.trace_only,
         runtime.recordAccepted(alloc, 2, "/tmp/workspace", "two"),
     );
@@ -331,6 +343,41 @@ test "runtime emits one append warning per failure interval and resets after suc
     try std.testing.expectEqual(
         RecordOutcome.warning,
         runtime.recordAccepted(alloc, 4, "/tmp/workspace", "four"),
+    );
+}
+
+fn lockUnsupported(_: ?*anyopaque, _: std.Io.File) anyerror!bool {
+    return error.LockUnsupported;
+}
+
+test "runtime keeps the unsupported-lock warning until it is shown, then stops writing" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var runtime = PromptHistoryRuntime{};
+    defer runtime.deinit(alloc);
+    _ = try runtime.initialize(alloc, home, true, true);
+    runtime.setStoreLockOpsForTest(.{ .try_lock = lockUnsupported });
+
+    try std.testing.expectEqual(
+        RecordOutcome.warning,
+        runtime.recordAccepted(alloc, 1, "/tmp/workspace", "one"),
+    );
+    try std.testing.expectEqual(
+        RecordOutcome.warning,
+        runtime.recordAccepted(alloc, 2, "/tmp/workspace", "two"),
+    );
+    try std.testing.expectEqual(
+        @as(?anyerror, error.PromptHistoryLockUnsupported),
+        runtime.lastAppendError(),
+    );
+    runtime.noteAppendWarningShown();
+    try std.testing.expectEqual(
+        RecordOutcome.skipped_unavailable,
+        runtime.recordAccepted(alloc, 3, "/tmp/workspace", "three"),
     );
 }
 

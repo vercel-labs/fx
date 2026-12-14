@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { homedir, tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { runFx } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
@@ -64,6 +64,14 @@ function isolatedAccount(): string {
   return account;
 }
 
+function spawnFailureCause(result: SpawnSyncReturns<string>): string {
+  return (
+    result.stderr?.trim() ||
+    result.error?.message ||
+    (result.signal ? `killed by ${result.signal}` : `exit status ${result.status}`)
+  );
+}
+
 function deleteKeychainItem(account: string): void {
   if (!account.startsWith(TEST_ACCOUNT_PREFIX)) {
     throw new Error("refusing to delete a non-test OAuth Keychain account");
@@ -73,8 +81,8 @@ function deleteKeychainItem(account: string): void {
     ["delete-generic-password", "-a", account, "-s", OAUTH_SERVICE],
     { encoding: "utf8" },
   );
-  if (result.status === 0 || result.stderr.includes("could not be found")) return;
-  throw new Error(`isolated OAuth Keychain cleanup failed: ${result.stderr.trim()}`);
+  if (result.status === 0 || result.stderr?.includes("could not be found")) return;
+  throw new Error(`isolated OAuth Keychain cleanup failed: ${spawnFailureCause(result)}`);
 }
 
 function loadKeychainItem(account: string, home: string): string | null {
@@ -90,8 +98,8 @@ function loadKeychainItem(account: string, home: string): string | null {
     },
   );
   if (result.status === 0) return result.stdout.trim();
-  if (result.stderr.includes("keychain status=-25300")) return null;
-  throw new Error(`isolated OAuth Keychain lookup failed: ${result.stderr.trim()}`);
+  if (result.stderr?.includes("keychain status=-25300")) return null;
+  throw new Error(`isolated OAuth Keychain lookup failed: ${spawnFailureCause(result)}`);
 }
 
 function productionMetadata(): string | null {
@@ -101,8 +109,8 @@ function productionMetadata(): string | null {
     { encoding: "utf8" },
   );
   if (result.status === 0) return `${result.stdout}\n${result.stderr}`;
-  if (result.stderr.includes("could not be found")) return null;
-  throw new Error(`production OAuth Keychain metadata lookup failed: ${result.stderr.trim()}`);
+  if (result.stderr?.includes("could not be found")) return null;
+  throw new Error(`production OAuth Keychain metadata lookup failed: ${spawnFailureCause(result)}`);
 }
 
 function startOAuthIssuer() {

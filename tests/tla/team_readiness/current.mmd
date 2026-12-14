@@ -1,0 +1,17 @@
+%% TeamPick.tla, Design = "current": the code on main.
+%% Broken rules: NeverDefaultKnownRefused, PassingNeverRefused, RefusalRecorded,
+%% DefaultPresserSwitches, KnowableDefaultNotRefused.
+stateDiagram-v2
+  [*] --> ListOpen: you run /login, vercel, oauth
+  ListOpen: Team list open, saved team preselected (never checked)
+  ListOpen --> Checking: you press Enter
+  Checking: Checking the one team you picked
+  Checking --> Switched: AI Gateway lists models
+  Checking --> Refused: anything else (403, 429, 5xx, no models, 401)
+  Refused: "could not be validated", list closed, nothing saved, nothing recorded
+  Refused --> ListOpen: you run /login again
+  note right of ListOpen
+    BREAKS NeverDefaultKnownRefused: the refused saved team is preselected again.
+    Shortest path: open, Enter (403), open.
+  end note
+  Switched --> [*]

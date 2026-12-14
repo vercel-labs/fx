@@ -15,7 +15,7 @@ case "$mode" in bug | late) ;; *)
     exit 2
     ;;
 esac
-root="$(cd "$(dirname "$0")/../../../.." && pwd)"
+root="$(CDPATH='' cd -- "$(dirname -- "$0")/../../../.." && pwd)"
 work="$(mktemp -d "${TMPDIR:-/tmp}/fx-row-order-mutant.XXXXXX")"
 tar -C "$root" --exclude=.git --exclude=.zig-cache --exclude=zig-out --exclude=node_modules -cf - . | tar -C "$work" -xf -
 python3 - "$work" "$mode" <<'PY'
@@ -31,5 +31,5 @@ for edit in plan["edits"]:
         sys.exit(f"{edit['file']}: the find string must occur exactly once")
     open(path, "w").write(text.replace(edit["find"], edit["replace"]))
 PY
-(cd "$work" && zig build -Doptimize=ReleaseSafe)
+(CDPATH='' cd -- "$work" && zig build -Doptimize=ReleaseSafe)
 FX_WORKTREE="$work" bun "$work/tests/tla/drivers/agents_menu/row-order.ts" --runs "${RUNS:-3}"

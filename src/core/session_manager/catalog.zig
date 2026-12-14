@@ -5,7 +5,7 @@
 //! `del` (a tombstone), appended under `index.lock` and never fsynced.
 //! Folding it keeps the newest record per id; a tombstone is final, so a
 //! deleted id never comes back (`tests/tla/session_manager/Catalog.tla` `NoResurrection`).
-//! `list` reads only the index and self-heals entries whose folder is gone;
+//! `list` and `resolve` reconcile the index with the published folders;
 //! `rebuild` re-derives it from the folders and sweeps `.tmp` and `.trash`.
 //!
 //! Pure core: `encodeRecord`, `decodeRecord` and `Index.fold`.
@@ -16,15 +16,19 @@ const storage = @import("storage.zig");
 const log_mod = @import("log.zig");
 const session_mod = @import("session.zig");
 const diag = @import("diag.zig");
+const lock_wait = @import("lock_wait.zig");
+const testing_corpus = @import("testing_corpus.zig");
 
 const index_name = "index.jsonl";
 const index_tmp_name = "index.jsonl.tmp";
 const lock_name = "index.lock";
+/// How long an index write sleeps between tries of a held `index.lock`.
+const index_lock_retry_ms: u64 = 5;
 
 /// A `.tmp` entry younger than this may be a publish in progress.
 const sweep_after_ms: i64 = 60 * 60 * 1000;
 
-pub const host_count = @typeInfo(schema.Host).@"enum".field_names.len;
+const host_count = @typeInfo(schema.Host).@"enum".field_names.len;
 
 pub const Summary = struct {
     id: []const u8,
@@ -33,6 +37,9 @@ pub const Summary = struct {
     host: schema.Host,
     /// The workspace in effect.
     workspace: []const u8,
+    /// The workspace line 1 names: where the session was made (D113). Null
+    /// in an entry an older fx wrote, which the next list reads again.
+    origin: ?[]const u8 = null,
     /// Raw JSON string, as set.
     title: ?[]const u8 = null,
     /// Raw JSON string, as set (D18).
@@ -40,13 +47,21 @@ pub const Summary = struct {
     parent: ?[]const u8 = null,
     created_ms: u64,
     updated_ms: u64,
-    /// Turns that ended, committed or interrupted.
+    /// Turns that ended, committed or interrupted, but a turn that continues
+    /// an earlier one (D111).
     turns: u64,
-    /// When each host last opened the session; 0 means never.
+    /// For each host, the session's message time when that host last
+    /// worked in it (D104, D110); older indexes hold the open time. 0 means
+    /// never.
     opened_ms: [host_count]u64 = @splat(0),
+    /// The log these facts were read from. A reader re-reads the log only
+    /// when its own stamp differs, so an entry that a crash, an older build,
+    /// or a missing write left behind is repaired on the next list instead of
+    /// staying wrong (D107). Zero means an entry no reader can trust.
+    log: session_mod.LogStamp = .{},
 };
 
-pub const Record = union(enum) {
+const Record = union(enum) {
     put: Summary,
     /// Read from indexes that older builds wrote; a resume now writes a
     /// whole `put` (D42).
@@ -58,7 +73,7 @@ pub const Record = union(enum) {
 // Pure core
 
 /// Appends one framed index line.
-pub fn encodeRecord(gpa: std.mem.Allocator, out: *std.ArrayList(u8), record: Record) log_mod.FrameError!void {
+fn encodeRecord(gpa: std.mem.Allocator, out: *std.ArrayList(u8), record: Record) log_mod.FrameError!void {
     var payload: std.ArrayList(u8) = .empty;
     defer payload.deinit(gpa);
     switch (record) {
@@ -67,6 +82,10 @@ pub fn encodeRecord(gpa: std.mem.Allocator, out: *std.ArrayList(u8), record: Rec
             try schema.appendJsonString(gpa, &payload, p.id);
             try payload.print(gpa, ",\"role\":\"{s}\",\"host\":\"{s}\",\"workspace\":", .{ @tagName(p.role), @tagName(p.host) });
             try schema.appendJsonString(gpa, &payload, p.workspace);
+            if (p.origin) |origin| {
+                try payload.appendSlice(gpa, ",\"origin\":");
+                try schema.appendJsonString(gpa, &payload, origin);
+            }
             if (p.title) |title| {
                 try payload.appendSlice(gpa, ",\"title\":");
                 try payload.appendSlice(gpa, title);
@@ -85,6 +104,11 @@ pub fn encodeRecord(gpa: std.mem.Allocator, out: *std.ArrayList(u8), record: Rec
                 try payload.print(gpa, "{d}", .{ts});
             }
             try payload.append(gpa, ']');
+            // The log the entry was made from, and the rules its time and
+            // turn count follow. An entry without them or without its
+            // origin, such as one an older fx wrote, is repaired by the next
+            // list (D107, D110, D111, D113).
+            try payload.print(gpa, ",\"log\":{d},\"log_mtime\":{d},\"updated_key\":\"{s}\",\"turns_key\":\"{s}\"", .{ p.log.len, p.log.mtime_ms, updated_key, turns_key });
         },
         .opened => |o| {
             try payload.appendSlice(gpa, "{\"op\":\"opened\",\"id\":");
@@ -100,33 +124,66 @@ pub fn encodeRecord(gpa: std.mem.Allocator, out: *std.ArrayList(u8), record: Rec
     try log_mod.appendFramed(gpa, out, payload.items);
 }
 
+/// The rule a `put`'s `updated` follows: the newest message (D110). An entry
+/// that names no rule, or another one, is re-read from its log by the next
+/// list.
+const updated_key = "message";
+
+/// The rule a `put`'s `turns` follows: each turn that ended, with a turn a
+/// later turn continues counted once (D111). An entry that names no rule, or
+/// another one, is re-read from its log by the next list.
+const turns_key = "ended";
+
 /// Parses one index line, newline included. Null for a line that fails
 /// its checksum or does not parse.
 pub fn decodeRecord(arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}!?Record {
     const payload = log_mod.checkFrame(line) catch return null;
     const object = try std.mem.concat(arena, u8, &.{ payload, "}" });
-    const f = schema.Fields.parseObject(arena, object) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.BadBody => null,
-    };
-    const op = f.req([]const u8, "op") catch return null;
-    const id = f.req([]const u8, "id") catch return null;
+    const f = schema.Fields.parseObject(arena, object) catch |err| return unreadable(err);
+    const op = f.req([]const u8, "op") catch |err| return unreadable(err);
+    const id = f.req([]const u8, "id") catch |err| return unreadable(err);
+    // The index is outside data: a hand-edited or corrupted line must never
+    // carry a name into the session folder, so an id that is not a session id
+    // rejects the line like a bad checksum does (R3.1, R3.2).
+    if (!schema.validId(id)) return null;
     if (std.mem.eql(u8, op, "put")) {
         var summary: Summary = .{
             .id = id,
-            .role = f.req(schema.Role, "role") catch return null,
-            .host = f.req(schema.Host, "host") catch return null,
-            .workspace = f.req([]const u8, "workspace") catch return null,
+            .role = f.req(schema.Role, "role") catch |err| return unreadable(err),
+            .host = f.req(schema.Host, "host") catch |err| return unreadable(err),
+            .workspace = f.req([]const u8, "workspace") catch |err| return unreadable(err),
+            .origin = f.opt([]const u8, "origin") catch |err| return unreadable(err),
             .title = f.raw("title"),
             .language = f.raw("language"),
-            .parent = f.opt([]const u8, "parent") catch return null,
-            .created_ms = f.req(u64, "created") catch return null,
-            .updated_ms = f.req(u64, "updated") catch return null,
-            .turns = f.req(u64, "turns") catch return null,
+            .parent = f.opt([]const u8, "parent") catch |err| return unreadable(err),
+            .created_ms = f.req(u64, "created") catch |err| return unreadable(err),
+            .updated_ms = f.req(u64, "updated") catch |err| return unreadable(err),
+            .turns = f.req(u64, "turns") catch |err| return unreadable(err),
         };
+        // An older build wrote no stamp, so the entry cannot be trusted and
+        // the next list repairs it from the log (D107). Half a stamp is a
+        // damaged line, not an absent one, so it rejects the line.
+        const log_len: ?u64 = f.opt(u64, "log") catch |err| return unreadable(err);
+        const log_mtime: ?u64 = f.opt(u64, "log_mtime") catch |err| return unreadable(err);
+        if ((log_len == null) != (log_mtime == null)) return null;
+        // An entry an older fx wrote holds the time of its newest activity
+        // line, not of its newest message, so its stamp proves nothing
+        // about its time: the next list repairs it, once (D110).
+        const key = f.opt([]const u8, "updated_key") catch |err| return unreadable(err);
+        // An entry an older fx wrote may count a continued turn twice, so it
+        // is re-read once too (D111).
+        const turns_rule = f.opt([]const u8, "turns_key") catch |err| return unreadable(err);
+        // An entry an older fx wrote cannot say where the session was made,
+        // so it is re-read once too (D113).
+        const current = (if (key) |name| std.mem.eql(u8, name, updated_key) else false) and
+            (if (turns_rule) |name| std.mem.eql(u8, name, turns_key) else false) and
+            summary.origin != null;
+        if (log_len) |len| {
+            if (current) summary.log = .{ .len = len, .mtime_ms = log_mtime.? };
+        }
         const opened = f.raw("opened") orelse return null;
         summary.opened_ms = plainTimes(opened) orelse blk: {
-            const times = f.req([]const u64, "opened") catch return null;
+            const times = f.req([]const u64, "opened") catch |err| return unreadable(err);
             if (times.len != host_count) return null;
             break :blk times[0..host_count].*;
         };
@@ -135,14 +192,23 @@ pub fn decodeRecord(arena: std.mem.Allocator, line: []const u8) error{OutOfMemor
     if (std.mem.eql(u8, op, "opened")) {
         return .{ .opened = .{
             .id = id,
-            .host = f.req(schema.Host, "host") catch return null,
-            .ts_ms = f.req(u64, "ts") catch return null,
+            .host = f.req(schema.Host, "host") catch |err| return unreadable(err),
+            .ts_ms = f.req(u64, "ts") catch |err| return unreadable(err),
         } };
     }
     if (std.mem.eql(u8, op, "del")) {
-        return .{ .del = .{ .id = id, .ts_ms = f.req(u64, "ts") catch return null } };
+        return .{ .del = .{ .id = id, .ts_ms = f.req(u64, "ts") catch |err| return unreadable(err) } };
     }
     return null;
+}
+
+/// A field that does not parse makes its index line unreadable, but
+/// running out of memory while reading it stays an error.
+fn unreadable(err: schema.BodyError) error{OutOfMemory}!?Record {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.BadBody => null,
+    };
 }
 
 /// Pure: `opened` as `encodeRecord` writes it, `[t,t,...]` with one plain
@@ -161,14 +227,14 @@ fn plainTimes(raw: []const u8) ?[host_count]u64 {
     return if (it.next() == null) times else null;
 }
 
-pub const Entry = struct {
+const Entry = struct {
     summary: Summary,
     deleted: bool,
 };
 
 /// The folded index: the newest summary per id, and every tombstone.
 /// Owns everything through its arena.
-pub const Index = struct {
+const Index = struct {
     arena: std.heap.ArenaAllocator,
     entries: std.array_hash_map.String(Entry) = .empty,
     /// Lines that failed their checksum or did not parse.
@@ -176,14 +242,14 @@ pub const Index = struct {
     /// Lines folded.
     lines: u64 = 0,
 
-    pub fn deinit(index: *Index) void {
+    fn deinit(index: *Index) void {
         index.arena.deinit();
     }
 
     /// Pure: about how large the index is with one line per id, from the
     /// `folded_bytes` it was folded from and the share of its lines that
     /// are still the newest of their id.
-    pub fn liveBytes(index: *const Index, folded_bytes: usize) usize {
+    fn liveBytes(index: *const Index, folded_bytes: usize) usize {
         if (index.lines == 0) return 0;
         // At most `folded_bytes`, so the cast holds.
         return @intCast(@as(u128, folded_bytes) * @min(index.entries.count(), index.lines) / index.lines);
@@ -191,7 +257,7 @@ pub const Index = struct {
 
     /// Pure: folds index bytes. A bad line is counted and skipped; a torn
     /// final line is ignored.
-    pub fn fold(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!Index {
+    fn fold(gpa: std.mem.Allocator, bytes: []const u8) error{OutOfMemory}!Index {
         var index: Index = .{ .arena = .init(gpa) };
         errdefer index.deinit();
         const arena = index.arena.allocator();
@@ -207,7 +273,7 @@ pub const Index = struct {
         return index;
     }
 
-    pub fn apply(index: *Index, record: Record) error{OutOfMemory}!void {
+    fn apply(index: *Index, record: Record) error{OutOfMemory}!void {
         const arena = index.arena.allocator();
         switch (record) {
             .put => |summary| {
@@ -236,7 +302,19 @@ pub const Index = struct {
         }
     }
 
-    pub fn isDeleted(index: *const Index, id: []const u8) bool {
+    fn recoveredSummary(index: *const Index, arena: std.mem.Allocator, id: []const u8, log: *const session_mod.Summary) error{OutOfMemory}!?Summary {
+        if (!std.mem.eql(u8, id, log.identity.id)) return null;
+        var recovered = try summaryFrom(arena, log);
+        if (index.entries.getPtr(id)) |known| {
+            recovered.opened_ms = known.summary.opened_ms;
+        } else if (recovered.role == .root and (log.state.v1_source == null or log.identity.forked_from != null)) {
+            // A fork is host work even when it copies the source's conversion marker (D104).
+            recovered.opened_ms[@backingInt(recovered.host)] = recovered.created_ms;
+        }
+        return recovered;
+    }
+
+    fn isDeleted(index: *const Index, id: []const u8) bool {
         const entry = index.entries.get(id) orelse return false;
         return entry.deleted;
     }
@@ -245,7 +323,7 @@ pub const Index = struct {
 // ---------------------------------------------------------------------------
 // Effectful shell
 
-pub const Error = error{ Busy, OutOfMemory } || storage.IoFault;
+const Error = error{ Busy, OutOfMemory } || storage.IoFault;
 
 pub const Filter = union(enum) { all, workspace: []const u8 };
 
@@ -255,7 +333,7 @@ pub const Cursor = struct {
     id_buffer: [255]u8 = undefined,
     id_len: usize = 0,
 
-    pub fn id(c: *const Cursor) []const u8 {
+    fn id(c: *const Cursor) []const u8 {
         return c.id_buffer[0..c.id_len];
     }
 };
@@ -274,7 +352,7 @@ pub const Page = struct {
 pub const Target = union(enum) {
     /// The newest updated root session in the workspace, from any host.
     last,
-    /// The root session this host opened last in the workspace (`-c`).
+    /// The root session this host last worked in, in the workspace (`-c`, D104).
     last_opened: schema.Host,
 };
 
@@ -317,36 +395,63 @@ pub const Catalog = struct {
     /// Reads and folds the index without its lock. The file only grows,
     /// or is replaced whole by a rename, so a reader always sees a prefix
     /// of whole lines plus at most one torn line, which the fold ignores.
-    /// Damaged lines are dropped by rewriting the index, reported once.
-    pub fn load(cat: Catalog, gpa: std.mem.Allocator) Error!Index {
+    /// Damaged lines are dropped by rewriting the index, reported once, and
+    /// a rewrite the store refuses clears `write_allowed` for the pass.
+    fn load(cat: Catalog, gpa: std.mem.Allocator, write_allowed: *bool) Error!Index {
         const bytes = try cat.readIndex(gpa);
         defer gpa.free(bytes);
         var index = try Index.fold(gpa, bytes);
         errdefer index.deinit();
         cat.lock.baseline_bytes.store(index.liveBytes(bytes.len), .monotonic);
         if (index.damaged_lines > 0) {
-            const lock = try cat.acquireIndexLock();
-            defer cat.releaseIndexLock(lock);
-            try cat.writeFresh(&index);
-            diag.report(cat.env.diagnostics, .{ .kind = .index_healed, .session_id = "", .count = index.damaged_lines });
-            index.damaged_lines = 0;
+            cat.rewriteDamaged(&index) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // The fold already dropped the damaged lines, so the listing
+                // is right without the rewrite; a store that will not take it,
+                // whether its lock is held or its folder read-only, is a stale
+                // index, not a failed command (R3.1, D107). Either way the
+                // refusal stands for the whole pass, so no later write in it
+                // waits out the lock again (R2.3).
+                else => {
+                    write_allowed.* = false;
+                    diag.report(cat.env.diagnostics, .{ .kind = .index_stale, .session_id = "" });
+                },
+            };
         }
         return index;
     }
 
+    /// Drops the folded index's damaged lines from the file, under its lock.
+    fn rewriteDamaged(cat: Catalog, index: *Index) Error!void {
+        const lock = try cat.acquireIndexLock();
+        defer cat.releaseIndexLock(lock);
+        try cat.writeFresh(index);
+        diag.report(cat.env.diagnostics, .{ .kind = .index_healed, .session_id = "", .count = index.damaged_lines });
+        index.damaged_lines = 0;
+    }
+
     /// Root sessions, newest updated first, `limit` per page. Entries whose
-    /// folder is gone are tombstoned and skipped (self-heal).
+    /// folder is gone are tombstoned and skipped (self-heal), and entries
+    /// whose log no longer matches them are re-read from that log first, so a
+    /// listing never shows a time or a turn count the log does not hold
+    /// (D107).
     pub fn list(cat: Catalog, gpa: std.mem.Allocator, filter: Filter, cursor: ?Cursor, limit: usize) Error!Page {
-        var index = try cat.load(gpa);
+        // One refusal to write means the store will not take writes now, such
+        // as when another fx holds the index lock or the profile is read-only.
+        // Each attempt can wait out the lock's deadline, so this pass tries
+        // once and keeps the rest of its repairs in memory (R2.3, D107).
+        var write_allowed = true;
+        var index = try cat.load(gpa, &write_allowed);
         defer index.deinit();
         var page: Page = .{ .arena = .init(gpa), .items = &.{}, .next = null };
         errdefer page.deinit();
         const arena = page.arena.allocator();
+        try cat.refreshStale(arena, &index, &write_allowed);
         const candidates = try sorted(arena, &index, filter, cursor);
         var items: std.ArrayList(Summary) = .empty;
         var i: usize = 0;
         while (i < candidates.len and items.items.len < limit) : (i += 1) {
-            if (!try cat.healIfGone(candidates[i].id)) continue;
+            if (!try cat.healIfGone(candidates[i].id, &write_allowed)) continue;
             try items.append(arena, try copySummary(arena, candidates[i].*));
         }
         if (i < candidates.len and items.items.len == limit) {
@@ -361,8 +466,12 @@ pub const Catalog = struct {
 
     /// Resolves `.last` or `.last_opened{host}` to an id the caller owns.
     pub fn resolve(cat: Catalog, gpa: std.mem.Allocator, workspace: []const u8, target: Target) Error!?[]u8 {
-        var index = try cat.load(gpa);
+        var write_allowed = true;
+        var index = try cat.load(gpa, &write_allowed);
         defer index.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        try cat.refreshStale(arena_state.allocator(), &index, &write_allowed);
         while (true) {
             var best: ?*const Summary = null;
             var best_key: u64 = 0;
@@ -385,14 +494,15 @@ pub const Catalog = struct {
                 }
             }
             const found = best orelse return null;
-            if (try cat.healIfGone(found.id)) return try gpa.dupe(u8, found.id);
+            if (try cat.healIfGone(found.id, &write_allowed)) return try gpa.dupe(u8, found.id);
             // Gone: its tombstone is in the file now; forget it here too.
             index.entries.getPtr(found.id).?.deleted = true;
         }
     }
 
     pub fn isDeleted(cat: Catalog, gpa: std.mem.Allocator, id: []const u8) Error!bool {
-        var index = try cat.load(gpa);
+        var write_allowed = true;
+        var index = try cat.load(gpa, &write_allowed);
         defer index.deinit();
         return index.isDeleted(id);
     }
@@ -417,6 +527,7 @@ pub const Catalog = struct {
         var listing = s.list(env.root);
         while (listing.next() catch |io_err| return storage.ioFault(io_err)) |entry| {
             if (entry.kind != .directory or !schema.validId(entry.name)) continue;
+            if (old.isDeleted(entry.name)) continue;
             const id = try arena.dupe(u8, entry.name);
             var summary = session_mod.readSummary(env, id) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -428,9 +539,7 @@ pub const Catalog = struct {
                 },
             };
             defer summary.deinit(gpa);
-            var derived = try summaryFrom(arena, &summary);
-            if (old.entries.get(id)) |known| derived.opened_ms = known.summary.opened_ms;
-            if (old.isDeleted(id)) continue;
+            const derived = try old.recoveredSummary(arena, id, &summary) orelse continue;
             try fresh.apply(.{ .put = derived });
             sessions += 1;
         }
@@ -563,11 +672,16 @@ pub const Catalog = struct {
             cat.lock.file = opened_file;
             break :blk opened_file;
         };
-        var waited: u64 = 0;
-        while (!(s.tryLock(file) catch |io_err| return storage.ioFault(io_err))) {
-            if (waited >= env.options.lock_wait_ms) return error.Busy;
-            s.io.sleep(.fromMilliseconds(5), .awake) catch return error.Busy;
-            waited += 5;
+        const wait: lock_wait.Wait = .{ .budget_ms = env.options.lock_wait_ms, .retry_ms = index_lock_retry_ms };
+        const started = std.Io.Timestamp.now(s.io, .awake);
+        var sleeps: u64 = 0;
+        // flock has no timed wait, so the wait polls a non-blocking try between short sleeps.
+        while (!(s.tryLock(file) catch |io_err| return storage.ioFault(io_err))) : (sleeps += 1) {
+            const elapsed_ms = lock_wait.elapsedMs(started, std.Io.Timestamp.now(s.io, .awake));
+            switch (lock_wait.afterFailedTry(wait, elapsed_ms, sleeps)) {
+                .give_up => return error.Busy,
+                .sleep_ms => |ms| s.io.sleep(.fromMilliseconds(@intCast(ms)), .awake) catch return error.Busy,
+            }
         }
         return file;
     }
@@ -577,19 +691,110 @@ pub const Catalog = struct {
         cat.lock.mutex.unlock(cat.env.s.io);
     }
 
-    /// Whether the session's folder still exists; if not, it is tombstoned
-    /// (`tests/tla/session_manager/Catalog.tla` `Heal`) and reported once.
-    /// One `stat` of the folder, no open: a published folder always holds
-    /// its synced log (publish renames it in whole, delete renames it away),
-    /// so the folder alone decides. `rebuild` checks the logs themselves.
-    fn healIfGone(cat: Catalog, id: []const u8) Error!bool {
+    /// Publication precedes the first index write. A crash between them
+    /// leaves no row to check (`tests/tla/session_manager/Catalog.tla` AllLiveListed).
+    fn collectMissing(cat: Catalog, arena: std.mem.Allocator, index: *const Index, stale: *std.ArrayList([]const u8)) Error!void {
+        const s = cat.env.s;
+        const root = s.reopenDir(cat.env.root) catch |err| return storage.ioFault(err);
+        defer s.closeDir(root);
+        var listing = s.list(root);
+        while (listing.next() catch |err| return storage.ioFault(err)) |entry| {
+            if (entry.kind != .directory or !schema.validId(entry.name)) continue;
+            if (index.entries.contains(entry.name)) continue;
+            try stale.append(arena, try arena.dupe(u8, entry.name));
+        }
+    }
+
+    /// Read only logs with a missing or stale entry (D107).
+    fn refreshStale(cat: Catalog, arena: std.mem.Allocator, index: *Index, write_allowed: *bool) Error!void {
+        var stale: std.ArrayList([]const u8) = .empty;
+        try cat.collectMissing(arena, index, &stale);
+        var it = index.entries.iterator();
+        while (it.next()) |kv| {
+            const entry = kv.value_ptr;
+            if (entry.deleted or entry.summary.role != .root) continue;
+            const stamp = cat.logStamp(entry.summary.id) orelse continue;
+            if (stamp.same(entry.summary.log)) continue;
+            try stale.append(arena, kv.key_ptr.*);
+        }
+        for (stale.items) |id| {
+            var summary = session_mod.readSummary(cat.env, id) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // Unreadable or damaged: the entry stands, and the doctor's
+                // recover path is where it gets fixed (D70).
+                else => continue,
+            };
+            defer summary.deinit(cat.env.gpa);
+            const fixed = try index.recoveredSummary(arena, id, &summary) orelse continue;
+            try index.apply(.{ .put = fixed });
+            // The listing already holds the repaired entry, so a store that
+            // will not take the write, such as one whose index lock another
+            // fx holds or one that is read-only, records a stale index and
+            // returns the right answer anyway (R2.1, D107).
+            if (!write_allowed.*) {
+                diag.report(cat.env.diagnostics, .{ .kind = .index_stale, .session_id = id });
+                continue;
+            }
+            cat.put(fixed) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    write_allowed.* = false;
+                    diag.report(cat.env.diagnostics, .{ .kind = .index_stale, .session_id = id });
+                },
+            };
+        }
+    }
+
+    /// The log's stamp for `id`, which a cached entry must match, or null
+    /// when there is no log to match. A session whose folder or log cannot be
+    /// read is no reason to fail the whole listing, so this probe answers
+    /// null and says so in the trace; the entry then stands as it is, and the
+    /// heal, the live listing, or the doctor report that session by its own
+    /// rules (R3.1).
+    fn logStamp(cat: Catalog, id: []const u8) ?session_mod.LogStamp {
+        if (!schema.validId(id)) return null;
+        const s = cat.env.s;
+        const dir = s.openDir(cat.env.root, id) catch |err| switch (err) {
+            error.NotFound => return null,
+            else => {
+                diag.report(cat.env.diagnostics, .{ .kind = .index_unreadable, .session_id = id });
+                return null;
+            },
+        };
+        defer s.closeDir(dir);
+        const st = s.stat(dir, "log.jsonl") catch |err| switch (err) {
+            error.NotFound => return null,
+            else => {
+                diag.report(cat.env.diagnostics, .{ .kind = .index_unreadable, .session_id = id });
+                return null;
+            },
+        };
+        if (st.kind != .file) return null;
+        return .{ .len = st.size, .mtime_ms = std.math.cast(u64, st.mtime_ms) orelse 0 };
+    }
+
+    fn healIfGone(cat: Catalog, id: []const u8, write_allowed: *bool) Error!bool {
         const s = cat.env.s;
         const present = if (s.stat(cat.env.root, id)) |st| st.kind == .directory else |err| switch (err) {
             error.NotFound => false,
             else => |io_err| return storage.ioFault(io_err),
         };
         if (present) return true;
-        try cat.del(id, nowMs(cat.env));
+        if (!write_allowed.*) {
+            diag.report(cat.env.diagnostics, .{ .kind = .index_stale, .session_id = id });
+            return false;
+        }
+        cat.del(id, nowMs(cat.env)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // Its folder is gone, so the listing leaves it out either way; a
+            // store that will not take the tombstone is a stale index, not a
+            // failed command (R3.1, D107).
+            else => {
+                write_allowed.* = false;
+                diag.report(cat.env.diagnostics, .{ .kind = .index_stale, .session_id = id });
+                return false;
+            },
+        };
         diag.report(cat.env.diagnostics, .{ .kind = .index_healed, .session_id = id, .count = 1 });
         cat.env.observeCatalog(id, .healed);
         return false;
@@ -640,7 +845,8 @@ pub const Catalog = struct {
                 if (!schema.validId(name)) continue;
                 if (std.mem.eql(u8, folder, ".tmp")) {
                     const st = s.stat(dir, name) catch continue;
-                    if (now - st.mtime_ms < sweep_after_ms) continue;
+                    // A file system can report any time; a far one must not overflow (R3.1).
+                    if (now -| st.mtime_ms < sweep_after_ms) continue;
                 }
                 s.deleteTree(dir, name) catch |io_err| return storage.ioFault(io_err);
                 swept += 1;
@@ -669,6 +875,7 @@ fn copySummary(arena: std.mem.Allocator, s: Summary) error{OutOfMemory}!Summary 
     var copy = s;
     copy.id = try arena.dupe(u8, s.id);
     copy.workspace = try arena.dupe(u8, s.workspace);
+    if (s.origin) |o| copy.origin = try arena.dupe(u8, o);
     if (s.title) |t| copy.title = try arena.dupe(u8, t);
     if (s.language) |l| copy.language = try arena.dupe(u8, l);
     if (s.parent) |p| copy.parent = try arena.dupe(u8, p);
@@ -676,11 +883,12 @@ fn copySummary(arena: std.mem.Allocator, s: Summary) error{OutOfMemory}!Summary 
 }
 
 /// The index record for a session read from its folder.
-pub fn summaryFrom(arena: std.mem.Allocator, summary: *const session_mod.Summary) error{OutOfMemory}!Summary {
+fn summaryFrom(arena: std.mem.Allocator, summary: *const session_mod.Summary) error{OutOfMemory}!Summary {
     const identity = &summary.identity;
     const state = &summary.state;
+    // A saved workspace that is not text leaves line 1's in effect.
     const workspace = if (state.workspace) |raw|
-        std.json.parseFromSliceLeaky([]const u8, arena, raw, .{}) catch identity.workspace
+        (try schema.jsonText(arena, raw)) orelse identity.workspace
     else
         identity.workspace;
     return .{
@@ -688,12 +896,14 @@ pub fn summaryFrom(arena: std.mem.Allocator, summary: *const session_mod.Summary
         .role = identity.role,
         .host = identity.host,
         .workspace = try arena.dupe(u8, workspace),
+        .origin = try arena.dupe(u8, identity.workspace),
         .title = if (state.title) |t| try arena.dupe(u8, t) else null,
         .language = if (state.language) |l| try arena.dupe(u8, l) else null,
         .parent = if (identity.parent) |p| try arena.dupe(u8, p) else null,
         .created_ms = summary.created_ms,
         .updated_ms = summary.updated_ms,
-        .turns = state.committed + state.interrupted,
+        .turns = state.listedTurns(),
+        .log = summary.log,
     };
 }
 
@@ -701,9 +911,10 @@ pub fn summaryFrom(arena: std.mem.Allocator, summary: *const session_mod.Summary
 // Tests (pure)
 
 const testing = std.testing;
+const testing_allocator = @import("testing_allocator.zig");
 
 fn sample(id: []const u8, updated: u64) Summary {
-    return .{ .id = id, .role = .root, .host = .app, .workspace = "/w", .created_ms = 1, .updated_ms = updated, .turns = 2 };
+    return .{ .id = id, .role = .root, .host = .app, .workspace = "/w", .origin = "/w", .created_ms = 1, .updated_ms = updated, .turns = 2 };
 }
 
 test "records round trip" {
@@ -725,6 +936,93 @@ test "records round trip" {
     try testing.expectEqual(schema.Host.acp, opened.host);
     const del = (try decodeRecord(arena.allocator(), try std.mem.concat(arena.allocator(), u8, &.{ lines.next().?, "\n" }))).?.del;
     try testing.expectEqual(@as(u64, 11), del.ts_ms);
+}
+
+test "a put names the rule of its time, and one that names no rule or another is re-read (D110)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var summary = sample("abc", 7);
+    summary.log = .{ .len = 40, .mtime_ms = 9 };
+    var out: std.ArrayList(u8) = .empty;
+    try encodeRecord(a, &out, .{ .put = summary });
+    try testing.expect(std.mem.find(u8, out.items, "\"updated_key\":\"message\"") != null);
+    const written = (try decodeRecord(a, out.items)).?.put;
+    try testing.expectEqual(@as(u64, 40), written.log.len);
+    try testing.expectEqual(@as(u64, 9), written.log.mtime_ms);
+
+    // As an older fx wrote it: the same stamp, a time from its newest
+    // activity line, and no rule. Its stamp may match its log, but its time
+    // is not the newest message's, so the next list must read the log.
+    const prefix = "{\"op\":\"put\",\"id\":\"abc\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":1,\"updated\":7,\"turns\":2,\"opened\":[0,0,0,0,0],\"log\":40,\"log_mtime\":9";
+    for ([_][]const u8{ "", ",\"updated_key\":\"activity\"" }) |rule| {
+        var older: std.ArrayList(u8) = .empty;
+        try log_mod.appendFramed(a, &older, try std.mem.concat(a, u8, &.{ prefix, rule }));
+        const put = (try decodeRecord(a, older.items)).?.put;
+        try testing.expectEqual(@as(u64, 7), put.updated_ms);
+        try testing.expect(!put.log.same(.{ .len = 40, .mtime_ms = 9 }));
+    }
+}
+
+test "a put names the rule of its turn count, and one that names none is re-read (D111)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var summary = sample("abc", 7);
+    summary.log = .{ .len = 40, .mtime_ms = 9 };
+    var out: std.ArrayList(u8) = .empty;
+    try encodeRecord(a, &out, .{ .put = summary });
+    try testing.expect(std.mem.find(u8, out.items, "\"turns_key\":\"ended\"") != null);
+    try testing.expect((try decodeRecord(a, out.items)).?.put.log.same(summary.log));
+
+    // As the first fx with the newest-message key wrote it: its turn count
+    // may count a continued turn twice.
+    var older: std.ArrayList(u8) = .empty;
+    try log_mod.appendFramed(a, &older, "{\"op\":\"put\",\"id\":\"abc\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":1,\"updated\":7,\"turns\":3,\"opened\":[0,0,0,0,0],\"log\":40,\"log_mtime\":9,\"updated_key\":\"message\"");
+    const put = (try decodeRecord(a, older.items)).?.put;
+    try testing.expectEqual(@as(u64, 3), put.turns);
+    try testing.expect(!put.log.same(summary.log));
+}
+
+/// A put as this fx writes it for a session made in /a that works in /b now,
+/// with `origin` set to `origin_field`, or none when it is empty.
+fn movedPut(a: std.mem.Allocator, origin_field: []const u8) ![]u8 {
+    var line: std.ArrayList(u8) = .empty;
+    try log_mod.appendFramed(a, &line, try std.mem.concat(a, u8, &.{
+        "{\"op\":\"put\",\"id\":\"abc\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/b\"",
+        origin_field,
+        ",\"created\":1,\"updated\":7,\"turns\":2,\"opened\":[0,0,0,0,0],\"log\":40,\"log_mtime\":9,\"updated_key\":\"message\",\"turns_key\":\"ended\"",
+    }));
+    return line.items;
+}
+
+test "a put keeps the folder its session was made in through a write and a read (D113)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const put = (try decodeRecord(a, try movedPut(a, ",\"origin\":\"/a\""))).?.put;
+    try testing.expect(put.log.same(.{ .len = 40, .mtime_ms = 9 }));
+    var out: std.ArrayList(u8) = .empty;
+    try encodeRecord(a, &out, .{ .put = put });
+    try testing.expect(std.mem.find(u8, out.items, "\"workspace\":\"/b\",\"origin\":\"/a\",") != null);
+    const again = (try decodeRecord(a, out.items)).?.put;
+    try testing.expectEqualStrings("/b", again.workspace);
+    try testing.expectEqualStrings("/a", again.origin.?);
+    try testing.expect(again.log.same(put.log));
+}
+
+test "a put that names no origin, as an older fx wrote it, is re-read by the next list (D113)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // The stamp and both rules are current, but the entry cannot say where
+    // the session was made, so its stamp proves nothing about that.
+    const put = (try decodeRecord(a, try movedPut(a, ""))).?.put;
+    try testing.expectEqualStrings("/b", put.workspace);
+    try testing.expect(put.origin == null);
+    try testing.expect(!put.log.same(.{ .len = 40, .mtime_ms = 9 }));
+    // An origin that is not text is a damaged line, as a bad parent is.
+    try testing.expect((try decodeRecord(a, try movedPut(a, ",\"origin\":7"))) == null);
 }
 
 test "the fold keeps the newest put, merges open times, and a tombstone is final" {
@@ -771,6 +1069,59 @@ test "open times decode without a second parse as written, and any other spellin
     try testing.expectEqual([host_count]u64{ 3, 0, 0, 0, 9 }, put.opened_ms);
 }
 
+test "decodeRecord reports running out of memory, never an unreadable line" {
+    // Escapes make each string field allocate as it is read, and the spaced
+    // `opened` list is read as JSON, which allocates too.
+    const payloads = [_][]const u8{
+        "{\"op\":\"p\\u0075t\",\"id\":\"\\u0061bc\",\"role\":\"r\\u006fot\",\"host\":\"\\u0061pp\",\"workspace\":\"\\u002fw\",\"parent\":\"\\u0070\",\"created\":1,\"updated\":2,\"turns\":1,\"opened\":[3, 0, 0, 0, 9]",
+        "{\"op\":\"\\u006fpened\",\"id\":\"\\u0061bc\",\"host\":\"\\u0061cp\",\"ts\":10",
+        "{\"op\":\"d\\u0065l\",\"id\":\"\\u0061bc\",\"ts\":11",
+    };
+    const Case = struct {
+        fn run(arena: std.mem.Allocator, line: []const u8) !void {
+            const record = (try decodeRecord(arena, line)) orelse return error.TestUnexpectedResult;
+            switch (record) {
+                .put => |put| {
+                    try testing.expectEqualStrings("abc", put.id);
+                    try testing.expectEqualStrings("/w", put.workspace);
+                    try testing.expectEqualStrings("p", put.parent.?);
+                },
+                .opened => |opened| try testing.expectEqual(schema.Host.acp, opened.host),
+                .del => |del| try testing.expectEqual(@as(u64, 11), del.ts_ms),
+            }
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
+    defer arena.deinit();
+    for (payloads) |payload| {
+        var line: std.ArrayList(u8) = .empty;
+        try log_mod.appendFramed(arena.allocator(), &line, payload);
+        try testing_allocator.expectOutOfMemoryNotLost(arena.allocator(), Case.run, .{line.items});
+    }
+}
+
+test "summaryFrom reports running out of memory while it reads the set workspace" {
+    var id = "abc".*;
+    var created_in = "/w".*;
+    // Escaped, so reading it allocates (std.json reads `\/` in place).
+    var set_workspace = "\"\\u002fset\"".*;
+    const summary: session_mod.Summary = .{
+        .identity = .{ .id = &id, .workspace = &created_in, .role = .root, .host = .app },
+        .state = .{ .workspace = &set_workspace },
+        .created_ms = 1,
+        .updated_ms = 2,
+    };
+    const Case = struct {
+        fn run(arena: std.mem.Allocator, from: *const session_mod.Summary) !void {
+            const got = try summaryFrom(arena, from);
+            try testing.expectEqualStrings("/set", got.workspace);
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
+    defer arena.deinit();
+    try testing_allocator.expectOutOfMemoryNotLost(arena.allocator(), Case.run, .{&summary});
+}
+
 test "the live size is the share of folded lines still the newest of their id" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -785,6 +1136,103 @@ test "the live size is the share of folded lines still the newest of their id" {
     var empty = try Index.fold(testing.allocator, "");
     defer empty.deinit();
     try testing.expectEqual(@as(usize, 0), empty.liveBytes(0));
+}
+
+/// The most bytes of an index record `fuzzRecord` reads. A longer one reads as empty.
+const index_record_buffer_bytes = 512;
+
+fn fuzzRecord(_: void, smith: *testing.Smith) anyerror!void {
+    var buffer: [index_record_buffer_bytes]u8 = undefined;
+    const len = smith.slice(&buffer);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const raw = buffer[0..len];
+    try checkRecord(a, raw);
+    // Every index line is framed, so the parser only ever sees a payload
+    // behind a checksum: fuzz that shape too, or a mutation of the bytes never
+    // reaches the parser at all (R3.2).
+    // A seed or a mutation often carries its own closing brace and newline,
+    // which the framing adds again; take them off so the payload is what a
+    // real line holds.
+    const payload = std.mem.trimEnd(u8, raw, schema.json_space);
+    const body = if (payload.len > 0 and payload[payload.len - 1] == '}')
+        payload[0 .. payload.len - 1]
+    else
+        payload;
+    if (body.len > 0 and body[0] == '{') {
+        var framed: std.ArrayList(u8) = .empty;
+        defer framed.deinit(a);
+        try log_mod.appendFramed(a, &framed, body);
+        try checkRecord(a, framed.items);
+    }
+}
+
+/// Whatever `decodeRecord` accepts from `bytes` must be safe to name a
+/// session folder, and must write back as something that decodes the same.
+fn checkRecord(a: std.mem.Allocator, bytes: []const u8) !void {
+    const record = (try decodeRecord(a, bytes)) orelse return;
+    // Whatever the index gives fx is a name fx will use, so a record it
+    // accepts must carry a session id (R3.1, R3.2).
+    const id = switch (record) {
+        .put => |summary| summary.id,
+        .opened => |opened| opened.id,
+        .del => |deleted| deleted.id,
+    };
+    try testing.expect(schema.validId(id));
+    // And what parses writes back as something that parses to the same id.
+    var reencoded: std.ArrayList(u8) = .empty;
+    defer reencoded.deinit(a);
+    try encodeRecord(a, &reencoded, record);
+    const again = (try decodeRecord(a, reencoded.items)).?;
+    const again_id = switch (again) {
+        .put => |summary| summary.id,
+        .opened => |opened| opened.id,
+        .del => |deleted| deleted.id,
+    };
+    try testing.expectEqualStrings(id, again_id);
+}
+
+test "an index line with a malformed stamp is dropped, not read as unstamped (D107)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    for ([_][]const u8{
+        ",\"log\":\"x\",\"log_mtime\":1",
+        ",\"log\":1,\"log_mtime\":\"y\"",
+        ",\"log\":1,\"log_mtime\":\"\"",
+        ",\"log\":1",
+        ",\"log\":-1,\"log_mtime\":1",
+        ",\"log_mtime\":1",
+        ",\"log\":1,\"log_mtime\":1.5",
+    }) |stamp| {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(a);
+        const payload = try std.mem.concat(a, u8, &.{
+            "{\"op\":\"put\",\"id\":\"abc\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":1,\"updated\":2,\"turns\":1,\"opened\":[0,0,0,0,0]",
+            stamp,
+        });
+        try log_mod.appendFramed(a, &out, payload);
+        if ((try decodeRecord(a, out.items)) != null) {
+            std.debug.print("accepted a malformed stamp: {s}\n", .{stamp});
+            return error.TestUnexpectedResult;
+        }
+    }
+    // A whole stamp still decodes, so the rule costs no valid entry.
+    var good: std.ArrayList(u8) = .empty;
+    defer good.deinit(a);
+    try log_mod.appendFramed(a, &good, "{\"op\":\"put\",\"id\":\"abc\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"origin\":\"/w\",\"created\":1,\"updated\":2,\"turns\":1,\"opened\":[0,0,0,0,0],\"log\":7,\"log_mtime\":9,\"updated_key\":\"message\",\"turns_key\":\"ended\"");
+    const parsed = (try decodeRecord(a, good.items)).?;
+    try testing.expectEqual(@as(u64, 7), parsed.put.log.len);
+    try testing.expectEqual(@as(u64, 9), parsed.put.log.mtime_ms);
+}
+
+test "an index record decodes or is refused on fuzzed bytes" {
+    try testing.fuzz({}, fuzzRecord, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_index_record.*) });
+}
+
+test "every saved input of the index_record fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try testing_corpus.expectSavedSlicesWithin(@import("build_options").fuzz_corpus_index_record, index_record_buffer_bytes);
 }
 
 const catalog_model_tests = struct {
@@ -961,6 +1409,386 @@ const catalog_model_tests = struct {
         return page.items.len;
     }
 
+    /// The one entry the index holds for `id`, read through a listing, with
+    /// its facts copied out so the page can go.
+    fn listedFacts(m: *api.Manager, id: []const u8) !?struct { updated: u64, turns: u64 } {
+        var page = try m.list(gpa, .all, null, 10);
+        defer page.deinit();
+        for (page.items) |item| {
+            if (std.mem.eql(u8, item.id, id)) return .{ .updated = item.updated_ms, .turns = item.turns };
+        }
+        return null;
+    }
+
+    fn indexLineCount(tmp: *testing.TmpDir) !usize {
+        const bytes = try tmp.dir.readFileAlloc(io, "sessions/v2/index.jsonl", gpa, .limited(1 << 20));
+        defer gpa.free(bytes);
+        return std.mem.count(u8, bytes, "\n");
+    }
+
+    test "an index line whose id is not a session id is dropped, and a listing survives it (D107)" {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        // The index is outside data: a name that could leave the sessions
+        // folder rejects the line, as a bad checksum does.
+        for ([_][]const u8{ "../outside", "a/b", "", ".", "with space" }) |bad| {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(a);
+            var payload: std.ArrayList(u8) = .empty;
+            defer payload.deinit(a);
+            try payload.appendSlice(a, "{\"op\":\"put\",\"id\":");
+            try schema.appendJsonString(a, &payload, bad);
+            try payload.appendSlice(a, ",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":1,\"updated\":2,\"turns\":1,\"opened\":[0,0,0,0,0]}");
+            try log_mod.appendFramed(a, &out, payload.items[0 .. payload.items.len - 1]);
+            try testing.expect((try decodeRecord(a, out.items)) == null);
+        }
+        // A real id still decodes, so the rule costs no valid entry.
+        var good: std.ArrayList(u8) = .empty;
+        defer good.deinit(a);
+        try log_mod.appendFramed(a, &good, "{\"op\":\"put\",\"id\":\"abc\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":1,\"updated\":2,\"turns\":1,\"opened\":[0,0,0,0,0]");
+        try testing.expect((try decodeRecord(a, good.items)) != null);
+    }
+
+    test "a listing heals an index line that names a folder outside the store (D107)" {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(base);
+        const root_path = try std.Io.Dir.path.join(gpa, &.{ base, "sessions", "v2" });
+        defer gpa.free(root_path);
+        try tmp.dir.createDirPath(io, "sessions/v2");
+        const m = try api.Manager.init(gpa, io, .{ .root = root_path, .lock_wait_ms = 50 });
+        defer m.deinit();
+        const id = try publish(m);
+        defer gpa.free(id);
+
+        // A hand-edited line with a good checksum and a name that would leave
+        // the store. It must not reach the file system (R3.1, R3.2).
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        try log_mod.appendFramed(gpa, &out, "{\"op\":\"put\",\"id\":\"../../../etc\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":1,\"updated\":2,\"turns\":9,\"opened\":[0,0,0,0,0]");
+        try tmp.dir.writeFile(io, .{ .sub_path = "sessions/v2/index.jsonl", .data = out.items });
+
+        var page = try m.list(gpa, .all, null, 10);
+        defer page.deinit();
+        try testing.expectEqual(@as(usize, 1), page.items.len);
+        try testing.expectEqualStrings(id, page.items[0].id);
+    }
+
+    test "a rebuild's sweep takes a .tmp entry's far time without overflow: one far past is old, one far future is young" {
+        // tmpfs keeps any time; a disk file system clamps these, so the test needs it.
+        var shm = std.Io.Dir.openDirAbsolute(io, "/dev/shm", .{}) catch return error.SkipZigTest;
+        defer shm.close(io);
+        var random_bytes: [8]u8 = undefined;
+        io.random(&random_bytes);
+        const hex = std.fmt.bytesToHex(random_bytes, .lower);
+        var name_buf: [48]u8 = undefined;
+        const name = try std.mem.print(&name_buf, "fx-catalog-mtime-{s}", .{&hex});
+        shm.createDir(io, name, .default_dir) catch return error.SkipZigTest;
+        // A defer cannot return the error; a folder left here holds only an empty store.
+        defer shm.deleteTree(io, name) catch {};
+        var base = try shm.openDir(io, name, .{});
+        defer base.close(io);
+        try base.createDirPath(io, "sessions/v2/.tmp/farpast");
+        try base.createDirPath(io, "sessions/v2/.tmp/farfuture");
+        const far_ns: i96 = @as(i96, 10_000_000_000_000_000) * std.time.ns_per_s;
+        for ([_]struct { path: []const u8, ns: i96 }{
+            .{ .path = "sessions/v2/.tmp/farpast", .ns = -far_ns },
+            .{ .path = "sessions/v2/.tmp/farfuture", .ns = far_ns },
+        }) |case| {
+            const at: std.Io.Timestamp = .{ .nanoseconds = case.ns };
+            try base.setTimestamps(io, case.path, .{ .follow_symlinks = false, .access_timestamp = .{ .new = at }, .modify_timestamp = .{ .new = at } });
+            if ((try base.statFile(io, case.path, .{ .follow_symlinks = false })).mtime.nanoseconds != case.ns) return error.SkipZigTest;
+        }
+        const root_path = try std.mem.concat(gpa, u8, &.{ "/dev/shm/", name, "/sessions/v2" });
+        defer gpa.free(root_path);
+        const m = try api.Manager.init(gpa, io, .{ .root = root_path, .lock_wait_ms = 50 });
+        defer m.deinit();
+
+        const rebuilt = try m.rebuild();
+        try testing.expectEqual(@as(u64, 1), rebuilt.swept);
+        try testing.expectError(error.FileNotFound, base.access(io, "sessions/v2/.tmp/farpast", .{}));
+        try base.access(io, "sessions/v2/.tmp/farfuture", .{});
+    }
+
+    test "a listing returns its answer when the index cannot be written (D107)" {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(base);
+        const root_path = try std.Io.Dir.path.join(gpa, &.{ base, "sessions", "v2" });
+        defer gpa.free(root_path);
+        try tmp.dir.createDirPath(io, "sessions/v2");
+        // The fault outlives the manager, which reports every close to it.
+        var fault = Fault.init(gpa, io, 1);
+        defer fault.deinit();
+        const m = try api.Manager.init(gpa, io, .{ .root = root_path, .lock_wait_ms = 50 });
+        defer m.deinit();
+        m.setFault(&fault);
+        const id = try publish(m);
+        defer gpa.free(id);
+        const truth = (try listedFacts(m, id)).?;
+
+        // An entry behind its log, as a lost write leaves it.
+        var stale: std.ArrayList(u8) = .empty;
+        defer stale.deinit(gpa);
+        const line = try gpa.print(
+            "{{\"op\":\"put\",\"id\":\"{s}\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":{d},\"updated\":{d},\"turns\":0,\"opened\":[0,0,0,0,0],\"log\":1,\"log_mtime\":1",
+            .{ id, truth.updated, truth.updated },
+        );
+        defer gpa.free(line);
+        try log_mod.appendFramed(gpa, &stale, line);
+        try tmp.dir.writeFile(io, .{ .sub_path = "sessions/v2/index.jsonl", .data = stale.items });
+
+        // The store will not take the write, as a held index lock or a
+        // read-only profile makes it refuse.
+        fault.next_write = .{ .keep = 0, .then = .fail };
+        var page = try m.list(gpa, .all, null, 10);
+        defer page.deinit();
+        // The listing still answers from the log it read, for the session it
+        // is about: a row count alone would let a wrong one pass.
+        try testing.expectEqual(@as(usize, 1), page.items.len);
+        try testing.expectEqualStrings(id, page.items[0].id);
+        try testing.expectEqual(truth.updated, page.items[0].updated_ms);
+        try testing.expectEqual(truth.turns, page.items[0].turns);
+        // The write failed, so the file still holds the stale line: the
+        // listing repaired what it returned, not the file it could not write.
+        const after = try tmp.dir.readFileAlloc(io, "sessions/v2/index.jsonl", gpa, .limited(1 << 20));
+        defer gpa.free(after);
+        try testing.expectEqualStrings(stale.items, after);
+    }
+
+    /// Writes `ids` into the index as entries whose stamp names a log that no
+    /// longer exists, so each sits behind its log, and answers the bytes.
+    fn writeStaleEntries(tmp: *testing.TmpDir, ids: []const []const u8, updated: u64) !std.ArrayList(u8) {
+        var out: std.ArrayList(u8) = .empty;
+        for (ids) |id| {
+            const line = try gpa.print(
+                "{{\"op\":\"put\",\"id\":\"{s}\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":{d},\"updated\":{d},\"turns\":0,\"opened\":[0,0,0,0,0],\"log\":1,\"log_mtime\":1",
+                .{ id, updated, updated },
+            );
+            defer gpa.free(line);
+            try log_mod.appendFramed(gpa, &out, line);
+        }
+        try tmp.dir.writeFile(io, .{ .sub_path = "sessions/v2/index.jsonl", .data = out.items });
+        return out;
+    }
+
+    test "a listing that cannot write the index tries once, not once per entry (D107, R2.3)" {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(base);
+        const root_path = try std.Io.Dir.path.join(gpa, &.{ base, "sessions", "v2" });
+        defer gpa.free(root_path);
+        try tmp.dir.createDirPath(io, "sessions/v2");
+        var fault = Fault.init(gpa, io, 1);
+        defer fault.deinit();
+        const m = try api.Manager.init(gpa, io, .{ .root = root_path, .lock_wait_ms = 50 });
+        defer m.deinit();
+        m.setFault(&fault);
+
+        var ids: [3][]u8 = undefined;
+        for (&ids) |*id| id.* = try publish(m);
+        defer for (ids) |id| gpa.free(id);
+        const truth = try listedFacts(m, ids[0]);
+        const owned: []const []const u8 = &.{ ids[0], ids[1], ids[2] };
+        var stale = try writeStaleEntries(&tmp, owned, truth.?.updated);
+        defer stale.deinit(gpa);
+
+        // The store refuses one write, as a held index lock or a read-only
+        // profile makes it. Each attempt would wait out the lock's deadline,
+        // so the pass must not pay that for every entry.
+        fault.next_write = .{ .keep = 0, .then = .fail };
+        var page = try m.list(gpa, .all, null, 10);
+        defer page.deinit();
+        try testing.expectEqual(@as(usize, 3), page.items.len);
+        // Each of the three appears exactly once, so a listing that answered
+        // with a wrong session, or the same one twice, cannot pass on counts.
+        for (ids) |id| {
+            var seen: usize = 0;
+            for (page.items) |item| if (std.mem.eql(u8, item.id, id)) {
+                seen += 1;
+                try testing.expectEqual(truth.?.turns, item.turns);
+            };
+            try testing.expectEqual(@as(usize, 1), seen);
+        }
+        // Not one line more: the first refusal stopped the rest of the pass.
+        const after = try tmp.dir.readFileAlloc(io, "sessions/v2/index.jsonl", gpa, .limited(1 << 20));
+        defer gpa.free(after);
+        try testing.expectEqualStrings(stale.items, after);
+    }
+
+    test "a listing with several gone folders waits out the store once (D107, R2.3)" {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(base);
+        const root_path = try std.Io.Dir.path.join(gpa, &.{ base, "sessions", "v2" });
+        defer gpa.free(root_path);
+        try tmp.dir.createDirPath(io, "sessions/v2");
+        var fault = Fault.init(gpa, io, 1);
+        defer fault.deinit();
+        const m = try api.Manager.init(gpa, io, .{ .root = root_path, .lock_wait_ms = 50 });
+        defer m.deinit();
+        m.setFault(&fault);
+        var ids: [3][]u8 = undefined;
+        for (&ids) |*id| id.* = try publish(m);
+        defer for (ids) |id| gpa.free(id);
+        const index_path = "sessions/v2/index.jsonl";
+        const before = try tmp.dir.readFileAlloc(io, index_path, gpa, .limited(1 << 20));
+        defer gpa.free(before);
+        for (ids) |id| {
+            const path = try std.Io.Dir.path.join(gpa, &.{ "sessions", "v2", id });
+            defer gpa.free(path);
+            try tmp.dir.deleteTree(io, path);
+        }
+
+        // Three missing folders, and a store that refuses one write: each
+        // tombstone would wait out the lock's deadline, so the pass tries
+        // once and leaves the rest to a later listing.
+        fault.next_write = .{ .keep = 0, .then = .fail };
+        var page = try m.list(gpa, .all, null, 10);
+        defer page.deinit();
+        try testing.expectEqual(@as(usize, 0), page.items.len);
+        const after = try tmp.dir.readFileAlloc(io, index_path, gpa, .limited(1 << 20));
+        defer gpa.free(after);
+        try testing.expectEqualStrings(before, after);
+    }
+
+    test "a listing reads a damaged index it cannot rewrite (D107, R3.1)" {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(base);
+        const root_path = try std.Io.Dir.path.join(gpa, &.{ base, "sessions", "v2" });
+        defer gpa.free(root_path);
+        try tmp.dir.createDirPath(io, "sessions/v2");
+        var fault = Fault.init(gpa, io, 1);
+        defer fault.deinit();
+        const m = try api.Manager.init(gpa, io, .{ .root = root_path, .lock_wait_ms = 50 });
+        defer m.deinit();
+        m.setFault(&fault);
+        const id = try publish(m);
+        defer gpa.free(id);
+
+        // A line whose checksum fails, which the fold drops and would rewrite.
+        var damaged: std.ArrayList(u8) = .empty;
+        defer damaged.deinit(gpa);
+        try log_mod.appendFramed(gpa, &damaged, "{\"op\":\"put\",\"id\":\"abc\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":1,\"updated\":2,\"turns\":1,\"opened\":[0,0,0,0,0]");
+        // One flipped byte in the checksum: the fold drops this line and the
+        // index is rewritten to be rid of it.
+        damaged.items[damaged.items.len - 4] ^= 1;
+        const index_path = "sessions/v2/index.jsonl";
+        const good = try tmp.dir.readFileAlloc(io, index_path, gpa, .limited(1 << 20));
+        defer gpa.free(good);
+        var mixed: std.ArrayList(u8) = .empty;
+        defer mixed.deinit(gpa);
+        try mixed.appendSlice(gpa, damaged.items);
+        try mixed.appendSlice(gpa, good);
+        try tmp.dir.writeFile(io, .{ .sub_path = index_path, .data = mixed.items });
+
+        // The rewrite the fold would do cannot be written.
+        fault.next_write = .{ .keep = 0, .then = .fail };
+        var page = try m.list(gpa, .all, null, 10);
+        defer page.deinit();
+        try testing.expectEqual(@as(usize, 1), page.items.len);
+        try testing.expectEqualStrings(id, page.items[0].id);
+        // The damaged line is still there: the rewrite did not land.
+        const after = try tmp.dir.readFileAlloc(io, index_path, gpa, .limited(1 << 20));
+        defer gpa.free(after);
+        try testing.expectEqualStrings(mixed.items, after);
+
+        // With the store willing again, the same listing drops the line.
+        var healed = try m.list(gpa, .all, null, 10);
+        defer healed.deinit();
+        try testing.expectEqual(@as(usize, 1), healed.items.len);
+        try testing.expectEqualStrings(id, healed.items[0].id);
+        const rewritten = try tmp.dir.readFileAlloc(io, index_path, gpa, .limited(1 << 20));
+        defer gpa.free(rewritten);
+        try testing.expect(std.mem.find(u8, rewritten, "\"id\":\"abc\"") == null);
+    }
+
+    test "a listing drops a session whose folder is gone without its tombstone (D107, R3.1)" {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(base);
+        const root_path = try std.Io.Dir.path.join(gpa, &.{ base, "sessions", "v2" });
+        defer gpa.free(root_path);
+        try tmp.dir.createDirPath(io, "sessions/v2");
+        var fault = Fault.init(gpa, io, 1);
+        defer fault.deinit();
+        const m = try api.Manager.init(gpa, io, .{ .root = root_path, .lock_wait_ms = 50 });
+        defer m.deinit();
+        m.setFault(&fault);
+        const kept = try publish(m);
+        defer gpa.free(kept);
+        const gone = try publish(m);
+        defer gpa.free(gone);
+        const path = try std.Io.Dir.path.join(gpa, &.{ "sessions", "v2", gone });
+        defer gpa.free(path);
+        try tmp.dir.deleteTree(io, path);
+
+        // Its tombstone cannot be written, and the listing still answers.
+        fault.next_write = .{ .keep = 0, .then = .fail };
+        var page = try m.list(gpa, .all, null, 10);
+        defer page.deinit();
+        try testing.expectEqual(@as(usize, 1), page.items.len);
+        try testing.expectEqualStrings(kept, page.items[0].id);
+    }
+
+    test "an entry that no longer matches its log is repaired by the next list, once (D107)" {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+        defer gpa.free(base);
+        const root_path = try std.Io.Dir.path.join(gpa, &.{ base, "sessions", "v2" });
+        defer gpa.free(root_path);
+        try tmp.dir.createDirPath(io, "sessions/v2");
+        const m = try api.Manager.init(gpa, io, .{ .root = root_path, .lock_wait_ms = 50 });
+        defer m.deinit();
+        const id = try publish(m);
+        defer gpa.free(id);
+
+        // What the log holds, which every entry below has to end up agreeing
+        // with.
+        const truth = (try listedFacts(m, id)).?;
+        try testing.expectEqual(@as(u64, 1), truth.turns);
+
+        // Two shapes of a wrong entry, both real: one an older build wrote
+        // with the open time and no stamp at all, and one whose stamp names a
+        // log that has since moved on, as a crash between the log's append
+        // and the index write leaves behind.
+        const Shape = struct { stamp: []const u8, why: []const u8 };
+        for ([_]Shape{
+            .{ .stamp = "", .why = "an entry an older build wrote" },
+            .{ .stamp = ",\"log\":1,\"log_mtime\":1", .why = "an entry a lost write left behind" },
+        }) |shape| {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(gpa);
+            // A time too new and one turn too few: what rauchg's list showed.
+            const line = try gpa.print(
+                "{{\"op\":\"put\",\"id\":\"{s}\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":{d},\"updated\":{d},\"turns\":0,\"opened\":[0,0,0,0,0]{s}",
+                .{ id, truth.updated + 1000, truth.updated + 5000, shape.stamp },
+            );
+            defer gpa.free(line);
+            try log_mod.appendFramed(gpa, &out, line);
+            try tmp.dir.writeFile(io, .{ .sub_path = "sessions/v2/index.jsonl", .data = out.items });
+
+            // One listing reads the log and writes the entry from it.
+            const repaired = (try listedFacts(m, id)).?;
+            try testing.expectEqual(truth.updated, repaired.updated);
+            try testing.expectEqual(truth.turns, repaired.turns);
+
+            // And a second list writes nothing: the repaired entry matches.
+            const lines = try indexLineCount(&tmp);
+            _ = try listedFacts(m, id);
+            try testing.expectEqual(lines, try indexLineCount(&tmp));
+        }
+    }
+
     fn runCatalogTrace(case: []const u8, planted: trace.Planted) !void {
         var tmp = testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
@@ -995,17 +1823,18 @@ const catalog_model_tests = struct {
             s.release();
             tracer.crash();
         }
-        try testing.expectEqual(@as(usize, 2), try listCount(m));
+        try testing.expectEqual(@as(usize, 3), try listCount(m));
+        tracer.emit("Refresh", "s3");
 
         // A clean delete, then one that dies between trash and tombstone.
         try m.delete(s1);
         tracer.kill_after = .{ .what = .trashed, .id = s2 };
         try testing.expectError(error.Io, m.delete(s2));
         tracer.crash();
-        // list heals the stale entry, then rebuild purges .trash and finds s3.
+        // The list drops s2 but keeps s3. Rebuild purges .trash.
         // The planted run rebuilds straight away: a tombstone from the heal
         // would otherwise stop the planted bug (tombstones survive rebuild).
-        if (planted == .none) try testing.expectEqual(@as(usize, 0), try listCount(m));
+        if (planted == .none) try testing.expectEqual(@as(usize, 1), try listCount(m));
         _ = try m.rebuild();
         if (planted == .none) {
             try testing.expectEqual(@as(usize, 1), try listCount(m));

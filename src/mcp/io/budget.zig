@@ -18,7 +18,7 @@
 //!
 //! A large message's buffer is kept for the next one: macOS keeps a freed
 //! 16 MiB block resident instead of reusing it, so copying each message into
-//! a new one grew fx by every message a server sent.
+//! a new one grew fx by every message a server sent. It is wiped when kept.
 
 const std = @import("std");
 const Io = std.Io;
@@ -92,14 +92,21 @@ pub const Budget = struct {
         };
     }
 
-    /// Frees `bytes`, a buffer from `gpa`, or keeps it as the spare when it
-    /// is large and the larger.
+    /// Frees `bytes`, a message's buffer from `gpa`, or keeps it as the spare
+    /// when it is large and the larger. Wiped either way, since a message can
+    /// quote the credential its request carried, so the spare never holds one.
     pub fn recycle(b: *Budget, io: Io, gpa: Allocator, bytes: []u8) void {
-        if (bytes.len < spare_min) return gpa.free(bytes);
+        std.crypto.secureZero(u8, bytes);
+        b.keepSpare(io, gpa, bytes);
+    }
+
+    /// `recycle` for `clean`, a buffer that holds no message.
+    fn keepSpare(b: *Budget, io: Io, gpa: Allocator, clean: []u8) void {
+        if (clean.len < spare_min) return gpa.free(clean);
         b.mutex.lockUncancelable(io);
-        const keep = if (b.spare) |s| bytes.len >= s.len else true;
-        const out = if (keep) b.spare else bytes;
-        if (keep) b.spare = bytes;
+        const keep = if (b.spare) |s| clean.len >= s.len else true;
+        const out = if (keep) b.spare else clean;
+        if (keep) b.spare = clean;
         b.mutex.unlock(io);
         if (out) |o| gpa.free(o);
     }
@@ -188,11 +195,14 @@ pub const Budget = struct {
 
     /// Moves what `list` holds into the spare when the spare is larger, so a
     /// large read reuses the last large buffer (see `recycle`).
+    /// Only `list`'s items are wiped: its room past them must never have held
+    /// a byte.
     pub fn adopt(b: *Budget, io: Io, gpa: Allocator, list: *std.ArrayList(u8)) void {
         const s = b.swap(io, null) orelse return;
-        if (s.len <= list.capacity) return b.recycle(io, gpa, s);
+        if (s.len <= list.capacity) return b.keepSpare(io, gpa, s);
         @memcpy(s[0..list.items.len], list.items);
         const len = list.items.len;
+        std.crypto.secureZero(u8, list.items);
         list.deinit(gpa);
         list.* = .fromOwnedSlice(s);
         list.items.len = len;
@@ -208,16 +218,23 @@ fn takeThenMark(b: *Budget, n: usize, done: *std.atomic.Value(bool)) Io.Cancelab
 
 /// Long enough for a started reader to reach its wait.
 fn settle() void {
-    Io.sleep(testing.io, .fromMilliseconds(50), .awake) catch {};
+    Io.sleep(testing.io, .fromMilliseconds(settle_ms), .awake) catch {};
 }
+
+/// The cap on a wait for a budget's task to say it is done.
+const wait_ms = 2_000;
+/// The pause that lets a fresh task reach its first wait.
+const settle_ms = 50;
+/// The wait between polls of a task that is not done yet.
+const poll_step_ms = 10;
 
 /// Whether `done` is set within `ms`: a reader that never wakes fails a test
 /// instead of hanging it.
 fn doneWithin(done: *std.atomic.Value(bool), ms: u32) bool {
     var waited: u32 = 0;
-    while (!done.load(.acquire)) : (waited += 10) {
+    while (!done.load(.acquire)) : (waited += poll_step_ms) {
         if (waited >= ms) return false;
-        Io.sleep(testing.io, .fromMilliseconds(10), .awake) catch {};
+        Io.sleep(testing.io, .fromMilliseconds(poll_step_ms), .awake) catch {};
     }
     return true;
 }
@@ -236,11 +253,11 @@ test "a message over the budget goes once nothing is held, and one that fits wai
     // Four more would fit, but the large one came first.
     try testing.expect(!big_done.load(.acquire) and !small_done.load(.acquire));
     b.give(testing.io, 8);
-    try testing.expect(doneWithin(&big_done, 2_000));
+    try testing.expect(doneWithin(&big_done, wait_ms));
     settle();
     try testing.expect(!small_done.load(.acquire));
     b.give(testing.io, 20);
-    try testing.expect(doneWithin(&small_done, 2_000));
+    try testing.expect(doneWithin(&small_done, wait_ms));
     try testing.expectEqual(@as(usize, 4), b.used);
 }
 
@@ -284,7 +301,7 @@ test "a reader cancelled while it waits leaves the line, and the one behind it g
     try testing.expect(!second_done.load(.acquire));
     first_ended = true;
     try testing.expectError(error.Canceled, first.cancel(testing.io));
-    try testing.expect(doneWithin(&second_done, 2_000));
+    try testing.expect(doneWithin(&second_done, wait_ms));
     try testing.expect(!first_done.load(.acquire));
     try testing.expectEqual(@as(usize, 16), b.used);
 }
@@ -322,7 +339,7 @@ test "one reader at a time reads past its allowance, and the next waits until it
     settle();
     try testing.expect(!second_done.load(.acquire));
     try b.post(testing.io, &first, 8);
-    try testing.expect(doneWithin(&second_done, 2_000));
+    try testing.expect(doneWithin(&second_done, wait_ms));
     try testing.expect(second.large);
     // The first's message, and the second's two bytes past its allowance.
     try testing.expectEqual(@as(usize, 10), b.used);
@@ -356,7 +373,7 @@ test "a small message leaves the large read room for its next step and its allow
     try testing.expect(!small_done.load(.acquire));
     // Once the host takes a message, the small one fits.
     b.give(testing.io, 2);
-    try testing.expect(doneWithin(&small_done, 2_000));
+    try testing.expect(doneWithin(&small_done, wait_ms));
     task_ended = true;
     try task.await(testing.io);
     try testing.expectEqual(@as(usize, 16), b.used);
@@ -404,7 +421,7 @@ test "the large read posts once there is room for its allowance too" {
     settle();
     try testing.expect(!done.load(.acquire));
     b.give(testing.io, 6);
-    try testing.expect(doneWithin(&done, 2_000));
+    try testing.expect(doneWithin(&done, wait_ms));
     task_ended = true;
     try task.await(testing.io);
     try testing.expectEqual(@as(usize, 4), b.used);

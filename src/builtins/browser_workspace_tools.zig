@@ -9,27 +9,33 @@ const shell_description =
 
 const shell = buildShellSpec();
 
+const browser_shell_input_schema = @import("../core/tooling/model_tool_schema.zig").ObjectSchema.pack(.{
+    .properties = &.{
+        .{ .name = "action", .json_type = .string, .shape = &.{ .enum_values = &.{"run"} } },
+        .{
+            .name = "command",
+            .json_type = .string,
+            .bounds = &.{ .max_length = 64 * 1024 },
+            .description = "Foreground command to run in the browser workspace.",
+        },
+    },
+    .required = &.{ "action", "command" },
+    .additional_properties = false,
+});
+
 fn buildShellSpec() tool_dispatch.Tool {
     var spec = builtin_tools.shell;
     spec.description = shell_description;
     spec.model_schema = .{
         .name = "shell",
         .description = shell_description,
-        .input_schema = .{
-            .properties = &.{
-                .{ .name = "action", .json_type = .string, .shape = &.{ .enum_values = &.{"run"} } },
-                .{
-                    .name = "command",
-                    .json_type = .string,
-                    .bounds = &.{ .max_length = 64 * 1024 },
-                    .description = "Foreground command to run in the browser workspace.",
-                },
-            },
-            .required = &.{ "action", "command" },
-            .additional_properties = false,
-        },
+        .input_schema = browser_shell_input_schema,
     };
     spec.decode = browser_shell.decode;
+    // The native shell's intake hooks read its decode's fields, not this
+    // one's, so intake checks a browser call with browser_shell.decode.
+    spec.infer_action_fn = null;
+    spec.input_rules = .{};
     spec.validate = null;
     spec.call = browser_shell.call;
     spec.reads_only_fn = browser_shell.readsOnly;
@@ -65,11 +71,11 @@ test "browser workspace projects exactly one completion-only shell" {
     try std.testing.expectEqual(@as(usize, 0), advertisement_set.read_only_tool_names.len);
 
     const schema = registry.tools[0].model_schema;
-    try std.testing.expectEqual(@as(usize, 2), schema.input_schema.properties.len);
-    try std.testing.expectEqualStrings("action", schema.input_schema.properties[0].name);
-    try std.testing.expectEqualStrings("command", schema.input_schema.properties[1].name);
-    try std.testing.expectEqual(@as(?usize, 64 * 1024), schema.input_schema.properties[1].bounds.?.max_length);
-    try std.testing.expectEqual(false, schema.input_schema.additional_properties.?);
+    try std.testing.expectEqual(@as(usize, 2), schema.input_schema.propertyCount());
+    try std.testing.expectEqualStrings("action", schema.input_schema.propertyName(0));
+    try std.testing.expectEqualStrings("command", schema.input_schema.propertyName(1));
+    try std.testing.expectEqual(@as(?u32, 64 * 1024), schema.input_schema.propertyBounds(1).?.max_length);
+    try std.testing.expectEqual(false, schema.input_schema.additionalProperties().?);
     try std.testing.expect(std.mem.find(u8, schema.description, "shell is the workspace interface") != null);
     try std.testing.expect(std.mem.find(u8, schema.description, "clean root-fixed") != null);
 }
@@ -137,4 +143,30 @@ test "tool set selection preserves native and gates the browser projection" {
     const present = selectToolSet(false, true);
     try std.testing.expectEqual(@as(usize, 1), present.registry.tools.len);
     try std.testing.expectEqualStrings("shell", present.registry.tools[0].name);
+}
+
+test "intake checks a browser shell call with the browser shell's own decode" {
+    const tool_input_repair = @import("../core/tooling/tool_input_repair.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const ctx: tool_dispatch.DispatchContext = .{ .allocator = arena };
+    // The browser shell takes only action and command, so a null cwd is
+    // dropped and the call runs.
+    const repaired = try tool_input_repair.validateThenRepair(arena, shell, ctx, "{\"action\":\"run\",\"command\":\"pwd\",\"cwd\":null}");
+    try std.testing.expect(repaired == .repaired);
+    try std.testing.expectEqualStrings("{\"action\":\"run\",\"command\":\"pwd\"}", repaired.repaired.arguments_json);
+    // The native shell's rule would move the command and keep cwd, a call
+    // the browser shell refuses, so the call stays as sent.
+    try std.testing.expect(try tool_input_repair.validateThenRepair(arena, shell, ctx, "{\"action\":\"cd /w && ls\",\"cwd\":\"/tmp\"}") == .invalid);
+    try std.testing.expect(try tool_input_repair.validateThenRepair(arena, shell, ctx, "{\"action\":\"run\",\"command\":\"pwd\"}") == .valid);
+}
+
+test "the browser shell keeps none of the native shell's intake hooks" {
+    // Intake adds an inferred action and checks repairs with these; both
+    // belong to the native decode, not browser_shell.decode.
+    try std.testing.expect(shell.infer_action_fn == null);
+    try std.testing.expect(shell.input_rules.accepts_fn == null);
+    try std.testing.expect(shell.input_rules.problems_fn == null);
+    try std.testing.expect(shell.input_rules.repair_fn == null);
 }

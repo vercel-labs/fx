@@ -8,9 +8,10 @@
 // before the command was typed and after the panel closed, so a test can
 // prove the panel left the transcript as it was. The tmux helpers at the end
 // read the same panels from a live pane.
-import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { fxChildEnv } from "../evals/eval-helpers";
+import { execFxSync } from "./fx-spawn";
 import { readTapeFrames } from "./render-lab/tape";
 
 const STDOUT = 1;
@@ -37,7 +38,7 @@ export const STATUS_PANEL_LABELS = [
   "Build",
 ] as const;
 
-/// Every label the `/permissions` panel can show.
+/// Every label the `/permissions` panel shows for any profile.
 export const PERMISSIONS_PANEL_LABELS = [
   "Mode",
   "Configured rules",
@@ -48,12 +49,16 @@ export const PERMISSIONS_PANEL_LABELS = [
   "Revoke",
 ] as const;
 
+/// A row the `/permissions` panel adds after the configured rules for each
+/// rule that names an MCP tool by a name that may cover no tool now.
+export const PERMISSIONS_WARNING_LABEL = "Warning";
+
 /// Each panel's title, the command that opens it, and its labels. A label
 /// that is the start of another, such as `Session` and `Session grants`, is
 /// matched by the two spaces at least that separate it from its value.
 const PANELS = {
   Status: { command: "/status", labels: STATUS_PANEL_LABELS },
-  Permissions: { command: "/permissions", labels: PERMISSIONS_PANEL_LABELS },
+  Permissions: { command: "/permissions", labels: [...PERMISSIONS_PANEL_LABELS, PERMISSIONS_WARNING_LABEL] },
 } as const;
 
 export type PanelTitle = keyof typeof PANELS;
@@ -120,9 +125,10 @@ export function holdsKeystroke(input: string): boolean {
 
 /// Every grid `fx replay --frames-dir` wrote for `tapePath`, by tape frame.
 export function replayGrids(fxBin: string, tapePath: string, framesRoot: string): Map<number, string[]> {
-  execFileSync(fxBin, ["replay", tapePath, "--frames-dir", framesRoot], {
+  execFxSync(["replay", tapePath, "--frames-dir", framesRoot], {
+    bin: fxBin,
     stdio: "pipe",
-    env: { ...process.env, FX_SOUND: "0" },
+    env: fxChildEnv({ FX_SOUND: "0" }),
   });
   const grids = new Map<number, string[]>();
   for (const frame of frames(tapePath)) {
@@ -287,7 +293,7 @@ export function panelSession(panel: InfoPanel): { id: string | null; saved: bool
 
 /// The transcript `grid` shows: the rows above the composer, its bottom-most
 /// `┃` row, without trailing blank rows, and with a running turn's live
-/// activity row, such as `• Thinking (1s) (↑2 ↓0)`, as one placeholder: its
+/// activity row, such as `• Working (1s) (↑2 ↓0)`, as one placeholder: its
 /// glyph blinks and its counters tick. The footer is left out, since its
 /// status line may change on its own, as a timed warning ends.
 function transcriptRows(grid: string[]): string[] {

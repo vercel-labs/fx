@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 
 const wireLogPath = process.env.FX_MCP_WIRE_LOG;
 const pidPath = process.env.FX_MCP_PID_PATH;
@@ -30,7 +30,14 @@ let pendingInitialize = null;
 let urlRequiredSent = false;
 let completionStage = 0;
 
-if (pidPath) writeFileSync(pidPath, String(process.pid));
+// Written whole: tests poll for the file and read it at once, and the temp
+// name is this process's own: two copies can share one pid path
+// (mcp-shared.test.ts "stdio MCP fixtures that share one pid path").
+if (pidPath) {
+  const pidTempPath = `${pidPath}.${process.pid}.tmp`;
+  writeFileSync(pidTempPath, String(process.pid));
+  renameSync(pidTempPath, pidPath);
+}
 
 // Startup failure modes model a package runner that exits before the server
 // answers initialize, printing npm-style diagnostics to stderr.
