@@ -2738,6 +2738,12 @@ pub const WorkerRuntime = struct {
         self.worker_cancel_requested.store(true, .seq_cst);
     }
 
+    /// The turn took what steering stopped it for, so it goes on.
+    fn spendSteeringCancelLocked(self: *WorkerRuntime) void {
+        self.steering_cancel_turn_id = null;
+        self.worker_cancel_requested.store(false, .seq_cst);
+    }
+
     fn withdrawUnadmittedInput(accepted_hooks: ?AcceptedInputHooks, maybe_id: ?u64) void {
         if (comptime !runtime_profile.host.durable_sessions) return;
         const input_id = maybe_id orelse return;
@@ -2941,22 +2947,31 @@ pub const WorkerRuntime = struct {
                 if (self.steering_cancel_turn_id != turn_id or self.switchHeldLocked()) return .interrupt;
                 const messages = try self.takeSteeringLocked(alloc, result_alloc, turn_id);
                 if (messages.len == 0) return .interrupt;
-                self.steering_cancel_turn_id = null;
-                self.worker_cancel_requested.store(false, .seq_cst);
+                self.spendSteeringCancelLocked();
                 return .{ .continue_turn = messages };
             },
             .model, .finalizing => {
-                if (cancel_requested or self.switchHeldLocked()) return .none;
+                if (self.switchHeldLocked()) return .none;
+                // A cancel steering asked for, such as the one the tools phase's end asks for as a reply finishes,
+                // is spent here with what it asked for, as libfx's `releaseSteeringInterrupt` does. Any other
+                // cancel, such as the person's, ends the turn.
+                const steering_cancel = cancel_requested and
+                    (self.steering_cancel_turn_id == turn_id or self.handed_off_turn_id == turn_id);
+                if (cancel_requested and !steering_cancel) return .none;
                 for (self.queued_prompts.items) |prompt| {
                     if (prompt.delivery.activeTurnId() == turn_id and !sameTurnSteeringEligible(prompt)) {
                         self.handed_off_turn_id = turn_id;
                         self.hand_off_prompt_turn_id = prompt.turn_id;
                         self.clearToolYieldLocked();
+                        if (steering_cancel) self.spendSteeringCancelLocked();
                         return .handoff;
                     }
                 }
                 const messages = try self.takeSteeringLocked(alloc, result_alloc, turn_id);
-                if (messages.len != 0) self.clearToolYieldLocked();
+                if (messages.len != 0) {
+                    self.clearToolYieldLocked();
+                    if (steering_cancel) self.spendSteeringCancelLocked();
+                }
                 if (kind == .finalizing and messages.len == 0) self.direct_steering_closed = true;
                 debug_trace.eventf("worker", "steering_taken", .{ .turn_id = turn_id }, "worker={x} kind={s} count={d} closed={}", .{ @intFromPtr(self), @tagName(kind), messages.len, self.direct_steering_closed });
                 return if (messages.len == 0)
@@ -7401,7 +7416,7 @@ test "a prompt turn waits to start until the provider admits its first request, 
     runtime.releaseTurnWait(loading);
     try std.testing.expectEqual(@as(?wait.Wait, starting), runtime.turnWait());
 
-    // The provider's admission publishes the turn's phase just before the request can go out.
+    // The turn's first phase comes as its first step begins.
     try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = first.turn_id, .step_id = 1, .phase = .thinking } });
     try std.testing.expectEqual(@as(?wait.Wait, null), runtime.turnWait());
     runtime.finishProcessing();
@@ -9510,6 +9525,74 @@ test "an image steer that waited for a step's tools ends the turn to run next on
     try std.testing.expect(!runtime.turnEndsByExplicitCancel(41));
     try std.testing.expectEqual(SteeringBoundaryResult.interrupt, try runtime.takeSteeringBoundary(alloc, 41, .cancelled));
     try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
+}
+
+// From #6478's deep review (FXC-4720): a reply that ended the tools phase as it finished asked the turn to stop for
+// the steer that waited, and the boundary right after the reply then took nothing while that cancel stood, so the
+// steer ran as a turn of its own.
+test "a boundary after the tools phase ended takes the steer that waited and spends the cancel it asked for" {
+    const alloc = std.testing.allocator;
+    for ([_]SteeringBoundaryKind{ .model, .finalizing }) |kind| {
+        errdefer std.debug.print("boundary: {s}\n", .{@tagName(kind)});
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        runtime.worker_processing = true;
+        runtime.active_turn_id = 41;
+        try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .running } });
+        try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "steer during the provider's search", "model"));
+        try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .working } });
+        try std.testing.expect(runtime.isCancelRequested());
+
+        const guidance = try expectContinuedSteering(try runtime.takeSteeringBoundary(alloc, 41, kind));
+        defer freeSteeringMessages(alloc, guidance);
+        try std.testing.expectEqual(@as(usize, 1), guidance.len);
+        try std.testing.expectEqualStrings("steer during the provider's search", guidance[0].text);
+        // The turn goes on with the steer, so nothing stops its Stop hooks or its next request.
+        try std.testing.expect(!runtime.isCancelRequested());
+        try std.testing.expect(!runtime.cancellationStopsTurn());
+        try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
+    }
+}
+
+test "a boundary after the tools phase ended hands the turn off to an image steer and spends the cancel it asked for" {
+    const alloc = std.testing.allocator;
+    for ([_]SteeringBoundaryKind{ .model, .finalizing }) |kind| {
+        errdefer std.debug.print("boundary: {s}\n", .{@tagName(kind)});
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        runtime.worker_processing = true;
+        runtime.active_turn_id = 41;
+        try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .running } });
+        try runtime.admitInteractivePrompt(alloc, try makeImagePrompt(alloc, "look at this screenshot", "model"));
+        try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .working } });
+        try std.testing.expect(runtime.isCancelRequested());
+
+        try std.testing.expectEqual(SteeringBoundaryResult.handoff, try runtime.takeSteeringBoundary(alloc, 41, kind));
+        // The finished reply ends the turn as completed, and its Stop hooks still run: no cancel stops them.
+        try std.testing.expect(!runtime.isCancelRequested());
+        try std.testing.expect(!runtime.turnEndsByExplicitCancel(41));
+        try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
+    }
+}
+
+test "the person's cancel after a steer's own still ends the turn at a boundary after the tools phase" {
+    const alloc = std.testing.allocator;
+    for ([_]SteeringBoundaryKind{ .model, .finalizing }) |kind| {
+        errdefer std.debug.print("boundary: {s}\n", .{@tagName(kind)});
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        runtime.worker_processing = true;
+        runtime.active_turn_id = 41;
+        try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .running } });
+        try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "steer, then Escape", "model"));
+        try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .working } });
+        runtime.requestInteractiveCancel(.ask);
+
+        try std.testing.expectEqual(SteeringBoundaryResult.none, try runtime.takeSteeringBoundary(alloc, 41, kind));
+        try std.testing.expect(runtime.isCancelRequested());
+        try std.testing.expect(runtime.turnEndsByExplicitCancel(41));
+        try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
+    }
 }
 
 test "steering that waited for a step's tools leaves a turn that a session switch holds going once the tools phase ends" {
