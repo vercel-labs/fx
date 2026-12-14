@@ -482,12 +482,14 @@ pub const Catalog = struct {
     }
 
     /// The first `limit` root sessions of `filter`, newest first, as `list`
-    /// returns them, or null when the recent file cannot say (D121). Reads
-    /// one block of that file and the index lines appended since it, never
-    /// the whole index, and checks only the rows it returns: one whose folder
-    /// is gone is left out, and one whose log moved past its entry is read
-    /// again from that log, as `list` does. `skip_id`, such as the open
-    /// session, is left out without taking a place. Writes nothing.
+    /// returns them, plus every later one with the same time as the last, so
+    /// a caller that breaks ties another way still finds its own first page
+    /// in it. Null when the recent file cannot say (D121). Reads one block of
+    /// that file and the index lines appended since it, never the whole
+    /// index, and checks only the rows it returns: one whose folder is gone
+    /// is left out, and one whose log moved past its entry is read again
+    /// from that log, as `list` does. `skip_id`, such as the open session,
+    /// is left out without taking a place. Writes nothing.
     pub fn recentPage(cat: Catalog, gpa: std.mem.Allocator, filter: Filter, limit: usize, skip_id: ?[]const u8) Error!?Page {
         var page: Page = .{ .arena = .init(gpa), .items = &.{}, .next = null };
         errdefer page.deinit();
@@ -499,9 +501,9 @@ pub const Catalog = struct {
         var waiting: std.ArrayList(Summary) = .empty;
         try waiting.appendSlice(arena, scope.rows);
         var shown: std.ArrayList(Summary) = .empty;
-        var more = false;
+        var dropped = false;
         var next: usize = 0;
-        while (shown.items.len < limit and next < waiting.items.len) : (next += 1) {
+        while (next < waiting.items.len and pageTakes(shown.items, limit, waiting.items[next])) : (next += 1) {
             const row = waiting.items[next];
             if (skip_id) |skip| if (std.mem.eql(u8, skip, row.id)) continue;
             if (!try cat.folderPresent(row.id)) continue;
@@ -515,23 +517,22 @@ pub const Catalog = struct {
             if (!recent.scopeHolds(scope.workspace, &checked) or !scope.places(Key.of(&checked))) continue;
             if (shown.items.len > 0 and Key.before(Key.of(&checked), Key.of(&shown.items[shown.items.len - 1]))) {
                 try insertSorted(arena, &shown, 0, checked);
-                if (shown.items.len > limit) {
-                    shown.items.len = limit;
-                    more = true;
-                }
+                dropped = trimPage(&shown, limit) or dropped;
             } else {
                 try insertSorted(arena, &waiting, next + 1, checked);
             }
         }
-        if (shown.items.len < limit and next >= waiting.items.len and scope.boundary != null) {
-            // Rows past the boundary would fill the page, and the file never
-            // knew them.
-            page.deinit();
-            return null;
-        }
-        more = more or next < waiting.items.len or scope.boundary != null;
+        const exhausted = next >= waiting.items.len;
+        if (exhausted) if (scope.boundary) |boundary| {
+            // Rows past the boundary, which the file never knew, would fill
+            // the page or share its last row's time.
+            if (shown.items.len < limit or boundary.updated_ms == shown.items[limit - 1].updated_ms) {
+                page.deinit();
+                return null;
+            }
+        };
         page.items = shown.items;
-        if (more and shown.items.len > 0) {
+        if ((dropped or !exhausted or scope.boundary != null) and shown.items.len > 0) {
             const last = shown.items[shown.items.len - 1];
             var cursor: Cursor = .{ .updated_ms = last.updated_ms, .id_len = last.id.len };
             @memcpy(cursor.id_buffer[0..last.id.len], last.id);
@@ -1016,6 +1017,25 @@ pub const Catalog = struct {
 };
 
 const Key = recent.Key;
+
+/// Whether a first page of `limit` rows that holds `shown` still takes
+/// `row`, the next one: until it is full, and then while rows share the
+/// time of its last.
+fn pageTakes(shown: []const Summary, limit: usize, row: Summary) bool {
+    if (shown.len < limit) return true;
+    return row.updated_ms == shown[limit - 1].updated_ms;
+}
+
+/// Cuts `shown` back to `limit` rows and the ones that share the last one's
+/// time. Says whether it cut any.
+fn trimPage(shown: *std.ArrayList(Summary), limit: usize) bool {
+    if (shown.items.len <= limit) return false;
+    var keep = limit;
+    while (keep < shown.items.len and shown.items[keep].updated_ms == shown.items[limit - 1].updated_ms) keep += 1;
+    if (keep == shown.items.len) return false;
+    shown.shrinkRetainingCapacity(keep);
+    return true;
+}
 
 /// Puts `row` into `rows`, sorted newest first, at or after `from`.
 fn insertSorted(arena: std.mem.Allocator, rows: *std.ArrayList(Summary), from: usize, row: Summary) error{OutOfMemory}!void {

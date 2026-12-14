@@ -3173,8 +3173,12 @@ prompt back in the input box):
   since, folds them as `Index.fold` does, places no row past the
   boundary, and checks only the rows it returns: a gone folder is left
   out and a log that moved past its entry is read again, as `list` does
-  (D107). When the file is missing, damaged, older, names another index
-  file, or cannot fill the page, the caller lists. A full listing whose
+  (D107). The page also holds every later row with its last row's time,
+  since the picker breaks equal times by the larger id and `list` by the
+  smaller one, so each caller finds its own first page in it. When the
+  file is missing, damaged, older, or names another index file, or rows
+  past the boundary could fill the page or share its last row's time, the
+  caller lists. A full listing whose
   writes the store took writes the file after its repairs; fx's own
   rewrite of the index writes it for the new file; an append under
   `index.lock` folds its new lines into it once they pass 32 KiB, so many

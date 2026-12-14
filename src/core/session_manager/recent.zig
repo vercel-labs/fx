@@ -933,6 +933,42 @@ const store_tests = struct {
         while (try names.next(io)) |entry| try testing.expectEqualStrings("index.jsonl", entry.name);
     }
 
+    test "a first page keeps every row that shares its last row's time, so a caller can break ties its own way" {
+        var store: Store = undefined;
+        try store.init();
+        defer store.deinit();
+        for ([_][]const u8{ "t1", "t2", "t3" }) |id| try store.save(id, "/w1", 5_000_000);
+        try store.save("older", "/w1", 4_000_000);
+        var page = try store.manager.list(gpa, .all, null, 3);
+        page.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        try testing.expectEqualStrings("t1/1 t2/1 t3/1", (try store.firstPage(a, .{ .workspace = "/w1" }, 1, null)).?);
+        try testing.expectEqualStrings("t1/1 t2/1 t3/1", (try store.firstPage(a, .{ .workspace = "/w1" }, 3, null)).?);
+        try testing.expectEqualStrings("t1/1 t2/1 t3/1 older/1", (try store.firstPage(a, .{ .workspace = "/w1" }, 4, null)).?);
+    }
+
+    test "a first page whose last row's time runs past the file's boundary is not given" {
+        var store: Store = undefined;
+        try store.init();
+        defer store.deinit();
+        // More sessions at one time than a scope keeps: the ones past its
+        // boundary tie with every row the file holds.
+        for (0..rows_per_scope + 2) |i| {
+            var buffer: [16]u8 = undefined;
+            try store.save(idOf(&buffer, i), "/w1", 5_000_000);
+        }
+        var page = try store.manager.list(gpa, .all, null, 3);
+        page.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        try testing.expect((try store.firstPage(arena_state.allocator(), .{ .workspace = "/w1" }, 3, null)) == null);
+        // A newer session ends the tie inside the page.
+        try store.save("newest", "/w1", 6_000_000);
+        try testing.expectEqualStrings("newest/1", (try store.firstPage(arena_state.allocator(), .{ .workspace = "/w1" }, 1, null)).?);
+    }
+
     test "a first page folds what was saved, worked on, and deleted after the file" {
         var store: Store = undefined;
         try store.init();
