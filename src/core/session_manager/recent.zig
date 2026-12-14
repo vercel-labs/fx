@@ -20,6 +20,7 @@ const log_mod = @import("log.zig");
 const session_mod = @import("session.zig");
 const storage = @import("storage.zig");
 const diag = @import("diag.zig");
+const testing_corpus = @import("testing_corpus.zig");
 
 const Summary = catalog.Summary;
 const Filter = catalog.Filter;
@@ -884,6 +885,100 @@ test "a stamp covers whole lines only and names the last one" {
     try testing.expectEqual(@as(u32, 9), stamp.last_line_len);
     try testing.expectEqual(log_mod.crc32c("{\"b\":22}\n"), stamp.last_line_crc);
     try testing.expectEqual(@as(u64, 0), Stamp.ofIndex(5, "").covered);
+}
+
+/// The most bytes of a recent file `fuzzRecentFile` reads. A longer one reads as empty.
+const recent_file_buffer_bytes = 4096;
+
+fn fuzzRecentFile(_: void, smith: *testing.Smith) anyerror!void {
+    var buffer: [recent_file_buffer_bytes]u8 = undefined;
+    const len = smith.slice(&buffer);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const raw = buffer[0..len];
+    try checkFile(a, raw);
+    // A mutation of a file almost always breaks the header's checksum, and a
+    // row is a framed index line, so frame each line too, or the row and
+    // delta decoders never see a mutated payload (R3.2).
+    var framed: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        const payload = std.mem.trimEnd(u8, line, " \t\r}");
+        if (payload.len == 0 or payload[0] != '{') continue;
+        log_mod.appendFramed(a, &framed, payload) catch |err| switch (err) {
+            error.TooLarge => continue,
+            error.OutOfMemory => return err,
+        };
+    }
+    try checkRows(a, framed.items);
+}
+
+/// Whatever header and rows `raw` decodes to must hold only rows each scope
+/// keeps, newest first, and must encode back to the same rows.
+fn checkFile(a: std.mem.Allocator, raw: []const u8) !void {
+    const header = decodeHeader(a, raw, raw.len) catch |err| switch (err) {
+        error.BadRecentFile => return,
+        error.OutOfMemory => return err,
+    };
+    var scopes: std.ArrayList(Scope) = .empty;
+    for (header.entries) |entry| {
+        const rows = decodeRows(a, raw[entry.rows_offset..][0..entry.rows_len], entry) catch |err| switch (err) {
+            error.BadRecentFile => return,
+            error.OutOfMemory => return err,
+        };
+        try expectScopeRows(entry.workspace, rows);
+        try scopes.append(a, .{ .workspace = entry.workspace, .boundary = entry.boundary, .rows = rows });
+    }
+    const again = encode(a, header.stamp, .{ .scopes = scopes.items, .every_workspace = header.every_workspace }) catch |err| switch (err) {
+        // A fuzzed id or workspace the index encoder refuses.
+        error.TooLarge => return,
+        error.OutOfMemory => return err,
+    };
+    const reread = try decodeHeader(a, again, again.len);
+    try testing.expect(reread.stamp.same(header.stamp));
+    try testing.expectEqual(header.entries.len, reread.entries.len);
+    for (reread.entries, scopes.items) |entry, scope| {
+        const rows = try decodeRows(a, again[entry.rows_offset..][0..entry.rows_len], entry);
+        try testing.expectEqualStrings(try rowIds(a, scope.rows), try rowIds(a, rows));
+    }
+}
+
+/// `framed` as one scope's rows and as the index lines after them: a first
+/// page is the start of the whole scope, and a fold keeps a scope's rows.
+fn checkRows(a: std.mem.Allocator, framed: []const u8) !void {
+    for ([_]?[]const u8{ null, "/w" }) |workspace| {
+        const entry: Header.Entry = .{ .workspace = workspace, .boundary = null, .rows_offset = 0, .rows_len = 0 };
+        if (decodeRows(a, framed, entry)) |rows| {
+            try expectScopeRows(workspace, rows);
+            const first = try decodeFirstRows(a, framed, entry, 2);
+            try testing.expectEqual(rows.len > 2, first.more);
+            try testing.expectEqualStrings(try rowIds(a, rows[0..first.rows.len]), try rowIds(a, first.rows));
+        } else |err| switch (err) {
+            error.BadRecentFile => {},
+            error.OutOfMemory => return err,
+        }
+        const start: Scope = .{ .workspace = workspace, .boundary = .{ .updated_ms = 5, .id = "m" }, .rows = &.{testRow("m", "/w", 5)} };
+        const folded = try foldDelta(a, start, framed);
+        try expectScopeRows(workspace, folded.rows);
+        for (folded.rows) |row| try testing.expect(start.places(Key.of(&row)));
+    }
+}
+
+fn expectScopeRows(workspace: ?[]const u8, rows: []const Summary) !void {
+    try testing.expect(rows.len <= rows_per_scope);
+    for (rows, 0..) |*row, i| {
+        try testing.expect(scopeHolds(workspace, row));
+        if (i > 0) try testing.expect(Key.before(Key.of(&rows[i - 1]), Key.of(row)));
+    }
+}
+
+test "a recent file decodes or is refused on fuzzed bytes" {
+    try testing.fuzz({}, fuzzRecentFile, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_recent_file.*) });
+}
+
+test "every saved input of the recent_file fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try testing_corpus.expectSavedSlicesWithin(@import("build_options").fuzz_corpus_recent_file, recent_file_buffer_bytes);
 }
 
 test {

@@ -19814,6 +19814,8 @@ test.skipIf(!tmuxAvailable())(
       await endFx(active, "SIGKILL");
       active = null;
 
+      // No catalog is known at the second launch: the copy the first one saved would name the levels at once.
+      rmSync(join(fixture.home, ".fx", "model-catalog"), { recursive: true, force: true });
       holdModels = true;
       const tracePath = join(fixture.root, "second-trace.log");
       const second = await launchFx(fixture, gateway, "-c --effort xhigh", "second", {
@@ -19836,6 +19838,76 @@ test.skipIf(!tmuxAvailable())(
       expect(trace()).toContain("launch effort checked effort=xhigh verdict=unlisted turn_effort=auto");
       expect(readFileSync(second.stderrPath, "utf8")).toBe("");
     } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
+// The first launch saved its catalog, so the second knows the model's levels
+// before its own fetch answers, and the resumed turn checks the launch effort
+// at once (`src/core/app/model_cache_runtime.zig` `adoptCopy`).
+test.skipIf(!tmuxAvailable())(
+  "a resumed turn under fx -c with a launch --effort reads the model's levels from the saved catalog without waiting for the fetch",
+  async () => {
+    const fixture = resumeFixture("fx-resume-saved-levels-");
+    const model = "test/cap-model";
+    let reached: () => void = () => {};
+    const inFlight = new Promise<void>((resolve) => (reached = resolve));
+    let holdModels = false;
+    let releaseModels: () => void = () => {};
+    const resumedBodies: string[] = [];
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes(RESUME_NOTE)) {
+        resumedBodies.push(body);
+        return fakeGatewayFinalText("RESUMED_FROM_COPY_4448");
+      }
+      if (body.includes("Plan the trip.")) {
+        reached();
+        return new Promise<Response>(() => {});
+      }
+      return fakeGatewayFinalText("Local title");
+    }, {
+      models: async () => {
+        if (holdModels) await new Promise<void>((resolve) => (releaseModels = resolve));
+        return [{
+          id: model,
+          type: "language",
+          tags: ["tool-use", "reasoning"],
+          reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
+        }];
+      },
+    });
+    let active: TmuxSession | null = null;
+    try {
+      active = (await launchFx(fixture, gateway, "", "first", { FX_MODEL: model })).session;
+      await active.sendText("Plan the trip.");
+      await inFlight;
+      await waitForCondition(() => existsSync(join(fixture.home, ".fx", "model-catalog")) && readdirSync(join(fixture.home, ".fx", "model-catalog")).some((name) => name.endsWith(".json")), "the first launch's catalog copy");
+      await endFx(active, "SIGKILL");
+      active = null;
+
+      // The second launch's fetch never answers until the end of the test.
+      holdModels = true;
+      const tracePath = join(fixture.root, "second-trace.log");
+      const second = await launchFx(fixture, gateway, "-c --effort xhigh", "second", {
+        FX_MODEL: model,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "agent,effort,catalog",
+      });
+      active = second.session;
+      const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+      await active.waitForReplyAndTurnEnd("RESUMED_FROM_COPY_4448", TIMEOUT);
+      expect(resumedBodies).toHaveLength(1);
+      expect(JSON.parse(resumedBodies[0]!).reasoning).toBeUndefined();
+      await active.waitForText(`Reasoning effort "xhigh" is not available for model "${model}"`, TIMEOUT);
+      expect(trace()).toContain("model catalog copy adopted entries=1");
+      expect(trace()).toContain("launch effort checked effort=xhigh verdict=unlisted turn_effort=auto");
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      releaseModels();
       await active?.kill();
       gateway.stop();
       rmSync(fixture.root, { recursive: true, force: true });

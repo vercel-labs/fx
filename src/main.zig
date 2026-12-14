@@ -173,6 +173,7 @@ const mcp_owner = mcp_host.owner;
 const session_runtime = @import("core/session/session.zig");
 const session_codec = @import("core/session/session_codec.zig");
 const session_child_store = @import("core/session/session_child_store.zig");
+const session_persistence = @import("core/session/session_persistence.zig");
 const builtin_tools = @import("builtins/tools.zig");
 const shell_projection = @import("builtins/shell_projection.zig");
 const browser_workspace_tools = @import("builtins/browser_workspace_tools.zig");
@@ -393,13 +394,13 @@ test "skill submit snapshot keeps display spans exact while agent bindings dedup
             .raw_start = "raw $review then ".len,
             .raw_end = "raw $review then $review".len,
             .name = "review",
-            .path = "/tmp/.codex/skills/review",
+            .path = "/tmp/.agents/skills/review",
         },
         .{
             .raw_start = "raw $review then $review and ".len,
             .raw_end = "raw $review then $review and $review".len,
             .name = "review",
-            .path = "/tmp/.codex/skills/review",
+            .path = "/tmp/.agents/skills/review",
         },
     };
 
@@ -599,7 +600,7 @@ const App = struct {
         const input_now_ms = io_mod.milliTimestamp();
         try InputAppRuntime.expireTerminalInputGestures(self, self.screenAgent(), input_now_ms);
         try InputAppRuntime.endStalledContinuation(self, self.screenAgent(), input_now_ms);
-        try self.routeTerminalInputIngress(InputAppRuntime.flushQuietTerminalAction(
+        try self.routeTerminalInputIngress(try InputAppRuntime.flushQuietTerminalAction(
             self,
             input_now_ms,
             input_escape_timeout_ms,
@@ -951,6 +952,9 @@ const App = struct {
             std.heap.c_allocator,
             usage_host.host(io_mod.homeDir() orelse ""),
         );
+        if (comptime !host_profile.cooperative_agent) {
+            if (io_mod.homeDir()) |home| app.model_cache.keepCopiesUnder(home);
+        }
         app_session_runtime.initPersistence(&app.main_agent.session_persistence);
         InputRuntime.initInto(&app.input_runtime);
         SessionRuntime.initInto(&app.main_agent.session, max_history_turns);
@@ -1390,12 +1394,20 @@ const App = struct {
         return AgentsAppRuntime.anyTurnRunning(self);
     }
 
-    pub fn screenSubagentsWorking(self: *App) bool {
-        return AgentsAppRuntime.screenSubagentsWorking(self);
+    pub fn runWorkBesidesScreen(self: *App) bool {
+        return AgentsAppRuntime.runWorkBesidesScreen(self);
     }
 
-    pub fn screenWorkGoing(self: *App) bool {
-        return AgentsAppRuntime.screenWorkGoing(self);
+    pub fn runWorkGoing(self: *App) bool {
+        return AgentsAppRuntime.runWorkGoing(self);
+    }
+
+    pub fn approvalWaitsOnPerson(self: *App, agent: *const agents.Agent) bool {
+        return AgentsAppRuntime.approvalWaitsOnPerson(self, agent);
+    }
+
+    pub fn monitorsRunning(self: *App) bool {
+        return MonitorAppRuntime.anyRunning(self);
     }
 
     /// Logs the queued work fx drops as it exits for an upgrade's restart.
@@ -1510,6 +1522,7 @@ const App = struct {
         var dropped_prompts = AgentsAppRuntime.closeQueuesForExit(self);
         dropped_prompts.unsent = InputSubmitRuntime.discardSubmissions(self, main_agent, "shutdown") +
             AgentsAppRuntime.discardChildSubmissions(self);
+        InputAppRuntime.endLatePasteForExit(self);
         var resume_line_buffer: [512]u8 = undefined;
         // One deadline bounds the whole exit. Each wait below ends by its
         // handover, and past it the closer cuts the exit: it saves and stops,
@@ -1589,6 +1602,7 @@ const App = struct {
         // Children close first: they borrow main's session store.
         AgentsAppRuntime.shutdownChildren(self);
         shutdown_trace.begin("session_close");
+        SessionAppRuntime.flushDraftForExit(self, main_agent);
         // The resume command is the first instance's, or the launched
         // instance's the user quit from, which its teardown kept.
         const resume_handoff = SessionAppRuntime.finalizePersistenceWithResumeHandoff(self, main_agent) orelse
@@ -1604,6 +1618,11 @@ const App = struct {
         shutdown_trace.begin("persistence_finalize");
         SessionAppRuntime.deinitPersistenceForProcessExit(self, main_agent);
         main_agent.question_prompt.deinit(self.alloc);
+        // The tasks the closed agents left running, such as a Ctrl+O read or
+        // a picker's open, end after their cancel; past the handover the
+        // process ends them.
+        shutdown_trace.begin("handed_off_tasks_wait");
+        session_persistence.awaitHandedOffTasks(handover_ms);
 
         shutdown_trace.begin("credentials_save");
         // An API key save and the sign-out revocations in flight get until
@@ -1733,6 +1752,7 @@ const App = struct {
         if (comptime mcp_call_bridge.supported) _ = mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + mcp_call_bridge.clean_end_stop_ms);
         cache_warmer.awaitLeft();
         shutdown_trace.begin("session_close");
+        SessionAppRuntime.flushDraftForExit(self, main_agent);
         SessionAppRuntime.finalizePersistence(self, main_agent);
         main_agent.worker.deinit(std.heap.c_allocator);
         self.web_fetch_runtime.deinit(self.alloc);
@@ -1743,6 +1763,9 @@ const App = struct {
         self.input_runtime.deinit(self.alloc);
         self.terminal_input_runtime.deinit(self.alloc);
         shutdown_trace.begin("transcript_loads_stop");
+        // A picker open a closed agent left running finalizes its transcript
+        // through the shell, so it ends before the shell goes.
+        session_persistence.awaitHandedOffTasks(null);
         self.shell.deinit(self.alloc);
         AgentsAppRuntime.deinitChildren(self);
         // After main's worker and the children, the turns that write to it.
@@ -1757,6 +1780,10 @@ const App = struct {
         shutdown_trace.begin("persistence_finalize");
         SessionAppRuntime.deinitPersistence(self, main_agent);
         SessionAppRuntime.finishCaptureMaintenance(self, main_agent);
+        // After every agent's persistence: the tasks they left running, and the stores those read through.
+        session_persistence.awaitHandedOffTasks(null);
+        // Every agent has closed, so no fork copy gets a new owner.
+        SessionAppRuntime.finishLeftForkCopies();
         self.provider_selection.deinit();
         if (self.requested_resume) |*target| {
             target.deinit(self.alloc);
@@ -2048,6 +2075,7 @@ const App = struct {
             .open_ui_waiting = self.openUiWaitingForBackground(),
             .wait_row_wake_ms = self.shell.render_requests.waitRowWakeMs(io_mod.milliTimestamp()),
             .status_note_wake_ms = self.status_note.wakeMs(io_mod.milliTimestamp()),
+            .draft_wake_ms = self.main_agent.session_persistence.draft.wakeMs(io_mod.milliTimestamp()),
         };
     }
 
@@ -3511,9 +3539,9 @@ const App = struct {
         self.model_cache.markHeldModelQueryStale();
     }
 
-    /// Cancels a provider switch still preparing when the screen moves from
-    /// `leaving` to another agent, as the held `/model <name>` below is
-    /// dropped. Never fails.
+    /// Ends a provider switch or team change still preparing when the screen
+    /// moves from `leaving` to another agent, as the held `/model <name>`
+    /// below is dropped. Never fails.
     pub fn dropProviderPreparationForScreenChange(self: *App, leaving: *agents.Agent) void {
         AuthAppRuntime.dropPreparationForScreenChange(self, leaving);
     }
@@ -3984,7 +4012,11 @@ const App = struct {
 
     pub fn writeDomainNotice(self: *App, notice: types.SemanticNotice, record: bool) !void {
         try self.shell.writeNotice(self.alloc, &self.metrics, notice, record);
-        if (record and notice.visibility != .full_only) self.owed_notices.note(agents.screenAgentOf(self).screen_id, notice.body);
+        // Owed at the exit only when it went to the transcript the person is looking at. A hidden agent's tick puts
+        // that agent's transcript on the screen while it runs (`visitScreen`): its notice stays in that transcript
+        // and its session, and the exit owes it to no one.
+        const shown = if (self.agent_on_screen) |child| &child.agent else &self.main_agent;
+        if (record and notice.visibility != .full_only and agents.screenAgentOf(self) == shown) self.owed_notices.note(shown.screen_id, notice.body);
     }
 
     /// Shows `notice` in the footer's status line for a few seconds. The transcript and the session log never hold
@@ -4213,6 +4245,8 @@ const App = struct {
         if (self.terminal_input_runtime.native_clear_probe.disabled() or
             self.terminal_input_runtime.native_clear_probe.active() or
             self.input_runtime.paste.active() or
+            // A stalled paste's late rest is dropped, so it types nothing.
+            self.input_runtime.late_paste.active() or
             self.terminal_input_runtime.hasPendingTerminalAction() or
             agent.question_prompt.isActive() or
             agent.approval_prompt.isActive() or
@@ -4538,6 +4572,7 @@ const App = struct {
             SessionAppRuntime.collectInterruptedTurnHint(self);
             SessionAppRuntime.renameRexSessionAfterFirstFrame(self);
             try SessionAppRuntime.pollPendingInputRestore(self, self.screenAgent());
+            SessionAppRuntime.collectDraft(self, self.screenAgent());
         }
         // Before the submit facts: a held prompt starts with the settings the gate decided in this same tick (R2.1).
         try app_commands.Handlers(App).collectHookGateFacts(self);
@@ -4674,6 +4709,8 @@ const App = struct {
         if (archive_installed and self.shell.fullTranscriptActive()) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .modal);
         }
+        // The tasks a closed agent left running, once they ended, and their stores.
+        session_persistence.reapHandedOffTasks();
         try self.shell.prewarmFullTranscriptPage(
             self.fullTranscriptSidecarCapability(self.screenAgent()),
             self.fullTranscriptDiffResolver(),
@@ -4717,7 +4754,7 @@ const App = struct {
         const input_now_ms = io_mod.milliTimestamp();
         try InputAppRuntime.expireTerminalInputGestures(self, self.screenAgent(), input_now_ms);
         try InputAppRuntime.endStalledContinuation(self, self.screenAgent(), input_now_ms);
-        const terminal_input = InputAppRuntime.flushQuietTerminalAction(self, input_now_ms, input_escape_timeout_ms);
+        const terminal_input = try InputAppRuntime.flushQuietTerminalAction(self, input_now_ms, input_escape_timeout_ms);
         try self.routeTerminalInputIngress(terminal_input);
         // Posts go first, before any agent's events, the shown one's too. A
         // message carries who started the turn that sent it
@@ -4735,6 +4772,7 @@ const App = struct {
         AgentsAppRuntime.settleModelChoiceTarget(self);
         AgentsAppRuntime.settleLentWaitCard(self);
         AgentsAppRuntime.lendPrompt(self);
+        AgentsAppRuntime.announceUnansweredApprovals(self);
         AgentsAppRuntime.reportSubagentStatus(self);
         HerdrAppRuntime.reconcile(self);
         SessionAppRuntime.reportProgramResume(self);
@@ -4797,7 +4835,7 @@ const App = struct {
 
     /// Whether `agent`'s own wait is for the person's answer to a failure
     /// other than an expired sign-in, hidden or on screen.
-    pub fn agentWaitsForAnswer(self: *App, agent: *agents.Agent) bool {
+    pub fn agentWaitsForAnswer(self: *App, agent: *const agents.Agent) bool {
         return AgentsAppRuntime.agentWaitsForAnswer(self, agent);
     }
 
@@ -7150,6 +7188,43 @@ test "app teardown waits for a closed agent's warmer whose ping is on the wire b
     try std.testing.expect(step_at < returned_at and returned_at < next_at);
 }
 
+test "app teardown awaits a fork copy that a closed agent left running, so none outlives it" {
+    const turn_capture = @import("core/workspace/turn_capture.zig");
+    if (comptime !turn_capture.supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    // An agent's close left its fork copy while the copy still runs.
+    var hold: turn_capture.TestHold = .{};
+    try hold.begin();
+    // The hold goes before the left copies are awaited, on every path, so a
+    // test that fails early neither hangs nor leaves the hold's watcher.
+    defer {
+        hold.release();
+        turn_capture.finishLeftForkCopies();
+    }
+    const copy = try turn_capture.ForkCopy.startEmptyForTest();
+    copy.leave();
+    try std.testing.expectEqual(@as(usize, 1), turn_capture.leftForkCopiesForTest());
+    const Releaser = struct {
+        /// Lets the copy run once the teardown took it to await, or once the
+        /// teardown returned without taking it.
+        fn run(held: *turn_capture.TestHold, teardown_returned: *std.atomic.Value(bool)) void {
+            while (turn_capture.leftForkCopiesForTest() != 0 and !teardown_returned.load(.acquire)) std.atomic.spinLoopHint();
+            held.release();
+        }
+    };
+    var teardown_returned: std.atomic.Value(bool) = .init(false);
+    var releaser = try io.concurrent(Releaser.run, .{ &hold, &teardown_returned });
+    const traced = shutdownTraceOf(alloc, App.deinit);
+    teardown_returned.store(true, .release);
+    releaser.await(io);
+    // A teardown that did not await it left the copy, which the deferred end
+    // collects, so the next test starts with nothing of this one.
+    const left = turn_capture.leftForkCopiesForTest();
+    alloc.free(try traced);
+    try std.testing.expectEqual(@as(usize, 0), left);
+}
+
 /// Fails unless the `stage_begin` lines in `trace` name exactly `steps`, in this order.
 fn expectStageBeginsInOrder(alloc: Allocator, trace: []const u8, steps: []const []const u8) !void {
     var names: std.ArrayList([]const u8) = .empty;
@@ -8580,9 +8655,9 @@ test "the screen's subagents count as working until their host is quiet" {
     app.main_agent.session_persistence.subagent_host = &busy_host;
     defer app.main_agent.session_persistence.subagent_host = null;
 
-    try std.testing.expect(app.screenSubagentsWorking());
+    try std.testing.expect(app.runWorkBesidesScreen());
     alloc.free(busy_host.busy.swapRemove(0));
-    try std.testing.expect(!app.screenSubagentsWorking());
+    try std.testing.expect(!app.runWorkBesidesScreen());
 }
 
 test "a closed window closes as a hang-up for a turn on any agent, not for an ended turn the main loop has not applied" {
@@ -9219,12 +9294,131 @@ fn deinitClosingApp(app: *App) void {
     app.shell.deinit(app.alloc);
 }
 
+/// A root session in `store` for a test agent: with one turn saved when `saved`, or none.
+fn testExitSession(alloc: Allocator, store: anytype, home: []const u8, saved: bool) !*@import("core/session/session_adapter.zig").Session {
+    var model = "test-model".*;
+    const session = try @import("core/session/session_adapter.zig").Session.create(alloc, store, home, .app, .{
+        .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    });
+    errdefer session.close();
+    if (saved) try session.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("saved turn") }, .assistant = @constCast("ok") } }, types.ConversationLanguage.default());
+    return session;
+}
+
+test "the exit's own close and a cut of it name the same session to resume, from fx 2/2, a subagent's screen, and two instances that hold the request" {
+    const alloc = std.testing.allocator;
+    const session_adapter_mod = @import("core/session/session_adapter.zig");
+    const Session = App.SessionAppRuntime;
+    // Who asked to resume: the second instance, a subagent on the second instance's screen, or both instances, the
+    // later one with nothing saved (no screen sets two requests; the rule must still name one session for both ends).
+    const Case = enum { second_instance, subagent_screen, two_holders };
+    for (std.meta.tags(Case)) |case| {
+        errdefer std.debug.print("case: {t}\n", .{case});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        var store = try session_adapter_mod.Store.open(alloc, home);
+        defer store.deinit(alloc);
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = closingAppForTest(alloc, sink);
+        defer deinitClosingApp(&app);
+        const first = try addTestInstanceAgent(&app, "first");
+        const second = try addTestInstanceAgent(&app, "second");
+        first.agent.session_persistence.v2 = try testExitSession(alloc, &store, home, true);
+        second.agent.session_persistence.v2 = try testExitSession(alloc, &store, home, case != .two_holders);
+        const second_id = try alloc.dupe(u8, second.agent.session_persistence.v2.?.id());
+        defer alloc.free(second_id);
+        const first_id = try alloc.dupe(u8, first.agent.session_persistence.v2.?.id());
+        defer alloc.free(first_id);
+
+        var sub_host: subagent_tool_host.Runtime = undefined;
+        const helper = try addTestChildAgent(&app, "helper");
+        switch (case) {
+            .second_instance => second.agent.session_persistence.resume_handoff_intent = .requested,
+            .subagent_screen => {
+                // The subagent runs under the second instance's own host.
+                second.agent.session_persistence.subagent_host = &sub_host;
+                helper.parent_host = &sub_host;
+                helper.agent.session_persistence.resume_handoff_intent = .requested;
+            },
+            .two_holders => {
+                first.agent.session_persistence.resume_handoff_intent = .requested;
+                second.agent.session_persistence.resume_handoff_intent = .requested;
+            },
+        }
+        // The exit lifts the request before it begins (`shutdownForProcessExit`), then a cut names the holder's session.
+        App.AgentsAppRuntime.liftResumeIntent(&app);
+        second.agent.session_persistence.subagent_host = null;
+        helper.parent_host = null;
+        const holder = App.AgentsAppRuntime.resumeIntentHolder(&app);
+        const cut_named: ?[]u8 = if (holder) |agent| if (Session.exitResumeSessionId(agent)) |id| try alloc.dupe(u8, id) else null else null;
+        defer if (cut_named) |id| alloc.free(id);
+
+        // The exit's own close of its instances keeps the handoff it prints.
+        App.AgentsAppRuntime.shutdownChildren(&app);
+        var handoff = app.instances.takeExitHandoff();
+        defer if (handoff) |*value| value.deinit(alloc);
+        const close_named: ?[]const u8 = if (handoff) |value| value.session_id else null;
+
+        if (cut_named == null or close_named == null) {
+            try std.testing.expectEqual(cut_named == null, close_named == null);
+        } else {
+            try std.testing.expectEqualStrings(cut_named.?, close_named.?);
+        }
+        // Each case names a session: the second instance's, or, where it saved nothing, the first's.
+        try std.testing.expectEqualStrings(if (case == .two_holders) first_id else second_id, close_named orelse return error.TestExpectedResumeSession);
+    }
+}
+
 /// Gives `agent` a prompt waiting for its frame, with `held` prompts held behind it.
 fn giveTestUnsentPrompts(alloc: Allocator, agent: *agents.Agent, held: usize) !void {
     agent.submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = try alloc.dupe(u8, "the waiting prompt"), .images = &.{}, .skill_display_spans = &.{} } };
     for (0..held) |index| {
         try agent.submission.held.append(alloc, .{ .turn_id = 2 + index, .prompt = try alloc.dupe(u8, "held"), .images = &.{}, .skill_display_spans = &.{} });
     }
+}
+
+test "a hidden subagent's notice is not owed at the exit, so it never forces out a later notice on screen" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const alpha = try addTestChildAgent(&app, "alpha");
+    alpha.agent.screen_id = 7;
+    // The hidden subagent's provider error, which its own tick writes into its own transcript (`visitScreen`), too
+    // long for the room the exit keeps.
+    const too_long: [app_lifecycle.owed_notices_max_bytes]u8 = @splat('x');
+    try App.AgentsAppRuntime.writeNoticeForAgent(&app, &alpha.agent, .{ .topic = "error", .tone = .warning, .body = &too_long }, true);
+    try app.writeDomainNotice(.{ .topic = "session", .tone = .neutral, .body = "ON_SCREEN_NOTICE" }, true);
+    try std.testing.expectEqualStrings("ON_SCREEN_NOTICE\n", app.owed_notices.take());
+}
+
+test "closing an instance keeps the notice it owed from its own screen for the exit, and main's paint still clears main's" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const second = try addTestInstanceAgent(&app, "second");
+    second.agent.screen_id = 5;
+    // On the second instance's screen, a notice; a switch back to the first before a frame leaves it owed.
+    app.agent_on_screen = second;
+    app.screen_owner = &second.agent;
+    try app.writeDomainNotice(.{ .topic = "error", .tone = .warning, .body = "ON_SECOND" }, true);
+    app.agent_on_screen = null;
+    app.screen_owner = null;
+    try app.writeDomainNotice(.{ .topic = "session", .tone = .neutral, .body = "ON_MAIN" }, true);
+
+    // The close, in the same input pass, keeps the second's notice for the exit by the screen it had before its
+    // teardown reset it; a frame of main then shows main's.
+    try App.AgentsAppRuntime.closeInstance(&app, second);
+    app.owed_notices.painted(agents.screenAgentOf(&app).screen_id);
+    try std.testing.expectEqualStrings("ON_SECOND\n", app.owed_notices.take());
 }
 
 test "closing an instance says on the agent left on screen how many of its prompts were not sent" {
@@ -12033,7 +12227,7 @@ test "a $ skill list shows only for the draft of the agent on screen, through ev
         .name = "demo",
         .description = "demo",
         .path = "/tmp/demo/SKILL.md",
-        .source = .workspace_shared,
+        .source = .workspace_fx,
     }};
     app.skills.items = @constCast(&skills);
     defer app.skills.items = &.{};
@@ -12103,7 +12297,7 @@ test "a $ skill list Esc or a recall hid stays hidden after the agent list gives
                 .name = "demo",
                 .description = "demo",
                 .path = "/tmp/demo/SKILL.md",
-                .source = .workspace_shared,
+                .source = .workspace_fx,
             }};
             app.skills.items = @constCast(&skills);
             defer app.skills.items = &.{};
@@ -12142,9 +12336,9 @@ test "a $ skill list Esc or a recall hid stays hidden after the agent list gives
 
 /// Three skills that a `$sk` list shows in this order.
 const sk_skills = [_]skill_runtime.Skill{
-    .{ .name = "sk-alpha", .description = "first", .path = "/tmp/sk-alpha/SKILL.md", .source = .workspace_shared },
-    .{ .name = "sk-beta", .description = "second", .path = "/tmp/sk-beta/SKILL.md", .source = .workspace_shared },
-    .{ .name = "sk-gamma", .description = "third", .path = "/tmp/sk-gamma/SKILL.md", .source = .workspace_shared },
+    .{ .name = "sk-alpha", .description = "first", .path = "/tmp/sk-alpha/SKILL.md", .source = .workspace_fx },
+    .{ .name = "sk-beta", .description = "second", .path = "/tmp/sk-beta/SKILL.md", .source = .workspace_fx },
+    .{ .name = "sk-gamma", .description = "third", .path = "/tmp/sk-gamma/SKILL.md", .source = .workspace_fx },
 };
 
 /// The skill the `$` list on screen highlights, or "" when none shows.
@@ -12279,7 +12473,7 @@ test "a $ list keeps its skill, not its row, when the catalog changes, and a new
     const child = try addTestChildAgent(&app, "child-1");
     // A catalog with one more skill, listed first.
     const grown = [_]skill_runtime.Skill{
-        .{ .name = "sk-aaa", .description = "new", .path = "/tmp/sk-aaa/SKILL.md", .source = .workspace_shared },
+        .{ .name = "sk-aaa", .description = "new", .path = "/tmp/sk-aaa/SKILL.md", .source = .workspace_fx },
         sk_skills[0],
         sk_skills[1],
         sk_skills[2],
@@ -14855,6 +15049,95 @@ test "the agent list says failed or stopped on a subagent row whose last turn en
     for (events.items) |event| worker_runtime.freeWorkerEvent(alloc, event);
     events.deinit(alloc);
     try std.testing.expectEqualStrings("failed", try menuRowState(runtime.menuProjection(app), "failing"));
+}
+
+// From #6337's deep review (FXC-4655): the agent list covers the footer's
+// approval, so once it closes a yes waits for the frame that shows the
+// approval again, not the frame drawn before the list opened.
+test "closing the agent list over an approval waits for the frame that shows the approval again" {
+    const alloc = std.testing.allocator;
+    const Close = enum { submit, back, first_row_up, close };
+    for ([_]Close{ .submit, .back, .first_row_up, .close }) |close| {
+        var fixture: EndsFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const app = &fixture.app;
+        const runtime = App.AgentsAppRuntime;
+        _ = try addTestChildAgent(app, "reviewer");
+        const prompt = &agents.screenAgentOf(app).approval_prompt;
+        defer prompt.deinit(alloc);
+        try std.testing.expect(try prompt.syncRequest(alloc, .{ .id = 1, .label = "shell.run touch hidden-approval-marker" }));
+
+        try runtime.openMenu(app);
+        app.shell.render_requests = .{};
+        switch (close) {
+            .submit => try std.testing.expect(try runtime.submitMenu(app)),
+            .back => try std.testing.expect(try runtime.backMenu(app)),
+            .first_row_up => try std.testing.expect(try runtime.moveMenu(app, -1, 10)),
+            .close => try std.testing.expect(runtime.closeMenu(app)),
+        }
+        try std.testing.expect(!runtime.menuActive(app));
+        try std.testing.expect(app.shell.render_requests.hasReason(.modal));
+        try std.testing.expect(!app.shell.render_requests.settledForApproval());
+    }
+}
+
+// From #6337's deep review (FXC-4655): a saved-session rule prompt is a new
+// approval, so what a frame showed of an earlier one, whose id can be the
+// same number, says nothing about it, and its Confirm waits for its own frame.
+test "a saved-session rule prompt forgets what the screen showed and waits for its own frame" {
+    const alloc = std.testing.allocator;
+    const session_permission_state = @import("core/permissions/session_permission_state.zig");
+    const child_state = @import("core/subagent/child_state.zig");
+    var tp: child_state.TestParent = undefined;
+    try tp.init(alloc);
+    defer tp.deinit();
+    for ([_]bool{ false, true }) |revoke| {
+        var fixture: EndsFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const app = &fixture.app;
+        const agent = agents.screenAgentOf(app);
+        agent.session_persistence.v2 = tp.parent;
+        defer agent.session_persistence.v2 = null;
+        defer agent.session.deinit(alloc);
+        defer agent.approval_prompt.deinit(alloc);
+        const key = try session_permission_state.RuleKey.init(.command, "echo rule-fixture");
+        _ = try agent.session.applyPermissionEvent(alloc, .{ .set = .{
+            .key = key,
+            .display_identity = "echo rule-fixture",
+            .decision = .allow,
+            .expected_generation = null,
+        } });
+        var snapshot = try agent.session.snapshotPermissionState(alloc);
+        defer snapshot.deinit(alloc);
+        var command_buf: [64]u8 = undefined;
+        const command = if (revoke)
+            try std.mem.print(&command_buf, "/permissions revoke {d}", .{snapshot.rules.items[0].id.value})
+        else
+            "/permissions remember allow shell {\"action\":\"run\",\"command\":\"echo rule-fixture\"}";
+
+        // A frame showed an earlier approval, scrolled down.
+        app.approval_screen.scrollDocument(6);
+        app.approval_screen.recordScreenCommit(9, .{
+            .request_id = 9,
+            .rows = 24,
+            .cols = 80,
+            .identity_visible = true,
+            .all_decision_controls_visible = true,
+            .changed_or_notice_visible = true,
+            .document_scrollable = true,
+            .choice_index = 0,
+            .choice_labels_whole = @splat(true),
+        });
+        app.shell.render_requests = .{};
+        try app.handleCommand(command);
+        try std.testing.expect(agent.approval_prompt.isActive());
+        try std.testing.expect(agent.approval_prompt.request.?.confirmation_only);
+        try std.testing.expectEqual(ApprovalScreenState{}, app.approval_screen);
+        try std.testing.expect(app.shell.render_requests.hasReason(.modal));
+        try std.testing.expect(!app.shell.render_requests.settledForApproval());
+    }
 }
 
 test "a subagent's record in /trace says failed or stopped as its row does" {
@@ -21243,7 +21526,7 @@ test "a clipboard image read that ends while a key field takes keys is dropped w
         try App.InputAppRuntime.collectClipboardImageFacts(&app);
 
         try std.testing.expect(app.clipboard_read.phase == .idle);
-        try expectKeyFieldKeptOverClipboard(&app, field, "image not attached while the key field is open; paste again");
+        try expectKeyFieldKeptOverClipboard(&app, field, "image not attached while a sign-in field is open; paste again");
     }
 }
 
@@ -21273,7 +21556,7 @@ test "a terminal clipboard image that arrives while a key field takes keys is dr
         try App.TerminalClipboardAppRuntime.collectFacts(&app);
 
         try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
-        try expectKeyFieldKeptOverClipboard(&app, field, "image not attached while the key field is open; paste again");
+        try expectKeyFieldKeptOverClipboard(&app, field, "image not attached while a sign-in field is open; paste again");
     }
 }
 
@@ -21309,7 +21592,7 @@ test "a terminal paste event's text that arrives while a key field takes keys is
         try App.TerminalClipboardAppRuntime.collectFacts(&app);
 
         try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
-        try expectKeyFieldKeptOverClipboard(&app, field, "paste not added while the key field is open; paste again");
+        try expectKeyFieldKeptOverClipboard(&app, field, "paste not added while a sign-in field is open; paste again");
     }
 }
 
@@ -21337,7 +21620,7 @@ test "a bracketed paste into the composer that ends after a worker's Gemini key 
     try std.testing.expect(app.input_runtime.paste.owner == .none);
 
     try sendTerminalBytes(&app, "sk-test");
-    try expectKeyFieldKeptOverClipboard(&app, .google_worker_prompt, "paste not added while the key field is open; paste again");
+    try expectKeyFieldKeptOverClipboard(&app, .google_worker_prompt, "paste not added while a sign-in field is open; paste again");
 }
 
 test "a terminal paste event's text for the composer that lands while a bracketed paste into a key field is still arriving leaves that paste alone, and the key arrives whole" {
@@ -21379,8 +21662,8 @@ test "a terminal paste event's text for the composer that lands while a brackete
 
             try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
             try std.testing.expectEqual(@TypeOf(app.input_runtime.paste.owner).auth_picker, app.input_runtime.paste.owner);
-            try std.testing.expectEqualStrings("paste not added while the key field is open; paste again", app.status_note.text(io_mod.milliTimestamp()));
-            try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "paste not added while the key field is open; paste again") == null);
+            try std.testing.expectEqualStrings("paste not added while a sign-in field is open; paste again", app.status_note.text(io_mod.milliTimestamp()));
+            try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "paste not added while a sign-in field is open; paste again") == null);
 
             try sendTerminalBytes(&app, tail);
             try App.InputAppRuntime.settleTerminalPasteDeliveryEpochWithLimits(&app, app.screenAgent(), App.input_limits);
@@ -21488,8 +21771,8 @@ test "a clipboard image or text that arrives while the sign-in picker's staged k
             try std.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
             try std.testing.expect(app.clipboard_read.phase == .idle);
             try expectStagedKeyFieldKeptOverClipboard(&app, switch (arrival) {
-                .terminal_image, .clipboard_read_image => "image not attached while the key field is open; paste again",
-                .paste_event_text => "paste not added while the key field is open; paste again",
+                .terminal_image, .clipboard_read_image => "image not attached while a sign-in field is open; paste again",
+                .paste_event_text => "paste not added while a sign-in field is open; paste again",
             });
         }
     }
@@ -21565,8 +21848,8 @@ test "a paste event or Ctrl+V the person makes while a turn hides the sign-in pi
                     try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
                     try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
                     const notice = switch (arrival) {
-                        .terminal_image => "image not attached because a key field opened during it; paste again",
-                        .paste_event_text => "paste not added because a key field opened during it; paste again",
+                        .terminal_image => "image not attached because a sign-in field opened during it; paste again",
+                        .paste_event_text => "paste not added because a sign-in field opened during it; paste again",
                     };
                     try std.testing.expectEqualStrings(notice, app.status_note.text(io_mod.milliTimestamp()));
                     try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, notice) == null);
@@ -21625,8 +21908,8 @@ test "a clipboard image or text that arrives while a /provider key saves is drop
             try std.testing.expectEqualStrings(field.line(), app.input_runtime.edit_state.input.items);
             try std.testing.expectEqual(@as(usize, 0), app.main_agent.pending_images.items.len);
             const notice = switch (arrival) {
-                .terminal_image => "image not attached while the key field is open; paste again",
-                .paste_event_text => "paste not added while the key field is open; paste again",
+                .terminal_image => "image not attached while a sign-in field is open; paste again",
+                .paste_event_text => "paste not added while a sign-in field is open; paste again",
             };
             try std.testing.expectEqualStrings(notice, app.status_note.text(io_mod.milliTimestamp()));
             try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, notice) == null);
@@ -21760,7 +22043,7 @@ test "a picker that takes the composer from the agent list over a $ draft leaves
             .name = "demo",
             .description = "demo",
             .path = "/tmp/demo/SKILL.md",
-            .source = .workspace_shared,
+            .source = .workspace_fx,
         }};
         app.skills.items = @constCast(&skills);
         defer app.skills.items = &.{};
@@ -21863,7 +22146,7 @@ test "restored prompts that join a $ draft leave the $ list on the text at the c
             .name = "demo",
             .description = "demo",
             .path = "/tmp/demo/SKILL.md",
-            .source = .workspace_shared,
+            .source = .workspace_fx,
         }};
         app.skills.items = @constCast(&skills);
         defer app.skills.items = &.{};
@@ -21914,7 +22197,7 @@ const demo_skills = [_]skill_runtime.Skill{.{
     .name = "demo",
     .description = "demo",
     .path = "/tmp/demo/SKILL.md",
-    .source = .workspace_shared,
+    .source = .workspace_fx,
 }};
 
 test "a failed or launch prompt that fx puts in the composer opens the $ list of its $ word at the cursor" {
@@ -22317,7 +22600,7 @@ test "the agent list holds the composer as its search, so a typed $ opens no ski
         .name = "demo",
         .description = "demo",
         .path = "/tmp/demo/SKILL.md",
-        .source = .workspace_shared,
+        .source = .workspace_fx,
     }};
     app.skills.items = @constCast(&skills);
     defer app.skills.items = &.{};

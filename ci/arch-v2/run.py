@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Runs the temporary fx-architect v2 checks for one pull request.
+
+    python3 ci/arch-v2/run.py --self-test
+    python3 ci/arch-v2/run.py ci --base <sha> --head <sha> --event <event.json> --repo <owner/name>
+
+On every pull request it runs each check file, ci/arch-v2/FXC-<n>.json
+(check_files.py), and fails when one is weaker than on the base commit. On a
+pull request with the `architecture` label it also checks the PR text, the diff
+against its kind, the frozen E2E tests and TLA+ models (pr_rules.py), and shows
+the size change from the Binary Size report (size_report.py).
+
+Task 11 of the plan removes this folder and .github/workflows/arch-v2.yml.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import unittest
+
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import check_files  # noqa: E402
+import pr_rules  # noqa: E402
+import size_report  # noqa: E402
+
+LABEL = "architecture"
+REPO_ROOT = HERE.parents[1]
+
+
+def check_file_report(repo: pathlib.Path, base: str) -> tuple[list[str], list[str]]:
+    """Runs every check file. Returns the lines to show and the failures."""
+    lines: list[str] = []
+    failures: list[str] = []
+    try:
+        old = check_files.base_files(repo, base)
+        new = check_files.tree_files(repo)
+    except check_files.CheckFileError as error:
+        return [], [str(error)]
+    for path, base_file in old.items():
+        failures.extend(check_files.weaker_than_base(base_file, new.get(path)))
+    for file in new.values():
+        results = check_files.run_all(repo, {file.path: file})
+        passed = sum(r.passed for r in results)
+        lines.append(f"{file.ticket} ({file.state}): {passed}/{len(results)} checks pass")
+        for result in results:
+            mark = "pass" if result.passed else ("FAIL" if result.required else "not yet")
+            lines.append(f"  {mark}: {result.name}")
+            if result.required and not result.passed:
+                failures.append(f"{file.path}: check {result.name!r} failed:\n{result.output.rstrip()}")
+            if not result.required and result.passed:
+                lines.append("    it passes now: set \"passes\": true so it cannot go back")
+    if not new:
+        lines.append("no check files")
+    return lines, failures
+
+
+def architecture_report(
+    repo: pathlib.Path, base: str, head: str, body: str, sizes: list[size_report.TargetSize]
+) -> tuple[list[str], list[str]]:
+    kind, failures = pr_rules.text_problems(body)
+    changes = pr_rules.diff_changes(repo, base, head)
+    failures += pr_rules.frozen_problems(changes)
+    if kind is not None:
+        failures += pr_rules.kind_problems(kind, changes)
+    lines = [f"kind: {kind or 'unknown'}, {len(changes)} files changed", "size (Binary Size report):"]
+    lines += [f"  {size.line()}" for size in sizes]
+    return lines, failures
+
+
+def ci(args: argparse.Namespace) -> int:
+    event = json.loads(pathlib.Path(args.event).read_text(encoding="utf-8"))
+    pull = event["pull_request"]
+    labels = {label["name"] for label in pull.get("labels", [])}
+    lines, failures = check_file_report(REPO_ROOT, args.base)
+    if LABEL in labels:
+        with tempfile.TemporaryDirectory() as folder:
+            sizes = size_report.fetch(args.repo, args.head, int(pull["number"]), pathlib.Path(folder), args.size_wait_seconds)
+        more_lines, more_failures = architecture_report(REPO_ROOT, args.base, args.head, pull.get("body") or "", sizes)
+        lines += more_lines
+        failures += more_failures
+    else:
+        lines.append(f"no `{LABEL}` label: only the check files ran")
+    show(lines, failures)
+    return 1 if failures else 0
+
+
+def show(lines: list[str], failures: list[str]) -> None:
+    text = "\n".join(lines)
+    if failures:
+        text += "\n\nFailures:\n" + "\n".join(f"- {failure}" for failure in failures)
+    print(text)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as out:
+            out.write(f"## arch-v2\n\n```\n{text}\n```\n")
+
+
+def self_test() -> int:
+    suite = unittest.defaultTestLoader.discover(str(HERE), pattern="test_*.py", top_level_dir=str(HERE))
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    return 0 if result.wasSuccessful() and result.testsRun > 0 else 1
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--self-test", action="store_true", help="run the runner's own tests and planted fixtures")
+    sub = parser.add_subparsers(dest="command")
+    run = sub.add_parser("ci", help="check one pull request")
+    run.add_argument("--base", required=True, help="the pull request's base commit")
+    run.add_argument("--head", required=True, help="the pull request's head commit")
+    run.add_argument("--event", required=True, help="the pull_request event JSON file")
+    run.add_argument("--repo", required=True, help="owner/name, for the Binary Size report")
+    run.add_argument("--size-wait-seconds", type=int, default=60 * 60)
+    args = parser.parse_args(argv)
+    if args.self_test:
+        return self_test()
+    if args.command == "ci":
+        return ci(args)
+    parser.print_usage(sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

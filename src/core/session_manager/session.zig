@@ -1086,6 +1086,25 @@ pub const Session = struct {
         try fold.apply(session.env.gpa, &session.state, fork_seq, .{ .seq = seq, .offset = start, .body = body, .continues = continuesTurn(session.env.options.continuation_types, body) });
     }
 
+    /// Returns once every line written so far is synced, so a request fx
+    /// sends next never gets ahead of the log that holds its prompt
+    /// (`RULES.md` R3.4). A held session has nothing on disk, and its publish
+    /// syncs every line it writes (D2).
+    pub fn syncWritten(session: *Session) AppendError!void {
+        const io = session.env.s.io;
+        const seq = blk: {
+            session.mutex.lockUncancelable(io);
+            defer session.mutex.unlock(io);
+            switch (session.phase) {
+                .live => break :blk session.state.last_seq,
+                .held => return,
+                .closed => return error.SessionClosed,
+                .failed => return session.fault orelse error.Io,
+            }
+        };
+        try session.syncThrough(seq);
+    }
+
     /// Returns once every line through `seq` is synced. Runs outside
     /// `mutex`, so appends from other threads continue during the fsync;
     /// one fsync covers every line written before it started.
@@ -1489,7 +1508,8 @@ fn needsSync(bodies: []const schema.Body) bool {
             .permissions, .usage, .moved_files => return true,
             .prefs, .title, .workspace, .language, .client_prompt, .tool_identities, .compaction_records, .v1_source => {},
         },
-        // Accepted input records stay unsynced on the input path; a process crash keeps written bytes.
+        // Accepted input records stay unsynced on the input path; a process crash keeps written bytes,
+        // and the turn syncs them before its request leaves (`syncWritten`).
         .input_accepted, .input_delivered, .input_withdrawn => {},
         else => {},
     };
@@ -2702,6 +2722,7 @@ fn findChildCut(env: *const Env, source: []const u8, src: storage.File, end: u64
     var reader = log_mod.ForwardReader.init(gpa, env.s, src, 0, end, 1);
     defer reader.deinit();
     const line1 = (reader.next() catch |err| return mapRead(err)) orelse return error.Corrupt;
+    try forkReads(line1.header);
     if (line1.header.kind != .session_created) return error.Corrupt;
     const line1_end = line1.offset + line1.bytes.len;
     var cut: ForkPointFound = .{ .seq = 1, .end = line1_end, .line1_end = line1_end, .ts_ms = line1.header.ts_ms };
@@ -2713,6 +2734,7 @@ fn findChildCut(env: *const Env, source: []const u8, src: storage.File, end: u64
             error.OutOfMemory => return error.OutOfMemory,
             else => |io_err| return storage.ioFault(io_err),
         }) orelse break;
+        try forkReads(line.header);
         if (line.header.ts_ms > cut_ms) break;
         if (line.header.kind) |kind| switch (kind) {
             .item, .set => {
@@ -2876,6 +2898,14 @@ const ForkPointFound = struct {
     ts_ms: u64,
 };
 
+/// A fork refuses a source line of a newer format than fx reads, as a
+/// resume does: copying it with the version fx writes would rewrite a
+/// format fx does not know (R3.5). Each pass 1 checks every line it reads,
+/// which holds every line pass 2 copies.
+fn forkReads(header: schema.Header) error{UnsupportedVersion}!void {
+    if (header.v > schema.version) return error.UnsupportedVersion;
+}
+
 /// Pass 1 of a fork: where S is. Reading stops at the first damage: a bad
 /// line, or a line naming a missing or damaged blob (D39).
 fn findForkPoint(env: *const Env, source: []const u8, src: storage.File, end: u64, at: ForkPoint) ForkError!ForkPointFound {
@@ -2883,6 +2913,7 @@ fn findForkPoint(env: *const Env, source: []const u8, src: storage.File, end: u6
     var reader = log_mod.ForwardReader.init(gpa, env.s, src, 0, end, 1);
     defer reader.deinit();
     const line1 = (reader.next() catch |err| return mapRead(err)) orelse return error.Corrupt;
+    try forkReads(line1.header);
     if (line1.header.kind != .session_created) return error.Corrupt;
     const line1_end = line1.offset + line1.bytes.len;
     var before_first_turn: ForkPointFound = .{ .seq = 1, .end = line1_end, .line1_end = line1_end, .ts_ms = line1.header.ts_ms };
@@ -2901,6 +2932,7 @@ fn findForkPoint(env: *const Env, source: []const u8, src: storage.File, end: u6
             error.OutOfMemory => return error.OutOfMemory,
             else => |io_err| return storage.ioFault(io_err),
         }) orelse break;
+        try forkReads(line.header);
         const here: ForkPointFound = .{ .seq = line.header.seq, .end = line.offset + line.bytes.len, .line1_end = line1_end, .ts_ms = line.header.ts_ms };
         const kind = line.header.kind orelse continue;
         switch (kind) {
@@ -2981,6 +3013,10 @@ fn copyFolded(
         } else {
             if (source_header.v == schema.first_version) {
                 try session.batch.appendSlice(gpa, source_line);
+            } else if (source_header.v > schema.version) {
+                // Pass 1 refused it (`forkReads`), so the source changed
+                // under the fork.
+                return error.Io;
             } else {
                 // A line of a version fx no longer writes is copied with the
                 // first one, which it means the same in (`schema.version`),
@@ -3547,9 +3583,10 @@ const session_tests = struct {
     }
 
     /// Rewrites lines `from` and later of session `id`'s log with format
-    /// version 2, as development builds wrote them after a compaction that
-    /// kept a turn in progress in part records.
-    fn raiseLines(t: *TestEnv, id: []const u8, from: usize) !void {
+    /// version `v`: 2, as development builds wrote them after a compaction
+    /// that kept a turn in progress in part records, or one newer than fx
+    /// reads.
+    fn raiseLines(t: *TestEnv, id: []const u8, from: usize, v: u32) !void {
         const path = try gpa.print("{s}/log.jsonl", .{id});
         defer gpa.free(path);
         const bytes = try t.tmp.dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
@@ -3563,7 +3600,7 @@ const session_tests = struct {
             number += 1;
         }) {
             const line = bytes[at .. nl + 1];
-            if (number < from) try raised.appendSlice(gpa, line) else try log_mod.appendWithVersion(gpa, &raised, line, 2);
+            if (number < from) try raised.appendSlice(gpa, line) else try log_mod.appendWithVersion(gpa, &raised, line, v);
         }
         try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = raised.items });
     }
@@ -3577,7 +3614,7 @@ const session_tests = struct {
         const id = try gpa.dupe(u8, s.id());
         errdefer gpa.free(id);
         try closeAndDestroy(s);
-        try raiseLines(t, id, 4);
+        try raiseLines(t, id, 4, 2);
         const versions = try lineVersions(t, id);
         defer gpa.free(versions);
         try testing.expectEqual(@as(u32, 2), versions[versions.len - 1]);
@@ -3630,6 +3667,50 @@ const session_tests = struct {
         defer gpa.free(fork_kinds);
         try testing.expect(std.mem.findScalar(schema.Kind, fork_kinds, .compacted) != null);
         _ = try verifySession(&t.env, fork_id, .{});
+    }
+
+    test "a fork of a session with lines of a newer version than fx reads fails and leaves the source as it was (R3.5)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+        try raiseLines(&t, id, 2, schema.version + 1);
+        const before = try lineVersions(&t, id);
+        defer gpa.free(before);
+        const points = [_]session_mod.ForkPoint{ .last_good, .now, .{ .turn = 1 }, .{ .turn = 2 }, .{ .line = 4 } };
+        for (points) |at| {
+            try testing.expectError(error.UnsupportedVersion, session_mod.openFork(&t.env, .{ .source = id, .at = at, .workspace = "/w", .host = .app }));
+            try testing.expectError(error.UnsupportedVersion, session_mod.forkPointLine(&t.env, id, at));
+        }
+        const after = try lineVersions(&t, id);
+        defer gpa.free(after);
+        try testing.expectEqualSlices(u32, before, after);
+    }
+
+    test "a copy of a child with lines of a newer version than fx reads fails and leaves the child as it was (R3.5)" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const k = try newChild(&t, s.id());
+        _ = try k.append(&.{ .turn_started, item, .turn_committed });
+        const kid = try gpa.dupe(u8, k.id());
+        defer gpa.free(kid);
+        try closeAndDestroy(k);
+        try raiseLines(&t, kid, 2, schema.version + 1);
+        const before = try lineVersions(&t, kid);
+        defer gpa.free(before);
+        try testing.expectError(error.UnsupportedVersion, openChildCopy(&t.env, .{ .source = kid, .parent = s.id(), .workspace = "/w", .cut_ms = std.math.maxInt(u64) }));
+        const after = try lineVersions(&t, kid);
+        defer gpa.free(after);
+        try testing.expectEqualSlices(u32, before, after);
+        try closeAndDestroy(s);
     }
 
     test "every line of a session has the first version, through a resume" {
@@ -7121,6 +7202,30 @@ const session_tests = struct {
             try testing.expect(entry.kind != null);
             try testing.expect(entry.body != null);
         }
+    }
+
+    test "syncWritten makes every line written so far durable, and a held session has nothing to sync" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{.{ .input_accepted = .{ .id = 1, .text = "held" } }});
+        try s.syncWritten();
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        // A prompt and its turn's start: written, not synced, until the
+        // request that carries them is about to leave.
+        _ = try s.append(&.{.{ .input_accepted = .{ .id = 2, .text = "next prompt" } }});
+        const started = try s.append(&.{ .turn_started, item });
+        s.sync_mutex.lockUncancelable(io);
+        const before = s.synced_seq;
+        s.sync_mutex.unlock(io);
+        try testing.expect(before < started);
+        try s.syncWritten();
+        s.sync_mutex.lockUncancelable(io);
+        const after = s.synced_seq;
+        s.sync_mutex.unlock(io);
+        try testing.expect(after >= started);
+        try closeAndDestroy(s);
     }
 
     test "input records are held before turn 1, published on turn 1, and do not sync" {

@@ -2548,23 +2548,29 @@ pub fn Runtime(comptime App: type) type {
             holdPromptAfterPreparationFailure(app, agent);
         }
 
-        /// Cancels a provider switch still preparing when the screen moves
-        /// to another agent: the switch was for `agent`, the one leaving, and
-        /// its result would land on the agent shown next. The notice goes on
-        /// `agent`'s screen, still shown, and a wait for the person's answer
-        /// stays open for another /provider. A team change is the app's, so
-        /// it goes on. Never fails.
+        /// Ends a preparation still running when the screen moves to another
+        /// agent: it was for `agent`, the one leaving, and its result would
+        /// land on the agent shown next. A switch of `agent`'s provider, a
+        /// team pick that turns AI Gateway on too, is cancelled here. A team
+        /// change goes on, unless closing the sign-in picker for the screen
+        /// change cancelled it (`closeAuthForScreenChange`), since the picker
+        /// held its team list. The notice goes on `agent`'s screen, still
+        /// shown, and a wait for the person's answer stays open for another
+        /// try. Runs before the screen changes. Never fails.
         pub fn dropPreparationForScreenChange(app: *App, agent: *AppAgent) void {
-            if (comptime !@hasDecl(@TypeOf(app.auth), "providerPreparationKind") or host_target.is_wasm) return;
-            if (app.auth.providerPreparationKind() != .provider) return;
-            if (!app.auth.cancelProviderPreparation()) return;
-            _ = app.auth.takeCancelledProviderPreparation();
+            if (comptime !@hasDecl(@TypeOf(app.auth), "providerPreparationSwitchesProvider") or host_target.is_wasm) return;
+            const switches_provider = app.auth.providerPreparationSwitchesProvider();
+            if (switches_provider) _ = app.auth.cancelProviderPreparation();
+            if (!app.auth.takeCancelledProviderPreparation()) return;
             holdPromptAfterPreparationFailure(app, agent);
-            debug_trace.logf("provider", "preparation dropped reason=screen_changed", .{});
+            debug_trace.logf("provider", "preparation dropped reason=screen_changed switches_provider={}", .{switches_provider});
             app.writeDomainNotice(.{
-                .topic = "provider",
+                .topic = if (switches_provider) "provider" else "auth",
                 .tone = .warning,
-                .body = "Provider not changed: you left this chat before the switch finished. Run /provider again.",
+                .body = if (switches_provider)
+                    "Provider not changed: you left this chat before the switch finished. Run /provider again."
+                else
+                    "Team not changed: you left this chat before the change finished. Open the team list again and choose a team.",
             }, true) catch |err| {
                 debug_trace.logf("provider", "preparation drop notice dropped err={s}", .{@errorName(err)});
             };
@@ -3599,7 +3605,8 @@ pub fn Runtime(comptime App: type) type {
         /// subagent's wait continues on its own pick instead
         /// (`tests/tla/subagent/ViewWaits.tla` ModelChosen). The provider
         /// picker shows and takes keys during the turn only then.
-        pub fn requestWaitsForAnswer(app: *App, agent: *AppAgent) bool {
+        pub fn requestWaitsForAnswer(app: *App, agent: *const AppAgent) bool {
+            if (comptime !@hasField(AppAgent, "worker")) return false;
             if (comptime !@hasDecl(@TypeOf(agent.worker), "requestRecoveryEnd")) return false;
             if (comptime agents.hasAgentField(App, "role")) {
                 if (agent.role == .subagent) return false;
@@ -3735,6 +3742,18 @@ pub fn Runtime(comptime App: type) type {
                 return requestWaitsForSignIn(self.app, candidate);
             }
         };
+
+        /// Whether the sign-in picker shows over the screen's running turn
+        /// and takes its keys and pastes: the turn waits for the sign-in fx
+        /// opened for it, or for the person's answer after another failure,
+        /// when `/provider` and `/login` may switch (`requestWaitsForAnswer`).
+        /// The footer draws by this rule and the input routes by it, so a
+        /// picker on screen always takes what the person types or pastes,
+        /// a sign-in code too (R1.8, R4.8).
+        pub fn signInPickerShowsDuringTurn(app: *App, agent: *const AppAgent) bool {
+            if (comptime !@hasField(App, "shell") or !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
+            return app.shell.worker_status_state().waitsForSignIn() or requestWaitsForAnswer(app, agent);
+        }
 
         /// Whether `agent`'s own wait is for a sign-in. A view signs in for the
         /// subagent that waits, which may be hidden, so this reads that
@@ -4169,7 +4188,7 @@ const ProviderSwitchFakeApp = struct {
         return &self.main_agent;
     }
 
-    pub fn agentWaitsForAnswer(self: *ProviderSwitchFakeApp, _: *agents.Agent) bool {
+    pub fn agentWaitsForAnswer(self: *ProviderSwitchFakeApp, _: *const agents.Agent) bool {
         return self.waits_for_answer;
     }
 };
@@ -5363,6 +5382,7 @@ const TestAuth = struct {
     prompt_refresh_start: auth_runtime.PromptCredentialRefreshStart = .not_needed,
     prompt_refresh_start_count: usize = 0,
     provider_preparation: ?auth_runtime.ProviderPreparationKind = null,
+    preparation_activates_gateway: bool = false,
     preparation_cancelled: bool = false,
 
     pub fn providerPreparationPending(self: *const TestAuth) bool {
@@ -5371,6 +5391,11 @@ const TestAuth = struct {
 
     pub fn providerPreparationKind(self: *const TestAuth) ?auth_runtime.ProviderPreparationKind {
         return self.provider_preparation;
+    }
+
+    pub fn providerPreparationSwitchesProvider(self: *const TestAuth) bool {
+        const kind = self.provider_preparation orelse return false;
+        return kind == .provider or self.preparation_activates_gateway;
     }
 
     fn cancelProviderPreparation(self: *TestAuth) bool {
@@ -7234,24 +7259,37 @@ test "a prompt waits while a provider or team switch the person started prepares
     }
 }
 
-test "a screen change cancels a provider switch still preparing, with a notice, and leaves a team change" {
-    const cases = [_]struct { kind: ?auth_runtime.ProviderPreparationKind, cancels: bool }{
-        .{ .kind = .provider, .cancels = true },
-        // A team change is the app's, not the leaving screen's.
-        .{ .kind = .team, .cancels = false },
-        .{ .kind = null, .cancels = false },
+test "a screen change cancels a provider switch still preparing, and ends a team change it cancelled, each with its notice on the screen it leaves" {
+    const Ends = enum { left_running, provider_not_changed, team_not_changed };
+    const cases = [_]struct {
+        kind: ?auth_runtime.ProviderPreparationKind,
+        activates_gateway: bool = false,
+        /// Closing the sign-in picker for the screen change cancelled it.
+        cancelled: bool = false,
+        ends: Ends,
+    }{
+        .{ .kind = .provider, .ends = .provider_not_changed },
+        // A team pick that turns AI Gateway on switches the leaving screen's provider.
+        .{ .kind = .team, .activates_gateway = true, .ends = .provider_not_changed },
+        .{ .kind = .team, .cancelled = true, .ends = .team_not_changed },
+        // A team change the screen change kept, with its sign-in, goes on.
+        .{ .kind = .team, .ends = .left_running },
+        .{ .kind = null, .ends = .left_running },
     };
     for (cases) |case| {
         var app: TestApp = .{};
         defer app.deinit();
         app.auth.provider_preparation = case.kind;
+        app.auth.preparation_activates_gateway = case.activates_gateway;
+        app.auth.preparation_cancelled = case.cancelled;
 
         Runtime(TestApp).dropPreparationForScreenChange(&app, (&app).agent());
 
-        const left: ?auth_runtime.ProviderPreparationKind = if (case.cancels) null else case.kind;
+        const left: ?auth_runtime.ProviderPreparationKind = if (case.ends == .left_running) case.kind else null;
         try std.testing.expectEqual(left, app.auth.provider_preparation);
-        try std.testing.expectEqual(@as(usize, if (case.cancels) 1 else 0), app.notice_write_count);
-        try std.testing.expectEqual(case.cancels, std.mem.find(u8, app.transcript.items, "Provider not changed: you left this chat") != null);
+        try std.testing.expectEqual(@as(usize, if (case.ends == .left_running) 0 else 1), app.notice_write_count);
+        try std.testing.expectEqual(case.ends == .provider_not_changed, std.mem.find(u8, app.transcript.items, "Provider not changed: you left this chat before the switch finished. Run /provider again.") != null);
+        try std.testing.expectEqual(case.ends == .team_not_changed, std.mem.find(u8, app.transcript.items, "Team not changed: you left this chat before the change finished. Open the team list again and choose a team.") != null);
     }
 }
 
