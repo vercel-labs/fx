@@ -46,6 +46,23 @@ const yielded_notice: types.SemanticNotice = .{
     .body = "stopped between steps for the update; this turn goes on after fx restarts",
 };
 
+/// What the exit says of a turn whose request waited to be sent again when
+/// fx quit: the turn stays open, and the next launch goes on with it.
+const kept_for_resume_notice: types.SemanticNotice = .{
+    .topic = "session",
+    .tone = .neutral,
+    .body = "this turn's request was waiting to be sent again; fx goes on with it when you resume this session",
+};
+
+/// The notice for a turn left open for the next launch: by an update's
+/// restart, or by the exit while its request waited.
+fn turnLeftNotice(agent: anytype) *const types.SemanticNotice {
+    if (comptime @hasDecl(@TypeOf(agent.worker), "exitFlag")) {
+        if (agent.worker.exitFlag().load(.seq_cst)) return &kept_for_resume_notice;
+    }
+    return &yielded_notice;
+}
+
 /// What the transcript says when a turn held for an upgrade's restart could
 /// not save its next request again after the restart was cancelled
 /// (`RequestRecovery.reopenAfterYield`).
@@ -133,7 +150,7 @@ pub fn Runtime(comptime App: type) type {
                 if (compactionErrorHandled(work, failure_provenance, err)) {
                     compactor.traceLog(true, "interactive error retained err={s}", .{@errorName(err)});
                 } else if (err == error.TurnYielded) {
-                    try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &yielded_notice });
+                    try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = turnLeftNotice(agent) });
                 } else if (!isNoticeOnlyError(err)) {
                     const body = try formatErrorBody(std.heap.c_allocator, "Request failed", err);
                     defer std.heap.c_allocator.free(body);
@@ -258,7 +275,7 @@ pub fn Runtime(comptime App: type) type {
                     if (compactionErrorHandled(work, failure_provenance, err)) {
                         compactor.traceLog(true, "interactive error retained err={s}", .{@errorName(err)});
                     } else if (err == error.TurnYielded) {
-                        try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &yielded_notice });
+                        try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = turnLeftNotice(agent) });
                     } else if (!isNoticeOnlyError(err)) {
                         const body = try formatErrorBody(std.heap.c_allocator, "Request failed", err);
                         defer std.heap.c_allocator.free(body);

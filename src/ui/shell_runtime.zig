@@ -15,6 +15,7 @@ const frame_layout = @import("render_engine/frame_layout.zig");
 const cursor_probe = @import("terminal/cursor_probe.zig");
 const cooked_typeahead = @import("terminal/cooked_typeahead.zig");
 pub const launch_cursor = @import("terminal/launch_cursor.zig");
+const ready_read = @import("terminal/ready_read.zig");
 const resize_runtime = @import("resize_runtime.zig");
 const ui_terminal = @import("terminal/terminal.zig");
 const terminal_hangup = @import("../core/shared/terminal_hangup.zig");
@@ -152,6 +153,9 @@ pub const TerminalState = struct {
     signal_handler_installed: bool = false,
     old_winch_action: ?std.posix.Sigaction = null,
     test_write_sink: if (builtin.is_test) ?*std.Io.Writer else void = if (builtin.is_test) null else {},
+    /// Test only: how many of the next reads report `error.WouldBlock`, as a
+    /// terminal that reads without waiting can after a poll said it was ready.
+    test_would_block_reads: if (builtin.is_test) u8 else void = if (builtin.is_test) 0 else {},
     /// The one tty writer, from the moment the interactive shell exists
     /// until it shuts down (`app_lifecycle.bootstrapInteractiveApp`). The
     /// control writes below go through it, after any bytes a busy terminal
@@ -379,9 +383,12 @@ pub const TerminalState = struct {
                 continue;
             }
             var byte: [1]u8 = undefined;
-            const n = self.read(&byte) catch return launch.giveUp(.terminal_closed);
-            if (n == 0) return launch.giveUp(.terminal_closed);
-            launch.feed(byte[0]);
+            switch (ready_read.afterReady(self.read(&byte))) {
+                .bytes => launch.feed(byte[0]),
+                // Past the deadline, nothing waits after all.
+                .again => if (remaining_ms == 0) return launch.giveUp(.no_answer),
+                .ended, .failed => return launch.giveUp(.terminal_closed),
+            }
         }
     }
 
@@ -431,8 +438,13 @@ pub const TerminalState = struct {
             }
 
             var byte: [1]u8 = undefined;
-            const n = try self.read(&byte);
-            if (n == 0) break;
+            switch (ready_read.afterReady(self.read(&byte))) {
+                .bytes => {},
+                // Past the deadline, nothing waits after all.
+                .again => if (remaining_ms == 0) break else continue,
+                .ended => break,
+                .failed => |err| return err,
+            }
             if (remaining_ms == 0) late_bytes += 1;
             // A sequence longer than any answer is no answer.
             if (byte[0] == 0x1b or len == window.len) len = 0;
@@ -561,6 +573,12 @@ pub const TerminalState = struct {
     pub fn read(self: *TerminalState, out: []u8) !usize {
         if (comptime builtin.target.os.tag == .wasi) {
             return std.Io.File.stdin().readStreaming(io_mod.getIo(), &.{out});
+        }
+        if (comptime builtin.is_test) {
+            if (self.test_would_block_reads > 0) {
+                self.test_would_block_reads -= 1;
+                return error.WouldBlock;
+            }
         }
         // Cooked type-ahead goes on as one paste of its text, without its
         // escape sequences (`cooked_typeahead.zig`): its markers and held
@@ -1252,6 +1270,19 @@ test "the startup cursor query reads a reply that waited past its deadline" {
     try std.testing.expectEqual(@as(u16, 5), position.col);
 }
 
+test "the startup cursor query waits again when a read after a ready poll would block" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    var terminal = TerminalState{ .stdin_fd = stdin_pipe[0], .test_would_block_reads = 1 };
+    const answer = "\x1b[12;5R";
+    try std.testing.expectEqual(@as(isize, answer.len), std.c.write(stdin_pipe[1], answer, answer.len));
+
+    const position = try terminal.readCursorPositionUntilDeadline(io_mod.milliTimestamp() + 10_000);
+    try std.testing.expectEqual(@as(u16, 12), position.row);
+    try std.testing.expectEqual(@as(u16, 5), position.col);
+}
+
 test "the startup cursor query ends at its deadline when nothing waits" {
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const stdin_pipe = try testNonblockingPipe();
@@ -1339,6 +1370,20 @@ test "the launch cursor wait reads an answer that waited past its deadline, and 
     // the terminal had nothing more, not at the answer.
     try std.testing.expectEqualStrings("hi!", launch.heldBytes());
     try std.testing.expectEqual(@as(usize, 0), testBytesLeft(stdin_pipe[0]));
+}
+
+test "the launch cursor wait waits again when a read after a ready poll would block" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    var terminal = TerminalState{ .stdin_fd = stdin_pipe[0], .test_would_block_reads = 1 };
+    const answer = "\x1b[12;1R\x1b[12;2R";
+    try std.testing.expectEqual(@as(isize, answer.len), std.c.write(stdin_pipe[1], answer, answer.len));
+
+    var launch: launch_cursor.LaunchCursor = .{};
+    launch.noteAsked(io_mod.milliTimestamp());
+    terminal.awaitLaunchCursorAnswer(&launch);
+    try std.testing.expectEqual(CursorPosition{ .row = 12, .col = 1 }, launch.position orelse return error.TestExpectedPosition);
 }
 
 /// Test only: the held bytes after which a delivery ended, as the input loop takes them.

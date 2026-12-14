@@ -253,24 +253,24 @@ pub const TerminalMovementSegments = struct {
     alignment_scroll: TerminalMovementSegment = .{},
 };
 
-pub const FrameScrollAttribution = struct {
+const FrameScrollAttribution = struct {
     control_prefix_scroll_rows: u16 = 0,
     document_append_scroll_rows: u16 = 0,
     alignment_scroll_rows: u16 = 0,
     movement_gap_scroll_rows: u16 = 0,
     paint_tail_scroll_rows: u16 = 0,
 
-    pub fn movementScrollRows(self: FrameScrollAttribution) u16 {
+    fn movementScrollRows(self: FrameScrollAttribution) u16 {
         return self.document_append_scroll_rows +| self.alignment_scroll_rows;
     }
 
-    pub fn neutralScrollRows(self: FrameScrollAttribution) u16 {
+    fn neutralScrollRows(self: FrameScrollAttribution) u16 {
         return self.control_prefix_scroll_rows +|
             self.movement_gap_scroll_rows +|
             self.paint_tail_scroll_rows;
     }
 
-    pub fn totalScrollRows(self: FrameScrollAttribution) u16 {
+    fn totalScrollRows(self: FrameScrollAttribution) u16 {
         return self.movementScrollRows() +| self.neutralScrollRows();
     }
 };
@@ -382,11 +382,9 @@ pub const FrameCommitResult = struct {
     /// none counts rows it took as still owed.
     terminal_scroll_rows_committed: u16,
     scroll_commit_receipt: ?frame_scroll_plan.FrameScrollCommit = null,
-    scroll_attribution: FrameScrollAttribution = .{},
     document_append_committed: bool = false,
     committed_cursor_row: u16,
     committed_cursor_col: u16,
-    committed_cursor_visible: bool = true,
     shadow_state: ShadowCommitState,
     next_invalidation: paint_plan.FrameInvalidationSet,
     /// Where a busy terminal's bytes stopped; null for a frame that was not
@@ -407,15 +405,6 @@ pub const FrameCommitResult = struct {
 
     pub fn document_append_applied(self: FrameCommitResult) bool {
         return self.document_append_committed;
-    }
-
-    pub fn committed_cursor(self: FrameCommitResult) ?paint_plan.FrameCursorTarget {
-        if (!self.is_committed()) return null;
-        return .{
-            .row = self.committed_cursor_row,
-            .col = self.committed_cursor_col,
-            .visible = self.committed_cursor_visible,
-        };
     }
 
     pub fn retry_invalidation(self: FrameCommitResult) ?paint_plan.FrameInvalidationRange {
@@ -613,7 +602,6 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
             0,
             false,
             input.scroll_plan.commit(0),
-            .{},
             false,
             &target,
         );
@@ -665,7 +653,6 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
                             changed_cells,
                             full_repaint,
                             0,
-                            .{},
                             false,
                             null,
                         );
@@ -753,7 +740,7 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
     }
 
     var fed_shadow = cloneAuthoritativeShadow(alloc, input.previous, target.cols, target.rows) catch |err| {
-        return shadowFeedFailedWithRepair(input, changed_cells, full_repaint, accepted_write.accepted_bytes, scroll_commit, accepted_write.scroll_attribution, accepted_write.document_append_committed, err);
+        return shadowFeedFailedWithRepair(input, changed_cells, full_repaint, accepted_write.accepted_bytes, scroll_commit, accepted_write.document_append_committed, err);
     };
     var fed_shadow_initialized = true;
     defer if (fed_shadow_initialized) fed_shadow.deinit();
@@ -764,14 +751,13 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
             full_repaint,
             accepted_write.accepted_bytes,
             scroll_commit,
-            accepted_write.scroll_attribution,
             accepted_write.document_append_committed,
             error.TestShadowFeedFailure,
         );
     }
     var shadow_stats: vt_emulator.FeedStats = .{};
     feedWithSkip(&fed_shadow, wire_frame_bytes, 0, wire_frame_bytes.len, frame_movement_segments.document_append.skip, &shadow_stats) catch |err| {
-        return shadowFeedFailedWithRepair(input, changed_cells, full_repaint, accepted_write.accepted_bytes, scroll_commit, accepted_write.scroll_attribution, accepted_write.document_append_committed, err);
+        return shadowFeedFailedWithRepair(input, changed_cells, full_repaint, accepted_write.accepted_bytes, scroll_commit, accepted_write.document_append_committed, err);
     };
     if (consumeShadowTestFault(.normal_clone_invalid)) fed_shadow.defer_sync_updates = true;
 
@@ -786,7 +772,6 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
             full_repaint,
             accepted_write.accepted_bytes,
             scroll_commit,
-            accepted_write.scroll_attribution,
             accepted_write.document_append_committed,
             error.InvalidAuthoritativeShadowState,
         );
@@ -799,7 +784,6 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
             full_repaint,
             accepted_write.accepted_bytes,
             scroll_commit,
-            accepted_write.scroll_attribution,
             accepted_write.document_append_committed,
             error.ShadowCrossCheckFailed,
         );
@@ -826,7 +810,6 @@ pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
         changed_cells,
         full_repaint,
         scroll_commit,
-        accepted_write.scroll_attribution,
         accepted_write.document_append_committed,
         &target,
     );
@@ -837,7 +820,6 @@ fn committed_result(
     changed_cells: usize,
     full_repaint: bool,
     scroll_commit: frame_scroll_plan.FrameScrollCommit,
-    scroll_attribution: FrameScrollAttribution,
     document_append_committed: bool,
     target: *const vt_emulator.Grid,
 ) FrameCommitResult {
@@ -847,11 +829,9 @@ fn committed_result(
         .full_repaint = full_repaint,
         .terminal_scroll_rows_committed = scroll_commit.physical_terminal_scroll_rows,
         .scroll_commit_receipt = scroll_commit,
-        .scroll_attribution = scroll_attribution,
         .document_append_committed = document_append_committed,
         .committed_cursor_row = target.cursor_row,
         .committed_cursor_col = target.cursor_col,
-        .committed_cursor_visible = target.cursor_visible,
         .shadow_state = .committed,
         .next_invalidation = paint_plan.FrameInvalidationSet.empty(),
     };
@@ -950,8 +930,6 @@ fn rgbValue(color: anytype) ?u24 {
     return (@as(u24, rgb.r) << 16) | (@as(u24, rgb.g) << 8) | rgb.b;
 }
 
-/// The background a frame gives the terminal: the theme's, or the one the
-/// terminal has while the frame keeps it.
 /// Gives the terminal the theme's background when it differs from the one
 /// the committed shadow says it has, as `writeThemeForeground` does for the
 /// text color (`tests/tla/theme/TerminalColors.tla` Shows, GivesBack).
@@ -1394,7 +1372,6 @@ fn recoverPartialFrame(
         changed_cells,
         full_repaint,
         sink_accepted + cleanup_accepted,
-        accepted_write.scroll_attribution,
         accepted_write.document_append_committed,
         cut,
     );
@@ -1480,7 +1457,6 @@ fn retry_result(
     changed_cells: usize,
     full_repaint: bool,
     bytes_written: usize,
-    scroll_attribution: FrameScrollAttribution,
     document_append_applied: bool,
     cut: ?FrameCut,
 ) FrameCommitResult {
@@ -1502,7 +1478,6 @@ fn retry_result(
         .full_repaint = full_repaint,
         .terminal_scroll_rows_committed = scroll_commit.physical_terminal_scroll_rows,
         .scroll_commit_receipt = scroll_commit,
-        .scroll_attribution = scroll_attribution,
         .document_append_committed = document_append_applied,
         .committed_cursor_row = 0,
         .committed_cursor_col = 0,
@@ -1956,7 +1931,6 @@ fn shadowFeedFailedWithRepair(
     full_repaint: bool,
     bytes_written: usize,
     scroll_commit: frame_scroll_plan.FrameScrollCommit,
-    scroll_attribution: FrameScrollAttribution,
     document_append_committed: bool,
     err: anyerror,
 ) !FrameCommitResult {
@@ -1981,7 +1955,6 @@ fn shadowFeedFailedWithRepair(
         changed_cells,
         full_repaint,
         bytes_written,
-        scroll_attribution,
         document_append_committed,
         null,
     );
@@ -3499,10 +3472,9 @@ test "flushFrame writes one normal diff and feeds shadow after sink success" {
 
     try std.testing.expectEqual(ShadowCommitState.committed, result.shadow_state);
     try std.testing.expect(result.is_committed());
-    const committed_cursor = result.committed_cursor().?;
-    try std.testing.expectEqual(@as(u16, 3), committed_cursor.row);
-    try std.testing.expectEqual(@as(u16, 2), committed_cursor.col);
-    try std.testing.expect(committed_cursor.visible);
+    try std.testing.expectEqual(@as(u16, 3), result.committed_cursor_row);
+    try std.testing.expectEqual(@as(u16, 2), result.committed_cursor_col);
+    try std.testing.expect(previous.cursor_visible);
     try std.testing.expect(result.bytes_written > 0);
     try std.testing.expect(std.mem.find(u8, sink.bytes.items, "hi") != null);
     try std.testing.expectEqual(@as(u21, 'h'), previous.cellAt(2, 1).?.codepoint);
@@ -4054,6 +4026,8 @@ test "flushFrame attributes movement scroll and keeps repaint tail scroll neutra
     defer movement.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 1), movement.scroll_rows.materialized_scroll_rows);
     try std.testing.expectEqual(@as(u16, 1), movement.scroll_rows.alignment_scroll_rows);
+    var before = try previous.clone(std.testing.allocator);
+    defer before.deinit();
 
     var plan = testPlan();
     try plan.invalidation.append(.{ .reason = .terminal_scroll, .top = 2, .bottom = 4 });
@@ -4077,11 +4051,23 @@ test "flushFrame attributes movement scroll and keeps repaint tail scroll neutra
     });
 
     try std.testing.expectEqual(@as(u16, 2), result.terminal_scroll_rows_committed);
-    try std.testing.expectEqual(@as(u16, 1), result.scroll_attribution.document_append_scroll_rows);
-    try std.testing.expectEqual(@as(u16, 1), result.scroll_attribution.alignment_scroll_rows);
-    try std.testing.expectEqual(@as(u16, 0), result.scroll_attribution.paint_tail_scroll_rows);
-    try std.testing.expectEqual(@as(u16, 0), result.scroll_attribution.neutralScrollRows());
-    try std.testing.expectEqual(result.terminal_scroll_rows_committed, result.scroll_attribution.totalScrollRows());
+    // The frame's rows, attributed from the bytes it wrote, as the commit
+    // attributes them.
+    const prefix_len = std.mem.find(u8, sink.bytes.items, movement.bytes) orelse return error.TestMovementNotFound;
+    const attribution = try attributeAcceptedTerminalScrollRows(
+        std.testing.allocator,
+        &before,
+        8,
+        4,
+        sink.bytes.items,
+        sink.bytes.items.len,
+        FrameMovementSegments.fromPreparedMovement(prefix_len, movement),
+    );
+    try std.testing.expectEqual(@as(u16, 1), attribution.document_append_scroll_rows);
+    try std.testing.expectEqual(@as(u16, 1), attribution.alignment_scroll_rows);
+    try std.testing.expectEqual(@as(u16, 0), attribution.paint_tail_scroll_rows);
+    try std.testing.expectEqual(@as(u16, 0), attribution.neutralScrollRows());
+    try std.testing.expectEqual(result.terminal_scroll_rows_committed, attribution.totalScrollRows());
 }
 
 test "flushFrame reports document movement beyond terminal height as committed" {
@@ -4241,7 +4227,6 @@ test "flushFrame does not feed shadow after sink failure" {
 
     try std.testing.expectEqual(ShadowCommitState.terminal_partial_write, result.shadow_state);
     try std.testing.expect(!result.is_committed());
-    try std.testing.expect(result.committed_cursor() == null);
     try std.testing.expect(result.retry_invalidation() != null);
     try std.testing.expectEqual(@as(u8, 1), result.next_invalidation.len);
     try std.testing.expectEqual(paint_plan.FrameInvalidationReason.partial_write, result.next_invalidation.ranges()[0].reason);
@@ -4333,7 +4318,6 @@ test "flushFrame retries terminal sequence boundary cuts to the uninterrupted gr
 
         const failed = try flush_test_frame(&authoritative, &failing_sink, .{});
         try std.testing.expect(!failed.is_committed());
-        try std.testing.expect(failed.committed_cursor() == null);
         try std.testing.expect(failed.retry_invalidation() != null);
         try std.testing.expect(std.mem.endsWith(u8, failing_sink.bytes.items, recoveryBytes(true, true)));
         try physical.feed(failing_sink.bytes.items);
@@ -5240,7 +5224,8 @@ fn expectCutsCommitAsFullFeed(alloc: Allocator) !void {
             try std.testing.expectEqual(whole_result.state(), skipping_result.state());
             try std.testing.expectEqual(whole_result.bytes_written, skipping_result.bytes_written);
             try std.testing.expectEqual(whole_result.document_append_applied(), skipping_result.document_append_applied());
-            try std.testing.expect(std.meta.eql(whole_result.scroll_attribution, skipping_result.scroll_attribution));
+            try std.testing.expectEqual(whole_result.terminal_scroll_rows_committed, skipping_result.terminal_scroll_rows_committed);
+            try std.testing.expect(std.meta.eql(whole_result.scroll_commit_receipt, skipping_result.scroll_commit_receipt));
 
             var physical = try cloneAuthoritativeShadow(alloc, &seed, 8, 4);
             defer physical.deinit();
@@ -6216,6 +6201,11 @@ test "a cut in an append's leading move or clear is before its document, and a c
         const whole = try flushCutFrame(alloc, &full, plan, frame_scroll_plan.FrameScrollPlan.none(24, 1), case.append, std.math.maxInt(usize));
         defer alloc.free(whole.taken);
         const document_start = std.mem.find(u8, whole.taken, case.append.bytes) orelse return error.TestDocumentNotFound;
+        // The cut's part of the frame moves forward with the bytes taken, in
+        // the frame's order, and a cut before the append's first byte is
+        // before the append.
+        var last_cut: ?FrameCut = null;
+        var seen: std.EnumSet(FrameCut) = .empty;
         var take: usize = 0;
         while (take <= document_start + 16) : (take += 1) {
             var shadow = try base.clone(alloc);
@@ -6223,6 +6213,9 @@ test "a cut in an append's leading move or clear is before its document, and a c
             const frame = try flushCutFrame(alloc, &shadow, plan, frame_scroll_plan.FrameScrollPlan.none(24, 1), case.append, take);
             defer alloc.free(frame.taken);
             const cut = frame.result.cut orelse continue;
+            if (last_cut) |previous| try std.testing.expect(@backingInt(previous) <= @backingInt(cut));
+            last_cut = cut;
+            seen.insert(cut);
             // The cleanup moves no cursor, so the shadow's cursor is where
             // the terminal's bytes stopped.
             errdefer std.debug.print("{s}: cut after {d} bytes, document at {d}: cut={t} cursor_row={d}\n", .{ case.name, take, document_start, cut, shadow.cursor_row });
@@ -6233,5 +6226,9 @@ test "a cut in an append's leading move or clear is before its document, and a c
                 try std.testing.expect(shadow.cursor_row >= case.append.start_row);
             }
         }
+        errdefer std.debug.print("{s}: a part of the frame no cut fell in\n", .{case.name});
+        try std.testing.expect(seen.contains(.before_document_append));
+        try std.testing.expect(seen.contains(.document_clear));
+        try std.testing.expect(seen.contains(.document_append));
     }
 }

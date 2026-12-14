@@ -5,6 +5,7 @@ const terminal_env = @import("../../core/shared/terminal_env.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const themes = @import("../../core/themes/themes.zig");
 const shell_runtime = @import("../shell_runtime.zig");
+const ready_read = @import("ready_read.zig");
 const terminal_sequences = @import("terminal.zig");
 const theme_protocol = @import("theme_protocol.zig");
 const launch_cursor = shell_runtime.launch_cursor;
@@ -89,6 +90,8 @@ fn readBackgroundReplyUntilDeadline(
     const reply = backgroundReply(bytes);
     if (launch) |owner| {
         handOn(owner, &read, reply);
+        // The fence came after every byte handed on, an answer included.
+        if (reply.fence_start != null) owner.noteFence();
         // The probe stopped at its fence or its buffer while bytes waited: the launch cursor holds them now, so the
         // held delivery ends where the terminal has none, not where the probe stopped reading.
         if (read.continues) {
@@ -149,8 +152,12 @@ fn readBackgroundBytes(terminal_state: *shell_runtime.TerminalState, deadline_ms
             continue;
         }
 
-        const n = terminal_state.read(read.buf[read.len .. read.len + 1]) catch break;
-        if (n == 0) break;
+        const n = switch (ready_read.afterReady(terminal_state.read(read.buf[read.len .. read.len + 1]))) {
+            .bytes => |count| count,
+            // Past the deadline, nothing waits after all.
+            .again => if (remaining_ms == 0) break else continue,
+            .ended, .failed => break,
+        };
         read.len += n;
         if (fenceStart(read.bytes()) != null) break;
     }
@@ -249,6 +256,20 @@ test "the startup background query reads a reply that waited past its deadline" 
     try std.testing.expect(background.light);
 }
 
+test "the background probe waits again when a read after a ready poll would block" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (stdin_pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    const reply = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c";
+    try std.testing.expectEqual(@as(isize, reply.len), std.c.write(stdin_pipe[1], reply, reply.len));
+    var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0], .test_would_block_reads = 1 };
+
+    const background = readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + 10_000, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(background.light);
+}
+
 test "the background probe finds its reply after the launch cursor answer, and hands the other bytes on in order, the key after the fence too" {
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
@@ -269,6 +290,25 @@ test "the background probe finds its reply after the launch cursor answer, and h
     try std.testing.expectEqualStrings("kjz", launch.heldBytes());
     var rest: [8]u8 = undefined;
     try std.testing.expect(std.c.read(stdin_pipe[0], &rest, rest.len) <= 0);
+}
+
+test "a terminal that answers the theme probe but not the cursor query ends the launch wait at the fence" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (stdin_pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    // A key, the background reply, and the fence; no cursor answer.
+    const bytes = "k\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c";
+    try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(stdin_pipe[1], bytes, bytes.len));
+    var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
+    var launch: launch_cursor.LaunchCursor = .{};
+    launch.noteAsked(io_mod.milliTimestamp());
+
+    _ = readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + 10_000, &launch) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!launch.waiting());
+    try std.testing.expectEqual(launch_cursor.Miss.fence_first, launch.miss.?);
+    try std.testing.expectEqualStrings("k", launch.heldBytes());
 }
 
 test "a background probe that runs out of time hands on every byte it read that is not its reply" {
