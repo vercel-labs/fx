@@ -9473,6 +9473,30 @@ test "closing an instance keeps the notice it owed from its own screen for the e
     try std.testing.expectEqualStrings("ON_SECOND\n", app.owed_notices.take());
 }
 
+test "closing the first instance keeps the notice it owed from its own screen for the exit, and the next one's paint clears only its own" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const second = try addTestInstanceAgent(&app, "second");
+    second.agent.screen_id = 5;
+    const first_screen = app.main_agent.screen_id;
+    // On the first instance's screen, a notice; a switch to the second before a frame leaves it owed.
+    try app.writeDomainNotice(.{ .topic = "error", .tone = .warning, .body = "ON_FIRST" }, true);
+    app.agent_on_screen = second;
+    app.screen_owner = &second.agent;
+    try app.writeDomainNotice(.{ .topic = "session", .tone = .neutral, .body = "ON_SECOND" }, true);
+
+    // The close keeps the first's notice for the exit: no paint clears it now, neither the second's frame nor one
+    // for the screen the first had.
+    try App.AgentsAppRuntime.closeFirstInstance(&app);
+    try std.testing.expect(app.screenAgent() == &second.agent);
+    app.owed_notices.painted(agents.screenAgentOf(&app).screen_id);
+    app.owed_notices.painted(first_screen);
+    try std.testing.expectEqualStrings("ON_FIRST\n", app.owed_notices.take());
+}
+
 test "closing an instance says on the agent left on screen how many of its prompts were not sent" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
