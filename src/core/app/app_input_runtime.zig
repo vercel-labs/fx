@@ -6897,6 +6897,8 @@ fn checkSkillPickOverDraftIsAtomic(failing: *std.testing.FailingAllocator) !void
     defer app.deinit();
     app.skills.items = @constCast(&skills);
     try app.input_runtime.textReplacementState().replace(alloc, "keep this");
+    // No spare room, so the blank added after the draft must allocate too.
+    app.input_runtime.edit_state.input.shrinkAndFree(alloc, app.input_runtime.edit_state.input.items.len);
     app.input_runtime.setDraftAsideForQueryMenu();
     app.skills.openMenu(app.input_runtime.edit_state.input.items);
     try feedRoutingBytes(&app, "rev");
