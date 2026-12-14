@@ -5886,6 +5886,100 @@ test "a reload that runs out of memory at any allocation keeps every server runn
     try testing.expect(fail_index > 0);
 }
 
+test "two reloads in a row that fail in the engine keep a dropped server with its waiting call and shared slot, and the next reload drops each once" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const home = try sharedHome("twofail");
+    defer freeSharedHome(home);
+    // "kept" and "gone" run in this session. "pooled" is shared, and no owner
+    // runs, so its slot stays with no task on it.
+    const before = [_]mcp_contract.McpServerConfig{
+        .{ .name = "kept", .command = f.server, .shared = false },
+        .{ .name = "gone", .command = f.server, .shared = false },
+        .{ .name = "pooled", .command = f.server },
+    };
+    const after = [_]mcp_contract.McpServerConfig{.{ .name = "kept", .command = f.server, .shared = false }};
+    const names = [_][]const u8{ "kept", "gone" };
+    const no_pins: ModPinsArg = if (build_options.libfx) .{} else null;
+    const no_root: ModsRootArg = if (build_options.libfx) .{} else null;
+    var options = f.options();
+    options.share = .{ .fx_home = home, .spawn_owner = false };
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        errdefer std.debug.print("fail_index: {d}\n", .{fail_index});
+        var failing: FailingFromOn = .{};
+        var r: Runtime = undefined;
+        try r.startOwner(failing.allocator(), testing.io, &before, &f.inherited, options, false);
+        defer r.deinit();
+        try testing.expect(r.shared != null and r.shared.?.has("pooled"));
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        for (names, 0..) |name, i| {
+            try r.engine.needTools(name);
+            try ownerStepsUntil(&r, i, .ready);
+        }
+        // A call on each local server that the server notes and never
+        // answers, so it is out when the reloads run, and no server writes
+        // meanwhile.
+        const noted = f.slowCalls();
+        var slow: [2]Request = undefined;
+        for (&slow, names) |*req, name| {
+            req.* = .{ .kind = .{ .call = .{ .server = name, .tool = "echo", .arguments = "{\"text\":\"slow\"}" } }, .alloc = arena.allocator() };
+            try r.handle(req);
+        }
+        const deadline = io_mod.milliTimestamp() + 10_000;
+        while (f.slowCalls() < noted + 2) {
+            if (io_mod.milliTimestamp() > deadline) return error.Timeout;
+            // A bounded wait on the engine's bell, while the servers note the calls.
+            if (try r.engine.next(10)) |e| try r.onEvent(e);
+        }
+
+        // Only the engine's own allocations fail, so each failure lands in
+        // `engine.reload`, after every step the runtime takes before it. The
+        // first reload fails at the chosen allocation, the second at the
+        // engine's first one, which every reload makes.
+        const runtime_gpa = r.engine.gpa;
+        var attempt: usize = 0;
+        while (attempt < 2) : (attempt += 1) {
+            var engine_failing: FailingFromOn = .{};
+            engine_failing.failFrom(if (attempt == 0) fail_index else 0);
+            r.engine.gpa = engine_failing.allocator();
+            const reloaded = r.applyReload(&after, &f.inherited, no_pins, no_root);
+            r.engine.gpa = runtime_gpa;
+            if (reloaded) |done| {
+                // Past the engine's last allocation the first reload takes.
+                try testing.expectEqual(@as(usize, 0), attempt);
+                try expectGoneDroppedOnce(&r, &slow, done);
+                try testing.expect(!r.shared.?.has("pooled"));
+                break;
+            } else |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                // Nothing changed: every server is listed, both calls are out,
+                // and the shared slot stays.
+                try testing.expectEqual(@as(usize, 3), r.resolved.servers.len);
+                for (&slow) |*req| try testing.expect(req.result == .none);
+                try testing.expect(r.shared.?.has("pooled"));
+                // Each local server still answers a new call.
+                for (names) |name| {
+                    var req: Request = .{ .kind = .{ .call = .{ .server = name, .tool = "echo", .arguments = "{}" } }, .alloc = arena.allocator() };
+                    try r.handle(&req);
+                    try ownerStepsUntilDone(&r, &req);
+                    try testing.expect(req.result == .call and req.result.call == .result);
+                }
+            }
+        } else {
+            // The next reload takes: the waiting call on "gone" ends once,
+            // "gone" is retired once, and the shared slot goes.
+            try expectGoneDroppedOnce(&r, &slow, try r.applyReload(&after, &f.inherited, no_pins, no_root));
+            try testing.expect(!r.shared.?.has("pooled"));
+            continue;
+        }
+        break;
+    }
+    try testing.expect(fail_index > 0);
+}
+
 test "a changed server's new process starts only once the old one is gone" {
     var f: Fixture = undefined;
     try f.init();
