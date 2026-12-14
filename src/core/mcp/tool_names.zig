@@ -106,12 +106,7 @@ pub const Registry = struct {
         defer self.mutex.unlock(io);
         const identity = try fmt_rt.allocPrint(self.alloc, "{d}:{s}{s}", .{ server.len, server, tool });
         defer self.alloc.free(identity);
-        const base = buildBaseToolName(self.alloc, server, tool) catch return error.OutOfMemory;
-        defer self.alloc.free(base);
-        const candidate = if (plainFits(server, tool, base) and !self.overlapsLocked(server) and builtins.lookup(base) == null)
-            try self.alloc.dupe(u8, base)
-        else
-            try hashedAlias(self.alloc, base, identity);
+        const candidate = try self.candidateLocked(builtins, server, tool, identity);
         defer self.alloc.free(candidate);
         if (self.by_identity.get(identity)) |current| {
             if (std.mem.eql(u8, current, candidate)) return alloc.dupe(u8, current);
@@ -139,6 +134,39 @@ pub const Registry = struct {
         const server_end = owned_key.len - tool.len;
         self.aliases.putAssumeCapacityNoClobber(owned_alias, .{ .identity = owned_key, .server = owned_key[server_end - server.len .. server_end] });
         return result;
+    }
+
+    /// The alias `name` would give the tool now, owned by `alloc`, without
+    /// giving it out: null when `name` would refuse it one. It changes
+    /// nothing, so the toolbox menu can read a rule on a tool's alias before
+    /// the catalog names the tool.
+    pub fn peek(self: *Registry, alloc: Allocator, builtins: tool_dispatch.Registry, server: []const u8, tool: []const u8) Allocator.Error!?[]u8 {
+        const io = @import("../shared/io.zig").getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const identity = try fmt_rt.allocPrint(self.alloc, "{d}:{s}{s}", .{ server.len, server, tool });
+        defer self.alloc.free(identity);
+        const candidate = try self.candidateLocked(builtins, server, tool, identity);
+        defer self.alloc.free(candidate);
+        if (self.by_identity.get(identity)) |current| {
+            if (std.mem.eql(u8, current, candidate)) return try alloc.dupe(u8, candidate);
+        }
+        if (builtins.lookup(candidate) != null) return null;
+        if (self.aliases.get(candidate)) |held| {
+            return if (std.mem.eql(u8, held.identity, identity)) try alloc.dupe(u8, candidate) else null;
+        }
+        if (self.aliases.count() >= max_aliases) return null;
+        return try alloc.dupe(u8, candidate);
+    }
+
+    /// The alias the tool `identity` names gets when no other tool or
+    /// built-in holds it: its plain name when that fits, its hashed alias
+    /// otherwise. Owned by `self.alloc`. Locked by the caller.
+    fn candidateLocked(self: *const Registry, builtins: tool_dispatch.Registry, server: []const u8, tool: []const u8, identity: []const u8) Allocator.Error![]u8 {
+        const base = buildBaseToolName(self.alloc, server, tool) catch return error.OutOfMemory;
+        defer self.alloc.free(base);
+        if (plainFits(server, tool, base) and !self.overlapsLocked(server) and builtins.lookup(base) == null) return self.alloc.dupe(u8, base);
+        return hashedAlias(self.alloc, base, identity);
     }
 
     /// True the first time it is asked about a tool `name` refused, so the
@@ -661,6 +689,32 @@ test "a tool whose name is another's gets none, and is told once" {
     try std.testing.expect(!try registry.firstRefusal("a_b", "c"));
     // The holder keeps its name.
     try std.testing.expectEqualStrings("a", registry.serverName("mcp_a_b_c").?);
+}
+
+test "peek says the alias name would give, a hashed one or none, and gives out nothing" {
+    const alloc = std.testing.allocator;
+    var registry = Registry.init(alloc);
+    defer registry.deinit();
+    try registry.setServers(&.{ "files", "files_dev" });
+    // `files_dev` overlaps `files`, so `files`'s tools take hashed aliases.
+    const peeked = (try registry.peek(alloc, .{}, "files", "read")).?;
+    defer alloc.free(peeked);
+    try std.testing.expect(isHashedAlias(peeked));
+    try std.testing.expect(registry.serverName(peeked) == null);
+    const named = try registry.name(alloc, .{}, "files", "read");
+    defer alloc.free(named);
+    try std.testing.expectEqualStrings(named, peeked);
+    const again = (try registry.peek(alloc, .{}, "files", "read")).?;
+    defer alloc.free(again);
+    try std.testing.expectEqualStrings(named, again);
+
+    // A name another tool holds is refused by `name`, and peek says none.
+    try registry.setServers(&.{"a"});
+    const holder = try registry.name(alloc, .{}, "a", "b_c");
+    defer alloc.free(holder);
+    try registry.setServers(&.{"a_b"});
+    try std.testing.expect(try registry.peek(alloc, .{}, "a_b", "c") == null);
+    try std.testing.expectError(error.McpToolNameTaken, registry.name(alloc, .{}, "a_b", "c"));
 }
 
 test "a plain alias never has a hashed alias's shape, so no tool's plain name is another's hashed one" {

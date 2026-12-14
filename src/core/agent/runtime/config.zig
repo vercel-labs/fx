@@ -25,9 +25,10 @@ pub const Config = struct {
     skill_catalog: skill_invocation.Catalog = .{ .skills = &.{} },
     /// The configured MCP servers the toolbox menu lists, by name.
     toolbox_mcp_servers: []const []const u8 = &.{},
-    /// The tool names of those servers whose lists fx already held, for the
-    /// menu a conversation makes first; a server not here is listed by name.
-    toolbox_mcp_tools: []const toolbox.ServerTools = &.{},
+    /// Where the menu a conversation makes first reads those servers' tool
+    /// names; a server it names no tools of is listed by name. Null lists
+    /// every server by name.
+    toolbox_mcp_tools: ?toolbox.MenuTools = null,
     /// Built-in tools the toolbox menu lists instead of fx sending them.
     toolbox_behind: []const []const u8 = &toolbox.default_behind,
     skill_bindings: []const skill_invocation.ExplicitBinding = &.{},

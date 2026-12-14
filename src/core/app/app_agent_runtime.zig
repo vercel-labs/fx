@@ -422,6 +422,29 @@ pub fn Runtime(comptime App: type) type {
             return subagent_execution.livePermissionModeFor(run.authority_resolver, run.child_id, userPermissionMode(run), alloc);
         }
 
+        /// Where `agent`'s first toolbox menu reads its MCP servers' tool
+        /// names, under a copy in `arena` of the rules its MCP tool calls use
+        /// (`permissions.mcpRules`): a subagent's admission rules in the mode
+        /// its tool calls resolve now, not main's
+        /// (`tests/tla/mcp_host/McpRules.tla` DenyHoldsOutside). Main's are
+        /// copied under the authority lock, since an `/allowlist` reload frees
+        /// the live ones on the UI thread.
+        fn toolboxMenuTools(app: *App, agent: *AppAgent, arena: Allocator) !toolbox.MenuTools {
+            const rules = if (childRun(agent)) |run| rules: {
+                const mode = childLivePermissionMode(run, arena) catch |err| mode: {
+                    debug_trace.logf("toolbox", "subagent mode unread for the menu, admission mode used err={s}", .{@errorName(err)});
+                    break :mode run.admission.permission_mode;
+                };
+                break :rules try types.dupePermissionRuleSet(arena, permissions.mcpRules(mode, run.admission.rules));
+            } else try app_permission_runtime.Runtime(App).mcpRulesCopy(app, agent, arena);
+            return .{ .reader = .{ .context = app, .read_fn = readMenuTools }, .rules = rules };
+        }
+
+        fn readMenuTools(raw: *anyopaque, arena: Allocator, servers: []const []const u8, rules: types.PermissionRuleSet) []const toolbox.ServerTools {
+            const app: *App = @ptrCast(@alignCast(raw));
+            return app.mcpMenuTools(arena, servers, rules);
+        }
+
         /// The permission mode a turn on the child decides its tools with when
         /// no work of main's is in flight: a turn the user typed, or steering
         /// left over after main's run ended. Null while main's run is in
@@ -1646,10 +1669,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(App, "mcpServerNames")) {
                 const toolbox_arena = toolbox_arena_state.allocator();
                 config.toolbox_mcp_servers = try allowedMcpServers(toolbox_arena, try app.mcpServerNames(toolbox_arena), instanceMcpProfile(agent));
-                if (comptime @hasDecl(App, "mcpMenuTools")) {
-                    const menu_rules = try app_permission_runtime.Runtime(App).mcpRulesCopy(app, agent, toolbox_arena);
-                    config.toolbox_mcp_tools = app.mcpMenuTools(toolbox_arena, config.toolbox_mcp_servers, menu_rules);
-                }
+                if (comptime @hasDecl(App, "mcpMenuTools")) config.toolbox_mcp_tools = try toolboxMenuTools(app, agent, toolbox_arena);
             }
             if (comptime @hasField(App, "toolbox_behind")) config.toolbox_behind = tool_projection.toolbox_builtins;
             // A subagent is shown only the built-in tools its run was admitted
@@ -4399,15 +4419,12 @@ test "the toolbox menu filters MCP tools by its own copy of the rules, which an 
         .action = .allow,
     }};
     app.menu_reload_rules = try types.dupePermissionRuleSet(alloc, .{ .rules = @constCast(&reloaded) });
-    app.agent().worker.worker_cancel_requested.store(true, .seq_cst);
 
-    const job = try makeQueuedPrompt(alloc);
-    defer worker_runtime.freeQueuedPrompt(alloc, job);
-    try Runtime(FakeApp).processQueuedPrompt(&app, (&app).agent(), job, 1, test_gateway_chat_url, null);
-
-    var events = app.agent().worker.takeEvents();
-    defer events.deinit(std.heap.c_allocator);
-    defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+    // The turn's first menu reads the tool names after the rules were copied.
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const menu_tools = try Runtime(FakeApp).toolboxMenuTools(&app, (&app).agent(), arena_state.allocator());
+    _ = menu_tools.read(arena_state.allocator(), &.{"docs"});
 
     try std.testing.expectEqual(@as(usize, 1), app.menu_tools_calls);
     try std.testing.expect(!app.menu_borrowed_live_rules);

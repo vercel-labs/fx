@@ -519,6 +519,9 @@ pub const Entry = struct {
     name: []const u8,
     /// Free text from the entry's owner; the menu keeps its first sentence.
     description: []const u8 = "",
+    /// True when `description` is a list, such as an MCP server's tool names,
+    /// which the menu only cuts to fit, never at a period.
+    description_is_list: bool = false,
     /// For an MCP server: how many tools it has, when fx knows.
     tool_count: ?usize = null,
     /// What to open it as when `name` alone is ambiguous: the location of a
@@ -534,6 +537,27 @@ pub const ServerTools = struct {
     tools: []const []const u8,
 };
 
+/// Reads the tool names of MCP servers whose lists fx already holds, but none
+/// `rules` hides, without starting or waiting on a server: the catalog's
+/// `menuTools`. The result lives in `arena`; none when they can't be read.
+pub const ToolNamesReader = struct {
+    context: *anyopaque,
+    read_fn: *const fn (context: *anyopaque, arena: Allocator, servers: []const []const u8, rules: core_types.PermissionRuleSet) []const ServerTools,
+};
+
+/// Where a conversation's first menu reads its MCP servers' tool names, under
+/// the rules of the agent's own mode (`permissions.mcpRules`). Only that menu
+/// reads them, so a conversation that keeps its menu never reads them again.
+/// `rules` outlives the turn.
+pub const MenuTools = struct {
+    reader: ToolNamesReader,
+    rules: core_types.PermissionRuleSet,
+
+    pub fn read(self: MenuTools, arena: Allocator, servers: []const []const u8) []const ServerTools {
+        return self.reader.read_fn(self.reader.context, arena, servers, self.rules);
+    }
+};
+
 /// The menu entry for MCP server `name`: its tool count and tool names when
 /// `known` holds its list, its name alone otherwise. The description is
 /// allocated in `arena`.
@@ -547,6 +571,7 @@ pub fn mcpServerEntry(arena: Allocator, name: []const u8, known: []const ServerT
         .name = name,
         .tool_count = tools.len,
         .description = try std.mem.join(arena, ", ", tools),
+        .description_is_list = true,
     };
 }
 
@@ -572,6 +597,31 @@ test "an MCP server's menu line names its tools when fx holds its list" {
             "- empty\n" ++
             "</toolbox>\n",
         menu[intro.len + mcp_call_hint.len ..],
+    );
+}
+
+test "an MCP server's menu line lists every tool name, also one with a period and a space in it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A tool name may hold spaces and periods (`src/core/mcp/protocol/tools.zig`).
+    const known = [_]ServerTools{.{ .server = "hostile", .tools = &.{ "v1. get", "create_frame", "delete_frame" } }};
+    const short = try render(arena, &.{try mcpServerEntry(arena, "hostile", &known)}, .{});
+    try std.testing.expectEqualStrings(
+        "<toolbox>\n" ++
+            "MCP servers\n" ++
+            "- hostile (3 tools): v1. get, create_frame, delete_frame\n" ++
+            "</toolbox>\n",
+        short[intro.len + mcp_call_hint.len ..],
+    );
+    // A list past the line's bytes is cut as a description is, and says so.
+    const cut = try render(arena, &.{try mcpServerEntry(arena, "hostile", &known)}, .{ .line_bytes = 12 });
+    try std.testing.expectEqualStrings(
+        "<toolbox>\n" ++
+            "MCP servers\n" ++
+            "- hostile (3 tools): v1. get…\n" ++
+            "</toolbox>\n",
+        cut[intro.len + mcp_call_hint.len ..],
     );
 }
 
@@ -684,7 +734,10 @@ fn renderTo(w: *std.Io.Writer, entries: []const Entry, limits: Limits) std.Io.Wr
             if (entry.tool_count) |count| {
                 try w.print(" ({d} tool{s})", .{ count, if (count == 1) "" else "s" });
             }
-            const line = shortLine(entry.description, limits.line_bytes);
+            const line = if (entry.description_is_list)
+                cutLine(std.mem.trim(u8, entry.description, &std.ascii.whitespace), limits.line_bytes)
+            else
+                shortLine(entry.description, limits.line_bytes);
             if (line.text.len > 0) {
                 try w.writeAll(": ");
                 try writeLine(w, line.text);
@@ -805,12 +858,17 @@ pub fn shortLine(description: []const u8, max_bytes: usize) ShortLine {
             break;
         }
     }
-    const sentence = trimmed[0..end];
-    if (sentence.len <= max_bytes) return .{ .text = sentence, .cut = false };
-    const prefix = text_utils.utf8PrefixByBytes(sentence, max_bytes);
+    return cutLine(trimmed[0..end], max_bytes);
+}
+
+/// `text`, no longer than `max_bytes`, cut at a UTF-8 boundary and a word
+/// where it can be.
+fn cutLine(text: []const u8, max_bytes: usize) ShortLine {
+    if (text.len <= max_bytes) return .{ .text = text, .cut = false };
+    const prefix = text_utils.utf8PrefixByBytes(text, max_bytes);
     // A cut right before whitespace keeps the whole word before it, as the
     // skill catalog's cut does.
-    const at_word = if (std.ascii.isWhitespace(sentence[prefix.len]))
+    const at_word = if (std.ascii.isWhitespace(text[prefix.len]))
         prefix
     else if (std.mem.findLastAny(u8, prefix, &std.ascii.whitespace)) |space|
         if (space > prefix.len / 2) prefix[0..space] else prefix

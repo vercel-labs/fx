@@ -36,6 +36,8 @@ export interface PathsRun {
   fixtureCalls: string[];
   /** Whether fx was stopped because its stderr held `PathsOptions.stopWhen`. */
   stopped: boolean;
+  /** The prompt of the subagent's first model request, as JSON text, so a toolbox menu line is matched with its `\n`; null without one. */
+  childPrompt: string | null;
 }
 export interface PathsOptions {
   /** The fx binary under test. */
@@ -205,6 +207,7 @@ export async function runPaths(options: PathsOptions): Promise<PathsRun> {
     ];
     const first = pick(options.parentFirst ?? []);
     const texts: Record<string, string> = {};
+    let childPrompt: string | null = null;
     // The parent's turn waits until the subagent's last step, so fx ask stays alive for it.
     let releaseParent: (response: Response) => void = () => {};
     const parentHold = new Promise<Response>((resolve) => { releaseParent = resolve; });
@@ -223,6 +226,7 @@ export async function runPaths(options: PathsOptions): Promise<PathsRun> {
             request: { action: "message", agent: "worker", ...(options.childServers || options.childMode || options.childTools ? { profile: "limited" } : {}), message: "CHILD_TASK" },
           });
         }
+        if (agent === "child" && childPrompt === null) childPrompt = JSON.stringify((JSON.parse(body) as { prompt: unknown }).prompt);
         for (const step of all) {
           const r = resultOf(body, step.id);
           if (r !== null) texts[step.id] = r;
@@ -279,7 +283,7 @@ export async function runPaths(options: PathsOptions): Promise<PathsRun> {
     const observations = all
       .filter((s) => texts[s.id] !== undefined)
       .map((s) => ({ path: s.path, tool: s.tool, shown: s.shown(texts[s.id]!), text: texts[s.id]! }));
-    return { code, stdout, stderr, observations, texts, fixtureCalls: fixtureCalls(wireLog), stopped };
+    return { code, stdout, stderr, observations, texts, fixtureCalls: fixtureCalls(wireLog), stopped, childPrompt };
   } catch (err) {
     bodyFailed = true;
     throw err;
