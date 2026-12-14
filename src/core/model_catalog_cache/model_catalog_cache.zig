@@ -253,12 +253,12 @@ fn testEntry(alloc: Allocator, id: []const u8) !Entry {
 fn fullCatalog(alloc: Allocator) !std.ArrayList(Entry) {
     var entries: std.ArrayList(Entry) = .empty;
     errdefer model_catalog.freeModelCatalog(alloc, &entries);
-    try entries.append(alloc, try testEntry(alloc, "openai/gpt-5"));
-    var rich = try testEntry(alloc, "anthropic/claude-opus-4.7");
+    try entries.append(alloc, try testEntry(alloc, "lab/model-a"));
+    var rich = try testEntry(alloc, "lab/model-b");
     errdefer model_catalog.freeModelCatalogEntry(alloc, rich);
-    rich.name = try alloc.dupe(u8, "Claude Opus 4.7");
+    rich.name = try alloc.dupe(u8, "Model B");
     rich.web_search_price = try alloc.dupe(u8, "0.01");
-    rich.fast_variant_of = try alloc.dupe(u8, "anthropic/claude-opus-4.7-base");
+    rich.fast_variant_of = try alloc.dupe(u8, "lab/model-b-base");
     try rich.reasoning_efforts.append(alloc, .auto);
     try rich.reasoning_efforts.append(alloc, types.ReasoningEffort.literal("high"));
     rich.released = 1_765_000_000;
@@ -335,7 +335,7 @@ test "a catalog with an adapter's alternate id is not stored" {
     const alloc = testing.allocator;
     var entries = try fullCatalog(alloc);
     defer model_catalog.freeModelCatalog(alloc, &entries);
-    entries.items[0].alternate_id = "gpt-5";
+    entries.items[0].alternate_id = "model-a";
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try testing.expectError(error.NotStorable, encode(alloc, &out.writer, entries.items));
@@ -428,7 +428,7 @@ test "a model catalog copy decodes or is refused on fuzzed bytes, and what decod
         .corpus = &(@import("fuzz_seed").slices(.{
             "",
             "{\"version\":1,\"models\":[]}",
-            "{\"version\":1,\"models\":[{\"id\":\"openai/gpt-5\",\"model_type\":\"language\",\"reasoning_efforts\":[\"auto\",\"high\"],\"context_window\":400000}]}",
+            "{\"version\":1,\"models\":[{\"id\":\"lab/model-a\",\"model_type\":\"language\",\"reasoning_efforts\":[\"auto\",\"high\"],\"context_window\":400000}]}",
             "{\"version\":1,\"models\":[{\"id\":\"a\",\"model_type\":\"language\",\"name\":\"\\u0000\\ud800\"}]}",
             "{\"version\":1,\"models\":[{\"id\":\"a\",\"model_type\":\"language\",\"context_window\":-1}]}",
             "{\"version\":1,\"models\":[{\"id\":\"a\",\"model_type\":\"language\",\"id\":\"b\"}]}",
