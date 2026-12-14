@@ -5874,6 +5874,16 @@ pub fn Runtime(comptime App: type) type {
             turn_capture.finishMaintenance();
         }
 
+        /// The fork copies that agents' closes left running
+        /// (`turn_capture.ForkCopy.leave`) end here, for a full teardown that
+        /// the process outlives, such as a host's or a test's, once every agent
+        /// that could own one has closed. The process's end awaits them in
+        /// `Persistence.deinitForProcessExit` (RULES.md R3.9).
+        pub fn finishLeftForkCopies() void {
+            if (comptime !turn_capture.supported) return;
+            turn_capture.finishLeftForkCopies();
+        }
+
         pub fn requestPersistenceShutdown(agent: *AppAgent) void {
             agent.session_persistence.session_picker_load.requestStop();
             agent.session_persistence.session_picker_open.cancel("shutdown");
