@@ -18,7 +18,7 @@ const session_mod = @import("session.zig");
 const diag = @import("diag.zig");
 const lock_wait = @import("lock_wait.zig");
 const testing_corpus = @import("testing_corpus.zig");
-const recent = @import("recent.zig");
+const recent_file = @import("recent.zig");
 
 pub const index_name = "index.jsonl";
 const index_tmp_name = "index.jsonl.tmp";
@@ -488,16 +488,16 @@ pub const Catalog = struct {
     /// Damaged lines are dropped by rewriting the index, reported once, and
     /// a rewrite the store refuses clears `write_allowed` for the pass.
     fn load(cat: Catalog, gpa: std.mem.Allocator, write_allowed: *bool) Error!Index {
-        var stamp: recent.Stamp = undefined;
+        var stamp: recent_file.Stamp = undefined;
         return cat.loadStamped(gpa, write_allowed, &stamp);
     }
 
     /// As `load`, and says which bytes of which `index.jsonl` the fold holds.
-    fn loadStamped(cat: Catalog, gpa: std.mem.Allocator, write_allowed: *bool, stamp: *recent.Stamp) Error!Index {
+    fn loadStamped(cat: Catalog, gpa: std.mem.Allocator, write_allowed: *bool, stamp: *recent_file.Stamp) Error!Index {
         const read = try cat.readIndex(gpa);
         const bytes = read.bytes;
         defer gpa.free(bytes);
-        stamp.* = recent.Stamp.ofIndex(read.inode, bytes);
+        stamp.* = recent_file.Stamp.ofIndex(read.inode, bytes);
         var index = try Index.fold(gpa, bytes);
         errdefer index.deinit();
         cat.lock.baseline_bytes.store(index.liveBytes(bytes.len), .monotonic);
@@ -522,7 +522,7 @@ pub const Catalog = struct {
 
     /// Drops the folded index's damaged lines from the file, under its lock.
     /// Returns the stamp of the file it wrote.
-    fn rewriteDamaged(cat: Catalog, index: *Index) Error!recent.Stamp {
+    fn rewriteDamaged(cat: Catalog, index: *Index) Error!recent_file.Stamp {
         const lock = try cat.acquireIndexLock();
         defer cat.releaseIndexLock(lock);
         const stamp = try cat.writeFresh(index);
@@ -542,7 +542,7 @@ pub const Catalog = struct {
         // Each attempt can wait out the lock's deadline, so this pass tries
         // once and keeps the rest of its repairs in memory (R2.3, D107).
         var write_allowed = true;
-        var stamp: recent.Stamp = undefined;
+        var stamp: recent_file.Stamp = undefined;
         var index = try cat.loadStamped(gpa, &write_allowed, &stamp);
         defer index.deinit();
         var page: Page = .{ .arena = .init(gpa), .items = &.{}, .next = null };
@@ -594,7 +594,7 @@ pub const Catalog = struct {
     }
 
     fn recentPageAll(cat: Catalog, gpa: std.mem.Allocator, filter: Filter, limit: usize, skip_id: ?[]const u8) Error!?Page {
-        const read = (try cat.recentPageFrom(gpa, filter, limit, skip_id, recent.rows_per_scope)) orelse return null;
+        const read = (try cat.recentPageFrom(gpa, filter, limit, skip_id, recent_file.rows_per_scope)) orelse return null;
         return switch (read) {
             .page => |page| page,
             .cut => null,
@@ -613,7 +613,7 @@ pub const Catalog = struct {
         var page: Page = .{ .arena = .init(gpa), .items = &.{}, .next = null };
         errdefer page.deinit();
         const arena = page.arena.allocator();
-        const read = (try recent.read(cat.env, arena, filter, max_rows)) orelse {
+        const read = (try recent_file.read(cat.env, arena, filter, max_rows)) orelse {
             page.deinit();
             return null;
         };
@@ -634,12 +634,12 @@ pub const Catalog = struct {
             }
             // Read again from its log, the row may sort elsewhere or leave
             // the scope; it stays only where the file can place it.
-            if (!recent.scopeHolds(scope.workspace, &checked) or !scope.places(Key.of(&checked))) continue;
+            if (!recent_file.scopeHolds(scope.workspace, &checked) or !scope.places(Key.of(&checked))) continue;
             if (shown.items.len > 0 and Key.before(Key.of(&checked), Key.of(&shown.items[shown.items.len - 1]))) {
-                try recent.insertNewestFirst(arena, &shown, 0, checked);
+                try recent_file.insertNewestFirst(arena, &shown, 0, checked);
                 dropped = trimPage(&shown, limit) or dropped;
             } else {
-                try recent.insertNewestFirst(arena, &waiting, next + 1, checked);
+                try recent_file.insertNewestFirst(arena, &waiting, next + 1, checked);
             }
         }
         const exhausted = next >= waiting.items.len;
@@ -649,7 +649,7 @@ pub const Catalog = struct {
             if (shown.items.len < limit or boundary.updated_ms == shown.items[limit - 1].updated_ms) {
                 page.deinit();
                 if (read.cut) return .cut;
-                recent.reportUnused(cat.env, .page_past_boundary);
+                recent_file.reportUnused(cat.env, .page_past_boundary);
                 return null;
             }
         };
@@ -841,8 +841,8 @@ pub const Catalog = struct {
     }
 
     /// Writes the recent file again from its own rows and the lines appended
-    /// since, once those pass `recent.refresh_after_bytes`, so a first page
-    /// never folds more than `recent.max_delta_bytes` however many windows
+    /// since, once those pass `recent_file.refresh_after_bytes`, so a first page
+    /// never folds more than `recent_file.max_delta_bytes` however many windows
     /// write (D121). `index` is the open `index.jsonl`, which ends at `size`
     /// with `last_line`: the caller holds `index.lock` and just wrote it.
     /// Best effort: the append already landed, and the file only saves time.
@@ -850,20 +850,20 @@ pub const Catalog = struct {
         var arena_state = std.heap.ArenaAllocator.init(cat.env.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const current = (recent.currentStamp(cat.env, arena) catch return) orelse return;
-        if (current.covered >= size or size - current.covered <= recent.refresh_after_bytes) return;
+        const current = (recent_file.currentStamp(cat.env, arena) catch return) orelse return;
+        if (current.covered >= size or size - current.covered <= recent_file.refresh_after_bytes) return;
         const st = cat.env.s.statFile(index) catch return;
         if (st.inode != current.inode or st.size != size) return;
         // Twice the reader's bound: past it the file is far behind, and the
         // next full listing writes it from the whole index instead.
-        const built = (recent.readRefreshed(cat.env, arena, index, 2 * recent.max_delta_bytes) catch return) orelse return;
-        recent.write(cat.env, recent.Stamp.atLine(st.inode, size, last_line), built);
+        const built = (recent_file.readRefreshed(cat.env, arena, index, 2 * recent_file.max_delta_bytes) catch return) orelse return;
+        recent_file.write(cat.env, recent_file.Stamp.atLine(st.inode, size, last_line), built);
     }
 
     /// Replaces the index with one line per id, atomically: a temporary
     /// file, synced, renamed over the old one, and writes the recent file
     /// for it. Caller holds `index.lock`. Returns the new index's stamp.
-    fn writeFresh(cat: Catalog, index: *const Index) Error!recent.Stamp {
+    fn writeFresh(cat: Catalog, index: *const Index) Error!recent_file.Stamp {
         const env = cat.env;
         const s = env.s;
         const gpa = env.gpa;
@@ -902,7 +902,7 @@ pub const Catalog = struct {
         s.rename(env.root, index_tmp_name, env.root, index_name) catch |io_err| return storage.ioFault(io_err);
         cat.lock.baseline_bytes.store(bytes.items.len, .monotonic);
         s.syncDir(env.root) catch |io_err| return storage.ioFault(io_err);
-        const stamp = recent.Stamp.ofIndex(inode, bytes.items);
+        const stamp = recent_file.Stamp.ofIndex(inode, bytes.items);
         cat.keepRecent(index, stamp);
         return stamp;
     }
@@ -910,22 +910,22 @@ pub const Catalog = struct {
     /// Writes the recent file of the folded `index`, which the index bytes
     /// `stamp` name, unless the file already holds that stamp (D121). A
     /// store with no session and no file gets none, so a listing leaves an
-    /// empty store as it was. Best effort, as `recent.write` is: running out
+    /// empty store as it was. Best effort, as `recent_file.write` is: running out
     /// of memory here costs only the time the file saves.
-    fn keepRecent(cat: Catalog, index: *const Index, stamp: recent.Stamp) void {
+    fn keepRecent(cat: Catalog, index: *const Index, stamp: recent_file.Stamp) void {
         var arena_state = std.heap.ArenaAllocator.init(cat.env.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const current = recent.currentStamp(cat.env, arena) catch return;
+        const current = recent_file.currentStamp(cat.env, arena) catch return;
         if (current) |held| if (held.same(stamp)) return;
         var roots: std.ArrayList(Summary) = .empty;
         for (index.entries.values()) |entry| {
             if (entry.deleted or entry.summary.role != .root) continue;
             roots.append(arena, entry.summary) catch return;
         }
-        if (roots.items.len == 0 and current == null and !recent.exists(cat.env)) return;
-        const built = recent.buildScopes(arena, roots.items, recent.rows_per_scope) catch return;
-        recent.write(cat.env, stamp, built);
+        if (roots.items.len == 0 and current == null and !recent_file.exists(cat.env)) return;
+        const built = recent_file.buildScopes(arena, roots.items, recent_file.rows_per_scope) catch return;
+        recent_file.write(cat.env, stamp, built);
     }
 
     /// The whole index file, empty when there is none, and the file it was
@@ -1174,7 +1174,7 @@ pub const Catalog = struct {
     }
 };
 
-const Key = recent.Key;
+const Key = recent_file.Key;
 
 /// Rows a first page decodes past twice its size, for the open session, rows
 /// whose folder is gone, and rows that share the last one's time.
@@ -1406,7 +1406,7 @@ test "the fold keeps the newest put, merges open times, and a tombstone is final
 /// The newest root sessions of `filter` that the whole folded `index`
 /// holds, sorted as `list` sorts them, kept only where `scope` can place
 /// them. Allocates in `arena`.
-fn expectedRows(arena: std.mem.Allocator, index: *const Index, filter: Filter, scope: recent.Scope) ![]const u8 {
+fn expectedRows(arena: std.mem.Allocator, index: *const Index, filter: Filter, scope: recent_file.Scope) ![]const u8 {
     var rows: std.ArrayList(Summary) = .empty;
     for (index.entries.values()) |entry| {
         if (entry.deleted or entry.summary.role != .root) continue;
@@ -1487,12 +1487,12 @@ test "a recent scope after the lines appended since lists what the whole index l
         var whole = try Index.fold(a, history.bytes);
         var roots: std.ArrayList(Summary) = .empty;
         for (before.entries.values()) |entry| if (!entry.deleted) try roots.append(a, entry.summary);
-        const built = try recent.buildScopes(a, roots.items, limit);
+        const built = try recent_file.buildScopes(a, roots.items, limit);
         const delta = history.bytes[cut..];
 
         // A reader: one scope, then the delta.
         for (filters) |filter| {
-            var scope: recent.Scope = .{ .workspace = switch (filter) {
+            var scope: recent_file.Scope = .{ .workspace = switch (filter) {
                 .all => null,
                 .workspace => |w| w,
             }, .boundary = null, .rows = &.{} };
@@ -1503,12 +1503,12 @@ test "a recent scope after the lines appended since lists what the whole index l
                 };
                 if (same) scope = candidate;
             }
-            const folded = try recent.foldDelta(a, scope, delta);
+            const folded = try recent_file.foldDelta(a, scope, delta);
             try testing.expectEqualStrings(try expectedRows(a, &whole, filter, folded), try idList(a, folded.rows));
         }
 
         // A writer: every scope refreshed, each cut to its newest rows.
-        const refreshed = try recent.refresh(a, built, delta, limit);
+        const refreshed = try recent_file.refresh(a, built, delta, limit);
         var named: usize = 0;
         for (refreshed.scopes) |scope| {
             const filter: Filter = if (scope.workspace) |w| .{ .workspace = w } else .all;
@@ -1793,7 +1793,7 @@ test "a rewritten index ends with the entries worked in last" {
     {
         const lock = try cat.acquireIndexLock();
         defer cat.releaseIndexLock(lock);
-        try cat.writeFresh(&index);
+        _ = try cat.writeFresh(&index);
     }
     const bytes = try t.readIndex();
     defer testing.allocator.free(bytes);
@@ -2311,7 +2311,7 @@ const catalog_model_tests = struct {
         defer gpa.free(first_id);
         var page = try m.list(gpa, .all, null, 10);
         page.deinit();
-        const before = try tmp.dir.readFileAlloc(io, "sessions/v2/" ++ recent.file_name, gpa, .limited(1 << 20));
+        const before = try tmp.dir.readFileAlloc(io, "sessions/v2/" ++ recent_file.file_name, gpa, .limited(1 << 20));
         defer gpa.free(before);
         const second_id = try publish(m);
         defer gpa.free(second_id);
@@ -2324,7 +2324,7 @@ const catalog_model_tests = struct {
             owned.deinit();
         } else |_| {}
         fault.restart();
-        const after = try tmp.dir.readFileAlloc(io, "sessions/v2/" ++ recent.file_name, gpa, .limited(1 << 20));
+        const after = try tmp.dir.readFileAlloc(io, "sessions/v2/" ++ recent_file.file_name, gpa, .limited(1 << 20));
         defer gpa.free(after);
         try testing.expectEqualSlices(u8, before, after);
         // The old file and the line appended since give the page.
