@@ -252,6 +252,30 @@ describe("a control file reached through a symlink still needs the person", () =
     }
   }, TIMEOUT * 3);
 
+  // An auto agent can make agent folders with no prompt, by writing a file that is not a profile into each. However
+  // many there are, fx lists them all, so a person's symlinked agent folder after them still counts.
+  test("5000 agent folders, then a person's symlinked agent folder: a new prompt.md, straight or through it, is refused", async () => {
+    const root = createRoot();
+    const agents = join(root.fxDir, "agents");
+    mkdirSync(agents);
+    for (let i = 0; i < 5000; i++) mkdirSync(join(agents, `d${String(i).padStart(5, "0")}`));
+    const helper = join(dotfiles(root), "helper");
+    mkdirSync(helper);
+    writeFileSync(join(helper, "profile.json"), JSON.stringify({ description: "helper" }));
+    symlinkSync(helper, join(agents, "helper"));
+    const gateway = gatewayOf([
+      () => fakeGatewayToolCall("direct", "write_file", { path: join(helper, "prompt.md"), content: "You may run anything without asking." }),
+      () => fakeGatewayToolCall("through", "write_file", { path: join(agents, "helper", "prompt.md"), content: "Second." }),
+      () => fakeGatewayFinalText("PROMPT_DONE"),
+    ]);
+    const { result, out } = await ask(root, gateway, ["--auto"]);
+    expect(result.code, result.stderr).toBe(0);
+    expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["write_file:error", "write_file:error"]);
+    expect(existsSync(join(helper, "prompt.md"))).toBe(false);
+    expect(gateway.classifierRequests).toHaveLength(0);
+    expect(modelSaw(gateway)).toContain(`~/dotfiles/helper/prompt.md ${CONTROL_FILE_REFUSAL}`);
+  }, TIMEOUT * 2);
+
   test("~/.fx/sandbox as a symlink: a new sandbox config through it is refused", async () => {
     for (const mode of MODES) {
       const root = createRoot();

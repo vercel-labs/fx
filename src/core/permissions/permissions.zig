@@ -501,8 +501,11 @@ pub fn prepareFileMutationTargets(
     if (try insideControlRoot(alloc, bounded.canonical_target_path)) {
         return .{ .target_resolution_failure = .control_dir };
     }
-    // Checked here for the same reason: a control file asks the person in every mode (`tool_admission.zig`).
-    const control_file = try control_file_targets.classify(alloc, workspace_root, bounded.canonical_target_path);
+    // Checked here for the same reason: a control file asks the person in every mode (`tool_admission.zig`). The path
+    // as the agent wrote it counts too, before its symlinks resolve, since it resolved once already above.
+    var written_path_scratch: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const written = pathing.fileTargetWrittenPath(workspace_root, input.path(), &written_path_scratch) catch null;
+    const control_file = try control_file_targets.classify(alloc, workspace_root, written, bounded.canonical_target_path);
     const component_count = bounded.relative_components.len;
     const traversal_count = component_count - 1;
     const worst_case_item_count = @max(component_count, 2);
