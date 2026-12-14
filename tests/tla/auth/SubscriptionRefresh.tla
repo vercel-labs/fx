@@ -25,22 +25,23 @@
 (* and is no expiry at all, a case the model leaves out.                   *)
 (*                                                                         *)
 (* A refresh reply holds a new access token, perhaps a rotated refresh     *)
-(* token, and a lifetime. Codex's parser refuses a lifetime of zero or     *)
-(* less. refreshReplacement checks the account (for Grok xAI's user-info   *)
-(* endpoint answers, or fails for a moment), takes the refresh token (the  *)
-(* rotated one, or a copy of the saved one) under an errdefer, checks the  *)
-(* lifetime, and builds the replacement session. Grok checks the lifetime, *)
-(* whatever integer it is, before the take, so a failed check leaves the   *)
-(* rotated token in the reply. refreshSession saves the replacement. When  *)
-(* anything fails, Grok asks src/core/auth/plan.zig afterFailedRefresh     *)
-(* what to do with the saved login: delete it only after a definite        *)
-(* refusal, here another account, and otherwise keep it, with the rotated  *)
-(* refresh token when fx holds one that nothing saved: in the reply, or in *)
-(* the replacement whose save failed. Codex does not ask the plan yet and  *)
-(* deletes the saved login when anything fails. Each refresh-token buffer  *)
-(* records its holders: the reply, the errdefer's local, the replacement,  *)
-(* and the saved session. A holder frees what it holds when its scope      *)
-(* ends, and a second free of the same buffer crashes fx.                  *)
+(* token, and a lifetime. refreshReplacement checks the account (for Grok  *)
+(* xAI's user-info endpoint answers, or fails for a moment; Codex reads it *)
+(* from the token), checks the lifetime, whatever integer it is, takes the *)
+(* refresh token (the rotated one, or a copy of the saved one), and builds *)
+(* the replacement session, so a failed check leaves the rotated token in  *)
+(* the reply. refreshSession saves the replacement. When anything fails,   *)
+(* both ask src/core/auth/plan.zig afterFailedRefresh what to do with the  *)
+(* saved login: delete it only after a definite refusal, here another      *)
+(* account, and otherwise keep it, with the rotated refresh token when fx  *)
+(* holds one that nothing saved: in the reply, or in the replacement whose *)
+(* save failed. fx before took the token under an errdefer before it       *)
+(* checked the lifetime, and Codex's parser refused a lifetime of zero or  *)
+(* less, and Codex deleted the saved login when anything failed. Each      *)
+(* refresh-token buffer records its holders: the reply, the errdefer's     *)
+(* local, the replacement, and the saved session. A holder frees what it   *)
+(* holds when its scope ends, and a second free of the same buffer crashes *)
+(* fx.                                                                     *)
 (***************************************************************************)
 EXTENDS Integers, FiniteSets
 
@@ -57,23 +58,27 @@ CONSTANTS
                       \* the lifetime check.
     Saturating,       \* design: the margin is subtracted saturating. FALSE is
                       \* fx before, a checked subtraction.
-    SignOutBadReply,  \* design: a refresh that fails deletes the saved login.
-                      \* FALSE plants a bug.
+    ClearOnRefusal,   \* design: the plan deletes the saved login after a
+                      \* definite refusal. FALSE plants a bug: it keeps it.
     SaveRotated,      \* design: a refresh saves the rotated refresh token.
                       \* FALSE plants a bug.
     GrokPlan,         \* design: a Grok refresh that fails asks plan.zig
                       \* whether to keep the saved login. FALSE is fx before,
-                      \* which deleted it as Codex does.
-    KeepRotated,      \* design: a kept Grok login takes the rotated refresh
-                      \* token the reply still holds. FALSE plants a bug.
-    LifetimeFirst,    \* design: a Grok refresh checks the reply's lifetime,
-                      \* whatever integer it is, before it takes the rotated
-                      \* token. FALSE is fx before: the parser refused a
-                      \* lifetime of zero or less, and the rest was checked
-                      \* after the take, so either lost the rotated token.
+                      \* which deleted it whatever the failure.
+    CodexPlan,        \* design: a Codex refresh asks plan.zig too, and checks
+                      \* the lifetime as Grok does. FALSE is fx before, which
+                      \* deleted the saved login whatever the failure.
+    KeepRotated,      \* design: a kept login takes the rotated refresh token
+                      \* the reply still holds. FALSE plants a bug.
+    LifetimeFirst,    \* design: a refresh that asks plan.zig checks the
+                      \* reply's lifetime, whatever integer it is, before it
+                      \* takes the rotated token. FALSE is fx before: the
+                      \* parser refused a lifetime of zero or less, and the
+                      \* rest was checked after the take, so either lost the
+                      \* rotated token.
     KeepRotatedOnFailedSave, \* design: when the replacement's save fails, the
-                      \* kept Grok login gets the rotated token in one more
-                      \* save. FALSE is fx before, which kept the spent one.
+                      \* kept login gets the rotated token in one more save.
+                      \* FALSE is fx before, which kept the spent one.
     SendAdd           \* how an MCP request adds the saved skew to the clock:
                       \* "saturate" is the design. "plain" is fx before, whose
                       \* checked add aborts on overflow. "wrap" plants a bug.
@@ -201,8 +206,11 @@ CheckDeadline ==
                     ELSE phase' = (IF Expired(stored) THEN "reply" ELSE "send") /\ UNCHANGED outcome
     /\ UNCHANGED <<cmd, provider, stored, margin, reply, made, holders, frees, err, cause>>
 
+\* Whether this refresh asks plan.zig what to do with the saved login.
+UsesPlan == (provider = "grok" /\ GrokPlan) \/ (provider = "codex" /\ CodexPlan)
+
 \* Whether this refresh checks the lifetime before the take.
-LifetimeBeforeTake == provider = "grok" /\ LifetimeFirst
+LifetimeBeforeTake == LifetimeFirst /\ (provider = "grok" \/ (provider = "codex" /\ CodexPlan))
 
 \* requestRefreshToken returns the issuer's reply, which owns a rotated token.
 \* A parser that refuses a lifetime of zero or less frees the reply's tokens
@@ -314,23 +322,22 @@ RotatedInHand(e) ==
 \* the replacement's save failed.
 KeptSaveFails(e) == IF e = "save_failed" THEN SecondSaveFails ELSE FirstSaveFails
 
-\* Before refreshSession returns the error, the saved login is settled. Codex
-\* (retireRefreshSession) deletes it. Grok carries out the plan: delete it,
-\* keep it, or save the rotated refresh token into it, a write the profile
-\* can refuse as it can the replacement's.
+\* Before refreshSession returns the error, the saved login is settled: fx
+\* carries out the plan (settleFailedRefresh): delete it, keep it, or save
+\* the rotated refresh token into it, a write the profile can refuse as it
+\* can the replacement's. fx before deleted it (retireRefreshSession).
 Settle ==
     /\ phase = "settle"
     /\ cause' = err
-    /\ IF provider = "grok" /\ GrokPlan
+    /\ IF UsesPlan
        THEN IF PlanClears(err)
-            THEN file' = "deleted" /\ UNCHANGED err
+            THEN file' = (IF ClearOnRefusal THEN "deleted" ELSE file) /\ UNCHANGED err
             ELSE IF RotatedInHand(err) /\ KeepRotated
                  THEN IF KeptSaveFails(err)
                       THEN err' = "save_failed" /\ UNCHANGED file
                       ELSE file' = "rotated" /\ UNCHANGED err
                  ELSE UNCHANGED <<file, err>>
-       ELSE /\ file' = IF SignOutBadReply THEN "deleted" ELSE file
-            /\ UNCHANGED err
+       ELSE file' = "deleted" /\ UNCHANGED err
     /\ phase' = IF err = "save_failed" THEN "unwind" ELSE "release"
     /\ UNCHANGED <<cmd, provider, stored, margin, reply, made, holders, frees, outcome>>
 
@@ -433,26 +440,21 @@ SendReadsExpiry ==
         /\ (margin >= 0 /\ stored <= Now) => outcome = "due"
         /\ (margin >= 0 /\ stored - margin > Now) => outcome = "sent"
 
-\* A Codex refresh that fails deletes the saved login, so fx asks to sign in
-\* again. Codex does not decide through plan.zig yet.
-BadReplySignsOut ==
-    (phase = "done" /\ provider = "codex" /\ outcome \in {"signed_out", "account_changed", "save_failed"}) =>
-        file = "deleted"
-
-\* A Grok login is deleted only after a definite refusal, never after a
-\* temporary user-info failure, a malformed lifetime, or a failed save, and
-\* fx then says the refresh failed for now, not that the person must sign in.
+\* A Grok or Codex login is deleted only after a definite refusal, never
+\* after a temporary user-info failure, a malformed lifetime, or a failed
+\* save, and fx then says the refresh failed for now, not that the person
+\* must sign in.
 ClearOnlyWithCause ==
-    (phase = "done" /\ provider = "grok" /\ cause # "none") =>
+    (phase = "done" /\ provider \in {"codex", "grok"} /\ cause # "none") =>
         /\ file = "deleted" <=> PlanClears(cause)
         /\ outcome # "signed_out"
 
-\* After xAI rotated the refresh token, a failure that keeps the Grok login (a
-\* temporary user-info failure, an unusable lifetime, or a failed save of the
-\* replacement) keeps it with the rotated token, when the profile takes the
-\* kept login's save.
+\* After the issuer rotated the refresh token, a failure that keeps the Grok
+\* or Codex login (a temporary user-info failure, an unusable lifetime, or a
+\* failed save of the replacement) keeps it with the rotated token, when the
+\* profile takes the kept login's save.
 RotatedTokenKept ==
-    (/\ phase = "done" /\ provider = "grok" /\ reply.rotated
+    (/\ phase = "done" /\ provider \in {"codex", "grok"} /\ reply.rotated
      /\ cause \in {"userinfo_temporary", "bad_lifetime", "save_failed"}
      /\ ~KeptSaveFails(cause)) =>
         file = "rotated"

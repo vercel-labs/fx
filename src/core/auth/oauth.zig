@@ -87,6 +87,27 @@ pub const TokenSet = struct {
     }
 };
 
+/// A token endpoint's answer to a refresh. Unlike `TokenSet`, its lifetime is
+/// as the reply gave it, unchecked, or null when the reply gave none that is
+/// an integer. The caller checks it with `expiryTimestampMs` after it holds
+/// the rotated refresh token, so a reply that rotated the token reaches the
+/// caller's plan whatever lifetime it gave (`plan.afterFailedRefresh`).
+pub const RefreshedTokenSet = struct {
+    access_token: []u8,
+    refresh_token: ?[]u8 = null,
+    expires_in: ?i64,
+    scope: []u8,
+    token_type: []u8,
+
+    pub fn deinit(self: *RefreshedTokenSet, alloc: Allocator) void {
+        secret.zeroAndFree(alloc, self.access_token);
+        if (self.refresh_token) |value| secret.zeroAndFree(alloc, value);
+        if (self.scope.len > 0) alloc.free(self.scope);
+        if (self.token_type.len > 0) alloc.free(self.token_type);
+        self.* = undefined;
+    }
+};
+
 pub const BrowserTokenSet = struct {
     access_token: []u8,
     refresh_token: []u8,
@@ -141,9 +162,13 @@ pub fn rejectedLoginRotates(saved_access_token: []const u8, rejected_token: []co
     return saved_expired or std.mem.eql(u8, saved_access_token, rejected_token);
 }
 
-pub fn expiryTimestampMs(now_ms: i64, expires_in_seconds: i64) OAuthError!i64 {
-    if (expires_in_seconds <= 0) return OAuthError.InvalidOAuthResponse;
-    const duration_ms = std.math.mul(i64, expires_in_seconds, std.time.ms_per_s) catch
+/// When a token that lives `expires_in_seconds` from `now_ms` expires, or
+/// `InvalidOAuthResponse` for no lifetime, one of zero or less, or one that
+/// overflows an i64 in milliseconds from now.
+pub fn expiryTimestampMs(now_ms: i64, expires_in_seconds: ?i64) OAuthError!i64 {
+    const seconds = expires_in_seconds orelse return OAuthError.InvalidOAuthResponse;
+    if (seconds <= 0) return OAuthError.InvalidOAuthResponse;
+    const duration_ms = std.math.mul(i64, seconds, std.time.ms_per_s) catch
         return OAuthError.InvalidOAuthResponse;
     return std.math.add(i64, now_ms, duration_ms) catch OAuthError.InvalidOAuthResponse;
 }
@@ -279,7 +304,7 @@ pub fn refreshToken(
     metadata: Metadata,
     client_id: []const u8,
     refresh_token: []const u8,
-) !TokenSet {
+) !RefreshedTokenSet {
     var form: FormBody = .{};
     var wiping: secret.Wiping = .init(alloc);
     var writer: std.Io.Writer.Allocating = .init(wiping.allocator());
@@ -294,7 +319,7 @@ pub fn refreshToken(
         .outlives_cancel = true,
     });
     defer response.deinit(alloc);
-    if (response.disposition == .accepted) return parseTokenSet(alloc, response.body);
+    if (response.disposition == .accepted) return parseRefreshedTokenSet(alloc, response.body);
     // The error a refusal names can end the saved login, so it is read only
     // from the issuer's own refusal, never from a redirect, a 429, or a 5xx.
     if (response.refusedByIssuer()) try mapOAuthHttpError(alloc, response.body);
@@ -392,6 +417,21 @@ pub fn parseDeviceAuthorization(alloc: Allocator, bytes: []const u8) !DeviceAuth
 }
 
 pub fn parseTokenSet(alloc: Allocator, bytes: []const u8) !TokenSet {
+    var reply = try parseRefreshedTokenSet(alloc, bytes);
+    const expires_in = reply.expires_in orelse {
+        reply.deinit(alloc);
+        return OAuthError.InvalidOAuthResponse;
+    };
+    return .{
+        .access_token = reply.access_token,
+        .refresh_token = reply.refresh_token,
+        .expires_in = expires_in,
+        .scope = reply.scope,
+        .token_type = reply.token_type,
+    };
+}
+
+fn parseRefreshedTokenSet(alloc: Allocator, bytes: []const u8) !RefreshedTokenSet {
     var wiping: secret.Wiping = .init(alloc);
     var parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{});
     defer parsed.deinit();
@@ -406,8 +446,10 @@ pub fn parseTokenSet(alloc: Allocator, bytes: []const u8) !TokenSet {
     const access_token = try dupeRequiredString(alloc, object, "access_token");
     errdefer secret.zeroAndFree(alloc, access_token);
     const refresh_token = try dupeOptionalString(alloc, object, "refresh_token");
-    errdefer if (refresh_token) |value| secret.zeroAndFree(alloc, value);
-    const expires_in = try requiredInteger(object, "expires_in");
+    const expires_in: ?i64 = if (object.get("expires_in")) |value| switch (value) {
+        .integer => |seconds| seconds,
+        else => null,
+    } else null;
     return .{
         .access_token = access_token,
         .refresh_token = refresh_token,
@@ -1345,7 +1387,7 @@ fn fuzzReplySecrets(_: void, smith: *std.testing.Smith) anyerror!void {
     const text = reply.written();
     const bytes = if (recipe.len % 3 == 1) text[0 .. text.len * recipe[recipe.len - 1] / 256] else text;
 
-    inline for (.{ parseTokenSet, parseDeviceAuthorization, parseBrowserTokenSet }) |parse| {
+    inline for (.{ parseTokenSet, parseRefreshedTokenSet, parseDeviceAuthorization, parseBrowserTokenSet }) |parse| {
         var scan: testing_allocator.ReleaseScan = .{ .needle = marker };
         const alloc = scan.allocator();
         if (parse(alloc, bytes)) |value| {
