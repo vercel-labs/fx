@@ -70,18 +70,22 @@ pub const Memo = struct {
 
     /// Replaces the actions from entry `start` on with `suffix`, built for
     /// `entries[start..]` with `overrides` applied, and takes both. `start` is
-    /// at most what `covered` returned for `alloc` and `key`. On an error the
-    /// memo is empty and the caller still owns `suffix` and `overrides`.
+    /// at most what `covered` returned for `alloc` and `key`. The memo keeps
+    /// its own overrides before `overrides_start`, which `suffix` may point
+    /// at, and `overrides` holds those from there on. On an error the memo is
+    /// empty and the caller still owns `suffix` and `overrides`.
     pub fn replaceFrom(
         self: *Memo,
         alloc: Allocator,
         key: Key,
         start: usize,
+        overrides_start: usize,
         entries: []const TranscriptEntry,
         suffix: *Projection,
         overrides: *std.ArrayList(Override),
         focus: ?usize,
     ) !void {
+        std.debug.assert(overrides_start >= start);
         if (start == 0) {
             self.deinit();
             self.alloc = alloc;
@@ -92,7 +96,7 @@ pub const Memo = struct {
         try self.ids.ensureTotalCapacity(alloc, entries.len);
         var kept: usize = 0;
         for (self.overrides.items) |override| {
-            if (override.index < start) kept += 1;
+            if (override.index < overrides_start) kept += 1;
         }
         try self.overrides.ensureTotalCapacity(alloc, kept + overrides.items.len);
         // Nothing below fails: replaceSuffix reserves before it moves.
@@ -100,7 +104,7 @@ pub const Memo = struct {
 
         var write: usize = 0;
         for (self.overrides.items) |override| {
-            if (override.index < start) {
+            if (override.index < overrides_start) {
                 self.overrides.items[write] = override;
                 write += 1;
             } else alloc.free(override.bytes);
@@ -139,7 +143,7 @@ test "a memo keeps its actions before the start and takes the new ones after it"
     var first_overrides: std.ArrayList(Override) = .empty;
     defer freeOverrides(alloc, &first_overrides);
     try first_overrides.append(alloc, .{ .index = 1, .kind = .command_output, .bytes = try alloc.dupe(u8, "old") });
-    try memo.replaceFrom(alloc, key, 0, &entries, &first, &first_overrides, null);
+    try memo.replaceFrom(alloc, key, 0, 0, &entries, &first, &first_overrides, null);
     try std.testing.expectEqual(@as(usize, 4), memo.covered(alloc, key, &entries));
     try std.testing.expectEqual(@as(usize, 0), memo.covered(alloc, .{ .cols = 60 }, &entries));
 
@@ -149,7 +153,7 @@ test "a memo keeps its actions before the start and takes the new ones after it"
     var second_overrides: std.ArrayList(Override) = .empty;
     defer freeOverrides(alloc, &second_overrides);
     try second_overrides.append(alloc, .{ .index = 3, .kind = .command_output, .bytes = try alloc.dupe(u8, "new") });
-    try memo.replaceFrom(alloc, key, 2, &entries, &second, &second_overrides, 3);
+    try memo.replaceFrom(alloc, key, 2, 2, &entries, &second, &second_overrides, 3);
 
     try std.testing.expectEqual(@as(usize, 4), memo.actions().len);
     try std.testing.expect(memo.actions()[2] == .hide);
@@ -190,7 +194,7 @@ test "a memo whose replace runs out of memory is empty and leaves the caller its
                 alloc.free(bytes);
                 return err;
             };
-            memo.replaceFrom(alloc, .{}, 0, &entries, &projection, &overrides, null) catch |err| {
+            memo.replaceFrom(alloc, .{}, 0, 0, &entries, &projection, &overrides, null) catch |err| {
                 try std.testing.expectEqual(@as(?Allocator, null), memo.alloc);
                 return err;
             };

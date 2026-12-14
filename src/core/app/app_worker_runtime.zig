@@ -48,6 +48,60 @@ const HeadSegmentProgress = worker_runtime.HeadSegmentProgress;
 /// milliseconds, and hundreds can be queued at once. Every slice costs a
 /// frame, so a shorter budget makes the whole turn slower.
 pub const interactive_drain_budget_ns: i128 = 32 * std.time.ns_per_ms;
+
+/// What one agent's drain may apply in a loop pass.
+pub const DrainAllowance = union(enum) {
+    /// Events until this many nanoseconds pass; the first is always applied.
+    budget_ns: i128,
+    /// No event this pass; the queue waits for a later one.
+    none,
+};
+
+/// One loop pass's drain budget, shared by every agent the pass ticks, so N
+/// busy subagents cannot hold keys N times longer than one. The agent on
+/// screen and one hidden agent, which the caller rotates from pass to pass,
+/// still apply one event after it is spent, so no agent's queue stalls.
+pub const DrainPass = struct {
+    deadline_ns: i128,
+    screen_key: usize,
+    guaranteed_key: ?usize,
+
+    pub fn begin(now_ns: i128, budget_ns: i128, screen_key: usize, guaranteed_key: ?usize) DrainPass {
+        return .{ .deadline_ns = now_ns + budget_ns, .screen_key = screen_key, .guaranteed_key = guaranteed_key };
+    }
+
+    pub fn allowanceFor(self: DrainPass, now_ns: i128, agent_key: usize) DrainAllowance {
+        const left_ns = self.deadline_ns - now_ns;
+        if (left_ns > 0) return .{ .budget_ns = left_ns };
+        if (agent_key == self.screen_key or agent_key == self.guaranteed_key) return .{ .budget_ns = 0 };
+        return .none;
+    }
+};
+
+/// The hidden agent whose drain a pass guarantees: one of the `waiting_count`
+/// hidden agents with queued events, a different one each pass in turn.
+pub fn guaranteedDrainIndex(waiting_count: usize, pass_number: u64) ?usize {
+    if (waiting_count == 0) return null;
+    return @intCast(pass_number % waiting_count);
+}
+
+test "a drain pass shares one budget and still lets the screen and one hidden agent apply an event" {
+    const pass = DrainPass.begin(1_000, 32, 7, 9);
+    try std.testing.expectEqual(DrainAllowance{ .budget_ns = 22 }, pass.allowanceFor(1_010, 7));
+    try std.testing.expectEqual(DrainAllowance{ .budget_ns = 22 }, pass.allowanceFor(1_010, 8));
+    try std.testing.expectEqual(DrainAllowance{ .budget_ns = 0 }, pass.allowanceFor(1_032, 7));
+    try std.testing.expectEqual(DrainAllowance{ .budget_ns = 0 }, pass.allowanceFor(1_040, 9));
+    try std.testing.expectEqual(DrainAllowance.none, pass.allowanceFor(1_032, 8));
+    const no_guarantee = DrainPass.begin(0, 0, 7, null);
+    try std.testing.expectEqual(DrainAllowance.none, no_guarantee.allowanceFor(0, 8));
+}
+
+test "the guaranteed hidden drain visits every waiting agent in turn" {
+    try std.testing.expectEqual(@as(?usize, null), guaranteedDrainIndex(0, 5));
+    var seen: [3]bool = @splat(false);
+    for (0..3) |pass| seen[guaranteedDrainIndex(3, pass).?] = true;
+    try std.testing.expect(seen[0] and seen[1] and seen[2]);
+}
 const InputRuntime = core_input_runtime.Runtime;
 
 const CancelledEventAdmission = enum {
@@ -513,34 +567,52 @@ const CancelNotice = agents.CancelNotice;
 /// never dropped: it waits below the later turn (`parkEarlierCancelNotice`).
 /// A press that cancelled no turn has no notice, so it never reaches here
 /// (`tests/tla/turn_cancel/TurnCancel.tla` HeldNoticesSettle).
-pub fn takeCancelNotice(agent: anytype, notice: CancelNotice) void {
-    _ = swapCancelNotice(agent, notice);
+/// Only the tests take a notice this way: theirs have no line, so a notice
+/// it keeps nowhere has no pin to release (`takeCancelNoticeOnScreen`).
+fn takeCancelNotice(agent: anytype, notice: CancelNotice) void {
+    if (agent.cancel_notice) |earlier| {
+        std.debug.assert(earlier.line == 0);
+        if (earlier.turn != notice.turn) _ = parkEarlierCancelNotice(agent, earlier, notice.turn.id());
+    }
+    agent.cancel_notice = notice;
 }
 
 /// `takeCancelNotice` on the screen `app` shows: a notice that it keeps
 /// nowhere, as one the full list of earlier notices refuses, never settles,
-/// so its pinned line is released and keeps saying "Cancelling…".
+/// so its pinned line is released and keeps saying "Cancelling…". The slot
+/// keeps that notice until the release returns, so a release that fails
+/// leaves both notices as they were. A release that waits for another
+/// agent's screen, as an inbox answer's cancel on main can, gives the slot
+/// to the new notice all the same: the slot holds one notice, and the new
+/// one is the person's latest cancel.
 pub fn takeCancelNoticeOnScreen(app: anytype, agent: anytype, notice: CancelNotice) !void {
-    const dropped = swapCancelNotice(agent, notice) orelse return;
-    try releaseCancelLine(app, dropped);
-}
-
-/// Gives the slot to `notice` and returns the notice it keeps nowhere.
-fn swapCancelNotice(agent: anytype, notice: CancelNotice) ?CancelNotice {
-    var dropped: ?CancelNotice = null;
     if (agent.cancel_notice) |earlier| {
-        if (earlier.turn != notice.turn) {
-            if (!parkEarlierCancelNotice(agent, earlier, notice.turn.id())) dropped = earlier;
-        } else if (earlier.line != notice.line) dropped = earlier;
+        const kept = earlier.turn != notice.turn and parkEarlierCancelNotice(agent, earlier, notice.turn.id());
+        const same_line = earlier.turn == notice.turn and earlier.line == notice.line;
+        if (!kept and !same_line) _ = try releaseCancelLine(app, agent, earlier);
     }
     agent.cancel_notice = notice;
-    return dropped;
 }
 
-/// Releases the pinned line of `notice`, which will never settle it.
-fn releaseCancelLine(app: anytype, notice: CancelNotice) !void {
-    if (notice.line == 0) return;
+/// Whether `agent`'s transcript is the one on `app`'s screen. A cancel
+/// notice's line belongs to the screen that showed it, so every settle and
+/// release of a pinned cancel line asks this first: another agent's
+/// transcript is on the screen otherwise, and a view that moved on rebuilds
+/// this agent's transcript when it comes back.
+fn cancelLineOnScreen(app: anytype, agent: anytype, notice: CancelNotice, action: []const u8) bool {
+    if (agents.screenAgentOf(app) == agent) return true;
+    debug_trace.logf("interrupt", "cancel notice {s} off screen turn_id={d} shown_on={s} reason=view_on_another_agent", .{ action, notice.turn.id(), @tagName(notice.shown_on) });
+    return false;
+}
+
+/// Releases the pinned line of `notice`, which will never settle it, and
+/// returns whether its line is free of the pin now: false while another
+/// agent is on the screen (`cancelLineOnScreen`).
+fn releaseCancelLine(app: anytype, agent: anytype, notice: CancelNotice) !bool {
+    if (notice.line == 0) return true;
+    if (!cancelLineOnScreen(app, agent, notice, "release")) return false;
     if (comptime @hasDecl(@TypeOf(app.shell), "releasePinnedLine")) try app.shell.releasePinnedLine(app.alloc, notice.line);
+    return true;
 }
 
 /// Moves `notice`, of a turn a later turn began after, out of the cancel
@@ -1296,14 +1368,46 @@ pub fn Runtime(comptime App: type) type {
             try tickWithDrainBudget(app, agent, event_handlers, budget_ns);
         }
 
+        /// `tickWithinBudget` with a loop pass's allowance: `none` leaves the
+        /// queue for a later pass but still syncs and animates the agent.
+        pub fn tickWithinAllowance(
+            app: *App,
+            agent: *AppAgent,
+            event_handlers: WorkerEventHandlers,
+            allowance: DrainAllowance,
+        ) !void {
+            switch (allowance) {
+                .budget_ns => |budget_ns| try tickWithDrainBudget(app, agent, event_handlers, budget_ns),
+                .none => try tickWithDrain(app, agent, event_handlers, .none),
+            }
+        }
+
         fn tickWithDrainBudget(
             app: *App,
             agent: *AppAgent,
             event_handlers: WorkerEventHandlers,
             budget_ns: ?i128,
         ) !void {
+            try tickWithDrain(app, agent, event_handlers, .{ .events = budget_ns });
+        }
+
+        const Drain = union(enum) {
+            /// Apply events, until the budget when there is one.
+            events: ?i128,
+            none,
+        };
+
+        fn tickWithDrain(
+            app: *App,
+            agent: *AppAgent,
+            event_handlers: WorkerEventHandlers,
+            drain: Drain,
+        ) !void {
             if (!try authorizeInteractiveAdmission(app, agent)) return;
-            try drainEvents(app, agent, event_handlers, budget_ns);
+            switch (drain) {
+                .events => |budget_ns| try drainEvents(app, agent, event_handlers, budget_ns),
+                .none => {},
+            }
             syncState(app, agent, event_handlers.tool_lifecycle);
             try finishCancelNotice(app, agent);
 
@@ -1331,16 +1435,19 @@ pub fn Runtime(comptime App: type) type {
             // Whether a later turn began comes first: once one did, its rows
             // and lines follow this notice's, and a turn final by now would
             // otherwise get them rewritten.
+            // The slot keeps a notice that it keeps nowhere else until its
+            // line's release succeeds, as every release does.
             if (agent.cancel_notice) |notice| if (agent.worker.laterTurnBegan(notice.turn.id())) {
-                agent.cancel_notice = null;
-                if (!parkEarlierCancelNotice(agent, notice, agent.worker.lastBegunTurn())) try releaseCancelLine(app, notice);
+                if (parkEarlierCancelNotice(agent, notice, agent.worker.lastBegunTurn()) or try releaseCancelLine(app, agent, notice)) agent.cancel_notice = null;
             };
             // The turn that began last says it first. Each notice changes its
             // own pinned line wherever it sits, so the order matters only
             // for a notice that writes below (`showEarlierTurnCancelled`).
+            // A notice is forgotten only once it said it, so a settle that
+            // fails, or waits for this agent's screen, is tried again on the
+            // next tick.
             if (agent.cancel_notice) |notice| if (agent.worker.turnFinal(notice.turn.id())) {
-                agent.cancel_notice = null;
-                try showCancelled(app, agent, notice);
+                if (try showCancelled(app, agent, notice)) agent.cancel_notice = null;
             };
             if (comptime @hasField(AppAgent, "closing_cancel_notices")) {
                 // Every earlier notice whose turn is final says it, oldest
@@ -1353,8 +1460,11 @@ pub fn Runtime(comptime App: type) type {
                         index += 1;
                         continue;
                     }
+                    if (!try showEarlierTurnCancelled(app, agent, waiting)) {
+                        index += 1;
+                        continue;
+                    }
                     agent.closing_cancel_notices.remove(index);
-                    try showEarlierTurnCancelled(app, agent, waiting);
                 }
             }
         }
@@ -1365,13 +1475,15 @@ pub fn Runtime(comptime App: type) type {
         /// syncs keeps its notice for ever (ShownCancelKept), so the pin
         /// holds for one later turn at most. The line keeps saying
         /// "Cancelling…", and a settle after this writes "Cancelled" below
-        /// (`tests/tla/turn_cancel/TurnCancel.tla` NoticePinBounded).
+        /// (`tests/tla/turn_cancel/TurnCancel.tla` NoticePinBounded). The
+        /// notice forgets its line only once the pin is released, so a
+        /// release that fails, or waits for this agent's screen, is tried
+        /// again on the next tick.
         fn releaseOnceLaterTurnEnded(app: *App, agent: *AppAgent, index: usize) !void {
             const waiting = &agent.closing_cancel_notices.items[index];
             if (waiting.line == 0 or agent.worker.turnRuns(waiting.parked_after)) return;
-            const line = waiting.line;
+            if (!try releaseCancelLine(app, agent, waiting.*)) return;
             waiting.line = 0;
-            try releaseCancelLine(app, .{ .turn = waiting.turn, .shown_on = waiting.shown_on, .line = line });
             debug_trace.logf("interrupt", "cancel notice released its line turn_id={d} reason=later_turn_ended after={d}", .{ waiting.turn.id(), waiting.parked_after });
         }
 
@@ -1381,31 +1493,26 @@ pub fn Runtime(comptime App: type) type {
         /// or lines, which may say "Cancelling…" for its own cancel
         /// (`tests/tla/turn_cancel/TurnCancel.tla` NoticeOffLaterRows,
         /// NoticeLineSettles). Rows have no line of their own, so their
-        /// notice writes below.
-        fn showEarlierTurnCancelled(app: *App, agent: *AppAgent, notice: CancelNotice) !void {
+        /// notice writes below. Returns false while another agent is on the
+        /// screen (`cancelLineOnScreen`), when it says nothing.
+        fn showEarlierTurnCancelled(app: *App, agent: *AppAgent, notice: CancelNotice) !bool {
             const turn_id = notice.turn.id();
-            if (agents.screenAgentOf(app) != agent) {
-                debug_trace.logf("interrupt", "cancel notice settled off screen turn_id={d} reason=view_on_another_agent", .{turn_id});
-                return;
-            }
+            if (!cancelLineOnScreen(app, agent, notice, "settle")) return false;
             if (notice.line != 0 and notice.shown_on != .tool_rows) {
-                try showCancelled(app, agent, notice);
+                _ = try showCancelled(app, agent, notice);
             } else if (comptime @hasField(App, "metrics") and @hasDecl(@TypeOf(app.shell), "writeCancelledBelow")) {
                 try app.shell.writeCancelledBelow(app.alloc, &app.metrics);
             }
             debug_trace.logf("interrupt", "cancel notice settled turn_id={d} reason=closed_by_later_turn", .{turn_id});
             app.shell.render_requests.request(.footer);
+            return true;
         }
 
         /// Rewrites `notice`'s "Cancelling…" as "Cancelled" on the screen
-        /// that showed it.
-        fn showCancelled(app: *App, agent: *AppAgent, notice: anytype) !void {
-            // The line belongs to the screen that showed it; a view that
-            // moved on to another agent rebuilds this one's when it comes back.
-            if (agents.screenAgentOf(app) != agent) {
-                debug_trace.logf("interrupt", "cancel notice settled off screen turn_id={d} shown_on={s} reason=view_on_another_agent", .{ notice.turn.id(), @tagName(notice.shown_on) });
-                return;
-            }
+        /// that showed it. Returns false while another agent is on the
+        /// screen (`cancelLineOnScreen`), when it changes nothing.
+        fn showCancelled(app: *App, agent: *AppAgent, notice: CancelNotice) !bool {
+            if (!cancelLineOnScreen(app, agent, notice, "settle")) return false;
             const Shell = @TypeOf(app.shell);
             switch (notice.shown_on) {
                 // The rows can end on their own before the cancel is kept,
@@ -1431,6 +1538,7 @@ pub fn Runtime(comptime App: type) type {
                 },
             }
             app.shell.render_requests.request(.footer);
+            return true;
         }
 
         /// Keeps frames coming while the footer shows a loading marker, such
@@ -7258,13 +7366,18 @@ test "when the current turn and three earlier waiting turns are final in one tic
 /// An app whose transcript is the real runtime, for what the cancel notices'
 /// lines say.
 const TranscriptNoticeApp = struct {
-    alloc: std.mem.Allocator,
-    metrics: types.Metrics = .{},
-    main_agent: struct {
+    const NoticeAgent = struct {
         worker: worker_runtime.WorkerRuntime = .{},
         cancel_notice: @FieldType(agents.Agent, "cancel_notice") = null,
         closing_cancel_notices: agents.ClosingCancelNotices = .{},
-    } = .{},
+    };
+
+    alloc: std.mem.Allocator,
+    metrics: types.Metrics = .{},
+    main_agent: NoticeAgent = .{},
+    /// Another agent the screen can show instead of main, as a subagent's.
+    other_agent: NoticeAgent = .{},
+    screen_owner: ?*NoticeAgent = null,
     shell: transcript_runtime.TranscriptRuntime = .{
         .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 },
         .owned_top_row = 1,
@@ -7276,6 +7389,7 @@ const TranscriptNoticeApp = struct {
 
     fn deinit(self: *TranscriptNoticeApp) void {
         self.main_agent.worker.deinit(std.heap.c_allocator);
+        self.other_agent.worker.deinit(std.heap.c_allocator);
         self.shell.deinit(self.alloc);
     }
 
@@ -7309,6 +7423,26 @@ const TranscriptNoticeApp = struct {
         var source = try self.shell.prepareTranscriptSource(self.alloc, null);
         defer source.deinit(self.alloc);
         return source.finality.mutation_pin_start != null;
+    }
+
+    /// The app's write of a replaceable line, which a question's settle uses
+    /// when its pinned line is gone.
+    pub fn appendReplaceableTranscriptLineClassified(self: *TranscriptNoticeApp, text: []const u8, class: transcript_runtime.RawEntryClass) !u32 {
+        return self.shell.appendReplaceableTranscriptLineClassified(self.alloc, &self.metrics, text, class);
+    }
+
+    /// Turn 41 is cancelled and ends with its mark not synced, and turn 42
+    /// begins, moves the notice below it, and ends. Returns the notice's line.
+    fn waitBelowEndedTurn(self: *TranscriptNoticeApp) !u32 {
+        const main = self.agent();
+        try self.cancelRunningTurn(41);
+        const line_id = main.cancel_notice.?.line;
+        try self.endTurn(41);
+        try std.testing.expect(main.worker.beginDirectProcessing(42));
+        try Runtime(TranscriptNoticeApp).finishCancelNotice(self, main);
+        try self.endTurn(42);
+        try std.testing.expectEqual(@as(usize, 1), main.closing_cancel_notices.len);
+        return line_id;
     }
 
     /// The line `entry_id`, or null when it is gone.
@@ -7393,6 +7527,232 @@ test "a cancel notice that no slot keeps releases its line's pin and keeps sayin
     const begun_over = app.entryLine(lines[slots + 1]).?;
     try std.testing.expect(!begun_over.lifecycle_pinned);
     try std.testing.expect(std.mem.find(u8, begun_over.bytes, transcript_runtime.TranscriptRuntime.cancelling_label) != null);
+    agent.worker.finishProcessing();
+}
+
+/// Fills the list of earlier notices and the slot, with turns 1 to the
+/// list's length plus one, none of them final. Returns the slot's line.
+fn fillCancelNotices(app: *TranscriptNoticeApp) !u32 {
+    const agent = app.agent();
+    const slots = agent.closing_cancel_notices.items.len;
+    for (1..slots + 2) |turn| {
+        try app.cancelRunningTurn(turn);
+        try app.endTurn(turn);
+    }
+    try std.testing.expectEqual(slots, agent.closing_cancel_notices.len);
+    return agent.cancel_notice.?.line;
+}
+
+test "a cancel notice that a new cancel drops keeps the slot until its line's release succeeds (D108)" {
+    // #6290's deep review: `takeCancelNoticeOnScreen` gave the slot to the
+    // new notice before it released the dropped one's line, so a release
+    // that failed left that line pinned with no notice to release it.
+    var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    const agent = app.agent();
+    agent.worker.enableCommitGate();
+    const slot_line = try fillCancelNotices(&app);
+    const slots = agent.closing_cancel_notices.items.len;
+    try std.testing.expect(agent.worker.beginDirectProcessing(slots + 2));
+    const line = try app.shell.writeTurnCancelling(app.alloc, &app.metrics, .ask);
+    const notice: CancelNotice = .{ .turn = agents.NoticeTurn.of(slots + 2).?, .shown_on = .line, .line = line };
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    app.alloc = failing.allocator();
+    try std.testing.expectError(error.OutOfMemory, takeCancelNoticeOnScreen(&app, agent, notice));
+    app.alloc = std.testing.allocator;
+    try std.testing.expectEqual(slot_line, agent.cancel_notice.?.line);
+    try std.testing.expect(app.entryLine(slot_line).?.lifecycle_pinned);
+
+    try takeCancelNoticeOnScreen(&app, agent, notice);
+    try std.testing.expectEqual(line, agent.cancel_notice.?.line);
+    try std.testing.expect(!app.entryLine(slot_line).?.lifecycle_pinned);
+    agent.worker.finishProcessing();
+}
+
+test "a cancel notice that a later turn's begin finds with the list full keeps the slot until its line's release succeeds (D108)" {
+    // #6290's deep review: `finishCancelNotice` emptied the slot before the
+    // release, as the settle did before #6290.
+    var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    const agent = app.agent();
+    agent.worker.enableCommitGate();
+    const slot_line = try fillCancelNotices(&app);
+    const slots = agent.closing_cancel_notices.items.len;
+    try std.testing.expect(agent.worker.beginDirectProcessing(slots + 2));
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    app.alloc = failing.allocator();
+    try std.testing.expectError(error.OutOfMemory, Runtime(TranscriptNoticeApp).finishCancelNotice(&app, agent));
+    app.alloc = std.testing.allocator;
+    try std.testing.expectEqual(slot_line, agent.cancel_notice.?.line);
+    try std.testing.expect(app.entryLine(slot_line).?.lifecycle_pinned);
+
+    try Runtime(TranscriptNoticeApp).finishCancelNotice(&app, agent);
+    try std.testing.expect(agent.cancel_notice == null);
+    try std.testing.expect(!app.entryLine(slot_line).?.lifecycle_pinned);
+    agent.worker.finishProcessing();
+}
+
+test "a waiting cancel notice releases its line's pin only while its own agent is on the screen, and keeps the line until then (D108)" {
+    // #6146's deep review: the release did not ask whose transcript the
+    // screen holds, so a subagent's notice could release a line of the agent
+    // on the screen, and the notice forgot its line before the release.
+    var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    const agent = app.agent();
+    agent.worker.enableCommitGate();
+    const line_id = try app.waitBelowEndedTurn();
+    try std.testing.expect(app.entryLine(line_id).?.lifecycle_pinned);
+
+    app.screen_owner = &app.other_agent;
+    try Runtime(TranscriptNoticeApp).finishCancelNotice(&app, agent);
+    try std.testing.expect(app.entryLine(line_id).?.lifecycle_pinned);
+    try std.testing.expectEqual(line_id, agent.closing_cancel_notices.slice()[0].line);
+
+    app.screen_owner = null;
+    try Runtime(TranscriptNoticeApp).finishCancelNotice(&app, agent);
+    try std.testing.expect(!app.entryLine(line_id).?.lifecycle_pinned);
+    try std.testing.expectEqual(@as(u32, 0), agent.closing_cancel_notices.slice()[0].line);
+}
+
+test "a cancel notice whose turn is final while another agent is on the screen changes no line of that screen (D108)" {
+    // #6215's test review: the settle paths ask whose transcript the screen
+    // holds, as the release does, and no test showed it. A hidden agent's
+    // ticks run inside `visitScreen`, which puts its own transcript on the
+    // screen, so here the check only keeps a settle off another agent's.
+    var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    const agent = app.agent();
+    agent.worker.enableCommitGate();
+    // Turn 41's notice waits below turn 42, whose own notice has the slot.
+    try app.cancelRunningTurn(41);
+    const waiting_line = agent.cancel_notice.?.line;
+    try app.endTurn(41);
+    try app.cancelRunningTurn(42);
+    const slot_line = agent.cancel_notice.?.line;
+    try std.testing.expectEqual(@as(usize, 1), agent.closing_cancel_notices.len);
+
+    app.screen_owner = &app.other_agent;
+    agent.worker.turn_marks.noteFinal(41);
+    agent.worker.turn_marks.noteFinal(42);
+    try Runtime(TranscriptNoticeApp).finishCancelNotice(&app, agent);
+    try std.testing.expect(app.entryLine(waiting_line).?.lifecycle_pinned);
+    try std.testing.expect(app.entryLine(slot_line).?.lifecycle_pinned);
+    try std.testing.expectEqual(@as(usize, 2), app.count(transcript_runtime.TranscriptRuntime.cancelling_label));
+    try std.testing.expectEqual(@as(usize, 0), app.count("Cancelled"));
+    // #6215's deep review: both notices are kept, so once this agent is on
+    // the screen again, each says it.
+    try std.testing.expect(agent.cancel_notice != null);
+    try std.testing.expectEqual(@as(usize, 1), agent.closing_cancel_notices.len);
+    app.screen_owner = null;
+    try Runtime(TranscriptNoticeApp).finishCancelNotice(&app, agent);
+    try std.testing.expect(agent.cancel_notice == null);
+    try std.testing.expectEqual(@as(usize, 0), agent.closing_cancel_notices.len);
+    try std.testing.expectEqual(@as(usize, 0), app.count(transcript_runtime.TranscriptRuntime.cancelling_label));
+    try std.testing.expectEqual(@as(usize, 2), app.count("Cancelled"));
+    agent.worker.finishProcessing();
+}
+
+test "a cancel notice whose settle fails keeps the notice, and the next tick says Cancelled (D108)" {
+    // #6215's deep review: the notice was forgotten before its settle, so a
+    // settle that failed left "Cancelling…" pinned for ever.
+    var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    const agent = app.agent();
+    agent.worker.enableCommitGate();
+    try app.cancelRunningTurn(41);
+    const line_id = agent.cancel_notice.?.line;
+    agent.worker.turn_marks.noteFinal(41);
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    app.alloc = failing.allocator();
+    try std.testing.expectError(error.OutOfMemory, Runtime(TranscriptNoticeApp).finishCancelNotice(&app, agent));
+    app.alloc = std.testing.allocator;
+    try std.testing.expectEqual(line_id, agent.cancel_notice.?.line);
+    try std.testing.expect(app.entryLine(line_id).?.lifecycle_pinned);
+
+    try Runtime(TranscriptNoticeApp).finishCancelNotice(&app, agent);
+    try std.testing.expect(agent.cancel_notice == null);
+    try std.testing.expect(!app.entryLine(line_id).?.lifecycle_pinned);
+    try std.testing.expectEqual(@as(usize, 1), app.count("Cancelled"));
+    try std.testing.expectEqual(@as(usize, 0), app.count(transcript_runtime.TranscriptRuntime.cancelling_label));
+    agent.worker.finishProcessing();
+}
+
+test "a waiting cancel notice whose settle fails stays waiting, and the next tick says Cancelled (D108)" {
+    var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    const agent = app.agent();
+    agent.worker.enableCommitGate();
+    try app.cancelRunningTurn(41);
+    const line_id = agent.cancel_notice.?.line;
+    try app.endTurn(41);
+    try app.cancelRunningTurn(42);
+    try std.testing.expectEqual(@as(usize, 1), agent.closing_cancel_notices.len);
+    agent.worker.turn_marks.noteFinal(41);
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    app.alloc = failing.allocator();
+    try std.testing.expectError(error.OutOfMemory, Runtime(TranscriptNoticeApp).finishCancelNotice(&app, agent));
+    app.alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 1), agent.closing_cancel_notices.len);
+    try std.testing.expect(app.entryLine(line_id).?.lifecycle_pinned);
+
+    try Runtime(TranscriptNoticeApp).finishCancelNotice(&app, agent);
+    try std.testing.expectEqual(@as(usize, 0), agent.closing_cancel_notices.len);
+    try std.testing.expect(!app.entryLine(line_id).?.lifecycle_pinned);
+    try std.testing.expectEqual(@as(usize, 1), app.count("Cancelled"));
+    agent.worker.finishProcessing();
+}
+
+test "a waiting cancel notice whose release fails keeps its line, and the next tick releases it (D108)" {
+    // #6146's deep review: the notice forgot its line before the release,
+    // so a release that failed was never tried again and the pin held every
+    // later line out of scrollback.
+    var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    const agent = app.agent();
+    agent.worker.enableCommitGate();
+    const line_id = try app.waitBelowEndedTurn();
+
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    app.alloc = failing.allocator();
+    try std.testing.expectError(error.OutOfMemory, Runtime(TranscriptNoticeApp).finishCancelNotice(&app, agent));
+    app.alloc = std.testing.allocator;
+    try std.testing.expect(app.entryLine(line_id).?.lifecycle_pinned);
+    try std.testing.expectEqual(line_id, agent.closing_cancel_notices.slice()[0].line);
+
+    try Runtime(TranscriptNoticeApp).finishCancelNotice(&app, agent);
+    try std.testing.expect(!app.entryLine(line_id).?.lifecycle_pinned);
+    try std.testing.expectEqual(@as(u32, 0), agent.closing_cancel_notices.slice()[0].line);
+}
+
+test "a question's cancel says Cancelled on its own pinned line, above a line that came after it (D108)" {
+    // #6146's deep review: only line notices had a test of the in-place
+    // settle above a later line.
+    const alloc = std.testing.allocator;
+    var app: TranscriptNoticeApp = .{ .alloc = alloc };
+    defer app.deinit();
+    const agent = app.agent();
+    agent.worker.enableCommitGate();
+    try std.testing.expect(agent.worker.beginDirectProcessing(41));
+    const cancelling = try question_ui.composeCancelResolution(alloc, "Cancelling\u{2026}");
+    defer alloc.free(cancelling);
+    const line_id = try app.shell.appendPinnedLine(alloc, cancelling, .question_resolution);
+    try takeCancelNoticeOnScreen(&app, agent, .{ .turn = agents.NoticeTurn.of(41).?, .shown_on = .question, .line = line_id });
+    try app.shell.writeTranscript(alloc, &app.metrics, "LATER_LINE\n", true);
+
+    agent.worker.turn_marks.noteFinal(41);
+    try Runtime(TranscriptNoticeApp).finishCancelNotice(&app, agent);
+    try std.testing.expect(agent.cancel_notice == null);
+    const settled = app.entryLine(line_id).?;
+    try std.testing.expect(!settled.lifecycle_pinned);
+    try std.testing.expect(std.mem.find(u8, settled.bytes, "Cancelled") != null);
+    try std.testing.expectEqual(@as(usize, 0), app.count(transcript_runtime.TranscriptRuntime.cancelling_label));
+    try std.testing.expectEqual(@as(usize, 1), app.count("Cancelled"));
+    const transcript = app.shell.notebook.transcript.items;
+    try std.testing.expect(std.mem.find(u8, transcript, "Cancelled").? < std.mem.find(u8, transcript, "LATER_LINE").?);
     agent.worker.finishProcessing();
 }
 

@@ -121,13 +121,31 @@ pub fn monitorStartCommandText(command: []const u8) ?[]const u8 {
     return command;
 }
 
-/// Whether a shell call runs a command, as the shell reads its `action`: a
-/// call with no action is a run, and an action that is not the string "run",
-/// such as JSON null or a number, is refused before anything runs
-/// (src/tools/shell/shell.zig inferAction).
+/// Whether a shell call runs a command, as the shell reads it. An action that
+/// is not the string "run", such as JSON null or a number, is refused before
+/// anything runs. A call with no action is a run only when it names a command
+/// and its `session_id`, `chars`, and `force` ask for nothing: the shell
+/// places such a call by its fields (src/tools/shell/shell.zig inferAction),
+/// and refuses a command beside a session field, which could start a run or
+/// act on the session. Unlike inferAction, this rule does not refuse a field
+/// that no action takes. Borrows from `args`.
 pub fn shellActionIsRun(args: std.json.ObjectMap) bool {
-    const action = args.get("action") orelse return true;
-    return action == .string and std.mem.eql(u8, action.string, "run");
+    if (args.get("action")) |action| return action == .string and std.mem.eql(u8, action.string, "run");
+    if (nullablePlaceholderStringArg(args, "command") == null) return false;
+    for ([_][]const u8{ "session_id", "chars", "force" }) |key| {
+        if (shellFieldAsks(args, key)) return false;
+    }
+    return true;
+}
+
+/// Whether a shell field asks for something, as inferAction reads it: a
+/// field of any type does, unless it is absent, JSON null, a null placeholder
+/// such as "null", or empty (`isEmptyArgumentValue`).
+fn shellFieldAsks(args: std.json.ObjectMap, key: []const u8) bool {
+    const value = args.get(key) orelse return false;
+    if (value == .null) return false;
+    if (value == .string and isNullPlaceholderText(value.string)) return false;
+    return !isEmptyArgumentValue(value);
 }
 
 /// The input a shell `interact` call sends, as the shell reads it: none for
@@ -197,6 +215,19 @@ pub const ArgsDecoder = struct {
         };
     }
 
+    /// Refuses a field outside `fields`, the names the tool's schema
+    /// advertises, so a misspelled or unknown field never runs as if the
+    /// call had left it out. A null asks for nothing and passes.
+    pub fn onlyFields(self: *ArgsDecoder, args: std.json.ObjectMap, comptime fields: []const []const u8) Error!void {
+        const field_list = comptime commaList(fields);
+        var entries = args.iterator();
+        while (entries.next()) |entry| {
+            if (entry.value_ptr.* == .null) continue;
+            if (isOneOf(entry.key_ptr.*, fields)) continue;
+            return self.fail("{s} has no field {f}; its fields are {s}", .{ self.tool, std.json.fmt(entry.key_ptr.*, .{}), field_list });
+        }
+    }
+
     fn stringFailure(self: *ArgsDecoder, key: []const u8) Error {
         return self.fail("{s} field \"{s}\" must be a string", .{ self.tool, key });
     }
@@ -220,6 +251,37 @@ pub const ArgsDecoder = struct {
         };
     }
 };
+
+fn isOneOf(name: []const u8, names: []const []const u8) bool {
+    for (names) |candidate| {
+        if (std.mem.eql(u8, name, candidate)) return true;
+    }
+    return false;
+}
+
+fn commaList(comptime names: []const []const u8) []const u8 {
+    var list: []const u8 = "";
+    for (names, 0..) |name, index| list = list ++ (if (index == 0) "" else ", ") ++ name;
+    return list;
+}
+
+test "onlyFields names the first field a tool does not take, written as JSON text" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var args: ArgsDecoder = .{ .alloc = arena, .scratch = arena, .tool = "probe" };
+    const fields = [_][]const u8{ "path", "count" };
+
+    var parsed = try args.parse("{\"path\":\"a\",\"count\":1,\"skip\":null}");
+    try args.onlyFields(parsed.value.object, &fields);
+
+    parsed = try args.parse("{\"path\":\"a\",\"c\\u001bunt\":1,\"other\":2}");
+    try std.testing.expectError(error.InvalidArguments, args.onlyFields(parsed.value.object, &fields));
+    try std.testing.expectEqualStrings(
+        "probe has no field \"c\\u001bunt\"; its fields are path, count",
+        try args.takeFailure(error.InvalidArguments),
+    );
+}
 
 test "parseToolArgsObject parses object roots" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -324,6 +386,23 @@ test "a shell call runs a command only with no action or the action run" {
         .{ .json = "{\"action\":\"stop\",\"command\":\"ls\"}", .runs = false },
         .{ .json = "{\"action\":null,\"command\":\"ls\"}", .runs = false },
         .{ .json = "{\"action\":7,\"command\":\"ls\"}", .runs = false },
+        .{ .json = "{\"action\":\"null\",\"command\":\"ls\"}", .runs = false },
+        // With no action, the shell places a call by its fields (inferAction):
+        // a command beside a session field could start a run or act on the
+        // session, so the shell refuses it, and nothing names no action.
+        .{ .json = "{\"session_id\":\"shell-1\",\"command\":\"ls\"}", .runs = false },
+        .{ .json = "{\"command\":\"ls\",\"force\":true}", .runs = false },
+        .{ .json = "{\"command\":\"ls\",\"chars\":\"y\"}", .runs = false },
+        // A session field of the wrong type still asks for something, so the shell refuses the call.
+        .{ .json = "{\"command\":\"ls\",\"session_id\":7}", .runs = false },
+        .{ .json = "{\"command\":\"ls\",\"force\":\"true\"}", .runs = false },
+        .{ .json = "{\"command\":\"ls\",\"chars\":5}", .runs = false },
+        .{ .json = "{\"command\":\"ls\",\"session_id\":\"\",\"chars\":\"\",\"force\":false}", .runs = true },
+        .{ .json = "{\"session_id\":\"shell-1\",\"chars\":\"y\\n\"}", .runs = false },
+        .{ .json = "{}", .runs = false },
+        .{ .json = "{\"command\":null}", .runs = false },
+        // Empty or null placeholder session fields ask for nothing.
+        .{ .json = "{\"command\":\"python3\",\"session_id\":null,\"chars\":\"null\",\"force\":false}", .runs = true },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case.json});
         try std.testing.expectEqual(case.runs, shellActionIsRun(try parseToolArgsObject(arena, case.json)));

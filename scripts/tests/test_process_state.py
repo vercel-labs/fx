@@ -20,7 +20,8 @@ def exited_unreaped_child() -> subprocess.Popen:
     deadline = time.monotonic() + 10
     while process_state.process_state(child.pid) != "Z" and time.monotonic() < deadline:
         time.sleep(0.01)
-    assert process_state.process_state(child.pid) == "Z", "the child did not become a zombie"
+    if process_state.process_state(child.pid) != "Z":
+        raise AssertionError("the child did not become a zombie")
     return child
 
 

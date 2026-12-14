@@ -89,6 +89,28 @@ function failedFixtures(fixtures: Fixture[]): string[] {
   return failed;
 }
 
+/**
+ * A stdout write on the line of an acquisition, in the code that `entry`
+ * covers: the first function that its pattern names, or the top level.
+ */
+function acquisitionWriteFixture(entry: AllowRule): Fixture {
+  const pattern = entry.functionName.source.slice(1, -1);
+  const plain = pattern === "<top-level>" || /^[A-Za-z_][A-Za-z0-9_]*$/.test(pattern);
+  const functionName = entry.names?.[0] ?? (plain ? pattern : undefined);
+  if (functionName === undefined) throw new Error(`no fixture for the function pattern ${pattern} of ${entry.path}`);
+  const line = functionName === "<top-level>"
+    ? `const out = std.Io.File.stdout(); const leak = out.writeStreamingAll(std.testing.io, "leak") catch {};`
+    : `pub fn ${functionName}(io: std.Io) void { const out = std.Io.File.stdout(); out.writeStreamingAll(io, "leak") catch {}; }`;
+  return {
+    name: `a stdout write on the line of an acquisition in ${entry.path} ${functionName}`,
+    path: entry.path,
+    accepted: false,
+    functionName,
+    primitives: ["stdio_acquisition_write"],
+    source: [`const std = @import("std");`, line].join("\n"),
+  };
+}
+
 // The .zig files under `root` whose text holds one of `needles`, each with
 // its text. A search of the raw bytes skips the other files before any
 // decoding (FXC-4260); each needle is ASCII, so it finds the same files.
@@ -1416,6 +1438,69 @@ describe("tui: direct-write audit", () => {
     }])).toEqual([]);
   }, FIXTURE_AUDITS_TIMEOUT_MS);
 
+  // A buffered writer takes its file by its last name, as a write does.
+  test("checks a buffered writer of a stdio handle that a path or a handle's own name gives", () => {
+    const fixtures: Fixture[] = [
+      {
+        name: "a buffered writer of a struct's stdout file, read through self",
+        path: "src/core/buffered_writers.zig",
+        accepted: false,
+        functionName: "rogue",
+        primitives: ["buffered_stdio_acquisition"],
+        source: [
+          `const std = @import("std");`,
+          `const Shell = struct {`,
+          `    stdout_file: std.Io.File,`,
+          `    fn rogue(self: *Shell, io: std.Io) void {`,
+          `        var buf: [64]u8 = undefined;`,
+          `        _ = std.Io.File.Writer.initStreaming(self.stdout_file, io, &buf);`,
+          `    }`,
+          `};`,
+        ].join("\n"),
+      },
+      {
+        name: "a buffered writer of a parameter named stdout",
+        path: "src/core/buffered_writers.zig",
+        accepted: false,
+        functionName: "rogue",
+        primitives: ["buffered_stdio_acquisition"],
+        source: [
+          `const std = @import("std");`,
+          `fn rogue(stdout: std.Io.File, io: std.Io) void {`,
+          `    var buf: [64]u8 = undefined;`,
+          `    _ = std.Io.File.Writer.initStreaming(stdout, io, &buf);`,
+          `}`,
+        ].join("\n"),
+      },
+      {
+        name: "a buffered writer of a struct's log file, read through self",
+        path: "src/core/buffered_writers.zig",
+        accepted: true,
+        source: [
+          `const std = @import("std");`,
+          `const Logger = struct {`,
+          `    log_file: std.Io.File,`,
+          `    fn open(self: *Logger, io: std.Io) void {`,
+          `        var buf: [64]u8 = undefined;`,
+          `        _ = std.Io.File.Writer.initStreaming(self.log_file, io, &buf);`,
+          `    }`,
+          `};`,
+        ].join("\n"),
+      },
+    ];
+    expect(failedFixtures(fixtures)).toEqual([]);
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
+
+  // A rule for an acquisition alone allows no write: an acquisition and a
+  // write on one line are one site, `stdio_acquisition_write`. Every such
+  // rule, one whose pattern names `stdio_acquisition` and no write, gets a
+  // fixture, so a rule that also matches the write fails here, a new rule too.
+  test("allows no write on an acquisition's line under a rule for the acquisition alone", () => {
+    const acquisitionOnly = allowlist.filter((entry) => entry.primitive.test("stdio_acquisition") && !entry.primitive.source.includes("write"));
+    expect(acquisitionOnly.length).toBeGreaterThan(0);
+    expect(failedFixtures(acquisitionOnly.map(acquisitionWriteFixture))).toEqual([]);
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
+
   test("reads a switch in a return type as part of the type", () => {
     expect(failedFixtures([{
       name: "stdout in a function whose return type is a switch",
@@ -1468,7 +1553,7 @@ describe("tui: direct-write audit", () => {
     }])).toEqual([]);
   }, FIXTURE_AUDITS_TIMEOUT_MS);
 
-  test("skips a test block in a struct in a parameter type or a return type", () => {
+  test("skips a test block in a struct in a parameter type or a return type, and no code of the function after it", () => {
     const fixtures: Fixture[] = [
       {
         name: "a debug print in a test of a struct that a function returns",
@@ -1500,6 +1585,42 @@ describe("tui: direct-write audit", () => {
           `}`,
         ].join("\n"),
       },
+      {
+        name: "stdout in the body of a function after a test of the struct it returns",
+        path: "src/core/signature_test.zig",
+        accepted: false,
+        functionName: "rogue",
+        primitives: ["stdio_acquisition_write"],
+        source: [
+          `const std = @import("std");`,
+          `fn rogue(io: std.Io) struct {`,
+          `    test "inside return struct" {`,
+          `        std.debug.print("in test\\n", .{});`,
+          `    }`,
+          `} {`,
+          `    std.Io.File.stdout().writeStreamingAll(io, "leak") catch {};`,
+          `    return .{};`,
+          `}`,
+        ].join("\n"),
+      },
+      {
+        name: "stdout in the body of a function after a test of a struct that a parameter's type declares",
+        path: "src/core/signature_test.zig",
+        accepted: false,
+        functionName: "rogue",
+        primitives: ["stdio_acquisition_write"],
+        source: [
+          `const std = @import("std");`,
+          `fn rogue(value: struct {`,
+          `    test "inside parameter struct" {`,
+          `        std.debug.print("in test\\n", .{});`,
+          `    }`,
+          `}, io: std.Io) void {`,
+          `    _ = value;`,
+          `    std.Io.File.stdout().writeStreamingAll(io, "leak") catch {};`,
+          `}`,
+        ].join("\n"),
+      },
     ];
     expect(failedFixtures(fixtures)).toEqual([]);
   }, FIXTURE_AUDITS_TIMEOUT_MS);
@@ -1520,7 +1641,7 @@ describe("tui: direct-write audit", () => {
         rmSync(root, { recursive: true, force: true });
       }
     }
-  });
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
 
   test("skips only code that matches no primitive of its table, so a primitive added there is reported in any file", () => {
     // A copy of the audit with one more primitive, a libc write through an

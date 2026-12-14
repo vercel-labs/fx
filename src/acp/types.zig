@@ -324,6 +324,12 @@ pub fn writeToolCallContentUpdate(w: *std.Io.Writer, tool_call_id: []const u8, c
     try w.writeAll("}}]}");
 }
 
+pub const GoogleLoginMethods = enum {
+    none,
+    key_only,
+    plan_and_key,
+};
+
 pub const AgentCapabilities = struct {
     image_prompts: bool,
     /// Accepts client `mcpServers` on session setup.
@@ -343,12 +349,18 @@ pub const AgentCapabilities = struct {
     /// (`clientCapabilities.auth.terminal`, or `_meta.terminal-auth` in
     /// clients that predate that field).
     terminal_auth: bool = false,
+    /// Explicit Google terminal auth methods offered for local Google sessions
+    /// to clients that support terminal auth.
+    google_login: GoogleLoginMethods = .none,
+    session_usage: bool = false,
 };
 
 /// The sign-in a client runs in a terminal. Its args follow the base
 /// invocation, so a client that appends them runs `fx acp login`, and one
 /// that replaces the args runs `fx login`.
 pub const terminal_auth_method_id = "terminal-login";
+pub const google_plan_auth_method_id = "google";
+pub const google_api_key_auth_method_id = "google-api-key";
 
 pub fn writeInitializeResponse(w: *std.Io.Writer, capabilities: AgentCapabilities) !void {
     const mcp_servers = if (capabilities.mcp_servers) "true" else "false";
@@ -366,13 +378,22 @@ pub fn writeInitializeResponse(w: *std.Io.Writer, capabilities: AgentCapabilitie
     if (capabilities.system_prompt) try w.writeAll(",\"systemPrompt\":{}");
     try w.writeByte('}');
     try w.print(",\"_meta\":{{\"fx\":{{\"steering\":{s}", .{if (capabilities.steering) "true" else "false"});
+    if (capabilities.session_usage) try w.writeAll(",\"sessionUsage\":true");
     if (capabilities.history_pages) try w.writeAll(",\"historyPages\":true");
     try w.writeAll("}}");
     try w.writeAll("},\"agentInfo\":{\"name\":\"fx\",\"title\":\"fx\",\"version\":");
     try writeJsonStr(build_options.app_version, w);
     try w.writeAll("},");
     try w.writeAll("\"authMethods\":");
-    if (capabilities.terminal_auth) {
+    if (capabilities.google_login != .none) {
+        try w.writeByte('[');
+        if (capabilities.google_login == .plan_and_key) try w.writeAll(
+            \\{"type":"terminal","id":"google","name":"Sign in with Google (AI Ultra)","args":["login","google"]},
+        );
+        try w.writeAll(
+            \\{"type":"terminal","id":"google-api-key","name":"Gemini API key","args":["login","google","--api-key"]}]
+        );
+    } else if (capabilities.terminal_auth) {
         try w.writeAll("[{\"id\":\"");
         try w.writeAll(terminal_auth_method_id);
         try w.writeAll("\",\"name\":\"Log in from the terminal\",\"description\":\"Run fx login in a terminal to choose a provider and sign in.\",\"type\":\"terminal\",\"args\":[\"login\"]}]");
@@ -828,6 +849,42 @@ test "writeInitializeResponse offers no auth method to a client that runs no ter
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
     defer parsed.deinit();
     try std.testing.expectEqual(@as(usize, 0), parsed.value.object.get("authMethods").?.array.items.len);
+}
+
+test "writeInitializeResponse offers explicit Google terminal auth methods" {
+    const alloc = std.testing.allocator;
+    {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try writeInitializeResponse(&out.writer, .{
+            .image_prompts = true,
+            .terminal_auth = true,
+            .google_login = .plan_and_key,
+            .session_usage = true,
+        });
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
+        defer parsed.deinit();
+        const methods = parsed.value.object.get("authMethods").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), methods.len);
+        try std.testing.expectEqualStrings(google_plan_auth_method_id, methods[0].object.get("id").?.string);
+        try std.testing.expectEqualStrings(google_api_key_auth_method_id, methods[1].object.get("id").?.string);
+        const fx_meta = parsed.value.object.get("agentCapabilities").?.object.get("_meta").?.object.get("fx").?.object;
+        try std.testing.expect(fx_meta.get("sessionUsage").?.bool);
+    }
+    {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try writeInitializeResponse(&out.writer, .{
+            .image_prompts = true,
+            .terminal_auth = true,
+            .google_login = .key_only,
+        });
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
+        defer parsed.deinit();
+        const methods = parsed.value.object.get("authMethods").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), methods.len);
+        try std.testing.expectEqualStrings(google_api_key_auth_method_id, methods[0].object.get("id").?.string);
+    }
 }
 
 test "writeInitializeResponse withholds MCP transports a host rejects" {

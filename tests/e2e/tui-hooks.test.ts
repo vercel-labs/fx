@@ -144,6 +144,15 @@ async function trust(fixture: Fixture, _hookId: string): Promise<void> {
   expect(result.code).toBe(0);
 }
 
+/// Turns on `experimental.child_cooperation`, which gives each hook the chat
+/// in FX_SESSION_ID, the subagent in FX_AGENT, and the outer chat in FX_PARENT_SESSION_ID.
+function enableChildCooperation(fixture: Fixture): void {
+  const path = join(fixture.home, ".fx", "settings.json");
+  const settings = JSON.parse(readFileSync(path, "utf8"));
+  settings.experimental = { ...settings.experimental, child_cooperation: true };
+  writeFileSync(path, JSON.stringify(settings));
+}
+
 async function launch(fixture: Fixture, responses: FakeGatewayResponse[]): Promise<Shell> {
   return launchGateway(fixture, startFakeGateway(responses, { models: () => catalog }));
 }
@@ -2403,6 +2412,7 @@ test.skipIf(!tmuxAvailable())(
       },
     });
     await trust(fixture, "ids");
+    enableChildCooperation(fixture);
     const typed = "Run a command, then delegate one in the TUI.";
     const run = await launchGateway(
       fixture,

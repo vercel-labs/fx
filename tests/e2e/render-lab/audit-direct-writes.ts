@@ -219,7 +219,7 @@ type Part = {
   blocks: Block[];
   /** The block whose own declarations it holds, or null when its innermost brace is not a block's. */
   block: Block | null;
-  /** In a walk that collects names: the container whose own declarations it holds, or null in a body or a block. */
+  /** In a walk of `collectingNames`: the container whose own declarations it holds, or null in a body or a block. */
   declaresIn: Container | null;
 };
 
@@ -237,6 +237,61 @@ function hasNames(provenance: StdioProvenance): boolean {
 }
 
 /**
+ * The code since the last brace or `;` outside parentheses, so a type's
+ * header can span lines, such as `packed struct(`, `u32` and `) {`, and how
+ * deep its parentheses are.
+ */
+class TypeHeader {
+  text = "";
+  private parens = 0;
+
+  /** Reads `code` from `from` up to `to`. */
+  read(code: string, from: number, to: number): void {
+    let start = from;
+    for (let at = from; at < to; at += 1) {
+      if (code[at] === "(") this.parens += 1;
+      else if (code[at] === ")") this.parens = Math.max(0, this.parens - 1);
+      else if (code[at] === ";" && this.parens === 0) start = at + 1;
+    }
+    this.text = start === from ? this.text + code.slice(from, to) : code.slice(start, to);
+  }
+
+  /** Reads a brace, which ends the header outside parentheses. */
+  brace(brace: string): void {
+    this.text = this.parens === 0 ? "" : this.text + brace;
+  }
+}
+
+/**
+ * What a walk of a file reads containers for. `collectingNames` finds the
+ * stdio names each container declares (`containerStdio`): every container
+ * ends a part, and each part names the container whose declarations it holds.
+ * `scanningSites` finds the sites, with the names that walk found
+ * (`scanFile`): only a container with names ends a part, no part declares,
+ * and a file with no names keeps no braces.
+ */
+type ContainerReading = {
+  tracks: (seeds: Map<string, StdioProvenance>) => boolean;
+  endsPart: (container: Container) => boolean;
+  /** The container whose declarations a part holds, by its innermost open brace, which is undefined at the file's level. */
+  declaresIn: (innermost: Container | Block | null | undefined, file: Container) => Container | null;
+};
+
+const collectingNames: ContainerReading = {
+  tracks: () => true,
+  endsPart: () => true,
+  declaresIn: (innermost, file) => (innermost === undefined ? file : innermost !== null && "key" in innermost ? innermost : null),
+};
+
+const scanningSites: ContainerReading = {
+  tracks: (seeds) => seeds.size > 0,
+  endsPart: (container) => hasNames(container.provenance),
+  declaresIn: () => null,
+};
+
+type Visit = (index: number, code: string, part: Part) => void;
+
+/**
  * Walks the lines of a file column by column, and hands each part of each
  * line's code (`codes`, by `codeText`) to `visit` with what is open over it.
  * Every `fn` starts a frame at its column, and every signature still open
@@ -248,232 +303,297 @@ function hasNames(provenance: StdioProvenance): boolean {
  * any other brace outside a function. A test block in a signature's type is
  * skipped too.
  *
- * A part ends where the innermost function changes, where a container whose
- * names it can see opens or closes, where a block opens or closes or its
- * innermost brace stops or starts being a block's, and, in a walk that
- * `collect`s names, where the container it declares in changes. `seeds` holds
- * the names each container declares, by its key. A part with no text and a
- * part of test code are not visited, and a visit must not keep its part.
+ * A part ends where the innermost function changes, where a container that
+ * `reading` says ends a part opens or closes, where a block opens or closes
+ * or its innermost brace stops or starts being a block's, and where the
+ * container it declares in changes. `seeds` holds the names each container
+ * declares, by its key. A part with no text and a part of test code are not
+ * visited, and a visit must not keep its part.
  */
 function walkLines(
   lines: string[],
   codes: string[],
   seeds: Map<string, StdioProvenance>,
-  collect: boolean,
-  visit: (index: number, code: string, part: Part) => void,
+  reading: ContainerReading,
+  visit: Visit,
 ): void {
-  const tracking = collect || seeds.size > 0;
-  const container = (key: string): Container => ({ key, provenance: seeds.get(key) ?? emptyProvenance() });
-  const file = container("file");
-  let depth = 0;
+  const walker = new LineWalker(seeds, reading, visit);
+  for (let index = 0; index < lines.length; index += 1) walker.walkLine(index, lines[index]!, codes[index]!);
+}
+
+/** What is open at a column of a file, and the parts of the line being walked (`walkLines`). */
+class LineWalker {
+  private readonly seeds: Map<string, StdioProvenance>;
+  private readonly reading: ContainerReading;
+  private readonly visit: Visit;
+  /** Whether the walk keeps the braces, the containers, the blocks and the type header. */
+  private readonly tracking: boolean;
+  private readonly file: Container;
+  private depth = 0;
   /**
    * For each open brace, the container or block it opens, or null for a
    * function's brace or a test's; kept only when `tracking`.
    */
-  const braces: Array<Container | Block | null> = [];
+  private readonly braces: Array<Container | Block | null> = [];
   // `frames`, `containers` and `blocks` get a new array at each change, so a part keeps its own.
-  let containers: Container[] = [file];
-  let blocks: Block[] = [];
-  let frames: Frame[] = [];
+  private containers: Container[];
+  private blocks: Block[] = [];
+  private frames: Frame[] = [];
   /** Whether a frame's signature is still open. */
-  let reading = false;
-  /** Whether the innermost frame is a test block, whose code the audit skips. */
-  const inTest = (): boolean => frames.at(-1)?.test === true;
-  const declaresIn = (): Container | null => {
-    if (!collect) return null;
-    if (braces.length === 0) return file;
-    const open = braces.at(-1);
-    return open && "key" in open ? open : null;
-  };
-  const blockIn = (): Block | null => {
-    const open = braces.at(-1);
-    return open && !("key" in open) ? open : null;
-  };
+  private signatureOpen = false;
+  private readonly header = new TypeHeader();
+  /** Where in the line being walked the header reads on from. */
+  private headerFrom = 0;
   /** A line's parts once one changes, and the part being read. */
-  let parts: Part[] | null = null;
-  let current: Part = { from: 0, stack: frames, containers, blocks, block: null, declaresIn: null };
-  const mark = (from: number): void => {
-    const declares = declaresIn();
-    const block = blockIn();
+  private parts: Part[] | null = null;
+  private current: Part;
+  /** The one part of a line that changes nothing open. */
+  private readonly whole: Part;
+
+  constructor(seeds: Map<string, StdioProvenance>, reading: ContainerReading, visit: Visit) {
+    this.seeds = seeds;
+    this.reading = reading;
+    this.visit = visit;
+    this.tracking = reading.tracks(seeds);
+    this.file = this.container("file");
+    this.containers = [this.file];
+    this.current = { from: 0, stack: this.frames, containers: this.containers, blocks: this.blocks, block: null, declaresIn: null };
+    this.whole = { from: 0, stack: this.frames, containers: this.containers, blocks: this.blocks, block: null, declaresIn: null };
+  }
+
+  /** Walks the line at `index`, whose code is `code`, and visits its parts. */
+  walkLine(index: number, line: string, code: string): void {
+    if (this.countTestBraces(code)) return;
+    // A line with no `fn`, no brace, and no signature open changes nothing
+    // open, so it is one part.
+    const starts = code.includes("fn") ? [...code.matchAll(functionStarts)] : [];
+    if (!this.signatureOpen && starts.length === 0 && !code.includes("{") && !code.includes("}")) {
+      this.visitWhole(index, code);
+      return;
+    }
+    this.stepColumns(index, line, code, starts);
+    this.endLine(code);
+    this.visitParts(index, code);
+  }
+
+  /**
+   * Test code is not visited, and only a closing brace can end a test block,
+   * so a line in one with no closing brace only counts its braces. A
+   * signature still open reads every brace of a test in its types.
+   */
+  private countTestBraces(code: string): boolean {
+    if (this.signatureOpen || !this.inTest() || code.includes("}")) return false;
+    for (let column = code.indexOf("{"); column >= 0; column = code.indexOf("{", column + 1)) {
+      this.depth += 1;
+      if (this.tracking) this.braces.push(null);
+    }
+    return true;
+  }
+
+  private visitWhole(index: number, code: string): void {
+    if (!/\S/.test(code)) return;
+    if (this.tracking) this.header.read(`${code} `, 0, code.length + 1);
+    const whole = this.whole;
+    whole.stack = this.frames;
+    whole.containers = this.containers;
+    whole.blocks = this.blocks;
+    whole.block = this.blockIn();
+    whole.declaresIn = this.declaresIn();
+    this.visit(index, code, whole);
+  }
+
+  private stepColumns(index: number, line: string, code: string, starts: RegExpMatchArray[]): void {
+    const testBraces = code.includes("test")
+      ? [...code.matchAll(testStarts)].map((match) => (match.index ?? 0) + match[0].length - 1)
+      : [];
+    this.parts = null;
+    this.current = {
+      from: 0,
+      stack: this.frames,
+      containers: this.containers,
+      blocks: this.blocks,
+      block: this.blockIn(),
+      declaresIn: this.declaresIn(),
+    };
+    this.headerFrom = 0;
+    let nextStart = 0;
+    let nextTest = 0;
+    for (let column = 0; column < code.length; column += 1) {
+      if (nextStart < starts.length && column === starts[nextStart]!.index) {
+        this.openFunction(starts[nextStart]!, line, column);
+        nextStart += 1;
+      }
+      if (nextTest < testBraces.length && column === testBraces[nextTest]) {
+        nextTest += 1;
+        this.openTest(code, column);
+      }
+      const opensBody = this.signatureOpen && this.readSignatures(code[column]!, column);
+      const character = code.charCodeAt(column);
+      if (character === openBrace) this.openBrace(index, code, column, opensBody);
+      else if (character === closeBrace) this.closeBrace(code, column);
+    }
+  }
+
+  /** Starts a frame for the `fn` at `column`, but none in a test block. */
+  private openFunction(start: RegExpMatchArray, line: string, column: number): void {
+    if (this.inTest()) return;
+    // Only a type in a signature can hold a function, so a signature left
+    // open outside one was misread, and the new function replaces it.
+    const signature = this.frames.at(-1)?.signature;
+    if (signature && signature.parens === 0 && signature.typeBraces === 0) this.frames = this.frames.slice(0, -1);
+    this.frames = [...this.frames, {
+      name: declaredName(start, line),
+      signature: { parens: 0, paramsClosed: false, typeBraces: 0, afterParams: "" },
+      depth: 0,
+      provenance: emptyProvenance(),
+      test: false,
+    }];
+    this.signatureOpen = true;
+    this.mark(column);
+  }
+
+  /** Opens a test block at its brace, at `column`, but none in another one. */
+  private openTest(code: string, column: number): void {
+    if (this.inTest()) return;
+    // A test's code is no part of a type's header, so the header reads up to
+    // the test's brace, then on after the brace that closes it.
+    if (this.tracking) {
+      this.header.read(code, this.headerFrom, column);
+      this.headerFrom = column;
+    }
+    this.frames = [...this.frames, { name: "<test>", signature: null, depth: this.depth, provenance: emptyProvenance(), test: true }];
+    this.mark(column);
+  }
+
+  /** Reads `character` as more of each open signature; true when it opens a body. */
+  private readSignatures(character: string, column: number): boolean {
+    let opensBody = false;
+    const reader = this.frames;
+    for (let at = 0; at < reader.length; at += 1) {
+      const frame = reader[at]!;
+      if (frame.signature === null) continue;
+      const read = readSignatureCharacter(frame.signature, character);
+      if (read === "body") {
+        frame.signature = null;
+        frame.depth = this.depth;
+        opensBody = true;
+      } else if (read === "prototype") {
+        this.frames = this.frames.filter((other) => other !== frame);
+      }
+    }
+    this.signatureOpen = this.frames.some((frame) => frame.signature !== null);
+    if (this.frames !== reader) this.mark(column + 1);
+    return opensBody;
+  }
+
+  /** A brace opens what `opening` reads, and nothing in a test block, whose code is not visited. */
+  private openBrace(index: number, code: string, column: number, opensBody: boolean): void {
+    this.depth += 1;
+    if (!this.tracking) return;
+    const opened = this.inTest() ? null : this.opening(index, code, column, opensBody);
+    this.headerFrom = column + 1;
+    this.braces.push(opened);
+    if (opened && "key" in opened) {
+      // A container with no names changes nothing that a part can see.
+      if (this.reading.endsPart(opened)) this.containers = [...this.containers, opened];
+    } else if (opened) {
+      this.blocks = [...this.blocks, opened];
+    }
+    this.mark(column + 1);
+  }
+
+  /** What the brace at `column` opens: a container after a type's header, a block outside a function, or nothing. */
+  private opening(index: number, code: string, column: number, opensBody: boolean): Container | Block | null {
+    this.header.read(code, this.headerFrom, column);
+    let opened: Container | Block | null = null;
+    if (!opensBody && opensType(this.header.text)) opened = this.container(`${index}:${column}`);
+    else if (this.frames.length === 0) opened = { provenance: emptyProvenance() };
+    this.header.brace("{");
+    return opened;
+  }
+
+  /** A brace closes the innermost open brace, and the body or the test block it ends. */
+  private closeBrace(code: string, column: number): void {
+    this.depth -= 1;
+    if (this.tracking) {
+      if (!this.inTest()) {
+        this.header.read(code, this.headerFrom, column);
+        this.header.brace("}");
+      }
+      this.headerFrom = column + 1;
+      const closed = this.braces.pop();
+      if (closed && this.containers.at(-1) === closed) this.containers = this.containers.slice(0, -1);
+      else if (closed && this.blocks.at(-1) === closed) this.blocks = this.blocks.slice(0, -1);
+    }
+    const depth = this.depth;
+    if (closesBody(this.frames, depth)) {
+      this.frames = this.frames.filter((frame) => frame.signature !== null || depth > frame.depth);
+    }
+    this.mark(column + 1);
+  }
+
+  /** After a line's last column, the header reads the line's end. */
+  private endLine(code: string): void {
+    if (this.tracking && !this.inTest()) this.header.read(`${code} `, this.headerFrom, code.length + 1);
+    if (!this.signatureOpen) return;
+    for (let at = 0; at < this.frames.length; at += 1) {
+      const signature = this.frames[at]!.signature;
+      // A line break parts two words as a space does, such as `packed` at the
+      // end of a line and `struct` at the start of the next.
+      if (signature?.paramsClosed) signature.afterParams += " ";
+    }
+  }
+
+  /** Visits each part of the line that has text and is not test code. */
+  private visitParts(index: number, code: string): void {
+    const lineParts: Part[] = this.parts ?? [this.current];
+    for (let at = 0; at < lineParts.length; at += 1) {
+      const part = lineParts[at]!;
+      const text = code.slice(part.from, lineParts[at + 1]?.from ?? code.length);
+      if (part.stack.at(-1)?.test !== true && /\S/.test(text)) this.visit(index, text, part);
+    }
+  }
+
+  private container(key: string): Container {
+    return { key, provenance: this.seeds.get(key) ?? emptyProvenance() };
+  }
+
+  /** Whether the innermost frame is a test block, whose code the audit skips. */
+  private inTest(): boolean {
+    return this.frames.at(-1)?.test === true;
+  }
+
+  private declaresIn(): Container | null {
+    return this.reading.declaresIn(this.braces.at(-1), this.file);
+  }
+
+  private blockIn(): Block | null {
+    const open = this.braces.at(-1);
+    return open && !("key" in open) ? open : null;
+  }
+
+  /** Ends the part being read at `from` when what is open over it changed. */
+  private mark(from: number): void {
+    const declares = this.declaresIn();
+    const block = this.blockIn();
+    const current = this.current;
     if (
-      current.stack.at(-1) === frames.at(-1) && current.containers === containers && current.blocks === blocks &&
-      current.block === block && current.declaresIn === declares
+      current.stack.at(-1) === this.frames.at(-1) && current.containers === this.containers &&
+      current.blocks === this.blocks && current.block === block && current.declaresIn === declares
     ) {
       return;
     }
     if (current.from === from) {
-      current.stack = frames;
-      current.containers = containers;
-      current.blocks = blocks;
+      current.stack = this.frames;
+      current.containers = this.containers;
+      current.blocks = this.blocks;
       current.block = block;
       current.declaresIn = declares;
       return;
     }
-    parts ??= [current];
-    current = { from, stack: frames, containers, blocks, block, declaresIn: declares };
-    parts.push(current);
-  };
-  const whole: Part = { from: 0, stack: frames, containers, blocks, block: null, declaresIn: null };
-  // When `tracking`: the code since the last brace or `;` outside parentheses,
-  // so a type's header can span lines, such as `packed struct(`, `u32` and
-  // `) {`, and how deep its parentheses are.
-  let header = "";
-  let headerParens = 0;
-  const readHeader = (code: string, from: number, to: number): void => {
-    let start = from;
-    for (let at = from; at < to; at += 1) {
-      if (code[at] === "(") headerParens += 1;
-      else if (code[at] === ")") headerParens = Math.max(0, headerParens - 1);
-      else if (code[at] === ";" && headerParens === 0) start = at + 1;
-    }
-    header = start === from ? header + code.slice(from, to) : code.slice(start, to);
-  };
-  const braceInHeader = (brace: string): void => {
-    header = headerParens === 0 ? "" : header + brace;
-  };
-
-  for (let index = 0; index < lines.length; index += 1) {
-    const line = lines[index]!;
-    const code = codes[index]!;
-    // Test code is not visited, and only a closing brace can end a test
-    // block, so a line in one with no closing brace only counts its braces.
-    // A signature still open reads every brace of a test in its types.
-    if (!reading && frames.at(-1)?.test === true && !code.includes("}")) {
-      for (let column = code.indexOf("{"); column >= 0; column = code.indexOf("{", column + 1)) {
-        depth += 1;
-        if (tracking) braces.push(null);
-      }
-      continue;
-    }
-    // A line with no `fn`, no brace, and no signature open changes nothing
-    // open, so it is one part.
-    const starts = code.includes("fn") ? [...code.matchAll(functionStarts)] : [];
-    if (!reading && starts.length === 0 && !code.includes("{") && !code.includes("}")) {
-      if (!/\S/.test(code)) continue;
-      if (tracking) readHeader(`${code} `, 0, code.length + 1);
-      whole.stack = frames;
-      whole.containers = containers;
-      whole.blocks = blocks;
-      whole.block = blockIn();
-      whole.declaresIn = declaresIn();
-      visit(index, code, whole);
-      continue;
-    }
-    const testBraces = code.includes("test")
-      ? [...code.matchAll(testStarts)].map((match) => (match.index ?? 0) + match[0].length - 1)
-      : [];
-    parts = null;
-    current = { from: 0, stack: frames, containers, blocks, block: blockIn(), declaresIn: declaresIn() };
-    let nextStart = 0;
-    let nextTest = 0;
-    let headerFrom = 0;
-    for (let column = 0; column < code.length; column += 1) {
-      if (nextStart < starts.length && column === starts[nextStart]!.index) {
-        const start = starts[nextStart]!;
-        nextStart += 1;
-        if (frames.at(-1)?.test !== true) {
-          // Only a type in a signature can hold a function, so a signature
-          // left open outside one was misread, and the new function replaces it.
-          const signature = frames.at(-1)?.signature;
-          if (signature && signature.parens === 0 && signature.typeBraces === 0) frames = frames.slice(0, -1);
-          frames = [...frames, {
-            name: declaredName(start, line),
-            signature: { parens: 0, paramsClosed: false, typeBraces: 0, afterParams: "" },
-            depth: 0,
-            provenance: emptyProvenance(),
-            test: false,
-          }];
-          reading = true;
-          mark(column);
-        }
-      }
-      if (nextTest < testBraces.length && column === testBraces[nextTest]) {
-        nextTest += 1;
-        if (frames.at(-1)?.test !== true) {
-          // A test's code is no part of a type's header, so the header reads
-          // up to the test's brace, then on after the brace that closes it.
-          if (tracking) {
-            readHeader(code, headerFrom, column);
-            headerFrom = column;
-          }
-          frames = [...frames, { name: "<test>", signature: null, depth, provenance: emptyProvenance(), test: true }];
-          mark(column);
-        }
-      }
-      const character = code.charCodeAt(column);
-      let opensBody = false;
-      if (reading) {
-        const reader = frames;
-        for (let at = 0; at < reader.length; at += 1) {
-          const frame = reader[at]!;
-          if (frame.signature === null) continue;
-          const read = readSignatureCharacter(frame.signature, code[column]!);
-          if (read === "body") {
-            frame.signature = null;
-            frame.depth = depth;
-            opensBody = true;
-          } else if (read === "prototype") {
-            frames = frames.filter((other) => other !== frame);
-          }
-        }
-        reading = frames.some((frame) => frame.signature !== null);
-        if (frames !== reader) mark(column + 1);
-      }
-      if (character === openBrace) {
-        depth += 1;
-        if (tracking) {
-          // A test's braces open nothing that a part can see: its code is not visited.
-          let opened: Container | Block | null = null;
-          if (!inTest()) {
-            readHeader(code, headerFrom, column);
-            if (!opensBody && opensType(header)) opened = container(`${index}:${column}`);
-            else if (frames.length === 0) opened = { provenance: emptyProvenance() };
-            braceInHeader("{");
-          }
-          headerFrom = column + 1;
-          braces.push(opened);
-          if (opened && "key" in opened) {
-            // A container with no names changes nothing that a part can see.
-            if (collect || hasNames(opened.provenance)) containers = [...containers, opened];
-          } else if (opened) {
-            blocks = [...blocks, opened];
-          }
-          mark(column + 1);
-        }
-      } else if (character === closeBrace) {
-        depth -= 1;
-        if (tracking) {
-          if (!inTest()) {
-            readHeader(code, headerFrom, column);
-            braceInHeader("}");
-          }
-          headerFrom = column + 1;
-          const closed = braces.pop();
-          if (closed && containers.at(-1) === closed) containers = containers.slice(0, -1);
-          else if (closed && blocks.at(-1) === closed) blocks = blocks.slice(0, -1);
-        }
-        if (closesBody(frames, depth)) {
-          frames = frames.filter((frame) => frame.signature !== null || depth > frame.depth);
-        }
-        mark(column + 1);
-      }
-    }
-    if (tracking && !inTest()) readHeader(`${code} `, headerFrom, code.length + 1);
-    if (reading) {
-      for (let at = 0; at < frames.length; at += 1) {
-        const signature = frames[at]!.signature;
-        // A line break parts two words as a space does, such as `packed` at
-        // the end of a line and `struct` at the start of the next.
-        if (signature?.paramsClosed) signature.afterParams += " ";
-      }
-    }
-
-    const lineParts: Part[] = parts ?? [current];
-    for (let at = 0; at < lineParts.length; at += 1) {
-      const part = lineParts[at]!;
-      const text = code.slice(part.from, lineParts[at + 1]?.from ?? code.length);
-      if (part.stack.at(-1)?.test !== true && /\S/.test(text)) visit(index, text, part);
-    }
+    this.parts ??= [current];
+    this.current = { from, stack: this.frames, containers: this.containers, blocks: this.blocks, block, declaresIn: declares };
+    this.parts.push(this.current);
   }
 }
 
@@ -570,7 +690,7 @@ const primitiveText = {
   fdWrite: /\bwriteFdAll\(/,
   debugPrint: /std\.debug\.print\(/,
   bufferedWrite: /\bflush_writer\(/,
-  bufferedAcquisition: /\.initStreaming\(\s*([A-Za-z_][A-Za-z0-9_]*)/,
+  bufferedAcquisition: /\.initStreaming\(\s*([A-Za-z_][A-Za-z0-9_.?]*)/,
   writerDelegation: /\.(?:stdout|stderr)\s*=\s*&[A-Za-z_][A-Za-z0-9_.]*\.interface/,
 };
 
@@ -586,6 +706,16 @@ for (const [name, pattern] of Object.entries(primitiveText)) {
 const anyPrimitiveText = new RegExp(Object.values(primitiveText).map((pattern) => pattern.source).join("|"));
 const streamingWrites = new RegExp(String.raw`([A-Za-z_][A-Za-z0-9_.?]*)${primitiveText.streamingWrite.source}`, "g");
 const bufferedAcquisitions = new RegExp(primitiveText.bufferedAcquisition.source, "g");
+
+/**
+ * Whether `path`, a name or a path such as `self.stdout_file` that a write or
+ * a buffered writer takes, is a stdio handle: by its last name, a handle
+ * the part can see or a name that only a stdio handle has.
+ */
+function namesStdioHandle(path: string, visible: VisibleStdio): boolean {
+  const name = path.split(".").at(-1);
+  return name !== undefined && (visible.isHandle(name) || /^(?:stdout|stderr|stdout_file|stderr_file)$/.test(name));
+}
 
 /**
  * The direct-write primitives in `code`, a part of a line: each kind once,
@@ -606,10 +736,7 @@ function detectPrimitives(
     primitives.push(streamingWrite ? "stdio_acquisition_write" : "stdio_acquisition");
   } else if (streamingWrite) {
     for (const write of code.matchAll(streamingWrites)) {
-      const name = write[1]!.split(".").at(-1);
-      if (name && (visible.isHandle(name) || /^(?:stdout|stderr|stdout_file|stderr_file)$/.test(name))) {
-        primitives.push("stdio_write");
-      }
+      if (namesStdioHandle(write[1]!, visible)) primitives.push("stdio_write");
     }
   }
 
@@ -624,7 +751,7 @@ function detectPrimitives(
 
   // An ordinary file's buffered writer can come first on the line.
   const buffered = [...code.matchAll(bufferedAcquisitions)];
-  if (buffered.some((call) => visible.isHandle(call[1]!))) primitives.push("buffered_stdio_acquisition");
+  if (buffered.some((call) => namesStdioHandle(call[1]!, visible))) primitives.push("buffered_stdio_acquisition");
   if (primitiveText.writerDelegation.test(code)) primitives.push("writer_delegation");
   return primitives;
 }
@@ -695,7 +822,7 @@ function containerStdio(lines: string[], codes: string[]): Map<string, StdioProv
   let seeds = new Map<string, StdioProvenance>();
   for (;;) {
     const found = new Map<string, StdioProvenance>();
-    walkLines(lines, codes, seeds, true, (_index, code, part) => {
+    walkLines(lines, codes, seeds, collectingNames, (_index, code, part) => {
       const scope = readPart(code, part);
       if (part.declaresIn === null) return;
       const key = part.declaresIn.key;
@@ -718,7 +845,7 @@ function scanFile(root: string, path: string): Site[] {
   const named = codes.some((code) => primitiveText.stdioAcquisition.test(code));
   const seeds = named ? containerStdio(lines, codes) : new Map();
   const sites: Site[] = [];
-  walkLines(lines, codes, seeds, false, (index, code, part) => {
+  walkLines(lines, codes, seeds, scanningSites, (index, code, part) => {
     // With no stdio name in the file, only a primitive's text makes a site.
     if (!named && !anyPrimitiveText.test(code)) return;
     const scope = readPart(code, part);
