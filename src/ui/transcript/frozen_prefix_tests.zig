@@ -730,6 +730,54 @@ test "output into the running command renders its own block, not the finished on
     _ = try expectSameAsFull(alloc, &runtime);
 }
 
+test "output into the running command keeps every action and refreshes only its rows" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    const prompt = try alloc.dupe(u8, "Run the jobs");
+    defer alloc.free(prompt);
+    _ = try runtime.writeUserPromptCard(alloc, &metrics, .{ .text = prompt }, false, &.{});
+    var name: [16]u8 = undefined;
+    for (0..20) |index| try commandRun(alloc, &runtime, &metrics, try std.mem.print(&name, "call-{d}", .{index}), "one\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+    const running = types.ToolLifecycleId{ .turn_id = 1, .call_id = "running" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = running,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+    } });
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, running, .stdout, "one\ntwo\nthree\n", true);
+    try prepare(alloc, &runtime);
+
+    // New lines, a line written in two chunks, and a line the next replaces.
+    // `expectSameAsFull` projects in full itself, so only each frame counts.
+    var built: usize = 0;
+    var refreshed: usize = 0;
+    for ([_][]const u8{ "four\nfive\n", "si", "x\n", "seven\rSEVEN\n" }) |chunk| {
+        try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, running, .stdout, chunk, true);
+        const builds = Builds.start();
+        const refreshes = source_preparation.override_refreshes_for_test;
+        try prepare(alloc, &runtime);
+        built += builds.count();
+        refreshed += source_preparation.override_refreshes_for_test - refreshes;
+        _ = try expectSameAsFull(alloc, &runtime);
+    }
+    try std.testing.expectEqual(@as(usize, 0), built);
+    try std.testing.expectEqual(@as(usize, 4), refreshed);
+
+    // The command's end changes its row's status, so the step projects again.
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = running,
+        .outcome = .{ .kind = .completed, .summary = "Ran make" },
+    } });
+    const builds = Builds.start();
+    try prepare(alloc, &runtime);
+    try std.testing.expect(builds.count() > 0);
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
 test "an entry after a first turn's hidden command row keeps the row's kept override" {
     const alloc = std.testing.allocator;
     var runtime = testRuntime();

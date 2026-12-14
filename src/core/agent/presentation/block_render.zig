@@ -20,24 +20,16 @@ pub fn writeHeading(
     link_id: *u32,
     mode: inline_render.Mode,
 ) !void {
-    switch (level) {
-        1 => {
-            try out.appendSlice(alloc, ansi.bold_open);
-            try out.appendSlice(alloc, ansi.underline_open);
-        },
-        2 => try out.appendSlice(alloc, ansi.bold_open),
-        3 => try out.appendSlice(alloc, ansi.underline_open),
-        4 => {
-            try out.appendSlice(alloc, ansi.bold_open);
-            try out.appendSlice(alloc, ansi.dim_open);
-        },
-        5 => {
-            try out.appendSlice(alloc, ansi.dim_open);
-            try out.appendSlice(alloc, ansi.underline_open);
-        },
-        6 => try out.appendSlice(alloc, ansi.dim_open),
+    const level_open: []const u8 = switch (level) {
+        1 => ansi.bold_open ++ ansi.underline_open,
+        2 => ansi.bold_open,
+        3 => ansi.underline_open,
+        4 => ansi.bold_open ++ ansi.dim_open,
+        5 => ansi.dim_open ++ ansi.underline_open,
+        6 => ansi.dim_open,
         else => unreachable,
-    }
+    };
+    try out.appendSlice(alloc, level_open);
     // A theme's heading color goes on top of the level's attributes.
     const heading_open = shared_theme.current().heading_open;
     if (heading_open.len != 0) try out.appendSlice(alloc, heading_open);
@@ -45,7 +37,7 @@ pub fn writeHeading(
         alloc,
         content,
         out,
-        level == 1 or level == 3 or level == 5,
+        level_open,
         heading_open,
         footnotes,
         link_id,
@@ -98,7 +90,7 @@ fn writeQuotedBlockContent(
         return;
     }
     if (try writeListLine(alloc, content, line_has_lf, .as_written, out, footnotes, link_id, mode)) return;
-    try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(content, line_has_lf), out, false, footnotes, link_id, mode);
+    try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(content, line_has_lf), out, footnotes, link_id, mode);
 }
 
 /// How `writeListLine` draws ordered list numbers.
@@ -125,11 +117,11 @@ pub fn writeListLine(
         try out.appendSlice(alloc, parsed.indent);
         if (bp.parseTaskListItem(parsed.content)) |task| {
             try writeTaskListMarker(alloc, out, task);
-            try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(task.content, line_has_lf), out, false, footnotes, link_id, mode);
+            try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(task.content, line_has_lf), out, footnotes, link_id, mode);
             return true;
         }
         try ansi.writeMarked(alloc, out, shared_theme.current().list_marker_open, ansi.bullet_marker, .dim);
-        try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(parsed.content, line_has_lf), out, false, footnotes, link_id, mode);
+        try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(parsed.content, line_has_lf), out, footnotes, link_id, mode);
         return true;
     }
     if (bp.parseOrderedList(line)) |parsed| {
@@ -139,10 +131,10 @@ pub fn writeListLine(
         try out.append(alloc, ' ');
         if (bp.parseTaskListItem(parsed.content)) |task| {
             try writeTaskListMarker(alloc, out, task);
-            try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(task.content, line_has_lf), out, false, footnotes, link_id, mode);
+            try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(task.content, line_has_lf), out, footnotes, link_id, mode);
             return true;
         }
-        try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(parsed.content, line_has_lf), out, false, footnotes, link_id, mode);
+        try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(parsed.content, line_has_lf), out, footnotes, link_id, mode);
         return true;
     }
     return false;
@@ -168,7 +160,7 @@ pub fn writeDefinitionLine(
     mode: inline_render.Mode,
 ) !void {
     try ansi.writeDim(alloc, out, "  ");
-    try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(body, line_has_lf), out, false, footnotes, link_id, mode);
+    try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(body, line_has_lf), out, footnotes, link_id, mode);
     try out.append(alloc, '\n');
 }
 
@@ -257,16 +249,11 @@ fn writeTableCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8, i
     try writeTableHeaderCell(alloc, out, shown.items);
 }
 
+/// Writes a header cell in bold. The cell draws the bold again after each
+/// span whose close ends it (`inline_render.writeTableCellInline`).
 pub fn writeTableHeaderCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8) !void {
     try out.appendSlice(alloc, ansi.bold_open);
-    var remaining = cell;
-    while (std.mem.find(u8, remaining, ansi.bold_close)) |close_index| {
-        try out.appendSlice(alloc, remaining[0..close_index]);
-        try out.appendSlice(alloc, ansi.bold_close);
-        try out.appendSlice(alloc, ansi.bold_open);
-        remaining = remaining[close_index + ansi.bold_close.len ..];
-    }
-    try out.appendSlice(alloc, remaining);
+    try out.appendSlice(alloc, cell);
     try out.appendSlice(alloc, ansi.bold_close);
 }
 
@@ -411,7 +398,7 @@ pub fn parseTablePayloadWithFootnotes(
         for (raw.items) |raw_cell| {
             var rendered: std.ArrayList(u8) = .empty;
             errdefer rendered.deinit(alloc);
-            try inline_render.writeTableCellInline(alloc, raw_cell, &rendered, footnotes, link_id, rowMode(open, line_idx));
+            try inline_render.writeTableCellInline(alloc, raw_cell, &rendered, line_idx == 0, footnotes, link_id, rowMode(open, line_idx));
             rendered_cells.appendAssumeCapacity(try rendered.toOwnedSlice(alloc));
         }
 
@@ -464,7 +451,7 @@ pub fn writeFootnoteBody(
             try ansi.writeDim(alloc, out, marker[0..marker_bytes.len]);
         }
         const line_mode = if (end == body.len) last_line_mode else .committed;
-        try inline_render.writeInline(alloc, body[start..end], out, false, sink, link_id, line_mode);
+        try inline_render.writeInline(alloc, body[start..end], out, sink, link_id, line_mode);
         if (end == body.len) break;
         is_first = false;
         start = end + 1;
@@ -507,7 +494,7 @@ test "markdown structure takes the theme's heading, list, quote, and rule colors
     // Text after a code span or a link inside the heading keeps its color.
     out.clearRetainingCapacity();
     try writeHeading(alloc, 2, "Use `foo` then [docs](https://x.dev) end", &out, null, &link_id, .committed);
-    try std.testing.expect(std.mem.find(u8, out.items, "\x1b[39m\x1b[38;5;1m then ") != null);
+    try std.testing.expect(std.mem.find(u8, out.items, "\x1b[39m\x1b[1m\x1b[38;5;1m then ") != null);
     try std.testing.expect(std.mem.find(u8, out.items, "\x1b[38;5;1m end") != null);
 
     out.clearRetainingCapacity();
@@ -628,7 +615,7 @@ test "a link with a code span or emphasis in its label closes each span it opens
         shared_theme.activate(case.from);
         var drawn: std.ArrayList(u8) = .empty;
         var link_id: u32 = 1;
-        try inline_render.writeInline(alloc, case.text, &drawn, false, null, &link_id, .committed);
+        try inline_render.writeInline(alloc, case.text, &drawn, null, &link_id, .committed);
         var buf: [theme_retint.max_tokens]theme_retint.Token = undefined;
         var retint: theme_retint.Retint = .{};
         var retinted: std.Io.Writer.Allocating = .init(alloc);
@@ -734,18 +721,251 @@ test "a style a heading or an image description hides draws no link style or hea
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, image, geist.link_style));
 }
 
-/// The style of the first cell of `word` on the first row `rendered` draws. Test helper.
+/// Themes whose link style or heading color sets bold, italic, or a
+/// background, so a close inside a link or a heading can end them. Test helper.
+const StyledThemes = struct {
+    geist: shared_theme.Theme,
+    boldlink: shared_theme.Theme,
+    italiclink: shared_theme.Theme,
+    bglink: shared_theme.Theme,
+    italichead: shared_theme.Theme,
+    plainhead: shared_theme.Theme,
+    /// No heading color, as the builtins, so a heading draws no base.
+    nohead: shared_theme.Theme,
+    nohead_boldlink: shared_theme.Theme,
+
+    fn init(alloc: Allocator) !StyledThemes {
+        const geist = try shared_theme.parse(alloc, shared_theme.namedTheme("geist").?.bytes(false), .{ .truecolor = false });
+        var themes: StyledThemes = .{
+            .geist = geist,
+            .boldlink = geist,
+            .italiclink = geist,
+            .bglink = geist,
+            .italichead = geist,
+            .plainhead = geist,
+            .nohead = geist,
+            .nohead_boldlink = geist,
+        };
+        themes.boldlink.name = "boldlink";
+        themes.boldlink.link_style = try std.mem.concat(alloc, u8, &.{ "\x1b[1;", geist.link_style[2..] });
+        themes.italiclink.name = "italiclink";
+        themes.italiclink.link_style = try std.mem.concat(alloc, u8, &.{ "\x1b[3;", geist.link_style[2..] });
+        themes.bglink.name = "bglink";
+        themes.bglink.link_style = try std.mem.concat(alloc, u8, &.{ "\x1b[48;5;236;", geist.link_style[2..] });
+        themes.italichead.name = "italichead";
+        themes.italichead.heading_open = try std.mem.concat(alloc, u8, &.{ "\x1b[3;", geist.heading_open[2..] });
+        themes.plainhead.name = "plainhead";
+        themes.plainhead.heading_open = "\x1b[38;5;250m";
+        themes.nohead.name = "nohead";
+        themes.nohead.heading_open = "";
+        themes.nohead_boldlink = themes.boldlink;
+        themes.nohead_boldlink.name = "nohead-boldlink";
+        themes.nohead_boldlink.heading_open = "";
+        return themes;
+    }
+
+    /// Each theme, then the theme a live switch goes to from it. A switch
+    /// cannot color a heading that had no color, so a theme with no heading
+    /// color goes only to another one.
+    fn switches(self: StyledThemes) [8][2]shared_theme.Theme {
+        return .{
+            .{ shared_theme.fx_dark, shared_theme.fx_dark },
+            .{ self.nohead, self.nohead_boldlink },
+            .{ self.geist, self.italichead },
+            .{ self.boldlink, self.italiclink },
+            .{ self.italiclink, self.boldlink },
+            .{ self.bglink, self.plainhead },
+            .{ self.italichead, self.bglink },
+            .{ self.plainhead, self.geist },
+        };
+    }
+};
+
+/// Two words a line must draw in the same style.
+const SameStyle = struct { []const u8, []const u8 };
+
+/// Checks, in every theme of `StyledThemes.switches`, that each pair of
+/// words in `same` draws alike, and that a live switch to the next theme
+/// draws the line as a render in that theme does. Test helper.
+fn expectSameStylesInEveryTheme(alloc: Allocator, level: usize, text: []const u8, same: []const SameStyle) !void {
+    return expectSameStylesInEveryThemeWithNotes(alloc, level, text, same, null);
+}
+
+fn expectSameStylesInEveryThemeWithNotes(
+    alloc: Allocator,
+    level: usize,
+    text: []const u8,
+    same: []const SameStyle,
+    footnotes: ?*const payload.FootnoteSink,
+) !void {
+    const themes = try StyledThemes.init(alloc);
+    for (themes.switches()) |pair| {
+        errdefer std.debug.print("text {s}, theme {s} -> {s}\n", .{ text, pair[0].name, pair[1].name });
+        const drawn = try renderLineWithNotesThenDone(alloc, pair[0], level, text, footnotes);
+        for (same) |words| {
+            errdefer std.debug.print("words {s} and {s}\n", .{ words[0], words[1] });
+            const first = try styleOfWord(alloc, drawn, words[0]);
+            const second = try styleOfWord(alloc, drawn, words[1]);
+            try std.testing.expect(first.eql(second));
+        }
+        var buf: [theme_retint.max_tokens]theme_retint.Token = undefined;
+        const retinted = (try theme_retint.rewrite(alloc, drawn, theme_retint.tokens(pair[0], pair[1], &buf))) orelse drawn;
+        const direct = try renderLineWithNotesThenDone(alloc, pair[1], level, text, footnotes);
+        try expectSameCellsOnRows(alloc, direct, retinted, 2);
+    }
+}
+
+test "a code span or a link inside emphasis in a link label or a heading keeps the emphasis and the base on after it" {
+    // From #6351's deep review (follow-up 3): `DrawnStyles.redrawBase` with
+    // styles drawn on top of the base.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    defer shared_theme.activate(shared_theme.fx_dark);
+    try expectSameStylesInEveryTheme(alloc, 0, "zz [*aa `code` bb*](https://example.com) cc", &.{ .{ "aa", "bb" }, .{ "zz", "cc" } });
+    try expectSameStylesInEveryTheme(alloc, 0, "zz [**aa `code` bb**](https://example.com) cc", &.{ .{ "aa", "bb" }, .{ "zz", "cc" } });
+    try expectSameStylesInEveryTheme(alloc, 2, "Head *aa `code` bb* tail", &.{ .{ "aa", "bb" }, .{ "Head", "tail" } });
+    try expectSameStylesInEveryTheme(alloc, 2, "Head *aa [docs](https://example.com) bb* tail", &.{ .{ "aa", "bb" }, .{ "Head", "tail" } });
+    try expectSameStylesInEveryTheme(alloc, 4, "Head ~~aa `code` bb~~ tail", &.{ .{ "aa", "bb" }, .{ "Head", "tail" } });
+}
+
+test "an unfinished heading closes the emphasis it draws on its base at the end of the line" {
+    // From #6351's deep review (follow-up 3): the `closeAll` at the end of
+    // an open-end heading, whose emphasis has no close yet.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    defer shared_theme.activate(shared_theme.fx_dark);
+    const themes = try StyledThemes.init(alloc);
+    for (themes.switches()) |pair| {
+        errdefer std.debug.print("theme {s} -> {s}\n", .{ pair[0].name, pair[1].name });
+        const drawn = try renderOpenHeadingThenDone(alloc, pair[0], "Head *aa bb");
+        try std.testing.expect((try styleOfWord(alloc, drawn, "bb")).flags.italic);
+        try std.testing.expect((try styleOfWordOnRow(alloc, drawn, "DONE", 2)).eql(.{}));
+        var buf: [theme_retint.max_tokens]theme_retint.Token = undefined;
+        const retinted = (try theme_retint.rewrite(alloc, drawn, theme_retint.tokens(pair[0], pair[1], &buf))) orelse drawn;
+        try expectSameCellsOnRows(alloc, try renderOpenHeadingThenDone(alloc, pair[1], "Head *aa bb"), retinted, 2);
+    }
+}
+
+test "a heading or bold text keeps its style after a footnote marker" {
+    // From #6351's deep review (follow-up 4): the marker's dim close also
+    // ended the heading's bold and the bold around it.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    defer shared_theme.activate(shared_theme.fx_dark);
+    var note_number: usize = 1;
+    const notes: payload.FootnoteSink = .{ .ctx = &note_number, .register = registerTestNote };
+    try expectSameStylesInEveryThemeWithNotes(alloc, 2, "Head[^a] tail", &.{.{ "Head", "tail" }}, &notes);
+    try expectSameStylesInEveryThemeWithNotes(alloc, 4, "Head *aa[^a] bb* tail", &.{ .{ "aa", "bb" }, .{ "Head", "tail" } }, &notes);
+    try expectSameStylesInEveryThemeWithNotes(alloc, 0, "zz **aa[^a] bb** cc", &.{ .{ "aa", "bb" }, .{ "zz", "cc" } }, &notes);
+}
+
+test "a link in an underlined heading or inside emphasis leaves the heading and the emphasis on after it" {
+    // From #6351's deep review (follow-up 4): the underline drawn again after
+    // a link went on top of the heading color, and a bold or italic link
+    // style's close ended the emphasis around the link.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    defer shared_theme.activate(shared_theme.fx_dark);
+    for ([_]usize{ 1, 3, 5 }) |level| {
+        try expectSameStylesInEveryTheme(alloc, level, "Head [docs](https://example.com) tail", &.{.{ "Head", "tail" }});
+        try expectSameStylesInEveryTheme(alloc, level, "Head *aa [docs](https://example.com) bb* tail", &.{ .{ "aa", "bb" }, .{ "Head", "tail" } });
+    }
+    try expectSameStylesInEveryTheme(alloc, 0, "zz **aa [docs](https://example.com) bb** cc", &.{ .{ "aa", "bb" }, .{ "zz", "cc" } });
+    try expectSameStylesInEveryTheme(alloc, 0, "zz *aa [docs](https://example.com) bb* cc", &.{ .{ "aa", "bb" }, .{ "zz", "cc" } });
+    try expectSameStylesInEveryTheme(alloc, 0, "zz ***aa [docs](https://example.com) bb*** cc", &.{ .{ "aa", "bb" }, .{ "zz", "cc" } });
+}
+
+test "a table header cell stays bold around links and emphasis, and a live switch draws it as the new theme does" {
+    // From #6351's deep review (follow-up 4): the header put a bold open after
+    // every bold close in the cell, also after a close inside a link, so the
+    // bold went on top of the link's underline and color.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    defer shared_theme.activate(shared_theme.fx_dark);
+    const themes = try StyledThemes.init(alloc);
+    const table = "| zz [**aa** bb](https://example.com) cc | [*dd*](https://example.com) ee `ff` gg |\n|---|---|\n| x | y |\n";
+    for (themes.switches()) |pair| {
+        errdefer std.debug.print("theme {s} -> {s}\n", .{ pair[0].name, pair[1].name });
+        const drawn = try renderTableIn(alloc, pair[0], table);
+        for ([_][]const u8{ "zz", "aa", "bb", "cc", "dd", "ee", "ff", "gg" }) |word| {
+            errdefer std.debug.print("word {s}\n", .{word});
+            try std.testing.expect((try styleOfWord(alloc, drawn, word)).flags.bold);
+        }
+        for ([_]SameStyle{ .{ "zz", "cc" }, .{ "cc", "ee" }, .{ "ee", "gg" } }) |words| {
+            errdefer std.debug.print("words {s} and {s}\n", .{ words[0], words[1] });
+            try std.testing.expect((try styleOfWord(alloc, drawn, words[0])).eql(try styleOfWord(alloc, drawn, words[1])));
+        }
+        var buf: [theme_retint.max_tokens]theme_retint.Token = undefined;
+        const map = theme_retint.tokens(pair[0], pair[1], &buf);
+        const header = drawn[0..std.mem.findScalar(u8, drawn, '\n').?];
+        var retint: theme_retint.Retint = .{};
+        var sink: std.Io.Writer.Allocating = .init(alloc);
+        _ = try retint.feed(&sink.writer, header, map);
+        try std.testing.expectEqual(@as(usize, 0), retint.spans.len);
+        const retinted = (try theme_retint.rewrite(alloc, drawn, map)) orelse drawn;
+        try expectSameCellsOnRows(alloc, try renderTableIn(alloc, pair[1], table), retinted, 4);
+    }
+}
+
+fn registerTestNote(ctx: *anyopaque, _: Allocator, _: []const u8) anyerror!usize {
+    const number: *usize = @ptrCast(@alignCast(ctx));
+    return number.*;
+}
+
+/// `table` drawn in `theme`. Test helper.
+fn renderTableIn(alloc: Allocator, theme: shared_theme.Theme, table: []const u8) ![]u8 {
+    shared_theme.activate(theme);
+    var out: std.ArrayList(u8) = .empty;
+    var link_id: u32 = 0;
+    try renderTable(alloc, table, &out, null, &link_id, .{});
+    return out.toOwnedSlice(alloc);
+}
+
+/// `text` drawn in `theme` as a level 2 heading the stream has not finished,
+/// then "DONE" on the row below. Test helper.
+fn renderOpenHeadingThenDone(alloc: Allocator, theme: shared_theme.Theme, text: []const u8) ![]u8 {
+    shared_theme.activate(theme);
+    var out: std.ArrayList(u8) = .empty;
+    var link_id: u32 = 0;
+    var fired = false;
+    try writeHeading(alloc, 2, text, &out, null, &link_id, .{ .open_end = &fired });
+    try out.appendSlice(alloc, "\r\nDONE");
+    return out.toOwnedSlice(alloc);
+}
+
+/// The style flags of the first cell of `word` on the first row `rendered` draws. Test helper.
 fn flagsOfWord(alloc: Allocator, rendered: []const u8, word: []const u8) !terminal_engine.StyleFlags {
+    return (try styleOfWord(alloc, rendered, word)).flags;
+}
+
+/// The style of the first cell of `word` on the first row `rendered` draws,
+/// without its link. Test helper.
+fn styleOfWord(alloc: Allocator, rendered: []const u8, word: []const u8) !terminal_engine.Style {
+    return styleOfWordOnRow(alloc, rendered, word, 1);
+}
+
+fn styleOfWordOnRow(alloc: Allocator, rendered: []const u8, word: []const u8, row: u16) !terminal_engine.Style {
     const cols: u16 = 200;
-    var grid = try terminal_engine.Grid.init(alloc, cols, 2);
+    const rows: u16 = 8;
+    var grid = try terminal_engine.Grid.init(alloc, cols, rows);
     defer grid.deinit();
-    try grid.feed(rendered);
+    // A table's rows end with a bare line feed.
+    const crlf = try std.mem.replaceOwned(u8, alloc, rendered, "\n", "\r\n");
+    defer alloc.free(crlf);
+    try grid.feed(crlf);
     var col: u16 = 1;
     next_col: while (col + word.len <= cols) : (col += 1) {
         for (word, 0..) |byte, offset| {
-            if (grid.cellAt(1, col + @as(u16, @intCast(offset))).?.codepoint != byte) continue :next_col;
+            if (grid.cellAt(row, col + @as(u16, @intCast(offset))).?.codepoint != byte) continue :next_col;
         }
-        return grid.cellAt(1, col).?.style.flags;
+        var style = grid.cellAt(row, col).?.style;
+        style.hyperlink_id = 0;
+        return style;
     }
     return error.WordNotDrawn;
 }
@@ -753,13 +973,23 @@ fn flagsOfWord(alloc: Allocator, rendered: []const u8, word: []const u8) !termin
 /// `text` drawn in `theme` as a heading of `level`, or as a paragraph for
 /// level 0, then a next paragraph, "DONE", on the row below. Test helper.
 fn renderLineThenDone(alloc: Allocator, theme: shared_theme.Theme, level: usize, text: []const u8) ![]u8 {
+    return renderLineWithNotesThenDone(alloc, theme, level, text, null);
+}
+
+fn renderLineWithNotesThenDone(
+    alloc: Allocator,
+    theme: shared_theme.Theme,
+    level: usize,
+    text: []const u8,
+    footnotes: ?*const payload.FootnoteSink,
+) ![]u8 {
     shared_theme.activate(theme);
     var out: std.ArrayList(u8) = .empty;
     var link_id: u32 = 0;
     if (level == 0) {
-        try inline_render.writeInline(alloc, text, &out, false, null, &link_id, .committed);
+        try inline_render.writeInline(alloc, text, &out, footnotes, &link_id, .committed);
     } else {
-        try writeHeading(alloc, level, text, &out, null, &link_id, .committed);
+        try writeHeading(alloc, level, text, &out, footnotes, &link_id, .committed);
     }
     try out.appendSlice(alloc, "\r\nDONE");
     return out.toOwnedSlice(alloc);

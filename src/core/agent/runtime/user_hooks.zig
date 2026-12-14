@@ -718,8 +718,14 @@ pub const TurnHooks = struct {
         if (!self.active()) return;
         if (!self.wants(.stop_failure, null)) return;
 
+        // A provider's error can quote the key it refused, whole or cut short,
+        // and a hook is a program fx does not own (R4.8).
+        const masked_detail = text_utils.maskSecretsCutShort(arena, detail) catch |err| {
+            debug_trace.logf("hooks", "dropped StopFailure hooks: {s}", .{@errorName(err)});
+            return;
+        };
         const fields = [_]hooks_engine.Field{
-            .{ .key = "error", .value = .{ .string = detail } },
+            .{ .key = "error", .value = .{ .string = masked_detail } },
             .{ .key = "status", .value = .{ .integer = status } },
         };
         _ = self.dispatch(arena, .stop_failure, null, &fields) catch |err| {
