@@ -17401,6 +17401,17 @@ test "resume recovery selects a safe materialized endpoint for every outcome" {
     var document_cut = result;
     document_cut.cut = .document_append;
     try std.testing.expectEqualDeep(transition.materialized_without_append, resolveRecoveryMaterializedEndpoint(&transition, document_cut, commit));
+    // A replay cut before its append wrote nothing, so nothing was erased:
+    // it keeps the end it started from.
+    var early_cut = result;
+    early_cut.cut = .before_document_append;
+    try std.testing.expectEqualDeep(transition.materialized_without_append, resolveRecoveryMaterializedEndpoint(&transition, early_cut, commit));
+    // An append with no band clear cut in its leading move erased no row
+    // either, so it keeps that end too.
+    transition.document_append = .{ .bytes = "first\n", .start_row = 2, .start_col = 3 };
+    transition.materialized_without_append = runtime.materializedEndpointWithoutAppend(false, transition.document_append, planned);
+    try std.testing.expect(transition.materialized_without_append.flow_len != null);
+    try std.testing.expectEqualDeep(transition.materialized_without_append, resolveRecoveryMaterializedEndpoint(&transition, clear_cut, commit));
 }
 
 test "a partial publication keeps its flow and debt and requests the next frame" {
