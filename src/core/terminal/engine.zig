@@ -3828,6 +3828,7 @@ pub fn writeRawStyles(out: *std.Io.Writer, styles: RawStyles, bytes: []const u8,
     }
     var written: usize = 0;
     var marked: ?usize = null;
+    var osc_unended = false;
     var index: usize = 0;
     while (index < bytes.len) {
         const escape = std.mem.findScalarPos(u8, bytes, index, 0x1b) orelse bytes.len;
@@ -3836,7 +3837,7 @@ pub fn writeRawStyles(out: *std.Io.Writer, styles: RawStyles, bytes: []const u8,
         written += escape - index;
         if (escape == bytes.len) break;
         if (marked == null and mark == escape) marked = written;
-        const sequence = rawStyleSequence(bytes, escape) orelse {
+        const sequence = rawStyleSequence(bytes, escape, &osc_unended) orelse {
             try out.writeByte(0x1b);
             written += 1;
             index = escape + 1;
@@ -3868,14 +3869,23 @@ const RawStyleSequence = struct {
 /// where the terminal ends it, at its BEL or ST, past an ESC that no `\`
 /// follows (`display_width.ansiSequenceEnd`). One that the terminal reads as
 /// no link, with no second `;`, is no hyperlink here either, so it passes as
-/// any other sequence does (`link_rows.linkAddress`, R1.8).
-fn rawStyleSequence(bytes: []const u8, start: usize) ?RawStyleSequence {
+/// any other sequence does (`link_rows.linkAddress`, R1.8). Once an OSC 8
+/// runs to the end of `bytes` with no BEL or ST, `osc_unended` is set: every
+/// later one runs to the end too, so it is not read again.
+fn rawStyleSequence(bytes: []const u8, start: usize, osc_unended: *bool) ?RawStyleSequence {
     if (sgrParamsEnd(bytes, start)) |params_end| return .{ .kind = .sgr, .end = params_end + 1 };
-    if (!std.mem.startsWith(u8, bytes[start..], link_rows.osc8_prefix)) return null;
+    if (osc_unended.* or !std.mem.startsWith(u8, bytes[start..], link_rows.osc8_prefix)) return null;
     const end = display_width.ansiSequenceEnd(bytes, start);
-    if (link_rows.linkAddress(bytes[start..end]) == null) return null;
+    if (builtin.is_test) test_osc8_read_bytes += end - start;
+    if (link_rows.linkAddress(bytes[start..end]) == null) {
+        osc_unended.* = !display_width.ansiSequenceComplete(bytes, start, end);
+        return null;
+    }
     return .{ .kind = .hyperlink, .end = end };
 }
+
+/// How many bytes `rawStyleSequence` read to find where each OSC 8 ends.
+threadlocal var test_osc8_read_bytes: usize = 0;
 
 /// Where the `m` of an SGR sequence starting at `start` is, or null when the
 /// bytes there are not one.
@@ -4002,6 +4012,30 @@ test "with styles off, an OSC 8 ends at its BEL or ST, past an ESC inside it" {
             try testing.expectEqualStrings(want, out.written());
             try testing.expectEqual(want.len, written);
         }
+    }
+}
+
+// From #6186's deep review (FXC-4608): each OSC 8 opener that no BEL or ST
+// ends read on to the end of the bytes, so many of them took quadratic time.
+// Twice the openers read at most twice the bytes.
+test "with styles off, many OSC 8 openers that nothing ends are read in linear time" {
+    for ([_]RawStyles{ .none, .no_colors }) |styles| {
+        var read: [2]usize = undefined;
+        for ([_]usize{ 2048, 4096 }, 0..) |openers, index| {
+            var in: std.ArrayList(u8) = .empty;
+            defer in.deinit(testing.allocator);
+            try in.append(testing.allocator, 'a');
+            for (0..openers) |_| try in.appendSlice(testing.allocator, link_rows.osc8_prefix ++ ";x");
+            var out: std.Io.Writer.Allocating = .init(testing.allocator);
+            defer out.deinit();
+            const before = test_osc8_read_bytes;
+            const written = try writeRawStyles(&out.writer, styles, in.items, in.items.len);
+            read[index] = test_osc8_read_bytes - before;
+            try testing.expectEqualStrings(in.items, out.written());
+            try testing.expectEqual(in.items.len, written);
+        }
+        errdefer std.debug.print("{t}: {d} bytes read for 2048 openers, {d} for 4096\n", .{ styles, read[0], read[1] });
+        try testing.expect(read[1] <= 2 * read[0] + 64);
     }
 }
 
