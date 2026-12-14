@@ -3513,9 +3513,11 @@ fn notificationTargetsActiveSession(
 }
 
 fn promptWorkerMain(active: *ActivePrompt) void {
-    // A typed `/rename` asks no model, so it waits for no Token Pass answer.
-    if (active.command != .rename) {
-        if (active.state.active_session) |*session| awaitTokenPassForPrompt(active.state, &session.cancel_flag);
+    // A prompt that sends no model request waits for no Token Pass answer.
+    if (active.state.active_session) |*session| {
+        if (prompt_handler.promptAsksModel(active.state, session, active.command, active.launch_sign_in_failure)) {
+            awaitTokenPassForPrompt(active.state, &session.cancel_flag);
+        }
     }
     const outcome: prompt_handler.TerminalOutcome = prompt_handler.handlePromptWithInputId(
         active.state,
@@ -7670,6 +7672,28 @@ test "a bare ACP /rename with nothing to name answers while the launch Keychain 
     try fixture.expectNoHeldReadWaitedOut();
     try fixture.expectStopReason(3, "end_turn");
     try std.testing.expect(std.mem.find(u8, fixture.replies.items, "nothing to name yet") != null);
+    try std.testing.expect(startupReadRunning(&fixture.state));
+}
+
+test "a bare ACP /rename on a provider with no title model answers while the launch Keychain read still runs" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture: HeldKeychainFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.state.cfg.provider_set.gateway.title_model = null;
+    const saved = try fixture.saveSession();
+    defer alloc.free(saved);
+
+    try fixture.request(app_initialize_line);
+    try fixture.keychain.awaitLoadStarted();
+    try fixture.sessionRequest(2, "session/load", saved, load_params);
+    try fixture.expectResultReply(2);
+    try fixture.sessionRequest(3, "session/prompt", saved, bare_rename_prompt_params);
+    reapActivePrompt(&fixture.state, true);
+    try fixture.expectNoHeldReadWaitedOut();
+    try fixture.expectStopReason(3, "end_turn");
+    try std.testing.expect(std.mem.find(u8, fixture.replies.items, "this provider has no title model") != null);
     try std.testing.expect(startupReadRunning(&fixture.state));
 }
 
