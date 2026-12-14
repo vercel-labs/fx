@@ -9,9 +9,9 @@
 //! menu answers every key and closes" in `app_input_runtime.zig` walks each
 //! one.
 //!
-//! The fork menu, the sign-in picker, and a `$` skill list are not composer
-//! menus: the first two read no search, and the last searches with part of
-//! the draft, not the whole composer. They still share the footer's menu
+//! The fork menu, its question, the sign-in picker, and a `$` skill list are
+//! not composer menus: the first three read no search, and the last searches
+//! with part of the draft, not the whole composer. They still share the footer's menu
 //! block, and `Surface` puts all of them in one order. The footer draws the
 //! first open one (`src/ui/footer/surface_frame.zig`), and the keys go to
 //! that same one (`Menus(App).top`), so what the screen shows is what the
@@ -23,9 +23,13 @@ const agents = @import("../agents/agents.zig");
 /// The surfaces that share the footer's menu block, the one on top first.
 /// The footer draws only the first open one, and the keys go to it.
 pub const Surface = enum {
+    /// `/fork`'s question whether the fork takes copies of the session's
+    /// subagents (D97). It is a prompt, as a question or an approval is, so
+    /// it covers the sign-in picker too until it is answered.
+    fork_question,
     /// The sign-in picker. A request or a background step can open it over
-    /// a menu that keeps its own draft (`own_draft_menus`), the fork menu, or
-    /// a `$` skill list, and it covers them until it closes.
+    /// a menu that keeps its own draft (`own_draft_menus`), the fork menu's
+    /// list, or a `$` skill list, and it covers them until it closes.
     sign_in,
     /// The agent list, which shows each agent it highlights. It covers every
     /// menu, and the prompts of the agent it shows.
@@ -34,9 +38,11 @@ pub const Surface = enum {
     /// the `model` menu too, so it comes before `model`.
     settings,
     mcp,
+    monitors,
     help,
     /// The session picker of the agent whose composer it is.
     sessions,
+    /// `/fork`'s list of prompts, before it asks its question.
     fork,
     /// `/model` and the Ctrl+P catalog.
     model,
@@ -46,10 +52,10 @@ pub const Surface = enum {
     skills,
 
     /// The composer menu this surface is, or null for the sign-in picker and
-    /// the fork menu.
+    /// the fork menu and its question.
     pub fn composerMenu(self: Surface) ?ComposerMenu {
         return switch (self) {
-            .sign_in, .fork => null,
+            .fork_question, .sign_in, .fork => null,
             inline else => |surface| @field(ComposerMenu, @tagName(surface)),
         };
     }
@@ -66,9 +72,13 @@ pub fn topOf(open: SurfaceSet) ?Surface {
     return null;
 }
 
-/// What decides whether the sign-in picker takes the menu block.
+/// What decides where the sign-in picker shows, which the footer draws and
+/// the keys go to.
 pub const SignInPicker = struct {
     open: bool,
+    /// The Ctrl+O full transcript covers the whole screen, the footer with
+    /// it.
+    full_transcript_shows: bool,
     /// The provider flow's key field, which the composer column shows in
     /// place of the picker.
     key_in_composer: bool,
@@ -77,9 +87,23 @@ pub const SignInPicker = struct {
     /// is in flight and finishing the sign-in continues the turn.
     turn_waits_for_sign_in: bool,
 
-    pub fn shows(self: SignInPicker) bool {
-        return self.open and !self.key_in_composer and
-            (!self.turn_running or self.turn_waits_for_sign_in);
+    pub const Place = enum {
+        hidden,
+        /// The footer's menu block, as the surface `sign_in`.
+        menu_block,
+        /// The composer column, which shows the key field.
+        composer,
+    };
+
+    /// The key field shows under a running turn too: a hidden subagent's
+    /// key prompt opens it while main's turn runs. The picker waits unseen
+    /// while a turn runs that does not wait for it, since that turn keeps
+    /// its credential.
+    pub fn place(self: SignInPicker) Place {
+        if (!self.open or self.full_transcript_shows) return .hidden;
+        if (self.key_in_composer) return .composer;
+        if (self.turn_running and !self.turn_waits_for_sign_in) return .hidden;
+        return .menu_block;
     }
 };
 
@@ -88,6 +112,7 @@ pub const ComposerMenu = enum {
     agents,
     settings,
     mcp,
+    monitors,
     help,
     sessions,
     model,
@@ -113,10 +138,15 @@ pub const ComposerMenuSet = std.EnumSet(ComposerMenu);
 
 /// Help, `/effort`, `/usage`, and the agent list keep the draft they set
 /// aside themselves; the others set it aside in the input runtime. The
-/// sign-in picker opening and an agent switch close only the others
-/// (`App.closeComposerMenusOf`): the agent list switches the agent it shows
-/// while it stays open.
+/// sign-in picker opening closes only the others
+/// (`App.closeComposerMenusOf`), and it covers these until it closes.
 pub const own_draft_menus = ComposerMenuSet.initMany(&.{ .agents, .help, .effort, .usage });
+
+/// An agent switch closes every other menu, help, `/effort`, and `/usage`
+/// too, so each gives its draft back to the agent that leaves
+/// (`App.closeFooterMenusForSwitch`): the agent list switches the agent it
+/// shows while it stays open.
+pub const agent_switch_keeps = ComposerMenuSet.initOne(.agents);
 
 pub fn Menus(comptime App: type) type {
     return struct {
@@ -143,7 +173,8 @@ pub fn Menus(comptime App: type) type {
         }
 
         /// The menu that holds the composer when it is also on top, so it
-        /// takes the keys. Null under the sign-in picker or the fork menu.
+        /// takes the keys. Null under the sign-in picker or the fork menu or
+        /// its question.
         pub fn keyMenu(app: *App, agent: anytype) ?ComposerMenu {
             const surface = top(app, agent) orelse return null;
             return surface.composerMenu();
@@ -166,6 +197,10 @@ pub fn Menus(comptime App: type) type {
                     app.mcp.hostMenuActive()
                 else
                     false,
+                .monitors => if (comptime @hasField(App, "monitor_menu"))
+                    app.monitor_menu.active
+                else
+                    false,
                 .skills => if (comptime @hasField(App, "skills") and @hasField(@FieldType(App, "skills"), "menu"))
                     app.skills.menu.active and !app.skills.menu.origin.isMention()
                 else
@@ -179,21 +214,31 @@ pub fn Menus(comptime App: type) type {
 
         fn surfaceOpen(app: *App, agent: anytype, surface: Surface) bool {
             return switch (surface) {
-                .sign_in => signInPickerShows(app, agent),
+                .sign_in => signInPlace(app, agent) == .menu_block,
+                .fork_question => if (comptime agents.hasAgentField(App, "session_persistence"))
+                    agent.session_persistence.fork_menu.asking()
+                else
+                    false,
                 .fork => if (comptime agents.hasAgentField(App, "session_persistence"))
-                    agent.session_persistence.fork_menu.active()
+                    agent.session_persistence.fork_menu.active() and !agent.session_persistence.fork_menu.asking()
                 else
                     false,
                 inline else => |menu_surface| isOpen(app, agent, comptime menu_surface.composerMenu().?),
             };
         }
 
-        fn signInPickerShows(app: *App, agent: anytype) bool {
-            if (comptime !@hasField(App, "auth") or !@hasDecl(@FieldType(App, "auth"), "pickerView")) return false;
+        /// Where the sign-in picker or its key field shows on `agent`'s
+        /// screen, as the footer reads it (`surface_frame`).
+        pub fn signInPlace(app: *App, agent: anytype) SignInPicker.Place {
+            if (comptime !@hasField(App, "auth") or !@hasDecl(@FieldType(App, "auth"), "pickerView")) return .hidden;
             const view = app.auth.pickerView();
             const View = @TypeOf(view);
             const picker: SignInPicker = .{
                 .open = view.active,
+                .full_transcript_shows = if (comptime @hasField(App, "terminal") and @hasDecl(@FieldType(App, "terminal"), "fullTranscriptScreenActive"))
+                    app.terminal.fullTranscriptScreenActive()
+                else
+                    false,
                 .key_in_composer = if (comptime @hasField(View, "api_key_inline"))
                     view.stage == .api_key and view.api_key_inline
                 else
@@ -204,7 +249,7 @@ pub fn Menus(comptime App: type) type {
                 else
                     false,
             };
-            return picker.shows();
+            return picker.place();
         }
 
         fn hasInputMenu(comptime field: []const u8) bool {
@@ -225,17 +270,35 @@ test "the surface on top is the first open one in Surface's order" {
 }
 
 test "the sign-in picker takes the menu block unless the composer shows its key field or a turn runs that does not wait for it" {
-    const closed: SignInPicker = .{ .open = false, .key_in_composer = false, .turn_running = false, .turn_waits_for_sign_in = false };
-    try std.testing.expect(!closed.shows());
+    const closed: SignInPicker = .{ .open = false, .full_transcript_shows = false, .key_in_composer = false, .turn_running = false, .turn_waits_for_sign_in = false };
+    try std.testing.expectEqual(SignInPicker.Place.hidden, closed.place());
     var open = closed;
     open.open = true;
-    try std.testing.expect(open.shows());
+    try std.testing.expectEqual(SignInPicker.Place.menu_block, open.place());
     var key_field = open;
     key_field.key_in_composer = true;
-    try std.testing.expect(!key_field.shows());
+    try std.testing.expectEqual(SignInPicker.Place.composer, key_field.place());
     var in_turn = open;
     in_turn.turn_running = true;
-    try std.testing.expect(!in_turn.shows());
+    try std.testing.expectEqual(SignInPicker.Place.hidden, in_turn.place());
     in_turn.turn_waits_for_sign_in = true;
-    try std.testing.expect(in_turn.shows());
+    try std.testing.expectEqual(SignInPicker.Place.menu_block, in_turn.place());
+    // The key field takes the keys under any turn, so it shows there.
+    key_field.turn_running = true;
+    try std.testing.expectEqual(SignInPicker.Place.composer, key_field.place());
+}
+
+test "the full transcript hides the sign-in picker and its key field" {
+    for ([_]bool{ false, true }) |key_in_composer| {
+        for ([_]bool{ false, true }) |turn_waits_for_sign_in| {
+            const picker: SignInPicker = .{
+                .open = true,
+                .full_transcript_shows = true,
+                .key_in_composer = key_in_composer,
+                .turn_running = turn_waits_for_sign_in,
+                .turn_waits_for_sign_in = turn_waits_for_sign_in,
+            };
+            try std.testing.expectEqual(SignInPicker.Place.hidden, picker.place());
+        }
+    }
 }

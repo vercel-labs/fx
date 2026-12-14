@@ -10,9 +10,25 @@ const std = @import("std");
 const testing_allocator = @import("testing_allocator.zig");
 const testing_corpus = @import("testing_corpus.zig");
 
-/// The format version this manager writes and fully understands. A line
-/// with a newer `v` makes the session read-only.
-pub const version: u32 = 1;
+/// The newest format version this manager reads. A line with a newer `v`
+/// makes the session read-only.
+///
+/// 1: the first format, the one every line is written with.
+/// 2: development builds wrote it for a while, from the first compaction
+///    that kept a turn in progress whose text only the compactor's part
+///    records hold (`OpenTurn.last_part`). Its lines mean what lines of 1
+///    mean. fx reads them and never writes them, because a released fx that
+///    knows only 1 refuses a session whose last lines have 2 (R3.5).
+pub const version: u32 = 2;
+
+/// The version of every line this manager writes, so every released fx
+/// reads every session (R3.5). An older fx that compacts a turn whose text
+/// only part records hold saves a record that says it is partial
+/// (`checkpoint.open_turn_marker`); the log keeps the whole turn. A session
+/// whose last lines have 2 opens in an older fx again once two lines of 1
+/// follow them, since an open checks only the last two lines (`log.zig`
+/// `inspectTail`).
+pub const first_version: u32 = 1;
 
 /// Every kind the manager knows. The manager owns this set; fx content
 /// lives inside `data` and `value` fields and is never interpreted here.
@@ -56,12 +72,14 @@ const max_kind_name_bytes = 32;
 pub fn appendHeader(
     gpa: std.mem.Allocator,
     out: *std.ArrayList(u8),
+    v: u32,
     seq: u64,
     ts_ms: u64,
     kind: Kind,
 ) error{OutOfMemory}!void {
+    std.debug.assert(v >= first_version and v <= version);
     try out.print(gpa, "{{\"v\":{d},\"seq\":{d},\"ts\":{d},\"kind\":\"{s}\"", .{
-        version, seq, ts_ms, @tagName(kind),
+        v, seq, ts_ms, @tagName(kind),
     });
 }
 
@@ -1174,7 +1192,7 @@ const testing = std.testing;
 test "header round trip" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
-    try appendHeader(testing.allocator, &out, 7, 1727400000000, .turn_committed);
+    try appendHeader(testing.allocator, &out, first_version, 7, 1727400000000, .turn_committed);
     try testing.expectEqualStrings(
         "{\"v\":1,\"seq\":7,\"ts\":1727400000000,\"kind\":\"turn_committed\"",
         out.items,

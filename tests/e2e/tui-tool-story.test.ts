@@ -30,6 +30,7 @@ import {
   tmuxAvailable,
   shellQuote,
 } from "./tmux-helpers";
+import { writtenBytesHolding } from "./tape-writes";
 
 const TIMEOUT = 90_000;
 
@@ -587,12 +588,20 @@ function fileUrlPath(path: string): string {
 }
 
 /**
- * The file URL path of the last link fx wrote around `name`, read from the
- * bytes it recorded to `tape`, or undefined when it wrote none. A running
- * row can link a name to the path its call named before the call ends.
+ * fx's writes recorded to `tape`, as latin1 text, once `holds` takes them.
+ * fx records a write after the terminal takes it, so the tape can still lack
+ * the write that drew what the screen shows (`writtenBytesHolding`).
  */
-function lastLinkTarget(tape: string, name: string): string | undefined {
-  const bytes = readFileSync(tape).toString("latin1");
+async function recordedText(tape: string, what: string, holds: (text: string) => boolean): Promise<string> {
+  return (await writtenBytesHolding(tape, what, (bytes) => holds(bytes.toString("latin1")), TIMEOUT)).toString("latin1");
+}
+
+/**
+ * The file URL path of the last link fx wrote around `name` in `bytes`, its
+ * recorded writes, or undefined when it wrote none. A running row can link a
+ * name to the path its call named before the call ends.
+ */
+function lastLinkTarget(bytes: string, name: string): string | undefined {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   // The name, then any style resets, then the link's close.
   const link = new RegExp(`\\x1b\\]8;;file://([^\\x1b]*)\\x1b\\\\${escaped}(?:\\x1b\\[[0-9;]*m)*\\x1b\\]8;;\\x1b\\\\`, "g");
@@ -615,10 +624,21 @@ async function resumeStory(
   return { resumed, lines: paneLines(await resumed.waitForText(options.ready ?? /^ {2}\d+ files? changed /m, TIMEOUT)) };
 }
 
-/** Whether fx's recorded bytes link any file whose URL path ends in `name`. */
-function linksTo(tape: string, name: string): boolean {
+/** Whether fx's recorded `bytes` link any file whose URL path ends in `name`. */
+function linksTo(bytes: string, name: string): boolean {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`\\x1b\\]8;;file://[^\\x1b]*/${escaped}\\x1b\\\\`).test(readFileSync(tape).toString("latin1"));
+  return new RegExp(`\\x1b\\]8;;file://[^\\x1b]*/${escaped}\\x1b\\\\`).test(bytes);
+}
+
+/** The last link fx wrote around each name of `targets` in `bytes`. */
+function lastLinkTargets(bytes: string, targets: Record<string, string>): Record<string, string | undefined> {
+  return Object.fromEntries(Object.keys(targets).map((name) => [name, lastLinkTarget(bytes, name)]));
+}
+
+/** fx's recorded writes, once each name of `targets` links last to its path. */
+async function recordedLinks(tape: string, targets: Record<string, string>): Promise<string> {
+  return recordedText(tape, `the links to ${Object.keys(targets).join(", ")}`, (text) =>
+    Bun.deepEquals(lastLinkTargets(text, targets), targets));
 }
 
 // From #4613's deep review: a cut command row drew its "…" in the color of
@@ -695,7 +715,7 @@ test.skipIf(!tmuxAvailable())(
     // Each name links to its file, so Cmd+click opens it: a relative path in
     // the workspace, and a symlinked one where it resolves.
     const targets = { "main.ts": fileUrlPath(realpathSync(main)), "notes.md": fileUrlPath(notes), "window.ts": fileUrlPath(realpathSync(join(root.workspace, "desktop", "src", "window.ts"))) };
-    for (const [name, target] of Object.entries(targets)) expect(lastLinkTarget(tape, name)).toBe(target);
+    expect(lastLinkTargets(await recordedLinks(tape, targets), targets)).toEqual(targets);
     // What the model gets and what the session saves stay as they were.
     for (const request of gateway.requests) expect(request.body).not.toContain("resolved_path");
     expect(gateway.requests.at(-1)!.body).toContain("edited desktop/src/main.ts (");
@@ -705,7 +725,7 @@ test.skipIf(!tmuxAvailable())(
     const resumedTape = join(root.root, "resumed.fxtape");
     const { lines: resumedLines } = await resumeStory(root, gateway, "Tidied main.ts.", resumedTape);
     expect(group(resumedLines, /^● Edited /)).toEqual(story);
-    for (const [name, target] of Object.entries(targets)) expect(lastLinkTarget(resumedTape, name)).toBe(target);
+    expect(lastLinkTargets(await recordedLinks(resumedTape, targets), targets)).toEqual(targets);
     for (const log of savedSessionLogs(root.home)) expect(readFileSync(log, "utf8")).not.toContain("resolved_path");
   },
   TIMEOUT * 3,
@@ -749,20 +769,24 @@ test.skipIf(!tmuxAvailable())(
     // link.md links to the note it points to; notes.md, whose file would
     // run, and gone.md, which names no file, link to nothing.
     const real = fileUrlPath(realpathSync(join(root.workspace, "real", "real.md")));
-    const expectLinks = (recorded: string) => {
-      expect(lastLinkTarget(recorded, "link.md")).toBe(real);
-      expect(lastLinkTarget(recorded, "notes.md")).toBeUndefined();
-      expect(lastLinkTarget(recorded, "gone.md")).toBeUndefined();
-      for (const name of ["notes.md", "link.md", "gone.md", "run.command", "missing.md"]) expect(linksTo(recorded, name)).toBe(false);
+    // The other names are checked once the tape holds link.md's link and
+    // the recap fx draws with the last of the rows.
+    const expectLinks = async (recorded: string) => {
+      const text = await recordedText(recorded, "link.md's link and the recap", (bytes) =>
+        lastLinkTarget(bytes, "link.md") === real && bytes.includes("  Explored "));
+      expect(lastLinkTarget(text, "link.md")).toBe(real);
+      expect(lastLinkTarget(text, "notes.md")).toBeUndefined();
+      expect(lastLinkTarget(text, "gone.md")).toBeUndefined();
+      for (const name of ["notes.md", "link.md", "gone.md", "run.command", "missing.md"]) expect(linksTo(text, name)).toBe(false);
     };
-    expectLinks(tape);
+    await expectLinks(tape);
 
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumedTape = join(root.root, "resumed.fxtape");
     const { lines: resumedLines } = await resumeStory(root, gateway, "Read the notes.", resumedTape, { ready });
     expect(group(resumedLines, /^● /)).toEqual(story);
-    expectLinks(resumedTape);
+    await expectLinks(resumedTape);
   },
   TIMEOUT * 3,
 );
@@ -790,7 +814,8 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForComposer(TIMEOUT);
     const ready = /^ {2}Explored /m;
     const lines = paneLines(await session.waitForText(ready, TIMEOUT));
-    expect(lastLinkTarget(tape, "link.md")).toBe(fileUrlPath(realpathSync(join(root.workspace, "real", "real.md"))));
+    const real = fileUrlPath(realpathSync(join(root.workspace, "real", "real.md")));
+    expect(lastLinkTarget(await recordedLinks(tape, { "link.md": real }), "link.md")).toBe(real);
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
 
@@ -806,8 +831,12 @@ test.skipIf(!tmuxAvailable())(
     const resumedTape = join(root.root, "resumed.fxtape");
     const { lines: resumedLines } = await resumeStory(root, gateway, "Read the note.", resumedTape, { ready, cwd: other, target: id });
     expect(group(resumedLines, /^● /)).toEqual(group(lines, /^● /));
-    expect(lastLinkTarget(resumedTape, "link.md")).toBeUndefined();
-    expect(linksTo(resumedTape, "real.md")).toBe(false);
+    // Checked once the tape holds the row that names the note and the recap
+    // fx draws with the last of the rows.
+    const resumedText = await recordedText(resumedTape, "the row that names link.md and the recap", (text) =>
+      text.includes("link.md") && text.includes("  Explored "));
+    expect(lastLinkTarget(resumedText, "link.md")).toBeUndefined();
+    expect(linksTo(resumedText, "real.md")).toBe(false);
   },
   TIMEOUT * 3,
 );
@@ -817,10 +846,13 @@ test.skipIf(!tmuxAvailable())(
 // it. Core's status keeps it, so the row must show it as text (RULES.md R4.6).
 const CONTROL_QUERY = "a\u009b31mred";
 const CONTROL_QUERY_SHOWN = "a\\u{009b}31mred";
+/// The end of the shown query, which the row writes as plain text.
+const CONTROL_QUERY_TAIL = "31mred";
 
-/// Whether fx wrote the raw bytes of U+009B, which a tape holds as latin1.
-function writesRawC1(tape: string): boolean {
-  return readFileSync(tape).toString("latin1").includes("\u00c2\u009b");
+/// Whether fx's recorded `bytes` hold the raw bytes of U+009B, which a tape
+/// holds as latin1.
+function writesRawC1(bytes: string): boolean {
+  return bytes.includes("\u00c2\u009b");
 }
 
 test.skipIf(!tmuxAvailable())(
@@ -846,14 +878,20 @@ test.skipIf(!tmuxAvailable())(
       expect(full).toContain(`Searched the web for ${CONTROL_QUERY_SHOWN}`);
       await session.sendKeys("C-o");
       await session.waitForComposer(TIMEOUT);
-      expect(writesRawC1(tape!)).toBe(false);
+      // Checked once the tape holds Ctrl+O's row and the leave after it.
+      const written = await recordedText(tape!, "Ctrl+O's search row and its leave", (text) => {
+        const enter = text.lastIndexOf("\x1b[?1049h");
+        return enter >= 0 && text.indexOf(CONTROL_QUERY_TAIL, enter) > enter && text.indexOf("\x1b[?1049l", enter) > enter;
+      });
+      expect(writesRawC1(written)).toBe(false);
       await session.kill();
       sessions.splice(sessions.indexOf(session), 1);
 
       const resumedTape = join(root.root, "resumed.fxtape");
       const { lines: resumedLines } = await resumeStory(root, gateway, "Searched the web.", resumedTape, { ready: /^● Searched /m, width });
       expect(resumedLines).toContain(row);
-      expect(writesRawC1(resumedTape)).toBe(false);
+      const resumedWritten = await recordedText(resumedTape, "the resumed search row", (text) => text.includes(CONTROL_QUERY_TAIL));
+      expect(writesRawC1(resumedWritten)).toBe(false);
     }
   },
   TIMEOUT * 4,
@@ -2010,6 +2048,54 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "a shell call the shell refuses for its action or its session fields names no command it would have run",
+  async () => {
+    // The shell refuses an action that is not "run", "interact", or "stop",
+    // and a call with no action whose command sits beside a session field
+    // (src/tools/shell/shell.zig inferAction), so none of these ran ls. Three
+    // refused shell calls in a row stop the turn, so fx's notice ends it.
+    const finalText = "Repeated shell validation failures stopped the tool loop.";
+    const { pane } = await runStory(
+      [
+        { at: 0, calls: [{ name: "shell", input: { action: 7, command: "ls" } }] },
+        { at: 1, calls: [{ name: "shell", input: { session_id: "shell-1", command: "ls" } }] },
+        { at: 2, calls: [{ name: "shell", input: { session_id: 7, command: "ls" } }] },
+      ],
+      { prompt: "send refused shell calls", finalText, width: 100 },
+    );
+    const rows = paneLines(pane).filter((line) => /^[●├└] /.test(line));
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.some((line) => /\bls\b/.test(line))).toBe(false);
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a refused run with a null placeholder command and a monitor stop with a stray session_id name only what their tools read",
+  async () => {
+    // The shell drops a "null" command before it runs, and the monitor tool
+    // stops the monitor its id names, never the shell session a stray
+    // session_id names.
+    const finalText = "The calls are done.";
+    const { pane } = await runStory(
+      [
+        { at: 0, calls: [{ name: "shell", input: { action: "run", command: "sleep 30", yield_time_ms: 500 } }] },
+        { at: 1, calls: [{ name: "shell", input: { action: "run", command: "null" } }] },
+        { at: 2, calls: [{ name: "monitor", input: { action: "stop", id: "m1", session_id: "shell-1" } }] },
+        { at: 3, text: finalText },
+      ],
+      { prompt: "run, refuse, and stop", finalText, width: 100 },
+    );
+    const rows = paneLines(pane).filter((line) => /^[●├└] /.test(line));
+    expect(rows.some((line) => /\bnull\b/.test(line))).toBe(false);
+    // The stop keeps a row of its own, named by its id, and joins no sleep row.
+    expect(rows.some((line) => /\bm1\b/.test(line) && !line.includes("sleep"))).toBe(true);
+    expect(rows.filter((line) => line.includes("sleep 30"))).toHaveLength(1);
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
   "a session's interact and stop that send a null or empty command name the session's program, live and after resume",
   async () => {
     // Strict-schema models send null, "" or "null" for the fields an action
@@ -2051,8 +2137,8 @@ test.skipIf(!tmuxAvailable())(
   async () => {
     // A strict-schema model sends "null" for a run's unused session_id, and
     // the shell drops it, so the run still starts session shell-1 and joins
-    // its stop's row. A read that carries shell-1 reads its file, and its
-    // row names the file, never the session's launch command.
+    // its stop's row. read_file refuses the shell-1 it cannot act on, and
+    // its row names the file, never the session's launch command.
     const secret = "FAKEVALUE" + "1234567890".repeat(5);
     const finalText = "The sleep is stopped.";
     const { root, gateway, session, pane } = await runStory(
@@ -2066,7 +2152,7 @@ test.skipIf(!tmuxAvailable())(
     );
     const rows = (lines: string[]) => lines.filter((line) => /^[●├└] /.test(line));
     const live = rows(paneLines(pane));
-    expect(live).toEqual(["● Ran a command, read a file", "├ Stopped sleep · 2 calls", "└ Read main.ts"]);
+    expect(live).toEqual(["● Ran a command", "├ Stopped sleep · 2 calls", "└ Couldn't read main.ts"]);
     expect(pane).not.toContain("FAKEVALUE");
 
     await session.kill();
@@ -2210,19 +2296,31 @@ test.skipIf(!tmuxAvailable())(
     const failedRows = (lines: string[]) => lines.filter((line) => /^[├└] Exited 1 /.test(line));
     expect(failedRows(paneLines(pane))).toEqual(want);
     // None of the output's escapes reaches the terminal, not even as bytes
-    // the terminal would hide.
-    const noOutputEscapes = (recorded: string) => {
-      const bytes = readFileSync(recorded).toString("latin1");
-      for (const escape of ["\x1b(B", "\x1b)0", "\x1b#8", "\x1b%G", "file:///x"]) expect(bytes).not.toContain(escape);
+    // the terminal would hide. The tape has a frame header between two
+    // writes, so fx's writes are searched joined, and the whole file too
+    // (FXC-4196).
+    const noOutputEscapes = async (recorded: string) => {
+      const written = await recordedText(recorded, "each failed row's reason", (text) => {
+        const after = (name: string, reason: string) => {
+          const at = text.lastIndexOf(name);
+          return at >= 0 && text.indexOf(reason, at) > at;
+        };
+        return after("styled-build.sh", "Build failed") && after(" linked-check.sh", "Problems found") && after("bel-linked-check.sh", "Problems found");
+      });
+      const file = readFileSync(recorded).toString("latin1");
+      for (const escape of ["\x1b(B", "\x1b)0", "\x1b#8", "\x1b%G", "file:///x"]) {
+        expect(written).not.toContain(escape);
+        expect(file).not.toContain(escape);
+      }
     };
-    noOutputEscapes(tape!);
+    await noOutputEscapes(tape!);
 
     await session.kill();
     sessions.splice(sessions.indexOf(session), 1);
     const resumedTape = join(root.root, "resumed.fxtape");
     const { lines } = await resumeStory(root, gateway, finalText, resumedTape, { ready: /^ {2}Ran 3 commands /m });
     expect(failedRows(lines)).toEqual(want);
-    noOutputEscapes(resumedTape);
+    await noOutputEscapes(resumedTape);
   },
   TIMEOUT * 3,
 );
@@ -2625,7 +2723,7 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForComposer(TIMEOUT);
     const alphaRows = reopenFrames.flat().filter((line) => line.includes("alpha"));
     expect(alphaRows).toContain("● Starting alpha");
-    expect(alphaRows).not.toContain("● Messaging alpha");
+    expect(alphaRows.filter((line) => line.includes("● Messaging alpha"))).toEqual([]);
     expect(reopenFrames.at(-1)).toContain("● Started alpha");
   },
   TIMEOUT * 3,
@@ -3455,8 +3553,8 @@ test.skipIf(!tmuxAvailable())(
       "Denied https://example.com/p?a&token=[redacted]&b=1#x&y",
       "Denied https://example.com/cb#access_token=[redacted]&state=x",
       "Denied https://example.com/v1/[redacted]",
-      "Failed https://[redacted]@docs.example.org/p",
-      "Failed [redacted URL]",
+      "Couldn't fetch https://[redacted]@docs.example.org/p",
+      "Couldn't fetch [redacted URL]",
       "Denied https://example.com/n?next=https://[redacted]@other.com/x",
       "Denied https://example.com/s?a=[redacted]",
       "Denied https://example.com/q?next=https://[redacted]@other.com/x",
@@ -3527,7 +3625,7 @@ test.skipIf(!tmuxAvailable())(
     // A toolbox run of web_fetch reads as a direct call of it (`toolbox.shownBuiltinRun`).
     const expectFull = (screen: string) => {
       expectHidden(screen);
-      expect(screen).toContain(`Failed ${url}`);
+      expect(screen).toContain(`Couldn't fetch ${url}`);
       expect(screen.split(`extra: {"url":"[redacted URL]"}`).length - 1).toBe(5);
     };
     expectHidden(await session.captureFullScrollback());

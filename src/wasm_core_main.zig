@@ -57,6 +57,13 @@ pub fn main(init: std.process.Init) !void {
         providers.configured_fn = host_chat_completions.bundle;
         providers.configured_context = &custom_context.?;
     }
+    const provider_override = try providerOverrideFromEnv(config_runtime.providerEnvOverride(), if (custom_context) |*context| context else null);
+    const google_plan = try googlePlanOverrideFromEnv(io_mod.getenv("FX_GOOGLE_PLAN"), provider_override);
+    var google_context = host_google_gemini.Context{
+        .transport = js_host_stream_provider.transport,
+        .route = if (google_plan orelse false) .plan else .api_key,
+    };
+    providers.google.agent_stream = host_google_gemini.provider(&google_context);
     // The CLI's reader, which startup refuses an invalid value of, as it
     // refuses an FX_PROVIDER this core does not know.
     const ultrafast_override: ?bool = switch (config_runtime.ultrafastModeEnvOverride()) {
@@ -86,7 +93,7 @@ pub fn main(init: std.process.Init) !void {
         .mode_registry = builtin_modes.registry,
         .credential_override = io_mod.getenv("AI_GATEWAY_API_KEY"),
         // The CLI's readers: trimmed, and a blank value is unset.
-        .provider_override = try providerOverrideFromEnv(config_runtime.providerEnvOverride(), if (custom_context) |*context| context else null),
+        .provider_override = provider_override,
         // The JS host adds provider credentials at its fetch edge.
         .provider_auth_mode = .host_managed,
         .configured_providers_json = configured_providers,
@@ -109,7 +116,6 @@ const js_host_gateway_provider = gateway_provider.Provider{
 const codex_context = host_openai_codex.Context{ .transport = js_host_stream_provider.transport };
 // Mutable: it remembers the Grok client version between requests.
 var grok_context = host_xai_grok.Context{ .transport = js_host_stream_provider.transport };
-const google_context = host_google_gemini.Context{ .transport = js_host_stream_provider.transport };
 
 const js_host_provider_set = set: {
     var providers = provider_set.gateway_only(.{
@@ -138,11 +144,25 @@ const js_host_provider_set = set: {
     providers.google = .{
         .capabilities = google_gemini.bundle_capabilities,
         .presentation = provider_catalog.find(.google),
-        .agent_stream = host_google_gemini.provider(@constCast(&google_context)),
         .model_catalog = host_google_gemini.model_catalog_provider,
     };
     break :set providers;
 };
+
+/// Explicit Google plan route selection for libfx WebAssembly hosts. Fails
+/// closed on an invalid value or when paired with another provider.
+fn googlePlanOverrideFromEnv(
+    value: ?[]const u8,
+    provider: ?model_provider.ProviderId,
+) error{InvalidGooglePlan}!?bool {
+    const raw = value orelse return null;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    const enabled = types.parseEnvBool(trimmed) orelse return error.InvalidGooglePlan;
+    const is_google = if (provider) |selected| selected == .google else false;
+    if (!is_google) return error.InvalidGooglePlan;
+    return enabled;
+}
 
 /// libfx engines run Gateway, Google, Codex, Grok, or the configured provider, bound to
 /// its definition so saved sessions record it. Null keeps the startup provider.

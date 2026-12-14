@@ -704,6 +704,22 @@ test "approval identity is deterministic" {
     );
 }
 
+test "a command approval's identity and grant target keep the bytes an earlier fx gave them" {
+    const command_environment = @import("../execution/command_environment.zig");
+    const alloc = std.testing.allocator;
+    // The approval command as fx wrote it before its display read in words.
+    const earlier = "# shell.run profile=user shell=/bin/bash\ntouch x";
+    const now = try command_environment.formatApprovalCommand(alloc, .{ .user = "/bin/bash" }, "touch x");
+    defer alloc.free(now);
+    // A child's grant targets the request's command, so the same bytes match it.
+    try std.testing.expectEqualStrings(earlier, now);
+    const label = "Running touch x";
+    const before = preparedRequestFingerprint(.{ .label = label, .command = earlier });
+    const after = preparedRequestFingerprint(.{ .label = label, .command = now });
+    try std.testing.expectEqual(before, after);
+    try std.testing.expectEqual(stableApprovalId("child", "work", before), stableApprovalId("child", "work", after));
+}
+
 test "firstPendingForChild finds only that child's waiting request" {
     const alloc = std.testing.allocator;
     var registry = Registry{ .alloc = alloc };

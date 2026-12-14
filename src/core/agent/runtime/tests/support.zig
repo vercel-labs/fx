@@ -204,6 +204,8 @@ pub const FakeCompletion = struct {
     stream_error_after_chunks: ?anyerror = null,
     stream_error_after_tool_starts: ?anyerror = null,
     chunks: []const []const u8 = &.{},
+    /// How many reasoning blocks start, with no text, before the reasoning chunks.
+    reasoning_starts: usize = 0,
     reasoning_chunks: []const []const u8 = &.{},
     content: ?[]const u8 = null,
     provider_state_json: ?[]const u8 = null,
@@ -266,6 +268,8 @@ pub const FakeGateway = struct {
     request_teams: std.ArrayList(?[]u8) = .empty,
     request_session_ids: std.ArrayList(?[]u8) = .empty,
     admitted_requests: usize = 0,
+    /// Requests whose first byte the turn let go (`DeliveryCertainty.beginDelivery`).
+    delivered_requests: usize = 0,
     observe_request: ?*const fn (agent_stream_provider.ModelRequest) anyerror!void = null,
     /// A continued tail means history projection ended on an assistant
     /// message. Only tests of that repair may accept it.
@@ -383,7 +387,8 @@ pub const FakeGateway = struct {
             recordNetworkFailureEvidence(request, err);
             return err;
         }
-        request.delivery.markPossiblySent();
+        if (!request.delivery.beginDelivery()) return error.Cancelled;
+        self.delivered_requests += 1;
 
         if (completion.stream_error) |err| {
             recordNetworkFailureEvidence(request, err);
@@ -396,6 +401,7 @@ pub const FakeGateway = struct {
             return .{ .completed = .{} };
         }
 
+        for (0..completion.reasoning_starts) |_| request.events.emit(.reasoning_started);
         for (completion.reasoning_chunks) |chunk| request.events.emit(.{ .reasoning_delta = chunk });
         for (completion.chunks) |chunk| {
             request.events.emit(.{ .content_delta = chunk });
@@ -548,6 +554,9 @@ pub const FakeAgentRuntimeDeps = struct {
     image_folder_rules: bool = false,
     root_permission_mode: ?PermissionMode = null,
     cache_warmer: ?*cache_warmer.Warmer = null,
+    /// The error `push_event` returns after it frees the event, as a host
+    /// whose queue is out of memory does.
+    push_event_error: ?anyerror = null,
     /// Records each usage the agent loop saves, as a saved session would.
     record_usages: bool = false,
     recorded_usages: std.ArrayList(types.Usage) = .empty,
@@ -695,6 +704,8 @@ pub const FakeAgentRuntimeDeps = struct {
     diff_count: usize = 0,
     diff_preview: ?[]u8 = null,
     token_updates: std.ArrayList(types.TurnTokenProgress) = .empty,
+    /// Every turn phase the runtime published, in order.
+    turn_phases: std.ArrayList(types.TurnPhase) = .empty,
     lifecycle_events: std.ArrayList(types.ToolLifecycleEvent) = .empty,
     cancel_on_text: ?*std.atomic.Value(bool) = null,
     cancel_on_text_match: ?[]const u8 = null,
@@ -729,6 +740,8 @@ pub const FakeAgentRuntimeDeps = struct {
     cancel_on_execute_index: ?usize = null,
     cancel_on_execute_delay_ms: u64 = 0,
     ordinary_cancel_on_execute_name: ?[]const u8 = null,
+    /// A one-thread host's pulse, such as the browser terminal's.
+    cooperative_transport_pulse: ?agent_stream_provider.CooperativePulse = null,
     session_context: ?*session_runtime.SessionRuntime = null,
     validation_not_registered_names: []const []const u8 = &.{},
     validation_failure_names: []const []const u8 = &.{},
@@ -896,6 +909,15 @@ pub const FakeAgentRuntimeDeps = struct {
     /// from it and publishes its events and tool lifecycle to it. Its queue,
     /// events, and taken steering use `alloc`.
     steering_worker: ?*worker_runtime.WorkerRuntime = null,
+    /// Closes `steering_worker`'s queue for the exit as the first model request is about to leave, as an
+    /// exit that begins then does, and keeps its count in `exit_count` and what was still queued in
+    /// `exit_queue_left`.
+    exit_closes_queue_before_admit: bool = false,
+    /// As `exit_closes_queue_before_admit`, as the first request is about to send its first byte: after its
+    /// admission, before it may reach the provider.
+    exit_closes_queue_before_delivery: bool = false,
+    exit_count: worker_runtime.ExitQueueCount = .{},
+    exit_queue_left: ?usize = null,
     /// A host whose main loop holds mail for the turn in a hand-off until it
     /// posts it: what the fake does when an empty reply asks it to wait. Null
     /// leaves the hook unset, as in a host with no hand-off.
@@ -980,6 +1002,7 @@ pub const FakeAgentRuntimeDeps = struct {
         if (self.http_detail) |value| self.alloc.free(value);
         if (self.diff_preview) |value| self.alloc.free(value);
         self.token_updates.deinit(self.alloc);
+        self.turn_phases.deinit(self.alloc);
         for (self.lifecycle_events.items) |event| {
             worker_runtime.freeToolLifecycleEvent(self.alloc, event);
         }
@@ -998,6 +1021,7 @@ pub const FakeAgentRuntimeDeps = struct {
         return .{
             .ctx = self,
             .agent_stream_provider = self.agent_stream_provider,
+            .cooperative_transport_pulse = self.cooperative_transport_pulse,
             .tool_registry = self.tool_registry,
             .live_tool_authority = self.live_tool_authority,
             .tool_activity_recorder = self.tool_activity_recorder,
@@ -1062,6 +1086,8 @@ pub const FakeAgentRuntimeDeps = struct {
             .read_capabilities_for_launch_effort = if (self.launch_effort_catalog_read != null) readCapabilitiesForLaunchEffort else null,
             .settle_launch_effort = settleLaunchEffort,
             .model_catalog_failure = catalogFailure,
+            .admit_model_request = if (self.steering_worker != null) admitWorkerModelRequest else null,
+            .deliver_model_request = if (self.steering_worker != null) deliverWorkerModelRequest else null,
             .take_steering_boundary = if (self.steering_worker != null)
                 takeWorkerSteeringBoundary
             else if (self.steering_messages.len > 0 or
@@ -1267,6 +1293,30 @@ pub const FakeAgentRuntimeDeps = struct {
         const messages = try arena.alloc(worker_runtime.SteeringMessage, source.len);
         for (source, messages) |text, *copy| copy.* = .{ .text = try arena.dupe(u8, text), .author = self.steering_author };
         return .{ .continue_turn = messages };
+    }
+
+    /// Asks `steering_worker` whether the request may leave, as the app's callback does, after the exit's close
+    /// when `exit_closes_queue_before_admit` asks for it.
+    fn admitWorkerModelRequest(raw: *anyopaque, turn_id: u64) bool {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        const worker = self.steering_worker.?;
+        if (self.exit_closes_queue_before_admit and self.exit_queue_left == null) {
+            self.exit_queue_left = worker.queuedPromptCount();
+            self.exit_count = worker.closeQueueForExit();
+        }
+        return worker.admitModelRequest(turn_id);
+    }
+
+    /// Asks `steering_worker` whether the request may send its first byte, as the app's callback does, after the
+    /// exit's close when `exit_closes_queue_before_delivery` asks for it.
+    fn deliverWorkerModelRequest(raw: *anyopaque, turn_id: u64) bool {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        const worker = self.steering_worker.?;
+        if (self.exit_closes_queue_before_delivery and self.exit_queue_left == null) {
+            self.exit_queue_left = worker.queuedPromptCount();
+            self.exit_count = worker.closeQueueForExit();
+        }
+        return worker.deliverModelRequest(turn_id);
     }
 
     /// Takes steering from `steering_worker` and copies it into the turn's
@@ -1795,8 +1845,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .approval_intent = .mutation,
         };
         for (self.last_frozen_file_grants.items) |grant| {
-            self.alloc.free(grant.tool_name);
-            self.alloc.free(grant.target_path);
+            types.freePermissionGrant(self.alloc, grant);
         }
         self.last_frozen_file_grants.clearRetainingCapacity();
         for (authorization.grant_offer.?.grants) |grant| {
@@ -1914,16 +1963,11 @@ pub const FakeAgentRuntimeDeps = struct {
             try self.record("execute:{s}", .{call.name});
             self.last_execute_grant_count = request.session_grants.len;
             for (self.last_execute_grants.items) |grant| {
-                self.alloc.free(grant.tool_name);
-                self.alloc.free(grant.target_path);
+                types.freePermissionGrant(self.alloc, grant);
             }
             self.last_execute_grants.clearRetainingCapacity();
             for (request.session_grants) |grant| {
-                try self.last_execute_grants.append(self.alloc, .{
-                    .shell_epoch = grant.shell_epoch,
-                    .tool_name = try self.alloc.dupe(u8, grant.tool_name),
-                    .target_path = try self.alloc.dupe(u8, grant.target_path),
-                });
+                try types.appendPermissionGrantCopy(self.alloc, &self.last_execute_grants, grant);
             }
             if (request.live_authority) |live| {
                 self.last_live_authority_generation = live.generation;
@@ -2127,6 +2171,7 @@ pub const FakeAgentRuntimeDeps = struct {
     fn pushEvent(raw: *anyopaque, event: WorkerEvent) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         defer worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+        if (self.push_event_error) |err| return err;
         if (self.steering_worker) |worker| try worker.pushEvent(self.alloc, event);
         switch (event) {
             .model_call => |call| {
@@ -2135,8 +2180,10 @@ pub const FakeAgentRuntimeDeps = struct {
                 try self.model_calls.append(self.alloc, owned);
                 try self.record("model_call:{s}:{s}", .{ @tagName(call.outcome), call.model });
             },
+            .turn_phase_update => |update| try self.turn_phases.append(self.alloc, update.phase),
             .open_model_picker => try self.record("event:open_model_picker", .{}),
             .open_google_api_key_picker => try self.record("event:open_google_api_key_picker", .{}),
+            .open_provider_picker => try self.record("event:open_provider_picker", .{}),
             .clear_route_recovery_status => {
                 self.route_recovery_clear_count += 1;
                 try self.record("event:clear_route_recovery_status", .{});
@@ -2602,17 +2649,12 @@ fn freeStringList(alloc: Allocator, list: *std.ArrayList([]u8)) void {
 }
 
 fn appendGrant(alloc: Allocator, list: *std.ArrayList(PermissionGrant), grant: PermissionGrant) !void {
-    try list.append(alloc, .{
-        .shell_epoch = grant.shell_epoch,
-        .tool_name = try alloc.dupe(u8, grant.tool_name),
-        .target_path = try alloc.dupe(u8, grant.target_path),
-    });
+    try types.appendPermissionGrantCopy(alloc, list, grant);
 }
 
 fn freeGrantList(alloc: Allocator, list: *std.ArrayList(PermissionGrant)) void {
     for (list.items) |grant| {
-        alloc.free(grant.tool_name);
-        alloc.free(grant.target_path);
+        types.freePermissionGrant(alloc, grant);
     }
     list.deinit(alloc);
 }

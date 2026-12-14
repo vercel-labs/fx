@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import os
 import pathlib
 import subprocess
 import tempfile
 import unittest
 
+from scripts import zig_verbose
 from scripts.pgso.pipeline import unoptimized_bitcode_argv
 
 
@@ -30,6 +32,7 @@ class PgsoBuildStepTests(unittest.TestCase):
                     "--verbose",
                 ],
                 cwd=REPO_ROOT,
+                env=zig_verbose.without_color(os.environ),
                 capture_output=True,
                 text=True,
                 check=False,

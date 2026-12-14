@@ -123,6 +123,10 @@ fn selectStorageBackend(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) 
     return if (native_keychain.mayUseKeychainFor(os_tag, disable_switch)) .macos_keychain else .profile_file;
 }
 
+pub fn selectStoresInKeychain(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) bool {
+    return selectStorageBackend(os_tag, disable_switch) == .macos_keychain;
+}
+
 /// Whether the fx login is kept in the macOS Keychain rather than the profile file.
 pub fn storesInKeychain() bool {
     // A test's fake Keychain stands in for the login item alone. The other
@@ -1410,8 +1414,9 @@ pub const FakeOAuthKeychain = struct {
     /// does not hand over.
     fail_load: ?native_keychain.Error = null,
     /// Each load waits for `release`, as a slow Keychain helper does, for
-    /// `hold_limit_ms` at most.
-    hold_loads: bool = false,
+    /// `hold_limit_ms` at most. Atomic: a test turns it off while a load
+    /// that read it on another thread still waits.
+    hold_loads: std.atomic.Value(bool) = .init(false),
     released: std.Io.Event = .unset,
     load_started: std.Io.Event = .unset,
     /// Set when a load gave up waiting before the test released it.
@@ -1469,7 +1474,7 @@ pub const FakeOAuthKeychain = struct {
         const self: *FakeOAuthKeychain = @ptrCast(@alignCast(raw.?));
         self.load_calls += 1;
         self.load_started.set(io_mod.getIo());
-        if (self.hold_loads) self.released.waitTimeout(io_mod.getIo(), holdTimeout()) catch {
+        if (self.hold_loads.load(.acquire)) self.released.waitTimeout(io_mod.getIo(), holdTimeout()) catch {
             self.timed_out.store(true, .release);
         };
         if (self.fail_load) |err| return err;

@@ -66,9 +66,11 @@ fn directOutliving(_: ?*anyopaque, io: std.Io, options: std.process.SpawnOptions
 
 /// For a program about to exit. Sends SIGTERM to every server's process
 /// group and returns at once; a server that starts afterwards gets it as it
-/// starts. Their stdin closes when the program exits. Safe from any thread.
+/// starts. Their stdin closes when the program exits. Each server gets one
+/// SIGTERM, however many of the exit's steps ask for it. Safe from any
+/// thread.
 pub fn signalAllForExit(io: std.Io) void {
-    everyone.exiting.store(true, .seq_cst);
+    if (everyone.exiting.swap(true, .seq_cst)) return;
     everyone.mutex.lockUncancelable(io);
     defer everyone.mutex.unlock(io);
     var it = everyone.list.first;
@@ -76,6 +78,22 @@ pub fn signalAllForExit(io: std.Io) void {
         const p: *Process = @fieldParentPtr("node", node);
         p.signal(.term);
     }
+}
+
+/// How many servers still run, not yet reaped: after `signalAllForExit`, the
+/// ones that have not ended on their own yet.
+pub fn runningForExit(io: std.Io) usize {
+    everyone.mutex.lockUncancelable(io);
+    defer everyone.mutex.unlock(io);
+    var running: usize = 0;
+    var it = everyone.list.first;
+    while (it) |node| : (it = node.next) {
+        const p: *Process = @fieldParentPtr("node", node);
+        p.pid_lock.lockUncancelable(io);
+        defer p.pid_lock.unlock(io);
+        if (p.pid != null) running += 1;
+    }
+    return running;
 }
 
 /// The helper that stops what is left of the servers once the program is

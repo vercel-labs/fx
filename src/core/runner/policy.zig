@@ -11,9 +11,10 @@ const copy_scope = @import("copy_scope.zig");
 const copy_writer = @import("copy_writer.zig");
 const decide = @import("decide.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
-const fmt_rt = @import("../shared/fmt_rt.zig");
+const error_words = @import("../shared/error_words.zig");
 const io_mod = @import("../shared/io.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
+const no_follow = @import("no_follow.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
@@ -341,24 +342,24 @@ fn read(self: *Policy, arena: Allocator, fx_home: []const u8, home: []const u8) 
     const zio = io_mod.getIo();
     var home_dir = io_mod.openDirAbsoluteNoFollow(fx_home, .{ .iterate = true }) catch |err| {
         if (err == error.FileNotFound) return;
-        return invalid(self, arena, "could not open {s}: {s}", .{ fx_home, @errorName(err) });
+        return invalid(self, arena, "could not open {s}: {f}", .{ fx_home, no_follow.words(fx_home, fx_home, err) });
     };
     defer home_dir.close(zio);
     var home_root: io_mod.VerifiedDir = .{ .dir = home_dir };
     var sandbox = (io_mod.openRealDirIfPresent(&home_root, "sandbox") catch |err| {
-        return invalid(self, arena, "could not open {s}/sandbox: {s}", .{ fx_home, @errorName(err) });
+        return invalid(self, arena, "could not open {s}/sandbox: {f}", .{ fx_home, error_words.of(err) });
     }) orelse return;
     defer sandbox.close();
 
     const config_path = try std.Io.Dir.path.join(arena, &.{ fx_home, "sandbox", "config.json" });
     var file = io_mod.openExistingReadOnlyRegularFile(sandbox.dir, "config.json", .follow) catch |err| {
         if (err == error.FileNotFound) return;
-        return invalid(self, arena, "could not open {s}: {s}", .{ config_path, @errorName(err) });
+        return invalid(self, arena, "could not open {s}: {f}", .{ config_path, error_words.of(err) });
     };
     defer file.close(zio);
     const text = io_mod.readFileToEnd(arena, &file, max_config_bytes) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return invalid(self, arena, "could not read {s} (at most 256 KiB): {s}", .{ config_path, @errorName(err) });
+        return invalid(self, arena, "could not read {s} (at most 256 KiB): {f}", .{ config_path, error_words.of(err) });
     };
 
     var diagnostic: config.Diagnostic = .{};
@@ -370,7 +371,7 @@ fn read(self: *Policy, arena: Allocator, fx_home: []const u8, home: []const u8) 
 }
 
 fn invalid(self: *Policy, arena: Allocator, comptime format: []const u8, args: anytype) Allocator.Error!void {
-    self.loaded = .{ .invalid = try fmt_rt.allocPrint(arena, format, args) };
+    self.loaded = .{ .invalid = try arena.print(format, args) };
 }
 
 const testing = std.testing;
@@ -646,4 +647,65 @@ test "policy_consent symlinked worktree resolves links before matching copy" {
     const cov = try policy.coversWorktree(arena.allocator(), link_app);
     try testing.expect(cov.covered);
     try testing.expectEqualStrings(real_app, cov.real_root);
+}
+test "a sandbox config fx can't read says why in words, not by its error's name" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+    const fx_home = try makeFxHome(alloc, tmp.dir);
+    defer alloc.free(fx_home);
+
+    // Past the 256 KiB a config may hold.
+    const large = try alloc.alloc(u8, max_config_bytes + 1);
+    defer alloc.free(large);
+    @memset(large, ' ');
+    try writeConfigFile(tmp.dir, large);
+    {
+        const policy = try load(alloc, fx_home, "/Users/example");
+        defer policy.destroy();
+        const expected = try alloc.print("could not read {s}/sandbox/config.json (at most 256 KiB): the file is too large", .{fx_home});
+        defer alloc.free(expected);
+        try testing.expectEqualStrings(expected, policy.message());
+    }
+
+    // A folder where the config file goes.
+    try tmp.dir.deleteFile(testing.io, "fxhome/sandbox/config.json");
+    try tmp.dir.createDirPath(testing.io, "fxhome/sandbox/config.json");
+    {
+        const policy = try load(alloc, fx_home, "/Users/example");
+        defer policy.destroy();
+        const expected = try alloc.print("could not open {s}/sandbox/config.json: it is a link, or not the kind of file or folder fx expects", .{fx_home});
+        defer alloc.free(expected);
+        try testing.expectEqualStrings(expected, policy.message());
+    }
+}
+
+test "an fx home that is not a folder or is a link says why in words when the config loads" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = testing.allocator;
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const fx_home = try std.Io.Dir.path.join(alloc, &.{ root, "fxhome" });
+    defer alloc.free(fx_home);
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "fxhome", .data = "not a folder" });
+    {
+        const policy = try load(alloc, fx_home, "/Users/example");
+        defer policy.destroy();
+        const expected = try alloc.print("could not open {s}: a part of the path is not a folder", .{fx_home});
+        defer alloc.free(expected);
+        try testing.expectEqualStrings(expected, policy.message());
+    }
+
+    try tmp.dir.deleteFile(testing.io, "fxhome");
+    try tmp.dir.createDirPath(testing.io, "elsewhere");
+    try tmp.dir.symLink(testing.io, "elsewhere", "fxhome", .{ .is_directory = true });
+    {
+        const policy = try load(alloc, fx_home, "/Users/example");
+        defer policy.destroy();
+        const expected = try alloc.print("could not open {s}: it is a link, which fx does not follow", .{fx_home});
+        defer alloc.free(expected);
+        try testing.expectEqualStrings(expected, policy.message());
+    }
 }

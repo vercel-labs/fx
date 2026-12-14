@@ -1119,7 +1119,7 @@ const TestApp = struct {
         self.held_work_logs += 1;
     }
 
-    fn writeDomainNotice(self: *TestApp, notice: types.SemanticNotice, _: bool) !void {
+    pub fn writeDomainNotice(self: *TestApp, notice: types.SemanticNotice, _: bool) !void {
         if (self.notice_fail_always) return error.WriteNoticeFailed;
         if (self.notice_fail_once) {
             self.notice_fail_once = false;
@@ -1148,7 +1148,7 @@ const StreamOnlyApp = struct {
     fn requestUpgradeRelaunch(_: *StreamOnlyApp, _: []const u8) !void {}
     fn requestResumeHandoffForUpgrade(_: *StreamOnlyApp, _: anytype) void {}
 
-    fn writeDomainNotice(self: *StreamOnlyApp, notice: types.SemanticNotice, _: bool) !void {
+    pub fn writeDomainNotice(self: *StreamOnlyApp, notice: types.SemanticNotice, _: bool) !void {
         try self.notices.appendSlice(self.alloc, notice.body);
     }
 
@@ -1530,7 +1530,7 @@ const NoUpgradeHostApp = struct {
     fn requestUpgradeRelaunch(_: *NoUpgradeHostApp, _: []const u8) !void {}
     fn requestResumeHandoffForUpgrade(_: *NoUpgradeHostApp, _: anytype) void {}
 
-    fn writeDomainNotice(self: *NoUpgradeHostApp, notice: types.SemanticNotice, _: bool) !void {
+    pub fn writeDomainNotice(self: *NoUpgradeHostApp, notice: types.SemanticNotice, _: bool) !void {
         try self.notices.appendSlice(self.alloc, notice.body);
     }
 
@@ -2618,23 +2618,13 @@ test "app_upgrade_runtime auto-restart holds while any menu, picker, or catalog 
 
 test "app_upgrade_runtime auto-restart holds while any stashed or off-screen draft is non-empty" {
     const alloc = std.testing.allocator;
-    {
+    // Every model picker's set-aside draft holds it: Ctrl+P's, a card's, and
+    // a worker's Gemini API key prompt's.
+    for (std.enums.values(core_input_runtime.ModelPicker)) |picker| {
         var app = TestApp{ .alloc = alloc };
         defer app.deinit();
         app.upgrader.state = .ready;
-        app.input_runtime.model_picker_draft = .{ .picker = .ctrl_p, .draft = try captureStashText(alloc, "ctrl+p draft") };
-        try expectAutoRestartHeldUntilCleared(&app, struct {
-            fn clear(a: *TestApp) void {
-                if (a.input_runtime.model_picker_draft) |*d| d.draft.deinit(a.alloc);
-                a.input_runtime.model_picker_draft = null;
-            }
-        }.clear);
-    }
-    {
-        var app = TestApp{ .alloc = alloc };
-        defer app.deinit();
-        app.upgrader.state = .ready;
-        app.input_runtime.model_picker_draft = .{ .picker = .agent_choice, .draft = try captureStashText(alloc, "card picker draft") };
+        app.input_runtime.model_picker_draft = .{ .picker = picker, .draft = try captureStashText(alloc, "picker draft") };
         try expectAutoRestartHeldUntilCleared(&app, struct {
             fn clear(a: *TestApp) void {
                 if (a.input_runtime.model_picker_draft) |*d| d.draft.deinit(a.alloc);
