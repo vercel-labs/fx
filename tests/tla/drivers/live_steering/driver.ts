@@ -81,7 +81,7 @@ function buildLab(source: string, out: string, name: string): string {
 async function loadGraph(out: string): Promise<{ states: Map<string, Model>; next: Map<string, Edge[]>; init: string }> {
   const dir = join(out, "graph");
   const cfg = ["INIT Init", "NEXT Next", "CONSTANTS", `    N = ${N}`, `    MaxLive = ${MaxLive}`,
-    `    MaxTalker = ${MaxTalker}`, `    MaxRestarts = ${MaxRestarts}`, `    Bug = "none"`,
+    `    MaxTalker = ${MaxTalker}`, `    MaxRestarts = ${MaxRestarts}`, "    Faults = TRUE", `    Bug = "none"`,
     "    WorkerStarts <- NoStep", ""].join("\n");
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "Driver.cfg"), cfg);

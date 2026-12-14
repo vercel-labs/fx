@@ -19,6 +19,9 @@
 #   status-posts           a status reply also posts its input     NoRevival
 #   close-saves-withdrawn  a close saves a withdrawn input         NoRevival
 #
+# simulate-ideal.cfg and simulate-nonideal.cfg check 20,000 random behaviors
+# of up to 60 steps past the exhaustive bounds, without and with faults.
+#
 # bun tests/tla/drivers/live_steering/driver.ts walks the module along the
 # design's state graph.
 #
@@ -45,4 +48,6 @@ LiveSteering mutant-close-saves-handed PostOnce
 LiveSteering mutant-unbounded-talker TalkerBounded
 LiveSteering mutant-status-posts NoRevival
 LiveSteering mutant-close-saves-withdrawn NoRevival
+LiveSteering simulate-ideal simulate -simulate num=20000 -depth 60 -seed 1
+LiveSteering simulate-nonideal simulate -simulate num=20000 -depth 60 -seed 1
 VERDICTS

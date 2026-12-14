@@ -21,6 +21,10 @@
 (* `out` and `err` are the decision of the last step, which the driver     *)
 (* compares with the module's (tests/tla/drivers/live_steering/driver.ts). *)
 (*                                                                         *)
+(* Faults = FALSE leaves out every step where something goes wrong or is  *)
+(* taken back: a refusal, a withdrawal, a Talker or post failure, a        *)
+(* dismissal, a cancel, and a close, for check.sh's ideal simulation.      *)
+(*                                                                         *)
 (* Bug plants one defect for check.sh:                                     *)
 (*   "tool_waits_for_talker"  a tool starts only once no Talker request is *)
 (*                            out                                          *)
@@ -36,7 +40,7 @@
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS N, MaxLive, MaxTalker, MaxRestarts, Bug
+CONSTANTS N, MaxLive, MaxTalker, MaxRestarts, Faults, Bug
 
 Inputs == 1..N
 
@@ -168,12 +172,14 @@ Admit(i) ==
     /\ UNCHANGED <<nextOrder, next, revoked, lateReply, lateAnswer, saved, closed, restarts, worker>>
 
 Refuse(i) ==
+    /\ Faults
     /\ ~closed /\ phase[i] = "unchecked"
     /\ Settle("Refuse", i, Set(phase, i, "gone"), order, << >>)
     /\ revoked' = [revoked EXCEPT ![i] = TRUE]
     /\ UNCHANGED <<nextOrder, next, lateReply, lateAnswer, saved, closed, restarts, worker>>
 
 Withdraw(i) ==
+    /\ Faults
     /\ ~closed /\ phase[i] \in Withdrawable
     /\ Settle("Withdraw", i, Set(phase, i, "gone"), order, << >>)
     /\ revoked' = [revoked EXCEPT ![i] = TRUE]
@@ -199,7 +205,7 @@ Status(i) ==
 
 Redirect(i) == Reply("Redirect", i, Set(phase, i, "ready"), <<Eff("show", i)>>) /\ UNCHANGED revoked
 Clarify(i) == Reply("Clarify", i, Set(phase, i, "asking"), <<Eff("ask", i)>>) /\ UNCHANGED revoked
-Fail(i) == Reply("Fail", i, Set(phase, i, "ready"), <<Eff("notice", i)>>) /\ UNCHANGED revoked
+Fail(i) == Faults /\ Reply("Fail", i, Set(phase, i, "ready"), <<Eff("notice", i)>>) /\ UNCHANGED revoked
 
 Answer(i) ==
     /\ ~closed /\ phase[i] = "asking"
@@ -209,6 +215,7 @@ Answer(i) ==
     /\ UNCHANGED <<next, revoked, lateReply, saved, closed, restarts, worker>>
 
 Dismiss(i) ==
+    /\ Faults
     /\ ~closed /\ phase[i] = "asking"
     /\ Settle("Dismiss", i, Set(phase, i, "gone"), order, << >>)
     /\ revoked' = [revoked EXCEPT ![i] = TRUE]
@@ -217,6 +224,7 @@ Dismiss(i) ==
 
 \* The post did not reach the worker, so it does not count.
 PostFails(i) ==
+    /\ Faults
     /\ ~closed /\ phase[i] = "posted"
     /\ SettlePosts("PostFails", i, Set(phase, i, "held"), order, [posts EXCEPT ![i] = @ - 1], <<Eff("notice", i)>>)
     /\ UNCHANGED <<nextOrder, next, revoked, lateReply, lateAnswer, saved, closed, restarts, worker>>
@@ -248,6 +256,7 @@ LateAnswer(i) ==
     /\ UNCHANGED worker
 
 Cancel ==
+    /\ Faults
     /\ ~closed
     /\ Settle("Cancel", 0, [j \in Inputs |-> IF phase[j] \in Live THEN "gone" ELSE phase[j]], order,
               <<Eff("cancel_owned", 0)>>)
@@ -274,6 +283,7 @@ Saves(i) ==
     \/ (Bug = "close_saves_withdrawn" /\ phase[i] = "gone" /\ revoked[i])
 
 Close ==
+    /\ Faults
     /\ ~closed
     /\ LET kept == {i \in Inputs : Saves(i)} IN
        /\ saved' = [i \in Inputs |-> IF i \in kept
