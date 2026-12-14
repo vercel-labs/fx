@@ -230,10 +230,6 @@ pub const Clipboard = struct {
         ?*anyopaque,
         std.mem.Allocator,
     ) ClipboardError!?[]u8 = read_text_unavailable,
-    /// Whether `copy` starts a child and waits for it, as the native
-    /// clipboard does on macOS and Linux. Only such a copy is the input
-    /// loop's listed wait (`input_loop_guard.KnownWait`).
-    starts_child: bool = false,
 
     /// Borrows `text` for this call. The caller retains ownership. Returns
     /// `false` when the host has no clipboard implementation.

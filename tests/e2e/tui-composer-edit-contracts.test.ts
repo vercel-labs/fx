@@ -111,6 +111,18 @@ async function startFx(
   const clipboardTextShim = [
     "#!/bin/sh",
     `state="${clipboardDir}"`,
+    // A copy, pbcopy or xclip without -o, notes its start, waits while the
+    // test holds it (well under fx's 2 second limit), then keeps what it
+    // read, or fails.
+    `copying=0`,
+    `[ "$(basename "$0")" = pbcopy ] && copying=1`,
+    `if [ "$(basename "$0")" = xclip ]; then copying=1; for arg in "$@"; do [ "$arg" = -o ] && copying=0; done; fi`,
+    `if [ $copying = 1 ]; then`,
+    `  echo $$ >> "$state/copy-started"`,
+    `  i=0; while [ -f "$state/copy-hold" ] && [ $i -lt 120 ]; do sleep 0.01; i=$((i+1)); done`,
+    `  if [ -f "$state/copy-fail" ]; then cat > /dev/null; exit 1; fi`,
+    `  cat >> "$state/copied"; printf '\\n' >> "$state/copied"; exit 0`,
+    `fi`,
     `if [ -f "$state/fail" ]; then echo "clipboard helper failed" >&2; exit 2; fi`,
     // A clipboard that holds only an image has no text: xclip says so and
     // fails, and pbpaste prints nothing.
@@ -120,13 +132,15 @@ async function startFx(
     `fi`,
     `if [ -f "$state/text" ]; then cat "$state/text"; fi`,
   ].join("\n") + "\n";
-  // Every clipboard text read leaves a line, so a test can show none ran.
+  // Every clipboard text read leaves a line, so a test can show none ran. A
+  // copy ends before that line, so it leaves none.
   const clipboardTextShimWithLog = clipboardTextShim.replace(
-    "#!/bin/sh\n",
-    `#!/bin/sh\necho read >> "${clipboardDir}/reads"\n`,
+    `if [ -f "$state/fail" ]`,
+    `echo read >> "${clipboardDir}/reads"\nif [ -f "$state/fail" ]`,
   );
   writeShim(binDir, "osascript", "#!/bin/sh\nexit 1\n");
   writeShim(binDir, "pbpaste", clipboardTextShimWithLog);
+  writeShim(binDir, "pbcopy", clipboardTextShimWithLog);
   writeShim(binDir, "xclip", clipboardTextShimWithLog);
   writeFileSync(
     join(home, ".fx", "settings.json"),
@@ -237,6 +251,63 @@ function fakeClipboardTextReads(): number {
 function setFakeClipboardFailure(): void {
   writeFileSync(join(root!, "clipboard", "fail"), "");
 }
+
+function clipboardStatePath(name: string): string {
+  return join(root!, "clipboard", name);
+}
+
+/// Holds each copy the fake clipboard starts until releaseFakeCopies, or
+/// for about 1.2 seconds at most.
+function holdFakeCopies(): void {
+  writeFileSync(clipboardStatePath("copy-hold"), "");
+}
+
+function releaseFakeCopies(): void {
+  rmSync(clipboardStatePath("copy-hold"), { force: true });
+}
+
+function failFakeCopies(fail: boolean): void {
+  if (fail) writeFileSync(clipboardStatePath("copy-fail"), "");
+  else rmSync(clipboardStatePath("copy-fail"), { force: true });
+}
+
+/// What the fake clipboard's copies kept, each followed by a line break.
+function fakeCopies(): string {
+  const path = clipboardStatePath("copied");
+  return existsSync(path) ? readFileSync(path, "utf8") : "";
+}
+
+function fakeCopyStarts(): number {
+  const path = clipboardStatePath("copy-started");
+  return existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean).length : 0;
+}
+
+/// The box text that the new session's draft file keeps, or null when it
+/// keeps none (`draft_saver.zig`).
+function newSessionDraft(): string | null {
+  const draftsRoot = join(root!, "home", ".fx", "drafts");
+  if (!existsSync(draftsRoot)) return null;
+  for (const name of readdirSync(draftsRoot)) {
+    const path = join(draftsRoot, name, "draft.json");
+    if (existsSync(path)) return JSON.parse(readFileSync(path, "utf8")).text;
+  }
+  return null;
+}
+
+async function waitUntil(check: () => boolean, timeoutMs = TIMEOUT): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) return true;
+    await Bun.sleep(20);
+  }
+  return check();
+}
+
+// Cmd+A, Cmd+C, and Cmd+X, as a terminal with the kitty keyboard protocol
+// sends them.
+const CMD_A = ["1b", "5b", "39", "37", "3b", "39", "75"];
+const CMD_C = ["1b", "5b", "39", "39", "3b", "39", "75"];
+const CMD_X = ["1b", "5b", "31", "32", "30", "3b", "39", "75"];
 
 /// The folders fx captures prompt images into, outside the session store,
 /// until a turn saves them (D44).
@@ -839,6 +910,78 @@ tmuxTest(
     await active.sendHexBytes(["16"]);
     const pane = await active.waitForText("no image or text found on clipboard", TIMEOUT);
     expect(hasEmptyComposer(pane)).toBe(true);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "Cmd+C copies the selection while typing stays live, and a failed copy says so on the status line",
+  async () => {
+    const active = await startFx(false);
+    await active.sendLiteralText("copy this line");
+    await active.waitForText("copy this line", TIMEOUT);
+
+    await active.sendHexBytes(CMD_A);
+    holdFakeCopies();
+    await active.sendHexBytes(CMD_C);
+    expect(await waitUntil(() => fakeCopyStarts() === 1)).toBe(true);
+    // The copy waits, and the composer still takes keys.
+    await active.sendKeys("End");
+    await active.sendLiteralText(" typed while copying");
+    await active.waitForText("copy this line typed while copying", TIMEOUT);
+    expect(existsSync(clipboardStatePath("copy-hold"))).toBe(true);
+    expect(fakeCopies()).toBe("");
+    releaseFakeCopies();
+    expect(await waitUntil(() => fakeCopies() === "copy this line\n")).toBe(true);
+
+    failFakeCopies(true);
+    await active.sendHexBytes(CMD_A);
+    await active.sendHexBytes(CMD_C);
+    const pane = await active.waitForText("Failed to copy to clipboard.", TIMEOUT);
+    expect(pane).toContain("copy this line typed while copying");
+    expect(fakeCopyStarts()).toBe(2);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "Cmd+X keeps the text when the selection changes during its copy or the copy fails, and cuts it otherwise",
+  async () => {
+    const active = await startFx(false);
+    await active.sendLiteralText("cut this line");
+    await active.waitForText("cut this line", TIMEOUT);
+
+    // The person moves to the end and types while the copy runs: the cut
+    // would delete text the key did not select, so the text stays.
+    await active.sendHexBytes(CMD_A);
+    holdFakeCopies();
+    await active.sendHexBytes(CMD_X);
+    expect(await waitUntil(() => fakeCopyStarts() === 1)).toBe(true);
+    await active.sendKeys("End");
+    await active.sendLiteralText("!");
+    await active.waitForText("cut this line!", TIMEOUT);
+    releaseFakeCopies();
+    let pane = await active.waitForText("The composer changed during the copy, so the selection was not cut.", TIMEOUT);
+    expect(pane).toContain("cut this line!");
+    expect(fakeCopies()).toBe("cut this line\n");
+    expect(await waitUntil(() => newSessionDraft() === "cut this line!")).toBe(true);
+
+    failFakeCopies(true);
+    await active.sendHexBytes(CMD_A);
+    await active.sendHexBytes(CMD_X);
+    pane = await active.waitForText("Failed to copy to clipboard, so the selection was not cut.", TIMEOUT);
+    expect(pane).toContain("cut this line!");
+
+    failFakeCopies(false);
+    await active.sendHexBytes(CMD_A);
+    await active.sendHexBytes(CMD_X);
+    expect(await waitUntil(() => fakeCopies() === "cut this line\ncut this line!\n")).toBe(true);
+    await active.waitForPane((current) => !current.includes("cut this line!"), TIMEOUT);
+    // The cut lands in a tick, and the draft saver still sees it: the box is
+    // empty, so the draft goes.
+    expect(await waitUntil(() => newSessionDraft() === null)).toBe(true);
     expectCleanRuntime(active);
   },
   TIMEOUT,
