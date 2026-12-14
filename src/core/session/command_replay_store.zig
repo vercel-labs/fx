@@ -2133,8 +2133,9 @@ test "the agent's projection takes a replay in runs and makes the blocks it made
     }
     // Lines at and past the line limit, each after a line of the other
     // stream: one that fills the limit before its break, one that fills it
-    // before the other stream, and one past twice the limit with no break
-    // at the end. A frame holds at most half the limit.
+    // before the other stream, one whose few first bytes put the limit
+    // inside a run, so the run must stop there, and one past twice the
+    // limit with no break at the end. A frame holds at most half the limit.
     const half = try arena.alloc(u8, max_agent_line_bytes / 2);
     @memset(half, 'y');
     try capture.appendAcceptedRequired(arena, .stderr, "first\n");
@@ -2142,6 +2143,10 @@ test "the agent's projection takes a replay in runs and makes the blocks it made
     try capture.appendAcceptedRequired(arena, .stdout, "\nafter\n");
     try capture.appendAcceptedRequired(arena, .stderr, "second\n");
     for (0..2) |_| try capture.appendAcceptedRequired(arena, .stdout, half);
+    try capture.appendAcceptedRequired(arena, .stderr, "third\n");
+    try capture.appendAcceptedRequired(arena, .stdout, "abc");
+    for (0..3) |_| try capture.appendAcceptedRequired(arena, .stdout, half);
+    try capture.appendAcceptedRequired(arena, .stdout, "\n");
     try capture.appendAcceptedRequired(arena, .stderr, "z\n");
     for (0..4) |_| try capture.appendAcceptedRequired(arena, .stdout, half);
     try capture.appendAcceptedRequired(arena, .stdout, "tail");
