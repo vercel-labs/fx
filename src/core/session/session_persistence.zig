@@ -6,6 +6,7 @@
 const std = @import("std");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const draft_saver = @import("draft_saver.zig");
+const hand_off = @import("hand_off.zig");
 const builtin = @import("builtin");
 const model_provider = @import("../config/model_provider.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -2109,36 +2110,8 @@ pub const TranscriptArchiveRead = struct {
     }
 };
 
-/// A task whose owner ended while it still ran: the Ctrl+O archive read,
-/// the picker's open, or the pending-input restore of an agent that closed.
-/// Each such task embeds one, which `handed_off` lists.
-pub const HandOff = struct {
-    next: ?*HandOff = null,
-    /// The store the task reads through.
-    store: *session_adapter.Store,
-    /// That store, once its owner ended too: it goes with the last listed
-    /// task that reads through it.
-    store_to_free: ?OwnedStore = null,
-    ops: *const Ops,
-
-    pub const Ops = struct {
-        /// Whether the task ended: its `done`, with acquire.
-        ended: *const fn (*HandOff) bool,
-        /// Awaits the ended task, a finished wait, and frees it.
-        free: *const fn (*HandOff) void,
-    };
-};
-
-/// A session store and the allocator that frees it.
-pub const OwnedStore = struct {
-    store: *session_adapter.Store,
-    alloc: Allocator,
-
-    fn free(owned: OwnedStore) void {
-        owned.store.deinit(owned.alloc);
-        owned.alloc.destroy(owned.store);
-    }
-};
+pub const HandOff = hand_off.HandOff;
+pub const OwnedStore = hand_off.OwnedStore;
 
 /// The tasks that ended owners handed off while they still ran, each asked
 /// to stop, and the stores they read through whose owners ended too. A store
@@ -2154,7 +2127,7 @@ const HandedOffTasks = struct {
     head: ?*HandOff = null,
 
     /// Takes a task that still runs, which reads through `store`.
-    fn takeTask(self: *HandedOffTasks, link: *HandOff, store: *session_adapter.Store, ops: *const HandOff.Ops) void {
+    fn takeTask(self: *HandedOffTasks, link: *HandOff, store: ?*session_adapter.Store, ops: *const HandOff.Ops) void {
         link.* = .{ .store = store, .ops = ops };
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -2232,13 +2205,7 @@ const HandedOffTasks = struct {
 
 var handed_off: HandedOffTasks = .{};
 
-/// Raised each time a task that can be handed off ends, for `awaitHandedOffTasks`.
-var handed_off_tasks_ended: std.atomic.Value(u32) = .init(0);
-
-fn noteHandedOffTaskEnded() void {
-    _ = handed_off_tasks_ended.fetchAdd(1, .seq_cst);
-    io_mod.getIo().futexWake(u32, &handed_off_tasks_ended.raw, std.math.maxInt(u32));
-}
+const noteHandedOffTaskEnded = hand_off.noteTaskEnded;
 
 /// Test-only: the stores `handed_off` freed.
 var handed_off_stores_freed: std.atomic.Value(u32) = .init(0);
@@ -2277,7 +2244,7 @@ pub fn reapHandedOffTasks() void {
 pub fn awaitHandedOffTasks(deadline_ms: ?i64) void {
     const io = io_mod.getIo();
     while (true) {
-        const seen = handed_off_tasks_ended.load(.seq_cst);
+        const seen = hand_off.tasks_ended.load(.seq_cst);
         const left = handed_off.reap();
         if (left == 0) return;
         const timeout: std.Io.Timeout = if (deadline_ms) |deadline| timeout: {
@@ -2288,7 +2255,7 @@ pub fn awaitHandedOffTasks(deadline_ms: ?i64) void {
             }
             break :timeout .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } };
         } else .none;
-        io.futexWaitTimeout(u32, &handed_off_tasks_ended.raw, seen, timeout) catch |err| switch (err) {
+        io.futexWaitTimeout(u32, &hand_off.tasks_ended.raw, seen, timeout) catch |err| switch (err) {
             // The loop looks at the list again either way.
             error.Canceled => {},
         };
@@ -2795,6 +2762,17 @@ pub const Persistence = struct {
         self.deinitWithCatalog(alloc, .free);
     }
 
+    /// Ends the draft saver without waiting (R2.1): the folder's lock goes,
+    /// unless a write that still runs keeps it, and each task that still
+    /// runs goes to `handed_off`. It reads through no store.
+    pub fn endDraft(self: *Persistence) void {
+        var left = self.draft.end();
+        while (left) |task| {
+            left = task.next;
+            handed_off.takeTask(&task.hand_off, null, &draft_saver.Task.hand_off_ops);
+        }
+    }
+
     /// What a person chooses in a session: `/model` and `/provider` choose
     /// the provider and model as one pair, the rest one value each.
     pub const PersonChoice = enum { pair, effort, fast_mode, ultrafast_mode };
@@ -2906,6 +2884,7 @@ pub const Persistence = struct {
         if (catalog == .free) self.session_picker_cache.deinit();
         self.fork_menu.close(alloc);
         self.title_generation.deinit();
+        self.endDraft();
         // Before the store, which the readers read through: a read that
         // still runs takes the store with it (`handed_off`).
         self.transcript_archive_read.deinit();
@@ -4484,4 +4463,72 @@ test "closing an agent while a pending input restore that a session switch retir
     CloseTestHold.letGo();
     awaitHandedOffTasks(null);
     try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
+}
+
+test "closing an agent ends its draft saver, so the draft folder's lock goes with it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(root);
+    const folder = try std.Io.Dir.path.join(std.testing.allocator, &.{ root, "workspace-draft" });
+    defer std.testing.allocator.free(folder);
+
+    var persistence: Persistence = undefined;
+    Persistence.initInto(&persistence);
+    // A new session's draft folder, which one window at a time keeps.
+    try persistence.draft.bind(1, folder, true, 1024, 0);
+    while (!persistence.draft.task.?.done.load(.acquire)) std.Thread.yield() catch {};
+    persistence.draft.poll(folder, "", 1024, 0);
+    try std.testing.expect(persistence.draft.ready);
+    // The agent closes on the input loop, as `/close` of the first instance ends its persistence.
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    persistence.deinit(std.testing.allocator);
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    expectNoHandedOffTasksForTest();
+
+    // Another window that starts a new session in this workspace can keep its draft.
+    var other: draft_saver.DraftSaver = .{};
+    defer other.deinit();
+    try other.bind(1, folder, true, 1024, 0);
+    while (!other.task.?.done.load(.acquire)) std.Thread.yield() catch {};
+    other.poll(folder, "", 1024, 0);
+    try std.testing.expect(other.ready);
+}
+
+test "closing an agent while its draft's open still runs hands the open off, and its lock goes once it ended" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(root);
+    const folder = try std.Io.Dir.path.join(std.testing.allocator, &.{ root, "workspace-draft" });
+    defer std.testing.allocator.free(folder);
+
+    var persistence: Persistence = undefined;
+    Persistence.initInto(&persistence);
+    // The open takes the folder's lock: it is held before it starts.
+    draft_saver.holdNextTaskForTest();
+    defer draft_saver.letHeldTaskGoForTest();
+    try persistence.draft.bind(1, folder, true, 1024, 0);
+    draft_saver.waitHeldTaskForTest();
+
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    persistence.deinit(std.testing.allocator);
+    input_loop_guard.leave();
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expect(draft_saver.heldTaskInsideForTest());
+    try std.testing.expectEqual(@as(usize, 1), handedOffTasksForTest());
+
+    // Once the open ended, the exit's await frees it and its lock.
+    draft_saver.letHeldTaskGoForTest();
+    awaitHandedOffTasks(null);
+    expectNoHandedOffTasksForTest();
+    var other: draft_saver.DraftSaver = .{};
+    defer other.deinit();
+    try other.bind(1, folder, true, 1024, 0);
+    while (!other.task.?.done.load(.acquire)) std.Thread.yield() catch {};
+    other.poll(folder, "", 1024, 0);
+    try std.testing.expect(other.ready);
 }

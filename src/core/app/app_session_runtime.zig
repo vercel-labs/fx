@@ -3366,25 +3366,28 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// The exit keeps the box's last text itself, after any write that
-        /// runs, so the words typed just before a quit survive it.
-        pub fn flushDraftForExit(app: *App, agent: *AppAgent) void {
+        /// runs, so the words typed just before a quit survive it. It waits
+        /// for that write until `deadline_ms`, the exit's handover, or with
+        /// no limit when null; then the saver ends, and a write that still
+        /// runs goes to the handed-off tasks the exit awaits.
+        pub fn flushDraftForExit(app: *App, agent: *AppAgent, deadline_ms: ?i64) void {
             if (comptime !@hasField(App, "input_runtime") or !@hasDecl(App, "input_limits")) return;
             const saver = &agent.session_persistence.draft;
             const folder = saver.folder orelse return;
             if (agent.session_persistence.v2 == null) return;
             const input = &app.input_runtime;
             if (input.composer_history.activeIndex() != null or input.modelPickerHoldingDraft() != null) {
-                saver.deinit();
+                agent.session_persistence.endDraft();
                 return;
             }
             const expanded = paste_blocks.expand(app.alloc, input.edit_state.input.items, input.entities.pasted_blocks.items) catch |err| {
                 debug_trace.logf("draft", "event=exit_expand_failed err={s}", .{@errorName(err)});
-                saver.deinit();
+                agent.session_persistence.endDraft();
                 return;
             };
             defer if (expanded.owned) app.alloc.free(expanded.text);
-            saver.flushForExit(folder, expanded.text, App.input_limits.composer_bytes, io_mod.milliTimestamp());
-            saver.deinit();
+            saver.flushForExit(folder, expanded.text, App.input_limits.composer_bytes, io_mod.milliTimestamp(), deadline_ms);
+            agent.session_persistence.endDraft();
         }
 
         fn applyPendingInputRestore(
