@@ -22,7 +22,7 @@ from scripts.tests.workflow_text import (
     workflow_step,
 )
 
-from scripts import binary_size, binary_size_attribution
+from scripts import binary_size, binary_size_attribution, zig_text
 from scripts.binary_size import (
     CEILINGS_FILE,
     ENFORCE_BUDGET,
@@ -1547,7 +1547,7 @@ class WorkflowFollowUpTests(unittest.TestCase):
         self.assertIn('--base-zig "$BASE_ZIG"', attribute)
         self.assertTrue(has_line(attribute, "timeout-minutes: 30"))
         self.assertEqual("60", workflow_value(self.compare, "timeout-minutes"))
-        build_zig = (REPO_ROOT / "build.zig").read_text(encoding="utf-8")
+        build_zig = zig_text.read(REPO_ROOT / "build.zig")
         self.assertIsNotNone(re.search(r'const strip = b\.option\(\s*bool,\s*"strip",', build_zig))
         self.assertEqual(1, build_zig.count(".strip = strip,"))
 
