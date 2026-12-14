@@ -507,7 +507,7 @@ Each platform check compares the ReleaseSafe binary against its base commit and
 the checked-in ceilings in `scripts/binary-size-ceilings.json`. Per-PR growth
 warns at `+16 KiB` (`16,384` bytes) and records a budget failure at `+32 KiB`
 (`32,768` bytes) unless the pull request carries the `ci:size-growth` label;
-total size warns within `2%` of the ceiling (on pushes or growing pull requests)
+total size warns when remaining headroom drops below `64 KiB` (`0.062500 MiB`)
 and fails over the ceiling, and a ceiling edit must land in a pull request of
 its own. Enforcement starts in warn-only mode behind `ENFORCE_BUDGET = False`
 in `scripts/binary_size.py`. On a Linux growth warning or ceiling breach, the

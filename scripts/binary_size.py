@@ -24,7 +24,7 @@ GROWTH_LABEL = "ci:size-growth"
 WARN_GROWTH_BYTES = 16 * KIB
 FAIL_GROWTH_BYTES = 32 * KIB
 DEFAULT_WARNING_BYTES = WARN_GROWTH_BYTES
-NEAR_CEILING_RATIO = 0.02
+NEAR_CEILING_HEADROOM_BYTES = 64 * KIB
 # Warn-only for the first week; flip to True in a one-line PR to fail CI.
 ENFORCE_BUDGET = False
 ZIG_BUILD_TIMEOUT_S = 900.0
@@ -277,7 +277,7 @@ def judge_budget(
     changed_files: Sequence[tuple[str, str]] | None = None,
     warn_growth_bytes: int = WARN_GROWTH_BYTES,
     fail_growth_bytes: int = FAIL_GROWTH_BYTES,
-    near_ceiling_ratio: float = NEAR_CEILING_RATIO,
+    near_ceiling_headroom_bytes: int = NEAR_CEILING_HEADROOM_BYTES,
 ) -> dict[str, object]:
     if head_bytes <= 0:
         raise BinarySizeError("head size must be positive")
@@ -338,18 +338,15 @@ def judge_budget(
                 f"{over:,} bytes ({format_kib(over)}) over its ceiling of "
                 f"{ceiling_bytes:,} bytes ({format_mib(ceiling_bytes)})."
             )
-        elif headroom_bytes <= near_ceiling_ratio * ceiling_bytes:
-            # On a pull request that did not add bytes, avoid raising a warning
-            # on every untouched PR while ceilings sit within 2% of main.
-            grew = base_bytes is None or head_bytes > base_bytes
-            if event != "pull_request" or grew:
-                warnings.append(
-                    f"{target} ReleaseSafe is {head_bytes:,} bytes ({format_mib(head_bytes)}), "
-                    f"within {near_ceiling_ratio * 100:.0f}% of its ceiling of "
-                    f"{ceiling_bytes:,} bytes ({format_mib(ceiling_bytes)}; "
-                    f"{format_kib(headroom_bytes)} left). Raise the ceiling in a pull request "
-                    "of its own before it blocks."
-                )
+        elif headroom_bytes < near_ceiling_headroom_bytes:
+            warnings.append(
+                f"{target} ReleaseSafe is {head_bytes:,} bytes ({format_mib(head_bytes)}), "
+                f"with {format_kib(headroom_bytes)} ({format_mib(headroom_bytes)}) left under "
+                f"its ceiling of {ceiling_bytes:,} bytes ({format_mib(ceiling_bytes)}; "
+                f"warn below {format_kib(near_ceiling_headroom_bytes)} / "
+                f"{format_mib(near_ceiling_headroom_bytes)}). Raise the ceiling in a pull "
+                "request of its own before it blocks."
+            )
 
     if event == "pull_request" and changed_files is not None:
         ceiling_failure = _ceiling_change_failure(changed_files)

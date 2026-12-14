@@ -17,7 +17,7 @@ from scripts.binary_size import (
     GROWTH_LABEL,
     KIB,
     MIB,
-    NEAR_CEILING_RATIO,
+    NEAR_CEILING_HEADROOM_BYTES,
     WARN_GROWTH_BYTES,
     BinarySizeError,
     append_delta_table,
@@ -685,7 +685,7 @@ class BinarySizeBudgetTests(unittest.TestCase):
     def test_default_constants_and_warn_only_switch(self) -> None:
         self.assertEqual(16 * KIB, WARN_GROWTH_BYTES)
         self.assertEqual(32 * KIB, FAIL_GROWTH_BYTES)
-        self.assertEqual(0.02, NEAR_CEILING_RATIO)
+        self.assertEqual(64 * KIB, NEAR_CEILING_HEADROOM_BYTES)
         self.assertEqual("ci:size-growth", GROWTH_LABEL)
         self.assertEqual("scripts/binary-size-ceilings.json", CEILINGS_FILE)
         self.assertFalse(ENFORCE_BUDGET)
@@ -769,25 +769,45 @@ class BinarySizeBudgetTests(unittest.TestCase):
         self.assertEqual(1, len(pushed["warnings"]))
 
     def test_ceiling_breach_and_near_ceiling_warning(self) -> None:
+        # At today's main (~256 KiB below the checked-in ceilings), a PR adding
+        # a few KiB must NOT warn.
+        ceilings = load_ceilings(REPO_ROOT / CEILINGS_FILE)
+        for target, main_bytes in (
+            ("aarch64-linux", 16_016_632),
+            ("x86_64-linux", 19_063_608),
+        ):
+            small_pr = judge_budget(
+                target=target,
+                head_bytes=main_bytes + 4 * KIB,
+                base_bytes=main_bytes,
+                ceiling_bytes=ceilings[target],
+                event="pull_request",
+                growth_label=False,
+            )
+            self.assertEqual([], small_pr["failures"], target)
+            self.assertEqual([], small_pr["warnings"], target)
+            self.assertFalse(small_pr["needs_attribution"], target)
+
         ceiling = 16 * MIB
-        # Within 2% of ceiling on a 0-delta PR: stays ok (no alert fatigue on untouched binary)
-        zero_near = judge_budget(
+        # Exactly 64 KiB remaining headroom: does not warn
+        at_margin = judge_budget(
             target="aarch64-linux",
-            head_bytes=ceiling - 200 * KIB,
-            base_bytes=ceiling - 200 * KIB,
+            head_bytes=ceiling - 64 * KIB,
+            base_bytes=ceiling - 68 * KIB,
             ceiling_bytes=ceiling,
             event="pull_request",
             growth_label=False,
         )
-        self.assertEqual([], zero_near["failures"])
-        self.assertEqual([], zero_near["warnings"])
-        self.assertFalse(zero_near["needs_attribution"])
+        self.assertEqual([], at_margin["failures"])
+        self.assertEqual([], at_margin["warnings"])
+        self.assertFalse(at_margin["needs_attribution"])
 
-        # Within 2% of ceiling on a growing PR (or main push): warns, does NOT trigger attribution below +16 KiB
-        for event, base_b in (("pull_request", ceiling - 201 * KIB), ("push", ceiling - 200 * KIB)):
+        # Below 64 KiB remaining headroom: warns on PR and push, names KiB and MiB,
+        # and does NOT trigger symbol attribution below +16 KiB growth
+        for event, base_b in (("pull_request", ceiling - 64 * KIB), ("push", ceiling - 64 * KIB + 1)):
             near = judge_budget(
                 target="aarch64-linux",
-                head_bytes=ceiling - 200 * KIB,
+                head_bytes=ceiling - 64 * KIB + 1,
                 base_bytes=base_b,
                 ceiling_bytes=ceiling,
                 event=event,
@@ -795,7 +815,8 @@ class BinarySizeBudgetTests(unittest.TestCase):
             )
             self.assertEqual([], near["failures"], event)
             self.assertEqual(1, len(near["warnings"]), event)
-            self.assertIn("within 2%", near["warnings"][0])
+            self.assertIn("64.00 KiB", near["warnings"][0])
+            self.assertIn("MiB", near["warnings"][0])
             self.assertFalse(near["needs_attribution"])
 
         # Over ceiling: fails on PR even with ci:size-growth label, and fails on push
