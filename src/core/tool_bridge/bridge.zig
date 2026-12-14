@@ -824,7 +824,7 @@ fn applyLocked(out: mcp_call.Output, event: []const u8) void {
             debug_trace.logf("mcp-call", "request={d} running call cancelled after {s}; its result is dropped", .{ @backingInt(id), event });
             if (liveLocked(id)) |live| live.cancel.store(true, .release);
         },
-        .withdraw => |id| debug_trace.logf("mcp-call", "request={d} client or owner gone; its permission prompt stays until answered, and nothing runs", .{@backingInt(id)}),
+        .withdraw => |id| debug_trace.logf("mcp-call", "request={d} client or owner gone; nothing runs, and a permission prompt that is already open stays until answered", .{@backingInt(id)}),
         .log => |log| debug_trace.logf("mcp-call", "request={d} dropped={s}", .{ @backingInt(log.id), @tagName(log.drop) }),
         .call => |work| if (liveLocked(work.id)) |live| {
             live.call = true;
@@ -1347,7 +1347,7 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
     const turn_wait_limit_ms = turnWaitMs();
     // Every period the request waits for a turn counts toward its limit.
     var turn_waited_ms: i64 = 0;
-    var check = Check.run(arena, registration, request_id, request.operation, &live.cancel);
+    var check = Check.run(arena, registration, work.id, request_id, request.operation, &live.cancel);
     bridge.mutex.lockUncancelable(io);
     // Each pass is one permission check, built from the agent's state now; a
     // turn of the agent that starts while the request waits for one asks for
@@ -1385,7 +1385,7 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
             if (!live.recheck) break;
         }
         bridge.mutex.unlock(io);
-        check = Check.run(arena, registration, request_id, request.operation, &live.cancel);
+        check = Check.run(arena, registration, work.id, request_id, request.operation, &live.cancel);
         bridge.mutex.lockUncancelable(io);
     }
     const capability = check.capability;
@@ -1520,7 +1520,7 @@ const Check = struct {
     /// metadata only, like the agent's own toolbox search, so it has no
     /// check to wait for. `cancel` is the request's, which its agent's end
     /// sets to stop the check.
-    fn run(arena: Allocator, registration: *Registration, request_id: []const u8, operation: wire.Operation, cancel: *std.atomic.Value(bool)) Check {
+    fn run(arena: Allocator, registration: *Registration, id: mcp_call.RequestId, request_id: []const u8, operation: wire.Operation, cancel: *std.atomic.Value(bool)) Check {
         const io = io_mod.getIo();
         bridge.mutex.lockUncancelable(io);
         const row = registration.row;
@@ -1543,6 +1543,12 @@ const Check = struct {
                 .call => |value| blk: {
                     registration.prompt.lockUncancelable(io);
                     defer registration.prompt.unlock(io);
+                    // The client may have left while this request waited for the lock. Then no
+                    // prompt opens for it, and the core frees its slot with the answer.
+                    bridge.mutex.lockUncancelable(io);
+                    const waiting = mcp_call.stageOf(&bridge_state, id) == .authorizing;
+                    bridge.mutex.unlock(io);
+                    if (!waiting) break :blk .{ .deny = "The request left before its permission check." };
                     break :blk capability.authorize(arena, request_id, value.tool, value.arguments_json) catch |err|
                         .{ .deny = arena.print("The permission check for {f} failed: {s}", .{ text_utils.terminalSafe(value.tool), @errorName(err) }) catch "The permission check failed." };
                 },
@@ -2070,6 +2076,53 @@ test "a command that leaves while its call waits for permission runs nothing" {
     tool.gate.store(false, .release);
     endCommandAndUnfollow(registration);
     try std.testing.expectEqual(@as(u32, 0), tool.calls.load(.acquire));
+}
+
+test "a request that leaves while it waits for the prompt lock opens no prompt" {
+    if (!supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tool: FakeTool = .{};
+    tool.gate.store(true, .release);
+    const registration = try register(tool.agentCapability(), null, "", .{});
+    const variables = registration.environment();
+    const address = try std.Io.net.UnixAddress.init(variables[0].value);
+    const token = wire.parseToken(variables[1].value).?;
+
+    // Client A's call takes the prompt lock, and its permission check waits on the gate.
+    const first = try address.connect(io);
+    defer first.close(io);
+    var first_buffer: [512]u8 = undefined;
+    var first_writer = first.writer(io, &first_buffer);
+    try wire.writeRequest(&first_writer.interface, token, .{ .call = .{ .tool = "mcp_s_first", .arguments_json = "{}" } });
+    try first_writer.interface.flush();
+    try waitFor(&tool.authorizing);
+
+    // Client B's call opens its check, then waits for the prompt lock.
+    const second = try address.connect(io);
+    var second_buffer: [512]u8 = undefined;
+    var second_writer = second.writer(io, &second_buffer);
+    try wire.writeRequest(&second_writer.interface, token, .{ .call = .{ .tool = "mcp_s_second", .arguments_json = "{}" } });
+    try second_writer.interface.flush();
+    try waitForAtLeast(&tool.opens, 2);
+
+    // Client B leaves, so its request is withdrawn before A's check answers.
+    second.close(io);
+    try waitOnBridge(@as(usize, 1), struct {
+        fn done(want: usize) bool {
+            return entriesInLocked(.authorizing) == want;
+        }
+    }.done);
+    tool.gate.store(false, .release);
+    try waitOnBridge(&registration.in_use, struct {
+        fn done(in_use: *u32) bool {
+            return in_use.* == 0;
+        }
+    }.done);
+    endCommandAndUnfollow(registration);
+
+    // Only A's check ran, so no prompt opened for B, and only A's call ran.
+    try std.testing.expectEqual(@as(u32, 1), tool.checks.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), tool.calls.load(.acquire));
 }
 
 test "the bridge removes its socket after the last command ends" {
