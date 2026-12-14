@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 
+from scripts import zig_text
 from scripts.clean_git import clean_git_environment, git_command
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -27,8 +28,11 @@ AUTHOR = {
 }
 REAL_FILES = ("scripts/detect-ci-need.sh", "scripts/detect-session-compat-need.sh", "scripts/clean-git.sh")
 # The small file the real move takes one folder deeper, out of the src/acp/*
-# arm of the CI detector, so every relative import in it changes.
-REAL_MOVE = ("src/acp/workspace_binding.zig", "src/protocol/acp/workspace_binding.zig")
+# arm of the CI detector, so every relative import in it changes. Each path
+# is joined here, so a real move of the file, which rewrites every whole path
+# it finds, leaves this list alone and the test says to pick another file.
+REAL_FILE = "workspace_binding.zig"
+REAL_MOVE = ("src/acp/" + REAL_FILE, "src/protocol/acp/" + REAL_FILE)
 
 
 def load_script():
@@ -332,7 +336,7 @@ def zig_paths(repo: pathlib.Path) -> set[tuple[str, str]]:
     tracked = set(git(repo, "ls-files", "-z").split("\0"))
     found = set()
     for path in sorted(p for p in tracked if p.endswith(".zig")):
-        text = (repo / path).read_text(encoding="utf-8", errors="replace")
+        text = zig_text.read(repo / path)
         for match in arch_move.ZIG_PATH_BUILTIN.finditer(text):
             target = posixpath.normpath(posixpath.join(posixpath.dirname(path), match.group(3)))
             if target in tracked:
@@ -343,6 +347,7 @@ def zig_paths(repo: pathlib.Path) -> set[tuple[str, str]]:
 class RealMoveTest(unittest.TestCase):
     def test_one_small_file_moves_in_a_clone_of_this_repository(self) -> None:
         old, new = REAL_MOVE
+        self.assertTrue((REPO_ROOT / old).is_file(), f"{old} is gone: pick another small file with relative imports for REAL_MOVE")
         with tempfile.TemporaryDirectory() as folder:
             repo = pathlib.Path(folder) / "repo"
             head = git(REPO_ROOT, "rev-parse", "HEAD").strip()

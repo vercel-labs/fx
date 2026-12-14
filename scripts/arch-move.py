@@ -53,8 +53,10 @@ import tempfile
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
+from scripts import child_process, zig_text  # noqa: E402
 from scripts.clean_git import clean_git_environment, git_command  # noqa: E402
 from scripts.unit_test_shards import group_of  # noqa: E402
+from scripts.zig_imports import show_error  # noqa: E402
 
 # The scripts that decide which of CI's jobs a change starts, by its paths.
 DETECTORS = ("scripts/detect-ci-need.sh", "scripts/detect-session-compat-need.sh")
@@ -66,6 +68,11 @@ KEEP_AS_WRITTEN = ("CHANGELOG.md",)
 ARCH_V2_RULES = "ci/arch-v2/pr_rules.py"
 WORKFLOWS = ".github/workflows/"
 SYMLINK_OR_SUBMODULE = ("120000", "160000")
+GIT_SECONDS = 120
+DETECTOR_SECONDS = 120
+ZIG_FMT_SECONDS = 600
+# A cold `zig build` of fx takes tens of minutes on a small machine.
+ZIG_BUILD_SECONDS = 3 * 3600
 
 MAP_LINE = re.compile(r"(\S+)\s+->\s+(\S+)")
 # A new path goes into the detectors' case arms, which bash runs while the
@@ -332,7 +339,7 @@ class DetectorRunner:
         }
         if index is not None:
             variables["GIT_INDEX_FILE"] = str(index)
-        done = subprocess.run(git_command(self.repo, *args), env=clean_git_environment(**variables), input="", capture_output=True, text=True)
+        done = child_process.run(git_command(self.repo, *args), timeout_s=GIT_SECONDS, env=clean_git_environment(**variables), input="", text=True)
         if done.returncode != 0:
             raise MoveError(f"git {args[0]} failed in the detector's scratch repository: {done.stderr.strip()}")
         return done.stdout.strip()
@@ -362,11 +369,11 @@ class DetectorRunner:
         for name in ("GITHUB_STEP_SUMMARY", "CI_NEED_REQUESTED", "SESSION_COMPAT_REQUESTED"):
             environment.pop(name, None)
         script_path = self.script_folders[key] / posixpath.basename(detector)
-        done = subprocess.run(
+        done = child_process.run(
             ["bash", str(script_path), self.base, self._commit_touching(path)],
+            timeout_s=DETECTOR_SECONDS,
             cwd=self.repo,
             env=environment,
-            capture_output=True,
             text=True,
         )
         if done.returncode != 0:
@@ -480,7 +487,7 @@ def check_workflow(workflow: str, old: str, new: str, files: dict[str, str]) -> 
 
 
 def git_text(repo: pathlib.Path, *args: str) -> str:
-    done = subprocess.run(git_command(repo, *args), env=clean_git_environment(), capture_output=True)
+    done = child_process.run(git_command(repo, *args), timeout_s=GIT_SECONDS, env=clean_git_environment())
     if done.returncode != 0:
         raise MoveError(f"git {args[0]} failed: {done.stderr.decode('utf-8', 'replace').strip()}")
     return done.stdout.decode("utf-8", "surrogateescape")
@@ -497,14 +504,10 @@ def tracked_modes(repo: pathlib.Path) -> dict[str, str]:
 
 
 def read_text(path: pathlib.Path) -> str | None:
-    """The file's text, or None when it holds binary data."""
+    """The file's text, or None when it holds binary data. A byte that is not
+    UTF-8 is kept as zig_text keeps it, so it writes back the same."""
     data = path.read_bytes()
-    if b"\0" in data:
-        return None
-    try:
-        return data.decode("utf-8")
-    except UnicodeDecodeError:
-        return None
+    return None if b"\0" in data else zig_text.decode(data)
 
 
 def frozen_patterns(repo: pathlib.Path) -> tuple[str, ...]:
@@ -586,8 +589,9 @@ def make_plan(repo: pathlib.Path, pairs: list[tuple[str, str]]) -> Plan:
     return Plan(files=moves.files, texts=texts, kept=kept, symbols=symbols, arms_added=arms_added)
 
 
-def run(argv: list[str], repo: pathlib.Path, what: str) -> None:
-    done = subprocess.run(argv, cwd=repo)
+def run(argv: list[str], repo: pathlib.Path, what: str, timeout_s: float) -> None:
+    """Runs `argv` with its output on the terminal."""
+    done = child_process.run(argv, timeout_s=timeout_s, cwd=repo, stdout=None, stderr=None)
     if done.returncode != 0:
         raise MoveError(f"{what} failed with exit status {done.returncode}; the moves stay staged, so `git status` shows them")
 
@@ -597,7 +601,7 @@ def apply(repo: pathlib.Path, plan: Plan, zig: str | None) -> None:
         (repo / new_path).parent.mkdir(parents=True, exist_ok=True)
         git_text(repo, "mv", "--", old_path, new_path)
     for path, text in plan.texts.items():
-        (repo / path).write_bytes(text.encode("utf-8"))
+        (repo / path).write_bytes(text.encode("utf-8", "surrogateescape"))
     for old_path in plan.files:
         folder = (repo / old_path).parent
         while folder != repo and folder.is_dir() and not any(folder.iterdir()):
@@ -605,11 +609,11 @@ def apply(repo: pathlib.Path, plan: Plan, zig: str | None) -> None:
             folder = folder.parent
     changed_zig = sorted(path for path in plan.texts if path.endswith(".zig"))
     if zig is not None and changed_zig:
-        run([zig, "fmt", *changed_zig], repo, "zig fmt")
+        run([zig, "fmt", *changed_zig], repo, "zig fmt", ZIG_FMT_SECONDS)
     if plan.texts:
         git_text(repo, "add", "--", *sorted(plan.texts))
     if zig is not None:
-        run([zig, "build"], repo, "zig build")
+        run([zig, "build"], repo, "zig build", ZIG_BUILD_SECONDS)
 
 
 def report(plan: Plan) -> str:
@@ -641,8 +645,8 @@ def main(argv: list[str]) -> int:
         pairs = parse_map(pathlib.Path(args.map).read_text(encoding="utf-8"))
         plan = make_plan(repo, pairs)
         apply(repo, plan, None if args.no_zig else args.zig)
-    except (MoveError, OSError) as error:
-        print(f"error: {error}", file=sys.stderr)
+    except (MoveError, OSError, subprocess.TimeoutExpired) as error:
+        show_error("arch-move", error)
         return 1
     print(report(plan))
     return 0
