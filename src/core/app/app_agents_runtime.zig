@@ -126,6 +126,9 @@ pub const ChildAgent = struct {
     /// (`App.prompt_order`), stamped once when the wait begins, so a view's
     /// copy of it can tell the wait it holds from a newer one. Main loop only.
     wait_asked: u64 = 0,
+    /// Its approval that its parent was to answer now waits on the person,
+    /// who has heard so (`announceUnansweredApprovals`). Main loop only.
+    unanswered_approval_announced: bool = false,
     /// How its last turn ended, which its row and its footer name once none
     /// is going (`LastEnd`). Main loop only.
     last_end: LastEnd = .done,
@@ -3537,14 +3540,40 @@ pub fn Runtime(comptime App: type) type {
             return run.turn != null and run.startedByParent();
         }
 
-        /// Whether `agent`'s open approval waits on the person: an
-        /// instance's always does, and a subagent's unless its parent answers
-        /// it (`parentRoutedApproval`).
+        /// Whether `agent`'s approval waits on the person as it opens: an
+        /// instance's always does, and a subagent's unless its parent is to
+        /// answer it (`parentRoutedApproval`); `announceUnansweredApprovals`
+        /// covers a parent that does not.
         pub fn approvalWaitsOnPerson(app: *App, agent: *const agents.Agent) bool {
             for (app.child_agents.items) |child| {
                 if (&child.agent == agent) return !parentRoutedApproval(app, child);
             }
             return true;
+        }
+
+        /// Sends the attention signal, once, for each subagent approval its
+        /// parent was to answer but no longer can: the parent has no turn
+        /// going or waiting, no event left to apply, and no delivery on its
+        /// way, so only the person can answer it now. Main loop only.
+        pub fn announceUnansweredApprovals(app: *App) void {
+            for (app.child_agents.items) |child| {
+                if (!child.agent.approval_prompt.isActive()) {
+                    child.unanswered_approval_announced = false;
+                    continue;
+                }
+                if (child.unanswered_approval_announced or !parentRoutedApproval(app, child)) continue;
+                if (parentMayAnswer(app, child)) continue;
+                child.unanswered_approval_announced = true;
+                if (comptime @hasDecl(App, "dispatchAttentionRequired")) {
+                    app.dispatchAttentionRequired(&child.agent, child.agent.worker.activeTurnId(), .permission);
+                }
+            }
+        }
+
+        fn parentMayAnswer(app: *App, child: *ChildAgent) bool {
+            const host = hostOf(app, child);
+            const parent = ownerOf(app, host) orelse return false;
+            return turnInFlight(parent) or parent.worker.hasPendingEvents() or deliveriesPending(app, host);
         }
 
         /// A subagent's approval or question is lent to an instance's screen

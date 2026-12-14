@@ -618,3 +618,30 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT * 4,
 );
+
+test.skipIf(!tmuxAvailable())(
+  "a subagent's approval its parent leaves unanswered plays one attention sound once the parent's turn ends",
+  async () => {
+    await withSubagentRun((body) => {
+      if (!isMainRequest(body)) {
+        if (body.includes('"child_cmd"')) return sseText("child_done", "CHILD_DONE");
+        return sseToolCalls([{ id: "child_cmd", tool: "shell", input: { request: { action: "run", command: "curl -s -m 1 http://127.0.0.1:9/ || true" } } }]);
+      }
+      // Main reads its subagent's approval request and answers in text only.
+      if (latestUserText(body).includes("I wait for your approval")) return sseText(`main_note_${body.length}`, "MAIN_LEFT_IT");
+      if (!body.includes('"main_sub"')) return sseToolCalls([messageSubagent("main_sub", "worker", "WORK_TASK")]);
+      return sseText(`main_reply_${body.length}`, `MAIN_REPLY_${body.length}`);
+    }, async (session, trace) => {
+      await session.sendText("RUN_USER go");
+      await session.waitForReplyAndTurnEnd("MAIN_LEFT_IT", TIMEOUT);
+      // Only the person can answer the approval now.
+      const announced = await waitForTraceText(trace, (value) => traceLines(value, "sound play kind=attention_required").length >= 1);
+      expect(traceLines(announced, "sound play kind=attention_required")).toHaveLength(1);
+      expect(await session.capturePane()).toContain("waiting on 1 subagent");
+    }, {
+      permissionMode: "auto",
+      gateway: { classifierResponses: Array.from({ length: 8 }, () => () => reviewerRefuses()) },
+    });
+  },
+  TIMEOUT * 4,
+);
