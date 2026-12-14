@@ -1650,8 +1650,9 @@ const App = struct {
         // A copy of the composer's selection that ended is freed; one still
         // running is left, and its child stops with every other below.
         self.composer_clipboard.leaveForExit(handover_ms);
-        // No turn runs now, so nothing reads the named theme: the resume line
-        // the exit prints next takes fx's own dim style.
+        // No turn runs now, so only a handed-off finalize left past the
+        // handover can read the named theme, which keeps it; otherwise the
+        // resume line the exit prints next takes fx's own dim style.
         RenderAppRuntime.releaseAppliedThemes(self);
         // The MCP host signals its servers and waits for none
         // (`tests/tla/mcp_host/HostLifecycle.tla` Quit). The save and stop
@@ -2088,8 +2089,10 @@ const App = struct {
 
     /// A theme change waits while any agent's picker open replays or
     /// finalizes a transcript, since the worker's finalize reads the theme
-    /// (`SessionPickerOpen.holdsTheme`).
+    /// (`SessionPickerOpen.holdsTheme`), and while a closed agent's open
+    /// still finalizes (`session_persistence.handedOffHoldsTheme`).
     fn sessionPickerOpenHoldsTheme(self: *App) bool {
+        if (session_persistence.handedOffHoldsTheme()) return true;
         if (self.main_agent.session_persistence.session_picker_open.holdsTheme()) return true;
         for (self.child_agents.items) |child| {
             if (child.agent.session_persistence.session_picker_open.holdsTheme()) return true;
