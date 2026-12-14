@@ -1766,8 +1766,9 @@ pub fn Runtime(comptime App: type) type {
             }
             const persistence = &agent.session_persistence;
             defer forgetSwitchInputIds(app, agent);
-            // The switch began in no saved session, so it closed none.
-            if (!persistence.switch_recorded_session.kept()) return .{ .stayed = true };
+            // The switch began in no saved session, so it closed none: the person stays where it began unless it
+            // opened another, whose requests carry nothing the person typed before it.
+            if (!persistence.switch_recorded_session.kept()) return .{ .stayed = persistence.v2 == null };
             persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer persistence.write_mutex.unlock(io_mod.getIo());
             const v2 = persistence.v2 orelse return .{ .stayed = false };
@@ -9184,6 +9185,8 @@ const FakeWorker = struct {
     /// how many others there are. A queue clear forgets them.
     queued_recorded_ids: []const u64 = &.{},
     queued_unrecorded: usize = 0,
+    /// The steering a cancelled turn left that the session still owes (`WorkerRuntime.takeStrandedSteering`).
+    stranded: worker_runtime.StrandedSteering = .{},
 
     fn deinit(self: *FakeWorker, alloc: Allocator) void {
         self.model.deinit(alloc);
@@ -9220,6 +9223,16 @@ const FakeWorker = struct {
 
     pub fn requestCancel(self: *FakeWorker) void {
         self.cancel_requested.store(true, .seq_cst);
+    }
+
+    pub fn takeStrandedSteering(self: *FakeWorker) worker_runtime.StrandedSteering {
+        const stranded = self.stranded;
+        self.stranded = .{};
+        return stranded;
+    }
+
+    pub fn giveBackStrandedSteering(self: *FakeWorker, stranded: worker_runtime.StrandedSteering) void {
+        self.stranded.add(stranded);
     }
 
     pub fn countPendingUserPrompts(self: *FakeWorker) worker_runtime.PendingUserPrompts {
@@ -20120,6 +20133,84 @@ test "a switch that fails after it closed a saved session says its only queued p
 
     try std.testing.expectEqual(@as(usize, 1), noticesSaying(&app, "1 queued prompt was not sent. It was not saved, so it cannot come back."));
     try std.testing.expectEqual(@as(usize, 0), noticesSaying(&app, "will not come back"));
+}
+
+/// The steering a cancelled turn of a session whose log did not keep it leaves: one steer no request carried, and one
+/// whose request got no response byte.
+const unsaved_stranded_steering: worker_runtime.StrandedSteering = .{ .unsent = .{ .unrecorded = 1 }, .unconfirmed = .{ .unrecorded = 1 } };
+
+fn expectNoStrandedSteeringLeft(app: *TestApp) !void {
+    const left = app.agent().worker.stranded;
+    try std.testing.expectEqual(@as(usize, 0), left.unsent.total() + left.unconfirmed.total());
+    const kept = app.agent().session_persistence.switch_stranded_steering;
+    try std.testing.expectEqual(@as(usize, 0), kept.unsent.total() + kept.unconfirmed.total());
+}
+
+test "a switch that fails after it closed a saved session names the steering it stranded once, and keeps no count of it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, app.agent(), true);
+    try Runtime(TestApp).beginFresh(&app, app.agent(), .later, null);
+    try app.agent().session_persistence.v2.?.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("turn one") },
+        .assistant = @constCast("done"),
+    } }, types.ConversationLanguage.default());
+    app.agent().worker.stranded = unsaved_stranded_steering;
+    Runtime(TestApp).beginLiveSessionCancellation(&app, app.agent());
+    // The worker is idle, and the switch takes what the session it leaves owes.
+    Runtime(TestApp).keepSwitchStrandedSteering(app.agent());
+
+    // The switch closed the session and opened none, then failed.
+    Runtime(TestApp).closeWritableSession(&app, app.agent());
+    Runtime(TestApp).noteSwitchLosses(&app, app.agent());
+
+    try std.testing.expectEqual(@as(usize, 1), noticesSaying(&app, "1 queued prompt was not sent. It was not saved, so it cannot come back."));
+    try std.testing.expectEqual(@as(usize, 1), noticesSaying(&app, "1 prompt may not have reached the model. It was not saved, so it cannot come back."));
+    try expectNoStrandedSteeringLeft(&app);
+}
+
+test "a switch that began with no saved session and fails after it opened one names the steering it stranded there" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    // A store, but no saved session, as after a save failed: nothing the person typed has a record.
+    try Runtime(TestApp).initializePersistence(&app, app.agent(), true);
+    try std.testing.expect(app.agent().session_persistence.v2 == null);
+    app.agent().worker.queued_unrecorded = 1;
+    app.agent().worker.stranded = unsaved_stranded_steering;
+    Runtime(TestApp).beginLiveSessionCancellation(&app, app.agent());
+    Runtime(TestApp).keepSwitchStrandedSteering(app.agent());
+
+    // The switch opened the next session, then failed: the person is no longer where the steering was taken.
+    try Runtime(TestApp).beginFresh(&app, app.agent(), .later, null);
+    Runtime(TestApp).noteSwitchLosses(&app, app.agent());
+
+    try std.testing.expectEqual(@as(usize, 1), noticesSaying(&app, "2 queued prompts were not sent. They were not saved, so they cannot come back."));
+    try std.testing.expectEqual(@as(usize, 1), noticesSaying(&app, "1 prompt may not have reached the model. It was not saved, so it cannot come back."));
+    try std.testing.expectEqual(@as(usize, 0), noticesSaying(&app, "will not come back"));
+    // None goes back into the new session's worker, whose first request would drop it.
+    try expectNoStrandedSteeringLeft(&app);
 }
 
 test "a switch that fails after it closed the session and opened none leaves the prompts pending there, and says they come back with it" {
