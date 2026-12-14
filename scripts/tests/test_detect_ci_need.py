@@ -9,7 +9,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
+from scripts.tests.git_env import run_git
 from scripts.tests.workflow_text import workflow_jobs
 
 
@@ -30,47 +32,59 @@ E2E_MODULE = re.compile(r"""\btargetModule\(\s*["']([^"']+)["']\s*\)""")
 E2E_HELPERS = re.compile(r"""\btargetHelpers\(\s*\)""")
 IMPORT_SUFFIXES = ("", ".ts", ".mjs", ".js")
 GUARD_DEADLINE_SECONDS = 60
+AUTHOR = {
+    "GIT_AUTHOR_NAME": "Test",
+    "GIT_AUTHOR_EMAIL": "test@example.com",
+    "GIT_COMMITTER_NAME": "Test",
+    "GIT_COMMITTER_EMAIL": "test@example.com",
+}
 LOADABLE_SUFFIXES = (".ts", ".mjs", ".js", ".sh", ".py")
 
 
 @functools.cache
 def files_git_would_track(root: pathlib.Path) -> frozenset[str]:
     """Every file of the repository at `root` that git tracks or would track:
-    committed, staged, or new and not ignored. Ignored output, such as
-    node_modules/, .zig-cache/, and zig-out/, is left out by the repository's
-    own ignore rules. Read once for each root."""
-    listed = subprocess.run(
-        ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-        check=True, capture_output=True, text=True,
-    ).stdout
+    committed, staged, or new and not ignored by the repository's own
+    .gitignore files. Ignored output, such as node_modules/, .zig-cache/, and
+    zig-out/, is left out; a user's global or per-clone excludes are not
+    read. Read once for each root."""
+    listed = run_git(root, "ls-files", "-z", "--cached", "--others", "--exclude-per-directory=.gitignore")
     return frozenset(path for path in listed.split("\0") if path)
 
 
-def repository_file(root: pathlib.Path, candidate: pathlib.Path) -> str | None:
-    """`candidate`'s path relative to `root` when it is a file of that
-    repository (`files_git_would_track`)."""
+def repository_path(root: pathlib.Path, candidate: pathlib.Path) -> str | None:
+    """`candidate`'s plain path relative to `root`, with no ./ and no //, and
+    "" for `root` itself; None when it is outside `root`."""
     try:
         relative = candidate.resolve().relative_to(root.resolve()).as_posix()
     except ValueError:
         return None
-    return relative if candidate.is_file() and relative in files_git_would_track(root) else None
+    return "" if relative == "." else relative
+
+
+def repository_file(root: pathlib.Path, candidate: pathlib.Path) -> str | None:
+    """`candidate`'s plain path relative to `root` when it is a file of that
+    repository (`files_git_would_track`)."""
+    relative = repository_path(root, candidate)
+    if relative is None or not candidate.is_file():
+        return None
+    return relative if relative in files_git_would_track(root) else None
 
 
 def files_a_path_names(root: pathlib.Path, base: pathlib.Path, token: str) -> set[str]:
     """The files of the repository at `root` that `token`, read from `base`,
     names: the file itself, every loadable file under a folder, or the files
     a glob matches."""
-    try:
-        target = (base / token).resolve()
-        target.relative_to(root.resolve())
-    except ValueError:
+    target = base / token
+    folder = repository_path(root, target)
+    if folder is None:
         return set()
     if "*" in token:
         matches = [path for path in base.glob(token) if path.is_file()]
     elif target.is_dir():
-        folder = target.relative_to(root.resolve()).as_posix() + "/"
+        prefix = f"{folder}/" if folder else ""
         matches = [root / path for path in files_git_would_track(root)
-                   if path.startswith(folder) and path.endswith(LOADABLE_SUFFIXES)]
+                   if path.startswith(prefix) and path.endswith(LOADABLE_SUFFIXES)]
     else:
         matches = [target]
     return {found for path in matches if (found := repository_file(root, path))}
@@ -161,10 +175,6 @@ class DetectCiNeedTests(unittest.TestCase):
             "HOME": self.temp.name,
             "GIT_CONFIG_GLOBAL": os.devnull,
             "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_AUTHOR_NAME": "Test",
-            "GIT_AUTHOR_EMAIL": "test@example.com",
-            "GIT_COMMITTER_NAME": "Test",
-            "GIT_COMMITTER_EMAIL": "test@example.com",
         }
         self.git("init", "-q")
         self.write("src/acp/server.zig", "pub fn serve() void {}\n")
@@ -176,11 +186,7 @@ class DetectCiNeedTests(unittest.TestCase):
         self.temp.cleanup()
 
     def git(self, *args: str) -> str:
-        result = subprocess.run(
-            ["git", *args], cwd=self.root, env=self.env, check=True,
-            capture_output=True, text=True,
-        )
-        return result.stdout.strip()
+        return run_git(self.root, *args, **AUTHOR).strip()
 
     def write(self, path: str, content: str) -> None:
         target = self.root / path
@@ -591,6 +597,106 @@ jobs:
             {"subagent": ["tests/tla/drivers/m/one.ts", "tests/tla/m/check.sh"]},
             json.loads(result.stdout),
         )
+
+    def write_guard_repository(self) -> set[str]:
+        """A gated job that walks tests/tla/m/; returns the files the guard
+        must find there."""
+        self.write(".gitignore", "node_modules/\n")
+        self.write(".github/workflows/ci.yml", """\
+jobs:
+  ci-need:
+    runs-on: ubuntu-latest
+  gated:
+    steps:
+      - if: needs.ci-need.outputs.subagent == 'true'
+        run: bun test ./tests/tla/m
+""")
+        self.write("tests/tla/m/check.sh", "true\n")
+        self.write("tests/tla/m/driver.ts", "export {};\n")
+        self.write("tests/tla/m/node_modules/pkg.js", "export {};\n")
+        return {"tests/tla/m/check.sh", "tests/tla/m/driver.ts"}
+
+    def guard_in(self, **variables: str) -> dict[str, set[str]]:
+        """The guard's answer for this test's repository, read anew in an
+        environment with `variables` set."""
+        files_git_would_track.cache_clear()
+        self.addCleanup(files_git_would_track.cache_clear)
+        with mock.patch.dict(os.environ, variables):
+            return files_each_gated_job_runs(self.root)
+
+    def test_the_guard_reads_its_own_repository_whatever_git_variables_are_set(self) -> None:
+        expected = self.write_guard_repository()
+        other = self.root.parent / f"{self.root.name}-other"
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(other)], check=True))
+        # Its index holds a file that this repository has but ignores, so a
+        # guard that reads the other index counts it.
+        (other / "tests" / "tla" / "m" / "node_modules").mkdir(parents=True)
+        (other / "tests" / "tla" / "m" / "node_modules" / "pkg.js").write_text("export {};\n", encoding="utf-8")
+        run_git(other, "init", "-q")
+        run_git(other, "add", "-A")
+        run_git(other, "commit", "-q", "-m", "other", **AUTHOR)
+        for variables in (
+            {"GIT_DIR": str(other / ".git")},
+            {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)},
+            {"GIT_INDEX_FILE": str(other / ".git" / "index")},
+        ):
+            with self.subTest(variables=sorted(variables)):
+                self.assertEqual({"subagent": expected}, self.guard_in(**variables))
+
+    def test_the_guard_applies_only_the_repository_gitignore_files(self) -> None:
+        expected = self.write_guard_repository()
+        personal = self.root.parent / f"{self.root.name}-personal"
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(personal)], check=True))
+        (personal / "git").mkdir(parents=True)
+        (personal / "ignore").write_text("check.sh\n", encoding="utf-8")
+        (personal / "git" / "ignore").write_text("check.sh\n", encoding="utf-8")
+        (personal / "gitconfig").write_text(f"[core]\n\texcludesFile = {personal / 'ignore'}\n", encoding="utf-8")
+        cases = (
+            ("global core.excludesFile", {"GIT_CONFIG_GLOBAL": str(personal / "gitconfig")}),
+            ("default excludes file", {"XDG_CONFIG_HOME": str(personal), "HOME": str(personal)}),
+        )
+        for name, variables in cases:
+            with self.subTest(name):
+                self.assertEqual({"subagent": expected}, self.guard_in(**variables))
+        with self.subTest("the clone's info/exclude"):
+            (self.root / ".git" / "info").mkdir(exist_ok=True)
+            (self.root / ".git" / "info" / "exclude").write_text("check.sh\n", encoding="utf-8")
+            self.assertEqual({"subagent": expected}, self.guard_in())
+
+    def test_the_tests_own_commits_ignore_personal_excludes(self) -> None:
+        personal = self.root.parent / f"{self.root.name}-home"
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(personal)], check=True))
+        for folder in (personal / "xdg" / "git", personal / ".config" / "git"):
+            folder.mkdir(parents=True)
+            (folder / "ignore").write_text("*.sh\n", encoding="utf-8")
+        for name, variables in (
+            ("XDG_CONFIG_HOME", {"XDG_CONFIG_HOME": str(personal / "xdg")}),
+            ("HOME", {"HOME": str(personal), "XDG_CONFIG_HOME": ""}),
+        ):
+            with self.subTest(name), mock.patch.dict(os.environ, variables):
+                path = f"tests/tla/{name.lower()}/check.sh"
+                self.write(path, "true\n")
+                self.commit(path)
+                self.assertIn(path, self.git("ls-files").splitlines())
+
+    def test_a_walk_yields_plain_repository_paths(self) -> None:
+        self.write("tests/tla/m/check.sh", "true\n")
+        self.write("tests/tla/m/driver.ts", "export {};\n")
+        self.write("scripts/tool.py", "pass\n")
+        files_git_would_track.cache_clear()
+        self.addCleanup(files_git_would_track.cache_clear)
+        everything = {"scripts/tool.py", "tests/tla/m/check.sh", "tests/tla/m/driver.ts"}
+        under_tests = {"tests/tla/m/check.sh", "tests/tla/m/driver.ts"}
+        for base, token, expected in (
+            (self.root, ".", everything),
+            (self.root, "./", everything),
+            (self.root / "tests", "..", everything),
+            (self.root, "./tests", under_tests),
+            (self.root, "tests//tla/m", under_tests),
+            (self.root, "./tests/tla/m/check.sh", {"tests/tla/m/check.sh"}),
+        ):
+            with self.subTest(token=token):
+                self.assertEqual(expected, files_a_path_names(self.root, base, token))
 
     def test_managed_execution_paths_need_only_that_check(self) -> None:
         self.commit_each((

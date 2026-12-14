@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import contextlib
 import os
+import pathlib
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from unittest import mock
 
 # Git's own list of the variables that point it at a repository, the list it
@@ -47,3 +48,28 @@ class PlainGitModule:
 
     def stop(self) -> None:
         self.stack.close()
+
+
+def clean_git_environment(environ: Mapping[str, str] = os.environ, **variables: str) -> dict[str, str]:
+    """`environ` without any GIT_* variable, with no system or global git
+    config, git's messages in English, and `variables` on top. Git run in it
+    reads only the repository it is pointed at and that repository's own
+    config, whatever a hook or the user's shell set."""
+    clean = {name: value for name, value in environ.items() if not name.startswith("GIT_")}
+    return {**clean, "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, **variables}
+
+
+# Git reads these personal files from HOME or XDG_CONFIG_HOME even with no
+# global config: ~/.config/git/ignore hides files from `git add` and
+# `ls-files`, and ~/.config/git/attributes can attach filters to them.
+NO_PERSONAL_FILES = ("-c", f"core.excludesFile={os.devnull}", "-c", f"core.attributesFile={os.devnull}")
+
+
+def run_git(root: pathlib.Path, *args: str, **variables: str) -> str:
+    """Run git on the repository at `root` in `clean_git_environment`, with
+    `variables` on top and no personal excludes or attributes file, and
+    return its standard output. Raises CalledProcessError when git fails."""
+    return subprocess.run(
+        ["git", "-C", str(root), *NO_PERSONAL_FILES, *args],
+        env=clean_git_environment(**variables), check=True, capture_output=True, text=True,
+    ).stdout
