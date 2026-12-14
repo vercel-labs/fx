@@ -67,9 +67,6 @@ pub const KnownWait = enum {
     copy_command_clipboard,
     /// N904: a clipboard text read runs the clipboard tool.
     paste_clipboard_read,
-    /// N1090: Cmd+C and Cmd+X in the composer run the clipboard tool and wait
-    /// for it (`input_selection_runtime.copyText`).
-    composer_copy_clipboard,
     /// N906: closing agents joins their worker threads (`stopSet`).
     close_agent_workers,
     /// N906: closing an instance joins its worker thread (`closeInContext`).

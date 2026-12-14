@@ -133,6 +133,7 @@ const mcp_access_policy = @import("core/mcp/access_policy.zig");
 const app_mcp_runtime = @import("core/app/app_mcp_runtime.zig");
 const app_hook_job_runtime = @import("core/app/app_hook_job_runtime.zig");
 const app_trace_job_runtime = @import("core/app/app_trace_job_runtime.zig");
+const app_composer_clipboard = @import("core/app/composer_clipboard.zig");
 const status_note = @import("core/output/status_note.zig");
 const app_folder_trust_runtime = @import("core/app/app_folder_trust_runtime.zig");
 const app_hook_gate_runtime = @import("core/app/app_hook_gate_runtime.zig");
@@ -869,6 +870,9 @@ const App = struct {
     /// The `/trace` job: git, `ps`, the file write, and the clipboard copy, off the UI thread
     /// (app_trace_job_runtime.zig).
     trace_job: app_trace_job_runtime.State = .{},
+    /// The copy of the composer's selection, for Cmd+C and Cmd+X, off the
+    /// input loop (composer_clipboard.zig).
+    composer_clipboard: app_composer_clipboard.State = .{},
     /// The short note the footer's status line shows for a few seconds (`showStatusNote`).
     status_note: status_note.Note = .{},
     /// A setting change waiting for its ConfigChange hooks (app_hook_gate_runtime.zig).
@@ -1633,6 +1637,9 @@ const App = struct {
         // child below, and the close latch holds its write.
         shutdown_trace.begin("trace_job_wait");
         self.trace_job.leaveForExit(handover_ms);
+        // A copy of the composer's selection that ended is freed; one still
+        // running is left, and its child stops with every other below.
+        self.composer_clipboard.leaveForExit(handover_ms);
         // No turn runs now, so nothing reads the named theme: the resume line
         // the exit prints next takes fx's own dim style.
         RenderAppRuntime.releaseAppliedThemes(self);
@@ -1791,6 +1798,7 @@ const App = struct {
         self.hook_job.deinit();
         shutdown_trace.begin("trace_job_join");
         self.trace_job.deinit();
+        self.composer_clipboard.deinit();
         shutdown_trace.begin("folder_trust_stop");
         self.folder_trust.deinit();
         shutdown_trace.begin("mcp_children_terminate");
@@ -2139,7 +2147,9 @@ const App = struct {
             file_listing_in_flight or
             model_loading or
             mcp_loading or
-            session_loading;
+            session_loading or
+            // A copy of the composer's selection lands as soon as it ends.
+            self.composer_clipboard.running();
     }
 
     /// Whether any agent's budgeted drain put events back for the loop's next
@@ -4560,6 +4570,7 @@ const App = struct {
         try InputSubmitRuntime.collectLaunchPromptFacts(self, max_prompt_history);
         InputAppRuntime.collectFilePickerFacts(self, self.screenAgent());
         if (comptime !host_target.is_wasm) try InputAppRuntime.collectClipboardImageFacts(self);
+        try InputAppRuntime.collectComposerClipboardFacts(self);
 
         try self.collectThemeFacts();
         self.collectBracketedPasteFacts();
@@ -8522,7 +8533,7 @@ test {
     _ = @import("core/input/horizontal_navigation.zig");
     _ = @import("core/input/edit_history.zig");
     _ = @import("core/input/vertical_navigation.zig");
-    _ = @import("core/app/input_selection_runtime.zig");
+    _ = @import("core/app/composer_clipboard.zig");
     _ = @import("ui/input/native_clear_probe.zig");
     _ = @import("ui/input/terminal_action_decoder.zig");
     _ = @import("ui/input/visual_layout.zig");
