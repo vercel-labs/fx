@@ -67,8 +67,6 @@ pub const KnownWait = enum {
     copy_command_clipboard,
     /// N904: a clipboard text read runs the clipboard tool.
     paste_clipboard_read,
-    /// N905: the sign-in after `/mcp add` waits for the MCP owner thread.
-    mcp_sign_in_after_add,
     /// N906: closing agents joins their worker threads (`stopSet`).
     close_agent_workers,
     /// N906: closing an instance joins its worker thread (`closeInContext`).
@@ -380,8 +378,8 @@ test "a listed site inside another keeps its wait to itself, so the outer site t
     const stale = stale_reports_for_test;
 
     const outer = beginKnownWait(.close_agent_workers, &.{.thread_join});
-    const inner = beginKnownWait(.mcp_sign_in_after_add, &.{.mcp_owner_request});
-    noteBlockingWork(.mcp_owner_request);
+    const inner = beginKnownWait(.keychain_child, &.{.process_run_child});
+    noteBlockingWork(.process_run_child);
     inner.end();
     try std.testing.expectEqual(stale, stale_reports_for_test);
     outer.end();
@@ -391,8 +389,8 @@ test "a listed site inside another keeps its wait to itself, so the outer site t
     // An outer site that waited on its own is not stale.
     const waiting = beginKnownWait(.close_agent_workers, &.{.thread_join});
     noteBlockingWork(.thread_join);
-    const nested = beginKnownWait(.mcp_sign_in_after_add, &.{.mcp_owner_request});
-    noteBlockingWork(.mcp_owner_request);
+    const nested = beginKnownWait(.keychain_child, &.{.process_run_child});
+    noteBlockingWork(.process_run_child);
     nested.end();
     waiting.end();
     try std.testing.expectEqual(stale + 1, stale_reports_for_test);

@@ -123,6 +123,20 @@
 #   stuck-gate           a commit leaves the gate's count as it was          GateNeverStuck
 #   drop-unacknowledged  a finish the loop drops unsaved (a cancel, a            GateNeverStuck
 #                        session switch) leaves the count as it was
+#   compact-first        a compaction is saved before an earlier finish's commit  CommitBeforeCompaction
+#
+# main-mail-cooperative.cfg is the browser terminal, whose turn saves its
+# compaction on its own stack: it holds the save until no finish waits, and
+# must pass. publish-at-once, the browser terminal before that hold, saves at
+# once and must break CommitBeforeCompaction. main-mail-cooperative-pacer.cfg
+# adds paced text that holds a finish's commit while the save waits, with the
+# host's steps fair: the pulse reveals it, so the liveness rule PacerAdvances
+# must hold. pulse-no-tick, a pulse that reveals no paced text, must break it.
+# The browser terminal also runs the commit gate, and saves each piece of a
+# running turn on its stack behind every waiting finish, as its compaction:
+#
+#   cooperative-no-gate  the next turn starts without the gate             CommitBeforeNextTurn
+#   piece-at-once        a turn's piece is saved with a finish waiting     PieceAfterCommit
 #
 # tests/tla/drivers/subagent/main-mail.test.ts checks runs of the built fx
 # against it (MainMailTrace.tla) where turns commit as they finish, as in
@@ -310,6 +324,13 @@ MainMail main-mail-commit -
 MainMail main-mail-mutation-no-gate CommitBeforeNextTurn
 MainMail main-mail-mutation-stuck-gate GateNeverStuck
 MainMail main-mail-mutation-drop-unacknowledged GateNeverStuck
+MainMail main-mail-mutation-compact-first CommitBeforeCompaction
+MainMail main-mail-cooperative -
+MainMail main-mail-mutation-publish-at-once CommitBeforeCompaction
+MainMail main-mail-cooperative-pacer -
+MainMail main-mail-mutation-pulse-no-tick temporal
+MainMail main-mail-mutation-cooperative-no-gate CommitBeforeNextTurn
+MainMail main-mail-mutation-piece-at-once PieceAfterCommit
 MainMail main-mail-handoff -
 MainMail main-mail-mutation-nudge-blind NoNudgeWithMail
 MainMail main-mail-mutation-unbounded-wait WaitBounded

@@ -53,6 +53,7 @@
     "verify-auto-mode-reliability": 38,
     "verify-compaction-policy": 7,
     "verify-configured-providers": 231,
+    "verify-control-file-permissions": 14,
     "verify-doctor": 45,
     "verify-gateway-endpoint": 6,
     "verify-google-provider": 25,

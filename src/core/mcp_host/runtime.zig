@@ -178,14 +178,14 @@ fn noteSubmitCancel() void {
 }
 
 /// Test only: how many cancels a `submit` caught while it waited for the owner, for `submitCanceledSince`.
-pub fn submitCancels() u32 {
+fn submitCancels() u32 {
     if (!builtin.is_test) @compileError("submitCancels is for tests");
     return submit_cancels.load(.acquire);
 }
 
 /// Test only: waits until a `submit` caught a cancel while it waited for the owner after `submitCancels` was
 /// `count`, at most `limit_ms`; whether one did.
-pub fn submitCanceledSince(count: u32, limit_ms: i64) bool {
+fn submitCanceledSince(count: u32, limit_ms: i64) bool {
     if (!builtin.is_test) @compileError("submitCanceledSince is for tests");
     const deadline = io_mod.milliTimestamp() + limit_ms;
     while (true) {
@@ -542,6 +542,9 @@ const Request = struct {
         /// Starts a server's tool list without anyone waiting for it. The
         /// name is one of `servers()`, which outlive the runtime.
         need: []const u8,
+        /// The tools of a server's list fx already holds. It never starts the
+        /// server or asks it for its list.
+        known_tools: []const u8,
         call: struct { server: []const u8, tool: []const u8, arguments: ?[]const u8 },
         cancel: *Request,
         login: struct { server: []const u8, open_browser: bool },
@@ -564,7 +567,7 @@ const Request = struct {
         fn mayStart(k: Kind) bool {
             return switch (k) {
                 .tools, .need, .call, .login, .finish_login, .pick_up => true,
-                .cancel, .logout, .answer, .reload => false,
+                .known_tools, .cancel, .logout, .answer, .reload => false,
             };
         }
 
@@ -576,7 +579,7 @@ const Request = struct {
                 .call => |c| c.server,
                 .login => |l| l.server,
                 .finish_login => |f| f.server,
-                .pick_up, .cancel, .logout, .answer, .reload => null,
+                .known_tools, .pick_up, .cancel, .logout, .answer, .reload => null,
             };
         }
     };
@@ -1338,6 +1341,24 @@ pub const Runtime = struct {
         };
     }
 
+    /// Server `name`'s tools from the list fx already holds, owned by `alloc`;
+    /// null while fx holds none. It never starts the server or asks it for
+    /// its list, so the toolbox menu can name a ready server's tools without
+    /// waiting on it.
+    pub fn knownTools(r: *Runtime, alloc: Allocator, name: []const u8) Error!?[]Tool {
+        var req: Request = .{ .kind = .{ .known_tools = name }, .alloc = alloc };
+        try r.submit(&req, null);
+        return switch (req.result) {
+            .tools => |t| switch (t) {
+                .tools => |list| list,
+                .needs_login, .failed, .unknown_server => null,
+            },
+            .ok => null,
+            .failed => |err| err,
+            else => unreachable,
+        };
+    }
+
     /// Starts getting server `name`'s tool list without waiting, so several
     /// servers start at once; `tools` then waits less. `name` is one of
     /// `servers()`' names, which outlive the runtime.
@@ -1402,10 +1423,17 @@ pub const Runtime = struct {
     }
 
     /// Starts signing in to an HTTP server: a `.authorize` notice carries the
-    /// URL, and `.signed_in` or `.sign_in_failed` ends it.
-    pub fn login(r: *Runtime, server: []const u8, open_browser: bool) Error!void {
+    /// URL, and `.signed_in` or `.sign_in_failed` ends it. Once `cancel` is
+    /// set, a login still queued ends with `error.Cancelled` without starting;
+    /// one the owner already runs ends with its step.
+    pub fn login(r: *Runtime, server: []const u8, open_browser: bool, cancel: ?*const std.atomic.Value(bool)) Error!void {
         var req: Request = .{ .kind = .{ .login = .{ .server = server, .open_browser = open_browser } }, .alloc = r.gpa };
-        try r.submitOk(&req);
+        try r.submit(&req, cancel);
+        switch (req.result) {
+            .ok => {},
+            .failed => |err| return err,
+            else => unreachable,
+        }
     }
 
     /// Finishes a login with the address the browser came back to, when it
@@ -1458,14 +1486,23 @@ pub const Runtime = struct {
     /// After a hang-up nothing asks the terminal again, so the call ends
     /// without waiting on the server or on the dead terminal.
     fn submit(r: *Runtime, req: *Request, cancel: ?*const std.atomic.Value(bool)) Error!void {
-        // A call cancelled before it is queued is never sent: the owner would
-        // send it before it reads the cancel. It ends as a call that a cancel
-        // takes from the queue does. Other requests keep their cancel's own
-        // meaning: a logout still signs out and stops waiting for its
-        // revocation, and a tools wait still starts the list.
-        if (req.kind == .call) if (cancel) |flag| if (flag.load(.acquire)) {
-            req.result = .{ .call = .{ .ended = .{ .outcome = .cancelled, .maybe_ran = false, .timed_out = false } } };
-            return;
+        // A call or a tools wait cancelled before it is queued is never
+        // queued: the owner would send the call, or start the server for its
+        // list, before it reads the cancel. Each ends as one that a cancel
+        // takes from the queue does. A logout keeps its cancel's own meaning:
+        // it still signs out and stops waiting for its revocation. A tools
+        // wait cancelled once queued still starts the list; only its wait
+        // ends.
+        if (cancel) |flag| if (flag.load(.acquire)) switch (req.kind) {
+            .call => {
+                req.result = .{ .call = .{ .ended = .{ .outcome = .cancelled, .maybe_ran = false, .timed_out = false } } };
+                return;
+            },
+            .tools => {
+                req.result = .{ .failed = error.Cancelled };
+                return;
+            },
+            else => {},
         };
         input_loop_guard.noteBlockingWork(.mcp_owner_request);
         _ = r.active.fetchAdd(1, .acq_rel);
@@ -1743,6 +1780,13 @@ pub const Runtime = struct {
                     _ = try r.pickUpLogin(i);
                 };
                 r.finish(req, .ok);
+            },
+            .known_tools => |name| {
+                const i = r.serverIndex(name) orelse return r.finish(req, .ok);
+                if (r.resolved.servers[i].held != null) return r.finish(req, .ok);
+                const status = r.statusOf(i) orelse return r.finish(req, .ok);
+                if (!status.tools_known) return r.finish(req, .ok);
+                r.finish(req, .{ .tools = .{ .tools = try r.copyTools(req.alloc, name) } });
             },
             .need => |name| {
                 if (r.engineServer(name) != null) r.needToolsOf(name) catch |err| {
@@ -5122,6 +5166,37 @@ test "a call cancelled before it is queued never reaches its server, and ends ca
     try testing.expectEqual(@as(usize, 0), f.slowCalls());
 }
 
+// From the review of #5644: `fx mcp show` and `fx mcp add` ask for a list
+// with the host's closing flag or the terminal's hang-up, past the catalog.
+test "a tools wait cancelled before it is queued starts no server and ends cancelled" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fake", .command = f.server },
+        .{ .name = "other", .command = f.server },
+    };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cancel: std.atomic.Value(bool) = .init(true);
+    try testing.expectError(error.Cancelled, r.tools(a, "fake", &cancel));
+    // The owner takes its requests in turn, so once a later one is answered,
+    // a start asked for before it shows in the statuses.
+    _ = try r.tools(a, "other", null);
+    var seen: usize = 0;
+    for (try r.statusesNow(a)) |status| {
+        if (!std.mem.eql(u8, status.name, "fake")) continue;
+        seen += 1;
+        try testing.expectEqual(State.idle, status.state);
+    }
+    try testing.expectEqual(@as(usize, 1), seen);
+}
+
 test "retiredGoneWithin is true when no runtime is counted, and false at its limit while one still is" {
     // An earlier test's host may still be ending: wait for it, within a limit.
     try testing.expect(retiredGoneWithin(30_000));
@@ -5363,6 +5438,29 @@ test "running refuses a pid that names no one process before it probes" {
     try testing.expectError(error.NotOneProcess, running(1));
     try testing.expectError(error.NotOneProcess, running(0));
     try testing.expectError(error.NotOneProcess, running(-1));
+}
+
+test "knownTools names only a list fx already holds, and never starts the server" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try testing.expect(try r.knownTools(a, "fake") == null);
+    try testing.expect(try r.knownTools(a, "nobody") == null);
+    // Asking for the known list started nothing.
+    try testing.expect((try r.statuses(a))[0].state != .ready);
+
+    const listed = (try r.tools(a, "fake", null)).tools;
+    const known = (try r.knownTools(a, "fake")) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(listed.len, known.len);
+    try testing.expectEqualStrings(listed[0].name, known[0].name);
 }
 
 test "an idle server stops, keeps saying its tool count, a tool list comes from the kept list, and the next call starts it again" {
@@ -6595,7 +6693,7 @@ test "held servers say why, and unknown names and stdio logins are refused" {
     try testing.expectEqualStrings("the project server is waiting for approval", (try r.tools(a, "pending", null)).failed);
     try testing.expect((try r.tools(a, "nope", null)) == .unknown_server);
     try testing.expectError(error.Held, r.call(a, "off", "echo", null, null, null));
-    try testing.expectError(error.NotHttp, r.login("fake", false));
+    try testing.expectError(error.NotHttp, r.login("fake", false, null));
     try testing.expectError(error.UnknownServer, r.logout("nope", .hold, null));
 }
 
@@ -7649,7 +7747,7 @@ test "a login on a shared stdio server is NotHttp, and a saved login passes it b
     // The owner runs it, so this session only routes to it: a shared server is
     // stdio, so a login is an answer (NotHttp), never a failed assert.
     try testing.expectEqual(@as(usize, 1), (try r.tools(a, "fake", null)).tools.len);
-    try testing.expectError(error.NotHttp, r.login("fake", false));
+    try testing.expectError(error.NotHttp, r.login("fake", false, null));
     // The saved-login path passes a shared stdio server by the same way.
     try r.pickUpLogins();
 }

@@ -136,9 +136,9 @@ pub const HostResolver = struct {
     child_permission_mode_fn: ?*const fn (?*anyopaque, []const u8) ?types.PermissionMode = null,
     /// The permission mode agent `parent_id` works in now: an instance's
     /// own, or a subagent's as the host that started it resolves it. A
-    /// child with no mode of its own or from its profile follows it on each
-    /// tool call. Without it, or when it returns null, a child keeps the mode
-    /// its work was sent under.
+    /// child with no mode of its own follows it on each tool call, or its
+    /// profile's mode where that is stricter. Without it, or when it returns
+    /// null, a child keeps the mode its work was sent under.
     parent_permission_mode_fn: ?*const fn (?*anyopaque, Allocator, []const u8) ?types.PermissionMode = null,
     /// fx's own tools, MCP integrations, and MCP view for root `root_id`,
     /// before any profile: what a profile that sets tools or MCP servers
@@ -492,7 +492,9 @@ pub const Resolver = struct {
         // Without its parent's mode it keeps the one its work was sent
         // under, or ask with no work.
         const sent: types.PermissionMode = user_mode orelse if (child.active) |work| work.permission_mode else .ask;
-        return self.modeFor(child_id, try self.profileOf(child_id, child.*), parent_mode orelse sent);
+        // A read for the screen and the tool checks: it traces nothing (`RULES.md` R1.8), so a frame that asks for
+        // the mode writes no line; the resolve that works the mode out does (`resolveWith`).
+        return self.modeFor(child_id, try self.profileOf(child_id, child.*), parent_mode orelse sent).mode;
     }
 
     /// The profile child `child` runs in, from what it saved or else loaded by
@@ -512,28 +514,28 @@ pub const Resolver = struct {
         return cache.failureOf(alloc, child_id);
     }
 
+    /// A child's mode, and the mode its profile asked for when the session's capped it.
+    const ModeDecision = struct {
+        mode: types.PermissionMode,
+        /// The profile's mode, when it was looser than the session's and so did not apply.
+        capped_from: ?types.PermissionMode = null,
+    };
+
     /// Child `child_id`'s mode, given `inherited`, the mode of the session
-    /// it works for: the mode chosen on its own screen, else its profile's,
-    /// never above `inherited`, else `inherited`.
+    /// it works for: the mode chosen on its own screen, else the stricter of
+    /// its profile's and `inherited`, else `inherited`. It writes nothing, so
+    /// every read of the mode may call it.
     fn modeFor(
         self: *Resolver,
         child_id: []const u8,
         profile: ?*const profiles.Profile,
         inherited: types.PermissionMode,
-    ) types.PermissionMode {
-        if (self.host.childPermissionMode(child_id)) |own| return own;
-        const value = profile orelse return inherited;
+    ) ModeDecision {
+        if (self.host.childPermissionMode(child_id)) |own| return .{ .mode = own };
+        const value = profile orelse return .{ .mode = inherited };
         const requested = profiles.permissionMode(value, inherited);
         const mode = capChildMode(inherited, requested);
-        if (mode != requested) {
-            debug_trace.eventf("profile", "profile_mode_capped", .{}, "child={s} name={s} parent={s} asked={s}", .{
-                child_id,
-                value.name,
-                @tagName(inherited),
-                @tagName(requested),
-            });
-        }
-        return mode;
+        return .{ .mode = mode, .capped_from = if (mode != requested) requested else null };
     }
 
     fn resolveWith(
@@ -583,14 +585,25 @@ pub const Resolver = struct {
             // user's turn belongs to no work.
             if (basis == .work and child.work_generation != work_generation) return error.ChildNotAttached;
             const profile = try self.profileOf(child_id, child.*);
+            // It follows its parent's current mode, and keeps the one its
+            // work was sent under only where the host can't say it.
+            const inherited = parent_mode orelse sent;
             break :blk .{
                 .generation = registry.generation,
-                // It follows its parent's current mode, and keeps the one its
-                // work was sent under only where the host can't say it.
-                .permission_mode = self.modeFor(child_id, profile, parent_mode orelse sent),
+                .inherited = inherited,
+                .decision = self.modeFor(child_id, profile, inherited),
                 .profile = profile,
             };
         };
+        // Traced here, where fx works out the mode for a run or a typed turn, never on a read for the screen.
+        if (current.decision.capped_from) |asked| {
+            debug_trace.eventf("profile", "profile_mode_capped", .{}, "child={s} name={s} parent={s} asked={s}", .{
+                child_id,
+                current.profile.?.name,
+                @tagName(current.inherited),
+                @tagName(asked),
+            });
+        }
 
         // A profile that sets tools or MCP servers decides them from fx's
         // own, even past what the parent has; what it leaves unset is the
@@ -619,7 +632,7 @@ pub const Resolver = struct {
         // host's): full access ignores them, as it does on every MCP path.
         const scoped = try cloneIntegrations(alloc, integration_source, current.profile, view_source);
         defer freeStrings(alloc, scoped);
-        const integrations = try cloneWithoutDeniedMcp(alloc, scoped, view_source, current.permission_mode, host.rules);
+        const integrations = try cloneWithoutDeniedMcp(alloc, scoped, view_source, current.decision.mode, host.rules);
         errdefer freeStrings(alloc, integrations);
         var rules = try types.dupePermissionRuleSet(alloc, host.rules);
         errdefer rules.deinit(alloc);
@@ -654,7 +667,7 @@ pub const Resolver = struct {
             .rules = rules,
             .grants = try types.dupePermissionGrantSlice(alloc, host.grants),
             .permission_state = permission_state,
-            .permission_mode = current.permission_mode,
+            .permission_mode = current.decision.mode,
             .mcp_view = mcp_view,
         };
     }
@@ -2065,6 +2078,51 @@ test "what a profile left unset follows the parent live, and a mode chosen on th
     // Its tools are still the saved ones.
     try std.testing.expectEqual(@as(usize, 1), own.tools.len);
     try std.testing.expectEqualStrings("read_file", own.tools[0]);
+}
+
+test "reads of a capped child's mode write no trace line, and the resolve that works it out writes one" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const store = parent.stateStore();
+    var registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-1"), .message = try alloc.dupe(u8, "review"), .permission_mode = .auto, .created_at_ms = 1 };
+    defer work.deinit(alloc);
+    // The profile asks for full access; the session works in auto, so the child runs in auto.
+    try registry.appendOneOff(alloc, "loose", work);
+    try registry.setProfile(alloc, "loose", "loose");
+    try registry.setStartedWith(alloc, "loose", .{ .source = .home, .permission_mode = .yolo });
+    try store.save(alloc, registry);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ fx_home, "trace.log" });
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    var host: LiveHost = .{ .parent_mode = .auto };
+    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null } };
+    defer cache.deinit();
+    var resolver = host.resolver(&parent.children, parent.parent.id(), &cache);
+
+    // The footer asks for the mode on every frame.
+    for (0..5) |_| try std.testing.expectEqual(types.PermissionMode.auto, try resolver.currentMode(alloc, "loose"));
+    var snapshot = try resolver.resolve(alloc, "loose");
+    defer snapshot.deinit(alloc);
+    try std.testing.expectEqual(types.PermissionMode.auto, snapshot.permission_mode);
+
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "home/trace.log", arena, .limited(1 << 16));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "profile_mode_capped"));
+    try std.testing.expect(std.mem.find(u8, trace, "child=loose name=loose parent=auto asked=yolo") != null);
 }
 
 test "a saved profile reads its prompt from the folder of the source it started in, whatever the other has" {

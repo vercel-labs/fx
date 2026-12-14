@@ -931,16 +931,25 @@ describe("TLA+ driver binary", () => {
     let reads = 0;
     const found: string[] = [];
     for (const path of sources) {
-      const source = readFileSync(path, "utf8");
+      // Each pattern names FX_TLA_BIN or FX_BIN: a search of the raw bytes
+      // skips a file, or a pattern, without its word before any decoding.
+      const bytes = readFileSync(path);
+      const namesTlaBin = bytes.indexOf("FX_TLA_BIN") >= 0;
+      const namesBin = bytes.indexOf("FX_BIN") >= 0;
+      if (!namesTlaBin && !namesBin) continue;
+      const source = bytes.toString("utf8");
+      if (namesTlaBin) reads += source.match(/process\.env\.FX_TLA_BIN\b/g)?.length ?? 0;
+      if (!namesBin) continue;
       const uses = path.endsWith(".sh") ? scriptUses : driverUses;
-      reads += source.match(/process\.env\.FX_TLA_BIN\b/g)?.length ?? 0;
       source.split("\n").forEach((line, index) => {
         if (uses.test(line)) found.push(`${relative(repo, path)}:${index + 1}`);
       });
     }
     expect(reads).toBeGreaterThan(0);
     expect(found).toEqual([]);
-  });
+    // It reads every driver and checker under tests/tla, which on a loaded
+    // runner can pass Bun's 5 s default (FXC-4260).
+  }, 30_000);
 });
 
 describe("CI E2E file runner (ci-run-files.sh)", () => {
@@ -1982,6 +1991,11 @@ describe("fx process door", () => {
         'const fake = join(repo, "zig-out", "bin", "fx");',
         "spawnSync(FX_BIN_DIR, []);",
       ]);
+      // A file that names only one of the two words, or neither, so each
+      // branch of the scan's search of the raw bytes runs (FXC-4260).
+      write(join(dir, "only-bin.ts"), ['execFileSync(@FX_BIN, ["--version"]);']);
+      write(join(dir, "only-zig-out.ts"), ['const fx = join(@__dirname, "zig-out/bin/fx");']);
+      write(join(dir, "neither.ts"), ['spawn("sh", ["-c", "exit 0"]);']);
       expect(directFxStarts(dir)).toEqual([
         "a.test.ts:1: spawn(@FX_BIN",
         "a.test.ts:2: nodeSpawn(@FX_BIN",
@@ -1990,6 +2004,8 @@ describe("fx process door", () => {
         "a.test.ts:7: execFileSync( @FX_BIN",
         'a.test.ts:11: resolve(@import.meta.dir, "../../zig-out/bin/fx',
         'a.test.ts:12: join(@REPO_ROOT, "zig-out", "bin", "fx"',
+        "only-bin.ts:1: execFileSync(@FX_BIN",
+        'only-zig-out.ts:1: join(@__dirname, "zig-out/bin/fx',
       ].map((start) => start.replaceAll("@", "")));
     } finally {
       rmSync(dir, { recursive: true, force: true });

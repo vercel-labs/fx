@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 from scripts import green_main
+from scripts.clean_git import git_command
 from scripts.green_main import GreenMainError, is_green_push_run, newest_green, pick
 
 REPO = "vercel-labs/fx"
@@ -111,10 +112,13 @@ class PickTests(unittest.TestCase):
 
 def fake_runner(answers: dict[tuple[str, ...], str]):
     calls: list[list[str]] = []
+    # A git command's own words come after the prefix git_command adds.
+    prefix = git_command(os.curdir)
 
     def run(args):
         calls.append(list(args))
-        return answers[tuple(args[:2])]
+        words = [args[0], *args[len(prefix) :]] if list(args[: len(prefix)]) == prefix else list(args)
+        return answers[tuple(words[:2])]
 
     return run, calls
 
@@ -124,7 +128,7 @@ class LookupTests(unittest.TestCase):
         runs = {"workflow_runs": [run_record(OLDER), run_record(GREEN, conclusion="failure"), run_record(HEAD, event="pull_request")]}
         run, calls = fake_runner({("git", "rev-list"): f"{HEAD}\n{GREEN}\n{OLDER}\n", ("gh", "api"): json.dumps(runs)})
         self.assertEqual(green_main.find_newest_green(REPO, "main", run), OLDER)
-        self.assertEqual(calls[0], ["git", "rev-list", "--first-parent", "--max-count=500", "origin/main"])
+        self.assertEqual(calls[0], git_command(os.curdir, "rev-list", "--first-parent", "--max-count=500", "origin/main"))
         self.assertEqual(
             calls[1],
             ["gh", "api", "repos/vercel-labs/fx/actions/workflows/ci.yml/runs?branch=main&event=push&status=success&per_page=100"],

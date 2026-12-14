@@ -1191,7 +1191,8 @@ fn fetchCreditsWithFetch(
 
     var retried = false;
     var result = fetchCreditsAnswer(alloc, api_key, team_path orelse credits_path, cancel_flag, fetch_fn, wait_fn, &retried) catch |err| {
-        const malformed = catalog_fetch_failure.classify(err).category == .malformed_response;
+        // An answer over the reader's cap is malformed, as for the catalog.
+        const malformed = err == error.GatewayJsonResponseTooLarge or catalog_fetch_failure.classify(err).category == .malformed_response;
         debug_trace.logf("credits", "fetch failed err={s} retried={}", .{ @errorName(err), retried });
         return creditsErrorSnapshot(alloc, if (malformed) "unexpected response from gateway" else "failed to fetch credits from gateway");
     };

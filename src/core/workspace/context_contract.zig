@@ -149,10 +149,22 @@ pub const InstructionFiles = union(enum) {
     /// has no metadata here, so it is stamped by the bytes the host returns.
     /// Never 0; returns 0 when the file cannot be read.
     pub fn sourceStamp(self: InstructionFiles, alloc: Allocator, path: []const u8) u64 {
+        return self.sourceStampChecked(alloc, path) catch 0;
+    }
+
+    pub const StampError = Allocator.Error || error{Unreadable};
+
+    /// `sourceStamp`, but 0 only when the file does not exist. A file fx
+    /// cannot stamp, such as a link loop or a host read that failed, is
+    /// `error.Unreadable`, so a caller does not take it for a deleted one.
+    pub fn sourceStampChecked(self: InstructionFiles, alloc: Allocator, path: []const u8) StampError!u64 {
         var hasher = std.hash.Wyhash.init(0);
         switch (self) {
             .filesystem => {
-                const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = true }) catch return 0;
+                const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = true }) catch |err| return switch (err) {
+                    error.FileNotFound, error.NotDir => 0,
+                    else => error.Unreadable,
+                };
                 const fields = [_]u64{
                     stat.size,
                     @bitCast(@as(i64, @truncate(stat.mtime.nanoseconds))),
@@ -162,7 +174,11 @@ pub const InstructionFiles = union(enum) {
                 hasher.update(std.mem.sliceAsBytes(&fields));
             },
             .host => |host_files| {
-                const file = (host_files.reader.read(alloc, path, host_files.reader.max_read_bytes) catch return 0) orelse return 0;
+                const read = host_files.reader.read(alloc, path, host_files.reader.max_read_bytes) catch |err| return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => error.Unreadable,
+                };
+                const file = read orelse return 0;
                 defer alloc.free(file.bytes);
                 hasher.update(std.mem.asBytes(&file.total_bytes));
                 hasher.update(file.bytes);

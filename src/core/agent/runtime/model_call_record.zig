@@ -74,6 +74,7 @@ pub fn ofResult(
             record.generation_id = checked(completion.generation_id);
             record.served_by = checked(completion.resolved_provider);
             record.served_model = servedAnswer(model, completion.served_model);
+            record.routed_model = checked(completion.routed_model);
             if (completion.finish_reason) |reason| record.finish = @tagName(reason);
             record.input_tokens = completion.usage.input_tokens;
             record.output_tokens = completion.usage.output_tokens;
@@ -178,6 +179,20 @@ test "a served model is kept only for a custom connection" {
     var custom_record = ofResult("host1", "gpt-4o", .turn, 0, 0, &other, false);
     gateServedModel(&custom_record, true);
     try std.testing.expectEqualStrings("llama3", custom_record.served_model.?);
+}
+
+test "a gateway reply's routed model stays on the record, and no served model notice comes of it" {
+    var routed: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .finish_reason = .stop, .routed_model = "anthropic/claude-sonnet-4.5" } } };
+    var record = ofResult("gateway", "vmc/team-alias", .turn, 0, 0, &routed, false);
+    gateServedModel(&record, false);
+    try std.testing.expectEqualStrings("anthropic/claude-sonnet-4.5", record.routed_model.?);
+    try std.testing.expect(record.served_model == null);
+
+    var unsafe: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .finish_reason = .stop, .routed_model = "openai/gpt-5\x1b[2J" } } };
+    try std.testing.expect(ofResult("gateway", "vmc/team-alias", .turn, 0, 0, &unsafe, false).routed_model == null);
+
+    var failed: agent_stream_provider.Result = .{ .failed = .{ .kind = .server_error } };
+    try std.testing.expect(ofResult("gateway", "vmc/team-alias", .turn, 0, 0, &failed, false).routed_model == null);
 }
 
 test "a record keeps the served model only when the reply named a different model" {

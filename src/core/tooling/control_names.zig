@@ -21,7 +21,7 @@ const tool_names = @import("../mcp/tool_names.zig");
 
 /// The names fx no longer uses: what a toolbox search and a toolbox open of
 /// an MCP server or tool were decided as.
-pub const retired = [_][]const u8{ "capability_search", "mcp_select_tool" };
+const retired = [_][]const u8{ "capability_search", "mcp_select_tool" };
 
 pub fn isRetired(name: []const u8) bool {
     for (retired) |item| if (std.mem.eql(u8, item, name)) return true;
@@ -30,7 +30,7 @@ pub fn isRetired(name: []const u8) bool {
 
 /// Where a name is written. A rule may name a tool or a permission name the
 /// rules decide calls under; a profile names tools.
-pub const Surface = enum { rule, profile };
+const Surface = enum { rule, profile };
 
 /// Names a rule may take besides a tool's own name: the permission names fx
 /// decides calls under (`tool_admission.permissionNameForTool`,
@@ -50,7 +50,7 @@ fn extraNames(surface: Surface) []const []const u8 {
 /// Whether `name`, written on `surface`, names no tool fx has: not a pattern,
 /// not an MCP tool's name (fx can't know every one), not a retired name, and
 /// neither one of `tools` nor a name the surface takes besides them.
-pub fn namesNoTool(name: []const u8, surface: Surface, tools: tool_dispatch.Registry) bool {
+fn namesNoTool(name: []const u8, surface: Surface, tools: tool_dispatch.Registry) bool {
     if (name.len == 0) return false;
     if (std.mem.findAny(u8, name, "*?") != null) return false;
     if (std.mem.startsWith(u8, name, "mcp_")) return false;
@@ -61,7 +61,7 @@ pub fn namesNoTool(name: []const u8, surface: Surface, tools: tool_dispatch.Regi
 }
 
 /// The known name closest to `name` within two edits, if any.
-pub fn closest(name: []const u8, surface: Surface, tools: tool_dispatch.Registry) ?[]const u8 {
+fn closest(name: []const u8, surface: Surface, tools: tool_dispatch.Registry) ?[]const u8 {
     var nearest: cli_flags.Nearest = .{ .word = name };
     for (tools.tools) |tool| nearest.offer(tool.name);
     for (extraNames(surface)) |known| nearest.offer(known);
@@ -70,8 +70,8 @@ pub fn closest(name: []const u8, surface: Surface, tools: tool_dispatch.Registry
 
 /// What a rule warning checks a rule's name against.
 pub const Known = struct {
-    /// fx's tools. With none, only a retired name is warned of: a rule that
-    /// names no tool is found only against them.
+    /// fx's tools. With none, only the warning that needs that list is left
+    /// out: a rule that names none of fx's tools.
     tools: ?tool_dispatch.Registry = null,
     /// The configured MCP servers' names, so the advice for an open rule
     /// written for a server names the other servers its tool rule also covers.
@@ -117,7 +117,7 @@ pub fn writeRuleWarning(
             @tagName(rule.action),
             text_utils.terminalSafe(rule.permission),
         });
-        try writeDidYouMean(writer, closest(rule.permission, .rule, tools));
+        try writeDidYouMean(writer, "", closest(rule.permission, .rule, tools));
         return true;
     }
     return false;
@@ -133,14 +133,20 @@ fn isProviderSearchName(name: []const u8) bool {
 /// The one target every toolbox search is decided for (`toolbox.lookupOf`).
 const search_target = "*";
 
+/// What a retired rule decides: a search, whose one target is `*`, or an
+/// open, whose targets are servers' and tools' names.
+const Decides = enum { search, open };
+
 /// Whether an earlier deny or ask could decide a search or an open that
 /// `rule`, an allow, also matches, so the allow still undoes it there: the
 /// earlier rule names the same permission and its pattern can match a target
-/// the allow's pattern matches. A search has the one target `*`.
-fn undoesEarlier(rule: types.PermissionRule, earlier: []const types.PermissionRule, search: bool) bool {
+/// the allow's pattern matches. A search has the one target `*`. An earlier
+/// rule with an empty pattern matches no target, so the allow undoes nothing
+/// of it.
+fn undoesEarlier(rule: types.PermissionRule, earlier: []const types.PermissionRule, decides: Decides) bool {
     for (earlier) |prior| {
-        if (prior.action == .allow or !wildcard.match(prior.permission, rule.permission)) continue;
-        const shared = if (search)
+        if (prior.action == .allow or prior.pattern.len == 0 or !wildcard.match(prior.permission, rule.permission)) continue;
+        const shared = if (decides == .search)
             wildcard.match(prior.pattern, search_target) and wildcard.match(rule.pattern, search_target)
         else
             patternsOverlap(prior.pattern, rule.pattern);
@@ -212,16 +218,19 @@ fn hasWildcard(pattern: []const u8) bool {
     return std.mem.findAny(u8, pattern, "*?") != null;
 }
 
+/// How `writeServerToolsPattern` reads its server: as a rule pattern, whose
+/// `*` and `?` stay, or as one server's own name.
+const ServerText = enum { pattern, name };
+
 /// Writes the rule pattern that matches the permission name of every tool of
 /// each server `server` names: `mcp_`, the server written as its tools'
 /// permission names write it (`tool_names.permissionNameOf`), then `_*`.
-/// `server` is a pattern whose `*` and `?` stay when `keep_wildcards` is set,
-/// and a server's own name otherwise.
-fn writeServerToolsPattern(writer: *std.Io.Writer, server: []const u8, keep_wildcards: bool) std.Io.Writer.Error!void {
+/// `server_text` says whether `server` is a pattern or a server's own name.
+fn writeServerToolsPattern(writer: *std.Io.Writer, server: []const u8, server_text: ServerText) std.Io.Writer.Error!void {
     try writer.writeAll(types.mcp_tool_prefix);
     if (server.len == 0) try writer.writeAll("server");
     for (server) |byte| {
-        const wild = keep_wildcards and (byte == '*' or byte == '?');
+        const wild = server_text == .pattern and (byte == '*' or byte == '?');
         try writer.writeByte(if (wild) byte else tool_names.segmentByte(byte));
     }
     try writer.writeAll("_*");
@@ -232,13 +241,17 @@ fn writeServerToolsPattern(writer: *std.Io.Writer, server: []const u8, keep_wild
 fn writeSearchRule(writer: *std.Io.Writer, article: []const u8, rule: types.PermissionRule, earlier: []const types.PermissionRule) std.Io.Writer.Error!void {
     const pattern = text_utils.terminalSafe(rule.pattern);
     try writer.print("{s} rule {s} capability_search", .{ article, @tagName(rule.action) });
+    if (rule.pattern.len == 0) {
+        try writer.writeAll(" with an empty pattern does nothing: a capability_search rule acts on a search only when its pattern matches *. Remove the rule.");
+        return;
+    }
     if (!std.mem.eql(u8, rule.pattern, search_target)) try writer.print(" for {f}", .{pattern});
     if (!wildcard.match(rule.pattern, search_target)) {
         try writer.print(" does nothing: a capability_search rule acts on a search only when its pattern matches *, and {f} doesn't. Remove the rule.", .{pattern});
         return;
     }
     switch (rule.action) {
-        .allow => try writer.writeAll(if (undoesEarlier(rule, earlier, true))
+        .allow => try writer.writeAll(if (undoesEarlier(rule, earlier, .search))
             " only undoes an earlier rule for searches of skills and tools: fx doesn't ask before the agent searches skills and tools, and no longer uses the name capability_search."
         else
             " does nothing now: fx doesn't ask before the agent searches skills and tools. Remove the rule."),
@@ -261,10 +274,15 @@ fn writeOpenRule(
 ) std.Io.Writer.Error!void {
     const every = std.mem.eql(u8, rule.pattern, "*");
     const target = text_utils.terminalSafe(rule.pattern);
+    // An empty pattern matches no server's or tool's name.
+    if (rule.pattern.len == 0) {
+        try writer.print("{s} rule {s} mcp_select_tool with an empty pattern does nothing: it matches no server or tool. Remove the rule.", .{ article, @tagName(rule.action) });
+        return;
+    }
     if (rule.action == .allow) {
         try writer.print("{s} rule allow mcp_select_tool", .{article});
         if (!every) try writer.print(" for {f}", .{target});
-        if (undoesEarlier(rule, earlier, false)) {
+        if (undoesEarlier(rule, earlier, .open)) {
             try writer.writeAll(" only undoes an earlier rule for opening MCP servers and tools: fx doesn't ask before the agent opens an MCP server or tool, and no longer uses the name mcp_select_tool.");
         } else {
             try writer.writeAll(" does nothing now: fx doesn't ask before the agent opens an MCP server or tool. Remove the rule.");
@@ -326,7 +344,7 @@ fn writeOpenRule(
             return;
         }
     }
-    if (names_servers) try writeServerToolsPattern(writer, rule.pattern, true);
+    if (names_servers) try writeServerToolsPattern(writer, rule.pattern, .pattern);
     if (names_servers and names_tools) try writer.print(" and {s} ", .{action});
     const mcp_only = if (names_tools) try writeToolsRule(writer, rule.pattern) else true;
     if (deny) {
@@ -393,7 +411,7 @@ fn namesAServer(pattern: []const u8, servers: []const []const u8) bool {
 fn writeAlsoCovers(writer: *std.Io.Writer, action: []const u8, pattern: []const u8, servers: []const []const u8) std.Io.Writer.Error!void {
     var pattern_buffer: [max_compared_bytes + 1]u8 = undefined;
     var pattern_writer: std.Io.Writer = .fixed(&pattern_buffer);
-    writeServerToolsPattern(&pattern_writer, pattern, true) catch {
+    writeServerToolsPattern(&pattern_writer, pattern, .pattern) catch {
         if (servers.len > 0) try writer.writeAll(" It may also match tools of other servers whose names start the same way.");
         return;
     };
@@ -421,7 +439,7 @@ fn alsoCovers(tools_pattern: []const u8, pattern: []const u8, server: []const u8
     var prefix_buffer: [max_compared_bytes + 1]u8 = undefined;
     var prefix_writer: std.Io.Writer = .fixed(&prefix_buffer);
     // A name too long to compare may match: saying so only keeps the advice cautious.
-    writeServerToolsPattern(&prefix_writer, server, false) catch return true;
+    writeServerToolsPattern(&prefix_writer, server, .name) catch return true;
     // `mcp_<server>_`, without the pattern's last `*`.
     const prefix = prefix_writer.buffered();
     return canStartWith(tools_pattern, prefix[0 .. prefix.len - 1]);
@@ -429,12 +447,19 @@ fn alsoCovers(tools_pattern: []const u8, pattern: []const u8, server: []const u8
 
 /// Writes what is wrong with entry `entry` of profile `profile`'s `tools`, as
 /// one sentence, and returns true; returns false and writes nothing when
-/// nothing is. Terminal-safe.
-pub fn writeProfileWarning(writer: *std.Io.Writer, profile: []const u8, entry: []const u8, tools: tool_dispatch.Registry) std.Io.Writer.Error!bool {
-    const name = if (entry.len > 1 and entry[0] == '!') entry[1..] else entry;
+/// nothing is. With no list of fx's `tools`, an entry is not warned of for
+/// naming no tool, which only that list shows. Terminal-safe.
+pub fn writeProfileWarning(writer: *std.Io.Writer, profile: []const u8, entry: []const u8, tools: ?tool_dispatch.Registry) std.Io.Writer.Error!bool {
+    // Advice for an entry that leaves a tool out keeps the `!`, so following
+    // it never lets the agent use what the entry meant to keep from it.
+    const left_out = entry.len > 1 and entry[0] == '!';
+    const name = if (left_out) entry[1..] else entry;
+    const bang: []const u8 = if (left_out) "!" else "";
+    const shown_profile = text_utils.terminalSafe(profile);
+    const shown_entry = text_utils.terminalSafe(entry);
     if (isRetired(name)) {
-        try writer.print("Profile {f} lists {f}, a name fx no longer uses; fx reads it as before", .{ text_utils.terminalSafe(profile), text_utils.terminalSafe(entry) });
-        if (entry[0] != '!') {
+        try writer.print("Profile {f} lists {f}, a name fx no longer uses; fx reads it as before", .{ shown_profile, shown_entry });
+        if (!left_out) {
             try writer.writeAll(". Write toolbox to let the agent search skills and tools, open them, and run them, and !skill to keep it from reading skills.");
         } else if (std.mem.eql(u8, name, "capability_search")) {
             // `!toolbox` keeps a subagent from searching and opening, but its run of an
@@ -446,12 +471,41 @@ pub fn writeProfileWarning(writer: *std.Io.Writer, profile: []const u8, entry: [
         return true;
     }
     if (isProviderSearchName(name)) {
-        try writer.print("Profile {f} lists {f}, a name a provider gives web search, which a profile names web_search, so fx ignores it. Write web_search instead.", .{ text_utils.terminalSafe(profile), text_utils.terminalSafe(entry) });
+        try writer.print("Profile {f} lists {f}, a name a provider gives web search, which a profile names web_search, so fx ignores it. Write {s}web_search instead.", .{ shown_profile, shown_entry, bang });
         return true;
     }
-    if (std.mem.eql(u8, name, "*") or !namesNoTool(name, .profile, tools)) return false;
-    try writer.print("Profile {f} lists {f}, which is not a tool fx has, so fx ignores it.", .{ text_utils.terminalSafe(profile), text_utils.terminalSafe(entry) });
-    try writeDidYouMean(writer, closest(name, .profile, tools));
+    // `profiles.allowsTool` reads only fx's own tools from `tools`; MCP tools
+    // follow `mcp_servers`.
+    if (std.mem.startsWith(u8, name, types.mcp_tool_prefix)) {
+        try writer.print("Profile {f} lists {f}, but a profile's tools never decide MCP tools, so fx ignores it", .{ shown_profile, shown_entry });
+        try writer.writeAll(if (left_out)
+            " and leaves no MCP tool out. To keep a server's tools from the agent, leave the server out of mcp_servers."
+        else
+            ". MCP tools follow mcp_servers: list a server there to let the agent use its tools.");
+        return true;
+    }
+    // `profiles.listAllows` compares whole names and reads only a lone `*`.
+    if (std.mem.eql(u8, name, "*")) {
+        if (!left_out) return false;
+        try writer.print("Profile {f} lists !*, which leaves out nothing, so fx ignores it: a profile reads * only on its own, to keep every tool. To give the agent none of fx's own tools, write tools as an empty list.", .{shown_profile});
+        return true;
+    }
+    if (hasWildcard(name)) {
+        try writer.print("Profile {f} lists {f}, but a profile takes no patterns, only whole tool names and * on its own, so fx ignores it", .{ shown_profile, shown_entry });
+        try writer.writeAll(if (left_out) " and leaves no tool out. Write ! and each tool's name" else ". List each tool by its name");
+        const listed: @FieldType(tool_dispatch.Registry, "tools") = if (tools) |list| list.tools else &.{};
+        for (listed) |tool| {
+            if (!wildcard.match(name, tool.name)) continue;
+            try writer.print(", such as {s}{s}", .{ bang, tool.name });
+            break;
+        }
+        try writer.writeByte('.');
+        return true;
+    }
+    const list = tools orelse return false;
+    if (!namesNoTool(name, .profile, list)) return false;
+    try writer.print("Profile {f} lists {f}, which is not a tool fx has, so fx ignores it.", .{ shown_profile, shown_entry });
+    try writeDidYouMean(writer, bang, closest(name, .profile, list));
     return true;
 }
 
@@ -460,9 +514,9 @@ pub fn writeHookMatcherWarning(writer: *std.Io.Writer, hook: []const u8, name: [
     try writer.print("Hook {f} matches {f}, which is never a tool's name, so that name never makes it run. Match toolbox, which hooks match for every search and open.", .{ text_utils.terminalSafe(hook), text_utils.terminalSafe(name) });
 }
 
-fn writeDidYouMean(writer: *std.Io.Writer, suggestion: ?[]const u8) std.Io.Writer.Error!void {
+fn writeDidYouMean(writer: *std.Io.Writer, bang: []const u8, suggestion: ?[]const u8) std.Io.Writer.Error!void {
     const name = suggestion orelse return;
-    try writer.print(" Did you mean {s}?", .{name});
+    try writer.print(" Did you mean {s}{s}?", .{ bang, name });
 }
 
 fn ruleText(alloc: std.mem.Allocator, rule: types.PermissionRule, earlier: []const types.PermissionRule, known: Known) !?[]u8 {
@@ -558,10 +612,12 @@ test "rule warnings say what each rule does now and what to write instead" {
         defer alloc.free(text);
         try std.testing.expect(std.ascii.findIgnoreCase(text, "toolbox") == null);
     }
-    // With no list of fx's tools, only a retired name is found.
+    // With no list of fx's tools, only a name that is none of them is not found.
     try std.testing.expect(try ruleText(alloc, testRule("read_fil", "*", .deny), &.{}, .{}) == null);
     const retired_text = (try ruleText(alloc, testRule("capability_search", "*", .deny), &.{}, .{})).?;
     alloc.free(retired_text);
+    const provider_search_text = (try ruleText(alloc, testRule("exa_search", "*", .deny), &.{}, .{})).?;
+    alloc.free(provider_search_text);
     for (cases) |case| {
         const text = try ruleText(alloc, case.rule, case.earlier, .{ .tools = tools, .mcp_servers = case.servers });
         defer if (text) |value| alloc.free(value);
@@ -594,6 +650,92 @@ test "profile warnings name a retired or unknown tool and what to write" {
         try std.testing.expect(!try writeProfileWarning(&out.writer, "worker", entry, tools));
     }
     try std.testing.expectEqual(@as(usize, 0), out.written().len);
+}
+
+test "profile warnings keep a left-out name left out, and name every entry fx ignores" {
+    const tools = testRegistry();
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const cases = [_]struct { entry: []const u8, text: []const u8 }{
+        // Advice for an entry written with ! keeps the !.
+        .{ .entry = "!exa_search", .text = "Profile worker lists !exa_search, a name a provider gives web search, which a profile names web_search, so fx ignores it. Write !web_search instead." },
+        .{ .entry = "!toolbx", .text = "Profile worker lists !toolbx, which is not a tool fx has, so fx ignores it. Did you mean !toolbox?" },
+        // A profile matches whole names, and * only on its own.
+        .{ .entry = "!*", .text = "Profile worker lists !*, which leaves out nothing, so fx ignores it: a profile reads * only on its own, to keep every tool. To give the agent none of fx's own tools, write tools as an empty list." },
+        .{ .entry = "read_*", .text = "Profile worker lists read_*, but a profile takes no patterns, only whole tool names and * on its own, so fx ignores it. List each tool by its name, such as read_file." },
+        .{ .entry = "!shell*", .text = "Profile worker lists !shell*, but a profile takes no patterns, only whole tool names and * on its own, so fx ignores it and leaves no tool out. Write ! and each tool's name, such as !shell." },
+        .{ .entry = "zz?", .text = "Profile worker lists zz?, but a profile takes no patterns, only whole tool names and * on its own, so fx ignores it. List each tool by its name." },
+        // A profile's tools never decide MCP tools: its mcp_servers does.
+        .{ .entry = "mcp_linear_list", .text = "Profile worker lists mcp_linear_list, but a profile's tools never decide MCP tools, so fx ignores it. MCP tools follow mcp_servers: list a server there to let the agent use its tools." },
+        .{ .entry = "!mcp_linear_delete", .text = "Profile worker lists !mcp_linear_delete, but a profile's tools never decide MCP tools, so fx ignores it and leaves no MCP tool out. To keep a server's tools from the agent, leave the server out of mcp_servers." },
+    };
+    for (cases) |case| {
+        out.clearRetainingCapacity();
+        try std.testing.expect(try writeProfileWarning(&out.writer, "worker", case.entry, tools));
+        try std.testing.expectEqualStrings(case.text, out.written());
+    }
+}
+
+test "profile warnings that need no list of fx's tools still show without one" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const cases = [_]struct { entry: []const u8, text: []const u8 }{
+        .{ .entry = "!capability_search", .text = "Profile worker lists !capability_search, a name fx no longer uses; fx reads it as before, so the agent still can't search skills and tools. No other entry keeps only searches from the agent. To keep MCP tools out of search, leave their servers out of mcp_servers. To keep the agent from searching and opening skills and tools, write !toolbox: that also keeps the main agent from running tools that way, but a subagent can still run the MCP tools of the servers its profile allows." },
+        .{ .entry = "!exa_search", .text = "Profile worker lists !exa_search, a name a provider gives web search, which a profile names web_search, so fx ignores it. Write !web_search instead." },
+        .{ .entry = "!*", .text = "Profile worker lists !*, which leaves out nothing, so fx ignores it: a profile reads * only on its own, to keep every tool. To give the agent none of fx's own tools, write tools as an empty list." },
+        .{ .entry = "read_*", .text = "Profile worker lists read_*, but a profile takes no patterns, only whole tool names and * on its own, so fx ignores it. List each tool by its name." },
+        .{ .entry = "mcp_linear_list", .text = "Profile worker lists mcp_linear_list, but a profile's tools never decide MCP tools, so fx ignores it. MCP tools follow mcp_servers: list a server there to let the agent use its tools." },
+    };
+    for (cases) |case| {
+        out.clearRetainingCapacity();
+        try std.testing.expect(try writeProfileWarning(&out.writer, "worker", case.entry, null));
+        try std.testing.expectEqualStrings(case.text, out.written());
+    }
+    // Only the list of fx's tools shows that a name is none of them.
+    for ([_][]const u8{ "toolbx", "!toolbx", "read_file", "*" }) |entry| {
+        out.clearRetainingCapacity();
+        try std.testing.expect(!try writeProfileWarning(&out.writer, "worker", entry, null));
+        try std.testing.expectEqualStrings("", out.written());
+    }
+}
+
+test "an mcp_select_tool or capability_search rule with an empty pattern does nothing" {
+    const alloc = std.testing.allocator;
+    for ([_]types.PermissionAction{ .deny, .ask, .allow }) |action| {
+        const open_text = (try ruleText(alloc, testRule("mcp_select_tool", "", action), &.{}, .{})).?;
+        defer alloc.free(open_text);
+        const expected_open = try alloc.print("The rule {s} mcp_select_tool with an empty pattern does nothing: it matches no server or tool. Remove the rule.", .{@tagName(action)});
+        defer alloc.free(expected_open);
+        try std.testing.expectEqualStrings(expected_open, open_text);
+
+        const search_text = (try ruleText(alloc, testRule("capability_search", "", action), &.{}, .{})).?;
+        defer alloc.free(search_text);
+        const expected_search = try alloc.print("The rule {s} capability_search with an empty pattern does nothing: a capability_search rule acts on a search only when its pattern matches *. Remove the rule.", .{@tagName(action)});
+        defer alloc.free(expected_search);
+        try std.testing.expectEqualStrings(expected_search, search_text);
+    }
+}
+
+test "an earlier mcp_select_tool rule with an empty pattern is not undone by a later allow" {
+    const alloc = std.testing.allocator;
+    // The empty deny matches no server or tool, so the allow for every one undoes nothing.
+    const text = (try ruleText(alloc, testRule("mcp_select_tool", "*", .allow), &.{testRule("mcp_select_tool", "", .deny)}, .{})).?;
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("The rule allow mcp_select_tool does nothing now: fx doesn't ask before the agent opens an MCP server or tool. Remove the rule.", text);
+    // A deny beside it whose pattern can match still counts.
+    const undone = (try ruleText(alloc, testRule("mcp_select_tool", "*", .allow), &.{ testRule("mcp_select_tool", "", .deny), testRule("mcp_select_tool", "fix*", .ask) }, .{})).?;
+    defer alloc.free(undone);
+    try std.testing.expect(std.mem.find(u8, undone, " only undoes an earlier rule for opening MCP servers and tools") != null);
+}
+
+test "a pattern too long to compare is taken to overlap, so the advice stays cautious" {
+    const long = text_utils.repeat("x", max_compared_bytes + 1);
+    try std.testing.expect(patternsOverlap(long, "y"));
+    try std.testing.expect(canStartWith(long, "mcp_"));
+    const alloc = std.testing.allocator;
+    const text = (try ruleText(alloc, testRule("mcp_select_tool", long, .deny), &.{}, .{ .mcp_servers = &.{"other"} })).?;
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.endsWith(u8, text, " It may also match tools of other servers whose names start the same way."));
 }
 
 test "two rule patterns overlap when one name can match both" {

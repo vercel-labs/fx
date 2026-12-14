@@ -15,7 +15,9 @@ import { FX_BIN, runFx } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewaySse,
   fakeShellRun,
+  startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
@@ -369,4 +371,208 @@ test.skipIf(!tmuxAvailable())(
     }
   },
   TIMEOUT,
+);
+
+// A model step that answers with text, or calls one tool.
+function sseText(id: string, delta: string): Response {
+  return fakeGatewaySse([
+    { type: "text-delta", id, delta },
+    { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+  ]);
+}
+
+function sseToolCalls(calls: Array<{ id: string; tool: string; input: object }>): Response {
+  return fakeGatewaySse([
+    ...calls.map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: call.tool, input: call.input })),
+    { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+  ]);
+}
+
+function messageSubagent(id: string, agent: string, message: string) {
+  return { id, tool: "subagent", input: { request: { action: "message", agent, message } } };
+}
+
+function userTexts(body: string): string[] {
+  const request = JSON.parse(body) as { prompt?: Array<{ role?: string; content?: unknown }> };
+  return (request.prompt ?? []).filter((message) => message.role === "user").map((message) =>
+    typeof message.content === "string"
+      ? message.content
+      : Array.isArray(message.content) ? message.content.map((part: any) => part?.text ?? "").join("") : "");
+}
+
+// Main's requests carry what the test typed, which always holds RUN_USER; a
+// subagent's carry only its task.
+const isMainRequest = (body: string) => userTexts(body).some((text) => text.includes("RUN_USER"));
+const latestUserText = (body: string) => userTexts(body).at(-1) ?? "";
+
+function traceLines(trace: string, needle: string): string[] {
+  return trace.split("\n").filter((line) => line.includes(needle));
+}
+
+const TURN_END_SOUND = "sound play kind=turn_end";
+const STATUS_DONE = "[program_status] report activity=settled settled=done";
+
+async function waitForTraceText(trace: () => string, predicate: (value: string) => boolean) {
+  const started = Date.now();
+  while (Date.now() - started < TIMEOUT) {
+    const value = trace();
+    if (predicate(value)) return value;
+    await Bun.sleep(50);
+  }
+  throw new Error(`Timed out waiting for notification trace.\n${trace()}`);
+}
+
+// Sends main one more prompt and waits for its turn's own sound: the terminal
+// hears "done" for that turn, then its sound. Every cue owed before the prompt
+// has played by then.
+async function endOneMoreTurn(session: TmuxSession, trace: () => string): Promise<string> {
+  const offset = trace().length;
+  await session.sendText("RUN_USER again");
+  await session.waitForReplyAndTurnEnd("MAIN_AGAIN", TIMEOUT);
+  return waitForTraceText(trace, (value) => {
+    const since = value.slice(offset);
+    const done = since.indexOf(STATUS_DONE);
+    return done >= 0 && since.indexOf(TURN_END_SOUND, done) >= 0;
+  });
+}
+
+// A reply the test holds back until it calls `release`.
+function heldReply() {
+  let release!: () => void;
+  const promise = new Promise<void>((done) => (release = done));
+  return { promise, release };
+}
+
+// Runs fx in the terminal with sound on, main and its subagents answered by
+// `respond`, and the notification and program status traces kept.
+async function withSubagentRun(
+  respond: (body: string) => Response | Promise<Response>,
+  run: (session: TmuxSession, trace: () => string) => Promise<void>,
+) {
+  const fixture = createNotificationRoot();
+  const gateway = startDynamicFakeGateway(respond);
+  const tracePath = join(fixture.root, "trace.log");
+  const stderrPath = join(fixture.root, "stderr.log");
+  writeFileSync(stderrPath, "");
+  const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+  let session: TmuxSession | null = null;
+  try {
+    session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      cwd: fixture.workspace,
+      env: {
+        ...notificationEnv(fixture.home, gateway, tracePath),
+        FX_PERMISSION_MODE: "full-access",
+        FX_TRACE_SCOPES: "notifications,program_status",
+      },
+      stderrPath,
+      width: 120,
+      height: 40,
+    });
+    await session.waitForComposer(TIMEOUT);
+    await run(session, trace);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  } finally {
+    if (session) await session.kill();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}
+
+const AGENT_LIST_HINT = "enter switch";
+
+// The agent list's rows, by name, and whether each is the highlighted one.
+function agentRows(paneEscapes: string): Array<{ name: string; selected: boolean }> {
+  const rows: Array<{ name: string; selected: boolean }> = [];
+  for (const line of paneEscapes.split("\n")) {
+    const plain = line.replace(/\x1b\[[0-9;]*m/g, "");
+    const row = /^ {2}(?:(main)|(?:[\u2502 ] )?[\u251c\u2514] (\S+)) {2,}\S/.exec(plain);
+    if (row) rows.push({ name: (row[1] ?? row[2])!, selected: line.includes("\x1b[1m") });
+  }
+  return rows;
+}
+
+// Shows `agent` through the agent list: Ctrl+X opens it, each arrow moves the
+// highlight one row, and Enter keeps the highlighted agent.
+async function showAgent(session: TmuxSession, agent: string) {
+  await session.sendKeys("C-x");
+  await session.waitForText(AGENT_LIST_HINT, TIMEOUT);
+  for (;;) {
+    const before = await session.capturePaneEscapes();
+    const rows = agentRows(before);
+    const target = rows.findIndex((row) => row.name === agent);
+    const selected = rows.findIndex((row) => row.selected);
+    if (target === -1 || selected === -1) throw new Error(`the agent list has no row for ${agent}: ${JSON.stringify(rows)}`);
+    if (target === selected) break;
+    await session.sendKeys(target > selected ? "Down" : "Up");
+    await session.waitForEscapes((pane) => pane !== before, TIMEOUT);
+  }
+  await session.sendKeys("Enter");
+  await session.waitForPane((pane) => !pane.includes(AGENT_LIST_HINT), TIMEOUT);
+}
+
+test.skipIf(!tmuxAvailable())(
+  "viewing an idle subagent while another still works holds the turn-end sound and keeps the terminal working",
+  async () => {
+    const beta = heldReply();
+    await withSubagentRun(async (body) => {
+      if (!isMainRequest(body)) {
+        if (userTexts(body).some((text) => text.includes("BETA_TASK"))) {
+          await beta.promise;
+          return sseText("beta_done", "BETA_DONE");
+        }
+        return sseText("alpha_done", "ALPHA_DONE");
+      }
+      const latest = latestUserText(body);
+      if (latest.includes("RUN_USER again")) return sseText(`main_again_${body.length}`, "MAIN_AGAIN");
+      if (latest.includes("BETA_DONE")) return sseText(`main_beta_${body.length}`, "MAIN_SAW_BETA");
+      if (latest.includes("ALPHA_DONE")) return sseText(`main_alpha_${body.length}`, "MAIN_SAW_ALPHA");
+      if (!body.includes('"main_alpha"')) {
+        return sseToolCalls([messageSubagent("main_alpha", "alpha", "ALPHA_TASK"), messageSubagent("main_beta", "beta", "BETA_TASK")]);
+      }
+      return sseText(`main_wait_${body.length}`, "MAIN_WAITING");
+    }, async (session, trace) => {
+      await session.sendText("RUN_USER go");
+      await session.waitForReplyAndTurnEnd("MAIN_SAW_ALPHA", TIMEOUT);
+      // Alpha is done and beta still works: the person looks at alpha.
+      await showAgent(session, "alpha");
+      beta.release();
+      await session.waitForPane((pane) => !pane.includes("1 subagent working"), TIMEOUT);
+      await waitForTraceText(trace, (value) => traceLines(value, TURN_END_SOUND).length >= 1);
+      await showAgent(session, "main");
+      const final = await endOneMoreTurn(session, trace);
+      // One sound for the run with the subagents, one for the turn after it.
+      expect(traceLines(final, TURN_END_SOUND)).toHaveLength(2);
+      // The terminal heard "done" only when beta's run ended, and after the next turn.
+      expect(traceLines(final, STATUS_DONE)).toHaveLength(2);
+    });
+  },
+  TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a subagent that sends a message and finishes at once ends the run with one turn-end sound",
+  async () => {
+    let childSteps = 0;
+    await withSubagentRun((body) => {
+      if (!isMainRequest(body)) {
+        childSteps += 1;
+        if (childSteps === 1) return sseToolCalls([messageSubagent("child_note", "parent", "CHILD_NOTE")]);
+        return sseText("child_done", "CHILD_DONE");
+      }
+      const latest = latestUserText(body);
+      if (latest.includes("RUN_USER again")) return sseText(`main_again_${body.length}`, "MAIN_AGAIN");
+      if (!body.includes('"main_sub"')) return sseToolCalls([messageSubagent("main_sub", "worker", "WORK_TASK")]);
+      return sseText(`main_reply_${body.length}`, `MAIN_REPLY_${body.length}`);
+    }, async (session, trace) => {
+      await session.sendText("RUN_USER go");
+      await session.waitForPane((pane) => pane.includes("worker finished"), TIMEOUT);
+      await waitForTraceText(trace, (value) => traceLines(value, TURN_END_SOUND).length >= 1);
+      await session.waitForComposer(TIMEOUT);
+      const final = await endOneMoreTurn(session, trace);
+      // One sound for the run with the subagent, one for the turn after it.
+      expect(traceLines(final, TURN_END_SOUND)).toHaveLength(2);
+    });
+  },
+  TIMEOUT * 4,
 );

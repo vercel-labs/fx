@@ -41,7 +41,7 @@ pub const stop_margin_ms: i64 = 200;
 /// V12: the extension cadence while a command streams (20 minutes).
 pub const extend_every_ms: i64 = 20 * 60 * 1000;
 const poll_ns: u64 = 10 * std.time.ns_per_ms;
-/// The longest detail N23 carries: an HTTP status or an error name.
+/// The longest detail N23 carries: an HTTP status or an error in words.
 const max_extend_detail_bytes: usize = 64;
 /// The longest command id the runner accepts. A longer one is outside bytes (R3.2).
 const max_id_bytes: usize = 256;
@@ -325,7 +325,7 @@ fn sendKill(shared: *Shared, id: []const u8, signal: u8, total_ms: i64) void {
         shared.session_id,
         id,
         signal,
-        .{ .connect_ms = @min(stream.connect_limit_ms, total_ms), .total_ms = total_ms },
+        .{ .total_ms = total_ms },
     ) catch |err| {
         debug_trace.logf("remote run", "event=kill_failed signal={d} reason={s}", .{ signal, @errorName(err) });
         return;
@@ -342,10 +342,7 @@ fn extendOnWatch(shared: *Shared) void {
     var never = std.atomic.Value(bool).init(false);
     const status = sandbox.extendTime(arena.allocator(), &never, shared.base, shared.token, shared.trace, shared.team_id, shared.session_id) catch |err| {
         var words_buffer: [max_extend_detail_bytes]u8 = undefined;
-        var words = std.Io.Writer.fixed(&words_buffer);
-        // Words longer than the note's room are cut, as any detail is.
-        error_words.write(&words, @errorName(err)) catch {};
-        noteExtendFailure(shared, words.buffered());
+        noteExtendFailure(shared, extendErrorWords(&words_buffer, err));
         return;
     };
     // The run thread is blocked in the stream, so it does not touch the record while this writes it (V3).
@@ -357,6 +354,14 @@ fn extendOnWatch(shared: *Shared) void {
         const text = fmt_rt.bufPrint(&detail, "HTTP {d}", .{status}) catch return noteExtendFailure(shared, "HTTP status");
         noteExtendFailure(shared, text);
     }
+}
+
+/// A failed extend call's error in words, in `buffer`. Words longer than the
+/// note's room are cut, as any detail is.
+fn extendErrorWords(buffer: *[max_extend_detail_bytes]u8, err: anyerror) []const u8 {
+    var words = std.Io.Writer.fixed(buffer);
+    error_words.write(&words, @errorName(err)) catch {};
+    return words.buffered();
 }
 
 /// Counts a failed extend and keeps the first one's detail for N23. Only the watch thread
@@ -1490,6 +1495,42 @@ test "a failed extend is one N23 line with its detail, and the run continues (V1
         "fx: could not extend the sandbox time limit: HTTP 500; the run continued\n",
         out_stderr.written(),
     );
+}
+
+test "an extend that fails before any answer keeps its error in words, within the note's room (V12, N23)" {
+    // A port that was just closed refuses the extend's connection.
+    var closed: test_server.Server = .{ .replies = &.{} };
+    try closed.listen();
+    const port = closed.port();
+    closed.close();
+    var buffer: [64]u8 = undefined;
+    const base = try baseFor(&buffer, port);
+    var stop = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var shared: Shared = .{
+        .stop = &stop,
+        .base = base,
+        .token = .{ .value = test_token },
+        .trace = capture.trace(),
+        .team_id = "team_1",
+        .session_id = "sess_1",
+        .stop_budget_ms = 0,
+        .limits = test_limits,
+    };
+    extendOnWatch(&shared);
+    try testing.expectEqual(@as(usize, 1), shared.extend_failures.load(.seq_cst));
+    const detail = shared.extend_detail[0..shared.extend_detail_len];
+    try testing.expect(detail.len > 0 and detail.len <= max_extend_detail_bytes);
+    try testing.expect(!std.mem.startsWith(u8, detail, "HTTP"));
+    try error_words.expectNoErrorName(detail);
+}
+
+test "an extend error whose words pass the note's room is cut to fit" {
+    var buffer: [max_extend_detail_bytes]u8 = undefined;
+    const words = extendErrorWords(&buffer, error.ThisErrorHasAVeryLongNameWhoseWordsRunWellPastTheSixtyFourBytesANoteHolds);
+    try testing.expectEqual(max_extend_detail_bytes, words.len);
+    try testing.expect(std.mem.startsWith(u8, words, "this error has a very long name"));
+    try testing.expectEqualStrings("the connection was refused", extendErrorWords(&buffer, error.ConnectionRefused));
 }
 
 test "a 410 on the cadence extend marks the record at once, while the stream is still open (V12, V3)" {

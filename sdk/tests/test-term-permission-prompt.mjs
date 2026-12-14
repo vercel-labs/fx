@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // A browser terminal whose workspace asks before each command
 // (`permission: "prompt"`) shows the question and takes the person's answer,
-// as the native terminal does: allow runs the command, deny does not, and
+// as the native terminal does: allow runs the command, deny does not, a
+// Ctrl+C right after "always" keeps no session grant and one right after
+// deny keeps no denial and sends no follow-up request, and
 // `abort()` while the question is open ends fx and leaves the host's event
 // loop running. The out-of-credits question, which waits on the same worker,
 // takes its answer too. Each case runs in a child process: a wait that never
@@ -58,15 +60,24 @@ const catalog = {
   data: [{ id: "test/prompt-model", type: "language", released: 1, tags: ["tool-use"], context_window: 128000, max_tokens: 8192 }],
 };
 
+function commandCallReply(toolCallId) {
+  return sse([
+    { type: "tool-call", toolCallId, toolName: "shell", input: { action: "run", command } },
+    { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+  ]);
+}
+
 // The fake model server: the first request asks to run `command`, or meets
 // an empty account in the credits case, and every later one gets `reply`.
-function createGateway(kind, reply) {
+// With `secondCall`, the second request asks to run `command` again.
+function createGateway(kind, reply, { secondCall = false } = {}) {
   const modelBodies = [];
   const fetch = async (_input, init = {}) => {
     if ((init.method || "GET") === "GET") {
       return new Response(JSON.stringify(catalog), { status: 200, headers: { "content-type": "application/json" } });
     }
     modelBodies.push(init.body ? decoder.decode(init.body) : "");
+    if (secondCall && modelBodies.length === 2) return commandCallReply("second-call");
     if (modelBodies.length > 1) return textReply(reply);
     if (kind === "credits") {
       return new Response(JSON.stringify({ error: { code: "credit_card_required", message: "Buy credits to use AI Gateway." } }), {
@@ -74,10 +85,7 @@ function createGateway(kind, reply) {
         headers: { "content-type": "application/json" },
       });
     }
-    return sse([
-      { type: "tool-call", toolCallId: "prompt-call", toolName: "shell", input: { action: "run", command } },
-      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
-    ]);
+    return commandCallReply("prompt-call");
   };
   return { fetch, modelBodies };
 }
@@ -99,6 +107,7 @@ function createWorkspace() {
 
 async function start(gateway, workspace) {
   let text = "";
+  let afterNextWrite = null;
   const config = new Map([["model", "test/prompt-model"], ["mode", "auto"]]);
   const runtime = await createFxTerminal({
     backend: "wasm",
@@ -106,7 +115,12 @@ async function start(gateway, workspace) {
     terminal: {
       cols: 100,
       rows: 30,
-      write(value) { text += decoder.decode(value instanceof Uint8Array ? value : encoder.encode(value), { stream: true }); },
+      write(value) {
+        text += decoder.decode(value instanceof Uint8Array ? value : encoder.encode(value), { stream: true });
+        const run = afterNextWrite;
+        afterNextWrite = null;
+        run?.();
+      },
       async drain() {},
       onData() { return () => {}; },
       onResize() { return () => {}; },
@@ -116,7 +130,9 @@ async function start(gateway, workspace) {
     fetch: gateway.fetch,
     workspace,
   });
-  const terminal = { runtime, text: () => text };
+  // `onNextWrite` runs its function inside fx's next write to the terminal,
+  // while fx-term.wasm is still running.
+  const terminal = { runtime, text: () => text, onNextWrite(run) { afterNextWrite = run; } };
   await waitFor(() => text.includes("Run /help for commands"), "fx-term startup", terminal);
   return terminal;
 }
@@ -176,6 +192,66 @@ async function denyCase() {
   await expectExit(terminal, "after deny");
 }
 
+// Answers the open question with `key` and presses Ctrl+C right after it:
+// the Ctrl+C reaches the input in fx's first frame after the key, the one
+// that closes the question, so fx took the answer before it and reads the
+// cancel only in its next pulse. The check after the answer must pulse to
+// see it. Waits for the turn to end.
+async function answerThenCancel(gateway, terminal, execCalls, key) {
+  const shown = terminal.text().length;
+  terminal.onNextWrite(() => terminal.runtime.write("\x03"));
+  terminal.runtime.write(key);
+  await waitFor(() => terminal.text().slice(shown).includes("Cancelled"), "the cancelled turn", terminal);
+  if (execCalls.length !== 0) throw new Error(`the workspace ran ${JSON.stringify(execCalls)} in the cancelled turn`);
+  if (gateway.modelBodies.length !== 1) throw new Error(`the cancelled turn sent ${gateway.modelBodies.length - 1} more model requests`);
+}
+
+// "Always" and a cancel right after it keep no session grant: the next turn
+// asks again before it runs the same command.
+async function alwaysThenCancelCase() {
+  const gateway = createGateway("command", "SECOND_TURN_DONE", { secondCall: true });
+  const { workspace, execCalls } = createWorkspace();
+  const terminal = await start(gateway, workspace);
+  await askToRun(gateway, terminal);
+  await answerThenCancel(gateway, terminal, execCalls, "2");
+  const shown = terminal.text().length;
+  terminal.runtime.write("RUN_IT_AGAIN\r");
+  await waitFor(
+    () => execCalls.length > 0 || (gateway.modelBodies.length === 2 && terminal.text().slice(shown).includes(commandQuestion)),
+    "the second turn's question",
+    terminal,
+  );
+  if (execCalls.length !== 0) throw new Error(`the second turn ran ${JSON.stringify(execCalls)} without asking: the cancelled "always" kept a session grant`);
+  terminal.runtime.write("3");
+  terminal.runtime.write("\r");
+  await waitFor(() => terminal.text().includes("SECOND_TURN_DONE"), "the second turn's reply", terminal);
+  if (execCalls.length !== 0) throw new Error(`the workspace ran ${JSON.stringify(execCalls)} after deny`);
+  terminal.runtime.write("/exit\r");
+  await expectExit(terminal, "after always and a cancel");
+}
+
+// "Deny" and a cancel right after it send no follow-up request and keep no
+// denial: the next request the model gets is the next turn's, with no denial
+// in it.
+async function denyThenCancelCase() {
+  const gateway = createGateway("command", "SECOND_TURN_DONE");
+  const { workspace, execCalls } = createWorkspace();
+  const terminal = await start(gateway, workspace);
+  await askToRun(gateway, terminal);
+  await answerThenCancel(gateway, terminal, execCalls, "3");
+  terminal.runtime.write("NEXT_TURN\r");
+  await waitFor(() => terminal.text().includes("SECOND_TURN_DONE"), "the next turn's reply", terminal);
+  if (gateway.modelBodies.length !== 2 || !gateway.modelBodies[1].includes("NEXT_TURN")) {
+    throw new Error(`a request went out after the cancelled deny: ${gateway.modelBodies.length} requests`);
+  }
+  // The cancel came before fx kept the answer, so the model never reads a
+  // denial as the call's result.
+  if (gateway.modelBodies[1].includes("tool_permission_denied")) throw new Error("the cancelled deny reached the model as the call's result");
+  if (execCalls.length !== 0) throw new Error(`the workspace ran ${JSON.stringify(execCalls)} after deny`);
+  terminal.runtime.write("/exit\r");
+  await expectExit(terminal, "after deny and a cancel");
+}
+
 // abort() while the question is open settles `exited`, and the process's own
 // work after it still runs.
 async function abortCase() {
@@ -215,7 +291,14 @@ async function creditsCase() {
   await expectExit(terminal, "after the credits question");
 }
 
-const cases = { allow: allowCase, deny: denyCase, abort: abortCase, credits: creditsCase };
+const cases = {
+  allow: allowCase,
+  deny: denyCase,
+  "always-then-cancel": alwaysThenCancelCase,
+  "deny-then-cancel": denyThenCancelCase,
+  abort: abortCase,
+  credits: creditsCase,
+};
 
 if (caseArg) {
   const name = caseArg.slice("--case=".length);
@@ -246,5 +329,5 @@ if (caseArg) {
     console.error(`term permission prompt failed:\n${failures.join("\n")}`);
     process.exit(1);
   }
-  console.log("term permission prompt passed: allow_runs=true, deny_skips=true, abort_keeps_event_loop=true, credits_question_answered=true");
+  console.log("term permission prompt passed: allow_runs=true, deny_skips=true, always_then_cancel_asks_again=true, deny_then_cancel_sends_nothing=true, abort_keeps_event_loop=true, credits_question_answered=true");
 }

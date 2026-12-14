@@ -83,7 +83,7 @@ The [libfx README](sdk/README.md) and the [libfx docs](https://fx.sh/docs/lib) c
 
 The CLI also picks up these extensions:
 
-- **Skills**: fx loads skills from `.fx/skills` and `~/.fx/skills`, and from the folders other agents use, such as `.claude/skills` and `.agents/skills`. The model sees each skill's name and description and reads the full instructions only when it needs them, so installed skills take little room in the context ([skills](https://fx.sh/docs/capabilities/skills)).
+- **Skills**: fx loads skills from `.fx/skills` and `~/.fx/skills`, and from `.agents/skills` and `~/.agents/skills`, the shared folders of the [Agent Skills](https://agentskills.io) standard. fx does not read other tools' folders, such as `.claude/skills`. The model sees each skill's name and description and reads the full instructions only when it needs them, so installed skills take little room in the context ([skills](https://fx.sh/docs/capabilities/skills)).
 - **MCP servers**: `/mcp add slack` sets up Slack, and `fx mcp` manages servers from your terminal. A server's tool schemas load when the model looks for them ([MCP](https://fx.sh/docs/capabilities/mcp)).
 - **Project instructions**: fx follows the `AGENTS.md` in your project, nested `AGENTS.md` files for the directories they cover, and `~/.fx/AGENTS.md` for your own instructions across projects ([project instructions](https://fx.sh/docs/configure-fx/project-instructions)).
 
