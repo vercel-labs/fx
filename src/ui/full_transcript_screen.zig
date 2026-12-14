@@ -7404,6 +7404,23 @@ test "a result written under the detail indent in pieces is the same as written 
     try std.testing.expectEqualStrings(whole.written(), pieces.written());
 }
 
+// From #6437's deep review (FXC-4682): a piece of the indented result was
+// 4096 bytes by its own number, not one checkpoint quota, so a smaller quota
+// would poll only once for each piece (R1.8, R2.1).
+test "a result written under the detail indent polls for input once for each checkpoint quota" {
+    const alloc = std.testing.allocator;
+    const quotas = 8;
+    const text = try alloc.alloc(u8, quotas * build_checkpoint.work_quota);
+    defer alloc.free(text);
+    @memset(text, 'x');
+    var probe = PendingAtPollProbe{ .at = std.math.maxInt(usize) };
+    var checkpoint = BuildCheckpoint.init(&probe, PendingAtPollProbe.pending);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try appendTerminalSafeIndented(&out.writer, text, &checkpoint);
+    try std.testing.expectEqual(@as(usize, quotas), probe.polls);
+}
+
 /// Bytes of one stream that a `CommandByteReader` holds, until it moves on.
 const TaggedCommandRun = struct {
     stream: command_output_content.Stream,
@@ -7932,7 +7949,7 @@ test "the Ctrl+O command readers read a stored record in runs, not one byte at a
 // takes, and each take counts its bytes as work, so a long record still polls
 // for input once for each quota of work, as when the readers took one byte at
 // a time (R2.1).
-test "the Ctrl+O command readers poll for input once for each 4 KiB that they read" {
+test "the Ctrl+O command readers poll for input once for each checkpoint quota that they read" {
     const alloc = std.testing.allocator;
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
@@ -10702,7 +10719,7 @@ fn appendPermanentCommandUnavailableToWriter(
 
 /// How much of a result `appendTerminalSafeIndented` writes between two
 /// counts of its work, in bytes: one checkpoint quota.
-const indented_result_piece_bytes: usize = 4096;
+const indented_result_piece_bytes: usize = build_checkpoint.work_quota;
 
 /// Writes `raw` terminal-safe under the detail indent, a piece at a time, and
 /// counts each piece as work, so a pending key stops a long result (R2.1).
