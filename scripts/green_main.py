@@ -25,7 +25,7 @@ import sys
 from collections.abc import Callable, Iterable, Mapping, Sequence
 
 from scripts import child_process
-from scripts.clean_git import clean_git_environment, git_command
+from scripts.clean_git import clean_git_environment, command_name, git_command
 from scripts.zig_imports import display, show_error
 
 CI_WORKFLOW_PATH = ".github/workflows/ci.yml"
@@ -90,7 +90,7 @@ def pick(
 
 
 def run_child(args: Sequence[str]) -> str:
-    command = " ".join(args[:2])
+    command = command_name(args)
     try:
         # gh reads no GIT_* variable, and git reads only this checkout.
         completed = child_process.run(list(args), timeout_s=CHILD_SECONDS, text=True, check=True, env=clean_git_environment())

@@ -13,7 +13,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-from scripts import check_unused_imports, zig_platform_code
+from scripts import check_unused_imports, green_main, zig_platform_code
+from scripts.clean_git import command_name, git_command
 from scripts.pgso import repository_copy
 from scripts.tests.git_env import run_git
 
@@ -24,8 +25,29 @@ DOOR = "scripts/clean_git.py"
 
 
 def is_test(name: str) -> bool:
+    """Whether `name` is a test by its folder's own rule: under scripts/, a
+    file in a tests folder or named test_*.py; under benchmarks/, one named
+    *_test.py."""
     parts = name.split("/")
-    return "tests" in parts or parts[-1].startswith("test_") or parts[-1].endswith("_test.py")
+    if parts[0] == "benchmarks":
+        return parts[-1].endswith("_test.py")
+    return "tests" in parts or parts[-1].startswith("test_")
+
+
+def starts_a_program(node: ast.AST) -> str | None:
+    """Why `node` can start git outside the door, or None: the program's
+    name or a path to it as a value, a shell that would read a command
+    line, or an os call that starts a program by its own lookup."""
+    if isinstance(node, ast.Constant) and node.value in ("git", b"git"):
+        return "names git"
+    if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.endswith("/git"):
+        return "names a path to git"
+    if isinstance(node, ast.keyword) and node.arg == "shell" and not (isinstance(node.value, ast.Constant) and node.value.value is False):
+        return "runs a shell"
+    if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "os":
+        if node.attr.startswith(("system", "popen", "exec", "spawn", "posix_spawn")):
+            return f"calls os.{node.attr}"
+    return None
 
 
 def repository(folder: pathlib.Path, files: dict[str, str]) -> str:
@@ -45,17 +67,54 @@ class GitDoorTests(unittest.TestCase):
     def test_no_script_names_the_git_program_but_the_door(self) -> None:
         # A script that starts git on its own inherits GIT_DIR,
         # GIT_LITERAL_PATHSPECS, and personal config. Every tracked Python
-        # file under scripts/ and benchmarks/ that is not a test is read; the
-        # word "git" as a value is how a command names the program.
+        # file under scripts/ and benchmarks/ that is not a test is read: the
+        # word "git" or a path to it as a value is how a command names the
+        # program, and a shell or an os call could start it from a command
+        # line. A name built at run time, such as "g" + "it", is not read.
         listed = run_git(ROOT, "ls-files", "-z", "--", "scripts/*.py", "benchmarks/*.py").split("\0")
         names = [name for name in listed if name and not is_test(name) and name != DOOR]
         self.assertIn("scripts/check_boundaries.py", names)
         found = []
         for name in names:
             for node in ast.walk(ast.parse((ROOT / name).read_text(encoding="utf-8"))):
-                if isinstance(node, ast.Constant) and node.value == "git":
-                    found.append(f"{name}:{node.lineno}")
+                why = starts_a_program(node)
+                if why is not None:
+                    found.append(f"{name}:{getattr(node, 'lineno', getattr(node, 'value', node).lineno)}: {why}")
         self.assertEqual([], found)
+
+
+    def test_the_guard_reads_each_way_to_start_a_program(self) -> None:
+        cases = {
+            '["git", "status"]': "names git",
+            'GIT = b"git"': "names git",
+            '["/usr/bin/git", "status"]': "names a path to git",
+            'subprocess.run("git status", shell=True)': "runs a shell",
+            'os.system("git status")': "calls os.system",
+            'os.execvp(program, argv)': "calls os.execvp",
+        }
+        for source, why in cases.items():
+            with self.subTest(source):
+                self.assertIn(why, [starts_a_program(node) for node in ast.walk(ast.parse(source))])
+        for source in ('raise SystemExit("git ls-files failed")', 'subprocess.run(argv, shell=False)', 'zig_platform_code.git(["show"])'):
+            with self.subTest(source):
+                self.assertEqual([], [why for node in ast.walk(ast.parse(source)) if (why := starts_a_program(node))])
+
+    def test_a_test_is_known_by_its_folder_s_own_rule(self) -> None:
+        for name, test in {
+            "scripts/tests/git_env.py": True,
+            "scripts/pgso/tests/test_addon.py": True,
+            "scripts/test_helper.py": True,
+            "benchmarks/first_frame_test.py": True,
+            "scripts/green_main.py": False,
+            "scripts/x_test.py": False,
+            "benchmarks/check_budgets.py": False,
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(test, is_test(name))
+
+    def test_a_command_is_named_by_its_own_words(self) -> None:
+        self.assertEqual("git rev-list", command_name(git_command(os.curdir, "rev-list", "HEAD")))
+        self.assertEqual("gh api", command_name(["gh", "api", "x"]))
 
 
 class CleanGitScriptTests(unittest.TestCase):
@@ -73,6 +132,17 @@ class CleanGitScriptTests(unittest.TestCase):
         repository(self.temp / "repo", {"src/a.zig": "", "src/core/b.zig": ""})
         with mock.patch.dict(os.environ, {"GIT_LITERAL_PATHSPECS": "1"}):
             self.assertEqual(["src/a.zig", "src/core/b.zig"], check_unused_imports.tracked_zig_files(self.temp / "repo"))
+
+    def test_a_relative_root_is_the_folder_named_from_the_current_one(self) -> None:
+        # A caller that starts git in `root` and gives git -C `root` named a
+        # relative root twice (#6338's test review).
+        repository(self.temp / "repo", {"src/a.zig": ""})
+        with contextlib.chdir(self.temp):
+            self.assertEqual(["src/a.zig"], check_unused_imports.tracked_zig_files(pathlib.Path("repo")))
+
+    def test_green_main_names_the_git_command_that_failed(self) -> None:
+        with contextlib.chdir(self.temp), self.assertRaisesRegex(green_main.GreenMainError, "^git rev-list failed with status 128"):
+            green_main.first_parent_history("HEAD", green_main.run_child)
 
     def test_the_platform_check_reads_its_own_repository_with_git_dir_set(self) -> None:
         mine = repository(self.temp / "mine", {"a.txt": "mine"})
