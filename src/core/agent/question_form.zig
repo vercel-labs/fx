@@ -218,3 +218,43 @@ test "reading a form's reply frees what it took when memory runs out" {
         }
     }.run, .{});
 }
+
+/// The most bytes of an input that `fuzzReply` reads. A saved input past it
+/// reads as empty.
+const question_form_reply_buffer_bytes = 2048;
+
+fn fuzzReply(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [question_form_reply_buffer_bytes]u8 = undefined;
+    const text = buffer[0..smith.slice(&buffer)];
+    const reply = readReply(std.testing.allocator, &test_entries, text) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.InvalidAnswer => return,
+    };
+    switch (reply) {
+        .answered => |answers| {
+            defer {
+                for (answers) |answer| std.testing.allocator.free(answer);
+                std.testing.allocator.free(answers);
+            }
+            try std.testing.expectEqual(test_entries.len, answers.len);
+        },
+        .dismissed => {},
+    }
+}
+
+test "a form's reply reads as answers, a dismissal, or an error, on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzReply, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{\"questions\":{\"action\":\"accept\",\"content\":{\"answer_1\":\"main\",\"answer_2\":\"No\"}}}",
+            "{\"questions\":{\"action\":\"accept\",\"content\":{\"answer_1\":\"main\",\"answer_2\":7}}}",
+            "{\"questions\":{\"action\":\"decline\"}}",
+            "{\"questions\":[]}",
+            "[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]",
+            "{",
+        }) ++ @import("fuzz_corpus").question_form_reply.*),
+    });
+}
+
+test "every saved input of the question_form_reply fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").question_form_reply, question_form_reply_buffer_bytes);
+}
