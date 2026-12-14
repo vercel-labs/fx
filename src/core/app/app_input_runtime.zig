@@ -475,8 +475,8 @@ pub fn Runtime(comptime App: type) type {
             // the question, as typed text would (`routeFolderQuestionByte`).
             // An arrow goes back to the list, as Esc and Tab do
             // (`SessionOpen.tla` AnswerBack), so it passes.
-            if (folderQuestionShows(agent) and action != .redraw and !movesThroughList(action)) {
-                debug_trace.logf("input", "folder question ignored shortcut reason=not_an_answer", .{});
+            if (pickerRowAsks(agent) and action != .redraw and !movesThroughList(action)) {
+                debug_trace.logf("input", "picker row ignored shortcut reason=not_an_answer", .{});
                 return;
             }
             if (waitCardHoldsKeys(app, agent) and action != .redraw) {
@@ -807,7 +807,7 @@ pub fn Runtime(comptime App: type) type {
             // A prompt takes no press, so the press closes no sign-in picker
             // or `/fork` list under it and moves no cursor behind it, as a
             // key the prompt drops does.
-            if (modalPromptShows(app, agent) or folderQuestionShows(agent)) {
+            if (modalPromptShows(app, agent) or pickerRowAsks(agent)) {
                 debug_trace.logf("input", "composer press ignored reason=prompt_shows", .{});
                 return false;
             }
@@ -1548,7 +1548,7 @@ pub fn Runtime(comptime App: type) type {
             // such as Ctrl+C, from a key field behind it, in the order
             // `routeComposerShortcutAction` keeps for shortcuts (R1.8).
             const redraws = if (raw.composer_shortcut) |shortcut| shortcut == .redraw else false;
-            if (!redraws and !prompt_holds_keys and !folderQuestionShows(agent) and
+            if (!redraws and !prompt_holds_keys and !pickerRowAsks(agent) and
                 try dropKeyOverKeyField(app, "byte", keyFieldNoteForByte(byte))) return;
             if (byte >= 0x80) {
                 try handleTextByte(app, agent, .composer, byte, max_input_len);
@@ -1675,9 +1675,10 @@ pub fn Runtime(comptime App: type) type {
                 }
                 if (forkMenuAsking(screen_agent)) {
                     debug_trace.logf("input", "fork question ignored action=paste_start reason=not_an_answer", .{});
-                } else if (folderQuestionShows(screen_agent)) {
-                    // The paste goes to the question, which drops it, as Ctrl+V.
-                    debug_trace.logf("input", "folder question ignored action=paste_start reason=not_an_answer", .{});
+                } else if (pickerRowAsks(screen_agent)) {
+                    // The paste goes to the question or the busy row, which
+                    // drops it, as Ctrl+V.
+                    debug_trace.logf("input", "picker row ignored action=paste_start reason=not_an_answer", .{});
                 } else if (waitCardHoldsKeys(app, screen_agent)) {
                     // The paste goes to the card's prompt owner, which drops it.
                     debug_trace.logf("input", "wait card dropped paste reason=card_holds_keys", .{});
@@ -2013,6 +2014,7 @@ pub fn Runtime(comptime App: type) type {
             if (try routeMcpHostMenuByte(app, byte)) return true;
             if (try routeForkQuestionByte(app, agent, byte)) return true;
             if (routeFolderQuestionByte(app, agent, byte)) return true;
+            if (try routeBusyRowByte(app, agent, byte)) return true;
             if (activeCompactCommandMenu(app)) |menu| {
                 if (byte >= 0x80) {
                     input_reset.resetPendingTextScalarWithTrace(
@@ -3013,6 +3015,44 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
+        /// While the picker's busy row shows, f forks its session and opens
+        /// the fork, and Enter retries the open, as it does on any row. Other
+        /// text does nothing, so the search behind the row stays; arrows,
+        /// Ctrl+J, Ctrl+K, and Tab go back to the list, as Esc does
+        /// (`clearBusyRowOnEscape`), and Ctrl+C and Ctrl+D keep their exit.
+        fn routeBusyRowByte(app: *App, agent: *AppAgent, byte: u8) !bool {
+            if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
+            if (!busyRowShows(agent)) return false;
+            switch (byte) {
+                'f', 'F' => {
+                    app_session_runtime.Runtime(App).forkSelectedSession(app, agent) catch |err| {
+                        debug_trace.logf("session", "event=picker_fork_failed stage=start err={s}", .{@errorName(err)});
+                        agent.session_persistence.session_picker.selection_failure = classifyResumeFailure(err);
+                    };
+                    app.shell.render_requests.request(.footer);
+                    return true;
+                },
+                '\r', 10, 11 => return false,
+                ctrl_v_byte => {},
+                else => if (byte < 0x20) return false,
+            }
+            if (byte >= 0x80) input_reset.resetPendingTextScalarWithTrace(&app.input_runtime.text_scalar, "busy_row");
+            debug_trace.logf("input", "busy row ignored byte=0x{x} reason=not_an_answer", .{byte});
+            return true;
+        }
+
+        /// Esc on the picker's busy row goes back to the list, with the
+        /// search as it was.
+        fn clearBusyRowOnEscape(app: *App, agent: *AppAgent) bool {
+            if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
+            if (!busyRowShows(agent)) return false;
+            agent.session_persistence.session_picker.selection_failure = null;
+            app.shell.render_requests.request(.footer);
+            return true;
+        }
+
         fn answerFolderQuestionOnEscape(app: *App, agent: *AppAgent) bool {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
@@ -3170,6 +3210,22 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
             return app_session_runtime.Runtime(App).sessionPickerAsks(agent);
+        }
+
+        /// Whether the selected row says its session is open in another fx,
+        /// which `f` forks and Enter retries.
+        fn busyRowShows(agent: *AppAgent) bool {
+            if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
+            return app_session_runtime.Runtime(App).sessionPickerOffersFork(agent);
+        }
+
+        /// Whether a row under the session picker's list waits for a key:
+        /// the folder question or the busy row. Neither takes text, so an
+        /// edit, a paste, or a press never changes the search, and with it
+        /// the row, that the key answers for.
+        fn pickerRowAsks(agent: *AppAgent) bool {
+            return folderQuestionShows(agent) or busyRowShows(agent);
         }
 
         fn settingsMenuActive(app: *App) bool {
@@ -4626,6 +4682,11 @@ pub fn Runtime(comptime App: type) type {
             if (answerFolderQuestionOnEscape(app, agent)) {
                 _ = disarmEscapeClear(app);
                 _ = disarmEscapeInterrupt(app, "folder_question");
+                return;
+            }
+            if (clearBusyRowOnEscape(app, agent)) {
+                _ = disarmEscapeClear(app);
+                _ = disarmEscapeInterrupt(app, "busy_row");
                 return;
             }
             // Esc answers `/fork`'s question: fork without the subagents (D97).
@@ -14174,6 +14235,38 @@ test "a control key the session picker's folder question drops closes no /fork l
     }
 }
 
+test "the session picker's busy row drops typed text and edits, keeps the search for its answer, and Esc goes back to the list" {
+    const alloc = std.testing.allocator;
+    const dropped = [_][]const u8{ "x", "\x08", "\x15", "\x17", "\xc3\xa9" };
+    for (dropped) |bytes| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const picker = &app.agent().session_persistence.session_picker;
+        picker.active = true;
+        picker.load_state = .ready;
+        picker.selection_failure = .open_elsewhere;
+        try app.input_runtime.textReplacementState().replace(alloc, "search");
+
+        try feedRoutingBytes(&app, bytes);
+
+        try std.testing.expectEqual(session_catalog.ResumeFailure.open_elsewhere, picker.selection_failure.?);
+        try std.testing.expectEqualStrings("search", app.input_runtime.edit_state.input.items);
+    }
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const picker = &app.agent().session_persistence.session_picker;
+    picker.active = true;
+    picker.load_state = .ready;
+    picker.selection_failure = .open_elsewhere;
+    try app.input_runtime.textReplacementState().replace(alloc, "search");
+    try feedRoutingBytes(&app, "\x1b");
+    try Runtime(RoutingFakeApp).flushPendingEscape(&app, (&app).agent(), 0);
+    try std.testing.expectEqual(@as(?session_catalog.ResumeFailure, null), picker.selection_failure);
+    try std.testing.expect(picker.active);
+    try std.testing.expectEqualStrings("search", app.input_runtime.edit_state.input.items);
+}
+
 test "the control keys /fork's question drops still edit the composer when no prompt covers it" {
     const alloc = std.testing.allocator;
     const Case = struct { bytes: []const u8, want: []const u8 };
@@ -17328,7 +17421,7 @@ test "app_input_runtime a control key the session picker's folder question lets 
     const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", alloc, .limited(1 << 20));
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "reason=key_field_takes_keys") == null);
-    try std.testing.expect(std.mem.find(u8, trace, "folder question ignored shortcut reason=not_an_answer") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "picker row ignored shortcut reason=not_an_answer") != null);
 }
 
 test "app_input_runtime an Esc right after a paste keeps the paste once the wait for a next block ends" {

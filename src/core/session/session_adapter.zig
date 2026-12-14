@@ -2216,6 +2216,19 @@ pub fn hasInterruptedTurn(store: *Store, alloc: Allocator, workspace: []const u8
     return found != null;
 }
 
+/// The id of the session `target` names in `workspace`, as
+/// `Session.resumeSession` picks it for `host`, read without any lock: for a
+/// launch whose open found the session busy, so the picker can show its row.
+/// Null when the target names none. Caller owns the id.
+pub fn targetSessionId(store: *Store, alloc: Allocator, target: Target, workspace: []const u8, host: Host) !?[]u8 {
+    return switch (target) {
+        .id => |id| try alloc.dupe(u8, id),
+        .last => newestListed(store, alloc, workspace),
+        .last_opened => (try store.manager.lastOpened(alloc, workspace, host)) orelse
+            v1_conversion.rememberedId(alloc, store.home, workspace),
+    };
+}
+
 /// The sessions with an open v2 turn in this process, for the closer. Each
 /// links itself through `open_node`, so registering never allocates. A
 /// session takes this lock after its own; the closer takes it first and waits
