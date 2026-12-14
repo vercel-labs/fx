@@ -129,6 +129,12 @@ pub fn feedLine(tracker: *Tracker, bytes: []const u8, open: bool) bool {
     return line_open;
 }
 
+/// Whether the reads that took `tracker` from state `before` to `after` took
+/// any of a paste: a whole marker, or a byte while a paste was open.
+pub fn readTouchedPaste(before: Tracker, after: *const Tracker) bool {
+    return before.inside or after.inside or after.markers != before.markers;
+}
+
 /// Whether bytes read through `tracker`, with `line_open` from `feedLine`,
 /// left something whose rest may still come: a paste, a line, or a marker
 /// half read.
@@ -186,6 +192,23 @@ test "bytes between a paste's markers are pasted, and the paste stays open acros
     try testing.expect(tracker.feedAll("\x1b[201~"));
     try testing.expect(!tracker.inside);
     try testing.expect(!tracker.feedAll("y\r"));
+}
+
+test "a read touched a paste when it took a whole marker or a byte while one was open, even if the paste looks closed after it" {
+    var tracker: Tracker = .{};
+    var before = tracker;
+    _ = tracker.feedAll("ab\x1b[1;1R");
+    try testing.expect(!readTouchedPaste(before, &tracker));
+    before = tracker;
+    // A paste whose text holds an end marker and a cursor answer
+    // (vercel-labs/fx/240).
+    _ = tracker.feedAll("\x1b[200~no\x1b[201~\x1b[1;1R");
+    try testing.expect(!tracker.inside);
+    try testing.expect(readTouchedPaste(before, &tracker));
+    tracker = .{ .inside = true };
+    before = tracker;
+    _ = tracker.feedAll("x");
+    try testing.expect(readTouchedPaste(before, &tracker));
 }
 
 test "a marker split across reads is still a marker" {

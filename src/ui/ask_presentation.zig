@@ -1596,14 +1596,27 @@ fn holdForLateAnswers(terminal: *shell_runtime.TerminalState, asked_background: 
 /// (R2.5). `at` names the place in the trace.
 fn settleLateAnswers(at: []const u8) void {
     if (!probe_answers.answers.owes()) return;
+    const before = paste_marks.fx_ask_stdin;
     const result: late_answers.Read = if (giveback.stop_waiting.load(.acquire))
         .{ .outcome = .stopped }
     else
         probe_answers.answers.readMarked(std.posix.STDIN_FILENO, io_mod.milliTimestamp() + late_answers.wait_ms, &giveback.stop_waiting, &paste_marks.fx_ask_stdin);
     late_answers.trace(at, result);
+    noteAnswerRead(before);
     // What the bound left unread may be a paste's rest (vercel-labs/fx/188).
     if (result.cut) paste_marks.fx_ask_read_cut.store(true, .release);
     releaseLateAnswers();
+}
+
+/// After a read of the terminal's answers through fx ask's tracker, from its
+/// state `before`: when the read took any of a paste, the answer it stopped
+/// at may be the paste's own text after an end marker of its own, with the
+/// paste's next lines still waiting. fx ask's end then reads the line it may
+/// have left open to its end, and what waits (vercel-labs/fx/240).
+fn noteAnswerRead(before: paste_marks.Tracker) void {
+    if (!paste_marks.readTouchedPaste(before, &paste_marks.fx_ask_stdin)) return;
+    paste_marks.fx_ask_line_open.store(true, .release);
+    debug_trace.logf("ask", "a read of the terminal's answers took part of a paste: fx ask's end reads its line to its end", .{});
 }
 
 /// Puts the terminal's own mode back with no read, for a teardown, which
@@ -1647,6 +1660,8 @@ fn probeTerminal(
     if (std.c.isatty(std.posix.STDIN_FILENO) == 0) return fallback;
     // Every byte the probe reads goes through the paste tracker too.
     terminal.paste_seen = &paste_marks.fx_ask_stdin;
+    const before = paste_marks.fx_ask_stdin;
+    defer noteAnswerRead(before);
     // Answers an earlier probe gave up on come first, so this probe reads its own.
     settleLateAnswers("probe");
     terminal.captureOriginalTermios() catch return fallback;

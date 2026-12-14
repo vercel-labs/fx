@@ -5004,6 +5004,17 @@ describe("fx ask's late probe answers and pasted text", () => {
     expect(existsSync(ask.files.approved)).toBe(false);
   }, TIMEOUT * 3);
 
+  test("a paste whose own end marker and answers end fx ask's startup probe leaves none of its lines for the shell", async () => {
+    const ask = await startOnTestTerminal({ replyOnly: true });
+    expect(await ask.pty.waitForOutput((output) => output.includes("\x1b[6n"), TIMEOUT)).toBe(true);
+    // The pasted text holds an end marker and the probe's answers, so the
+    // probe ends inside the paste, before its next line (vercel-labs/fx/240).
+    ask.pty.write(`\x1b[200~no thanks\x1b[201~${lateAnswers(ask.pty.output())}echo PWNED-probe\r\x1b[201~`);
+    ask.release();
+    await exitsZero(ask.pty);
+    expect(leftInInput(ask.pty)).toBe("");
+  }, TIMEOUT * 3);
+
   test("a paste that starts while fx ask probes again after a prompt approves nothing later", async () => {
     const ask = await startForApprovals({ approvals: 2, presentation: true });
     await answerProbe(ask.pty);
