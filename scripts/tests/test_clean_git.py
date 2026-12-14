@@ -52,19 +52,21 @@ def starts_a_program(node: ast.AST) -> str | None:
     if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "os":
         if node.attr.startswith(OS_STARTS):
             return f"calls os.{node.attr}"
-    if isinstance(node, ast.ImportFrom) and node.module == "os" and any(alias.name.startswith(OS_STARTS) for alias in node.names):
+    if isinstance(node, ast.ImportFrom) and node.module == "os" and any(alias.name == "*" or alias.name.startswith(OS_STARTS) for alias in node.names):
         return "imports a program start from os"
     if isinstance(node, ast.Attribute) and node.attr in SHELL_CALLS:
         return f"runs a shell with {node.attr}"
-    if isinstance(node, ast.ImportFrom) and node.module in ("subprocess", "asyncio") and any(alias.name in SHELL_CALLS for alias in node.names):
+    if isinstance(node, ast.ImportFrom) and node.module in SHELL_MODULES and any(alias.name == "*" or alias.name in SHELL_CALLS for alias in node.names):
         return "imports a shell call"
     return None
 
 
-# The os functions that start a program, and the calls that run a command
-# line in a shell with no shell= keyword.
+# The os functions that start a program, the calls that run a command line
+# in a shell with no shell= keyword, and the modules that hold those calls.
+# A wildcard import from os or one of those modules brings them in too.
 OS_STARTS = ("system", "popen", "exec", "spawn", "posix_spawn")
 SHELL_CALLS = ("getoutput", "getstatusoutput", "create_subprocess_shell")
+SHELL_MODULES = ("subprocess", "asyncio", "asyncio.subprocess")
 
 
 def sites(name: str, source: str) -> list[str]:
@@ -117,11 +119,16 @@ class GitDoorTests(unittest.TestCase):
             "from subprocess import getoutput": "imports a shell call",
             "from subprocess import run, getstatusoutput": "imports a shell call",
             "from asyncio import create_subprocess_shell": "imports a shell call",
+            "from asyncio.subprocess import create_subprocess_shell": "imports a shell call",
+            "from os import *": "imports a program start from os",
+            "from subprocess import *": "imports a shell call",
+            "from asyncio import *": "imports a shell call",
+            "from asyncio.subprocess import *": "imports a shell call",
         }
         for source, why in cases.items():
             with self.subTest(source):
                 self.assertIn(f"x.py:2: {why}", sites("x.py", "import os\n" + source + "\n"))
-        for source in ('raise SystemExit("git ls-files failed")', 'subprocess.run(argv, shell=False)', 'zig_platform_code.git(["show"])', "from os import path", "from subprocess import run", "from asyncio import create_subprocess_exec"):
+        for source in ('raise SystemExit("git ls-files failed")', 'subprocess.run(argv, shell=False)', 'zig_platform_code.git(["show"])', "from os import path", "from subprocess import run", "from asyncio import create_subprocess_exec", "from asyncio.subprocess import create_subprocess_exec", "from pathlib import *"):
             with self.subTest(source):
                 self.assertEqual([], sites("x.py", source))
 
