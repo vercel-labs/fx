@@ -79,9 +79,10 @@
 (* app does (`processNextCooperativePrompt` in                             *)
 (* src/core/app/app_process_runtime.zig), with the same limit, so a turn   *)
 (* starts before an earlier finish's commit only once the gate gave up     *)
-(* (Expire). The piece save then holds as the compaction's does, through   *)
-(* the same pulse (`WorkerRuntime.holdSaveForFinishes`): saved first, the  *)
-(* earlier turn's late commit would clear the newer turn's checkpoint.     *)
+(* (Expire). The piece save (`WorkerRuntime.holdTurnPiece`) then holds as  *)
+(* the compaction's does, through the same pulse                           *)
+(* (`WorkerRuntime.holdSaveForFinishesLocked`): saved first, the earlier   *)
+(* turn's late commit would clear the newer turn's checkpoint.             *)
 (*   PieceAfterCommit  a piece of a running turn is saved only after every *)
 (*                  finish pushed before it is committed                   *)
 (*                                                                         *)
@@ -511,7 +512,7 @@ TurnPiece ==
 
 \* The piece is saved once no finish waits: the save runs the host's pulse,
 \* which commits what waits, as the compaction's save does
-\* (`WorkerRuntime.holdSaveForFinishes`). A finish still waits only after the
+\* (`WorkerRuntime.holdTurnPiece`). A finish still waits only after the
 \* gate gave up on its commit (Expire). The planted bug "piece_at_once", the
 \* browser terminal before that hold, saves it at once.
 SavePiece ==
