@@ -117,6 +117,29 @@ function streamModule() {
 const encoder = new TextEncoder();
 const streamResponse = (start) => new Response(new ReadableStream({ start }), { status: 200 });
 
+// A response whose one read answers only when the host calls
+// `stream.deliver()`. The runtime keeps a read's result in the callback it
+// passes to `then`, so `stream.landed` settles right after the runtime holds
+// the result and before the core asks for it.
+function lateReadResponse(stream) {
+  let deliver;
+  const result = new Promise((resolve) => { deliver = resolve; });
+  let landed;
+  stream.landed = new Promise((resolve) => { landed = resolve; });
+  stream.deliver = () => deliver({ done: false, value: encoder.encode("LATE") });
+  const reader = {
+    read: () => ({
+      then: (onResult, onError) => result.then((value) => {
+        onResult(value);
+        landed();
+      }, onError),
+    }),
+    cancel: async () => {},
+    releaseLock() {},
+  };
+  return { status: 200, headers: new Headers(), body: { getReader: () => reader } };
+}
+
 // Each case gives the host's answer and, between the module's two rounds,
 // what the host does before the cancel. `first` is the first round's status
 // and read, and `uncancelled` the second round's without the cancel.
@@ -129,11 +152,11 @@ const cases = [
   },
   {
     name: "a read that landed after the core stopped waiting",
-    respond: (stream) => streamResponse((controller) => { stream.controller = controller; }),
+    respond: (stream) => lateReadResponse(stream),
     first: [1, -3],
     beforeCancel: async (stream) => {
-      stream.controller.enqueue(encoder.encode("LATE"));
-      await new Promise((resolve) => setTimeout(resolve, 0));
+      stream.deliver();
+      await stream.landed;
     },
     uncancelled: [1, 2],
   },
