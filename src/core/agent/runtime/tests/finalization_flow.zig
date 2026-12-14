@@ -722,6 +722,44 @@ test "an Interrupt hook does not run for a steering interruption" {
     try std.testing.expect(!ran);
 }
 
+test "FXC-4596: steering the pulse learns of after a call a hook stopped the turn on stays queued for the next turn" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    const hooks_json = try startEventHooksJson(alloc, "PostToolUse", "printf '%s' '{\"continue\":false,\"stopReason\":\"enough\"}'");
+    defer alloc.free(hooks_json);
+    var runtime = try user_fixture.startRuntime(alloc, hooks_json);
+    defer runtime.deinit();
+
+    const calls = [_]ToolCall{toolCall("call_first", "terminal", "{\"action\":\"exec\",\"command\":\"first\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "UNEXPECTED_REQUEST_AFTER_HOOK_STOP" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    var fixture = PromptFixture{};
+    const plans = [_]FakeExecPlan{.{ .result = .{ .model_output = "first ran" } }};
+    deps.exec_plans = &plans;
+    const steering = [_][]const u8{"STEER_AT_STEP_END"};
+    deps.immediate_steering_messages = &steering;
+    deps.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var pulse: test_support.SteerAfterExecutionsPulse = .{ .cancel_flag = &fixture.cancel_flag, .hooks = &deps, .executions = 1 };
+    deps.cooperative_transport_pulse = .{ .ctx = &pulse, .run = test_support.SteerAfterExecutionsPulse.run };
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+
+    try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), fixture.job(), lifecycle);
+
+    try std.testing.expect(pulse.fired);
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    // The hook ends the turn, so the steering stays queued for the next
+    // turn; taken here, the ending turn would drop it.
+    try std.testing.expectEqual(@as(usize, 0), deps.immediate_steering_take_count);
+}
+
 test "a turn that completes never asks to stop steering-detached commands" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{.{ .content = "Final" }};

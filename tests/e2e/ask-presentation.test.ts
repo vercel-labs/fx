@@ -38,6 +38,7 @@ import {
 } from "./tmux-helpers";
 import { SECRET_CUT_MARKER, expectShownFreeText, namesSecret, withoutCallDetails } from "./ask-tool-calls";
 import { PtySession } from "./pty-session";
+import { PROVIDER_KEY_ERROR_SHOWN, PROVIDER_KEY_MARK, providerKeyErrorResponse } from "./provider-key-error";
 import { terminalModeWithoutPendin } from "./terminal-mode";
 
 const TIMEOUT = 30_000;
@@ -2927,6 +2928,25 @@ describe("fx ask presentation", () => {
       await session.sendText("/quit");
       await session.waitForPane(() => session.paneStatus().dead, 15_000);
       expect(session.paneStatus().status).toBe(0);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a gateway error masks every key of fx's providers it quotes, in text and in --json",
+    async () => {
+      for (const json of [false, true]) {
+        const root = createRoot();
+        const gateway = startFakeGateway([providerKeyErrorResponse]);
+        gateways.push(gateway);
+        const args = json ? ["ask", "--json", "--no-save", "Say hi."] : ["ask", "--no-save", "Say hi."];
+        const result = await runFx(args, { cwd: root.workspace, env: gatewayEnv(root.home, gateway), timeoutMs: TIMEOUT });
+
+        expect([json, result.code]).toEqual([json, 1]);
+        expect([json, result.stdout.includes(PROVIDER_KEY_MARK), result.stderr.includes(PROVIDER_KEY_MARK)]).toEqual([json, false, false]);
+        expect([json, result.stderr]).toEqual([json, `fx ask: ${PROVIDER_KEY_ERROR_SHOWN}\n`]);
+        if (json) expect((JSON.parse(result.stdout) as { output: string }).output).toContain(PROVIDER_KEY_ERROR_SHOWN);
+      }
     },
     TIMEOUT,
   );
