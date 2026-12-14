@@ -1681,6 +1681,111 @@ tmuxTest(
   TEST_TIMEOUT,
 );
 
+/** A saved Codex sign-in (`~/.fx/chatgpt-auth.json`) and a fake Codex model
+ * list, so a chat can switch to Codex. Returns fx's environment for it and
+ * the server's stop. */
+function startCodex(world: World): { env: Record<string, string>; stop: () => void } {
+  const claims = Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct_codex" } })).toString("base64url");
+  const path = join(world.home, ".fx", "chatgpt-auth.json");
+  writeFileSync(path, JSON.stringify({
+    version: 1,
+    access_token: `header.${claims}.signature`,
+    refresh_token: "chatgpt-refresh",
+    expires_at_ms: Date.now() + 60 * 60 * 1000,
+    account_id: "acct_codex",
+  }) + "\n", { mode: 0o600 });
+  chmodSync(path, 0o600);
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(request) {
+      const url = new URL(request.url);
+      if (url.pathname === "/chatgpt/models") {
+        // A list without the permission reviewer's model is refused.
+        return Response.json({
+          models: ["gpt-5.6-sol", "gpt-5.6-luna"].map((slug) => ({
+            slug,
+            visibility: "list",
+            supported_in_api: true,
+            supported_reasoning_levels: [{ effort: "high" }],
+            additional_speed_tiers: [],
+            input_modalities: ["text"],
+            context_window: 272000,
+          })),
+        });
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+  const base = `http://127.0.0.1:${server.port}`;
+  return {
+    env: {
+      FX_TEST_CHATGPT_ISSUER_URL: base,
+      FX_TEST_CHATGPT_TOKEN_URL: `${base}/chatgpt/token`,
+      FX_TEST_CHATGPT_REVOKE_URL: `${base}/oauth/revoke`,
+      FX_TEST_OPENAI_CODEX_MODELS_URL: `${base}/chatgpt/models`,
+      FX_TEST_OPENAI_CODEX_RESPONSES_URL: `${base}/chatgpt/responses`,
+    },
+    stop: () => server.stop(true),
+  };
+}
+
+tmuxTest(
+  "a chat on team A sends /rename and its next prompt with team A's login after another team A chat chose Codex and the team B chat went back to AI Gateway",
+  async () => {
+    const world = startWorld([TEAM_A, TEAM_B]);
+    const codex = startCodex(world);
+    try {
+      await withReport(world, async () => {
+        // Instance 1 talks on team A, instance 2 opens the team B session, and
+        // instance 3 starts on the launch's key, team A's.
+        await saveSessionOnTeamBThenChooseTeamA(world);
+        const host = await startChat(world, "host", [], { FX_TEST_INSTANCES: "3", ...codex.env });
+        await host.waitForText("fx 1/3", TIMEOUT);
+        expect(await sendAndWait(host, "Q-c1-1 answer on team A.")).toBe(true);
+        expect(lastSent(world, "Q-c1-1")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
+        await showInstance(host, 2, 3);
+        await resumeSessionByPrompt(host, "Q-c9-1", 3);
+
+        // Instance 3 chooses Codex, so the window holds no Vercel login.
+        await showInstance(host, 3, 3);
+        await host.sendText("/provider codex");
+        await host.waitForText("Switched to Codex", TIMEOUT);
+
+        // The team B chat goes back to AI Gateway with its next prompt.
+        await showInstance(host, 2, 3);
+        expect(await sendAndWait(host, "Q-c9-2 answer on team B.")).toBe(true);
+        expect(lastSent(world, "Q-c9-2")).toEqual({ token: "tok-b1-1", team: TEAM_B.id });
+
+        // Back on the team A chat: a bare /rename before any prompt, then a prompt.
+        await showInstance(host, 1, 3);
+        const back = world.sent.length;
+        const titlesBack = world.gateway.titleRequests.length;
+        await host.sendText("/rename");
+        expect(await waitUntil(() => world.gateway.titleRequests.length > titlesBack, TIMEOUT)).toBe(true);
+        await host.waitForText("the title model gave no usable title", TIMEOUT);
+        const answered = await sendAndWait(host, "Q-c1-2 answer on team A again.");
+        const titles = world.gateway.titleRequests.slice(titlesBack).map((request) => ({
+          token: bearer(request.headers),
+          team: request.headers.get("x-vercel-ai-gateway-team") ?? "-",
+        }));
+        expect(titles).toEqual([{ token: "tok-a1-1", team: TEAM_A.id }]);
+        expect(world.sent.slice(back).filter((entry) => entry.token !== "tok-a1-1" || entry.team !== TEAM_A.id)).toEqual([]);
+        expect(lastSent(world, "Q-c1-2")).toEqual({ token: "tok-a1-1", team: TEAM_A.id });
+        expect(answered).toBe(true);
+
+        // The team B chat keeps team B's login.
+        await showInstance(host, 2, 3);
+        expect(await sendAndWait(host, "Q-c9-3 answer on team B again.")).toBe(true);
+        expect(lastSent(world, "Q-c9-3")).toEqual({ token: "tok-b1-1", team: TEAM_B.id });
+      });
+    } finally {
+      codex.stop();
+    }
+  },
+  TEST_TIMEOUT,
+);
+
 tmuxTest(
   "a chat on team B, not the launch's team, keeps team B after /new",
   async () => {
