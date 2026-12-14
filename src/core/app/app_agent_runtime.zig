@@ -1646,6 +1646,10 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(App, "mcpServerNames")) {
                 const toolbox_arena = toolbox_arena_state.allocator();
                 config.toolbox_mcp_servers = try allowedMcpServers(toolbox_arena, try app.mcpServerNames(toolbox_arena), instanceMcpProfile(agent));
+                if (comptime @hasDecl(App, "mcpMenuTools")) {
+                    const mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
+                    config.toolbox_mcp_tools = app.mcpMenuTools(toolbox_arena, config.toolbox_mcp_servers, permissions.mcpRules(mode, app.permission_engine.rules));
+                }
             }
             if (comptime @hasField(App, "toolbox_behind")) config.toolbox_behind = tool_projection.toolbox_builtins;
             // A subagent is shown only the built-in tools its run was admitted
@@ -2232,7 +2236,11 @@ pub fn Runtime(comptime App: type) type {
                 .recovery_continue_flag = &agent.worker.recovery_continue_requested,
                 .recovery_sign_in_closed_flag = &agent.worker.recovery_sign_in_closed,
                 .recovery_end_flag = &agent.worker.recovery_end_requested,
+                .recovery_model_pick_flag = &agent.worker.recovery_model_picked,
                 .yield_flag = agent.worker.restartFlag(),
+                // Only the main conversation's request waits for the person;
+                // a subagent's ends on what needs them.
+                .exit_flag = if (parent_run != null) null else agent.worker.exitFlag(),
                 .workspace_root = workspace.root,
                 .access_scope = workspace.access_scope,
                 .session_child_capability = session_child_capability,

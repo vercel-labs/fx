@@ -4,6 +4,8 @@ const build_options = @import("build_options");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const toolbox = @import("../tooling/toolbox.zig");
+const types = @import("../shared/types.zig");
 const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const mcp_access = @import("../mcp/access_policy.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
@@ -1478,6 +1480,14 @@ pub const State = struct {
         const l = self.leaseHost() orelse return &.{};
         defer l.deinit();
         return l.host.catalog.serverNames(alloc);
+    }
+
+    /// The tool names the toolbox menu shows for `servers`, in `arena`
+    /// (`Catalog.menuTools`).
+    pub fn menuTools(self: *State, arena: Allocator, servers: []const []const u8, rules: types.PermissionRuleSet) []const toolbox.ServerTools {
+        const l = self.leaseHost() orelse return &.{};
+        defer l.deinit();
+        return l.host.catalog.menuTools(arena, servers, rules);
     }
 
     /// At exit: once `process_exiting` is set, `destroyHost` signals the

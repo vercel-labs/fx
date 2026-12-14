@@ -1468,7 +1468,7 @@ test "app entry returns after handled CLI success without initializing app" {
     var capture = TestCapture.init(.handled_success);
     defer capture.deinit();
     const skill_roots = [_]skill_contract.RootSpec{
-        .{ .source = .workspace_shared, .path = "skills" },
+        .{ .source = .workspace_fx, .path = "skills" },
     };
     var cfg = testConfig();
     var url_opener_context: u8 = 0;

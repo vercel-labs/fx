@@ -144,6 +144,15 @@ async function trust(fixture: Fixture, _hookId: string): Promise<void> {
   expect(result.code).toBe(0);
 }
 
+/// Turns on `experimental.child_cooperation`, which gives each hook the chat
+/// in FX_SESSION_ID, the subagent in FX_AGENT, and the outer chat in FX_PARENT_SESSION_ID.
+function enableChildCooperation(fixture: Fixture): void {
+  const path = join(fixture.home, ".fx", "settings.json");
+  const settings = JSON.parse(readFileSync(path, "utf8"));
+  settings.experimental = { ...settings.experimental, child_cooperation: true };
+  writeFileSync(path, JSON.stringify(settings));
+}
+
 async function launch(fixture: Fixture, responses: FakeGatewayResponse[]): Promise<Shell> {
   return launchGateway(fixture, startFakeGateway(responses, { models: () => catalog }));
 }
@@ -2403,6 +2412,7 @@ test.skipIf(!tmuxAvailable())(
       },
     });
     await trust(fixture, "ids");
+    enableChildCooperation(fixture);
     const typed = "Run a command, then delegate one in the TUI.";
     const run = await launchGateway(
       fixture,
@@ -2873,6 +2883,69 @@ async function steerDuringStep1PreCompact(extraEnv: Record<string, string>): Pro
 test.skipIf(!tmuxAvailable())(
   "steering during the PreCompact hook of a step-1 automatic compaction joins the turn",
   () => steerDuringStep1PreCompact({}),
+  TEST_TIMEOUT,
+);
+
+// The turn's first step calls a tool, whole, as some providers send it, and the next step's request compacts first.
+// The person steers while that compaction's PreCompact hook runs: the step's tools have all ended, so the steer stops
+// the hook and joins the turn as it does at step 1, instead of waiting behind the hook for the step's tools.
+test.skipIf(!tmuxAvailable())(
+  "steering during a PreCompact hook after a step that ran tools stops the hook and joins the turn",
+  async () => {
+    const fixture = makeFixture();
+    writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({
+      experimental: { hooks: true }, auto_compact_percent: AUTO_COMPACT_PERCENT,
+    }));
+    const letters = "a b c d e f g h i j k l m n o p q r s t";
+    writeFileSync(join(fixture.workspace, "a.txt"), `${letters}\n${`${letters}\n`.repeat(999)}`);
+    const pidFile = join(fixture.workspace, "tool-pre-steer.pid");
+    const fifo = join(fixture.workspace, "tool-pre-steer.fifo");
+    const onceFile = join(fixture.workspace, "tool-pre-steer.once");
+    makeFifo(fifo);
+    writeProjectHooks(fixture, {
+      hooks: {
+        PreCompact: [{ hooks: [{ type: "command", id: "tool-pre-steer", command: STEP1_HOOK_CMD, timeout: 60, on_failure: "block" }] }],
+      },
+    });
+    await trust(fixture, "tool-pre-steer");
+    let turnRequests = 0;
+    let steerInTurnRequest = false;
+    const gateway = startDynamicFakeGateway((raw) => {
+      const request = JSON.parse(raw);
+      const summary = (request.toolChoice?.type === "none" && request.tools?.length === 0) ||
+        raw.includes("Write the compaction notes") || raw.includes("Your notes on the turns above left some out");
+      if (summary) return fakeGatewayFinalText(COMPACT_SUMMARY);
+      turnRequests++;
+      // a.txt's preview puts the next request over the line, so it compacts first.
+      if (turnRequests === 1) return fakeGatewayToolCall("tool-pre-read", "read_file", { path: "a.txt", line_count: 1000 });
+      if (raw.includes("STEER_AFTER_TOOLS")) steerInTurnRequest = true;
+      return fakeGatewayFinalText("STEERED_AFTER_TOOLS_DONE");
+    }, { models: () => autoCatalog });
+    const { session } = await launchGateway(fixture, gateway, { REV_ONCE: onceFile, REV_FIFO: fifo, REV_PID: pidFile });
+    let hookPid: number | undefined;
+    try {
+      const hookGone = untilWritersGone(fifo);
+      await session.sendText("Read a.txt.");
+      await untilChange(fixture.workspace, () => pidWritten(pidFile));
+      hookPid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(processGroupAlive(hookPid)).toBe(true);
+      expect(turnRequests).toBe(1);
+
+      await session.sendText("STEER_AFTER_TOOLS");
+      expect(await hookStoppedWithin(hookGone, COMPACT_HOOK_STOP_MS)).toBe(true);
+
+      await session.waitForReplyAndTurnEnd("STEERED_AFTER_TOOLS_DONE", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).not.toContain("A hook blocked this compaction");
+      expect(scrollback).not.toContain("Cancelled");
+      expect(scrollback).not.toContain("Compaction stopped");
+      expect(scrollback).not.toMatch(/failed:\s+was\s+cancelled/);
+      expect(steerInTurnRequest).toBe(true);
+    } finally {
+      if (hookPid !== undefined && processGroupAlive(hookPid)) process.kill(-hookPid, "SIGKILL");
+    }
+  },
   TEST_TIMEOUT,
 );
 

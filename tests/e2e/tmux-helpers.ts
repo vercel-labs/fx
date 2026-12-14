@@ -1802,7 +1802,10 @@ export class TmuxSession {
       }
       const child = parseSingleChildPid(children, parent);
       const childCmd = processCommandLine(child);
-      if (!childCmd.includes(this.exitStatusPath) && !childCmd.includes(this.launchScriptPath)) return child;
+      // The wrapper shells name these files as the shell quotes them, which is
+      // not the path itself once the temp folder's name holds a single quote.
+      const wrapperFiles = [this.exitStatusPath, this.launchScriptPath].flatMap((path) => [path, shellQuote(path)]);
+      if (!wrapperFiles.some((file) => childCmd.includes(file))) return child;
       parent = child;
     }
     throw new Error(`no command process under tmux pane ${this.panePid()}`);
@@ -1935,6 +1938,41 @@ export class TmuxSession {
     );
   }
 
+  /// As `waitForPane`, on the pane with its colors (`capturePaneEscapes`).
+  async waitForEscapes(
+    predicate: (escapes: string) => boolean,
+    timeoutMs = 3_000,
+  ): Promise<string> {
+    return this.waitForCapture(() => this.capturePaneEscapes(), predicate, timeoutMs, "pane colors");
+  }
+
+  /// As `waitForEscapes`, on the scrollback and the pane
+  /// (`captureFullScrollbackEscapes`).
+  async waitForScrollbackEscapes(
+    predicate: (escapes: string) => boolean,
+    timeoutMs = 3_000,
+  ): Promise<string> {
+    return this.waitForCapture(() => this.captureFullScrollbackEscapes(), predicate, timeoutMs, "scrollback colors");
+  }
+
+  private async waitForCapture(
+    capture: () => Promise<string>,
+    predicate: (captured: string) => boolean,
+    timeoutMs: number,
+    what: string,
+  ): Promise<string> {
+    const start = Date.now();
+    let last = "";
+    while (Date.now() - start < timeoutMs) {
+      last = await capture();
+      if (predicate(last)) return last;
+      await sleep(25);
+    }
+    throw new Error(
+      `Timed out waiting for ${what} in ${this.name}.\nLast capture:\n${JSON.stringify(last)}${this.endedNote()}`,
+    );
+  }
+
   async waitForStableGrid(
     expected: string[],
     normalize: (grid: string[]) => string[] = (grid) => grid,
@@ -1967,6 +2005,16 @@ export class TmuxSession {
         : pattern.test(pane),
       timeoutMs,
     );
+  }
+
+  /**
+   * Waits for one capture that shows every text in `texts` and returns it. A
+   * wait for one text alone can return a pane drawn before the others, such as
+   * the cancel row while it still reads "Cancelling…", so a test that checks
+   * several texts in one capture waits for all of them here.
+   */
+  async waitForAllText(texts: readonly string[], timeoutMs = 15_000): Promise<string> {
+    return this.waitForPane((pane) => texts.every((text) => pane.includes(text)), timeoutMs);
   }
 
   /** Waits for a reply's text and its turn's end together. The text can show before the turn ends, so a test that reads saved state or sends the next prompt waits here, not on the text alone. */
@@ -2066,8 +2114,15 @@ export class TmuxSession {
     if (this.killed) return;
     this.killed = true;
     try {
-      this.run(["kill-session", "-t", this.name], { stdio: "pipe" });
-    } catch {}
+      this.run(["kill-session", "-t", this.name], TMUX_STOP_CALL_OPTIONS);
+    } catch (err) {
+      // A kill-session that hung did not end the session, so the caller
+      // ends it by name (`killLiveTmuxSessions`). Any other failure is a
+      // session that already ended.
+      if (tmuxCallTimedOut(err)) {
+        throw new Error(`tmux kill-session for ${this.name} did not end within ${TMUX_STOP_CALL_LIMIT_MS} ms`, { cause: err });
+      }
+    }
 
     const deadline = Date.now() + 1_000;
     let missingServerChecks = 0;
@@ -2076,7 +2131,7 @@ export class TmuxSession {
         execFileSync(
           "tmux",
           this.tmuxArgs(["list-sessions", "-F", "#{session_name}"]),
-          { stdio: "pipe" },
+          TMUX_STOP_CALL_OPTIONS,
         );
         break;
       } catch {
@@ -2113,8 +2168,10 @@ export class TmuxSession {
   endAfterFailedKill(): void {
     liveSessions.delete(this);
     try {
-      this.run(["kill-session", "-t", this.name], { stdio: "pipe" });
+      this.run(["kill-session", "-t", this.name], TMUX_STOP_CALL_OPTIONS);
     } catch {}
+    // Its launch script goes too, as kill() removes it (FXC-4446).
+    rmSync(this.launchScriptPath, { force: true });
   }
 
   /// The names of the sessions the server runs: none when the server is
@@ -2122,7 +2179,7 @@ export class TmuxSession {
   /// which say nothing about them: a server that runs no session exits.
   private listedSessionNames(): ReadonlySet<string> | null {
     try {
-      const listed = this.run(["list-sessions", "-F", "#{session_name}"], { stdio: "pipe", encoding: "utf8" });
+      const listed = this.run(["list-sessions", "-F", "#{session_name}"], { ...TMUX_STOP_CALL_OPTIONS, encoding: "utf8" });
       if (listed.trim() === "") return null;
       return new Set(listed.split("\n").filter((name) => name !== ""));
     } catch (err) {
@@ -2173,13 +2230,47 @@ export async function killLiveTmuxSessions(): Promise<void> {
   const failures: unknown[] = [];
   for (const session of [...liveSessions]) {
     try {
-      await session.killAtRunEnd(running);
+      await withinRunEndKillLimit(session.killAtRunEnd(running), session.name);
     } catch (error) {
       session.endAfterFailedKill();
       failures.push(error);
     }
   }
   if (failures.length > 0) throw new AggregateError(failures, `${failures.length} tmux session(s) failed to stop`);
+}
+
+/// How long the end-of-run hook waits for one session's kill, which takes
+/// about a second at most, before it ends the session by name and goes on, so
+/// a kill that never returns stops no later one (FXC-4446). The timer bounds
+/// only the kill's waits: each of its tmux calls is synchronous and blocks the
+/// test process, so each has its own limit, `TMUX_STOP_CALL_LIMIT_MS`.
+const RUN_END_KILL_LIMIT_MS = 2_000;
+
+/// The longest one tmux call that stops a session may take. These calls are
+/// synchronous, so a tmux that hangs would block the whole test process and
+/// every timer in it; past this, tmux is killed and the call throws
+/// (FXC-4446).
+const TMUX_STOP_CALL_LIMIT_MS = 2_000;
+const TMUX_STOP_CALL_OPTIONS = { stdio: "pipe", timeout: TMUX_STOP_CALL_LIMIT_MS, killSignal: "SIGKILL" } as const;
+
+/// Whether a synchronous tmux call failed because it ran past its timeout.
+function tmuxCallTimedOut(err: unknown): boolean {
+  return (err as { code?: unknown } | null)?.code === "ETIMEDOUT";
+}
+
+async function withinRunEndKillLimit(kill: Promise<void>, name: string): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`the kill of tmux session ${name} did not end within ${RUN_END_KILL_LIMIT_MS} ms`)),
+      RUN_END_KILL_LIMIT_MS,
+    );
+  });
+  try {
+    await Promise.race([kill, limit]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function shellQuote(value: string): string {

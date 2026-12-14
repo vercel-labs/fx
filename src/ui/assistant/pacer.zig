@@ -1736,7 +1736,7 @@ pub const AssistantPacer = struct {
                 // Keep ANSI sequences atomic and hold incomplete tails for a later tick.
                 const end = display_width.ansiSequenceEnd(bytes, i);
                 if (end > i) {
-                    if (!ansiSequenceComplete(bytes, i, end)) break;
+                    if (!display_width.ansiSequenceComplete(bytes, i, end)) break;
                     i = end;
                     continue;
                 }
@@ -1752,7 +1752,7 @@ pub const AssistantPacer = struct {
         if (bytes.len == 0) return 0;
         if (bytes[0] == 0x1b) {
             const end = display_width.ansiSequenceEnd(bytes, 0);
-            if (end > 0 and ansiSequenceComplete(bytes, 0, end)) return end;
+            if (end > 0 and display_width.ansiSequenceComplete(bytes, 0, end)) return end;
             return 0;
         }
         const len = std.unicode.utf8ByteSequenceLength(bytes[0]) catch 1;
@@ -1798,30 +1798,6 @@ pub const AssistantPacer = struct {
 
     fn isSgr(sequence: []const u8) bool {
         return sgrBody(sequence) != null;
-    }
-
-    fn ansiSequenceComplete(bytes: []const u8, start: usize, end: usize) bool {
-        if (end <= start + 1) return false;
-        if (start + 1 >= bytes.len) return false;
-        const kind = bytes[start + 1];
-        if (kind == '[') {
-            if (end <= start + 2) return false;
-            const last = bytes[end - 1];
-            return last >= '@' and last <= '~';
-        }
-        if (kind == ']') {
-            if (end <= start + 2) return false;
-            const last = bytes[end - 1];
-            if (last == 0x07) return true;
-            if (end >= start + 4 and bytes[end - 2] == 0x1b and last == '\\') return true;
-            return false;
-        }
-        // ESC ( B is whole at its final byte. One that a byte cut short,
-        // with more bytes after it, cannot grow.
-        if (display_width.isEscapeIntermediate(kind)) {
-            return end < bytes.len or display_width.isEscapeFinal(bytes[end - 1]);
-        }
-        return end == start + 2;
     }
 
     fn clearPending(self: *AssistantPacer) void {
@@ -3540,6 +3516,55 @@ test "a paced reply draws the rows of the text it paces in every marker style wh
             try expectPacedCells(alloc, text, units.items, cols, want_cells);
         }
     }
+}
+
+// From #6135's ship gate (FXC-4358): deep enough in quote rails, the SGRs
+// of a line pass the restore log's limit, and the log collapses to the
+// state it leaves, so the wrap cannot read its restore exactly. A tick
+// between two SGRs of the bullet's close then left the rest of the close
+// after an unread restore, which the wrap did not look past, and the
+// item's rows lost their indent.
+test "a paced quoted list keeps its markers wherever a tick ends once its restore log passed its limit" {
+    const alloc = std.testing.allocator;
+    const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
+    const opens = [_][]const u8{
+        "\x1b[1;38;2;200;100;50m",
+        "\x1b[1;3;38;2;200;100;50m",
+        "\x1b[1;3;38;2;200;100;50;48;2;10;20;30m",
+    };
+    for (opens) |open| for (4..9) |depth| {
+        var theme = shared_theme.fx_dark;
+        theme.quote_open = open;
+        theme.list_marker_open = open;
+        shared_theme.activate(theme);
+        defer shared_theme.activate(shared_theme.fx_dark);
+        const close = shared_theme.closingFor(open);
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        for (0..2) |line| {
+            if (line > 0) try text.append(alloc, '\n');
+            for (0..depth) |_| {
+                try text.appendSlice(alloc, open);
+                try text.appendSlice(alloc, "\xe2\x94\x82 ");
+                try text.appendSlice(alloc, close);
+            }
+            try text.appendSlice(alloc, open);
+            try text.appendSlice(alloc, "\xe2\x80\xa2 ");
+            try text.appendSlice(alloc, close);
+            try text.appendSlice(alloc, "item alpha beta gamma delta epsilon");
+        }
+        const cols: u16 = @intCast(2 * depth + 16);
+        const want = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, text.items, cols, null);
+        defer alloc.free(want);
+        const want_cells = try cellsWithoutEscapes(alloc, want);
+        defer alloc.free(want_cells);
+        errdefer std.debug.print("theme marker open {f} at depth {d}\n", .{ std.zig.fmtString(open), depth });
+        for (1..text.items.len) |split| {
+            if (AssistantPacer.emittablePrefixLenInSlice(text.items[0..split]) != split) continue;
+            errdefer std.debug.print("tick ends after {f}\n", .{std.zig.fmtString(text.items[0..split])});
+            try expectPacedCells(alloc, text.items, &.{ split, text.items.len - split }, cols, want_cells);
+        }
+    };
 }
 
 /// Checks that `text`, shown by ticks of `lens` bytes, draws `want_cells`

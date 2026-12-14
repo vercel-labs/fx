@@ -73,6 +73,19 @@
 (*   PacerAdvances  a held save ends: the pulse reveals the paced text     *)
 (*                  that holds the commit (liveness, with fair steps)      *)
 (*                                                                         *)
+(* The browser terminal's turn also saves its pieces on its own stack: a   *)
+(* checkpoint of the running turn (`saveJsHostTurnPiece` in                *)
+(* src/core/app/app_session_runtime.zig). It runs the commit gate as the   *)
+(* app does (`processNextCooperativePrompt` in                             *)
+(* src/core/app/app_process_runtime.zig), with the same limit, so a turn   *)
+(* starts before an earlier finish's commit only once the gate gave up     *)
+(* (Expire). The piece save (`WorkerRuntime.holdTurnPiece`) then holds as  *)
+(* the compaction's does, through the same pulse                           *)
+(* (`WorkerRuntime.holdSaveForFinishesLocked`): saved first, the earlier   *)
+(* turn's late commit would clear the newer turn's checkpoint.             *)
+(*   PieceAfterCommit  a piece of a running turn is saved only after every *)
+(*                  finish pushed before it is committed                   *)
+(*                                                                         *)
 (* Where the host hands a subagent's mail to its main loop before the      *)
 (* worker's queue (the app: `postDelivery` appends to the hand-off list on *)
 (* the subagent's thread, and the main loop's `deliverReports` posts it a  *)
@@ -122,7 +135,9 @@ Bugs == {"none",
          "hangup_next_turn",   \* the loop starts the next turn after the terminal hung up
          "compact_first",      \* the loop saves a compaction before an earlier finish's commit
          "publish_at_once",    \* the browser terminal saves a compaction with a finish still waiting
-         "pulse_no_tick"}      \* the browser terminal's pulse reveals no paced text while a save waits
+         "pulse_no_tick",      \* the browser terminal's pulse reveals no paced text while a save waits
+         "cooperative_no_gate",\* the browser terminal starts the next turn without the commit gate
+         "piece_at_once"}      \* the browser terminal saves a turn's piece with a finish still waiting
 
 ASSUME /\ Bug \in Bugs
        /\ Joins \in BOOLEAN
@@ -162,7 +177,9 @@ VARIABLE hung
 \* [q |-> "finish" and "compact" entries, compacting |-> the worker waits for
 \* its compaction's save, early |-> a compaction was saved while an earlier
 \* finish was still to commit, paced |-> paced text holds the next commit,
-\* only where the turn saves its compaction on its own stack].
+\* only where the turn saves its compaction on its own stack, saving |-> the
+\* turn waits to save a piece on its own stack, pieceEarly |-> a piece was
+\* saved while an earlier finish was still to commit].
 VARIABLE loop
 
 vars == <<turn, turns, open, marked, queue, posted, readIn, order, due, aborted, waits, twice, uncommitted, owed, early, hand, hung, loop>>
@@ -210,7 +227,8 @@ Init ==
   /\ early = FALSE
   /\ hand = [list |-> <<>>, empty |-> FALSE, waited |-> 0, gaveUp |-> FALSE, pointless |-> FALSE, nudges |-> {}]
   /\ hung = 0
-  /\ loop = [q |-> <<>>, compacting |-> FALSE, early |-> FALSE, paced |-> FALSE]
+  /\ loop = [q |-> <<>>, compacting |-> FALSE, early |-> FALSE, paced |-> FALSE,
+            saving |-> FALSE, pieceEarly |-> FALSE]
 
 \* The user's prompt starts main's first turn.
 UserTurn ==
@@ -272,6 +290,7 @@ Finish ==
   /\ turn # 0
   /\ ~open
   /\ ~loop.compacting
+  /\ ~loop.saving
   /\ queue' = IF Bug = "lost_at_finish" THEN Rest
               ELSE [i \in DOMAIN queue |->
                       IF queue[i].t = turn THEN [m |-> queue[i].m, t |-> 0] ELSE queue[i]]
@@ -299,7 +318,7 @@ NextTurn ==
   /\ turns > 0
   /\ turns < MaxTurns
   /\ queue # <<>>
-  /\ (owed = 0 \/ Bug = "no_gate")
+  /\ (owed = 0 \/ Bug = "no_gate" \/ (Cooperative /\ Bug = "cooperative_no_gate"))
   /\ (hung = 0 \/ Bug = "hangup_next_turn")
   /\ early' = (early \/ owed > 0)
   /\ turn' = turns + 1
@@ -451,6 +470,7 @@ Compact ==
   /\ turn # 0
   /\ open
   /\ ~loop.compacting
+  /\ ~loop.saving
   /\ loop' = [loop EXCEPT !.q = IF Cooperative THEN @ ELSE Append(@, "compact"), !.compacting = TRUE]
   /\ UNCHANGED <<hung, turn, turns, open, marked, queue, posted, readIn, order, due, aborted, waits, twice, uncommitted, owed, early, hand>>
 
@@ -472,10 +492,34 @@ SaveCompaction ==
              /\ loop' = [loop EXCEPT !.compacting = FALSE, !.early = @ \/ waiting]
      ELSE LET c == CHOOSE i \in DOMAIN loop.q : loop.q[i] = "compact"
           IN /\ (c = 1 \/ Bug = "compact_first")
-             /\ loop' = [q |-> SubSeq(loop.q, 1, c - 1) \o SubSeq(loop.q, c + 1, Len(loop.q)),
-                         compacting |-> FALSE,
-                         early |-> loop.early \/ c > 1,
-                         paced |-> loop.paced]
+             /\ loop' = [loop EXCEPT !.q = SubSeq(@, 1, c - 1) \o SubSeq(@, c + 1, Len(@)),
+                                      !.compacting = FALSE,
+                                      !.early = @ \/ c > 1]
+  /\ UNCHANGED <<hung, turn, turns, open, marked, queue, posted, readIn, order, due, aborted, waits, twice, uncommitted, owed, early, hand>>
+
+\* The browser terminal's running turn saves a piece of itself on its own
+\* stack (`saveJsHostTurnPiece`), as it does after each step. The turn waits
+\* for the save, and does not finish meanwhile.
+TurnPiece ==
+  /\ Commits
+  /\ Cooperative
+  /\ turn # 0
+  /\ open
+  /\ ~loop.compacting
+  /\ ~loop.saving
+  /\ loop' = [loop EXCEPT !.saving = TRUE]
+  /\ UNCHANGED <<hung, turn, turns, open, marked, queue, posted, readIn, order, due, aborted, waits, twice, uncommitted, owed, early, hand>>
+
+\* The piece is saved once no finish waits: the save runs the host's pulse,
+\* which commits what waits, as the compaction's save does
+\* (`WorkerRuntime.holdTurnPiece`). A finish still waits only after the
+\* gate gave up on its commit (Expire). The planted bug "piece_at_once", the
+\* browser terminal before that hold, saves it at once.
+SavePiece ==
+  /\ loop.saving
+  /\ LET waiting == "finish" \in Range(loop.q)
+     IN /\ (~waiting \/ Bug = "piece_at_once")
+        /\ loop' = [loop EXCEPT !.saving = FALSE, !.pieceEarly = @ \/ waiting]
   /\ UNCHANGED <<hung, turn, turns, open, marked, queue, posted, readIn, order, due, aborted, waits, twice, uncommitted, owed, early, hand>>
 
 \* The pacer reveals the paced text, and the boundary ends. The loop does it
@@ -484,7 +528,7 @@ SaveCompaction ==
 \* "pulse_no_tick", the browser terminal before that, reveals none there.
 Reveal ==
   /\ loop.paced
-  /\ (~loop.compacting \/ Bug /= "pulse_no_tick")
+  /\ (~(loop.compacting \/ loop.saving) \/ Bug /= "pulse_no_tick")
   /\ loop' = [loop EXCEPT !.paced = FALSE]
   /\ UNCHANGED <<hung, turn, turns, open, marked, queue, posted, readIn, order, due, aborted, waits, twice, uncommitted, owed, early, hand>>
 
@@ -510,12 +554,14 @@ Next ==
   \/ Compact
   \/ SaveCompaction
   \/ Reveal
+  \/ TurnPiece
+  \/ SavePiece
 
 Spec == Init /\ [][Next]_vars
 
 \* The host's steps come round: the pacer reveals, the loop or the pulse
 \* commits, and a save that may go ahead does.
-FairSpec == Spec /\ WF_vars(Reveal) /\ WF_vars(Commit) /\ WF_vars(SaveCompaction)
+FairSpec == Spec /\ WF_vars(Reveal) /\ WF_vars(Commit) /\ WF_vars(SaveCompaction) /\ WF_vars(SavePiece)
 
 TypeOK ==
   /\ turn \in 0..MaxTurns
@@ -541,6 +587,8 @@ TypeOK ==
   /\ loop.compacting \in BOOLEAN
   /\ loop.early \in BOOLEAN
   /\ loop.paced \in BOOLEAN
+  /\ loop.saving \in BOOLEAN
+  /\ loop.pieceEarly \in BOOLEAN
 
 JoinsOpenTurn ==
   \A m \in Mail :
@@ -571,10 +619,15 @@ GateNeverStuck == owed <= uncommitted
 \* log (`tests/tla/session/HistoryReadBack.tla` LiveIsReload, LateCommit).
 CommitBeforeCompaction == ~loop.early
 
-\* A compaction's save that waits for a finish's commit ends: the paced text
-\* that holds the commit is revealed while it waits, so the commit lands and
-\* the save goes ahead, with no stop needed.
-PacerAdvances == loop.compacting ~> ~loop.compacting
+\* A turn's piece is saved only after every finish the worker pushed before
+\* it is committed, so the late commit of an earlier turn never clears the
+\* newer turn's checkpoint.
+PieceAfterCommit == ~loop.pieceEarly
+
+\* A save that waits for a finish's commit, a compaction's or a piece's,
+\* ends: the paced text that holds the commit is revealed while it waits, so
+\* the commit lands and the save goes ahead, with no stop needed.
+PacerAdvances == (loop.compacting \/ loop.saving) ~> ~(loop.compacting \/ loop.saving)
 
 NoNudgeWithMail == \A n \in hand.nudges : n.listed = {} \/ n.gaveUp \/ n.behind
 

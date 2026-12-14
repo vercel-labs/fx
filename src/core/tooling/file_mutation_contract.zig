@@ -64,6 +64,22 @@ pub const ResolvedPermissionTarget = struct {
     expected_identity: ?FileIdentity,
 };
 
+/// Whether a target is one of fx's own control files, which only the person
+/// changes (`core/permissions/control_file_targets.zig`).
+pub const ControlFile = enum {
+    /// Not a control file.
+    none,
+    /// Every change to it needs the person.
+    person_only,
+    /// fx's `settings.json`: a change needs the person only when it changes a
+    /// trust or authority key.
+    settings,
+    /// fx cannot check an agent folder or its profile files, so it cannot
+    /// tell which file a profile's symlink leads to: until it can, every
+    /// change needs the person.
+    agents_unchecked,
+};
+
 /// Owns the policy-neutral canonical target and filesystem identity proof for
 /// one decoded write_file or edit_file call.
 pub const ResolvedFileMutationTargets = struct {
@@ -72,6 +88,7 @@ pub const ResolvedFileMutationTargets = struct {
     traversal_directories: []const TraversalDirectory,
     items: []const ResolvedPermissionTarget,
     owns_memory: bool = true,
+    control_file: ControlFile = .none,
 
     pub fn deinit(self: *ResolvedFileMutationTargets, alloc: std.mem.Allocator) void {
         if (!self.owns_memory) return;
@@ -645,6 +662,9 @@ pub const FileExecutionAuthorization = struct {
     approval_intent: ?FileApprovalIntent = null,
     read_disclosure_required: bool = false,
     edit_failure_detail: EditFailureDetail = .plain,
+    /// The change targets one of fx's control files, so only a person's
+    /// answer lets it run, in every permission mode.
+    control_file: bool = false,
 };
 
 fn sliceEql(comptime T: type, a: []const T, b: []const T) bool {

@@ -169,7 +169,7 @@ pub fn Store(comptime spec: Spec, comptime invalid_session: anytype, comptime un
             }
 
             var wiping: secret.Wiping = .init(alloc);
-            const bytes = io_mod.readFileToEnd(wiping.allocator(), &file, max_auth_file_bytes) catch |err| return session_presence.storageError(spec.auth_file_name, err);
+            const bytes = io_mod.readFileToEnd(wiping.allocator(), &file, max_auth_file_bytes + 1) catch |err| return session_presence.storageError(spec.auth_file_name, err);
             defer secret.zeroAndFree(alloc, bytes);
             return parse(alloc, bytes) catch |err| switch (err) {
                 error.OutOfMemory => return err,
@@ -460,4 +460,22 @@ test "saving and loading a subscription session gives back no block that still h
             try scan.expectWiped();
         }
     }
+}
+
+test "a subscription auth file of exactly max_auth_file_bytes loads" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const head = "{\"version\":1,\"access_token\":\"access\",\"refresh_token\":\"refresh\",\"expires_at_ms\":1,\"account_id\":\"acct\"}";
+    const full = try alloc.alloc(u8, max_auth_file_bytes);
+    defer alloc.free(full);
+    @memcpy(full[0..head.len], head);
+    @memset(full[head.len..], ' ');
+    var file = try tmp.dir.createFile(std.testing.io, "test-auth.json", .{ .truncate = true, .permissions = std.Io.File.Permissions.fromMode(0o600) });
+    try file.writeStreamingAll(std.testing.io, full);
+    file.close(std.testing.io);
+
+    var loaded = (try TestStore.loadFromDir(alloc, &tmp.dir)).?;
+    defer loaded.deinit(alloc);
+    try std.testing.expectEqualStrings("access", loaded.access_token);
 }
