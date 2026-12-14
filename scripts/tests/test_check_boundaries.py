@@ -385,10 +385,11 @@ class BoundaryCheckTests(unittest.TestCase):
         # a missing folder instead of the missing repository.
         shutil.rmtree(self.repo.path / ".git")
         shutil.rmtree(self.repo.path / "src" / "core")
-        # mods-store reads the files it names without git, so it has no git
-        # error to show. The #5561 deep review: the reach, door and start
-        # rules needed their named files before git was asked.
-        for name in ("agents", "recovery", "toolbox", "session-store", "process-door", "request-door", "session-log-writer", "thread-start", "worker-wait"):
+        # The #5561 deep review: the reach, door and start rules needed their
+        # named files before git was asked. Since #6286's review the tree
+        # asks git before any rule path is checked, so every rule shows it,
+        # mods-store too, which reads the files it names without git.
+        for name in sorted(check_boundaries.RULES):
             with self.subTest(name):
                 result = self.repo.check(name, add=False)
                 self.assertEqual(2, result.returncode, result.stderr)
@@ -3667,6 +3668,7 @@ RULE_PATH_KINDS = {
     check_boundaries.FieldSwitchScan: (("allowed", "place"),),
     check_boundaries.TargetPickScan: (("picks_allowed_in", "file"),),
     check_boundaries.StartDoor: (("allowed", "file"), ("exceptions", "file")),
+    check_boundaries.OwnImports: (("paths", "file"),),
 }
 
 # The scan of each kind of rule above.
@@ -3677,6 +3679,7 @@ RULE_SCANS = {
     check_boundaries.FieldSwitchScan: check_boundaries.field_switch_scan,
     check_boundaries.TargetPickScan: check_boundaries.target_pick_scan,
     check_boundaries.StartDoor: check_boundaries.start_door,
+    check_boundaries.OwnImports: check_boundaries.own_imports,
 }
 
 
@@ -3773,7 +3776,7 @@ class PathKindTests(unittest.TestCase):
                 with self.subTest(name, field=f"{type(rule).__name__}.{field}"):
                     with self.assertRaisesRegex(check_boundaries.CheckError, f"^{self.folder} is named in a boundary rule"):
                         RULE_SCANS[type(rule)](tree, self.with_folder(rule, field))
-        self.assertEqual(6, checked)
+        self.assertEqual(7, checked)
 
     def test_a_folder_named_as_a_place_and_as_a_file_fails_the_check(self) -> None:
         # The same folder in a list of places and a list of files of one
@@ -4205,6 +4208,45 @@ class RulePathDoorTests(unittest.TestCase):
         rule = check_boundaries.OwnImports("src/mod", "only its own files", paths=("src/link_ok.zig",))
         with self.assertRaisesRegex(check_boundaries.CheckError, "^src/link_ok.zig is named in a boundary rule but leads through a link, so no path matches it as written: write src/real/ok.zig$"):
             check_boundaries.own_imports(check_boundaries.Tree(repo.path), rule)
+
+
+class GitFirstTests(unittest.TestCase):
+    """Outside a repository every rule shows git's error, whatever the order
+    it checks its paths in: the tree asks git before any rule path is
+    checked (#6286's review: own_imports needed its allowed paths before it
+    asked git, so it named a missing file)."""
+
+    def test_own_imports_outside_a_repository_shows_git_s_error(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            rule = check_boundaries.OwnImports("src/hooks", "only its own files", paths=("src/core/regex/regex.zig",))
+            with self.assertRaisesRegex(check_boundaries.CheckError, "^git ls-files failed"):
+                check_boundaries.own_imports(check_boundaries.Tree(pathlib.Path(folder)), rule)
+
+    def test_every_rule_of_every_kind_outside_a_repository_shows_git_s_error(self) -> None:
+        scans = PlainRulePathAllowTests.scans
+        kinds = set()
+        with tempfile.TemporaryDirectory() as folder:
+            for name, rules in check_boundaries.RULES.items():
+                for rule in rules:
+                    kinds.add(type(rule))
+                    with self.subTest(name, kind=type(rule).__name__):
+                        with self.assertRaisesRegex(check_boundaries.CheckError, "^git ls-files failed"):
+                            scans[type(rule)](check_boundaries.Tree(pathlib.Path(folder)), rule)
+        self.assertEqual(set(scans), kinds)
+
+    def test_no_code_but_tree_plain_checks_a_rule_path_s_form(self) -> None:
+        # Tree.plain asks git first, so a form check anywhere else could
+        # come before git's error again.
+        tree = ast.parse((ROOT / "scripts" / "check_boundaries.py").read_text())
+        door = next(node for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.name == "Tree")
+        door = next(node for node in door.body if isinstance(node, ast.FunctionDef) and node.name == "plain")
+        inside = {id(node) for node in ast.walk(door)}
+        found = [
+            f"{node.lineno}: {ast.unparse(node)}"
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "need_plain" and id(node) not in inside
+        ]
+        self.assertEqual([], found)
 
 
 if __name__ == "__main__":
