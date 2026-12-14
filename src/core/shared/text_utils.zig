@@ -3341,10 +3341,21 @@ fn endsControlSequence(text: []const u8) bool {
     return false;
 }
 
+const inline_key_starts = inline_key_prefixes ++ [_][]const u8{"Bearer "};
+
+/// The first byte of each start `matchesInlineKey` looks for. Masking asks
+/// it at every byte of a text, so one lookup rules out most bytes, however
+/// many prefixes there are.
+const inline_key_first_bytes: [256]bool = blk: {
+    var table: [256]bool = @splat(false);
+    for (inline_key_starts ++ github_token_prefixes) |prefix| table[prefix[0]] = true;
+    break :blk table;
+};
+
 fn matchesInlineKey(text: []const u8, start: usize) ?SecretSpan {
+    if (!inline_key_first_bytes[text[start]]) return null;
     if (!startsToken(text, start)) return null;
-    const prefixes = inline_key_prefixes ++ [_][]const u8{"Bearer "};
-    for (prefixes) |prefix| {
+    for (inline_key_starts) |prefix| {
         if (start + prefix.len < text.len and std.mem.startsWith(u8, text[start..], prefix)) {
             var end = start + prefix.len;
             while (end < text.len and isTokenChar(text[end])) : (end += 1) {}
