@@ -1679,9 +1679,11 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// The input state besides the draft that a composer edit resets:
-        /// `openPasteCapture` clears the gestures, the input limit notice,
-        /// a character half typed, and the terminal's escape decoder, and
-        /// a pasted `$name` opens the skills menu. All of it belongs to the
+        /// `openPasteCapture` clears the gestures and the input limit
+        /// notice, for text the terminal sent also a character half typed
+        /// and the terminal's escape decoder (`TerminalInput.restart`, not
+        /// Ctrl+V's clipboard text), and a pasted `$name` opens the skills
+        /// menu. All of it belongs to the
         /// agent on screen, so an edit of a hidden agent's draft runs on
         /// this scratch state instead (`editHiddenDraft`). The draft's own
         /// lists go into the scratch picker for the edit.
