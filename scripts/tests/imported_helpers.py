@@ -12,6 +12,8 @@ import fnmatch
 import pathlib
 import re
 
+from scripts.tests.workflow_text import top_level_span, trigger_blocks
+
 REPO = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOWS = REPO / ".github" / "workflows"
 
@@ -53,12 +55,27 @@ def imported_helpers(entry: str) -> set[str]:
 
 
 def pull_request_paths(workflow: str) -> list[str]:
-    """The `paths` of `workflow`'s `pull_request` trigger, in order."""
-    text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
-    block = re.search(r"^  pull_request:\n    paths:\n((?:      - .*\n)+)", text, re.MULTILINE)
-    if block is None:
+    """The `paths` of `workflow`'s `pull_request` trigger, in order. The
+    trigger is read with trigger_blocks, and `paths:` must be its first line,
+    as before. A comment after a header or an entry, or on a line of its own,
+    is not part of the list; an entry line of another form raises."""
+    trigger = trigger_blocks((WORKFLOWS / workflow).read_text(encoding="utf-8")).get("pull_request")
+    lines = [] if trigger is None else trigger.splitlines()
+    if not lines or re.fullmatch(r"    paths:(?:[ \t]+(?:#.*)?)?", lines[0]) is None:
         raise AssertionError(f"{workflow} has no pull_request paths")
-    return [line.removeprefix("      - ").strip('"') for line in block.group(1).splitlines()]
+    paths = []
+    for line in lines[1:]:
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if len(line) - len(line.lstrip(" ")) <= 4:
+            break
+        entry = re.fullmatch(r"      - ([^\s#]\S*)(?:[ \t]+#.*)?[ \t]*", line)
+        if entry is None:
+            raise AssertionError(f"{workflow} has a pull_request paths line that is no entry: {line!r}")
+        paths.append(entry.group(1).strip('"'))
+    if not paths:
+        raise AssertionError(f"{workflow} has no pull_request paths")
+    return paths
 
 
 def scripts_run_by(workflow: str) -> set[str]:
@@ -66,7 +83,9 @@ def scripts_run_by(workflow: str) -> set[str]:
     `scripts/smoke-binary.sh`) or as a module (such as `python3 -m
     scripts.pgso.stale`), as a path from the root."""
     text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
-    jobs = text[text.index("\njobs:\n") :]
+    # From the jobs: block to the end of the file, as before, but found as a
+    # whole header line, which may end in a comment.
+    jobs = text[top_level_span(text, "jobs")[0] :]
     found = set()
     for line in jobs.splitlines():
         names = re.findall(r"(?<![\w./-])(scripts/[\w./-]+)", line)

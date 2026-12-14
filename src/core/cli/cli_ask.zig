@@ -228,6 +228,9 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
             var scope = Scope{};
             cancel_requested.store(false, .seq_cst);
             _ = ask_turn.fetchAdd(1, .seq_cst);
+            // The presentation's stop belongs to this handler too: cleared
+            // here, before the probe, so a Ctrl+C during it is kept.
+            ask_presentation.clearStopWaiting();
             if (std_builtin.is_test) {
                 if (test_after_reset_before_install) |hook| hook();
             }
@@ -253,6 +256,10 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
             if (self.old_sigint_action) |old| std.posix.sigaction(std.posix.SIG.INT, &old, null);
             if (self.old_sigterm_action) |old| std.posix.sigaction(std.posix.SIG.TERM, &old, null);
             if (self.old_sighup_action) |old| std.posix.sigaction(std.posix.SIG.HUP, &old, null);
+            // The presentation is gone by now, and only this handler sets
+            // its stop, so the stop ends with the handler and no later
+            // presentation in this process starts stopped.
+            ask_presentation.clearStopWaiting();
             if (std_builtin.is_test) {
                 if (test_after_restore) |hook| hook();
             }
@@ -682,9 +689,21 @@ const PermissionApprovalPromptResult = enum {
     unavailable,
 };
 const NotifyAttentionFn = *const fn (?*anyopaque) void;
-/// The terminal's approval prompt. Its last argument, when given, is a cancel
-/// that ends the prompt with `error.Cancelled`, its answer unread.
-const PermissionApprovalPromptFn = *const fn (?*anyopaque, ?*anyopaque, WriteFn, []const u8, ?*anyopaque, NotifyAttentionFn, ?*const std.atomic.Value(bool)) anyerror!PermissionApprovalPromptResult;
+/// The terminal's approval prompt. Its last argument, when given, ends the
+/// prompt with `error.Cancelled`, its answer unread.
+const PermissionApprovalPromptFn = *const fn (?*anyopaque, ?*anyopaque, WriteFn, []const u8, ?*anyopaque, NotifyAttentionFn, ?PromptCancel) anyerror!PermissionApprovalPromptResult;
+/// What ends an approval prompt before the person answers: the run's
+/// cancel, which Ctrl+C sets, and for a command's `fx mcp call` request
+/// also the request's own cancel, which the run's end sets.
+const PromptCancel = struct {
+    request: ?*const std.atomic.Value(bool) = null,
+    run: *const std.atomic.Value(bool),
+
+    fn isSet(self: PromptCancel) bool {
+        if (self.request) |flag| if (flag.load(.acquire)) return true;
+        return self.run.load(.acquire);
+    }
+};
 const IsTtyFn = *const fn (?*anyopaque) bool;
 /// Whether a stream is a terminal that hung up (`terminal_hangup.terminalHungUp`).
 const HungUpFn = *const fn (?*anyopaque) bool;
@@ -859,8 +878,10 @@ const AskContext = struct {
     mcp_call_agent_id: std.atomic.Value(u32) = .init(0),
     /// Set when the run ends: a command's `fx mcp call` opens no more checks.
     mcp_call_ended: std.atomic.Value(bool) = .init(false),
-    /// One permission prompt on the terminal at a time: a command's
-    /// `fx mcp call` can ask while the turn asks too.
+    /// One prompt or line below the presentation at a time, and one reader of
+    /// stdin: a command's `fx mcp call` can ask while the turn asks too, and
+    /// its approval prompt lets the presentation's lock go while it waits.
+    /// Taken before the presentation's lock.
     cli_prompt_mutex: std.Io.Mutex = .init,
     /// Guards the fields below against a refresh on the turn's thread while a
     /// subagent's slot thread copies them (`ChildSignIn.capture`).
@@ -1057,15 +1078,7 @@ const AskContext = struct {
         // Terminals end with this process. Ending them first also releases
         // any subagent still waiting on one.
         self.terminal_client.closeOwnedTerminals();
-        // A command's end never waits for its `fx mcp call` request, whose
-        // check reads this context: the run's end stops those checks, also a
-        // prompt that waits for the person's answer (`BridgeAsker`), and
-        // waits for the requests before anything goes.
-        if (comptime mcp_call_bridge.supported) {
-            self.mcp_call_ended.store(true, .release);
-            const mcp_call_agent_id = self.mcp_call_agent_id.load(.acquire);
-            if (mcp_call_agent_id != 0) mcp_call_bridge.agentEnded(mcp_call_agent_id);
-        }
+        self.endMcpCalls();
         if (self.subagent_host) |subagent_host| subagent_host.deinit();
         self.subagent_host = null;
         if (self.v2_children) |children| {
@@ -1143,6 +1156,19 @@ const AskContext = struct {
             .user_hooks = if (self.user_hooks) |*rt| rt else null,
             .trust_required = true,
         };
+    }
+
+    /// Ends the run's `fx mcp call` requests and waits for them; later ones
+    /// are refused. A command's end never waits for its request, whose check
+    /// reads this context, the credential the run routes with included: this
+    /// stops those checks, also a prompt that waits for the person's answer
+    /// (`BridgeAsker`), so it runs before any of that state goes and before
+    /// the presentation's end, which a request's prompt draws below.
+    fn endMcpCalls(self: *AskContext) void {
+        if (comptime !mcp_call_bridge.supported) return;
+        if (self.mcp_call_ended.swap(true, .acq_rel)) return;
+        const mcp_call_agent_id = self.mcp_call_agent_id.load(.acquire);
+        if (mcp_call_agent_id != 0) mcp_call_bridge.agentEnded(mcp_call_agent_id);
     }
 
     fn cancelFlag(self: *AskContext) *std.atomic.Value(bool) {
@@ -2246,7 +2272,9 @@ const AskExitScope = struct {
     toolbox_arena_state: ?*std.heap.ArenaAllocator = null,
 
     noinline fn release(self: *const AskExitScope) void {
-        // First: it reads with the run's startup transport.
+        // Before anything goes: a command's request reads the run's state.
+        if (self.ctx) |c| c.endMcpCalls();
+        // Next: it reads with the run's startup transport.
         if (self.startup_read) |read| read.deinit();
         if (self.toolbox_arena_state) |arena| arena.deinit();
         if (self.title_task) |task| completeAskTitleTask(self.ctx.?, task);
@@ -2820,11 +2848,13 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     var toolbox_arena_state = std.heap.ArenaAllocator.init(alloc);
     scope.toolbox_arena_state = &toolbox_arena_state;
     const toolbox_mcp_servers = try toolboxMcpServerNames(toolbox_arena_state.allocator(), &ctx);
+    const toolbox_mcp_tools = toolboxMcpTools(toolbox_arena_state.allocator(), &ctx, toolbox_mcp_servers);
     const turn_config: agent_runtime.Config = .{
         .system_prompt = cfg.prompt_policy.system_prompt,
         .model_prompt_overlay = cfg.prompt_policy.modelPromptOverlay(ctx.model),
         .skill_catalog = .{ .skills = loaded_skills.skills, .diagnostics = loaded_skills.diagnostics },
         .toolbox_mcp_servers = toolbox_mcp_servers,
+        .toolbox_mcp_tools = toolbox_mcp_tools,
         .toolbox_behind = tool_projection.toolbox_builtins,
         .gateway_retry_count = cfg.gateway_retry_count,
         .gateway_chat_url = cfg.gateway_chat_url,
@@ -2914,6 +2944,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         if (try runAskTurn(&ctx, alloc, options, &deps, semantic_presentation, turn_config, follow, true)) |early| return early;
     }
     worker_events_drained = true;
+    // The run is over, so its commands' requests end here: a prompt one
+    // shows ends, and the rows the run pushed meanwhile are drawn below it.
+    ctx.endMcpCalls();
     if (ctx.presenter) |value| try value.finish();
     if (ctx.output_mode.streamsEvents() and !ctx.processInterruptRequested()) {
         try flushUnclosedStreamToolEnds(&ctx, .failed, null);
@@ -3436,6 +3469,9 @@ fn resolveModelCapabilities(raw_ctx: *anyopaque, _: Allocator, model: []const u8
 /// starts on its own row with autowrap on, so it is neither joined to the
 /// banner nor cut at the screen's edge.
 fn writeStderrLine(ctx: *AskContext, prefix: []const u8, text: []const u8) !void {
+    // Never inside a prompt's rows (`cli_prompt_mutex`).
+    ctx.cli_prompt_mutex.lockUncancelable(io_mod.getIo());
+    defer ctx.cli_prompt_mutex.unlock(io_mod.getIo());
     const presenter = ctx.presenter;
     if (presenter) |live| try live.beginOutsidePrompt();
     defer if (presenter) |live| live.endOutsidePrompt();
@@ -3574,6 +3610,11 @@ fn appendStaticContext(raw_ctx: *anyopaque, arena: Allocator, messages: *std.Arr
 fn toolboxMcpServerNames(arena: Allocator, ctx: *AskContext) ![]const []const u8 {
     const live_host = ctx.mcp_host orelse return &.{};
     return live_host.catalog.serverNames(arena);
+}
+
+fn toolboxMcpTools(arena: Allocator, ctx: *AskContext, servers: []const []const u8) []const toolbox.ServerTools {
+    const live_host = ctx.mcp_host orelse return &.{};
+    return live_host.catalog.menuTools(arena, servers, permissions.mcpRules(ctx.permission_mode, ctx.permission_rules));
 }
 
 fn snapshotMcpDefinition(raw_ctx: *anyopaque, arena: Allocator, name: []const u8, known: tool_mcp_runtime.Binding) !tool_mcp_runtime.DefinitionSnapshot {
@@ -3844,11 +3885,21 @@ fn promptCliPermissionApproval(
     if (!cliContextPermissionPromptAllowed(ctx)) return .unavailable;
     ctx.cli_prompt_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.cli_prompt_mutex.unlock(io_mod.getIo());
+    // A request whose cancel came while it waited for an earlier prompt
+    // shows nothing.
+    if (cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
     // The approval prompt writes rows only when it can read an answer, which needs a
     // terminal on stdin. Only then does the presentation restart around it.
     const outside = ctx.presenter != null and (std.Io.File.stdin().isTty(io_mod.getIo()) catch false);
-    if (outside) try ctx.presenter.?.beginOutsidePrompt();
-    defer if (outside) ctx.presenter.?.endOutsidePrompt();
+    // A command's request asks on another thread than the run's, and the run
+    // goes on meanwhile, so its end can end the prompt.
+    const for_request = cancel != null;
+    if (outside) {
+        if (for_request) try ctx.presenter.?.beginRequestPrompt() else try ctx.presenter.?.beginOutsidePrompt();
+    }
+    defer if (outside) {
+        if (for_request) ctx.presenter.?.endRequestPrompt() else ctx.presenter.?.endOutsidePrompt();
+    };
     // The prompt writes through writeStderr, so it starts a line of its own
     // after an answer line left open on stdout, as every stderr line does.
     return try ctx.deps.permission_approval_prompt(
@@ -3858,7 +3909,7 @@ fn promptCliPermissionApproval(
         label,
         ctx,
         notifyAskPermissionAttention,
-        cancel,
+        if (cancel) |flag| PromptCancel{ .request = flag, .run = ctx.cancelFlag() } else null,
     );
 }
 
@@ -5368,6 +5419,11 @@ fn askTerminalMcpQuestionAnswers(
         for (answers[0..answered]) |answer| alloc.free(answer);
         alloc.free(answers);
     };
+    // The person answers one prompt at a time, and stdin has one reader: a
+    // command's approval prompt lets the presentation go while it waits, so
+    // only this lock keeps a question from reading an answer meant for it.
+    ctx.cli_prompt_mutex.lockUncancelable(io_mod.getIo());
+    defer ctx.cli_prompt_mutex.unlock(io_mod.getIo());
     // The prompt writes rows the presentation does not track, so the presentation
     // draws first and restarts below the prompt once the answers are read.
     if (ctx.presenter) |presenter| try presenter.beginOutsidePrompt();
@@ -6293,17 +6349,18 @@ fn promptRealPermissionApproval(
     label: []const u8,
     attention_ctx: ?*anyopaque,
     notify_attention: NotifyAttentionFn,
-    cancel: ?*const std.atomic.Value(bool),
+    cancel: ?PromptCancel,
 ) !PermissionApprovalPromptResult {
     const zio = io_mod.getIo();
     const stdin_tty = std.Io.File.stdin().isTty(zio) catch false;
     if (terminal_hangup.terminalHungUp(std.Io.File.stdin().handle)) return error.TerminalHungUp;
     if (!stdin_tty) return .unavailable;
-    // With no cancel of its own, the prompt ends at fx ask's Ctrl+C, at once
+    // A command's request ends at its own cancel or the run's. The turn's
+    // own prompt, with no cancel of its own, ends at fx ask's Ctrl+C, at once
     // (R2.5): a blocking read would start again after the signal. It is also
     // the way out of a paste whose end marker never comes.
-    const stop = cancel orelse ctrlCFlag();
-    if (stop) |flag| if (flag.load(.acquire)) return error.Cancelled;
+    const stop: ?PromptCancel = cancel orelse if (ctrlCFlag()) |flag| PromptCancel{ .run = flag } else null;
+    if (stop) |ends| if (ends.isSet()) return error.Cancelled;
 
     // Only keys typed after the prompt showed approve: what waits now came
     // before it (vercel-labs/fx/160).
@@ -6319,7 +6376,7 @@ fn promptRealPermissionApproval(
     notify_attention(attention_ctx);
 
     var read_buf: [256]u8 = undefined;
-    const read = if (stop) |flag| readApprovalLineUntil(&read_buf, flag) else readApprovalLine(&read_buf);
+    const read = if (stop) |ends| readApprovalLineUntil(&read_buf, ends) else readApprovalLine(&read_buf);
     const line = read catch |err| switch (err) {
         error.TerminalHungUp => return err,
         error.Cancelled => {
@@ -6465,10 +6522,10 @@ const ApprovalReadEvent = union(enum) {
 
 /// Ends an approval prompt's wait when its cancel is set.
 const ApprovalCancel = struct {
-    flag: *const std.atomic.Value(bool),
+    ends: PromptCancel,
 
     pub fn cancelled(condition: ApprovalCancel) bool {
-        return condition.flag.load(.acquire);
+        return condition.ends.isSet();
     }
 
     pub fn expired(_: ApprovalCancel, _: std.Io) bool {
@@ -6480,11 +6537,11 @@ const ApprovalWatch = select_watch.Watch(ApprovalCancel);
 
 /// `readApprovalLine`, which ends with `error.Cancelled` once `cancel` is set,
 /// as `readAskTerminalLine` ends a terminal question.
-fn readApprovalLineUntil(buffer: []u8, cancel: *const std.atomic.Value(bool)) anyerror!?[]const u8 {
+fn readApprovalLineUntil(buffer: []u8, cancel: PromptCancel) anyerror!?[]const u8 {
     var watch: ApprovalWatch = .{};
     var select_buffer: [2]ApprovalReadEvent = undefined;
     var select: std.Io.Select(ApprovalReadEvent) = .init(io_mod.getIo(), &select_buffer);
-    try select.concurrent(.watch, ApprovalWatch.run, .{ &watch, select.io, ApprovalCancel{ .flag = cancel } });
+    try select.concurrent(.watch, ApprovalWatch.run, .{ &watch, select.io, ApprovalCancel{ .ends = cancel } });
     select.concurrent(.line, readApprovalLine, .{buffer}) catch |err| {
         watch.finish(&select);
         return err;
@@ -6578,7 +6635,7 @@ const TestPermissionPrompt = struct {
         label: []const u8,
         attention_ctx: ?*anyopaque,
         notify_attention: NotifyAttentionFn,
-        _: ?*const std.atomic.Value(bool),
+        _: ?PromptCancel,
     ) !PermissionApprovalPromptResult {
         const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
         self.calls += 1;
@@ -8762,6 +8819,56 @@ test "headless ask SIGINT sets process-lifetime cancellation storage" {
     try std.testing.expect(headless_interrupt.cancel_requested.load(.seq_cst));
 }
 
+test "installing fx ask's Ctrl+C clears an old stop, and a Ctrl+C after it stays for the presentation" {
+    if (comptime !supports_headless_interrupt) return error.SkipZigTest;
+    const original_action = handleSigintForTest();
+    defer std.posix.sigaction(std.posix.SIG.INT, &original_action, null);
+    defer ask_presentation.clearStopWaiting();
+    // A stop left from before this run.
+    ask_presentation.stopWaitingForTerminal();
+
+    var scope = try headless_interrupt.Scope.install(true);
+    defer scope.deinit();
+    try std.testing.expect(!ask_presentation.stopWaitingRequestedForTest());
+
+    // A Ctrl+C during the startup probe, before the presentation exists.
+    _ = std.c.raise(std.posix.SIG.INT);
+    try std.testing.expect(ask_presentation.stopWaitingRequestedForTest());
+
+    // The presentation that starts after it keeps it.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-probe-ctrl-c.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var presenter = try ask_presentation.Runtime.initConfiguredForTest(alloc, .{ .model = "openai/gpt-5" }, true, output, .{
+        .rows = 20,
+        .cols = 60,
+        .content_bottom = 20,
+        .divider_top_row = 20,
+        .input_row = 20,
+        .divider_bottom_row = 20,
+        .hint_row = 20,
+    }, .{ .row = 1, .col = 1 }, true);
+    defer presenter.deinit();
+    try std.testing.expect(ask_presentation.stopWaitingRequestedForTest());
+}
+
+test "the end of fx ask's Ctrl+C handler ends its stop, so a later presentation starts unstopped" {
+    if (comptime !supports_headless_interrupt) return error.SkipZigTest;
+    const original_action = handleSigintForTest();
+    defer std.posix.sigaction(std.posix.SIG.INT, &original_action, null);
+    defer ask_presentation.clearStopWaiting();
+
+    var scope = try headless_interrupt.Scope.install(true);
+    defer scope.deinit();
+    _ = std.c.raise(std.posix.SIG.INT);
+    try std.testing.expect(ask_presentation.stopWaitingRequestedForTest());
+
+    scope.deinit();
+    try std.testing.expect(!ask_presentation.stopWaitingRequestedForTest());
+}
+
 test "headless ask leaves each signal that starts ignored, and its restore keeps it ignored" {
     if (comptime !supports_headless_interrupt) return error.SkipZigTest;
     const ignored: std.posix.Sigaction = .{
@@ -9431,6 +9538,87 @@ test "piped fx ask starts a permission prompt on its own line after an unended a
     try std.testing.expectEqualStrings("\nfx wants to run:\n  file_mutation\n\nApprove? [y/N] ", stderr_capture.bytes.items);
 }
 
+test "a command's request whose cancel came while it waited for an earlier prompt shows no prompt" {
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var prompt = TestPermissionPrompt{ .result = .approve };
+    var deps = testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup);
+    deps.permission_approval_prompt_ctx = @ptrCast(&prompt);
+    deps.permission_approval_prompt = TestPermissionPrompt.prompt;
+    var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.output_mode = .raw;
+
+    var cancel: std.atomic.Value(bool) = .init(true);
+    try std.testing.expectError(error.Cancelled, promptCliPermissionApproval(&ctx, "fixture_echo", &cancel));
+    try std.testing.expectEqual(@as(usize, 0), prompt.calls);
+    try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
+}
+
+test "a command's request prompt ends at the run's Ctrl+C as at the request's own cancel" {
+    var request_cancel: std.atomic.Value(bool) = .init(false);
+    var run_cancel: std.atomic.Value(bool) = .init(false);
+    const ends: PromptCancel = .{ .request = &request_cancel, .run = &run_cancel };
+    try std.testing.expect(!ApprovalCancel.cancelled(.{ .ends = ends }));
+    run_cancel.store(true, .release);
+    try std.testing.expect(ApprovalCancel.cancelled(.{ .ends = ends }));
+    run_cancel.store(false, .release);
+    request_cancel.store(true, .release);
+    try std.testing.expect(ApprovalCancel.cancelled(.{ .ends = ends }));
+}
+
+test "the run's end stops its commands' fx mcp call requests before it frees the routed credential" {
+    if (comptime !mcp_call_bridge.supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    // `release` ends the context.
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    // A request's check reads the credential, so each free of it counts
+    // whether the requests had ended by then.
+    const Watched = struct {
+        ctx: *AskContext,
+        frees: usize = 0,
+        frees_while_requests_run: usize = 0,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &.{
+                .alloc = watchedAlloc,
+                .resize = Allocator.noResize,
+                .remap = Allocator.noRemap,
+                .free = watchedFree,
+            } };
+        }
+
+        fn watchedAlloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            return std.testing.allocator.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn watchedFree(raw: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.frees += 1;
+            if (!self.ctx.mcp_call_ended.load(.acquire)) self.frees_while_requests_run += 1;
+            std.testing.allocator.rawFree(memory, alignment, ret_addr);
+        }
+    };
+    var watched: Watched = .{ .ctx = &ctx };
+    const watched_alloc = watched.allocator();
+    var routed: ?credentials.Credential = .{
+        .token = try watched_alloc.dupe(u8, "routed-token"),
+        .source = .fx_login,
+        .team_id = try watched_alloc.dupe(u8, "team"),
+    };
+    const scope: AskExitScope = .{ .alloc = watched_alloc, .ctx = &ctx, .routed_credential = &routed };
+    scope.release();
+    try std.testing.expectEqual(@as(usize, 2), watched.frees);
+    try std.testing.expectEqual(@as(usize, 0), watched.frees_while_requests_run);
+}
+
 test "fx ask terminal permission prompt approves and denies run_command" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -9745,7 +9933,7 @@ test "fx ask terminal permission prompt propagates prompt hook errors" {
             _: []const u8,
             _: ?*anyopaque,
             _: NotifyAttentionFn,
-            _: ?*const std.atomic.Value(bool),
+            _: ?PromptCancel,
         ) !PermissionApprovalPromptResult {
             return error.PromptFailure;
         }
@@ -13307,6 +13495,7 @@ test "an MCP question with the terminal already hung up asks nothing and returns
     ctx.deps.stderr_ctx = &stderr;
     ctx.deps.write_stderr = RefusedStderr.write;
     ctx.presenter = null;
+    ctx.cli_prompt_mutex = .init;
     ctx.mcp_elicitation_capabilities = .{ .form = true };
     ctx.output_terminal_hung_up = .init(false);
     ctx.mcp_terminal_hung_up = .init(true);
@@ -13340,6 +13529,7 @@ test "an MCP question that waited while the terminal hung up writes nothing and 
     ctx.deps.stderr_ctx = &stderr;
     ctx.deps.write_stderr = RefusedStderr.write;
     ctx.presenter = null;
+    ctx.cli_prompt_mutex = .init;
     ctx.mcp_elicitation_capabilities = .{ .form = true };
     ctx.output_terminal_hung_up = .init(false);
     ctx.mcp_terminal_hung_up = .init(true);
@@ -13348,11 +13538,11 @@ test "an MCP question that waited while the terminal hung up writes nothing and 
     try std.testing.expectEqual(@as(usize, 0), stderr.written);
 }
 
-/// Two MCP questions share one presentation lock. The first finds the terminal
-/// gone inside the lock. Its answers slice is freed after the lock is released
-/// and before the wrapper marks the hang-up, so the second question gets the
-/// lock at that point. Events are the only waits, each bounded, so a failure
-/// cannot hang.
+/// Two MCP questions share one prompt lock and one presentation lock. The
+/// first finds the terminal gone inside them. Its answers slice is freed
+/// after the locks are released and before the wrapper marks the hang-up, so
+/// the second question gets the locks at that point. Events are the only
+/// waits, each bounded, so a failure cannot hang.
 const OutsideLockRace = struct {
     stderr_calls: std.atomic.Value(usize) = .init(0),
     leaked_writes: std.atomic.Value(usize) = .init(0),
@@ -13454,7 +13644,7 @@ test "fx ask shows the turn's word for each phase update: Working, Thinking, and
     }
 }
 
-test "an MCP question that waits for the presentation lock after a hang-up writes nothing" {
+test "an MCP question that waits for another's prompt after a hang-up writes nothing" {
     var stdout: TestCapture = .{};
     defer stdout.deinit(std.testing.allocator);
     var tmp = std.testing.tmpDir(.{});
@@ -13486,6 +13676,7 @@ test "an MCP question that waits for the presentation lock after a hang-up write
     ctx.deps.stderr_ctx = &race;
     ctx.deps.write_stderr = OutsideLockRace.writeStderr;
     ctx.presenter = &presenter;
+    ctx.cli_prompt_mutex = .init;
     ctx.mcp_elicitation_capabilities = .{ .form = true };
     ctx.output_terminal_hung_up = .init(false);
     ctx.mcp_terminal_hung_up = .init(false);
@@ -13521,6 +13712,52 @@ const ScriptedStdin = struct {
         return alloc.dupe(u8, self.lines[self.next]);
     }
 };
+
+test "an MCP question reads its answers only while it owns the terminal's prompt lock, so an open approval prompt never reads them" {
+    // From #5415's security review: a command's approval prompt lets the
+    // presentation go while it waits, so a question that took only the
+    // presentation could read stdin beside it, and a `y` meant for one could
+    // answer the other.
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stdout_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    const Watched = struct {
+        script: ScriptedStdin,
+        ctx: *AskContext,
+        reads_without_lock: usize = 0,
+
+        fn read(raw_ctx: ?*anyopaque, read_alloc: Allocator) anyerror![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+            // The lock is the question's own while it reads, so another try fails.
+            if (self.ctx.cli_prompt_mutex.tryLock()) {
+                self.reads_without_lock += 1;
+                self.ctx.cli_prompt_mutex.unlock(io_mod.getIo());
+            }
+            return ScriptedStdin.read(&self.script, read_alloc);
+        }
+    };
+    var stdin: Watched = .{ .script = .{ .lines = &.{ "design", "west" } }, .ctx = &ctx };
+    ctx.deps.stdin_ctx = &stdin;
+    ctx.deps.read_stdin_line = Watched.read;
+    ctx.presenter = null;
+    ctx.mcp_elicitation_capabilities = .{ .form = true };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Team?", .options = &.{} },
+        .{ .question = "Region?", .options = &.{} },
+    };
+    const answers = (try askTerminalMcpQuestionAnswers(&ctx, alloc, &entries, std.math.maxInt(i64), null)).?;
+    defer {
+        for (answers) |answer| alloc.free(answer);
+        alloc.free(answers);
+    }
+    try std.testing.expectEqual(@as(usize, 2), stdin.script.next);
+    try std.testing.expectEqual(@as(usize, 0), stdin.reads_without_lock);
+    // Free again once the question ends.
+    try std.testing.expect(ctx.cli_prompt_mutex.tryLock());
+    ctx.cli_prompt_mutex.unlock(io_mod.getIo());
+}
 
 test "an MCP question that ends before its last answer returns null and frees the answers it read" {
     const alloc = std.testing.allocator;

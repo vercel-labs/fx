@@ -9,6 +9,7 @@ import sys
 from collections.abc import Mapping, Sequence
 
 from scripts import child_process
+from scripts.clean_git import clean_git_environment, git_command
 from scripts.pgso.corpus import load_corpus, run_behavior_corpus, run_corpus
 from scripts.pgso.model import BuildIdentity, PgsoError, checked_is_file, hash_and_size, present, profile_evidence, read_sha256, read_text, resolve_executable, resolved
 from scripts.pgso.ir_cold_pre_minsize import summarize_cold_pre_minsize_evidence
@@ -176,9 +177,9 @@ def _git_output(
     log_name: str,
 ) -> str:
     result = run_checked(
-        ("git", *arguments),
+        git_command(repo_root, *arguments),
         cwd=repo_root,
-        env=os.environ.copy(),
+        env=clean_git_environment(),
         timeout_s=60,
         log_path=paths.logs / log_name,
         require_empty_stderr=True,

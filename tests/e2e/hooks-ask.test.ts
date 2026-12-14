@@ -1429,7 +1429,11 @@ describe("fx ask with a deep updatedInput", () => {
     expect(sent).not.toContain(OTHER_MARK);
   }, TIMEOUT);
 
-  test("a toolbox run whose hook input nests 255 levels runs with the hook's input", async () => {
+  // read_file has no field "a", so its refusal of the hook's deep "a" shows
+  // that the hook's input, and not the model's, reached the tool.
+  const HOOK_INPUT_REFUSED = "read_file has no field \"a\"; its fields are path, start_line, line_count";
+
+  test("a toolbox run whose hook input nests 255 levels reaches read_file with the hook's input", async () => {
     const root = rootWithNoteAndOther(FITS_CARRIED);
 
     const { result, bodies } = await ask(root, "Read the note.", [
@@ -1438,13 +1442,14 @@ describe("fx ask with a deep updatedInput", () => {
     ]);
 
     expect(result.code, result.stderr).toBe(0);
+    expect(result.stderr).not.toContain("nests too deeply");
     expect(bodies).toHaveLength(2);
     const sent = promptText(bodies[1]!);
-    expect(sent).toContain(OTHER_MARK);
+    expect(sent).toContain(HOOK_INPUT_REFUSED);
     expect(sent).not.toContain("hello world");
   }, TIMEOUT);
 
-  test("a direct read_file whose hook input nests 256 levels runs with the hook's input", async () => {
+  test("a direct read_file whose hook input nests 256 levels reaches read_file with the hook's input", async () => {
     const root = rootWithNoteAndOther(TOO_DEEP_FOR_CARRIED);
 
     const { result, bodies } = await ask(root, "Read the note.", [
@@ -1453,9 +1458,10 @@ describe("fx ask with a deep updatedInput", () => {
     ]);
 
     expect(result.code, result.stderr).toBe(0);
+    expect(result.stderr).not.toContain("nests too deeply");
     expect(bodies).toHaveLength(2);
     const sent = promptText(bodies[1]!);
-    expect(sent).toContain(OTHER_MARK);
+    expect(sent).toContain(HOOK_INPUT_REFUSED);
     expect(sent).not.toContain("hello world");
   }, TIMEOUT);
 });

@@ -156,8 +156,21 @@ pub fn Runtime(comptime App: type) type {
                 scrolled_into_history = shown.scrolled_into_history and shown.from_key == from_key;
             }
 
+            const next = try buildShown(app.alloc, from, to, from_key, to_key, scrolled_into_history);
+            if (app.theme_preview.shown) |*old| old.deinit();
+            // From here the state owns the map: a failed redraw leaves it
+            // whole, and `sync` ends the preview, which frees it once.
+            app.theme_preview.shown = next;
+            // The agent's programs get the mode of the background shown
+            // (`tests/tla/theme/TerminalColors.tla` OneMode).
+            shared_theme.noteShownBackground(shownBackgroundLight(to));
+            try redrawScreen(app);
+        }
+
+        /// The map that shows `to` in place of `from`. The caller owns it.
+        fn buildShown(alloc: std.mem.Allocator, from: shared_theme.Theme, to: shared_theme.Theme, from_key: u64, to_key: u64, scrolled_into_history: bool) error{OutOfMemory}!Shown {
             var next: Shown = .{
-                .escapes = .init(app.alloc),
+                .escapes = .init(alloc),
                 .colors = .of(to),
                 .from_key = from_key,
                 .to_key = to_key,
@@ -174,12 +187,7 @@ pub fn Runtime(comptime App: type) type {
                 .to = user_message_card.fillStyleFor(to, to_background, ui_render.truecolorIsEnabled(), &fill_to_buf),
             };
             if (fill.from.len > 0 and !std.mem.eql(u8, fill.from, fill.to)) try next.add(fill);
-            if (app.theme_preview.shown) |*old| old.deinit();
-            app.theme_preview.shown = next;
-            // The agent's programs get the mode of the background shown
-            // (`tests/tla/theme/TerminalColors.tla` OneMode).
-            shared_theme.noteShownBackground(shownBackgroundLight(to));
-            try redrawScreen(app);
+            return next;
         }
 
         fn stopShowing(app: *App) void {
@@ -272,6 +280,56 @@ fn themeKey(theme: shared_theme.Theme) u64 {
         if (color) |rgb| hasher.update(&.{ 1, rgb.r, rgb.g, rgb.b }) else hasher.update(&.{0});
     }
     return hasher.final();
+}
+
+/// An app whose screen refuses every redraw, so a preview's redraw fails.
+const RefusingRedrawApp = struct {
+    alloc: std.mem.Allocator,
+    theme_preview: State = .{},
+    metrics: void = {},
+    shell: Shell = .{},
+
+    const Shell = struct {
+        owned_top_row: u16 = 1,
+        layout: struct { rows: u16 } = .{ .rows = 10 },
+        render_requests: Requests = .{},
+
+        const Invalidation = struct { reason: enum { screen_recolor }, top: u16, bottom: u16 };
+
+        fn recordFrameInvalidation(_: *Shell, _: Invalidation) error{InvalidFrameInvalidationRange}!void {
+            return error.InvalidFrameInvalidationRange;
+        }
+
+        fn requestTerminalReset(_: *Shell, _: *void) error{}!void {}
+    };
+
+    const Requests = struct {
+        fn request(_: *Requests, _: @TypeOf(.transcript)) void {}
+    };
+};
+
+test "a preview whose redraw fails keeps its map until the preview ends, and frees it once" {
+    var app: RefusingRedrawApp = .{ .alloc = std.testing.allocator };
+    defer app.theme_preview.deinit();
+    const preview = Runtime(RefusingRedrawApp);
+    try std.testing.expectError(error.InvalidFrameInvalidationRange, preview.show(&app, "light"));
+    // The map stays whole for the frame that still shows it.
+    const shown = app.theme_preview.shown orelse return error.TestExpectedShown;
+    try std.testing.expect(shown.map().len > 0);
+    for (shown.map()) |token| try std.testing.expect(std.mem.startsWith(u8, token.from, "\x1b["));
+    // `sync` ends the preview after a failed show.
+    preview.stopShowing(&app);
+    try std.testing.expect(app.theme_preview.shown == null);
+}
+
+fn buildAndFreeShown(alloc: std.mem.Allocator) !void {
+    var shown = try Runtime(RefusingRedrawApp).buildShown(alloc, shared_theme.fx_dark, shared_theme.fx_light, 1, 2, false);
+    shown.deinit();
+}
+
+test "building a shown map frees what it took when an allocation fails" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, buildAndFreeShown, .{});
 }
 
 test "a shown map keeps its escapes after the themes it was built from are freed" {
