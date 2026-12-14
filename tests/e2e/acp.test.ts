@@ -2574,6 +2574,57 @@ test("ACP shell previews cut at an escape or a link keep the cut marker whole an
   }
 }, 60000);
 
+test("ACP previews of other tools lose their escapes before the 200-byte cut, so a link that opens at the cut is never empty, live and after session/load", async () => {
+  // FXC-4619: a read_file preview was cut on the raw output before its escapes
+  // came out, so a link opener that ended at byte 200 showed as an empty
+  // `[](address)` and passed the 200 bytes. The file's text starts at byte 35
+  // of the result, so its link opener ends at byte 200.
+  const header = "<path>notes.txt</path>\n<content>\n1\t";
+  const zeros = "0".repeat(140);
+  const fixture = createConfiguredProviderFixture(body => body.messages.some((message: any) => message.role === "tool")
+    ? configuredCompletion(body.model, "done")
+    : configuredToolCompletion(body.model, "read_file", { path: "notes.txt" }, "call_read_link"));
+  writeFileSync(join(fixture.workspace, "notes.txt"), `${zeros}\x1b]8;;https://example.com\x07click\x1b]8;;\x07 ${"0".repeat(100)}\n`);
+  const shown = header + zeros + "[cl](https://example.com)";
+  const completedText = (lines: any[]) => lines
+    .filter((message: any) => message.method === "session/update" && message.params?.update?.toolCallId === "call_read_link")
+    .map((message: any) => message.params.update)
+    .filter((update: any) => update.status === "completed")
+    .map((update: any) => update.content?.[0]?.content?.text);
+  const expectPreview = (texts: string[]) => {
+    for (const text of texts) {
+      expect(text).not.toContain("[](");
+      expect(Buffer.byteLength(text)).toBeLessThanOrEqual(200);
+    }
+    expect(texts).toEqual([shown]);
+  };
+  let client: AcpClient | undefined;
+  try {
+    client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    await client.request("session/set_mode", { modeId: "full-access" }, 3);
+    const prompt = await runPrompt(client, "Read the notes.", TIMEOUT);
+    expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+    expectPreview(completedText(prompt.messages));
+    expect(client.stderr).toBe("");
+    client.endStdin();
+    expect(await client.waitForExit()).toBe(0);
+    await client.close();
+
+    client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const loaded = await client.request("session/load", { sessionId: created.result.sessionId, cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+    if (loaded.error) throw new Error(JSON.stringify(loaded));
+    expectPreview(completedText(client.rawLines.map(line => JSON.parse(line))));
+    expect(client.stderr).toBe("");
+  } finally {
+    await client?.close();
+    fixture.close();
+  }
+}, 45000);
+
 test("ACP reply chunks keep only the text of a link whose address could hide part of it, and keep a valid link, live and after session/load", async () => {
   // FXC-4387: a model reply's links reach the client as Markdown. An address
   // with an escape byte, a control byte, or a character that turns text
