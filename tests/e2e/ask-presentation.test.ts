@@ -4053,7 +4053,7 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
     const leftover = options.readLeftover ? `${LEFTOVER_READ}; ` : "";
     // The terminal's mode, as `stty -g` prints it, before and after fx ask.
     const modeBefore = options.modeCheck ? "mode_before=$(stty -g); " : "";
-    const modeAfter = options.modeCheck ? `if [ "$(stty -g)" = "$mode_before" ]; then echo __MODE_SAME__; else echo __MODE_CHANGED__; fi; ` : "";
+    const modeAfter = options.modeCheck ? `mode_after=$(stty -g); if [ "$mode_after" = "$mode_before" ]; then echo __MODE_SAME__; else echo "__MODE_CHANGED__ before=$mode_before after=$mode_after"; fi; ` : "";
     const script = `${wait}; ${modeBefore}${fx}; code=$?; ${modeAfter}${leftover}echo "$code" > ${shellQuote(files.exit)}; printf '\\n__FX_EXIT_%s__\\n' "$code"`;
     const session = await TmuxSession.create({
       width: 80,
@@ -4680,7 +4680,7 @@ describe("fx ask's late probe answers and pasted text", () => {
       bin: "/bin/sh",
       // The terminal's mode is compared before and after fx: each prompt's
       // drop of waiting input reads with line editing off and puts it back.
-      args: ["-c", `old=$(stty -g); "$0" ask --no-save "do the task" 2>&1 >${shellQuote(files.out)}; [ "$old" = "$(stty -g)" ] && echo __MODE_SAME__ || echo __MODE_CHANGED__`, FX_BIN],
+      args: ["-c", `old=$(stty -g); "$0" ask --no-save "do the task" 2>&1 >${shellQuote(files.out)}; new=$(stty -g); [ "$old" = "$new" ] && echo __MODE_SAME__ || echo "__MODE_CHANGED__ before=$old after=$new"`, FX_BIN],
       env: ptyAskEnv(home, gateway, files.trace),
       cwd: workspace,
       dir,
