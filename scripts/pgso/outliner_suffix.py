@@ -17,6 +17,7 @@ from scripts.pgso.model import PgsoError, path_error, read_text, write_text
 
 N_COLD_FUNC = 0x0400
 MAX_MACHO_BRANCH_ADDEND = 0x7FFFFF
+MAX_HELPER_INSNS = 256
 
 # Explicit allowlist of pure 4-byte AArch64 mnemonics (no control flow, no
 # PC-relative loads/adr, no PAC/BTI/system/trap instructions).
@@ -47,7 +48,7 @@ _MEM_OPS = frozenset(
 )
 
 _SAFE_BODY_DIRECTIVES = frozenset(
-    ".cfi_startproc .cfi_endproc .size .p2align .align .loc .file .type".split()
+    ".cfi_startproc .cfi_endproc .size .loc .file .type".split()
 )
 _DEF_METADATA_DIRECTIVES = (".section", ".type", ".size", ".p2align", ".align", ".local")
 _LABEL_DEF_RE = re.compile(r'^("(?:[^"\\]|\\.)*"|[A-Za-z0-9_.$]+):')
@@ -117,7 +118,10 @@ def parse_ir_cold_symbols(ir_path: pathlib.Path) -> set[str]:
         tail_tokens = line[close_paren + 1:].split()
         if "cold" not in tail_tokens and not any(t.startswith("#") and t[1:] in cold_groups for t in tail_tokens):
             continue
-        is_private = "private" in line[:name_match.start()].split()
+        prefix_tokens = line[:name_match.start()].split()
+        if "available_externally" in prefix_tokens:
+            continue
+        is_private = "private" in prefix_tokens
         cold_symbols.add(("l_" if is_private else "_") + _decode_ir_name(name_match.group(1)))
     return cold_symbols
 
@@ -168,17 +172,23 @@ def verify_macho_cold_symbols(obj_path: pathlib.Path, *, expected: set[str]) -> 
         )
 
 
-def _strip_comment(line: str) -> str:
-    return line.split("//", 1)[0].split(";", 1)[0].strip()
+def _strip_comment(line: str, *, is_macos: bool) -> str:
+    text = line.split("//", 1)[0]
+    if is_macos:
+        text = text.split(";", 1)[0]
+    return text.strip()
 
 
-def _parse_clean_helper(lines: list[str], start: int, end: int) -> tuple[tuple[str, ...], set[str]]:
+def _parse_clean_helper(lines: list[str], start: int, end: int, *, is_macos: bool) -> tuple[tuple[str, ...], set[str]]:
     seq: list[str] = []
     inner_labels: set[str] = set()
     eligible = True
     for idx in range(start + 1, end):
-        code = _strip_comment(lines[idx])
+        code = _strip_comment(lines[idx], is_macos=is_macos)
         if not code:
+            continue
+        if not is_macos and ";" in code:
+            eligible = False
             continue
         if code.endswith(":"):
             if not code.startswith((".Lfunc_end", "Lfunc_end")):
@@ -189,7 +199,7 @@ def _parse_clean_helper(lines: list[str], start: int, end: int) -> tuple[tuple[s
             if code.split()[0] not in _SAFE_BODY_DIRECTIVES:
                 eligible = False
             continue
-        if not eligible or (seq and seq[-1].split()[0] in ("ret", "b")):
+        if not eligible or len(seq) >= MAX_HELPER_INSNS or (seq and seq[-1].split()[0] in ("ret", "b")):
             eligible = False
             continue
         parts = code.split(None, 1)
@@ -243,7 +253,7 @@ def rewrite_assembly(
                     cur_out, cur_start = sym, idx
                 continue
         if is_macos:
-            code = _strip_comment(line)
+            code = _strip_comment(line, is_macos=True)
             if code.startswith((".set ", ".set\t")) and "," in code:
                 alias_tok, target_tok = (part.strip() for part in code[4:].split(",", 1))
                 set_aliases.append((_unescape_asm_symbol(alias_tok), _unescape_asm_symbol(target_tok)))
@@ -286,8 +296,11 @@ def rewrite_assembly(
             loh_labels_used.update(_LOH_LABEL_RE.findall(stripped))
         if "OUTLINED_FUNCTION_" not in line:
             continue
-        code = _strip_comment(line)
+        code = _strip_comment(line, is_macos=is_macos)
         if not code or code.startswith(_DEF_METADATA_DIRECTIVES):
+            continue
+        if not is_macos and ";" in code:
+            refused.update(_OUTLINED_TOKEN_RE.findall(code))
             continue
         m_lbl = _LABEL_DEF_RE.match(line)
         if m_lbl and out_pat.fullmatch(_unescape_asm_symbol(m_lbl.group(1))):
@@ -306,7 +319,7 @@ def rewrite_assembly(
         if all_defined[sym] != 1:
             refused.add(sym)
             continue
-        seq, inner_labels = _parse_clean_helper(lines, start, end)
+        seq, inner_labels = _parse_clean_helper(lines, start, end, is_macos=is_macos)
         if inner_labels & loh_labels_used:
             refused.add(sym)
             continue

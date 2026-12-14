@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import types
 import unittest
+from unittest import mock
 
 from scripts.pgso import outliner_suffix
 from scripts.pgso.model import PgsoError
@@ -21,14 +22,23 @@ from scripts.pgso.toolchain import Toolchain
 
 
 def _find_llvm_bin() -> pathlib.Path | None:
-    env = os.environ.get("FX_PGSO_LLVM_BIN")
-    candidates = [pathlib.Path(env)] if env else []
-    candidates.append(pathlib.Path("/tmp/llvm22/bin"))
+    """Locate LLVM 22 `llvm-mc` only in `FX_PGSO_TEST_LLVM_BIN`, Homebrew, or `PATH`.
+
+    Never searches shared temp folders such as `/tmp` (vercel-labs/fx/194).
+    """
+    candidates: list[pathlib.Path] = []
+    if env := os.environ.get("FX_PGSO_TEST_LLVM_BIN"):
+        candidates.append(pathlib.Path(env))
+    candidates.extend((
+        pathlib.Path("/opt/homebrew/opt/llvm@22/bin"),
+        pathlib.Path("/usr/local/opt/llvm@22/bin"),
+    ))
+    if found := shutil.which("llvm-mc"):
+        candidates.append(pathlib.Path(found).parent)
     for root in candidates:
         if (root / "llvm-mc").is_file():
             return root
-    found = shutil.which("llvm-mc")
-    return pathlib.Path(found).parent if found else None
+    return None
 
 
 LLVM_BIN = _find_llvm_bin()
@@ -359,6 +369,87 @@ _cold_alias = _cold_internal
         with self.assertRaises(PipelineCancelled):
             run_with_outliner_suffix_fallback(paths, cancelled)
         self.assertEqual([True], cancel_calls)
+
+    def test_discovery_never_uses_shared_temp_folder(self) -> None:
+        shared = {pathlib.Path("/tmp"), pathlib.Path("/var/tmp"), pathlib.Path(tempfile.gettempdir())}
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(pathlib.Path, "is_file", return_value=True),
+            mock.patch.object(shutil, "which", return_value=None),
+        ):
+            found = _find_llvm_bin()
+        if found is not None:
+            self.assertFalse(set(found.parents) & shared, f"discovery picked {found} inside shared temp folder")
+        with (
+            mock.patch.dict(os.environ, {"FX_PGSO_TEST_LLVM_BIN": "/opt/example-llvm/bin"}, clear=True),
+            mock.patch.object(pathlib.Path, "is_file", return_value=True),
+            mock.patch.object(shutil, "which", return_value=None),
+        ):
+            self.assertEqual(pathlib.Path("/opt/example-llvm/bin"), _find_llvm_bin())
+
+    def test_rejects_interior_alignment_and_elf_semicolon_separators(self) -> None:
+        asm = """\
+\t.section .text.caller,"ax",@progbits
+caller:
+\tbl OUTLINED_FUNCTION_11
+\tbl OUTLINED_FUNCTION_21
+\tbl OUTLINED_FUNCTION_31
+\tmov x9, #0 ; adrp x0, OUTLINED_FUNCTION_31
+\tret
+\t.section .text.OUTLINED_FUNCTION_10,"ax",@progbits
+OUTLINED_FUNCTION_10:
+\tadd x0, x0, #1
+\t.p2align 4
+\tadd x0, x0, #999
+\tmov x1, #5
+\tret
+\t.size OUTLINED_FUNCTION_10, .-OUTLINED_FUNCTION_10
+\t.section .text.OUTLINED_FUNCTION_11,"ax",@progbits
+OUTLINED_FUNCTION_11:
+\tmov x1, #5
+\tret
+\t.size OUTLINED_FUNCTION_11, .-OUTLINED_FUNCTION_11
+\t.section .text.OUTLINED_FUNCTION_20,"ax",@progbits
+OUTLINED_FUNCTION_20:
+\tadd x0, x0, #1 ; add x0, x0, #777
+\tmov x2, #6
+\tret
+\t.size OUTLINED_FUNCTION_20, .-OUTLINED_FUNCTION_20
+\t.section .text.OUTLINED_FUNCTION_21,"ax",@progbits
+OUTLINED_FUNCTION_21:
+\tmov x2, #6
+\tret
+\t.size OUTLINED_FUNCTION_21, .-OUTLINED_FUNCTION_21
+\t.section .text.OUTLINED_FUNCTION_30,"ax",@progbits
+OUTLINED_FUNCTION_30:
+\tmov x3, #1
+\tmov x4, #7
+\tret
+\t.size OUTLINED_FUNCTION_30, .-OUTLINED_FUNCTION_30
+\t.section .text.OUTLINED_FUNCTION_31,"ax",@progbits
+OUTLINED_FUNCTION_31:
+\tmov x4, #7
+\tret
+\t.size OUTLINED_FUNCTION_31, .-OUTLINED_FUNCTION_31
+"""
+        in_asm = self.root / "elf_edge.s"
+        out_asm = self.root / "elf_edge_out.s"
+        in_asm.write_text(asm, encoding="utf-8")
+        summary = outliner_suffix.rewrite_assembly(in_asm, out_asm, is_macos=False)
+        self.assertEqual(0, summary["rewritten_helpers"])
+        out_text = out_asm.read_text(encoding="utf-8")
+        for blocked in ("OUTLINED_FUNCTION_11", "OUTLINED_FUNCTION_21", "OUTLINED_FUNCTION_31"):
+            self.assertIn(f"\tbl {blocked}\n", out_text)
+
+    def test_skips_available_externally_cold_ir_definitions(self) -> None:
+        ir_path = self.root / "avail.ll"
+        ir_path.write_text(
+            'define available_externally void @avail_cold() #0 {\n  ret void\n}\n'
+            'define internal void @real_cold() #0 {\n  ret void\n}\n'
+            'attributes #0 = { cold }\n',
+            encoding="utf-8",
+        )
+        self.assertEqual({"_real_cold"}, outliner_suffix.parse_ir_cold_symbols(ir_path))
 
 
 if __name__ == "__main__":
