@@ -98,6 +98,20 @@ pub const LateRest = struct {
         return owner == .decision_prompt or owner == .approval_amendment;
     }
 
+    /// `owner` would take a paste that starts now. When it is a decision and
+    /// the bytes come in the paste's next block, the hold becomes a
+    /// decision's hold: that block's markers frame every byte up to its end
+    /// marker as pasted, so a quiet gap in it never tells that the paste
+    /// ended, and a digit it sends late would approve or choose, as the next
+    /// block of a decision's own paste would (vercel-labs/fx/224). An
+    /// unframed rest keeps its own owner's rule. Returns whether the hold
+    /// became one.
+    pub fn holdNextBlockForDecision(self: *LateRest, owner: Owner) bool {
+        if (!self.inNextBlock() or self.until_end_marker or !isDecision(owner)) return false;
+        self.until_end_marker = true;
+        return true;
+    }
+
     /// Whether a decision's paste is open: until its end marker's delivery,
     /// no byte can be told from the person's typing, on any screen.
     pub fn holdsDecisionPaste(self: *const LateRest) bool {
@@ -1588,6 +1602,31 @@ test "a decision's hold ends only at its end marker's delivery or a new paste" {
         late.noteEndMarker();
         try std.testing.expect(late.endsAtDelivery());
         _ = late.end(.late_end_marker);
+    }
+}
+
+test "a decision that would take a paste makes the next block of any other late rest a decision's hold, and leaves an unframed rest its owner's" {
+    var late: LateRest = .{};
+    try std.testing.expect(!late.holdNextBlockForDecision(.decision_prompt));
+    for ([_]bool{ false, true }) |in_next_block| {
+        for (std.enums.values(Owner)) |stalled| {
+            if (stalled == .none) continue;
+            for (std.enums.values(Owner)) |now| {
+                late.begin(stalled, 0);
+                if (in_next_block) {
+                    late.noteEndMarker();
+                    try std.testing.expect(!late.noteStartMarker());
+                }
+                const upgrades = in_next_block and !LateRest.isDecision(stalled) and LateRest.isDecision(now);
+                try std.testing.expectEqual(upgrades, late.holdNextBlockForDecision(now));
+                try std.testing.expectEqual(LateRest.isDecision(stalled) or upgrades, late.holdsDecisionPaste());
+                try std.testing.expectEqual(!late.holdsDecisionPaste(), late.quiet(24 * 3600 * 1000));
+                // Only its end marker's delivery ends it.
+                late.noteEndMarker();
+                try std.testing.expect(late.endsAtDelivery());
+                _ = late.end(.late_end_marker);
+            }
+        }
     }
 }
 

@@ -832,6 +832,7 @@ pub fn Runtime(comptime App: type) type {
             expireCtrlCExitArm(app, now);
             expireEscClearArm(app, now);
             expireEscapeInterruptArm(app, agent, now);
+            try holdLatePasteForDecision(app, agent);
             try endQuietLatePaste(app, now);
             try endStalledPaste(app, now);
         }
@@ -925,6 +926,24 @@ pub fn Runtime(comptime App: type) type {
             if (!app.input_runtime.late_paste.endsAtDelivery()) return;
             if (app.terminal_input_runtime.hasPendingTerminalAction()) return;
             try endLatePaste(app, .late_end_marker);
+        }
+
+        /// A decision that shows while a stalled paste's next block is
+        /// dropped makes the drop a decision's hold, before a quiet gap can
+        /// end it: a paste that stalled over the composer may pause again
+        /// in its next block after an approval opens, and a digit it sends
+        /// late would approve
+        /// (`paste_framing.LateRest.holdNextBlockForDecision`, vercel-labs/fx/224).
+        /// It says so, since the keys it drops look like the person's.
+        fn holdLatePasteForDecision(app: *App, agent: *AppAgent) !void {
+            if (!app.input_runtime.late_paste.inNextBlock()) return;
+            if (!app.input_runtime.late_paste.holdNextBlockForDecision(paste_rt.pasteOwner(app, agent))) return;
+            app.shell.render_requests.request(.footer);
+            try status_note.showOn(app, .{
+                .topic = "input",
+                .tone = .warning,
+                .body = input_paste_runtime.decision_paste_open_notice,
+            });
         }
 
         /// Ends the drop of a stalled paste's late bytes once none came for
@@ -21957,6 +21976,44 @@ test "a decision's stalled paste holds the keys across a quiet gap in its next b
             try std.testing.expect(app.input_runtime.late_paste.active());
             try expectRoutingLateHoldDecisionOpen(&app, decision);
         }
+    }
+}
+
+/// When an approval opens over a composer paste that stalled: before its
+/// late end marker and next block, or inside that block.
+const RoutingComposerHoldApproval = enum { before_next_block, in_next_block };
+
+test "a composer paste's stalled next block holds the keys like a decision's once an approval opens, so a late digit after a quiet gap approves nothing" {
+    const alloc = std.testing.allocator;
+    for (std.enums.values(RoutingComposerHoldApproval)) |when| {
+        errdefer std.log.err("when={t}", .{when});
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.agent().stream.active = true;
+
+        try feedRoutingBytes(&app, "\x1b[200~part1");
+        try std.testing.expectEqual(paste_framing.Owner.composer, app.input_runtime.paste.owner);
+        _ = try stallRoutingPasteAt(&app, io_mod.milliTimestamp());
+        try std.testing.expect(app.input_runtime.late_paste.active());
+        if (when == .before_next_block) try openRoutingLateHoldDecision(&app, .approval);
+        try feedRoutingBytes(&app, "tail1\x1b[201~\x1b[200~X");
+        try std.testing.expect(app.input_runtime.late_paste.inNextBlock());
+        if (when == .in_next_block) try openRoutingLateHoldDecision(&app, .approval);
+
+        // The paste may only have paused again: a quiet gap ends nothing
+        // while a decision shows (vercel-labs/fx/224).
+        try pauseRoutingLatePaste(&app);
+        try std.testing.expect(app.input_runtime.late_paste.active());
+        try std.testing.expectEqualStrings(input_paste_runtime.decision_paste_open_notice, app.notice_body.items);
+        try feedRoutingBytes(&app, "1");
+        try expectRoutingLateHoldDecisionOpen(&app, .approval);
+
+        // Its end marker's delivery ends the hold, and a key after it answers.
+        try feedRoutingBytes(&app, "\x1b[201~");
+        try std.testing.expect(!app.input_runtime.late_paste.active());
+        try expectRoutingLateHoldDecisionOpen(&app, .approval);
+        try feedRoutingBytes(&app, "1");
+        try std.testing.expectEqual(ToolPermissionDecision.once, app.agent().worker.submitted_permission.?);
     }
 }
 

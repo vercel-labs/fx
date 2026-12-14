@@ -305,9 +305,14 @@ pub fn PasteEditRuntime(comptime App: type) type {
             return captureTargetForOwner(app, agent, .composer, max_input_len);
         }
 
-        /// The capture target for a paste that starts now: whichever prompt or
-        /// the auth code entry owns input, otherwise the composer.
+        /// The capture target for a paste that starts now (`pasteOwner`).
         pub fn pasteCaptureTarget(app: *App, agent: *AppAgent, max_input_len: usize) PasteCaptureTarget {
+            return captureTargetForOwner(app, agent, pasteOwner(app, agent), max_input_len);
+        }
+
+        /// The owner of a paste that starts now: whichever prompt or the
+        /// auth code entry owns input, otherwise the composer.
+        pub fn pasteOwner(app: *App, agent: *AppAgent) paste_framing.Owner {
             // The open agent list covers the prompts of the agent it shows
             // (`composer_menu.Surface.agents`), so they take no paste.
             const prompt_shows = !composer_menu.Menus(App).isOpen(app, agent, .agents);
@@ -315,7 +320,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             // sign-in hide its picker, and the composer takes the paste
             // (`composer_menu.SignInPicker.place`).
             const sign_in_shows = composer_menu.Menus(App).signInPlace(app, agent) != .hidden;
-            const owner: paste_framing.Owner = if (prompt_shows and agent.question_prompt.isActive())
+            return if (prompt_shows and agent.question_prompt.isActive())
                 if (agent.question_prompt.isFreeformSelected()) .question_freeform else .decision_prompt
             else if (prompt_shows and agent.approval_prompt.isAmending())
                 .approval_amendment
@@ -336,7 +341,6 @@ pub fn PasteEditRuntime(comptime App: type) type {
                 .compact_menu
             else
                 .composer;
-            return captureTargetForOwner(app, agent, owner, max_input_len);
         }
 
         fn openPasteCapture(app: *App, capture: PasteCaptureTarget) void {
