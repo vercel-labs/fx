@@ -21,8 +21,10 @@ allocates when it holds a `try` call of a name that ends in `dupe...`,
 `alloc...`, `create`, `clone...`, or `realloc`, as `try alloc.dupe(` or
 `try types.dupeUserTurn(` does, with line breaks around its dots or not,
 unless the call itself says it copies into an arena, which frees all of it
-at once: its object or its first argument holds `arena` anywhere in its
-text, in any case, as `try arena.dupe(` or `try dupeAll(arena, ` does. A literal counts when a field that
+at once: its object, or its first argument up to the first `(` or `,` in
+it, holds `arena` in any case, as `try arena.dupe(`, `try dupeAll(arena, `,
+or `try dupeAll(self.arena.allocator(), ` does. `try dupeAll(get(arena), `
+counts, since `arena` comes after a `(`. A literal counts when a field that
 allocates comes before a later field that holds any `try`.
 
 The check does not guess which local names are arenas: every other arena,
