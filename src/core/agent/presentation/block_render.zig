@@ -621,6 +621,8 @@ test "a link with a code span or emphasis in its label closes each span it opens
         .{ .name = "italiclink->boldlink", .from = italiclink, .to = boldlink, .text = styled_labels },
         .{ .name = "boldlink->bglink", .from = boldlink, .to = bglink, .text = styled_labels },
         .{ .name = "boldlink->geist", .from = boldlink, .to = geist, .text = styled_labels },
+        .{ .name = "outer-emphasis", .from = boldlink, .to = italiclink, .text = "**a [**b** c](https://example.com) d** e *f [*g* h](https://example.com) i* j" },
+        .{ .name = "nested-emphasis", .from = boldlink, .to = italiclink, .text = "[*a **b** c*](https://example.com) d [**e *f* g**](https://example.com) h" },
     }) |case| {
         errdefer std.debug.print("case {s}\n", .{case.name});
         shared_theme.activate(case.from);
@@ -657,6 +659,95 @@ test "emphasis inside a link label or a heading leaves the theme's bold, italic,
         const plain = try renderLineThenDone(alloc, bolditalic, case.level, case.plain);
         try expectSameCellsOnRows(alloc, plain, styled, 2);
     }
+}
+
+test "a link label or heading keeps the theme's bold or italic after a span closes inside another span" {
+    // From #6323's deep review: a close inside an open span skipped the
+    // link style or heading color, so the theme's bold or italic dropped.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    defer shared_theme.activate(shared_theme.fx_dark);
+    const geist = try shared_theme.parse(alloc, shared_theme.namedTheme("geist").?.bytes(false), .{ .truecolor = false });
+    var boldlink = geist;
+    boldlink.link_style = try std.mem.concat(alloc, u8, &.{ "\x1b[1;", geist.link_style[2..] });
+    var italiclink = geist;
+    italiclink.link_style = try std.mem.concat(alloc, u8, &.{ "\x1b[3;", geist.link_style[2..] });
+    var italichead = geist;
+    italichead.heading_open = try std.mem.concat(alloc, u8, &.{ "\x1b[3;", geist.heading_open[2..] });
+
+    const Want = struct { word: []const u8, bold: bool, italic: bool, strike: bool };
+    const Case = struct { theme: shared_theme.Theme, level: usize, text: []const u8, want: []const Want };
+    for ([_]Case{
+        .{ .theme = boldlink, .level = 0, .text = "[*aa **bb** cc*](https://example.com) dd", .want = &.{
+            .{ .word = "cc", .bold = true, .italic = true, .strike = false },
+            .{ .word = "dd", .bold = false, .italic = false, .strike = false },
+        } },
+        .{ .theme = boldlink, .level = 0, .text = "[~~aa **bb** cc~~](https://example.com) dd", .want = &.{
+            .{ .word = "cc", .bold = true, .italic = false, .strike = true },
+            .{ .word = "dd", .bold = false, .italic = false, .strike = false },
+        } },
+        .{ .theme = italiclink, .level = 0, .text = "[**aa *bb* cc**](https://example.com) dd", .want = &.{
+            .{ .word = "cc", .bold = true, .italic = true, .strike = false },
+            .{ .word = "dd", .bold = false, .italic = false, .strike = false },
+        } },
+        .{ .theme = italiclink, .level = 0, .text = "[~~aa *bb* cc~~](https://example.com) dd", .want = &.{
+            .{ .word = "cc", .bold = false, .italic = true, .strike = true },
+        } },
+        .{ .theme = geist, .level = 0, .text = "**aa [**bb** cc](https://example.com) dd** ee", .want = &.{
+            .{ .word = "cc", .bold = true, .italic = false, .strike = false },
+            .{ .word = "dd", .bold = true, .italic = false, .strike = false },
+            .{ .word = "ee", .bold = false, .italic = false, .strike = false },
+        } },
+        .{ .theme = italichead, .level = 2, .text = "Head **aa *bb* cc** rest", .want = &.{
+            .{ .word = "cc", .bold = true, .italic = true, .strike = false },
+            .{ .word = "rest", .bold = true, .italic = true, .strike = false },
+        } },
+        .{ .theme = italichead, .level = 2, .text = "Head ~~aa *bb* cc~~ rest", .want = &.{
+            .{ .word = "cc", .bold = true, .italic = true, .strike = true },
+            .{ .word = "rest", .bold = true, .italic = true, .strike = false },
+        } },
+    }) |case| {
+        const drawn = try renderLineThenDone(alloc, case.theme, case.level, case.text);
+        for (case.want) |want| {
+            errdefer std.debug.print("case {s}, word {s}\n", .{ case.text, want.word });
+            const flags = try flagsOfWord(alloc, drawn, want.word);
+            try std.testing.expectEqual(want.bold, flags.bold);
+            try std.testing.expectEqual(want.italic, flags.italic);
+            try std.testing.expectEqual(want.strike, flags.strike);
+        }
+    }
+}
+
+test "a style a heading or an image description hides draws no link style or heading color again" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    defer shared_theme.activate(shared_theme.fx_dark);
+    const geist = try shared_theme.parse(alloc, shared_theme.namedTheme("geist").?.bytes(false), .{ .truecolor = false });
+    var italichead = geist;
+    italichead.heading_open = try std.mem.concat(alloc, u8, &.{ "\x1b[3;", geist.heading_open[2..] });
+
+    const heading = try renderLineThenDone(alloc, italichead, 2, "Head **bold** tail");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, heading, italichead.heading_open));
+    const image = try renderLineThenDone(alloc, geist, 0, "![**alt** text](https://example.com/a.png)");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, image, geist.link_style));
+}
+
+/// The style of the first cell of `word` on the first row `rendered` draws. Test helper.
+fn flagsOfWord(alloc: Allocator, rendered: []const u8, word: []const u8) !terminal_engine.StyleFlags {
+    const cols: u16 = 200;
+    var grid = try terminal_engine.Grid.init(alloc, cols, 2);
+    defer grid.deinit();
+    try grid.feed(rendered);
+    var col: u16 = 1;
+    next_col: while (col + word.len <= cols) : (col += 1) {
+        for (word, 0..) |byte, offset| {
+            if (grid.cellAt(1, col + @as(u16, @intCast(offset))).?.codepoint != byte) continue :next_col;
+        }
+        return grid.cellAt(1, col).?.style.flags;
+    }
+    return error.WordNotDrawn;
 }
 
 /// `text` drawn in `theme` as a heading of `level`, or as a paragraph for
