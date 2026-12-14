@@ -350,7 +350,8 @@ pub const RetentionIdentity = struct {
 pub const SharedSource = struct {
     /// The allocator the arrays came from, which frees them.
     alloc: Allocator,
-    holders: std.atomic.Value(usize),
+    /// Only the UI thread that owns the transcript holds one.
+    holders: usize,
     bytes: []u8,
     folded_summary_indices: []usize,
     line_provenance: []const transcript_blocks.LineProvenance,
@@ -361,12 +362,13 @@ pub const SharedSource = struct {
     transcript_visual_row_offsets: []u32,
 
     pub fn retain(self: *SharedSource) *SharedSource {
-        _ = self.holders.fetchAdd(1, .monotonic);
+        self.holders += 1;
         return self;
     }
 
     pub fn release(self: *SharedSource) void {
-        if (self.holders.fetchSub(1, .acq_rel) != 1) return;
+        self.holders -= 1;
+        if (self.holders > 0) return;
         const alloc = self.alloc;
         if (self.bytes.len > 0) alloc.free(self.bytes);
         if (self.folded_summary_indices.len > 0) alloc.free(self.folded_summary_indices);
@@ -435,7 +437,7 @@ pub const TranscriptPreparationSource = struct {
         const shared = try alloc.create(SharedSource);
         shared.* = .{
             .alloc = alloc,
-            .holders = .init(1),
+            .holders = 1,
             .bytes = self.bytes,
             .folded_summary_indices = self.folded_summary_indices,
             .line_provenance = self.line_provenance,
