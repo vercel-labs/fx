@@ -11331,9 +11331,12 @@ test "a pending key stops a diff's reflow and a full tool status wrap, which dra
         // A pending key stops it at its first poll.
         var pending = Probe{ .pending = true };
         var stopping = build_checkpoint.BuildCheckpoint.init(&pending, Probe.inputPending);
-        const stopped = Run.run(case, text, cols, &stopping);
-        if (stopped) |bytes| alloc.free(bytes) else |_| {}
-        try std.testing.expectError(error.InputPending, stopped);
+        // The result is checked before it is freed, so a failed check never
+        // reads freed rows.
+        if (Run.run(case, text, cols, &stopping)) |bytes| {
+            alloc.free(bytes);
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(error.InputPending, err);
         try std.testing.expectEqual(@as(usize, 1), pending.polls);
         // With no key pending it polls and draws what it draws with no
         // checkpoint.

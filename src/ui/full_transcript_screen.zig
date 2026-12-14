@@ -6856,12 +6856,13 @@ test "a pending key stops the Ctrl+O build while it reflows a diff or wraps a no
         }};
         var probe = PendingInputProbe{};
         var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
-        const result = buildProjectionWithDiffResolverInterruptible(alloc, &entries, &.{}, &.{}, plain, 80, null, null, &checkpoint);
-        if (result) |projection| {
+        // The result is checked before it is freed, so a failed check never
+        // reads a freed projection.
+        if (buildProjectionWithDiffResolverInterruptible(alloc, &entries, &.{}, &.{}, plain, 80, null, null, &checkpoint)) |projection| {
             var owned = projection;
             owned.deinit(alloc);
-        } else |_| {}
-        try std.testing.expectError(error.InputPending, result);
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(error.InputPending, err);
         try std.testing.expectEqual(@as(usize, 1), probe.polls);
     }
 }
