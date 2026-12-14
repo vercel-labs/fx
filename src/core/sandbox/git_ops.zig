@@ -395,11 +395,12 @@ fn hasExternalRefs(arena: Allocator, dir_path: []const u8) Allocator.Error!?[]co
     };
     defer git_dir.close(zio);
 
-    // Reject symlinked commondir, packed-refs, HEAD, config, or config.worktree.
+    // Reject symlinked commondir, packed-refs, HEAD, index, config, or config.worktree.
     const plain_files = [_]struct { name: []const u8, err_msg: []const u8 }{
         .{ .name = "commondir", .err_msg = "refusing to copy worktree: git commondir is a symlink" },
         .{ .name = "packed-refs", .err_msg = "refusing to copy worktree: git packed-refs is a symlink" },
         .{ .name = "HEAD", .err_msg = "refusing to copy worktree: git HEAD is a symlink" },
+        .{ .name = "index", .err_msg = "refusing to copy worktree: git index is a symlink" },
         .{ .name = "config", .err_msg = "refusing to copy worktree: git config is a symlink" },
         .{ .name = "config.worktree", .err_msg = "refusing to copy worktree: git config.worktree is a symlink" },
     };
@@ -1152,20 +1153,33 @@ pub fn readBundleFile(arena: Allocator, path: []const u8) ![]u8 {
     return io_mod.readFileToEnd(arena, &file, max_bundle_bytes);
 }
 
+const max_git_index_bytes: usize = 64 * 1024 * 1024;
+
+/// Copies a regular `.git/index` file without following symlinks and with a
+/// strict byte cap so a symlinked or device-backed index cannot exhaust host
+/// temp space (`vercel-labs/fx/218`).
 fn copyFileIfPresent(src_path: []const u8, dst_path: []const u8) void {
     const zio = io_mod.getIo();
-    var src = std.Io.Dir.openFileAbsolute(zio, src_path, .{}) catch return;
+    const st = std.Io.Dir.cwd().statFile(zio, src_path, .{ .follow_symlinks = false }) catch return;
+    if (st.kind != .file or st.size > max_git_index_bytes) return;
+    var src = std.Io.Dir.openFileAbsolute(zio, src_path, .{ .follow_symlinks = false }) catch return;
     defer src.close(zio);
+    const fstat = src.stat(zio) catch return;
+    if (fstat.kind != .file or fstat.size > max_git_index_bytes) return;
     var dst = std.Io.Dir.createFileAbsolute(zio, dst_path, .{
         .truncate = true,
         .permissions = .fromMode(0o600),
     }) catch return;
     defer dst.close(zio);
     var buf: [16384]u8 = undefined;
-    while (true) {
-        const n = src.readStreaming(zio, &.{&buf}) catch return;
+    var copied: usize = 0;
+    while (copied < max_git_index_bytes) {
+        const remaining = max_git_index_bytes - copied;
+        const take = @min(buf.len, remaining);
+        const n = src.readStreaming(zio, &.{buf[0..take]}) catch return;
         if (n == 0) break;
         dst.writeStreamingAll(zio, buf[0..n]) catch return;
+        copied += n;
     }
 }
 
@@ -1667,4 +1681,30 @@ test "inspectWorktree treats ignored filenames matching include globs as literal
     };
     try std.testing.expect(std.mem.find(u8, names, "secret.env") == null);
     try std.testing.expect(std.mem.find(u8, names, ":(exclude)other.inc") != null);
+}
+
+test "authenticateGitPointer refuses symlinked .git/index and copyFileIfPresent ignores symlinks (fx/218)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const zio = io_mod.getIo();
+
+    try tmp.dir.createDirPath(zio, "repo/.git/objects");
+    try tmp.dir.writeFile(zio, .{ .sub_path = "repo/.git/HEAD", .data = "ref: refs/heads/main\n" });
+    try tmp.dir.writeFile(zio, .{ .sub_path = "target.bin", .data = "secret-data" });
+    const target_abs = try io_mod.dirRealpathAlloc(arena, tmp.dir, "target.bin");
+    try tmp.dir.symLink(zio, target_abs, "repo/.git/index", .{});
+
+    const repo_abs = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
+    const git_abs = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo/.git");
+    const err_msg = (try authenticateGitPointer(arena, repo_abs, git_abs, git_abs)) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.find(u8, err_msg, "index") != null);
+
+    // copyFileIfPresent must refuse symlink sources without creating dst.
+    const src_link = try std.Io.Dir.path.join(arena, &.{ git_abs, "index" });
+    const dst_out = try std.Io.Dir.path.join(arena, &.{ repo_abs, "copied-index" });
+    copyFileIfPresent(src_link, dst_out);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(zio, dst_out, .{}));
 }
