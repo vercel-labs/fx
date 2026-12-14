@@ -9304,6 +9304,8 @@ const TestApp = struct {
     }
 
     fn deinit(self: *TestApp) void {
+        // A test that ended a persistence with a running task awaited it, as `App.deinit` does.
+        session_persistence.expectNoHandedOffTasksForTest();
         self.pacer.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
         self.terminal_input_runtime.deinit(self.alloc);
@@ -9337,6 +9339,9 @@ const TestApp = struct {
         self.assistant_code_blocks.deinit(self.alloc);
         self.assistant_presentation_events.deinit(self.alloc);
         Runtime(TestApp).deinitPersistence(self, self.agent());
+        // What that end handed off, and the store it reads through, end with the test.
+        session_persistence.awaitHandedOffTasks(null);
+        session_persistence.expectNoHandedOffTasksForTest();
         if (self.requested_resume) |*target| target.deinit(self.alloc);
         self.agent().session.deinit(self.alloc);
         self.agent().worker.deinit(std.heap.c_allocator);
@@ -13821,11 +13826,13 @@ test "the app's teardown ends the picker's open before the screen the open serve
     try waitForSessionPickerLoad(&app);
 
     try std.testing.expect(try Runtime(TestApp).resumeSelectedSession(&app, (&app).agent()));
-    // `App.deinit` frees the screen right after this, and only later the
-    // rest of the persistence (`tests/tla/session_picker/SessionOpen.tla`
-    // ShellOutlivesWorker).
+    // `App.deinit` frees the screen right after this and the await of the
+    // tasks the end handed off, and only later the rest of the persistence
+    // (`tests/tla/session_picker/SessionOpen.tla` ShellOutlivesWorker).
     Runtime(TestApp).finalizePersistence(&app, (&app).agent());
     try std.testing.expect(!app.agent().session_persistence.session_picker_open.busy());
+    session_persistence.awaitHandedOffTasks(null);
+    try std.testing.expectEqual(@as(usize, 0), session_persistence.handedOffTasksForTest());
 }
 
 test "resumeRequestedSession replays persisted model Markdown without parsing generated summaries" {
@@ -16857,6 +16864,8 @@ const Eb03SwitchApp = struct {
         for (self.notices.items) |notice| self.alloc.free(notice);
         self.notices.deinit(self.alloc);
         Runtime(Eb03SwitchApp).deinitPersistence(self, self.agent());
+        session_persistence.awaitHandedOffTasks(null);
+        session_persistence.expectNoHandedOffTasksForTest();
         self.agent().session.deinit(self.alloc);
         self.agent().worker.deinit(std.heap.c_allocator);
         self.agent().session_title.deinit(self.alloc);
@@ -18939,6 +18948,8 @@ const SwitchSaveNoticeApp = struct {
         self.selected_model.deinit(self.alloc);
         self.permission_engine.deinit(self.alloc);
         Runtime(SwitchSaveNoticeApp).deinitPersistence(self, self.agent());
+        session_persistence.awaitHandedOffTasks(null);
+        session_persistence.expectNoHandedOffTasksForTest();
         self.agent().session.deinit(self.alloc);
         self.agent().worker.deinit(std.heap.c_allocator);
         self.agent().session_title.deinit(self.alloc);

@@ -2241,6 +2241,25 @@ fn noteHandedOffTaskEnded() void {
 /// Test-only: the stores `handed_off` freed.
 var handed_off_stores_freed: std.atomic.Value(u32) = .init(0);
 
+/// Test-only: the handed-off tasks listed now.
+pub fn handedOffTasksForTest() usize {
+    if (comptime !builtin.is_test) @compileError("handedOffTasksForTest is test-only");
+    const io = io_mod.getIo();
+    handed_off.mutex.lockUncancelable(io);
+    defer handed_off.mutex.unlock(io);
+    return handed_off.countLocked();
+}
+
+/// Test-only: for a test's end. A handed-off task still listed would outlive
+/// its test, and a later test's reap would free it and its store with the
+/// wrong test's allocator, so this panics. A test that ends a persistence
+/// with a running task awaits it first (`awaitHandedOffTasks`), as
+/// `App.deinit` does.
+pub fn expectNoHandedOffTasksForTest() void {
+    const left = handedOffTasksForTest();
+    if (left != 0) std.debug.panic("{d} handed-off task(s) outlived their test: await them with awaitHandedOffTasks before the test ends", .{left});
+}
+
 /// For each pass of the input loop: frees the handed-off tasks that ended,
 /// and the stores no task reads through any more. Never waits.
 pub fn reapHandedOffTasks() void {
@@ -3035,6 +3054,7 @@ const ArchiveReadTestHome = struct {
         self.closeSession();
         // A failed test can leave a handed-off task running on the store.
         awaitHandedOffTasks(null);
+        expectNoHandedOffTasksForTest();
         if (!self.store_handed_off) {
             self.store.deinit(std.testing.allocator);
             std.testing.allocator.destroy(self.store);
