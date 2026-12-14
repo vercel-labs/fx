@@ -472,6 +472,7 @@ OUTLINED_FUNCTION_31:
             b'\t.section .rodata.raw,"a",@progbits\n',
             b'"sym_\xee_raw":\n',
             b'\t.asciz "raw_\xee\xaa\xff_bytes"\r\n',
+            b'\t.asciz "nel_\x85\tbl OUTLINED_FUNCTION_2\x85.subsections_via_symbols\x0b\x0c\x1c\x1d\x1e"\n',
             b'\t.byte\t238                             // \xee\n',
             b'\t.byte\t170                             // \xaa\n',
         ]
@@ -480,9 +481,45 @@ OUTLINED_FUNCTION_31:
         in_asm.write_bytes(b"".join(raw_lines))
         summary = outliner_suffix.rewrite_assembly(in_asm, out_asm, is_macos=False)
         self.assertEqual(1, summary["rewritten_helpers"])
+        self.assertEqual(1, summary["rewritten_call_sites"])
         expected_lines = list(raw_lines)
         expected_lines[2] = b"\tbl OUTLINED_FUNCTION_0+4\n"
         self.assertEqual(b"".join(expected_lines), out_asm.read_bytes())
+
+        # Mentioning an outlined name inside a 0x85-containing .asciz refuses it instead of corrupting the string.
+        refuse_in = self.root / "nel_refuse.s"
+        refuse_out = self.root / "nel_refuse_out.s"
+        refuse_bytes = b"".join(raw_lines).replace(b"OUTLINED_FUNCTION_2", b"OUTLINED_FUNCTION_1")
+        refuse_in.write_bytes(refuse_bytes)
+        refuse_summary = outliner_suffix.rewrite_assembly(refuse_in, refuse_out, is_macos=False)
+        self.assertEqual(0, refuse_summary["rewritten_helpers"])
+        self.assertEqual(refuse_bytes, refuse_out.read_bytes())
+
+        # Byte 0x85 inside UTF-8 (Å = \C3\85, ★ = \E2\98\85) or raw symbols must not split lines.
+        ir_path = self.root / "nel_cold.ll"
+        ir_path.write_bytes(
+            b'define internal void @"\\C3\\85ngstr\\C3\\B6m_cold"() #0 {\n  ret void\n}\n'
+            b'define internal void @"\\E2\\98\\85_cold"() #0 {\n  ret void\n}\n'
+            b'define internal void @"raw_\\85_cold"() #0 {\n  ret void\n}\n'
+            b'attributes #0 = { cold }\n'
+        )
+        mac_in = self.root / "nel_mac.s"
+        mac_out = self.root / "nel_mac_out.s"
+        mac_in.write_bytes(
+            b'\t.section __TEXT,__text,regular,pure_instructions\n'
+            b'"_\xc3\x85ngstr\xc3\xb6m_cold":\n\tret\n'
+            b'"_\xe2\x98\x85_cold":\n\tret\n'
+            b'"_raw_\x85_cold":\n\tret\n'
+            b'\t.asciz "a\x85.subsections_via_symbols\x85b"\n'
+            b'.subsections_via_symbols\n'
+        )
+        mac_summary = outliner_suffix.rewrite_assembly(
+            mac_in, mac_out, is_macos=True, ir_path=ir_path, apply_rewrites=False,
+        )
+        self.assertEqual(3, mac_summary["cold_func_descs"])
+        mac_bytes = mac_out.read_bytes()
+        self.assertIn(b'\t.asciz "a\x85.subsections_via_symbols\x85b"\n', mac_bytes)
+        self.assertTrue(mac_bytes.endswith(b".subsections_via_symbols\n"))
 
     def test_local_fallback_catches_non_pgso_exceptions_and_propagates_cancel(self) -> None:
         for exc_name, exc in (

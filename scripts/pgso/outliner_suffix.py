@@ -80,16 +80,14 @@ def _format_asm_symbol(name: str) -> str:
     return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
-def _read_raw_text(path: pathlib.Path, label: str) -> str:
-    """Read raw bytes via 1:1 latin-1 mapping so every byte 0x00..0xFF round-trips."""
+def _read_raw_bytes(path: pathlib.Path, label: str) -> bytes:
     try:
-        return path.read_bytes().decode("latin-1")
+        return path.read_bytes()
     except OSError as error:
         raise OutlinerSuffixError(f"could not read {label}: {path_error(path, error)}") from error
 
 
 def _write_raw_text(path: pathlib.Path, text: str, label: str) -> None:
-    """Write latin-1 text back as exact raw bytes without newline translation."""
     try:
         path.write_bytes(text.encode("latin-1"))
     except OSError as error:
@@ -109,7 +107,7 @@ def _decode_ir_name(raw_token: str) -> str:
 
 def parse_ir_target_info(ir_path: pathlib.Path) -> tuple[str, str | None]:
     """Return `(target_triple, target_cpu)` from textual LLVM IR, or fail closed."""
-    text = _read_raw_text(ir_path, "profile-use IR")
+    text = _read_raw_bytes(ir_path, "profile-use IR").decode("latin-1")
     triple_match = _IR_TRIPLE_RE.search(text[:8192])
     if triple_match is None:
         raise OutlinerSuffixError("profile-use IR is missing target triple")
@@ -121,12 +119,14 @@ def parse_ir_target_info(ir_path: pathlib.Path) -> tuple[str, str | None]:
 
 def parse_ir_cold_symbols(ir_path: pathlib.Path) -> set[str]:
     """Return exact Mach-O assembly symbol names for every `cold` defined IR function."""
-    text = _read_raw_text(ir_path, "profile-use IR")
+    raw = _read_raw_bytes(ir_path, "profile-use IR")
+    text = raw.decode("latin-1")
     cold_groups = {m.group(1) for m in _IR_ATTR_GROUP_RE.finditer(text) if "cold" in m.group(2).split()}
     cold_symbols: set[str] = set()
-    for line in text.splitlines():
-        if not line.startswith("define "):
+    for raw_line in raw.splitlines():
+        if not raw_line.startswith(b"define "):
             continue
+        line = raw_line.decode("latin-1")
         name_match = _IR_DEFINE_NAME_RE.search(line)
         close_paren = line.rfind(")")
         if name_match is None or close_paren < 0:
@@ -248,7 +248,7 @@ def rewrite_assembly(
     apply_rewrites: bool = True,
 ) -> dict[str, object]:
     """Rewrite safe `OUTLINED_FUNCTION_*` suffixes in `in_asm` and write `out_asm`."""
-    lines = _read_raw_text(in_asm, "candidate assembly").splitlines(keepends=True)
+    lines = [b.decode("latin-1") for b in _read_raw_bytes(in_asm, "candidate assembly").splitlines(keepends=True)]
     out_pat = re.compile(r"^_OUTLINED_FUNCTION_[0-9_]+$" if is_macos else r"^OUTLINED_FUNCTION_[0-9_]+$")
 
     all_defined: dict[str, int] = collections.Counter()
