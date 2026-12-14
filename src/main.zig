@@ -391,13 +391,13 @@ test "skill submit snapshot keeps display spans exact while agent bindings dedup
             .raw_start = "raw $review then ".len,
             .raw_end = "raw $review then $review".len,
             .name = "review",
-            .path = "/tmp/.codex/skills/review",
+            .path = "/tmp/.agents/skills/review",
         },
         .{
             .raw_start = "raw $review then $review and ".len,
             .raw_end = "raw $review then $review and $review".len,
             .name = "review",
-            .path = "/tmp/.codex/skills/review",
+            .path = "/tmp/.agents/skills/review",
         },
     };
 
@@ -11833,7 +11833,7 @@ test "a $ skill list shows only for the draft of the agent on screen, through ev
         .name = "demo",
         .description = "demo",
         .path = "/tmp/demo/SKILL.md",
-        .source = .workspace_shared,
+        .source = .workspace_fx,
     }};
     app.skills.items = @constCast(&skills);
     defer app.skills.items = &.{};
@@ -11903,7 +11903,7 @@ test "a $ skill list Esc or a recall hid stays hidden after the agent list gives
                 .name = "demo",
                 .description = "demo",
                 .path = "/tmp/demo/SKILL.md",
-                .source = .workspace_shared,
+                .source = .workspace_fx,
             }};
             app.skills.items = @constCast(&skills);
             defer app.skills.items = &.{};
@@ -11942,9 +11942,9 @@ test "a $ skill list Esc or a recall hid stays hidden after the agent list gives
 
 /// Three skills that a `$sk` list shows in this order.
 const sk_skills = [_]skill_runtime.Skill{
-    .{ .name = "sk-alpha", .description = "first", .path = "/tmp/sk-alpha/SKILL.md", .source = .workspace_shared },
-    .{ .name = "sk-beta", .description = "second", .path = "/tmp/sk-beta/SKILL.md", .source = .workspace_shared },
-    .{ .name = "sk-gamma", .description = "third", .path = "/tmp/sk-gamma/SKILL.md", .source = .workspace_shared },
+    .{ .name = "sk-alpha", .description = "first", .path = "/tmp/sk-alpha/SKILL.md", .source = .workspace_fx },
+    .{ .name = "sk-beta", .description = "second", .path = "/tmp/sk-beta/SKILL.md", .source = .workspace_fx },
+    .{ .name = "sk-gamma", .description = "third", .path = "/tmp/sk-gamma/SKILL.md", .source = .workspace_fx },
 };
 
 /// The skill the `$` list on screen highlights, or "" when none shows.
@@ -12079,7 +12079,7 @@ test "a $ list keeps its skill, not its row, when the catalog changes, and a new
     const child = try addTestChildAgent(&app, "child-1");
     // A catalog with one more skill, listed first.
     const grown = [_]skill_runtime.Skill{
-        .{ .name = "sk-aaa", .description = "new", .path = "/tmp/sk-aaa/SKILL.md", .source = .workspace_shared },
+        .{ .name = "sk-aaa", .description = "new", .path = "/tmp/sk-aaa/SKILL.md", .source = .workspace_fx },
         sk_skills[0],
         sk_skills[1],
         sk_skills[2],
@@ -21519,7 +21519,7 @@ test "a picker that takes the composer from the agent list over a $ draft leaves
             .name = "demo",
             .description = "demo",
             .path = "/tmp/demo/SKILL.md",
-            .source = .workspace_shared,
+            .source = .workspace_fx,
         }};
         app.skills.items = @constCast(&skills);
         defer app.skills.items = &.{};
@@ -21622,7 +21622,7 @@ test "restored prompts that join a $ draft leave the $ list on the text at the c
             .name = "demo",
             .description = "demo",
             .path = "/tmp/demo/SKILL.md",
-            .source = .workspace_shared,
+            .source = .workspace_fx,
         }};
         app.skills.items = @constCast(&skills);
         defer app.skills.items = &.{};
@@ -21673,7 +21673,7 @@ const demo_skills = [_]skill_runtime.Skill{.{
     .name = "demo",
     .description = "demo",
     .path = "/tmp/demo/SKILL.md",
-    .source = .workspace_shared,
+    .source = .workspace_fx,
 }};
 
 test "a failed or launch prompt that fx puts in the composer opens the $ list of its $ word at the cursor" {
@@ -22076,7 +22076,7 @@ test "the agent list holds the composer as its search, so a typed $ opens no ski
         .name = "demo",
         .description = "demo",
         .path = "/tmp/demo/SKILL.md",
-        .source = .workspace_shared,
+        .source = .workspace_fx,
     }};
     app.skills.items = @constCast(&skills);
     defer app.skills.items = &.{};

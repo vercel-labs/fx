@@ -2549,7 +2549,7 @@ describe("gateway stream lifecycle", () => {
       "skill-source",
       "linked-skill",
     );
-    const skillsRoot = join(root.workspace, ".codex", "skills");
+    const skillsRoot = join(root.workspace, ".agents", "skills");
     mkdirSync(skillSource, { recursive: true });
     mkdirSync(skillsRoot, { recursive: true });
     writeFileSync(
@@ -2612,7 +2612,7 @@ describe("gateway stream lifecycle", () => {
     const root = createFixtureRoot("skill-identical-copies");
     const tracePath = join(root.root, "trace.log");
     const copies = [
-      join(root.workspace, ".codex", "skills", "release-notes"),
+      join(root.workspace, ".fx", "skills", "release-notes"),
       join(root.workspace, ".agents", "skills", "release-notes"),
     ];
     for (const directory of copies) {
