@@ -113,7 +113,7 @@ pub const Cli = struct {
         };
         const bytes = readBounded(stdout, out, deadline_at_ms, self.cancel);
         if (bytes == null) killGroup(pid);
-        waitForLeader(pid);
+        waitForLeader(pid, deadline_at_ms, self.cancel);
         watch.done.store(true, .release);
         watcher.await(io);
 
@@ -170,12 +170,46 @@ fn startWatch(io: std.Io, watch: *Watch) std.Io.ConcurrentError!std.Io.Future(vo
 
 /// Waits until the child has exited, without collecting it, so its pid and its
 /// process group id stay reserved until `capture` reaps it. When the wait fails,
-/// the group is killed instead, so the child cannot outlive the call.
-fn waitForLeader(pid: std.process.Child.Id) void {
+/// the group is killed instead, so the child cannot outlive the call. While the
+/// kernel collects fx's children, it looks at the child in steps instead
+/// (`waitWhileRunning`).
+fn waitForLeader(pid: std.process.Child.Id, deadline_at_ms: i64, cancel: *const std.atomic.Value(bool)) void {
+    if (process_tree.kernelCollectsExitedChildren()) return waitWhileRunning(pid, deadline_at_ms, cancel);
     if (process_tree.waitUntilExitedUncollected(pid)) |_| {} else |err| {
         traceFailure("wait for the leader", err);
         killGroup(pid);
     }
+}
+
+/// How long a step-by-step wait gives the leader to go after its group was
+/// killed. The kernel collects it after SIGKILL either way.
+const leader_exit_grace_ms: i64 = 200;
+
+/// How a step-by-step wait for the leader ended.
+const WaitEnd = enum { exited, deadline, cancel };
+
+/// Waits while `pid` runs, for as long as the call may last. While the kernel
+/// collects fx's children, macOS answers a blocking wait for one child only once
+/// every child of fx has ended, so the leader is looked at every `poll_step_ms`
+/// instead. On the deadline or a cancel the group is killed, which the guard
+/// allows while the leader runs, and the leader gets `leader_exit_grace_ms` to go.
+fn waitWhileRunning(pid: std.process.Child.Id, deadline_at_ms: i64, cancel: *const std.atomic.Value(bool)) void {
+    const end = stepWhileRunning(pid, deadline_at_ms, cancel);
+    if (end == .exited) return;
+    debug_trace.logf(trace_scope, "rex call failed step=wait for the leader reason={s}", .{@tagName(end)});
+    killGroup(pid);
+    _ = stepWhileRunning(pid, io_mod.awakeMilliTimestamp() +| leader_exit_grace_ms, null);
+}
+
+/// Looks at `pid` every `poll_step_ms` until it has exited, `until_ms` passes, or
+/// `cancel` turns true.
+fn stepWhileRunning(pid: std.process.Child.Id, until_ms: i64, cancel: ?*const std.atomic.Value(bool)) WaitEnd {
+    while (process_tree.childIsRunning(pid)) {
+        if (cancel) |flag| if (flag.load(.acquire)) return .cancel;
+        if (io_mod.awakeMilliTimestamp() >= until_ms) return .deadline;
+        io_mod.sleep(poll_step_ms * std.time.ns_per_ms);
+    }
+    return .exited;
 }
 
 /// Kills every process in the group that the child leads. The child was spawned
@@ -702,6 +736,83 @@ test "rex resume cli ends a call on a cancel while a member holds the output of 
     endMember(&fake);
     call.finish();
     try ready;
+    try testing.expect(ended);
+    try testing.expect(call.result == null);
+}
+
+/// A child of the test process that outlives a call, as fx's terminals and
+/// servers outlive a rex call. On macOS, while the kernel collects a process's
+/// children, a blocking wait for one of them returns only once all have ended.
+const Sibling = struct {
+    child: std.process.Child,
+
+    /// What a test spawns, in its own block, as the other child.
+    const spawn_options: std.process.SpawnOptions = .{
+        .argv = &.{ "sleep", "30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    };
+
+    /// Ends the child once. While the kernel collects the test's children, std's
+    /// `kill` would wait for a child it cannot find, so the child, which still
+    /// runs, only gets SIGKILL and is given up.
+    fn stop(self: *Sibling) void {
+        const pid = self.child.id orelse return;
+        if (!process_tree.kernelCollectsExitedChildren()) return self.child.kill(io_mod.getIo());
+        // The child is the test's own and still runs, so the kill cannot fail.
+        std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+        self.child.id = null;
+    }
+};
+
+test "rex resume cli ends a call that goes over the cap in time while the kernel collects fx's children and fx has another child" {
+    // More than the 64 KiB cap, and rex still runs after it.
+    var fake = try Fake.create(
+        \\#!/bin/sh
+        \\head -c 70000 /dev/zero
+        \\sleep 1
+        \\
+    );
+    defer fake.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+    var cli = try fake.cli(&cancel);
+    cli.deadline_ms = 3000;
+    var sibling: Sibling = .{ .child = try std.process.spawn(io_mod.getIo(), Sibling.spawn_options) };
+    defer sibling.stop();
+    const ignored = IgnoredChildSignal.begin();
+    defer ignored.restore();
+    var call: BoundedCall = .{ .cli = &cli };
+    try call.start();
+    const ended = call.endsWithin(3000 + end_margin_ms);
+    // The test's other child: ending it lets a call that still waits return.
+    sibling.stop();
+    call.finish();
+    try testing.expect(ended);
+    try testing.expect(call.result == null);
+}
+
+test "rex resume cli ends a call at its deadline when rex closed stdout and hangs while the kernel collects fx's children and fx has another child" {
+    var fake = try Fake.create(
+        \\#!/bin/sh
+        \\printf ok
+        \\exec 1>&-
+        \\exec sleep 30
+        \\
+    );
+    defer fake.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+    var cli = try fake.cli(&cancel);
+    cli.deadline_ms = 300;
+    var sibling: Sibling = .{ .child = try std.process.spawn(io_mod.getIo(), Sibling.spawn_options) };
+    defer sibling.stop();
+    const ignored = IgnoredChildSignal.begin();
+    defer ignored.restore();
+    var call: BoundedCall = .{ .cli = &cli };
+    try call.start();
+    const ended = call.endsWithin(300 + end_margin_ms);
+    sibling.stop();
+    call.finish();
     try testing.expect(ended);
     try testing.expect(call.result == null);
 }
