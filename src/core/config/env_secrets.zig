@@ -79,13 +79,9 @@ pub fn report(arena: Allocator, on: bool, keep: []const []const u8, environment:
             .removed => try removed.append(arena, name),
         }
     }
-    sort_utils.sort([]const u8, removed.items, {}, lessThan);
-    sort_utils.sort([]const u8, kept_by_you.items, {}, lessThan);
+    sort_utils.sort([]const u8, removed.items, {}, sort_utils.lessThanBytes);
+    sort_utils.sort([]const u8, kept_by_you.items, {}, sort_utils.lessThanBytes);
     return .{ .on = true, .removed = removed.items, .kept_by_you = kept_by_you.items };
-}
-
-fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.order(u8, a, b) == .lt;
 }
 
 test "the report names what the agent's commands lose and keep, sorted, and nothing when off" {
@@ -93,13 +89,14 @@ test "the report names what the agent's commands lose and keep, sorted, and noth
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var environment = std.process.Environ.Map.init(arena);
-    for ([_][]const u8{ "PATH", "NPM_TOKEN", "OPENAI_API_KEY", "GH_TOKEN", "GIT_CONFIG_KEY_0", "PLAIN" }) |name| try environment.put(name, "value");
+    for ([_][]const u8{ "PATH", "NPM_TOKEN", "OPENAI_API_KEY", "GH_TOKEN", "GIT_CONFIG_KEY_0", "PLAIN", "AWS_SECRET_ACCESS_KEY" }) |name| try environment.put(name, "value");
 
     const on = try report(arena, true, &.{ "GH_TOKEN", "PLAIN", "MISSING_TOKEN" }, &environment);
     try std.testing.expect(on.on);
-    try std.testing.expectEqual(@as(usize, 2), on.removed.len);
-    try std.testing.expectEqualStrings("NPM_TOKEN", on.removed[0]);
-    try std.testing.expectEqualStrings("OPENAI_API_KEY", on.removed[1]);
+    try std.testing.expectEqual(@as(usize, 3), on.removed.len);
+    try std.testing.expectEqualStrings("AWS_SECRET_ACCESS_KEY", on.removed[0]);
+    try std.testing.expectEqualStrings("NPM_TOKEN", on.removed[1]);
+    try std.testing.expectEqualStrings("OPENAI_API_KEY", on.removed[2]);
     try std.testing.expectEqual(@as(usize, 1), on.kept_by_you.len);
     try std.testing.expectEqualStrings("GH_TOKEN", on.kept_by_you[0]);
 
@@ -149,6 +146,8 @@ test "removeFrom keeps the allowed names, removes the other secrets, and does no
     defer environment.deinit();
     for ([_][]const u8{ "PATH", "NPM_TOKEN", "ALLOWED_TOKEN" }) |name| try environment.put(name, "value");
 
+    // Unit tests run with every experiment on; a failed check must not leave this one off.
+    defer experiments.forceForTest(.remove_env_secrets, true);
     experiments.forceForTest(.remove_env_secrets, false);
     try std.testing.expectEqual(child_env.Removed{}, removeFrom(&environment));
     try std.testing.expectEqual(@as(usize, 3), environment.count());

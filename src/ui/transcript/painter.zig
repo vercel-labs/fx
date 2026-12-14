@@ -2937,7 +2937,7 @@ fn replacePreparedProjectionResumeBytesForFlowOffset(
                 alloc,
                 prepared.bytes,
                 cols,
-                base.flow_offset,
+                base.offset,
                 offset,
                 false,
                 base.boundary,
@@ -2945,7 +2945,7 @@ fn replacePreparedProjectionResumeBytesForFlowOffset(
             );
             defer advanced.deinit(alloc);
             if (source_preparation.prefix_oracle) {
-                try checkResumeEndpointAgainstFull(prepared.bytes, cols, base.flow_offset, offset, &advanced);
+                try checkResumeEndpointAgainstFull(prepared.bytes, cols, base.offset, offset, &advanced);
             }
             if (prepared.projection_resume_bytes.len > 0) {
                 alloc.free(prepared.projection_resume_bytes);
@@ -2984,11 +2984,11 @@ pub const PresentationBoundary = struct {
 
 /// A known presentation state at or before `flow_offset`: the resolved resume
 /// or the seed, whichever is later.
-fn projectionResumeBase(prepared: *const PreparedTranscriptSurfacePaint, flow_offset: usize) ?ResumeBase {
-    var base: ?ResumeBase = null;
+fn projectionResumeBase(prepared: *const PreparedTranscriptSurfacePaint, flow_offset: usize) ?KnownControlBoundary {
+    var base: ?KnownControlBoundary = null;
     if (prepared.projection_resume_flow_offset) |resolved_offset| {
         if (resolved_offset <= flow_offset) base = .{
-            .flow_offset = resolved_offset,
+            .offset = resolved_offset,
             .boundary = .{
                 .resume_bytes = prepared.projection_resume_bytes,
                 .cursor_col = prepared.projection_resume_cursor_col,
@@ -2997,9 +2997,9 @@ fn projectionResumeBase(prepared: *const PreparedTranscriptSurfacePaint, flow_of
         };
     }
     if (prepared.projection_seed) |seed| {
-        const seed_is_later = if (base) |resolved| seed.flow_offset > resolved.flow_offset else true;
+        const seed_is_later = if (base) |resolved| seed.flow_offset > resolved.offset else true;
         if (seed.flow_offset <= flow_offset and seed_is_later) base = .{
-            .flow_offset = seed.flow_offset,
+            .offset = seed.flow_offset,
             .boundary = .{
                 .resume_bytes = seed.resume_bytes,
                 .cursor_col = seed.cursor_col,
@@ -3009,11 +3009,6 @@ fn projectionResumeBase(prepared: *const PreparedTranscriptSurfacePaint, flow_of
     }
     return base;
 }
-
-const ResumeBase = struct {
-    flow_offset: usize,
-    boundary: PresentationBoundary,
-};
 
 pub fn seedPreparedPresentationBoundary(
     alloc: Allocator,
@@ -3199,6 +3194,35 @@ test "an append resumed from a known boundary equals one from the whole flow" {
         }
     }
     try std.testing.expect(compared > 500);
+}
+
+test "a projection resume advances from the later known state at or before its offset" {
+    const alloc = std.testing.allocator;
+    var prepared = PreparedTranscriptSurfacePaint{
+        .selection = .{ .top_row = 1, .bottom_row = 1, .start_line = 0, .partial_skip_rows = 0, .line_count = 0 },
+    };
+    defer prepared.deinit(alloc);
+    try std.testing.expectEqual(@as(?KnownControlBoundary, null), projectionResumeBase(&prepared, 40));
+
+    prepared.projection_resume_bytes = try alloc.dupe(u8, "\x1b[1m");
+    prepared.projection_resume_flow_offset = 10;
+    prepared.projection_resume_cursor_col = 3;
+    const resolved = projectionResumeBase(&prepared, 40).?;
+    try std.testing.expectEqual(@as(usize, 10), resolved.offset);
+    try std.testing.expectEqualStrings("\x1b[1m", resolved.boundary.resume_bytes);
+    try std.testing.expectEqual(@as(u16, 3), resolved.boundary.cursor_col);
+
+    try seedPreparedPresentationBoundary(alloc, &prepared, 20, .{ .resume_bytes = "\x1b[4m", .pending_wrap = true });
+    const seeded = projectionResumeBase(&prepared, 40).?;
+    try std.testing.expectEqual(@as(usize, 20), seeded.offset);
+    try std.testing.expectEqualStrings("\x1b[4m", seeded.boundary.resume_bytes);
+    try std.testing.expect(seeded.boundary.pending_wrap);
+
+    try std.testing.expectEqual(@as(usize, 10), projectionResumeBase(&prepared, 15).?.offset);
+    try std.testing.expectEqual(@as(?KnownControlBoundary, null), projectionResumeBase(&prepared, 5));
+
+    prepared.projection_resume_flow_offset = 30;
+    try std.testing.expectEqual(@as(usize, 30), projectionResumeBase(&prepared, 40).?.offset);
 }
 
 test "document append preparation emits terminal-ready newlines" {
