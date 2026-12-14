@@ -3,6 +3,7 @@
 //! filters by name still compiles each file's tests (scripts/unit_test_shards.py).
 
 test {
+    _ = @import("acp/catalog_update.zig");
     _ = @import("acp/client_instructions.zig");
     _ = @import("acp/command_output_text.zig");
     _ = @import("acp/history_pages.zig");
@@ -482,6 +483,7 @@ test {
     _ = @import("core/sandbox/run.zig");
     _ = @import("core/sandbox/sandbox.zig");
     _ = @import("core/sandbox/state.zig");
+    _ = @import("core/sandbox/sync.zig");
     _ = @import("core/sandbox/vercel.zig");
     _ = @import("core/session/artifact_digest.zig");
     _ = @import("core/session/cancel_marker.zig");

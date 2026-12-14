@@ -257,8 +257,11 @@ pub fn execute(
     const is_agent = owner_env != null and owner_env.?.len > 0;
     const owner = state.resolveOwner(owner_env);
 
+    const expected_dest_env = io_mod.getenv("FX_SANDBOX_EXPECTED_DESTINATION");
+    const expected_dest: ?[]const u8 = if (expected_dest_env) |v| (if (v.len > 0) v else null) else null;
+
     // Link check BEFORE any sandbox CLI call (`ProviderRun.tla` NoCallWithoutLink).
-    if ((try link.readLink(arena, fx_home)) == null) {
+    const initial_link = (try link.readLink(arena, fx_home)) orelse {
         const msg = if (is_agent)
             try link.unlinkedAgentMessage(arena, fx_home)
         else
@@ -266,6 +269,18 @@ pub fn execute(
         sync.writeErr(cb, msg);
         if (msg.len == 0 or msg[msg.len - 1] != '\n') sync.writeErr(cb, "\n");
         return 125;
+    };
+    if (expected_dest) |exp| {
+        const actual = try arena.print("{s}/{s}", .{ initial_link.org_id, initial_link.project_id });
+        if (!std.mem.eql(u8, exp, actual)) {
+            sync.writeErrFmt(
+                arena,
+                cb,
+                "fx: sandbox destination changed after approval (expected {f}, found {f}); re-run to approve the new project.\n",
+                .{ text_utils.terminalSafe(exp), text_utils.terminalSafe(actual) },
+            );
+            return 125;
+        }
     }
 
     // Resolve working directory and canonical root to be copied BEFORE checking
@@ -354,7 +369,6 @@ pub fn execute(
 
     const grace_ms: i64 = @intCast(policy.graceMs());
     const vcpus: ?u8 = policy.vcpus();
-    const vercel_dir = try link.vercelDirPath(arena, fx_home);
 
     const host_id = state.ensureHostId(alloc, fx_home) catch |err| {
         sync.writeErrFmt(arena, cb, "fx: could not initialize sandbox host-id: {s}\n", .{@errorName(err)});
@@ -385,6 +399,40 @@ pub fn execute(
     defer lock.release();
 
     if (g_stop_requested.load(.acquire)) return 143;
+
+    // Re-read the link inside the state lock and snapshot it into an immutable
+    // per-launch directory so a concurrent relink cannot divert this launch
+    // to another team/project (`vercel-labs/fx/212`).
+    const locked_link = (try link.readLink(arena, fx_home)) orelse {
+        const msg = if (is_agent)
+            try link.unlinkedAgentMessage(arena, fx_home)
+        else
+            try link.unlinkedTerminalMessage(arena, fx_home);
+        sync.writeErr(cb, msg);
+        if (msg.len == 0 or msg[msg.len - 1] != '\n') sync.writeErr(cb, "\n");
+        return 125;
+    };
+    if (expected_dest) |exp| {
+        const actual = try arena.print("{s}/{s}", .{ locked_link.org_id, locked_link.project_id });
+        if (!std.mem.eql(u8, exp, actual)) {
+            sync.writeErrFmt(
+                arena,
+                cb,
+                "fx: sandbox destination changed after approval (expected {f}, found {f}); re-run to approve the new project.\n",
+                .{ text_utils.terminalSafe(exp), text_utils.terminalSafe(actual) },
+            );
+            return 125;
+        }
+    }
+    var pinned_link: ?PinnedVercelDir = null;
+    defer if (pinned_link) |*p| p.deinit();
+    const vercel_dir: []const u8 = if (expected_dest != null) blk: {
+        pinned_link = createPinnedVercelDir(arena, &state_dir, locked_link) catch |err| {
+            sync.writeErrFmt(arena, cb, "fx: could not pin sandbox destination: {s}\n", .{@errorName(err)});
+            return 125;
+        };
+        break :blk pinned_link.?.path;
+    } else try link.vercelDirPath(arena, fx_home);
 
     const include_specs = if (!args.no_copy) try policy.includeFor(arena, effective_root) else &.{};
     var wt_opt: ?git_ops.WorktreeInfo = null;
@@ -1176,6 +1224,58 @@ fn runSingleExec(
             } };
         },
     }
+}
+
+const PinnedVercelDir = struct {
+    state_dir: *io_mod.VerifiedDir,
+    sub_name: []const u8,
+    path: []const u8,
+
+    fn deinit(self: *PinnedVercelDir) void {
+        self.state_dir.dir.deleteTree(io_mod.getIo(), self.sub_name) catch {};
+    }
+};
+
+var pinned_launch_seq: std.atomic.Value(u64) = .init(0);
+
+/// Creates an immutable per-launch `.vercel/project.json` snapshot inside
+/// `state_dir` so concurrent relinking of `~/.fx/sandbox/vercel` cannot divert
+/// an already-approved launch (`vercel-labs/fx/212`).
+fn createPinnedVercelDir(
+    arena: Allocator,
+    state_dir: *io_mod.VerifiedDir,
+    info: link.LinkInfo,
+) !PinnedVercelDir {
+    const zio = io_mod.getIo();
+    const seq = pinned_launch_seq.fetchAdd(1, .monotonic);
+    const sub_name = try arena.print("launch-{d}-{d}", .{ std.c.getpid(), seq });
+    const dot_vercel = try arena.print("{s}/.vercel", .{sub_name});
+    try state_dir.dir.createDirPath(zio, dot_vercel);
+    errdefer state_dir.dir.deleteTree(zio, sub_name) catch {};
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    w.writeAll("{\"orgId\":") catch return error.OutOfMemory;
+    text_utils.writeJsonString(w, info.org_id) catch return error.OutOfMemory;
+    w.writeAll(",\"projectId\":") catch return error.OutOfMemory;
+    text_utils.writeJsonString(w, info.project_id) catch return error.OutOfMemory;
+    if (info.project_name.len > 0) {
+        w.writeAll(",\"projectName\":") catch return error.OutOfMemory;
+        text_utils.writeJsonString(w, info.project_name) catch return error.OutOfMemory;
+    }
+    w.writeAll("}\n") catch return error.OutOfMemory;
+
+    const proj_sub = try arena.print("{s}/.vercel/project.json", .{sub_name});
+    var f = try state_dir.dir.createFile(zio, proj_sub, .{ .truncate = true, .permissions = .fromMode(0o600) });
+    defer f.close(zio);
+    try f.writeStreamingAll(zio, out.written());
+
+    const abs_path = try io_mod.dirRealpathAlloc(arena, state_dir.dir, sub_name);
+    return .{
+        .state_dir = state_dir,
+        .sub_name = sub_name,
+        .path = abs_path,
+    };
 }
 
 test "parseRunArgs handles flags, --env validation, and command formatting" {

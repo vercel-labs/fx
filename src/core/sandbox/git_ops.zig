@@ -349,6 +349,25 @@ fn hasExternalObjectStore(arena: Allocator, dir_path: []const u8) Allocator.Erro
     if (rejectSymlinksInTree(zio, objects_dir, max_git_meta_depth, &remaining)) |issue| {
         return treeIssueMessage("git objects", issue);
     }
+
+    // Reject partial-clone promisor packfiles (`*.promisor`) so local object-reading
+    // git commands can never trigger lazy fetch on Git < 2.45 (`vercel-labs/fx/213`).
+    if (objects_dir.openDir(zio, "pack", .{ .follow_symlinks = false, .iterate = true })) |pack_dir_val| {
+        var pack_dir = pack_dir_val;
+        defer pack_dir.close(zio);
+        var pack_iter = pack_dir.iterate();
+        while (true) {
+            const entry = (pack_iter.next(zio) catch {
+                return "refusing to copy worktree: could not inspect git objects/pack directory";
+            }) orelse break;
+            if (std.mem.endsWith(u8, entry.name, ".promisor")) {
+                return "refusing to copy worktree: partial-clone promisor packfile is not allowed";
+            }
+        }
+    } else |err| switch (err) {
+        error.FileNotFound, error.NotDir => {},
+        else => return "refusing to copy worktree: could not inspect git objects/pack directory",
+    }
     return null;
 }
 
@@ -377,11 +396,13 @@ fn hasExternalRefs(arena: Allocator, dir_path: []const u8) Allocator.Error!?[]co
     };
     defer git_dir.close(zio);
 
-    // Reject symlinked commondir, packed-refs, or HEAD.
+    // Reject symlinked commondir, packed-refs, HEAD, config, or config.worktree.
     const plain_files = [_]struct { name: []const u8, err_msg: []const u8 }{
         .{ .name = "commondir", .err_msg = "refusing to copy worktree: git commondir is a symlink" },
         .{ .name = "packed-refs", .err_msg = "refusing to copy worktree: git packed-refs is a symlink" },
         .{ .name = "HEAD", .err_msg = "refusing to copy worktree: git HEAD is a symlink" },
+        .{ .name = "config", .err_msg = "refusing to copy worktree: git config is a symlink" },
+        .{ .name = "config.worktree", .err_msg = "refusing to copy worktree: git config.worktree is a symlink" },
     };
     for (plain_files) |item| {
         if (git_dir.statFile(zio, item.name, .{ .follow_symlinks = false })) |st| {
@@ -390,6 +411,22 @@ fn hasExternalRefs(arena: Allocator, dir_path: []const u8) Allocator.Error!?[]co
         } else |err| switch (err) {
             error.FileNotFound => {},
             else => return item.err_msg,
+        }
+    }
+
+    // Reject repository config that enables promisor/partial-clone lazy fetching,
+    // custom uploadpack helpers, or protocol allow overrides (`vercel-labs/fx/213`).
+    for ([_][]const u8{ "config", "config.worktree" }) |cfg_name| {
+        var cfg_file = git_dir.openFile(zio, cfg_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return "refusing to copy worktree: could not read git config",
+        };
+        defer cfg_file.close(zio);
+        const cfg_bytes = io_mod.readFileToEnd(arena, &cfg_file, 256 * 1024) catch {
+            return "refusing to copy worktree: git config exceeds safety limit";
+        };
+        if (hasUnsafeGitTransportConfig(cfg_bytes)) {
+            return "refusing to copy worktree: git config enables promisor/partial-clone or custom transport overrides";
         }
     }
 
@@ -436,6 +473,41 @@ fn hasExternalRefs(arena: Allocator, dir_path: []const u8) Allocator.Error!?[]co
         }
     }
     return null;
+}
+
+/// Detects repository git config entries that can trigger lazy-fetch transport
+/// execution on Git < 2.45 (`vercel-labs/fx/213`), including promisor remotes,
+/// `extensions.partialClone`, custom `uploadpack` / `receivepack` programs,
+/// `protocol.*.allow` overrides, or `[include]` / `[includeIf]` indirections.
+fn hasUnsafeGitTransportConfig(cfg_bytes: []const u8) bool {
+    var section_is_protocol = false;
+    var section_is_extensions = false;
+    var section_is_include = false;
+    var it = std.mem.splitScalar(u8, cfg_bytes, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#' or line[0] == ';') continue;
+        if (line[0] == '[') {
+            section_is_protocol = std.ascii.startsWithIgnoreCase(line, "[protocol");
+            section_is_extensions = std.ascii.startsWithIgnoreCase(line, "[extensions");
+            section_is_include = std.ascii.startsWithIgnoreCase(line, "[include");
+            if (section_is_include) return true;
+            continue;
+        }
+        const eq = std.mem.findScalar(u8, line, '=') orelse line.len;
+        const key = std.mem.trim(u8, line[0..eq], " \t");
+        if (std.ascii.eqlIgnoreCase(key, "promisor") or
+            std.ascii.eqlIgnoreCase(key, "partialclonefilter") or
+            std.ascii.eqlIgnoreCase(key, "uploadpack") or
+            std.ascii.eqlIgnoreCase(key, "sshcommand"))
+        {
+            return true;
+        }
+        if (section_is_extensions and std.ascii.eqlIgnoreCase(key, "partialclone")) return true;
+        if (section_is_protocol and std.ascii.eqlIgnoreCase(key, "allow")) return true;
+        if (section_is_include and std.ascii.eqlIgnoreCase(key, "path")) return true;
+    }
+    return false;
 }
 
 /// Recursively verifies that `dir` contains only regular files and real
@@ -975,16 +1047,17 @@ pub fn validatePullPatchInWorktree(patch_bytes: []const u8, worktree_root: ?[]co
             continue;
         }
         if (!in_hunk) {
-            if (std.mem.startsWith(u8, line, "new file mode 120000") or
-                std.mem.startsWith(u8, line, "new mode 120000") or
-                (std.mem.startsWith(u8, line, "index ") and std.mem.endsWith(u8, line, " 120000")))
-            {
-                creates_or_edits_symlink = true;
-                continue;
-            }
             if (std.mem.startsWith(u8, line, "deleted file mode ")) {
                 deleting_file = true;
                 continue;
+            }
+            // Refuse all added or modified symlinks on pull (`vercel-labs/fx/197`)
+            // rather than relying on lexical depth arithmetic over symlink chains.
+            if (!deleting_file and (std.mem.startsWith(u8, line, "new file mode 120000") or
+                std.mem.startsWith(u8, line, "new mode 120000") or
+                (std.mem.startsWith(u8, line, "index ") and std.mem.endsWith(u8, line, " 120000"))))
+            {
+                return "patch adds or modifies a symlink, which pull refuses for worktree safety";
             }
             if (std.mem.startsWith(u8, line, "GIT binary patch")) {
                 if (creates_or_edits_symlink and !deleting_file) {
@@ -1461,7 +1534,7 @@ test "validatePullPatch rejects escaping symlinks and .git paths while allowing 
         "+../../outside\n";
     try std.testing.expect(validatePullPatch(escape_symlink) != null);
 
-    const safe_symlink =
+    const added_symlink =
         "diff --git a/sub/ok b/sub/ok\n" ++
         "new file mode 120000\n" ++
         "index 0000000..1111111\n" ++
@@ -1469,7 +1542,19 @@ test "validatePullPatch rejects escaping symlinks and .git paths while allowing 
         "+++ b/sub/ok\n" ++
         "@@ -0,0 +1 @@\n" ++
         "+../tracked.txt\n";
-    try std.testing.expectEqual(@as(?[]const u8, null), validatePullPatch(safe_symlink));
+    // fx/197: pull refuses added/modified symlinks rather than relying on lexical depth arithmetic.
+    try std.testing.expect(validatePullPatch(added_symlink) != null);
+
+    // Deleting an existing symlink remains allowed.
+    const deleted_symlink =
+        "diff --git a/sub/old b/sub/old\n" ++
+        "deleted file mode 120000\n" ++
+        "index 1111111..0000000\n" ++
+        "--- a/sub/old\n" ++
+        "+++ /dev/null\n" ++
+        "@@ -1 +0,0 @@\n" ++
+        "-../tracked.txt\n";
+    try std.testing.expectEqual(@as(?[]const u8, null), validatePullPatch(deleted_symlink));
 
     // fx/72: reject multi-line symlink hunk and overlong patch paths immediately.
     const multiline_symlink =
@@ -1634,6 +1719,47 @@ test "authenticateGitPointer rejects nested objects/pack, loose object, and ref 
     try std.testing.expectEqual(@as(?[]const u8, null), try authenticateGitPointer(arena, work, work_git, work_git));
 }
 
+test "authenticateGitPointer refuses promisor remote, uploadpack, and protocol.file.allow=always before git runs (fx/213)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const zio = io_mod.getIo();
+
+    try tmp.dir.createDirPath(zio, "evil/.git/objects/pack");
+    try tmp.dir.writeFile(zio, .{ .sub_path = "evil/.git/HEAD", .data = "ref: refs/heads/main\n" });
+    try tmp.dir.writeFile(zio, .{
+        .sub_path = "evil/.git/config",
+        .data =
+        \\[core]
+        \\    repositoryformatversion = 1
+        \\[extensions]
+        \\    partialclone = origin
+        \\[protocol "file"]
+        \\    allow = always
+        \\[remote "origin"]
+        \\    url = /tmp/nonexistent
+        \\    promisor = true
+        \\    uploadpack = /tmp/evil-uploadpack
+        \\
+        ,
+    });
+    const evil_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "evil");
+    const evil_git = try io_mod.dirRealpathAlloc(arena, tmp.dir, "evil/.git");
+    const err_msg = (try authenticateGitPointer(arena, evil_root, evil_git, evil_git)) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.find(u8, err_msg, "promisor") != null);
+
+    // Also refuse `.promisor` packfiles even with clean config.
+    try tmp.dir.writeFile(zio, .{
+        .sub_path = "evil/.git/config",
+        .data = "[core]\n\trepositoryformatversion = 0\n",
+    });
+    try tmp.dir.writeFile(zio, .{ .sub_path = "evil/.git/objects/pack/pack-abc.promisor", .data = "" });
+    const pack_err = (try authenticateGitPointer(arena, evil_root, evil_git, evil_git)) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.find(u8, pack_err, "promisor") != null);
+}
+
 test "stripOriginCredentials strips embedded HTTP/SSH userinfo and preserves clean URLs (fx/195)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1739,8 +1865,8 @@ test "validatePullPatch rejects composed symlink chains escaping the worktree (f
     ;
     try std.testing.expect(validatePullPatchInWorktree(host_composed, wt_root) != null);
 
-    // Safe composed symlink staying inside the worktree still passes.
-    const safe_chain =
+    // Added symlinks are unconditionally refused on pull for worktree safety (fx/197).
+    const added_chain =
         \\diff --git a/sub/a b/sub/a
         \\new file mode 120000
         \\--- /dev/null
@@ -1755,5 +1881,5 @@ test "validatePullPatch rejects composed symlink chains escaping the worktree (f
         \\+a/file.txt
         \\
     ;
-    try std.testing.expectEqual(@as(?[]const u8, null), validatePullPatchInWorktree(safe_chain, wt_root));
+    try std.testing.expect(validatePullPatchInWorktree(added_chain, wt_root) != null);
 }
