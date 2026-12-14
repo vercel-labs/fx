@@ -389,6 +389,7 @@ class DetectMacosNeedTests(unittest.TestCase):
             "scripts/clean_git.py",
             "scripts/clean-git.sh",
             "scripts/zig_facts.py",
+            "scripts/zig_facts.zig",
             "scripts/__init__.py",
             "scripts/ci-diff-base.sh",
             "scripts/smoke-binary.sh",
