@@ -2561,7 +2561,8 @@ pub fn openForkWithChildren(env: *const Env, options: ForkOptions, children: []c
     session.batch.clearRetainingCapacity();
     session.bounds.clearRetainingCapacity();
     const created = env.nowMs();
-    session.frameMarked(1, created, .{ .session_created = session.identity.created() }) catch |err| return forkError(err);
+    // Folded, so a fork that copies no line still holds line 1 as its last.
+    session.frameFolded(1, created, .{ .session_created = session.identity.created() }, point.seq) catch |err| return forkError(err);
     session.created_ms = created;
     const copied = try gpa.alloc(u8, @intCast(point.end - point.line1_end));
     defer gpa.free(copied);
@@ -2691,7 +2692,8 @@ fn openChildCopy(env: *const Env, options: ChildCopyOptions) ForkError!*Session 
     session.batch.clearRetainingCapacity();
     session.bounds.clearRetainingCapacity();
     const created = env.nowMs();
-    session.frameMarked(1, created, .{ .session_created = session.identity.created() }) catch |err| return forkError(err);
+    // Folded, so a copy that copies no line still holds line 1 as its last.
+    session.frameFolded(1, created, .{ .session_created = session.identity.created() }, cut.seq) catch |err| return forkError(err);
     session.created_ms = created;
     const copied = try gpa.alloc(u8, @intCast(cut.end - cut.line1_end));
     defer gpa.free(copied);
@@ -5837,6 +5839,36 @@ const session_tests = struct {
         try expectKinds(&t, fork_id, &.{ .session_created, .closed });
 
         try testing.expectError(error.InvalidForkPoint, session_mod.openFork(&t.env, .{ .source = id, .at = .{ .line = 0 }, .workspace = "/w", .host = .app }));
+        try closeAndDestroy(s);
+    }
+
+    test "a fork or a child copy that copies no line has folded its line 1, as a read of its log does" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        _ = try s.append(&.{ .turn_started, item });
+
+        const f = try session_mod.openFork(&t.env, .{ .source = id, .at = .{ .line = 1 }, .workspace = "/w", .host = .app });
+        try testing.expectEqual(@as(u64, 1), f.state.last_seq);
+        const fork_id = try gpa.dupe(u8, f.id());
+        defer gpa.free(fork_id);
+        var read = try session_mod.readSummary(&t.env, fork_id);
+        defer read.deinit(gpa);
+        try testing.expectEqual(read.state.last_seq, f.state.last_seq);
+        try closeAndDestroy(f);
+
+        const k = try newChild(&t, s.id());
+        _ = try k.append(&.{ .turn_started, item, .turn_committed });
+        const kid = try gpa.dupe(u8, k.id());
+        defer gpa.free(kid);
+        try closeAndDestroy(k);
+        // A cut before line 2 copies no line of the child.
+        const copy = try openChildCopy(&t.env, .{ .source = kid, .parent = s.id(), .workspace = "/w", .cut_ms = 0 });
+        try testing.expectEqual(@as(u64, 1), copy.state.last_seq);
+        try closeAndDestroy(copy);
         try closeAndDestroy(s);
     }
 
