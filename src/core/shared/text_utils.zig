@@ -2917,7 +2917,7 @@ fn cutShortSecretStart(text: []const u8, floor: usize, end: usize) ?usize {
         var search = run_start;
         while (std.mem.find(u8, text[search..end], prefix)) |relative| {
             const at = search + relative;
-            if (at == run_start or !isTokenChar(text[at - 1])) {
+            if (at == run_start or startsToken(text, at)) {
                 if (earliest == null or at < earliest.?) earliest = at;
                 break;
             }
@@ -3301,13 +3301,48 @@ pub fn hasSecretToken(text: []const u8) bool {
 
 /// The starts of the keys and tokens `matchesInlineKey` finds, without
 /// `Bearer `, which holds a space. `vck_`, `AIza`, and `xai-` start the keys
-/// of fx's own providers: AI Gateway, Google, and xAI.
-const inline_key_prefixes = [_][]const u8{ "sk-", "sk_live_", "pk_live_", "github_pat_", "xoxb-", "xoxp-", "vck_", "AIza", "xai-" };
+/// of fx's own providers: AI Gateway, Google, and xAI. `vca_` and `ya29.`
+/// start the access tokens of fx's sign-ins with Vercel and Google.
+const inline_key_prefixes = [_][]const u8{ "sk-", "sk_live_", "pk_live_", "github_pat_", "xoxb-", "xoxp-", "vck_", "AIza", "xai-", "vca_", "ya29." };
 const github_token_prefixes = [_][]const u8{ "ghp_", "gho_", "ghu_", "ghs_", "ghr_" };
 const aws_key_prefixes = [_][]const u8{ "AKIA", "ASIA", "AIDA", "AGPA", "AROA", "ANPA" };
 
+/// Whether a key or token can start at `at`: at the start of the text, after
+/// a byte that no token holds, or right after a terminal control sequence
+/// such as the color code `\x1b[31m`, whose last byte is a letter (R4.8).
+fn startsToken(text: []const u8, at: usize) bool {
+    return at == 0 or !isTokenChar(text[at - 1]) or endsControlSequence(text[0..at]);
+}
+
+/// The most parameter and intermediate bytes `endsControlSequence` reads
+/// back over. A color code such as `\x1b[1;38;2;255;255;255m` has 18.
+const max_control_sequence_body_bytes = 32;
+
+/// How ESC is written out as text: in a JSON string, such as a provider's
+/// error body, and in text that fx made terminal-safe.
+const spelled_escapes = [_][]const u8{ "\\u001b", "\\x1b" };
+
+/// Whether `text` ends with a whole ECMA-48 control sequence: ESC `[`,
+/// parameter bytes 0x30-0x3F, intermediate bytes 0x20-0x2F, and a final
+/// byte 0x40-0x7E. The ESC may be the byte or one of `spelled_escapes`.
+fn endsControlSequence(text: []const u8) bool {
+    if (text.len < 3) return false;
+    var at = text.len - 1;
+    if (text[at] < 0x40 or text[at] > 0x7e) return false;
+    const floor = at -| max_control_sequence_body_bytes;
+    while (at > floor and text[at - 1] >= 0x20 and text[at - 1] <= 0x2f) at -= 1;
+    while (at > floor and text[at - 1] >= 0x30 and text[at - 1] <= 0x3f) at -= 1;
+    if (at < 2 or text[at - 1] != '[') return false;
+    const before_bracket = text[0 .. at - 1];
+    if (before_bracket[before_bracket.len - 1] == 0x1b) return true;
+    for (spelled_escapes) |spelled| {
+        if (std.ascii.endsWithIgnoreCase(before_bracket, spelled)) return true;
+    }
+    return false;
+}
+
 fn matchesInlineKey(text: []const u8, start: usize) ?SecretSpan {
-    if (start > 0 and isTokenChar(text[start - 1])) return null;
+    if (!startsToken(text, start)) return null;
     const prefixes = inline_key_prefixes ++ [_][]const u8{"Bearer "};
     for (prefixes) |prefix| {
         if (start + prefix.len < text.len and std.mem.startsWith(u8, text[start..], prefix)) {
@@ -3344,7 +3379,7 @@ fn matchesAwsAccessKey(text: []const u8, start: usize) ?SecretSpan {
         for (candidate) |c| {
             if (!(std.ascii.isUpper(c) or std.ascii.isDigit(c))) return null;
         }
-        if (start > 0 and isTokenChar(text[start - 1])) return null;
+        if (!startsToken(text, start)) return null;
         if (start + 20 < text.len and isTokenChar(text[start + 20])) return null;
         return .{ .prefix_end = start, .value_len = 20, .kind = "aws_access_key" };
     }
@@ -4949,15 +4984,47 @@ test "maskSecrets masks the keys of fx's own providers, whole or cut short" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // An AI Gateway key, a Google API key, and an xAI key.
-    for ([_][]const u8{ "vck_AbCdEf1234567890abcdef", "AIzaSyAbCdEf1234567890abcdefGHIJKLMNOPQ", "xai-AbCdEf1234567890abcdef" }) |key| {
+    // An AI Gateway key, a Google API key, an xAI key, a Vercel sign-in
+    // token, and a Google sign-in access token.
+    for ([_][]const u8{
+        "vck_AbCdEf1234567890abcdef",
+        "AIzaSyAbCdEf1234567890abcdefGHIJKLMNOPQ",
+        "xai-AbCdEf1234567890abcdef",
+        "vca_AbCdEf1234567890abcdef",
+        "ya29.a0AbCdEf1234567890abcdef-GhIj_KlMn",
+    }) |key| {
         const whole = try arena.print("Invalid key {s} for this team.", .{key});
         try std.testing.expectEqualStrings("Invalid key [redacted] for this team.", try maskSecrets(arena, whole));
         const cut = try arena.print("Invalid key {s}... for this team.", .{key[0..12]});
         try std.testing.expectEqualStrings("Invalid key [redacted]... for this team.", try maskSecretsCutShort(arena, cut));
     }
     // A prefix inside a word starts no key, and a short word is no key.
-    for ([_][]const u8{ "header x-xai-token-auth-value-long", "run xai-grok-cli now", "see AIzaWord." }) |text| {
+    for ([_][]const u8{ "header x-xai-token-auth-value-long", "run xai-grok-cli now", "see AIzaWord.", "foo_vca_AbCdEf1234567890", "see ya29.x now" }) |text| {
+        try std.testing.expectEqualStrings(text, try maskSecrets(arena, text));
+    }
+}
+
+test "maskSecrets finds a key right after a terminal control sequence" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The last byte of a color code such as `\x1b[31m` is a letter, but it
+    // ends the sequence, so a key can start right after it.
+    const cases = [_]struct { raw: []const u8, masked: []const u8 }{
+        .{ .raw = "ansi \x1b[31mvck_AnsiSecret12345678\x1b[0m", .masked = "ansi \x1b[31m[redacted]\x1b[0m" },
+        .{ .raw = "\x1b[1;38;5;196mxai-AnsiSecret12345678 end", .masked = "\x1b[1;38;5;196m[redacted] end" },
+        .{ .raw = "aws \x1b[0mAKIA0123456789ABCDEF end", .masked = "aws \x1b[0m[redacted] end" },
+        .{ .raw = "cut \x1b[31mvck_AnsiCut1...\x1b[0m", .masked = "cut \x1b[31m[redacted]...\x1b[0m" },
+        // The same sequence spelled out in a JSON string, or as fx shows it.
+        .{ .raw = "{\"message\":\"\\u001b[31mvck_AnsiSecret12345678\\u001B[0m\"}", .masked = "{\"message\":\"\\u001b[31m[redacted]\\u001B[0m\"}" },
+        .{ .raw = "shown \\x1b[31mya29.AnsiSecret12345678", .masked = "shown \\x1b[31m[redacted]" },
+        .{ .raw = "{\"m\":\"\\u001b[31mxai-AnsiCut1...\"}", .masked = "{\"m\":\"\\u001b[31m[redacted]...\"}" },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqualStrings(case.masked, try maskSecretsCutShort(arena, case.raw));
+    }
+    // Text that only looks like the end of a sequence still joins the word.
+    for ([_][]const u8{ "plain [31mvck_AnsiSecret12345678", "esc \x1b31mvck_AnsiSecret12345678", "word\x1b[31\x1bmvck_AnsiSecret12345678", "spelled \\u01b[31mvck_AnsiSecret12345678" }) |text| {
         try std.testing.expectEqualStrings(text, try maskSecrets(arena, text));
     }
 }
