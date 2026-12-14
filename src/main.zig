@@ -2174,8 +2174,9 @@ const App = struct {
             self.composer_clipboard.running();
     }
 
-    /// Whether any agent's budgeted drain put events back for the loop's next
-    /// turn, which then polls without waiting. Takes every agent's flag.
+    /// Whether any agent's budgeted drain put events back, or a loop pass
+    /// left an agent's events, for the loop's next turn, which then polls
+    /// without waiting. Takes every agent's flag.
     fn takeDrainContinuationDue(self: *App) bool {
         var due = self.main_agent.worker.takeDrainContinuationDue();
         for (self.child_agents.items) |child| {
@@ -11130,9 +11131,15 @@ fn testQueuedEvents(agent: *agents.Agent) usize {
 /// Frees the events a test left in `agent`'s queue, which it pushed with the
 /// C allocator.
 fn freeTestQueuedEvents(agent: *agents.Agent) void {
+    freeTestQueuedEventsWith(std.heap.c_allocator, agent);
+}
+
+/// Frees the events a test left in `agent`'s queue, which it pushed with
+/// `alloc`.
+fn freeTestQueuedEventsWith(alloc: std.mem.Allocator, agent: *agents.Agent) void {
     var left = agent.worker.takeEvents();
-    for (left.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
-    left.deinit(std.heap.c_allocator);
+    for (left.items) |event| worker_runtime.freeWorkerEvent(alloc, event);
+    left.deinit(alloc);
 }
 
 test "the guaranteed hidden drain counts main while a subagent is on screen, and never the agent on screen" {
@@ -11210,6 +11217,30 @@ test "one loop pass shares its drain budget among every agent, and each hidden a
     // Outside a pass, a tick keeps its own budget and drains its queue.
     try App.tickAgentInContext({}, &app, &app.main_agent);
     try std.testing.expectEqual(@as(usize, 0), testQueuedEvents(&app.main_agent));
+}
+
+test "the loop polls at once after a pass leaves a hidden agent's events, though the agents that drained emptied their queues" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const first = try addTestChildAgent(&app, "first");
+    const second = try addTestChildAgent(&app, "second");
+    for ([_]*agents.Agent{ &app.main_agent, &first.agent, &second.agent }) |agent| try queueTestPhaseUpdates(agent, 1);
+    defer for ([_]*agents.Agent{ &app.main_agent, &first.agent, &second.agent }) |agent| freeTestQueuedEvents(agent);
+
+    // The agent on screen and the guaranteed hidden agent drain their one
+    // event each and put none back; the other hidden agent gets no drain.
+    try app.tickAgentsInOnePass(0);
+    try std.testing.expectEqual(@as(usize, 0), testQueuedEvents(&app.main_agent));
+    try std.testing.expectEqual(@as(usize, 1), testQueuedEvents(&first.agent) + testQueuedEvents(&second.agent));
+
+    try std.testing.expectEqual(@as(i32, 0), App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
+    // The request is read once: the next poll waits the active rate.
+    try std.testing.expectEqual(loop_timeout.active_ms, App.loopPollTimeoutMs(&app, loop_timeout.active_ms));
 }
 
 test "a hidden main agent's assistant tail lands in its own transcript while a child is on screen" {
@@ -22901,7 +22932,8 @@ test "wait card: the picker the subagent's own answer opened keeps the card back
     // "Switch to another model" queued the picker, and its event waits for
     // the main loop: the card is not lent in the pass before it opens, so it
     // never flashes under the picker.
-    try payer.agent.worker.pushEvent(std.heap.c_allocator, .open_model_picker);
+    try payer.agent.worker.pushEvent(alloc, .open_model_picker);
+    defer freeTestQueuedEventsWith(alloc, &payer.agent);
     App.AgentsAppRuntime.lendPrompt(&app);
     try std.testing.expect(app.wait_card_lender == null);
     try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());

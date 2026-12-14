@@ -1402,11 +1402,7 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             switch (allowance) {
                 .budget_ns => |budget_ns| try tickWithDrainBudget(app, agent, event_handlers, budget_ns),
-                .none => {
-                    // The loop must come back for the events at once.
-                    agent.worker.noteDrainDeferred();
-                    try tickWithDrain(app, agent, event_handlers, .none);
-                },
+                .none => try tickWithDrain(app, agent, event_handlers, .none),
             }
         }
 
@@ -1434,7 +1430,8 @@ pub fn Runtime(comptime App: type) type {
             if (!try authorizeInteractiveAdmission(app, agent)) return;
             switch (drain) {
                 .events => |budget_ns| try drainEvents(app, agent, event_handlers, budget_ns),
-                .none => {},
+                // The loop must come back for the events at once.
+                .none => agent.worker.noteDrainDeferred(),
             }
             syncState(app, agent, event_handlers.tool_lifecycle);
             try finishCancelNotice(app, agent);
@@ -3695,6 +3692,18 @@ test "a tick with no drain allowance keeps the events, asks for the next pass at
     try std.testing.expect(app.agent().approval_prompt.isActive());
     try tickNoop(&app);
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.pending().len);
+}
+
+test "a tick with no drain allowance asks for no next pass when the agent no longer admits work" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = .generating } });
+    app.agent().worker.admission_snapshot = .stopped;
+
+    try Runtime(FakeApp).tickWithinAllowance(&app, app.agent(), NoopBridge.handlers(&app), .none);
+
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.events.pending().len);
+    try std.testing.expect(!app.agent().worker.drain_continuation_due);
 }
 
 fn tickNoop(app: *FakeApp) !void {
