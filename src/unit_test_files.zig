@@ -482,8 +482,15 @@ test {
     _ = @import("core/sandbox/manage.zig");
     _ = @import("core/sandbox/markers.zig");
     _ = @import("core/sandbox/plain.zig");
+    _ = @import("core/sandbox/protocol_wire.zig");
+    _ = @import("core/sandbox/provider.zig");
+    _ = @import("core/sandbox/provider_new.zig");
+    _ = @import("core/sandbox/provider_resolve.zig");
+    _ = @import("core/sandbox/provider_serve.zig");
+    _ = @import("core/sandbox/provider_test.zig");
     _ = @import("core/sandbox/run.zig");
     _ = @import("core/sandbox/sandbox.zig");
+    _ = @import("core/sandbox/snapshot.zig");
     _ = @import("core/sandbox/state.zig");
     _ = @import("core/sandbox/sync.zig");
     _ = @import("core/sandbox/vercel.zig");

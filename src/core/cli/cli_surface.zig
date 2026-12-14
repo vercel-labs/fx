@@ -4492,12 +4492,27 @@ fn isSandboxHelpRequest(rest: []const [:0]const u8) bool {
             std.mem.eql(u8, sub, "list") or
             std.mem.eql(u8, sub, "ls") or
             std.mem.eql(u8, sub, "status") or
+            std.mem.eql(u8, sub, "setup") or
             std.mem.eql(u8, sub, "remove") or
             std.mem.eql(u8, sub, "rm") or
-            std.mem.eql(u8, sub, "shell"))
+            std.mem.eql(u8, sub, "shell") or
+            std.mem.eql(u8, sub, "snapshot") or
+            std.mem.eql(u8, sub, "provider"))
         {
             return true;
         }
+    }
+    if (rest.len == 3 and std.mem.eql(u8, rest[0], "snapshot") and
+        (std.mem.eql(u8, rest[1], "save") or std.mem.eql(u8, rest[1], "remove") or std.mem.eql(u8, rest[1], "rm")) and
+        (std.mem.eql(u8, rest[2], "--help") or std.mem.eql(u8, rest[2], "-h")))
+    {
+        return true;
+    }
+    if (rest.len == 3 and std.mem.eql(u8, rest[0], "provider") and
+        (std.mem.eql(u8, rest[1], "new") or std.mem.eql(u8, rest[1], "test") or std.mem.eql(u8, rest[1], "serve")) and
+        (std.mem.eql(u8, rest[2], "--help") or std.mem.eql(u8, rest[2], "-h")))
+    {
+        return true;
     }
     return false;
 }

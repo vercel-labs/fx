@@ -1272,8 +1272,8 @@ const AcpContext = struct {
         var tc: tool_runtime.Context = .{
             .observer = self.observer,
             .workspace_root = self.state.workspace_root,
-            .sandbox_policy = if (comptime !host_target.is_wasm) self.state.sandbox_policy else null,
-            .copy_consent_asker = if (comptime !host_target.is_wasm) acpCopyConsentAsker(self) else null,
+            .sandbox_policy = if (comptime !host_target.is_wasm) (if (self.state.cfg.allowsNativeTools()) self.state.sandbox_policy else null) else null,
+            .copy_consent_asker = if (comptime !host_target.is_wasm) (if (self.state.cfg.allowsNativeTools()) acpCopyConsentAsker(self) else null) else null,
             .access_scope = self.state.workspace_access.scope(self.state.workspace_root),
             .ignored_list_entries = self.state.cfg.ignored_list_entries,
             .max_list_entries = self.state.cfg.max_list_entries,
@@ -3025,7 +3025,7 @@ pub fn handlePromptWithInputId(
         .permission_rules = session.permission_rules,
         .subagent_available = state.subagent_host != null,
         .behind_toolbox = state.toolbox_behind.slice(),
-    }, .{ .runner = if (comptime host_target.is_wasm) false else state.sandbox_policy != null });
+    }, .{ .runner = if (comptime host_target.is_wasm) false else (state.cfg.allowsNativeTools() and state.sandbox_policy != null) });
     scope.tool_projection = &tool_projection;
 
     const owned_prompt = try alloc.dupe(
@@ -3445,7 +3445,7 @@ pub fn runSubagentChild(
             .subagent_available = true,
             .behind_toolbox = state.toolbox_behind.slice(),
         },
-        .{ .runner = if (comptime host_target.is_wasm) false else state.sandbox_policy != null },
+        .{ .runner = if (comptime host_target.is_wasm) false else (state.cfg.allowsNativeTools() and state.sandbox_policy != null) },
     ) catch return error.OutOfMemory;
     defer child_projection.deinit(alloc);
     var skill_catalog: skill_runtime.CatalogLease = if (!state.cfg.minimalKernel()) state.skills.acquireCatalog() else .{};
@@ -4761,8 +4761,6 @@ fn requestAcpPermission(
 }
 
 const copy_consent_timeout_ms: i64 = 15 * 60 * 1000;
-const copy_consent_schema_json =
-    "{\"type\":\"object\",\"properties\":{\"copy\":{\"type\":\"string\",\"title\":\"Copy this repository to a Vercel Sandbox?\",\"enum\":[\"Yes\",\"No\"]}},\"required\":[\"copy\"]}";
 
 fn acpCopyConsentAsker(self: *AcpContext) ?sandbox_policy.CopyConsent.Asker {
     if (comptime host_target.is_wasm) return null;
@@ -4789,9 +4787,9 @@ fn askAcpCopyConsent(raw_ctx: *anyopaque, question: sandbox_policy.CopyConsent.Q
     var raw_params: std.Io.Writer.Allocating = .init(arena);
     raw_params.writer.writeAll("{\"mode\":\"form\",\"message\":") catch return .unavailable;
     jsonrpc.writeJsonStr(message, &raw_params.writer) catch return .unavailable;
-    raw_params.writer.writeAll(",\"requestedSchema\":") catch return .unavailable;
-    raw_params.writer.writeAll(copy_consent_schema_json) catch return .unavailable;
-    raw_params.writer.writeByte('}') catch return .unavailable;
+    raw_params.writer.writeAll(",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"copy\":{\"type\":\"string\",\"title\":") catch return .unavailable;
+    jsonrpc.writeJsonStr(question.prompt, &raw_params.writer) catch return .unavailable;
+    raw_params.writer.writeAll(",\"enum\":[\"Yes\",\"No\"]}},\"required\":[\"copy\"]}}") catch return .unavailable;
 
     const parsed_request = mcp_elicitation.parseRequest(
         arena,

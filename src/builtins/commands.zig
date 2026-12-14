@@ -521,24 +521,42 @@ const top_level_specs_src = [_]TopLevelSpec{
     .{
         .kind = .sandbox,
         .token = "sandbox",
-        .usage = "sandbox [list|status|run|push|diff|pull|shell|remove] ...",
-        .summary = "Run commands in a Vercel Sandbox and manage sandboxes (experimental)",
+        .usage = "sandbox [list|status|run|push|diff|pull|shell|remove|snapshot|provider] ...",
+        .summary = "Run commands in a cloud sandbox through any sandbox provider (experimental)",
         .subcommands = &.{
             .{ .usage = "list [--all] [--json]", .description = "List this machine's sandboxes (alias: ls, or bare `fx sandbox`)" },
-            .{ .usage = "status [--json]", .description = "Show Vercel CLI, sign-in, linked team/project, copy config, and base snapshot" },
-            .{ .usage = "run [--force] [--no-copy] -- <command>", .description = "Copy this git worktree or plain folder (up to 200 MiB) to the sandbox and run a command there" },
+            .{ .usage = "status [--json]", .description = "Show provider, sign-in, team/project, copy config, and base snapshot" },
+            .{ .usage = "setup [--json] [--step <name>] [--choice <key>=<value>]...", .description = "List or apply non-interactive setup choices for the configured sandbox provider" },
+            .{ .usage = "run [--force] [--no-copy] [--no-snapshot] -- <command>", .description = "Copy this git worktree or plain folder (up to 200 MiB) to the sandbox and run a command there" },
             .{ .usage = "push [--force]", .description = "Copy this git worktree or plain folder (up to 200 MiB) to the sandbox without running a command" },
             .{ .usage = "diff", .description = "Print changes in the sandbox copy since the last copy as a git patch" },
             .{ .usage = "pull [--force] [--to <dir>] [<path>...]", .description = "Apply sandbox changes to this worktree (and copy bring_back paths), or copy named paths back" },
             .{ .usage = "shell", .description = "Open an interactive shell in this worktree's sandbox (opens even when the sandbox copy has changes)" },
             .{ .usage = "remove [<name>...] [--gone] [--all]", .description = "Remove this worktree's sandbox, named own sandboxes, gone/stopped ones, or all own ones (alias: rm)" },
+            .{
+                .usage = "snapshot <save|remove>",
+                .description = "Save this worktree's sandbox as the base snapshot, or remove the saved base snapshot",
+                .subcommands = &.{
+                    .{ .usage = "save [--root <dir>]", .description = "Save this worktree's sandbox as the base snapshot (replaces and removes any previous own base)" },
+                    .{ .usage = "remove", .description = "Remove the saved base snapshot from this profile and provider (alias: rm)" },
+                },
+            },
+            .{
+                .usage = "provider <new|test|serve> ...",
+                .description = "Create a new sandbox provider from the template, test one against the protocol, or run a built-in provider",
+                .subcommands = &.{
+                    .{ .usage = "new <name> [--force]", .description = "Write a shell-script provider template to ~/.fx/sandbox/providers/fx-sandbox-<name>" },
+                    .{ .usage = "test <program> [--json]", .description = "Run the fx sandbox protocol conformance suite against a provider program" },
+                    .{ .usage = "serve <name>", .description = "Run a built-in sandbox provider (such as vercel) over stdin/stdout JSON-RPC 2.0" },
+                },
+            },
         },
         .options = &sandbox_option_docs,
         .details = &.{
             "Sandbox execution is experimental. Enable it with: fx config set experimental.sandbox_execution true.",
-            "Every Vercel step runs through the Vercel Sandbox CLI with --cwd ~/.fx/sandbox/vercel.",
+            "Each sandbox operation runs through the configured sandbox provider (default: vercel).",
             "In a git worktree, a changed sandbox copy blocks the next run or push until you run fx sandbox pull or fx sandbox run --force.",
-            "In a plain folder, sandbox changes stay unless a Mac edit or delete conflicts with a file changed in the sandbox (use fx sandbox pull <path> or --force).",
+            "In a plain folder, sandbox changes stay unless an edit or delete on this machine conflicts with a file changed in the sandbox (use fx sandbox pull <path> or --force).",
             "fx finds its own sandboxes only by their host-keyed name prefix (fxs-<host>-) and never touches other prefixes or users.",
         },
     },
@@ -924,13 +942,16 @@ const top_level_resources_src = [_]TopLevelResource{
 const sandbox_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--force", .description = "Overwrite a changed sandbox copy" },
     .{ .flag = "--no-copy", .description = "Run on the sandbox as it is without copying files" },
+    .{ .flag = "--no-snapshot", .description = "Start a fresh sandbox from the default image instead of the saved base snapshot" },
     .{ .flag = "--root <dir>", .description = "Worktree root directory" },
     .{ .flag = "--cwd <dir>", .description = "Working directory inside the sandbox" },
     .{ .flag = "--env <name>", .description = "Forward an environment variable by name" },
     .{ .flag = "--to <dir>", .description = "Destination folder for pulled files" },
-    .{ .flag = "--all", .description = "Include all own-prefix sandboxes on Vercel" },
+    .{ .flag = "--all", .description = "Include all own-prefix sandboxes on the provider" },
     .{ .flag = "--gone", .description = "Remove own sandboxes whose owner or worktree is gone, or that stopped" },
     .{ .flag = "--json", .description = "Output machine-readable JSON" },
+    .{ .flag = "--step <name>", .description = "Setup step name to query with `fx sandbox setup`" },
+    .{ .flag = "--choice <key>=<value>", .description = "Setup choice pair for `fx sandbox setup` (repeatable)" },
 };
 
 const top_level_packed = command_specs.packCatalog(.{

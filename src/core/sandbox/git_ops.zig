@@ -997,7 +997,12 @@ pub fn validatePullPatchInWorktree(patch_bytes: []const u8, worktree_root: ?[]co
     var seen_diff_header = false;
     var deleting_file = false;
     var in_hunk = false;
+    var saw_regular_mode = false;
     var saw_non_regular_mode = false;
+    var diff_a_buf: [max_patch_path_bytes]u8 = undefined;
+    var diff_a_len: usize = 0;
+    var diff_b_buf: [max_patch_path_bytes]u8 = undefined;
+    var diff_b_len: usize = 0;
     var old_path_buf: [max_patch_path_bytes]u8 = undefined;
     var old_path_len: usize = 0;
     var new_path_buf: [max_patch_path_bytes]u8 = undefined;
@@ -1010,16 +1015,27 @@ pub fn validatePullPatchInWorktree(patch_bytes: []const u8, worktree_root: ?[]co
             if (seen_diff_header) {
                 if (validateFinishedPatchEntry(
                     worktree_root,
+                    diff_a_buf[0..diff_a_len],
+                    diff_b_buf[0..diff_b_len],
                     old_path_buf[0..old_path_len],
                     new_path_buf[0..new_path_len],
                     deleting_file,
+                    saw_regular_mode,
                     saw_non_regular_mode,
                 )) |reason| return reason;
+            }
+            const pair = parseDiffGitHeaderPaths(line["diff --git ".len..], &diff_a_buf, &diff_b_buf) orelse
+                return "patch has a malformed diff --git header";
+            if (!isSafeRelativePatchPath(pair.a) or !isSafeRelativePatchPath(pair.b)) {
+                return "patch diff header references an unsafe path outside the worktree or inside .git";
             }
             seen_diff_header = true;
             deleting_file = false;
             in_hunk = false;
+            saw_regular_mode = false;
             saw_non_regular_mode = false;
+            diff_a_len = pair.a.len;
+            diff_b_len = pair.b.len;
             old_path_len = 0;
             new_path_len = 0;
             continue;
@@ -1068,22 +1084,25 @@ pub fn validatePullPatchInWorktree(patch_bytes: []const u8, worktree_root: ?[]co
                 continue;
             }
             if (std.mem.startsWith(u8, line, "new file mode ")) {
-                if (!isAllowedRegularMode(line["new file mode ".len..])) saw_non_regular_mode = true;
+                const mode = line["new file mode ".len..];
+                if (isAllowedRegularMode(mode)) saw_regular_mode = true else saw_non_regular_mode = true;
                 continue;
             }
             if (std.mem.startsWith(u8, line, "new mode ")) {
-                if (!isAllowedRegularMode(line["new mode ".len..])) saw_non_regular_mode = true;
+                const mode = line["new mode ".len..];
+                if (isAllowedRegularMode(mode)) saw_regular_mode = true else saw_non_regular_mode = true;
                 continue;
             }
             if (std.mem.startsWith(u8, line, "old mode ")) {
-                if (!isAllowedRegularMode(line["old mode ".len..])) saw_non_regular_mode = true;
+                const mode = line["old mode ".len..];
+                if (!isAllowedRegularMode(mode)) saw_non_regular_mode = true;
                 continue;
             }
             if (std.mem.startsWith(u8, line, "index ")) {
                 if (std.mem.findScalarLast(u8, line, ' ')) |sp| {
                     const tail = line[sp + 1 ..];
-                    if (tail.len == 6 and std.ascii.isDigit(tail[0]) and !isAllowedRegularMode(tail)) {
-                        saw_non_regular_mode = true;
+                    if (tail.len == 6 and std.ascii.isDigit(tail[0])) {
+                        if (isAllowedRegularMode(tail)) saw_regular_mode = true else saw_non_regular_mode = true;
                     }
                 }
                 continue;
@@ -1097,9 +1116,12 @@ pub fn validatePullPatchInWorktree(patch_bytes: []const u8, worktree_root: ?[]co
     if (seen_diff_header) {
         if (validateFinishedPatchEntry(
             worktree_root,
+            diff_a_buf[0..diff_a_len],
+            diff_b_buf[0..diff_b_len],
             old_path_buf[0..old_path_len],
             new_path_buf[0..new_path_len],
             deleting_file,
+            saw_regular_mode,
             saw_non_regular_mode,
         )) |reason| return reason;
     }
@@ -1112,16 +1134,39 @@ fn isAllowedRegularMode(mode: []const u8) bool {
 
 fn validateFinishedPatchEntry(
     worktree_root: ?[]const u8,
+    diff_a: []const u8,
+    diff_b: []const u8,
     old_path: []const u8,
     new_path: []const u8,
     deleting_file: bool,
+    saw_regular_mode: bool,
     saw_non_regular_mode: bool,
 ) ?[]const u8 {
     const is_deletion = deleting_file and new_path.len == 0;
-    if (!is_deletion and saw_non_regular_mode) {
-        return "patch adds or modifies a symlink or non-regular entry, which pull refuses for worktree safety";
+    if (!is_deletion) {
+        if (saw_non_regular_mode) {
+            return "patch adds or modifies a symlink or non-regular entry, which pull refuses for worktree safety";
+        }
+        // Reject mode-free patches outright (`vercel-labs/fx/222`): every real
+        // `git diff --binary --full-index --no-renames` modification or creation
+        // carries an explicit regular file mode (100644 or 100755).
+        if (!saw_regular_mode) {
+            return "patch omits file mode metadata, which pull refuses for worktree safety";
+        }
+        if (old_path.len > 0 and !std.mem.eql(u8, old_path, diff_a)) {
+            return "patch source path disagrees with diff --git header";
+        }
+        if (new_path.len > 0 and !std.mem.eql(u8, new_path, diff_b)) {
+            return "patch target path disagrees with diff --git header";
+        }
     }
     if (worktree_root) |root| {
+        if (diff_a.len > 0) {
+            if (checkHostPathForSymlinks(root, diff_a, is_deletion)) |reason| return reason;
+        }
+        if (diff_b.len > 0) {
+            if (checkHostPathForSymlinks(root, diff_b, is_deletion)) |reason| return reason;
+        }
         if (old_path.len > 0) {
             if (checkHostPathForSymlinks(root, old_path, is_deletion)) |reason| return reason;
         }
@@ -1130,6 +1175,48 @@ fn validateFinishedPatchEntry(
         }
     }
     return null;
+}
+
+/// Parses the `<a_path> <b_path>` pair after `diff --git ` (`vercel-labs/fx/222`),
+/// supporting both plain and C-quoted tokens.
+fn parseDiffGitHeaderPaths(
+    rest: []const u8,
+    a_buf: *[max_patch_path_bytes]u8,
+    b_buf: *[max_patch_path_bytes]u8,
+) ?struct { a: []const u8, b: []const u8 } {
+    if (rest.len < 5) return null;
+    if (rest[0] == '"') {
+        // Find closing quote for token A (honoring `\"` and `\\` escapes).
+        var i: usize = 1;
+        while (i < rest.len) {
+            if (rest[i] == '\\') {
+                i += 2;
+                continue;
+            }
+            if (rest[i] == '"') break;
+            i += 1;
+        }
+        if (i >= rest.len or i + 2 >= rest.len or rest[i + 1] != ' ') return null;
+        const a_tok = rest[0 .. i + 1];
+        const b_tok = rest[i + 2 ..];
+        const a = decodeGitDiffPath(a_tok, "a/", a_buf) orelse return null;
+        const b = decodeGitDiffPath(b_tok, "b/", b_buf) orelse return null;
+        return .{ .a = a, .b = b };
+    }
+    // Unquoted: split at `" b/"` (or `" \"b/"`) where token A starts with `"a/"`.
+    if (!std.mem.startsWith(u8, rest, "a/")) return null;
+    if (std.mem.find(u8, rest, " \"b/")) |sp| {
+        const a = decodeGitDiffPath(rest[0..sp], "a/", a_buf) orelse return null;
+        const b = decodeGitDiffPath(rest[sp + 1 ..], "b/", b_buf) orelse return null;
+        return .{ .a = a, .b = b };
+    }
+    // For identical non-rename paths `a/<p> b/<p>`, the midpoint separates them cleanly.
+    const sp = std.mem.find(u8, rest, " b/") orelse return null;
+    const a_cand = rest[0..sp];
+    const b_cand = rest[sp + 1 ..];
+    const a = decodeGitDiffPath(a_cand, "a/", a_buf) orelse return null;
+    const b = decodeGitDiffPath(b_cand, "b/", b_buf) orelse return null;
+    return .{ .a = a, .b = b };
 }
 
 /// Checks every path component of `rel` inside `worktree_root` without following
@@ -1241,8 +1328,8 @@ fn decodeGitDiffPath(raw: []const u8, prefix: []const u8, out_buf: *[max_patch_p
             decoded_len += 1;
         }
     } else {
-        // Git appends a trailing tab when an unquoted path contains spaces.
-        const trimmed = std.mem.trimEnd(u8, raw, "\t");
+        // Git strips any trailing `\t` (and optional timestamp after `\t`) on unquoted diff paths.
+        const trimmed = if (std.mem.findScalar(u8, raw, '\t')) |tab| raw[0..tab] else raw;
         if (trimmed.len > out_buf.len) return null;
         @memcpy(out_buf[0..trimmed.len], trimmed);
         decoded_len = trimmed.len;
@@ -1438,6 +1525,7 @@ test "applyPatchHardened refuses conflicting patch without modifying worktree an
     // 1. Conflicting patch -> must fail check and leave a.txt untouched.
     const bad_patch =
         "diff --git a/a.txt b/a.txt\n" ++
+        "index 1111111..2222222 100644\n" ++
         "--- a/a.txt\n" ++
         "+++ b/a.txt\n" ++
         "@@ -1,2 +1,2 @@\n" ++
@@ -1451,6 +1539,7 @@ test "applyPatchHardened refuses conflicting patch without modifying worktree an
     // 2. Clean patch -> must apply and still never trigger evil filter/fsmonitor.
     const good_patch =
         "diff --git a/a.txt b/a.txt\n" ++
+        "index 1111111..2222222 100644\n" ++
         "--- a/a.txt\n" ++
         "+++ b/a.txt\n" ++
         "@@ -1,2 +1,2 @@\n" ++

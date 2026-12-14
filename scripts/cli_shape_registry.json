@@ -5,6 +5,10 @@
       "job": "integration",
       "stability": "experimental"
     },
+    "FX_API_KEY": {
+      "job": "credentials",
+      "stability": "stable"
+    },
     "FX_AUTH_MODE": {
       "job": "internal",
       "stability": "internal"

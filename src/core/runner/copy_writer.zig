@@ -58,6 +58,182 @@ pub fn appendCopyFolder(
     return appendWithLockLimit(alloc, paths, folder, cancel_flag, lock_wait_ms);
 }
 
+/// Outcome of atomically updating or clearing `"snapshot"` in `~/.fx/sandbox/config.json`.
+/// Returned slices (including any previous `BaseSnapshot` fields) live in `arena`.
+pub const SnapshotSwapResult = union(enum) {
+    ok: ?config.BaseSnapshot,
+    refused: []const u8,
+    lock_busy,
+    cancelled,
+    io_failed: []const u8,
+};
+
+/// Atomically writes `snapshot` into `"snapshot"` in `<fx_home>/sandbox/config.json`
+/// under `config.lock`, preserving every other key and refusing symlinks (R3.4, R3.6).
+/// Returns the previous `"snapshot"` (if any) in `arena`.
+pub fn setSnapshot(
+    arena: Allocator,
+    paths: Paths,
+    snapshot: config.BaseSnapshot,
+    cancel_flag: *const std.atomic.Value(bool),
+) SnapshotSwapResult {
+    return updateSnapshotLocked(arena, paths, snapshot, cancel_flag, lock_wait_ms);
+}
+
+/// Atomically removes `"snapshot"` from `<fx_home>/sandbox/config.json` under
+/// `config.lock`, preserving every other key and refusing symlinks (R3.4, R3.6).
+/// Returns the previous `"snapshot"` (if any) in `arena`.
+pub fn clearSnapshot(
+    arena: Allocator,
+    paths: Paths,
+    cancel_flag: *const std.atomic.Value(bool),
+) SnapshotSwapResult {
+    return updateSnapshotLocked(arena, paths, null, cancel_flag, lock_wait_ms);
+}
+
+fn updateSnapshotLocked(
+    arena: Allocator,
+    paths: Paths,
+    next_snapshot: ?config.BaseSnapshot,
+    cancel_flag: *const std.atomic.Value(bool),
+    lock_limit_ms: u64,
+) SnapshotSwapResult {
+    const zio = io_mod.getIo();
+    var home_dir = io_mod.openDirAbsoluteNoFollow(paths.fx_home, .{ .iterate = true }) catch |err| {
+        return .{ .io_failed = arena.print("could not open {s}: {s}", .{ paths.fx_home, @errorName(err) }) catch "io error" };
+    };
+    defer home_dir.close(zio);
+
+    var sandbox = io_mod.openOrCreateVerifiedPrivateDirFromDir(home_dir, sandbox_name) catch |err| {
+        return switch (err) {
+            error.NotDir, error.SymLinkLoop, error.DurablePathUnsafe => .{
+                .refused = arena.print(symlink_text, .{sandbox_name}) catch "symlink refused",
+            },
+            else => .{
+                .io_failed = arena.print("could not open {s}/{s}: {s}", .{ paths.fx_home, sandbox_name, @errorName(err) }) catch "io error",
+            },
+        };
+    };
+    defer sandbox.close();
+
+    var lock = io_mod.acquireTimedAdvisoryLockCancellable(&sandbox, lock_name, lock_limit_ms, cancel_flag) catch |err| return switch (err) {
+        error.LockBusy => .lock_busy,
+        error.Cancelled => .cancelled,
+        error.PrivateStatePermissionsUnsupported => .{
+            .refused = arena.print(
+                "{s}/{s}/{s} has unsafe permissions; remove it or set mode 0600, then try again.",
+                .{ paths.fx_home, sandbox_name, lock_name },
+            ) catch "unsafe permissions",
+        },
+        else => .{ .io_failed = arena.print("could not lock {s}: {s}", .{ lock_name, @errorName(err) }) catch "lock error" },
+    };
+    defer lock.release();
+
+    const config_path = std.Io.Dir.path.join(arena, &.{ paths.fx_home, sandbox_name, config_name }) catch {
+        return .{ .io_failed = "out of memory" };
+    };
+    if (isSymbolicLink(&sandbox)) {
+        return .{ .refused = arena.print(symlink_text, .{config_path}) catch "symlink refused" };
+    }
+
+    const text = readConfigText(arena, &sandbox) catch |err| return switch (err) {
+        error.SymLinkLoop, error.IsDir, error.DurablePathUnsafe => .{
+            .refused = arena.print(symlink_text, .{config_path}) catch "symlink refused",
+        },
+        else => .{
+            .io_failed = arena.print("could not read {s}: {s}", .{ config_path, @errorName(err) }) catch "read error",
+        },
+    };
+
+    var previous: ?config.BaseSnapshot = null;
+    if (text) |bytes| {
+        var diagnostic: config.Diagnostic = .{};
+        const current = config.parse(arena, bytes, paths.home, &diagnostic) catch |err| return switch (err) {
+            error.OutOfMemory => .{ .io_failed = "out of memory" },
+            error.InvalidSandboxConfig => .{
+                .refused = arena.print("{s}: {s}", .{ config_path, diagnostic.message }) catch "invalid config",
+            },
+        };
+        previous = current.snapshot;
+        if (next_snapshot == null and previous == null) return .{ .ok = null };
+    } else if (next_snapshot == null) {
+        return .{ .ok = null };
+    }
+
+    const bytes = configWithSnapshot(arena, text, next_snapshot) catch |err| return switch (err) {
+        error.OutOfMemory => .{ .io_failed = "out of memory" },
+        error.InvalidSandboxConfig => .{
+            .refused = arena.print("{s}: could not update snapshot", .{config_path}) catch "invalid config",
+        },
+    };
+
+    var check: config.Diagnostic = .{};
+    _ = config.parse(arena, bytes, paths.home, &check) catch |err| return switch (err) {
+        error.OutOfMemory => .{ .io_failed = "out of memory" },
+        error.InvalidSandboxConfig => .{
+            .refused = arena.print("{s}: {s}", .{ config_path, check.message }) catch "invalid config",
+        },
+    };
+
+    if (isSymbolicLink(&sandbox)) {
+        return .{ .refused = arena.print(symlink_text, .{config_path}) catch "symlink refused" };
+    }
+
+    io_mod.durableReplaceVerified(arena, &sandbox, config_name, bytes) catch |err| {
+        return .{ .io_failed = arena.print("could not write {s}: {s}", .{ config_path, @errorName(err) }) catch "write error" };
+    };
+    removeStaleTemps(&sandbox, temp_prefix, @divFloor(io_mod.milliTimestamp(), 1000));
+    debug_trace.logf("sandbox", "event=snapshot_config_updated action={s}", .{if (next_snapshot != null) "set" else "clear"});
+    return .{ .ok = previous };
+}
+
+fn configWithSnapshot(
+    arena: Allocator,
+    text: ?[]const u8,
+    next_snapshot: ?config.BaseSnapshot,
+) error{ OutOfMemory, InvalidSandboxConfig }![]const u8 {
+    var root: std.json.Value = .{ .object = .empty };
+    if (text) |bytes| {
+        root = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidSandboxConfig,
+        };
+    }
+    if (root != .object) return error.InvalidSandboxConfig;
+
+    if (next_snapshot) |snap| {
+        var sobj: std.json.ObjectMap = .empty;
+        try sobj.put(arena, "id", .{ .string = snap.id });
+        try sobj.put(arena, "host_id", .{ .string = snap.host_id });
+        try sobj.put(arena, "provider", .{ .string = snap.provider });
+        try sobj.put(arena, "destination", .{ .string = snap.destination });
+        if (snap.org_id) |o| try sobj.put(arena, "org_id", .{ .string = o });
+        if (snap.project_id) |p| try sobj.put(arena, "project_id", .{ .string = p });
+        if (snap.created_ms) |c| try sobj.put(arena, "created_ms", .{ .integer = c });
+        if (snap.size_bytes) |sz| {
+            if (sz <= std.math.maxInt(i64)) {
+                try sobj.put(arena, "size_bytes", .{ .integer = @intCast(sz) });
+            }
+        }
+        if (snap.pending_remove.len > 0) {
+            var pend: std.json.Array = .init(arena);
+            try pend.ensureTotalCapacity(snap.pending_remove.len);
+            for (snap.pending_remove) |pid| {
+                try pend.append(.{ .string = pid });
+            }
+            try sobj.put(arena, "pending_remove", .{ .array = pend });
+        }
+        try root.object.put(arena, "snapshot", .{ .object = sobj });
+    } else {
+        _ = root.object.orderedRemove("snapshot");
+    }
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    std.json.Stringify.value(root, .{ .whitespace = .indent_2 }, &out.writer) catch return error.OutOfMemory;
+    out.writer.writeByte('\n') catch return error.OutOfMemory;
+    return out.written();
+}
+
 const symlink_text = "{s} is a symbolic link; fx does not write through links. Replace it with a regular file, or add the folder to \"copy\" by hand.";
 
 fn appendWithLockLimit(
@@ -489,4 +665,79 @@ test "copy_writer reports plain message for unsafe config.lock permissions" {
         },
         else => return error.TestExpectedRefused,
     }
+}
+
+test "copy_writer setSnapshot and clearSnapshot preserve other keys and return previous snapshot" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fx_home = try makeFxHome(testing.allocator, tmp.dir);
+    defer testing.allocator.free(fx_home);
+
+    try tmp.dir.createDirPath(testing.io, "fxhome/sandbox");
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "fxhome/sandbox/config.json",
+        .data = "{\"provider\":\"vercel\",\"copy\":[\"/Users/example/code\"],\"vcpus\":4}\n",
+    });
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var cancel = std.atomic.Value(bool).init(false);
+    const snap1: config.BaseSnapshot = .{
+        .id = "snap_one111",
+        .host_id = "0123456789abcdef",
+        .provider = "vercel",
+        .destination = "team_1/prj_1",
+        .org_id = "team_1",
+        .project_id = "prj_1",
+        .created_ms = 1000,
+        .size_bytes = 1024,
+    };
+    const r1 = setSnapshot(arena, .{ .fx_home = fx_home, .home = "/Users/example" }, snap1, &cancel);
+    switch (r1) {
+        .ok => |prev| try testing.expect(prev == null),
+        else => return error.TestUnexpectedResult,
+    }
+
+    const snap2: config.BaseSnapshot = .{
+        .id = "snap_two222",
+        .host_id = "0123456789abcdef",
+        .provider = "vercel",
+        .destination = "team_1/prj_1",
+        .org_id = "team_1",
+        .project_id = "prj_1",
+        .created_ms = 2000,
+    };
+    const r2 = setSnapshot(arena, .{ .fx_home = fx_home, .home = "/Users/example" }, snap2, &cancel);
+    switch (r2) {
+        .ok => |prev| {
+            const p = prev orelse return error.TestUnexpectedResult;
+            try testing.expectEqualStrings("snap_one111", p.id);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    const text_after_set = try readConfig(testing.allocator, tmp.dir);
+    defer testing.allocator.free(text_after_set);
+    var diag: config.Diagnostic = .{};
+    const parsed_set = try config.parse(arena, text_after_set, "/Users/example", &diag);
+    try testing.expectEqual(@as(?u8, 4), parsed_set.vcpus);
+    try testing.expectEqual(@as(usize, 1), parsed_set.copy.folders.len);
+    try testing.expectEqualStrings("snap_two222", parsed_set.snapshot.?.id);
+
+    const r3 = clearSnapshot(arena, .{ .fx_home = fx_home, .home = "/Users/example" }, &cancel);
+    switch (r3) {
+        .ok => |prev| {
+            const p = prev orelse return error.TestUnexpectedResult;
+            try testing.expectEqualStrings("snap_two222", p.id);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    const text_after_clear = try readConfig(testing.allocator, tmp.dir);
+    defer testing.allocator.free(text_after_clear);
+    const parsed_clear = try config.parse(arena, text_after_clear, "/Users/example", &diag);
+    try testing.expect(parsed_clear.snapshot == null);
+    try testing.expectEqual(@as(?u8, 4), parsed_clear.vcpus);
 }

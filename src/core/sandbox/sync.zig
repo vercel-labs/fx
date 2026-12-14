@@ -11,12 +11,13 @@ const copy_consent = @import("../runner/copy_consent.zig");
 const sandbox_policy = @import("../runner/policy.zig");
 const archive = @import("archive.zig");
 const git_ops = @import("git_ops.zig");
-const link = @import("link.zig");
 const markers = @import("markers.zig");
 const plain = @import("plain.zig");
+const wire = @import("protocol_wire.zig");
+const provider = @import("provider.zig");
+const client_mod = @import("provider_client.zig");
 const state = @import("state.zig");
 const sweep = @import("sweep.zig");
-const vercel = @import("vercel.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -26,7 +27,7 @@ pub const IoCallbacks = struct {
     write_stderr: *const fn (?*anyopaque, []const u8) anyerror!void,
 };
 
-pub const SandboxFlag = enum { force, no_copy, root, cwd, env, to, all, gone, json };
+pub const SandboxFlag = enum { force, no_copy, no_snapshot, root, cwd, env, to, all, gone, json, step, choice };
 pub const sandbox_flag_ids = cli_flags.idTable(SandboxFlag, builtin_commands.sandbox_options);
 
 pub fn writeErr(cb: IoCallbacks, text: []const u8) void {
@@ -266,66 +267,182 @@ pub fn reportGitInspectFailure(
     }
 }
 
+pub const OpenProviderOutcome = union(enum) {
+    ok: *provider.Session,
+    exit: u8,
+};
+
+/// Opens the configured provider session and prints a user-facing diagnostic
+/// with the right exit code (255 on protocol violation/crash, 125 on missing/refused).
+pub fn openProviderOrReport(
+    alloc: Allocator,
+    arena: Allocator,
+    provider_spec: []const u8,
+    fx_home: []const u8,
+    home: []const u8,
+    extra_forbidden_root: ?[]const u8,
+    cb: IoCallbacks,
+) Allocator.Error!OpenProviderOutcome {
+    const res = try provider.Session.open(alloc, arena, provider_spec, fx_home, home, extra_forbidden_root);
+    return switch (res) {
+        .ok => |s| .{ .ok = s },
+        .not_found => |m| blk: {
+            writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(m)});
+            break :blk .{ .exit = 125 };
+        },
+        .refused => |m| blk: {
+            writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(m)});
+            break :blk .{ .exit = 125 };
+        },
+        .invalid => |m| blk: {
+            writeErrFmt(arena, cb, "fx: invalid sandbox provider: {f}\n", .{text_utils.terminalSafe(m)});
+            break :blk .{ .exit = 125 };
+        },
+        .protocol_failed => |m| blk: {
+            writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(m)});
+            break :blk .{ .exit = 255 };
+        },
+    };
+}
+
+pub const ReadyOutcome = union(enum) {
+    ok: wire.AuthStatusResult,
+    exit: u8,
+};
+
+/// Checks `auth/status` on `session` before any copy or sandbox call.
+/// Returns `.ok` with the provider's auth status when ready, or `.exit`
+/// (`125` unready, `255` protocol/crash).
+pub fn ensureProviderReady(
+    arena: Allocator,
+    session: *provider.Session,
+    cb: IoCallbacks,
+) Allocator.Error!ReadyOutcome {
+    switch (try session.authStatus(arena, false)) {
+        .ok => |st| {
+            if (st.ready) return .{ .ok = st };
+            const msg = if (!st.signed_in)
+                (st.login_hint orelse try arena.print("fx: sign in to sandbox provider '{s}' first.", .{session.name()}))
+            else if (session.hasFeature(.setup))
+                try arena.print(
+                    "fx: sandbox provider '{s}' is not set up yet, so the command did not run.\nfx: run `fx sandbox setup` to list choices, then `fx sandbox setup --choice <key>=<value>` to link it.",
+                    .{session.name()},
+                )
+            else
+                (st.setup_hint orelse st.login_hint orelse try arena.print(
+                    "fx: sandbox provider '{s}' is not signed in or configured.",
+                    .{session.name()},
+                ));
+            writeErr(cb, msg);
+            if (msg.len == 0 or msg[msg.len - 1] != '\n') writeErr(cb, "\n");
+            return .{ .exit = 125 };
+        },
+        .err => |ce| {
+            const msg = try ce.formatForUser(arena, session.name());
+            writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(msg)});
+            return .{ .exit = if (ce.isProtocolOrCrash()) 255 else 125 };
+        },
+    }
+}
+
+/// Resolves the saved base snapshot ID to pass to `sandbox/create`, enforcing
+/// host, provider, and destination/org/project ownership (`tests/tla/sandbox/SandboxBase.tla`
+/// NoForeignSnapshotCreate). Emits a diagnostic notice if a saved snapshot
+/// belongs to another host, provider, or project.
+pub fn resolveOwnedCreateSnapshot(
+    arena: Allocator,
+    policy: *const sandbox_policy.Policy,
+    no_snapshot: bool,
+    host_id: []const u8,
+    auth: wire.AuthStatusResult,
+    cb: IoCallbacks,
+) ?[]const u8 {
+    if (no_snapshot) return null;
+    const snap = policy.snapshot() orelse return null;
+    if (snap.belongsTo(host_id, policy.provider(), auth.destination, auth.org_id, auth.project_id)) {
+        return snap.id;
+    }
+    writeErrFmt(
+        arena,
+        cb,
+        "fx: saved base snapshot {f} belongs to another host, provider, or project; starting from default image.\n",
+        .{text_utils.terminalSafe(snap.id)},
+    );
+    return null;
+}
+
+pub const PrepareOutcome = enum {
+    ok,
+    failed,
+    protocol_failed,
+};
+
 pub fn prepareFreshBox(
     alloc: Allocator,
     arena: Allocator,
+    session: *provider.Session,
     fx_home: []const u8,
     own_prefix: []const u8,
     state_dir: *io_mod.VerifiedDir,
-    vercel_dir: []const u8,
     box_name: []const u8,
     owner: []const u8,
     real_root: []const u8,
+    snapshot_id: ?[]const u8,
     vcpus: ?u8,
     helper_script: []const u8,
     helper_sha: []const u8,
     remote_helper_path: []const u8,
     cb: IoCallbacks,
-) !bool {
+) !PrepareOutcome {
     // Run throttled pre-create cleanup sweep (at most every 10 minutes; never blocks create).
-    sweep.maybeSweepBeforeCreate(alloc, arena, fx_home, vercel_dir, own_prefix, box_name);
+    sweep.maybeSweepBeforeCreate(alloc, arena, session, fx_home, own_prefix, box_name);
 
-    const create_argv = try vercel.createArgv(arena, vercel_dir, box_name, vcpus);
-    const create_res = vercel.runCaptured(alloc, create_argv, vercel.create_timeout_ms) catch |err| {
-        if (err == error.FileNotFound) {
-            writeErr(
-                cb,
-                "fx: the Vercel CLI (vercel) is not on PATH, so the command did not run. Install it, then sign in with vercel login.\n",
-            );
-        } else {
-            writeErrFmt(arena, cb, "fx: sandbox create failed, so the command did not run: {s}\n", .{@errorName(err)});
-        }
-        return false;
-    };
-    defer alloc.free(create_res.stdout);
-    defer alloc.free(create_res.stderr);
-
-    const exited_ok = switch (create_res.term) {
-        .exited => |code| code == 0,
-        else => false,
-    };
-    if (!exited_ok) {
-        const err_kind = markers.classifyCliError(create_res.stderr);
-        if (err_kind != .already_exists) {
-            const detail = firstNonEmptyLine(create_res.stderr);
-            writeErrFmt(
-                arena,
-                cb,
-                "fx: sandbox create failed, so the command did not run: {f}\n",
-                .{text_utils.terminalSafe(detail)},
-            );
-            if (err_kind == .unauthorized) {
-                writeErr(
-                    cb,
-                    "fx: sign in with vercel login, or link a team that you can use with vercel link --cwd ~/.fx/sandbox/vercel.\n",
-                );
+    const create_res = try session.create(arena, box_name, snapshot_id, 30, vcpus);
+    switch (create_res) {
+        .ok => {},
+        .err => |ce| {
+            if (ce.isProtocolOrCrash()) {
+                const msg = try ce.formatForUser(arena, session.name());
+                writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(msg)});
+                return .protocol_failed;
             }
-            return false;
-        }
+            if (ce == .rpc and ce.rpc.code == wire.ErrorCode.already_exists) {
+                // Sandbox already exists on the provider; proceed to upload helper & record state.
+            } else if (ce == .rpc and ce.rpc.code == wire.ErrorCode.snapshot_not_found) {
+                // Stop before any file copy (`tests/tla/sandbox/SandboxBase.tla` GoneBaseStopsBeforeCopy).
+                const missing_id = snapshot_id orelse ce.rpc.message;
+                writeErrFmt(
+                    arena,
+                    cb,
+                    "fx: your base {f} is gone. Ask the agent to make a new one.\n",
+                    .{text_utils.terminalSafe(missing_id)},
+                );
+                return .failed;
+            } else {
+                const detail = try ce.formatForUser(arena, session.name());
+                writeErrFmt(
+                    arena,
+                    cb,
+                    "fx: sandbox create failed, so the command did not run: {f}\n",
+                    .{text_utils.terminalSafe(detail)},
+                );
+                if (ce == .rpc and ce.rpc.code == wire.ErrorCode.unauthorized) {
+                    writeErrFmt(
+                        arena,
+                        cb,
+                        "fx: sign in to {f}, or configure its team and project.\n",
+                        .{text_utils.terminalSafe(session.name())},
+                    );
+                }
+                return .failed;
+            }
+        },
     }
 
-    if (!try uploadHelper(alloc, arena, vercel_dir, box_name, helper_script, remote_helper_path, cb)) {
-        return false;
+    switch (try uploadHelper(arena, session, box_name, helper_script, remote_helper_path, cb)) {
+        .ok => {},
+        .failed => return .failed,
+        .protocol_failed => return .protocol_failed,
     }
 
     const now_ms = io_mod.milliTimestamp();
@@ -341,38 +458,38 @@ pub fn prepareFreshBox(
     });
     state.forgetCopiedRecord(state_dir);
     plain.forgetSentRecord(state_dir);
-    return true;
+    return .ok;
 }
 
 pub fn recreateFreshBox(
     alloc: Allocator,
     arena: Allocator,
+    session: *provider.Session,
     fx_home: []const u8,
     own_prefix: []const u8,
     state_dir: *io_mod.VerifiedDir,
-    vercel_dir: []const u8,
     box_name: []const u8,
     owner: []const u8,
     real_root: []const u8,
+    snapshot_id: ?[]const u8,
     vcpus: ?u8,
     helper_script: []const u8,
     helper_sha: []const u8,
     remote_helper_path: []const u8,
     cb: IoCallbacks,
-) !bool {
-    removeSandboxBestEffort(alloc, arena, vercel_dir, box_name);
-    return prepareFreshBox(alloc, arena, fx_home, own_prefix, state_dir, vercel_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb);
+) !PrepareOutcome {
+    removeSandboxBestEffort(arena, session, box_name);
+    return prepareFreshBox(alloc, arena, session, fx_home, own_prefix, state_dir, box_name, owner, real_root, snapshot_id, vcpus, helper_script, helper_sha, remote_helper_path, cb);
 }
 
 pub fn uploadHelper(
-    alloc: Allocator,
     arena: Allocator,
-    vercel_dir: []const u8,
+    session: *provider.Session,
     box_name: []const u8,
     helper_script: []const u8,
     remote_helper_path: []const u8,
     cb: IoCallbacks,
-) !bool {
+) !PrepareOutcome {
     const zio = io_mod.getIo();
     const nonce = state.generateNonce();
     const tmp_base = io_mod.getenv("TMPDIR") orelse "/tmp";
@@ -384,40 +501,34 @@ pub fn uploadHelper(
             .permissions = .fromMode(0o600),
         }) catch |err| {
             writeErrFmt(arena, cb, "fx: could not stage sandbox helper: {s}\n", .{@errorName(err)});
-            return false;
+            return .failed;
         };
         defer file.close(zio);
         file.writeStreamingAll(zio, helper_script) catch |err| {
             writeErrFmt(arena, cb, "fx: could not write sandbox helper: {s}\n", .{@errorName(err)});
-            return false;
+            return .failed;
         };
     }
     // Best-effort removal of the staged local helper temp file after upload.
     defer std.Io.Dir.deleteFileAbsolute(zio, tmp_path) catch {};
 
-    const copy_argv = try vercel.copyArgv(arena, vercel_dir, tmp_path, box_name, remote_helper_path);
-    const copy_res = vercel.runCaptured(alloc, copy_argv, vercel.copy_timeout_ms) catch |err| {
-        writeErrFmt(arena, cb, "fx: sandbox helper upload failed, so the command did not run: {s}\n", .{@errorName(err)});
-        return false;
-    };
-    defer alloc.free(copy_res.stdout);
-    defer alloc.free(copy_res.stderr);
-
-    const ok = switch (copy_res.term) {
-        .exited => |code| code == 0,
-        else => false,
-    };
-    if (!ok) {
-        const detail = firstNonEmptyLine(copy_res.stderr);
-        writeErrFmt(
-            arena,
-            cb,
-            "fx: sandbox helper upload failed, so the command did not run: {f}\n",
-            .{text_utils.terminalSafe(detail)},
-        );
-        return false;
+    switch (try session.upload(arena, box_name, tmp_path, remote_helper_path)) {
+        .ok => return .ok,
+        .err => |ce| {
+            const detail = try ce.formatForUser(arena, session.name());
+            if (ce.isProtocolOrCrash()) {
+                writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(detail)});
+                return .protocol_failed;
+            }
+            writeErrFmt(
+                arena,
+                cb,
+                "fx: sandbox helper upload failed, so the command did not run: {f}\n",
+                .{text_utils.terminalSafe(detail)},
+            );
+            return .failed;
+        },
     }
-    return true;
 }
 
 pub const ExtendStatus = enum {
@@ -426,29 +537,27 @@ pub const ExtendStatus = enum {
     failed,
 };
 
-pub fn extendSandboxStatus(alloc: Allocator, arena: Allocator, vercel_dir: []const u8, box_name: []const u8) ExtendStatus {
-    const argv = vercel.extendArgv(arena, vercel_dir, box_name) catch return .failed;
-    const res = vercel.runCaptured(alloc, argv, vercel.extend_timeout_ms) catch return .failed;
-    defer alloc.free(res.stdout);
-    defer alloc.free(res.stderr);
-    const ok = switch (res.term) {
-        .exited => |code| code == 0,
-        else => false,
+pub fn extendSandboxStatus(arena: Allocator, session: *provider.Session, box_name: []const u8) ExtendStatus {
+    const res = session.extend(arena, box_name, 30) catch return .failed;
+    return switch (res) {
+        .ok => .ok,
+        .err => |ce| switch (ce) {
+            .rpc => |r| if (r.code == wire.ErrorCode.sandbox_not_found or r.code == wire.ErrorCode.sandbox_stopped)
+                .not_found_or_stopped
+            else
+                .failed,
+            else => .failed,
+        },
     };
-    if (ok) return .ok;
-    if (markers.classifyCliError(res.stderr) == .not_found_or_stopped) return .not_found_or_stopped;
-    return .failed;
 }
 
-pub fn extendSandboxBestEffort(alloc: Allocator, arena: Allocator, vercel_dir: []const u8, box_name: []const u8) void {
-    _ = extendSandboxStatus(alloc, arena, vercel_dir, box_name);
+pub fn extendSandboxBestEffort(arena: Allocator, session: *provider.Session, box_name: []const u8) void {
+    _ = extendSandboxStatus(arena, session, box_name);
 }
 
-pub fn removeSandboxBestEffort(alloc: Allocator, arena: Allocator, vercel_dir: []const u8, box_name: []const u8) void {
-    const argv = vercel.removeArgv(arena, vercel_dir, box_name) catch return;
-    const res = vercel.runCaptured(alloc, argv, vercel.remove_timeout_ms) catch return;
-    alloc.free(res.stdout);
-    alloc.free(res.stderr);
+pub fn removeSandboxBestEffort(arena: Allocator, session: *provider.Session, box_name: []const u8) void {
+    // Best-effort removal before recreate; a subsequent create handles any leftover error.
+    _ = session.remove(arena, &.{box_name}, true, client_mod.remove_timeout_ms) catch {};
 }
 
 pub const CopyOutcome = union(enum) {
@@ -457,6 +566,7 @@ pub const CopyOutcome = union(enum) {
     busy,
     not_found_or_stopped,
     helper_missing,
+    protocol_failed,
     failed,
 };
 
@@ -471,8 +581,8 @@ const DiscardSink = struct {
 pub fn copyWorktree(
     alloc: Allocator,
     arena: Allocator,
+    session: *provider.Session,
     state_dir: *io_mod.VerifiedDir,
-    vercel_dir: []const u8,
     box_name: []const u8,
     remote_helper_path: []const u8,
     home: []const u8,
@@ -544,54 +654,52 @@ pub fn copyWorktree(
         };
 
         const payload_remote = try arena.print("/tmp/fx-sandbox/in/{s}.tar", .{nonce});
-        const up_argv = try vercel.copyArgv(arena, vercel_dir, payload_local, box_name, payload_remote);
-        const up_res = vercel.runCaptured(alloc, up_argv, vercel.copy_timeout_ms) catch |err| {
-            if (err == error.FileNotFound) {
-                writeErr(
+        switch (try session.upload(arena, box_name, payload_local, payload_remote)) {
+            .ok => {},
+            .err => |ce| {
+                if (ce.isProtocolOrCrash()) {
+                    writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(try ce.formatForUser(arena, session.name()))});
+                    return .protocol_failed;
+                }
+                if (ce == .rpc and (ce.rpc.code == wire.ErrorCode.sandbox_not_found or ce.rpc.code == wire.ErrorCode.sandbox_stopped)) {
+                    return .not_found_or_stopped;
+                }
+                writeErrFmt(
+                    arena,
                     cb,
-                    "fx: the Vercel CLI (vercel) is not on PATH, so the command did not run. Install it, then sign in with vercel login.\n",
+                    "fx: uploading copy to sandbox failed: {f}\n",
+                    .{text_utils.terminalSafe(try ce.formatForUser(arena, session.name()))},
                 );
-            } else {
-                writeErrFmt(arena, cb, "fx: uploading copy to sandbox failed: {s}\n", .{@errorName(err)});
-            }
-            return .failed;
-        };
-        defer alloc.free(up_res.stdout);
-        defer alloc.free(up_res.stderr);
-
-        const up_ok = switch (up_res.term) {
-            .exited => |code| code == 0,
-            else => false,
-        };
-        if (!up_ok) {
-            const kind = markers.classifyCliError(up_res.stderr);
-            if (kind == .not_found_or_stopped) return .not_found_or_stopped;
-            writeErrFmt(
-                arena,
-                cb,
-                "fx: uploading copy to sandbox failed: {f}\n",
-                .{text_utils.terminalSafe(firstNonEmptyLine(up_res.stderr))},
-            );
-            return .failed;
+                return .failed;
+            },
         }
 
-        const apply_argv = try vercel.execApplyArgv(
-            arena,
-            vercel_dir,
-            box_name,
+        const apply_argv = [_][]const u8{
+            "sh",
             remote_helper_path,
+            "apply",
             nonce,
             wt.top,
             wt.head_sha,
             wt.tree_oid,
             cwip,
-            origin,
+            if (origin.len > 0) origin else "-",
             payload_remote,
-            force,
-        );
-        const apply_res = vercel.runCaptured(alloc, apply_argv, vercel.apply_timeout_ms) catch |err| {
-            writeErrFmt(arena, cb, "fx: applying copy in sandbox failed: {s}\n", .{@errorName(err)});
-            return .failed;
+            if (force) "1" else "0",
+        };
+        const apply_res = switch (try session.execCaptured(arena, box_name, &apply_argv, client_mod.apply_timeout_ms, 512 * 1024, 512 * 1024)) {
+            .ok => |r| r,
+            .err => |ce| {
+                if (ce.isProtocolOrCrash()) {
+                    writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(try ce.formatForUser(arena, session.name()))});
+                    return .protocol_failed;
+                }
+                if (ce == .rpc and (ce.rpc.code == wire.ErrorCode.sandbox_not_found or ce.rpc.code == wire.ErrorCode.sandbox_stopped)) {
+                    return .not_found_or_stopped;
+                }
+                writeErrFmt(arena, cb, "fx: applying copy in sandbox failed: {f}\n", .{text_utils.terminalSafe(try ce.formatForUser(arena, session.name()))});
+                return .failed;
+            },
         };
         defer alloc.free(apply_res.stdout);
         defer alloc.free(apply_res.stderr);
@@ -651,8 +759,8 @@ pub fn copyWorktree(
 pub fn copyPlainDir(
     alloc: Allocator,
     arena: Allocator,
+    session: *provider.Session,
     state_dir: *io_mod.VerifiedDir,
-    vercel_dir: []const u8,
     box_name: []const u8,
     remote_helper_path: []const u8,
     snapshot: plain.PlainSnapshot,
@@ -684,52 +792,50 @@ pub fn copyPlainDir(
         };
 
         const payload_remote = try arena.print("/tmp/fx-sandbox/in/{s}.tar", .{nonce});
-        const up_argv = try vercel.copyArgv(arena, vercel_dir, payload_local, box_name, payload_remote);
-        const up_res = vercel.runCaptured(alloc, up_argv, vercel.copy_timeout_ms) catch |err| {
-            if (err == error.FileNotFound) {
-                writeErr(
+        switch (try session.upload(arena, box_name, payload_local, payload_remote)) {
+            .ok => {},
+            .err => |ce| {
+                if (ce.isProtocolOrCrash()) {
+                    writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(try ce.formatForUser(arena, session.name()))});
+                    return .protocol_failed;
+                }
+                if (ce == .rpc and (ce.rpc.code == wire.ErrorCode.sandbox_not_found or ce.rpc.code == wire.ErrorCode.sandbox_stopped)) {
+                    return .not_found_or_stopped;
+                }
+                writeErrFmt(
+                    arena,
                     cb,
-                    "fx: the Vercel CLI (vercel) is not on PATH, so the command did not run. Install it, then sign in with vercel login.\n",
+                    "fx: uploading copy to sandbox failed: {f}\n",
+                    .{text_utils.terminalSafe(try ce.formatForUser(arena, session.name()))},
                 );
-            } else {
-                writeErrFmt(arena, cb, "fx: uploading copy to sandbox failed: {s}\n", .{@errorName(err)});
-            }
-            return .failed;
-        };
-        defer alloc.free(up_res.stdout);
-        defer alloc.free(up_res.stderr);
-
-        const up_ok = switch (up_res.term) {
-            .exited => |code| code == 0,
-            else => false,
-        };
-        if (!up_ok) {
-            const kind = markers.classifyCliError(up_res.stderr);
-            if (kind == .not_found_or_stopped) return .not_found_or_stopped;
-            writeErrFmt(
-                arena,
-                cb,
-                "fx: uploading copy to sandbox failed: {f}\n",
-                .{text_utils.terminalSafe(firstNonEmptyLine(up_res.stderr))},
-            );
-            return .failed;
+                return .failed;
+            },
         }
 
-        const apply_argv = try vercel.execApplyPlainArgv(
-            arena,
-            vercel_dir,
-            box_name,
+        const apply_argv = [_][]const u8{
+            "sh",
             remote_helper_path,
+            "apply-plain",
             nonce,
             snapshot.root,
             &snapshot.digest,
             plan.base_digest,
             payload_remote,
-            force,
-        );
-        const apply_res = vercel.runCaptured(alloc, apply_argv, vercel.apply_timeout_ms) catch |err| {
-            writeErrFmt(arena, cb, "fx: applying copy in sandbox failed: {s}\n", .{@errorName(err)});
-            return .failed;
+            if (force) "1" else "0",
+        };
+        const apply_res = switch (try session.execCaptured(arena, box_name, &apply_argv, client_mod.apply_timeout_ms, 512 * 1024, 512 * 1024)) {
+            .ok => |r| r,
+            .err => |ce| {
+                if (ce.isProtocolOrCrash()) {
+                    writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(try ce.formatForUser(arena, session.name()))});
+                    return .protocol_failed;
+                }
+                if (ce == .rpc and (ce.rpc.code == wire.ErrorCode.sandbox_not_found or ce.rpc.code == wire.ErrorCode.sandbox_stopped)) {
+                    return .not_found_or_stopped;
+                }
+                writeErrFmt(arena, cb, "fx: applying copy in sandbox failed: {f}\n", .{text_utils.terminalSafe(try ce.formatForUser(arena, session.name()))});
+                return .failed;
+            },
         };
         defer alloc.free(apply_res.stdout);
         defer alloc.free(apply_res.stderr);
@@ -775,11 +881,11 @@ pub fn copyPlainDir(
 }
 
 /// Shared preamble for `push`, `diff`, and `pull`: checks experimental gate,
-/// deletes `.env.local`, verifies link, loads policy, and resolves paths.
+/// loads policy, opens provider session, checks readiness, and resolves paths.
 const CommandContext = struct {
     owner: []const u8,
     is_agent: bool,
-    vercel_dir: []const u8,
+    session: *provider.Session,
     real_cwd: []const u8,
     real_root: []const u8,
     policy: *sandbox_policy.Policy,
@@ -789,6 +895,12 @@ const CommandContext = struct {
     helper_script: []const u8,
     helper_sha: [12]u8,
     remote_helper_path: []const u8,
+    base_snapshot_id: ?[]const u8,
+
+    fn deinit(self: CommandContext) void {
+        self.session.close();
+        self.policy.destroy();
+    }
 };
 
 const ContextOutcome = union(enum) {
@@ -806,8 +918,6 @@ fn initCommandContext(
     require_copy_consent: bool,
     cb: IoCallbacks,
 ) !ContextOutcome {
-    link.deleteEnvLocal(fx_home);
-
     if (!sandbox_execution_enabled) {
         writeErr(
             cb,
@@ -819,16 +929,6 @@ fn initCommandContext(
     const owner_env = io_mod.getenv("FX_SANDBOX_OWNER");
     const is_agent = owner_env != null and owner_env.?.len > 0;
     const owner = state.resolveOwner(owner_env);
-
-    if ((try link.readLink(arena, fx_home)) == null) {
-        const msg = if (is_agent)
-            try link.unlinkedAgentMessage(arena, fx_home)
-        else
-            try link.unlinkedTerminalMessage(arena, fx_home);
-        writeErr(cb, msg);
-        if (msg.len == 0 or msg[msg.len - 1] != '\n') writeErr(cb, "\n");
-        return .{ .exit = 125 };
-    }
 
     const real_cwd = io_mod.realpathAlloc(arena, ".") catch |err| {
         writeErrFmt(arena, cb, "fx: could not resolve current directory: {s}\n", .{@errorName(err)});
@@ -847,14 +947,6 @@ fn initCommandContext(
     const git_top = try git_ops.resolveGitToplevel(arena, probe_dir);
     const real_root = git_top orelse (explicit_root orelse findWorktreeRoot(arena, real_cwd));
 
-    // Refuse system / home / /tmp roots outside git before asking for copy consent (M12).
-    if (require_copy_consent and git_top == null and !state.isGitWorktree(real_root)) {
-        if (plain.isRefusedRootResolved(arena, real_root, home, io_mod.getenv("TMPDIR"))) {
-            reportPlainInspectFailure(arena, cb, real_root, .refused_root);
-            return .{ .exit = 125 };
-        }
-    }
-
     const policy = try sandbox_policy.load(alloc, fx_home, home);
     errdefer policy.destroy();
     if (policy.message().len > 0) {
@@ -866,6 +958,34 @@ fn initCommandContext(
         );
         policy.destroy();
         return .{ .exit = 125 };
+    }
+
+    const session = switch (try openProviderOrReport(alloc, arena, policy.provider(), fx_home, home, real_root, cb)) {
+        .ok => |s| s,
+        .exit => |code| {
+            policy.destroy();
+            return .{ .exit = code };
+        },
+    };
+    errdefer session.close();
+
+    const auth = switch (try ensureProviderReady(arena, session, cb)) {
+        .ok => |a| a,
+        .exit => |code| {
+            session.close();
+            policy.destroy();
+            return .{ .exit = code };
+        },
+    };
+
+    // Refuse system / home / /tmp roots outside git before asking for copy consent (M12).
+    if (require_copy_consent and git_top == null and !state.isGitWorktree(real_root)) {
+        if (plain.isRefusedRootResolved(arena, real_root, home, io_mod.getenv("TMPDIR"))) {
+            reportPlainInspectFailure(arena, cb, real_root, .refused_root);
+            session.close();
+            policy.destroy();
+            return .{ .exit = 125 };
+        }
     }
 
     if (require_copy_consent) {
@@ -882,6 +1002,7 @@ fn initCommandContext(
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Cancelled, error.TerminalHungUp => {
+                session.close();
                 policy.destroy();
                 return .{ .exit = 143 };
             },
@@ -891,15 +1012,16 @@ fn initCommandContext(
             .refused => |texts| {
                 writeErr(cb, texts.display orelse texts.model);
                 writeErr(cb, "\n");
+                session.close();
                 policy.destroy();
                 return .{ .exit = 125 };
             },
         }
     }
 
-    const vercel_dir = try link.vercelDirPath(arena, fx_home);
     const host_id = state.ensureHostId(alloc, fx_home) catch |err| {
         writeErrFmt(arena, cb, "fx: could not initialize sandbox host-id: {s}\n", .{@errorName(err)});
+        session.close();
         policy.destroy();
         return .{ .exit = 125 };
     };
@@ -909,11 +1031,12 @@ fn initCommandContext(
     const helper_script = cold_blob.sandbox_helper.slice(0);
     const helper_sha = state.helperSha12(helper_script);
     const remote_helper_path = try arena.print("/tmp/fx-sandbox/helper-{s}.sh", .{&helper_sha});
+    const base_snapshot_id = resolveOwnedCreateSnapshot(arena, policy, false, &host_id, auth, cb);
 
     return .{ .ok = .{
         .owner = owner,
         .is_agent = is_agent,
-        .vercel_dir = vercel_dir,
+        .session = session,
         .real_cwd = real_cwd,
         .real_root = real_root,
         .policy = policy,
@@ -923,6 +1046,7 @@ fn initCommandContext(
         .helper_script = helper_script,
         .helper_sha = helper_sha,
         .remote_helper_path = remote_helper_path,
+        .base_snapshot_id = base_snapshot_id,
     } };
 }
 
@@ -938,8 +1062,6 @@ pub fn executePush(
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-
-    link.deleteEnvLocal(fx_home);
 
     var force = false;
     var root_opt: ?[]const u8 = null;
@@ -976,9 +1098,7 @@ pub fn executePush(
         .ok => |c| c,
         .exit => |code| return code,
     };
-    defer ctx.policy.destroy();
-    const forbid_guard = vercel.forbidRoot(ctx.real_root);
-    defer forbid_guard.deinit();
+    defer ctx.deinit();
 
     var state_dir = state.openStateDir(fx_home, &ctx.key) catch |err| {
         writeErrFmt(arena, cb, "fx: could not open sandbox state directory: {s}\n", .{@errorName(err)});
@@ -1039,13 +1159,17 @@ pub fn executePush(
     const helper_sha: []const u8 = &ctx.helper_sha;
     var existing_box = try state.readBoxRecord(arena, &state_dir);
     if (existing_box == null) {
-        if (!try prepareFreshBox(alloc, arena, fx_home, own_prefix, &state_dir, ctx.vercel_dir, box_name, ctx.owner, ctx.real_root, ctx.policy.vcpus(), ctx.helper_script, helper_sha, ctx.remote_helper_path, cb)) {
-            return 125;
+        switch (try prepareFreshBox(alloc, arena, ctx.session, fx_home, own_prefix, &state_dir, box_name, ctx.owner, ctx.real_root, ctx.base_snapshot_id, ctx.policy.vcpus(), ctx.helper_script, helper_sha, ctx.remote_helper_path, cb)) {
+            .ok => {},
+            .failed => return 125,
+            .protocol_failed => return 255,
         }
         existing_box = try state.readBoxRecord(arena, &state_dir);
     } else if (!std.mem.eql(u8, existing_box.?.helper_sha, helper_sha)) {
-        if (!try uploadHelper(alloc, arena, ctx.vercel_dir, box_name, ctx.helper_script, ctx.remote_helper_path, cb)) {
-            return 125;
+        switch (try uploadHelper(arena, ctx.session, box_name, ctx.helper_script, ctx.remote_helper_path, cb)) {
+            .ok => {},
+            .failed => return 125,
+            .protocol_failed => return 255,
         }
         var updated = existing_box.?;
         updated.helper_sha = helper_sha;
@@ -1057,9 +1181,9 @@ pub fn executePush(
     var retried = false;
     while (true) {
         const res = if (wt_opt) |wt|
-            try copyWorktree(alloc, arena, &state_dir, ctx.vercel_dir, box_name, ctx.remote_helper_path, home, wt, force, cb)
+            try copyWorktree(alloc, arena, ctx.session, &state_dir, box_name, ctx.remote_helper_path, home, wt, force, cb)
         else
-            try copyPlainDir(alloc, arena, &state_dir, ctx.vercel_dir, box_name, ctx.remote_helper_path, plain_opt.?, force, cb);
+            try copyPlainDir(alloc, arena, ctx.session, &state_dir, box_name, ctx.remote_helper_path, plain_opt.?, force, cb);
         switch (res) {
             .copied => {
                 if (wt_opt) |wt| {
@@ -1070,15 +1194,18 @@ pub fn executePush(
                 return 0;
             },
             .dirty, .busy, .failed => return 125,
+            .protocol_failed => return 255,
             .not_found_or_stopped => {
                 if (retried) {
                     writeErr(cb, "fx: sandbox is not available, so push failed.\n");
                     return 125;
                 }
                 retried = true;
-                removeSandboxBestEffort(alloc, arena, ctx.vercel_dir, box_name);
-                if (!try prepareFreshBox(alloc, arena, fx_home, own_prefix, &state_dir, ctx.vercel_dir, box_name, ctx.owner, ctx.real_root, ctx.policy.vcpus(), ctx.helper_script, helper_sha, ctx.remote_helper_path, cb)) {
-                    return 125;
+                removeSandboxBestEffort(arena, ctx.session, box_name);
+                switch (try prepareFreshBox(alloc, arena, ctx.session, fx_home, own_prefix, &state_dir, box_name, ctx.owner, ctx.real_root, ctx.base_snapshot_id, ctx.policy.vcpus(), ctx.helper_script, helper_sha, ctx.remote_helper_path, cb)) {
+                    .ok => {},
+                    .failed => return 125,
+                    .protocol_failed => return 255,
                 }
                 continue;
             },
@@ -1088,8 +1215,10 @@ pub fn executePush(
                     return 125;
                 }
                 retried = true;
-                if (!try uploadHelper(alloc, arena, ctx.vercel_dir, box_name, ctx.helper_script, ctx.remote_helper_path, cb)) {
-                    return 125;
+                switch (try uploadHelper(arena, ctx.session, box_name, ctx.helper_script, ctx.remote_helper_path, cb)) {
+                    .ok => {},
+                    .failed => return 125,
+                    .protocol_failed => return 255,
                 }
                 continue;
             },
@@ -1104,6 +1233,7 @@ const PatchFetchResult = union(enum) {
         now_tree: []const u8,
     },
     no_box,
+    protocol_failed,
     failed,
 };
 
@@ -1120,8 +1250,10 @@ fn fetchSandboxPatch(
     const helper_sha: []const u8 = &ctx.helper_sha;
 
     if (!std.mem.eql(u8, existing_box.helper_sha, helper_sha)) {
-        if (!try uploadHelper(alloc, arena, ctx.vercel_dir, box_name, ctx.helper_script, ctx.remote_helper_path, cb)) {
-            return .failed;
+        switch (try uploadHelper(arena, ctx.session, box_name, ctx.helper_script, ctx.remote_helper_path, cb)) {
+            .ok => {},
+            .failed => return .failed,
+            .protocol_failed => return .protocol_failed,
         }
         var updated = existing_box;
         updated.helper_sha = helper_sha;
@@ -1134,10 +1266,20 @@ fn fetchSandboxPatch(
     while (true) {
         const nonce_arr = state.generateNonce();
         const nonce: []const u8 = &nonce_arr;
-        const argv = try vercel.execPatchArgv(arena, ctx.vercel_dir, box_name, ctx.remote_helper_path, nonce, top);
-        const res = vercel.runCapturedLimited(alloc, argv, vercel.patch_timeout_ms, vercel.max_patch_stdout_bytes, 512 * 1024) catch |err| {
-            writeErrFmt(arena, cb, "fx: could not read sandbox diff: {s}\n", .{@errorName(err)});
-            return .failed;
+        const argv = [_][]const u8{ "sh", ctx.remote_helper_path, "patch", nonce, top };
+        const res = switch (try ctx.session.execCaptured(arena, box_name, &argv, client_mod.patch_timeout_ms, client_mod.max_patch_stdout_bytes, 512 * 1024)) {
+            .ok => |r| r,
+            .err => |ce| {
+                if (ce.isProtocolOrCrash()) {
+                    writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(try ce.formatForUser(arena, ctx.session.name()))});
+                    return .protocol_failed;
+                }
+                if (ce == .rpc and (ce.rpc.code == wire.ErrorCode.sandbox_not_found or ce.rpc.code == wire.ErrorCode.sandbox_stopped)) {
+                    return .no_box;
+                }
+                writeErrFmt(arena, cb, "fx: could not read sandbox diff: {f}\n", .{text_utils.terminalSafe(try ce.formatForUser(arena, ctx.session.name()))});
+                return .failed;
+            },
         };
         defer alloc.free(res.stdout);
         defer alloc.free(res.stderr);
@@ -1150,8 +1292,10 @@ fn fetchSandboxPatch(
 
         if (!retried_helper and filter.cli_error_kind == .helper_missing) {
             retried_helper = true;
-            if (!try uploadHelper(alloc, arena, ctx.vercel_dir, box_name, ctx.helper_script, ctx.remote_helper_path, cb)) {
-                return .failed;
+            switch (try uploadHelper(arena, ctx.session, box_name, ctx.helper_script, ctx.remote_helper_path, cb)) {
+                .ok => {},
+                .failed => return .failed,
+                .protocol_failed => return .protocol_failed,
             }
             continue;
         }
@@ -1190,8 +1334,6 @@ pub fn executeDiff(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    link.deleteEnvLocal(fx_home);
-
     var root_opt: ?[]const u8 = null;
     var parser: cli_flags.Parser = .init(builtin_commands.sandbox_options, rest);
     while (parser.next() catch {
@@ -1225,9 +1367,7 @@ pub fn executeDiff(
         .ok => |c| c,
         .exit => |code| return code,
     };
-    defer ctx.policy.destroy();
-    const forbid_guard = vercel.forbidRoot(ctx.real_root);
-    defer forbid_guard.deinit();
+    defer ctx.deinit();
 
     const include_specs = try ctx.policy.includeFor(arena, ctx.real_root);
     const wt_res = try git_ops.inspectWorktree(arena, ctx.real_root, include_specs);
@@ -1257,6 +1397,7 @@ pub fn executeDiff(
             writeErrFmt(arena, cb, "fx: no sandbox exists for {f}, so there is nothing to diff.\n", .{text_utils.terminalSafe(wt.top)});
             return 125;
         },
+        .protocol_failed => return 255,
         .failed => return 125,
         .ok => |info| {
             if (info.files.len == 0 or info.patch_bytes.len == 0) {
@@ -1330,8 +1471,6 @@ pub fn executePull(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    link.deleteEnvLocal(fx_home);
-
     var force = false;
     var root_opt: ?[]const u8 = null;
     var to_opt: ?[]const u8 = null;
@@ -1383,9 +1522,7 @@ pub fn executePull(
         .ok => |c| c,
         .exit => |code| return code,
     };
-    defer ctx.policy.destroy();
-    const forbid_guard = vercel.forbidRoot(ctx.real_root);
-    defer forbid_guard.deinit();
+    defer ctx.deinit();
 
     var state_dir = state.openStateDir(fx_home, &ctx.key) catch |err| {
         writeErrFmt(arena, cb, "fx: could not open sandbox state directory: {s}\n", .{@errorName(err)});
@@ -1426,6 +1563,7 @@ pub fn executePull(
             writeErrFmt(arena, cb, "fx: no sandbox exists for {f}, so there is nothing to pull.\n", .{text_utils.terminalSafe(wt.top)});
             return 125;
         },
+        .protocol_failed => return 255,
         .failed => return 125,
         .ok => |info| info,
     };
@@ -1487,28 +1625,32 @@ pub fn executePull(
         // CAS-mark the sandbox marker as pulled so the next run is unblocked.
         const box_rec = (try state.readBoxRecord(arena, &state_dir)).?;
         const mark_nonce = state.generateNonce();
-        const mark_argv = try vercel.execMarkArgv(
-            arena,
-            ctx.vercel_dir,
-            box_rec.name,
+        const mark_argv = [_][]const u8{
+            "sh",
             ctx.remote_helper_path,
+            "mark",
             &mark_nonce,
             wt.top,
             patch_info.now_tree,
-        );
-        const mark_res = vercel.runCaptured(alloc, mark_argv, vercel.apply_timeout_ms) catch null;
+        };
+        const mark_res = ctx.session.execCaptured(arena, box_rec.name, &mark_argv, client_mod.apply_timeout_ms, 64 * 1024, 64 * 1024) catch null;
         var mark_ok = false;
-        if (mark_res) |mr| {
-            defer alloc.free(mr.stdout);
-            defer alloc.free(mr.stderr);
-            var mf = markers.StreamFilter.init(&mark_nonce);
-            defer mf.deinit(alloc);
-            const discard = DiscardSink{};
-            // Parsing mark response is best-effort; if it fails, mark_ok stays false and copied.json is forgotten below.
-            if (mf.feed(alloc, mr.stderr, &discard)) |_| {
-                mf.finish(alloc, &discard) catch {}; // Same best-effort fallback: mark_ok stays false.
-            } else |_| {}
-            mark_ok = mf.saw_marked and mf.marked_ok;
+        if (mark_res) |mres| {
+            switch (mres) {
+                .ok => |mr| {
+                    defer alloc.free(mr.stdout);
+                    defer alloc.free(mr.stderr);
+                    var mf = markers.StreamFilter.init(&mark_nonce);
+                    defer mf.deinit(alloc);
+                    const discard = DiscardSink{};
+                    // Parsing mark response is best-effort; if it fails, mark_ok stays false and copied.json is forgotten below.
+                    if (mf.feed(alloc, mr.stderr, &discard)) |_| {
+                        mf.finish(alloc, &discard) catch {}; // Same best-effort fallback: mark_ok stays false.
+                    } else |_| {}
+                    mark_ok = mf.saw_marked and mf.marked_ok;
+                },
+                .err => {},
+            }
         }
 
         // Refresh copied.json if the Mac's new tree matches the pulled sandbox tree
@@ -1570,7 +1712,7 @@ fn pullArchivePaths(
     }
 
     if (!std.mem.eql(u8, existing_box.helper_sha, helper_sha)) {
-        if (!try uploadHelper(alloc, arena, ctx.vercel_dir, box_name, ctx.helper_script, ctx.remote_helper_path, cb)) {
+        if (try uploadHelper(arena, ctx.session, box_name, ctx.helper_script, ctx.remote_helper_path, cb) != .ok) {
             return false;
         }
         var updated = existing_box;
@@ -1583,21 +1725,24 @@ fn pullArchivePaths(
     const nonce_arr = state.generateNonce();
     const nonce: []const u8 = &nonce_arr;
     const remote_tar = try arena.print("/tmp/fx-sandbox/out/{s}.tgz", .{nonce});
-    const tar_argv = try vercel.execTarArgv(
-        arena,
-        ctx.vercel_dir,
-        box_name,
+    var tar_argv: std.ArrayList([]const u8) = .empty;
+    try tar_argv.appendSlice(arena, &.{
+        "sh",
         ctx.remote_helper_path,
+        "tar",
         nonce,
         remote_base_dir,
         remote_tar,
-        optional,
-        paths,
-    );
+        if (optional) "1" else "0",
+    });
+    try tar_argv.appendSlice(arena, paths);
 
-    const tar_res = vercel.runCaptured(alloc, tar_argv, vercel.tar_timeout_ms) catch |err| {
-        writeErrFmt(arena, cb, "fx: could not archive files in sandbox: {s}\n", .{@errorName(err)});
-        return false;
+    const tar_res = switch (try ctx.session.execCaptured(arena, box_name, tar_argv.items, client_mod.tar_timeout_ms, 512 * 1024, 512 * 1024)) {
+        .ok => |r| r,
+        .err => |ce| {
+            writeErrFmt(arena, cb, "fx: could not archive files in sandbox: {f}\n", .{text_utils.terminalSafe(try ce.formatForUser(arena, ctx.session.name()))});
+            return false;
+        },
     };
     defer alloc.free(tar_res.stdout);
     defer alloc.free(tar_res.stderr);
@@ -1626,11 +1771,15 @@ fn pullArchivePaths(
 
     defer {
         // Best-effort cleanup of the remote temporary tarball after download.
-        if (vercel.execRmTmpArgv(arena, ctx.vercel_dir, box_name, ctx.remote_helper_path, got_remote_path)) |rm_argv| {
-            if (vercel.runCaptured(alloc, rm_argv, vercel.remove_timeout_ms)) |rm_res| {
-                alloc.free(rm_res.stdout);
-                alloc.free(rm_res.stderr);
-            } else |_| {}
+        const rm_argv = [_][]const u8{ "sh", ctx.remote_helper_path, "rmtmp", got_remote_path };
+        if (ctx.session.execCaptured(arena, box_name, &rm_argv, client_mod.remove_timeout_ms, 4096, 4096)) |rm_res| {
+            switch (rm_res) {
+                .ok => |r| {
+                    alloc.free(r.stdout);
+                    alloc.free(r.stderr);
+                },
+                .err => {},
+            }
         } else |_| {}
     }
 
@@ -1643,26 +1792,17 @@ fn pullArchivePaths(
     defer std.Io.Dir.cwd().deleteTree(zio, scratch_dir) catch {};
 
     const local_tgz = try std.Io.Dir.path.join(arena, &.{ scratch_dir, "pull.tgz" });
-    const down_argv = try vercel.copyFromSandboxArgv(arena, ctx.vercel_dir, box_name, got_remote_path, local_tgz);
-    const down_res = vercel.runCaptured(alloc, down_argv, vercel.copy_timeout_ms) catch |err| {
-        writeErrFmt(arena, cb, "fx: downloading files from sandbox failed: {s}\n", .{@errorName(err)});
-        return false;
-    };
-    defer alloc.free(down_res.stdout);
-    defer alloc.free(down_res.stderr);
-
-    const down_ok = switch (down_res.term) {
-        .exited => |code| code == 0,
-        else => false,
-    };
-    if (!down_ok) {
-        writeErrFmt(
-            arena,
-            cb,
-            "fx: downloading files from sandbox failed: {f}\n",
-            .{text_utils.terminalSafe(firstNonEmptyLine(down_res.stderr))},
-        );
-        return false;
+    switch (try ctx.session.download(arena, box_name, got_remote_path, local_tgz)) {
+        .ok => {},
+        .err => |ce| {
+            writeErrFmt(
+                arena,
+                cb,
+                "fx: downloading files from sandbox failed: {f}\n",
+                .{text_utils.terminalSafe(try ce.formatForUser(arena, ctx.session.name()))},
+            );
+            return false;
+        },
     }
 
     var tgz_file = std.Io.Dir.openFileAbsolute(zio, local_tgz, .{}) catch |err| {
