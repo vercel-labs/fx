@@ -305,7 +305,7 @@ const toolbox_description =
 const install_skill_description =
     "Install a skill into fx's skill storage when the user asks. Pass the source as given; fx checks it.";
 const ask_user_question_description = std.fmt.comptimePrint(
-    "Ask the user 1-{d} multiple-choice questions when a decision blocks you, such as a preference the workspace cannot answer. The user can also type an answer, so do not add an \"Other\" option.",
+    "Ask the user 1-{d} multiple-choice questions when a decision blocks you, such as a preference the workspace cannot answer. The user can also type an answer, so do not add an \"Other\" option. The user may see the text you write before this call only as a short summary, so put everything the user needs to decide, such as findings and tradeoffs, in the questions.",
     .{question_answer.max_questions},
 );
 const ask_user_question_option_schema = model_tool_schema.ObjectSchemaSpec{
@@ -1585,6 +1585,9 @@ test "built-in ask_user_question owns product metadata schema and callbacks" {
     try std.testing.expect(std.mem.find(u8, ask_user_question.description, "when a decision blocks you") != null);
     try std.testing.expect(std.mem.find(u8, ask_user_question.description, "the workspace cannot answer") != null);
     try std.testing.expect(std.mem.find(u8, ask_user_question.description, "The user can also type an answer") != null);
+    // Some models send the text before a call only as a short summary, so the
+    // question itself carries what the user needs to decide.
+    try std.testing.expect(std.mem.find(u8, ask_user_question.description, "put everything the user needs to decide") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"name\":\"ask_user_question\"") != null);
     try std.testing.expect(std.mem.startsWith(u8, ask_user_question.description, "Ask the user 1-20 multiple-choice questions"));
     try std.testing.expect(std.mem.find(u8, schema_json, "\"questions\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":20") != null);
