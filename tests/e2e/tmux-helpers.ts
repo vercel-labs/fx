@@ -1802,7 +1802,10 @@ export class TmuxSession {
       }
       const child = parseSingleChildPid(children, parent);
       const childCmd = processCommandLine(child);
-      if (!childCmd.includes(this.exitStatusPath) && !childCmd.includes(this.launchScriptPath)) return child;
+      // The wrapper shells name these files as the shell quotes them, which is
+      // not the path itself once the temp folder's name holds a single quote.
+      const wrapperFiles = [this.exitStatusPath, this.launchScriptPath].flatMap((path) => [path, shellQuote(path)]);
+      if (!wrapperFiles.some((file) => childCmd.includes(file))) return child;
       parent = child;
     }
     throw new Error(`no command process under tmux pane ${this.panePid()}`);

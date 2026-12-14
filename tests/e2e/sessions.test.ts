@@ -5125,6 +5125,12 @@ test("fx ask saves an image as its session's blob, names it to the model, and re
   }
 }, TIMEOUT * 2);
 
+/// `path` as a terminal pastes a dropped file, with a backslash before each
+/// space, quote, and backslash, so fx reads it as one word.
+function droppedPath(path: string): string {
+  return path.replace(/[\\ '"]/g, (char) => `\\${char}`);
+}
+
 test.skipIf(!tmuxAvailable())("an image pasted into the app is saved as its session's blob and named to the model (D89)", async () => {
   const fixture = createFixture("fx-v2-app-image-");
   const gateway = replyToLatest([["Describe the pasted image.", "APP_IMAGE_SEEN"]], undefined, VISION_MODEL);
@@ -5132,7 +5138,7 @@ test.skipIf(!tmuxAvailable())("an image pasted into the app is saved as its sess
     const image = join(fixture.workspace, "dot.png");
     writeFileSync(image, Buffer.from(PNG_1X1, "base64"));
     const app = await startApp(fixture, gateway, []);
-    await app.session.pasteText(image);
+    await app.session.pasteText(droppedPath(image));
     await app.session.waitForText("[Image 1]", TIMEOUT);
     await app.session.sendText(" Describe the pasted image.");
     await app.session.waitForText("APP_IMAGE_SEEN", TIMEOUT);
@@ -8606,7 +8612,7 @@ test("a parent killed while a named child runs a tool records that work interrup
     if (isChildRequest(body)) {
       childBodies.push(body);
       if (phase === "first") return fakeGatewayFinalText("CHILD_FIRST_DONE");
-      if (phase === "crash") return fakeShellRun("child-crash-shell", `echo $$ > '${started}'; exec sleep 300`);
+      if (phase === "crash") return fakeShellRun("child-crash-shell", `echo $$ > ${shellQuote(started)}; exec sleep 300`);
       return fakeGatewayFinalText("CHILD_AGAIN_DONE");
     }
     if (isReportTurn(body)) return fakeGatewayFinalText(phase === "first" ? "PARENT_FIRST_DONE" : "PARENT_AGAIN_DONE");
@@ -9002,7 +9008,7 @@ test.skipIf(!tmuxAvailable())("an app whose disk fills keeps running, and the se
   let full: TmuxSession | undefined;
   const launch = async (id: string, blocks: number) => {
     full = await TmuxSession.create({
-      cmd: limitedAppScript(fixture, id, blocks),
+      cmd: shellQuote(limitedAppScript(fixture, id, blocks)),
       cwd: fixture.workspace,
       env: { ...env(fixture, gateway), NO_COLOR: "1" },
       stderrPath: join(fixture.root, `stderr-${blocks}.log`),
@@ -9630,7 +9636,7 @@ function attachDiskImage(image: string, mountpoint: string) {
 }
 
 function fillDisk(mountpoint: string) {
-  Bun.spawnSync(["/bin/sh", "-c", `head -c 100000000 /dev/zero > '${mountpoint}/.filler' 2>/dev/null; true`]);
+  Bun.spawnSync(["/bin/sh", "-c", `head -c 100000000 /dev/zero > ${shellQuote(join(mountpoint, ".filler"))} 2>/dev/null; true`]);
 }
 
 type GridAttempt = { entered: boolean; said: string };
@@ -10229,8 +10235,9 @@ async function gridEnterOnce(entry: GridEntry, c: GridCase, gateway: any, token:
       writeFileSync(stderrPath, "");
       let cmd = `${shellQuote(FX_BIN)} ${args}`;
       if (limit !== undefined) {
-        cmd = join(c.harness, `limited-${token}.sh`);
-        writeFileSync(cmd, `#!/bin/sh\ntrap '' XFSZ\nulimit -f ${limit}\nexec ${shellQuote(FX_BIN)} ${args}\n`, { mode: 0o700 });
+        const script = join(c.harness, `limited-${token}.sh`);
+        writeFileSync(script, `#!/bin/sh\ntrap '' XFSZ\nulimit -f ${limit}\nexec ${shellQuote(FX_BIN)} ${args}\n`, { mode: 0o700 });
+        cmd = shellQuote(script);
       }
       const paneShowsRestoredPrior = (pane: string) =>
         acceptRestoredPrior &&
