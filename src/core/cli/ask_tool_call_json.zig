@@ -183,7 +183,8 @@ pub fn maskFreeText(alloc: Allocator, text: []const u8) Allocator.Error![]u8 {
     };
 }
 
-fn holdsSecretWord(text: []const u8) bool {
+/// Whether `text` holds a secret-named word, as `maskFreeText` reads words.
+pub fn holdsSecretWord(text: []const u8) bool {
     return secretLineStart(text) != null;
 }
 

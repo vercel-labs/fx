@@ -5449,8 +5449,14 @@ fn writeHeldCommandOutput(ctx: *AskContext, call_id: []const u8, which: command_
     }
 }
 
-/// Shows the held line in `pending` and clears it.
+/// Shows the held line in `pending`, one of `held`'s streams, and clears it.
+/// A label on one stream can name the secret on the other stream's line, so
+/// no line shows while the other stream's held text names a secret.
 fn writeHeldCommandOutputLine(ctx: *AskContext, held: *HeldCommandOutput, pending: *std.ArrayList(u8)) !void {
+    const other = if (pending == &held.stdout) &held.stderr else &held.stdout;
+    if (ask_tool_call_json.holdsSecretWord(other.items)) {
+        return cutHeldCommandOutput(ctx, held, ask_tool_call_json.secret_cut_marker ++ "]\n");
+    }
     const line = try ask_tool_call_json.showStreamLine(ctx.alloc, pending.items);
     defer if (line.text) |text| ctx.alloc.free(text);
     pending.clearRetainingCapacity();
@@ -13302,6 +13308,34 @@ test "fx ask --json stderr shows nothing of a command after a line longer than i
     });
     try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "OPAQUE_64K_VAL_991") == null);
     try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "next line") == null);
+}
+
+test "fx ask --json stderr shows no line while the other stream's held line names a secret" {
+    const alloc = std.testing.allocator;
+    const Case = struct { name: []const u8, chunks: []const HeldChunk };
+    const cases = [_]Case{
+        // The label on stderr and its value on stdout, neither line ended
+        // when the command ends.
+        .{ .name = "unended tails", .chunks = &.{
+            .{ .stream = .stdout, .bytes = "plain\nOpaqueTailVal995" },
+            .{ .stream = .stderr, .bytes = "api_key: " },
+        } },
+        // The value's line ends while the label's line has not.
+        .{ .name = "a value's line ends first", .chunks = &.{
+            .{ .stream = .stdout, .bytes = "plain\n" },
+            .{ .stream = .stderr, .bytes = "api_key: " },
+            .{ .stream = .stdout, .bytes = "OpaqueTailVal995\n" },
+        } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var stderr_capture: TestCapture = .{};
+        defer stderr_capture.deinit(alloc);
+        try heldCommandStderr(alloc, &stderr_capture, case.chunks);
+        try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "OpaqueTailVal995") == null);
+        try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "plain\n") != null);
+        try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, ask_tool_call_json.secret_cut_marker) != null);
+    }
 }
 
 test "fx ask --json stderr still shows a line exactly at its cap" {
