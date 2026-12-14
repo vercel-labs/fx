@@ -46,6 +46,7 @@ import {
   catalogMenuItemCount,
 } from "./tui-render-assertions";
 import { readTapeFrames, readWholeStdoutFrames, readWholeTape } from "./render-lab/tape";
+import { writtenBytesHolding, writtenBytesThroughEcho, writtenBytesWhenQuiet } from "./tape-writes";
 import { logLines, onlySessionId, parseCompleteJsonlLines, sessionDir } from "./saved-sessions";
 import { bunSpawnFxSync, execFxSync } from "./fx-spawn";
 
@@ -4408,18 +4409,16 @@ describe.skipIf(SKIP)("tui: resize", () => {
       pane = await session.waitForText("+ preview-one", 5_000);
       expect(pane).toContain(FILE_APPROVAL_QUESTION);
       expect(pane).not.toContain("❯ 3  Don't apply");
-      const approvalFrames = Buffer.concat(
-        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
-      ).toString();
+      // The approval owns the keys, so no echo can mark the resize's writes;
+      // the check reads the tape once it is quiet (FXC-4465).
+      const approvalFrames = (await writtenBytesWhenQuiet(tapePath, TIMEOUT)).toString();
       expect(countOccurrences(approvalFrames, "\x1b[?1049h")).toBe(1);
       expect(countOccurrences(approvalFrames, "\x1b[?1049l")).toBe(0);
 
       await session.sendKeys("Enter");
       await session.waitForText("resize denial complete", TIMEOUT);
 
-      const resolvedFrames = Buffer.concat(
-        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
-      ).toString();
+      const resolvedFrames = (await writtenBytesThroughEcho(session, tapePath, "tapebarrier", TIMEOUT)).toString();
       expect(countOccurrences(resolvedFrames, "\x1b[?1049h")).toBe(1);
       expect(countOccurrences(resolvedFrames, "\x1b[?1049l")).toBe(1);
 
@@ -5392,16 +5391,13 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.sendText("Record a theme reset transcript marker.");
       await session.waitForText(inlineTailMarker, TIMEOUT);
 
-      const resetCountBefore = countOccurrences(
-        Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload)).toString(),
-        "\x1b[3J",
-      );
+      // fx records a write after the terminal takes it, so the counts before
+      // and after the idle time are read once the tape is quiet (FXC-4465).
+      const stdoutBeforeIdle = (await writtenBytesWhenQuiet(tapePath, TIMEOUT)).toString();
+      const resetCountBefore = countOccurrences(stdoutBeforeIdle, "\x1b[3J");
       let trace = readFileSync(tracePath, "utf8");
       let fenceRequests = countOccurrences(trace, "theme_query_requested kind=response_fence");
       let backgroundRequests = countOccurrences(trace, "theme_query_requested kind=background");
-      const stdoutBeforeIdle = Buffer.concat(
-        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
-      ).toString();
       const rawFenceRequests = countOccurrences(stdoutBeforeIdle, "\x1b[c");
       const rawBackgroundRequests = countOccurrences(
         stdoutBeforeIdle,
@@ -5416,9 +5412,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(countOccurrences(trace, "theme_query_requested kind=background")).toBe(
         backgroundRequests,
       );
-      const stdoutAfterIdle = Buffer.concat(
-        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
-      ).toString();
+      const stdoutAfterIdle = (await writtenBytesWhenQuiet(tapePath, TIMEOUT)).toString();
       expect(countOccurrences(stdoutAfterIdle, "\x1b[c")).toBe(rawFenceRequests);
       expect(countOccurrences(stdoutAfterIdle, "\x1b]11;?\x1b\\")).toBe(
         rawBackgroundRequests,
@@ -5451,9 +5445,11 @@ describe.skipIf(SKIP)("tui: resize", () => {
       expect(replayed).not.toContain("?997");
       expect(replayed).not.toContain("rgb:ffff");
       expect((await session.capturePaneGrid()).join("\n")).not.toContain("rgb:ffff");
-      const stdoutAfterLightTheme = Buffer.concat(
-        (await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload),
-      ).toString();
+      const lightMarker = new RegExp(`\x1b\\[38;5;0*235m${inlineMarker}`);
+      const stdoutAfterLightTheme = (await writtenBytesHolding(tapePath, "the light replay of the marker", (bytes) => {
+        const text = bytes.toString();
+        return lightMarker.test(text.slice(text.lastIndexOf("\x1b[3J")));
+      }, TIMEOUT)).toString();
       const lightReplayStart = stdoutAfterLightTheme.lastIndexOf("\x1b[3J");
       expect(lightReplayStart).toBeGreaterThanOrEqual(0);
       const lightReplayAndTail = stdoutAfterLightTheme.slice(lightReplayStart);
@@ -5461,10 +5457,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
       // slot has bytes of its own.
       expect(lightReplayAndTail).toMatch(new RegExp(`\x1b\\[38;5;0*235m${inlineMarker}`));
       expect(lightReplayAndTail).not.toMatch(new RegExp(`\x1b\\[38;5;0*255m${inlineMarker}`));
-      const resetCountAfter = countOccurrences(
-        Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload)).toString(),
-        "\x1b[3J",
-      );
+      const resetCountAfter = countOccurrences((await writtenBytesWhenQuiet(tapePath, TIMEOUT)).toString(), "\x1b[3J");
       expect(resetCountAfter).toBe(resetCountBefore + 1);
       expect(
         countOccurrences(
@@ -5658,9 +5651,13 @@ describe.skipIf(SKIP)("tui: resize", () => {
       await session.sendText("Show prose and a table with code and links.");
       await session.waitForText("CUSTOM_THEME_TAIL", TIMEOUT);
 
-      // The text before the last full redraw is the screen fx drew last.
+      // The text after the last full redraw is the screen fx drew last, read
+      // once the tape holds that redraw's tail (FXC-4465).
       const lastRedraw = async (): Promise<string> => {
-        const stdout = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload)).toString();
+        const stdout = (await writtenBytesHolding(tapePath, "the last redraw's tail", (bytes) => {
+          const text = bytes.toString();
+          return text.slice(text.lastIndexOf("\x1b[3J")).includes("CUSTOM_THEME_TAIL");
+        }, TIMEOUT)).toString();
         return stdout.slice(stdout.lastIndexOf("\x1b[3J"));
       };
       const expectColors = (drawn: string, want: typeof dark, other: typeof dark): void => {
@@ -5674,7 +5671,7 @@ describe.skipIf(SKIP)("tui: resize", () => {
         expect(drawn).not.toContain(other.link);
       };
       const resets = async (): Promise<number> =>
-        countOccurrences(Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload)).toString(), "\x1b[3J");
+        countOccurrences((await writtenBytesWhenQuiet(tapePath, TIMEOUT)).toString(), "\x1b[3J");
 
       // A second instance takes the screen, so the first one's transcript is
       // hidden when the terminal turns light.

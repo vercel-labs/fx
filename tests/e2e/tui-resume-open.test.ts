@@ -14,7 +14,7 @@ import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 import { startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { bunSpawnFx } from "./fx-spawn";
 import { waitForCondition, waitForPath, withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
-import { readWholeStdoutFrames } from "./render-lab/tape";
+import { writtenBytesThroughEcho } from "./tape-writes";
 import { copyV1Fixture, rootSessionIds } from "./saved-sessions";
 import {
   composerContains,
@@ -675,7 +675,9 @@ test.skipIf(!tmuxAvailable())(
         height: 30,
       });
       await active.waitForPane((pane) => stripAnsi(pane).includes("converted without terminal/bad\\x1b[31m\\x1b]999;owned\\x07link"), TIMEOUT);
-      const wire = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload)).toString();
+      // fx records a write after the terminal takes it, so the check reads
+      // every write before an echo typed after the row showed (FXC-4465).
+      const wire = (await writtenBytesThroughEcho(active, tapePath, "tapebarrier", TIMEOUT)).toString();
       expect(wire).toContain("converted without terminal/bad\\x1b[31m");
       expect(wire).not.toContain("bad\x1b[31m");
       expect(wire).not.toContain("\x1b]999;owned");
