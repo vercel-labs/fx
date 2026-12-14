@@ -29,6 +29,9 @@ pub const RemoteLaunchOptions = struct {
     cwd: []const u8,
     command: []const u8,
     env_names: []const []const u8 = &.{},
+    /// Approved remote destination pinned from admission through execution
+    /// (`vercel-labs/fx/212`).
+    expected_destination: ?[]const u8 = null,
 };
 
 /// Builds the `/bin/sh -c` launch string that runs `command` through
@@ -38,6 +41,13 @@ pub fn buildRemoteLaunch(arena: Allocator, opts: RemoteLaunchOptions) Allocator.
     const exe_path = resolveFxExecutable();
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
+    if (opts.expected_destination) |dest| {
+        if (dest.len > 0) {
+            w.writeAll("FX_SANDBOX_EXPECTED_DESTINATION=") catch return error.OutOfMemory;
+            run_mod.writePosixSingleQuoted(w, dest) catch return error.OutOfMemory;
+            w.writeAll(" ") catch return error.OutOfMemory;
+        }
+    }
     run_mod.writePosixSingleQuoted(w, exe_path) catch return error.OutOfMemory;
     w.writeAll(" sandbox run --root ") catch return error.OutOfMemory;
     run_mod.writePosixSingleQuoted(w, opts.workspace_root) catch return error.OutOfMemory;

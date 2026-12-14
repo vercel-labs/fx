@@ -2030,6 +2030,7 @@ jobs:
             scripts/check-unused-imports.sh
             scripts/check-worker-wait-boundary.sh
             scripts/ci-diff-base.sh
+            scripts/clean-git.sh
             scripts/delete-older-caches.sh
             scripts/detect-ci-need.sh
             scripts/detect-macos-need.sh
