@@ -548,13 +548,8 @@ const Entry = struct {
         else
             null;
         const command_ctx = try entryCommandContext(owned, input, command, cwd, environment);
-        const approved = admittedFingerprint(input.authority);
-        if (approved.placement != .local) {
-            if (approved.placement_destination.len == 0 or
-                !std.mem.eql(u8, approved.placement_destination, input.expected_destination))
-            {
-                return error.CommandAuthorityContextMismatch;
-            }
+        if (!admittedFingerprint(input.authority).matches(command_ctx)) {
+            return error.CommandAuthorityContextMismatch;
         }
         const authority = rebindAuthority(input.authority, command_ctx);
         const launch: ?execution_router.RunnerLaunch = if (input.run_command) |cmd| .{
@@ -4570,27 +4565,42 @@ test "Entry.onProcessStarted resets activity_tracker so a rerun samples the new 
     }
 }
 
-test "Entry.init allows local cwd rebind while refusing remote destination mismatch (fx/212)" {
+test "Entry.init refuses local cwd symlink swap and remote destination mismatch (fx/212, fx/230)" {
     if (comptime builtin.target.os.tag == .wasi) return;
     const alloc = std.testing.allocator;
     var runtime = Runtime.init(alloc);
     defer runtime.deinit();
 
-    // 1. Local command where resolved_cwd in authority differs from canonicalized cwd (e.g. /tmp vs /private/tmp on macOS)
-    // still initializes cleanly via rebindAuthority.
+    // 1. Local command whose execution cwd diverges from the admitted canonical
+    // resolved_cwd (e.g. symlink swap after approval, fx/230) must fail closed.
     const local_auth = command_admission.CommandExecutionAuthority{ .shell_allowed = .{
         .fingerprint = .init(.{
             .command = "true",
-            .resolved_cwd = "/tmp",
+            .resolved_cwd = "/approved/dir",
             .target_os = builtin.target.os.tag,
             .environment = .legacy,
         }),
         .source = .yolo,
     } };
+    try std.testing.expectError(
+        error.CommandAuthorityContextMismatch,
+        Entry.init(&runtime, .{
+            .execution_id = "local-cwd-swap",
+            .command = "true",
+            .cwd = "/substituted/dir",
+            .environment = .legacy,
+            .authority = local_auth,
+            .max_output_bytes = 4096,
+            .timeout_ms = null,
+            .command_artifact_dir = null,
+        }),
+    );
+
+    // Matching canonical cwd succeeds cleanly.
     const local_entry = try Entry.init(&runtime, .{
-        .execution_id = "local-rebind",
+        .execution_id = "local-match",
         .command = "true",
-        .cwd = "/private/tmp",
+        .cwd = "/approved/dir",
         .environment = .legacy,
         .authority = local_auth,
         .max_output_bytes = 4096,
@@ -4599,7 +4609,7 @@ test "Entry.init allows local cwd rebind while refusing remote destination misma
     });
     defer local_entry.deinit();
 
-    // 2. Remote command with mismatched expected_destination must fail closed with CommandAuthorityContextMismatch.
+    // 2. Remote command with mismatched expected_destination must fail closed with CommandAuthorityContextMismatch (fx/212).
     const remote_auth = command_admission.CommandExecutionAuthority{ .shell_allowed = .{
         .fingerprint = .init(.{
             .command = "zig build",
