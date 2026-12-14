@@ -21495,6 +21495,8 @@ test "an end marker inside the late rest of a stalled paste ends the drop only w
             defer app.deinit();
             if (where != .composer_then_approval) {
                 try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{ .label = "shell.run rm -rf build" }));
+                // A frame shows it, so a key that reaches it answers.
+                showRoutingApproval(&app);
             }
             if (where == .amendment) {
                 try feedRoutingBytes(&app, "\t");
@@ -21507,6 +21509,7 @@ test "an end marker inside the late rest of a stalled paste ends the drop only w
             try std.testing.expect(app.input_runtime.late_paste.active());
             if (where == .composer_then_approval) {
                 try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{ .label = "shell.run rm -rf build" }));
+                showRoutingApproval(&app);
             }
             try feedRoutingBytes(&app, tail);
 
@@ -21679,7 +21682,11 @@ test "an Esc or a Ctrl+C inside the next block of a stalled paste is pasted, so 
             defer app.deinit();
             switch (target) {
                 .composer => try feedRoutingBytes(&app, "keep"),
-                .approval => try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{ .label = "shell.run rm -rf build" })),
+                .approval => {
+                    try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{ .label = "shell.run rm -rf build" }));
+                    // A frame shows it, so a key that reaches it answers.
+                    showRoutingApproval(&app);
+                },
             }
 
             try feedRoutingBytes(&app, "\x1b[200~part1");
@@ -21711,6 +21718,8 @@ test "a stalled paste's next block whose end marker never comes stops dropping a
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
     try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{ .label = "shell.run rm -rf build" }));
+    // A frame shows it, so a key that reaches it answers.
+    showRoutingApproval(&app);
 
     try feedRoutingBytes(&app, "\x1b[200~part1");
     _ = try stallRoutingPasteAt(&app, io_mod.milliTimestamp());
@@ -21730,6 +21739,7 @@ test "a stalled paste's next block whose end marker never comes stops dropping a
 
     try feedRoutingBytes(&app, "\x1b[C");
     try std.testing.expectEqual(@as(u8, 1), app.agent().approval_prompt.decision.choice_index);
+    showRoutingApproval(&app);
     try feedRoutingBytes(&app, "\r");
     try std.testing.expectEqual(ToolPermissionDecision.always, app.agent().worker.submitted_permission.?);
 }
