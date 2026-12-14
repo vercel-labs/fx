@@ -2,6 +2,7 @@ const std = @import("std");
 const text_utils = @import("../core/shared/text_utils.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const chatgpt_oauth = @import("../core/auth/chatgpt_oauth.zig");
+const codex_endpoint = @import("../core/auth/codex_endpoint.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const secret = @import("../core/auth/secret.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
@@ -225,9 +226,29 @@ pub fn acceptsCredential(lease: stream_provider.CredentialLease) bool {
 /// The Responses endpoint, or a loopback test endpoint from the environment.
 /// Borrowed; static or environment-owned.
 pub fn responsesEndpoint() error{InvalidE2EOpenAICodexEndpoint}![]const u8 {
+    if (codex_endpoint.configured()) |custom| return customResponsesEndpoint(custom.base_url);
     const override = io_mod.getenv(e2e_endpoint_env) orelse return endpoint;
     if (!gateway_client.isLoopbackHttpUrl(override)) return error.InvalidE2EOpenAICodexEndpoint;
     return override;
+}
+
+/// `<base>/responses` for a custom Codex endpoint. The text lives for the
+/// process: the base URL comes from the environment and does not change.
+fn customResponsesEndpoint(base_url: []const u8) []const u8 {
+    const State = struct {
+        var buf: [2048 + "/responses".len]u8 = undefined;
+        var len: usize = 0;
+        var lock: std.atomic.Value(u8) = .init(0);
+    };
+    while (true) switch (State.lock.load(.acquire)) {
+        2 => return State.buf[0..State.len],
+        0 => if (State.lock.cmpxchgStrong(0, 1, .acquire, .acquire) == null) {
+            const text = std.fmt.bufPrint(&State.buf, "{s}/responses", .{base_url}) catch unreachable;
+            State.len = text.len;
+            State.lock.store(2, .release);
+        },
+        else => std.atomic.spinLoopHint(),
+    };
 }
 
 pub const max_extra_headers = 6;
@@ -240,10 +261,11 @@ pub fn extraHeaders(
     session_id: ?[]const u8,
 ) []std.http.Header {
     var count: usize = 0;
-    if (account_id) |value| {
+    // A custom Codex endpoint has no ChatGPT account.
+    if (account_id) |value| if (!codex_endpoint.active()) {
         buf[count] = .{ .name = "chatgpt-account-id", .value = value };
         count += 1;
-    }
+    };
     buf[count] = .{ .name = "originator", .value = "fx" };
     count += 1;
     buf[count] = .{ .name = "OpenAI-Beta", .value = "responses=experimental" };
@@ -1471,4 +1493,20 @@ test "eb03: ChatMessage.input_id leaves Codex request body byte-identical" {
     });
     defer alloc.free(body_with);
     try std.testing.expectEqualStrings(body_without, body_with);
+}
+
+test "a custom Codex endpoint takes Responses requests and gets no ChatGPT account header" {
+    const alloc = std.testing.allocator;
+    const raw_answer_testing = @import("raw_answer_testing.zig");
+    var buf: [max_extra_headers]std.http.Header = undefined;
+    try std.testing.expectEqualStrings("chatgpt-account-id", extraHeaders(&buf, "acct_1", null)[0].name);
+    const env = try raw_answer_testing.Env.install(alloc, &[_][2][]const u8{
+        .{ codex_endpoint.base_url_env, "https://codex.example.com/v1/" },
+        .{ codex_endpoint.api_key_env, "sk-test" },
+    });
+    defer env.deinit();
+    try std.testing.expectEqualStrings("https://codex.example.com/v1/responses", try responsesEndpoint());
+    for (extraHeaders(&buf, "acct_1", "session-1")) |header| {
+        try std.testing.expect(!std.mem.eql(u8, header.name, "chatgpt-account-id"));
+    }
 }

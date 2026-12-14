@@ -1,6 +1,7 @@
 const std = @import("std");
 const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const chatgpt_oauth = @import("../core/auth/chatgpt_oauth.zig");
+const codex_endpoint = @import("../core/auth/codex_endpoint.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
@@ -72,7 +73,8 @@ fn fetchCatalogForProvider(
         return .{ .failure = .{ .category = .authentication, .http_status = .unauthorized } };
     var owned_account_id: ?[]u8 = null;
     defer if (owned_account_id) |account| alloc.free(account);
-    const account_id = request_auth.account_id orelse if (request_auth.credential) |credential| account: {
+    // A custom Codex endpoint's key names no ChatGPT account.
+    const account_id = request_auth.account_id orelse if (codex_endpoint.active()) null else if (request_auth.credential) |credential| account: {
         owned_account_id = chatgpt_oauth.extractAccountId(alloc, credential) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             return .{ .failure = .{ .category = .authentication, .http_status = .unauthorized } };
@@ -188,10 +190,10 @@ const FetchOperation = struct {
         var response_writer = std.Io.Writer.fixed(body_buffer);
         var extra_headers: [3]std.http.Header = undefined;
         var extra_len: usize = 0;
-        if (self.account_id) |account_id| {
+        if (self.account_id) |account_id| if (!codex_endpoint.active()) {
             extra_headers[extra_len] = .{ .name = "chatgpt-account-id", .value = account_id };
             extra_len += 1;
-        }
+        };
         extra_headers[extra_len] = .{ .name = "originator", .value = "fx" };
         extra_len += 1;
         extra_headers[extra_len] = .{ .name = "accept", .value = "application/json" };
@@ -218,6 +220,10 @@ const FetchOperation = struct {
 
 /// The models endpoint, with the Codex client version when given. Caller owns it.
 pub fn modelsUrl(alloc: std.mem.Allocator, version: ?[]const u8) ![]u8 {
+    if (codex_endpoint.configured()) |custom| {
+        const compatible = version orelse return fmt_rt.allocPrint(alloc, "{s}/models", .{custom.base_url});
+        return fmt_rt.allocPrint(alloc, "{s}/models?client_version={s}", .{ custom.base_url, compatible });
+    }
     const base = io_mod.getenv(e2e_models_endpoint_env) orelse default_models_endpoint;
     if (io_mod.getenv(e2e_models_endpoint_env) != null and !gateway_client.isLoopbackHttpUrl(base)) {
         return error.InvalidE2ECodexModelsEndpoint;
@@ -515,4 +521,28 @@ test "a Codex catalog fetch gives back wiped every block that held its Bearer he
     response.deinit(scan.allocator());
     try std.testing.expect(std.mem.find(u8, head.bytes(), "Bearer SECRET_MARK\r\n") != null);
     try scan.expectWiped();
+}
+
+test "a custom Codex endpoint serves the model catalog, and needs both its URL and its key" {
+    const alloc = std.testing.allocator;
+    {
+        const env = try raw_answer_testing.Env.install(alloc, &[_][2][]const u8{
+            .{ codex_endpoint.base_url_env, "https://codex.example.com/v1/" },
+            .{ codex_endpoint.api_key_env, "sk-test" },
+        });
+        defer env.deinit();
+        const with_version = try modelsUrl(alloc, "1.2.3");
+        defer alloc.free(with_version);
+        try std.testing.expectEqualStrings("https://codex.example.com/v1/models?client_version=1.2.3", with_version);
+        const bare = try modelsUrl(alloc, null);
+        defer alloc.free(bare);
+        try std.testing.expectEqualStrings("https://codex.example.com/v1/models", bare);
+    }
+    const env = try raw_answer_testing.Env.install(alloc, &[_][2][]const u8{
+        .{ codex_endpoint.base_url_env, "https://codex.example.com/v1" },
+    });
+    defer env.deinit();
+    const default_url = try modelsUrl(alloc, null);
+    defer alloc.free(default_url);
+    try std.testing.expectEqualStrings(default_models_endpoint, default_url);
 }
