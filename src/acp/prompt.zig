@@ -6102,13 +6102,9 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
             if (ctx.state.cfg.minimalKernel()) server.noteSteeringTool(ctx.state, started.id.call_id, true);
             var arena_state = std.heap.ArenaAllocator.init(ctx.alloc);
             defer arena_state.deinit();
-            _ = try ctx.sendToolCallPending(arena_state.allocator(), .{
-                .id = started.id.call_id,
-                .name = started.tool_name,
-                .arguments_json = started.arguments_json orelse "{}",
-                .argument_integrity = started.argument_integrity,
-                .resolved_display_target = started.resolved_display_target,
-            });
+            var call = started.shownCall();
+            call.resolved_display_target = started.resolved_display_target;
+            _ = try ctx.sendToolCallPending(arena_state.allocator(), call);
         },
         .terminal => |terminal| {
             if (ctx.state.cfg.minimalKernel()) server.noteSteeringTool(ctx.state, terminal.id.call_id, false);

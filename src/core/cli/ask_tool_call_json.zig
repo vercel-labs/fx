@@ -183,10 +183,106 @@ pub fn maskFreeText(alloc: Allocator, text: []const u8) Allocator.Error![]u8 {
     };
 }
 
-/// Whether `text` holds a secret-named word, as `maskFreeText` reads words;
-/// a stream that shows text a line at a time asks this of each line.
-pub fn holdsSecretWord(text: []const u8) bool {
+fn holdsSecretWord(text: []const u8) bool {
     return secretLineStart(text) != null;
+}
+
+/// What a stream that shows free text a line at a time shows of its next
+/// line (`showNextLine`).
+pub const NextLine = union(enum) {
+    /// The line as it shows, owned by the caller. `runs_on` is true when a
+    /// mask can still reach the next line from this one: the line ends in a
+    /// shell line continuation, or a mask ran past its line break. Then the
+    /// next line is read together with this one.
+    shown: struct { text: []u8, runs_on: bool },
+    /// Nothing more of the stream shows: the line names a secret, or a mask
+    /// over it also covers lines already shown.
+    cut,
+};
+
+/// What a stream of free text that shows a line at a time, such as a
+/// command's output, shows of its next `line`, so that the lines together
+/// show no more than `maskFreeText` shows of the whole text. A line that
+/// holds a secret-named word is cut, with all after it. Any other line gets
+/// the display mask read together with `before`, the lines already shown
+/// that ran on (`NextLine.shown.runs_on`), so a MySQL password after a line
+/// continuation, or a quoted password that runs past its line break, is
+/// masked on this line too. When that mask also changes how `before` shows,
+/// a mask covers lines already shown, and the line is cut. The shown text is
+/// at most `text_max_bytes` and ends with `…[N more bytes]` when cut there.
+pub fn showNextLine(alloc: Allocator, before: []const u8, line: []const u8) Allocator.Error!NextLine {
+    if (holdsSecretWord(line)) return .cut;
+    const joined = try std.mem.concat(alloc, u8, &.{ before, line });
+    defer alloc.free(joined);
+    const valid = try text_utils.dupeValidUtf8(alloc, joined);
+    defer alloc.free(valid);
+    const valid_before = try text_utils.dupeValidUtf8(alloc, before);
+    defer alloc.free(valid_before);
+    const masked = try execution_memory.maskTextForDisplay(alloc, valid);
+    defer alloc.free(masked);
+    const masked_before = try execution_memory.maskTextForDisplay(alloc, valid_before);
+    defer alloc.free(masked_before);
+    if (!std.mem.startsWith(u8, masked, masked_before)) return .cut;
+    const tail = masked[masked_before.len..];
+    const runs_on = text_utils.endsInLineContinuation(line) or !std.mem.endsWith(u8, tail, "\n");
+    const shown = text_utils.utf8PrefixByBytes(tail, text_max_bytes);
+    const text = if (shown.len < tail.len)
+        try alloc.print("{s}…[{d} more bytes]", .{ shown, tail.len - shown.len })
+    else
+        try alloc.dupe(u8, shown);
+    return .{ .shown = .{ .text = text, .runs_on = runs_on } };
+}
+
+test "a stream shows each line with the lines a mask runs on from" {
+    const alloc = std.testing.allocator;
+    const Step = struct { line: []const u8, shown: ?[]const u8, runs_on: bool = false };
+    const Case = struct { name: []const u8, steps: []const Step };
+    const cases = [_]Case{
+        .{ .name = "plain lines", .steps = &.{
+            .{ .line = "one\n", .shown = "one\n" },
+            .{ .line = "two", .shown = "two", .runs_on = true },
+        } },
+        .{ .name = "a password after a line continuation", .steps = &.{
+            .{ .line = "mysql \\\n", .shown = "mysql \\\n", .runs_on = true },
+            .{ .line = "  -pS3cretVal\n", .shown = "  -p[redacted]\n" },
+            .{ .line = "next\n", .shown = "next\n" },
+        } },
+        .{ .name = "a quoted password that runs past its line break", .steps = &.{
+            .{ .line = "mysql -p'abc\n", .shown = "mysql -p'[redacted]", .runs_on = true },
+            .{ .line = "S3cretVal'\n", .shown = "'\n" },
+            .{ .line = "next\n", .shown = "next\n" },
+        } },
+        .{ .name = "a secret-named word", .steps = &.{
+            .{ .line = "ok\n", .shown = "ok\n" },
+            .{ .line = "api_key=S3cretVal\n", .shown = null },
+        } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var before: std.ArrayList(u8) = .empty;
+        defer before.deinit(alloc);
+        for (case.steps) |step| {
+            const next = try showNextLine(alloc, before.items, step.line);
+            const expected = step.shown orelse {
+                try std.testing.expect(next == .cut);
+                break;
+            };
+            try std.testing.expect(next == .shown);
+            defer alloc.free(next.shown.text);
+            try std.testing.expectEqualStrings(expected, next.shown.text);
+            try std.testing.expectEqual(step.runs_on, next.shown.runs_on);
+            if (next.shown.runs_on) try before.appendSlice(alloc, step.line) else before.clearRetainingCapacity();
+        }
+    }
+}
+
+test "a stream line longer than the limit ends with how many bytes it lost" {
+    const alloc = std.testing.allocator;
+    const line: [text_max_bytes + 10]u8 = @splat('a');
+    const next = try showNextLine(alloc, "", &line);
+    try std.testing.expect(next == .shown);
+    defer alloc.free(next.shown.text);
+    try std.testing.expect(std.mem.endsWith(u8, next.shown.text, "…[10 more bytes]"));
 }
 
 /// Free text as `maskFreeText` shows it, before its marker.
@@ -814,6 +910,33 @@ fn fuzzToolCallJson(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expect(std.unicode.utf8ValidateSlice(preview.text));
     try expectNoSecretWordIn(preview.text);
     try std.testing.expectEqual(input.len, preview.bytes);
+    try expectStreamLinesShown(alloc, input);
+}
+
+/// Fuzzed bytes as a stream's lines, shown one at a time (`showNextLine`):
+/// each shown line is valid UTF-8 within the cut and shows no secret-named
+/// word.
+fn expectStreamLinesShown(alloc: Allocator, input: []const u8) !void {
+    var before: std.ArrayList(u8) = .empty;
+    var rest = input;
+    while (rest.len > 0) {
+        const line_len = if (std.mem.findScalar(u8, rest, '\n')) |line_end| line_end + 1 else rest.len;
+        const line = rest[0..line_len];
+        rest = rest[line_len..];
+        const next = showNextLine(alloc, before.items, line) catch return;
+        const shown = switch (next) {
+            .cut => return,
+            .shown => |shown| shown,
+        };
+        try std.testing.expect(shown.text.len <= text_max_bytes + cut_marker_max_bytes);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(shown.text));
+        try expectNoSecretWordIn(shown.text);
+        if (!shown.runs_on) {
+            before.clearRetainingCapacity();
+        } else {
+            before.appendSlice(alloc, line) catch return;
+        }
+    }
 }
 
 test "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes" {
@@ -845,6 +968,7 @@ test "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes" 
             "a?api%5Fkey=v&x=\\\\\\\\n",
             "{\"%4api_key\": \"v\"}\n{\"\\u004api_key\": 1}",
             "{\"%4a\\u0070i_key\": \"v\"}",
+            "mysql \\\n  -pS3cretVal\nmysql -p'abc\nS3cretVal'\nplain\n",
         }) ++ @import("fuzz_corpus").ask_tool_call_json.*),
     });
 }
