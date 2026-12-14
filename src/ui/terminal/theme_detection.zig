@@ -321,7 +321,7 @@ test "a background probe takes a key that waited as the type-ahead's paste ended
     // "ab" waited in the cooked tty when raw mode turned on; "e", the reply, and the fence came right after.
     const bytes = "ab\ne\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c";
     try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(stdin_pipe[1], bytes, bytes.len));
-    var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
+    var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0], .joins_typeahead_tail = true };
     terminal.typeahead = .start(.{ .canonical = true, .cr_to_nl = true }, 3);
     var launch: launch_cursor.LaunchCursor = .{};
     launch.noteAsked(io_mod.milliTimestamp());

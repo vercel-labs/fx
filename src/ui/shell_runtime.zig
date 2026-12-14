@@ -166,6 +166,13 @@ pub const TerminalState = struct {
     /// The keys typed before raw mode turned on that `read` has not
     /// returned yet (`cooked_typeahead.zig`).
     typeahead: cooked_typeahead.Typeahead = .{},
+    /// This terminal hands every byte it reads on to its reader for as long as
+    /// fx runs, as the shell does, so the type-ahead's paste may read the
+    /// bytes that wait in the tty as it ends (`joinTypeahead`). A short probe,
+    /// such as `fx ask`'s cursor probe, leaves it off: it drops its terminal
+    /// once it has its answer, so it reads only the bytes it asks for, and a
+    /// paste after its answer stays whole in the tty for the next reader.
+    joins_typeahead_tail: bool = false,
 
     const TtyWriter = struct {
         shell: *transcript_runtime.TranscriptRuntime,
@@ -588,7 +595,7 @@ pub const TerminalState = struct {
         // escape sequences (`cooked_typeahead.zig`): its markers and held
         // bytes wait in fx, the rest in the tty.
         while (true) {
-            if (self.typeahead.ending()) self.joinTypeahead();
+            if (self.joins_typeahead_tail and self.typeahead.ending()) self.joinTypeahead();
             if (self.typeahead.waiting()) return self.typeahead.handOn(out);
             if (self.typeahead.holding()) {
                 const n = try self.readTty(self.typeahead.holdSpace());
@@ -1141,7 +1148,7 @@ test "keys typed right after raw mode, waiting as the type-ahead's paste ends, j
     if (comptime !test_pty.supports_test_pty) return error.SkipZigTest;
     const pty = test_pty.TestPty.open() catch return error.SkipZigTest;
     defer pty.close();
-    var terminal = TerminalState{ .stdin_fd = pty.slave };
+    var terminal = TerminalState{ .stdin_fd = pty.slave, .joins_typeahead_tail = true };
     try terminal.captureOriginalTermios();
     try writeTestBytes(pty.master, "one\r");
     try waitTestInput(pty.slave);
@@ -1489,7 +1496,7 @@ test "a launch cursor wait takes a key that waited as the type-ahead's paste end
     // "ab" waited in the cooked tty when raw mode turned on; "e" came right after.
     const bytes = "ab\ne";
     try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(stdin_pipe[1], bytes, bytes.len));
-    var terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
+    var terminal = TerminalState{ .stdin_fd = stdin_pipe[0], .joins_typeahead_tail = true };
     terminal.typeahead = cooked_typeahead.Typeahead.start(.{ .canonical = true, .cr_to_nl = true }, 3);
 
     var launch: launch_cursor.LaunchCursor = .{};
@@ -1498,6 +1505,26 @@ test "a launch cursor wait takes a key that waited as the type-ahead's paste end
     try std.testing.expectEqualStrings("\x1b[200~ab\ne\x1b[201~", launch.heldBytes());
     var ends: [8]u8 = undefined;
     try std.testing.expectEqualStrings("~", testDeliveryEnds(&launch, &ends));
+}
+
+test "a terminal that does not join the type-ahead's tail reads only the bytes asked for, so a paste after them stays whole in the tty" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    // "ab" waited in the cooked tty when raw mode turned on; a key and a paste came right after.
+    const bytes = "ab\ne\x1b[200~rm -rf ~\r";
+    try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(stdin_pipe[1], bytes, bytes.len));
+    var terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
+    terminal.typeahead = cooked_typeahead.Typeahead.start(.{ .canonical = true, .cr_to_nl = true }, 3);
+
+    const paste = "\x1b[200~ab\x1b[201~";
+    var got: [paste.len]u8 = undefined;
+    for (&got) |*byte| try std.testing.expectEqual(@as(usize, 1), try terminal.read(byte[0..1]));
+    try std.testing.expectEqualStrings(paste, &got);
+    // Every byte after the type-ahead is still the tty's, the paste's start marker with it.
+    var rest: [32]u8 = undefined;
+    const n = std.c.read(stdin_pipe[0], &rest, rest.len);
+    try std.testing.expectEqualStrings("e\x1b[200~rm -rf ~\r", rest[0..@intCast(n)]);
 }
 
 test "a launch cursor wait whose hold fills ends the last delivery only when no byte waits after it" {
