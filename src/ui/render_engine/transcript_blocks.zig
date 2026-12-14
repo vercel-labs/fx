@@ -1309,9 +1309,10 @@ pub fn reflowDiffBlock(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
     };
 }
 
-/// `reflowDiffBlock`, with the bytes that its pass for the characters no row
-/// holds reads counted as work for `checkpoint` (FXC-4023).
-fn reflowDiffBlockInterruptible(alloc: Allocator, text: []const u8, cols: u16, checkpoint: ?*build_checkpoint.BuildCheckpoint) ![]u8 {
+/// `reflowDiffBlock` that counts its work for `checkpoint`: each line it
+/// reflows, and the bytes that its pass for the characters no row holds reads
+/// (FXC-4023), so a pending key stops a large diff (R2.1).
+pub fn reflowDiffBlockInterruptible(alloc: Allocator, text: []const u8, cols: u16, checkpoint: ?*build_checkpoint.BuildCheckpoint) ![]u8 {
     if (cols == 0 or text.len == 0) return alloc.dupe(u8, text);
 
     var out: std.ArrayList(u8) = .empty;
@@ -1320,6 +1321,9 @@ fn reflowDiffBlockInterruptible(alloc: Allocator, text: []const u8, cols: u16, c
     while (start < text.len) {
         const newline = std.mem.findScalarPos(u8, text, start, '\n');
         const end = newline orelse text.len;
+        // A line's bytes and its break count as work, so an empty line
+        // counts too (FXC-4328).
+        try build_checkpoint.consume(checkpoint, end - start + 1);
         const line = text[start..end];
         const prefix = diffPrefix(line);
         if (prefix != null and prefix.?.width < cols) {
@@ -1615,6 +1619,24 @@ pub fn wrapFullToolStatus(
     cols: u16,
     continuation_prefix: []const u8,
 ) ![]u8 {
+    return wrapFullToolStatusInterruptible(alloc, text, cols, continuation_prefix, null) catch |err| switch (err) {
+        // With no checkpoint it polls for no input.
+        error.InputPending => unreachable,
+        else => |other| other,
+    };
+}
+
+/// `wrapFullToolStatus` that counts its work for `checkpoint`: the call
+/// itself, so that many empty lines count, and the bytes of each row it
+/// writes, so a pending key stops a long row (R2.1, FXC-4328).
+pub fn wrapFullToolStatusInterruptible(
+    alloc: Allocator,
+    text: []const u8,
+    cols: u16,
+    continuation_prefix: []const u8,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) ![]u8 {
+    try build_checkpoint.tick(checkpoint);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     if (cols == 0 or text.len == 0) return out.toOwnedSlice(alloc);
@@ -1649,6 +1671,7 @@ pub fn wrapFullToolStatus(
         // the bytes the break skips, its spaces and the openers before them,
         // still set what the next row takes back.
         const row = try appendToolStatusRowText(alloc, &out, text, start, line, &held);
+        try build_checkpoint.consume(checkpoint, row.next - start);
         if (trackToolStatusStyle(&style, text[start..row.next])) styled = true;
         link_rows.updateLink(text[start..row.next], &link);
         start = row.next;
@@ -11263,4 +11286,64 @@ test "sgrEndsStyles reads every short SGR of digits and semicolons by the rule i
             if (place == count) break;
         }
     }
+}
+
+// FXC-4328: a diff's reflow counted only its pass for the characters no row
+// holds, which runs at one column, and the full tool status wrap counted
+// nothing, so a pending key waited for a large diff or a long row (R2.1).
+test "a pending key stops a diff's reflow and a full tool status wrap, which draw the same rows with no key pending" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        pending: bool,
+        polls: usize = 0,
+
+        fn inputPending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.polls += 1;
+            return self.pending;
+        }
+    };
+    // More diff lines, empty lines, and bytes of one status than the
+    // checkpoint's work between two polls.
+    var diff: std.ArrayList(u8) = .empty;
+    defer diff.deinit(alloc);
+    for (0..4096) |index| try diff.print(alloc, "  │ {d} + line {d} of the change\n", .{ index + 1, index });
+    const empty_lines: [2 * 4096]u8 = @splat('\n');
+    var status: std.ArrayList(u8) = .empty;
+    defer status.deinit(alloc);
+    for (0..4096) |index| try status.print(alloc, "\x1b[1mword\x1b[0m {d} ", .{index});
+    const Case = enum { diff, empty_lines, status };
+    const Run = struct {
+        fn run(case: Case, text: []const u8, cols: u16, checkpoint: ?*build_checkpoint.BuildCheckpoint) ![]u8 {
+            return switch (case) {
+                .diff, .empty_lines => reflowDiffBlockInterruptible(std.testing.allocator, text, cols, checkpoint),
+                .status => wrapFullToolStatusInterruptible(std.testing.allocator, text, cols, "  ", checkpoint),
+            };
+        }
+    };
+    for (std.enums.values(Case)) |case| for ([_]u16{ 1, 24, 80 }) |cols| {
+        errdefer std.debug.print("case {t}, {d} columns\n", .{ case, cols });
+        const text: []const u8 = switch (case) {
+            .diff => diff.items,
+            .empty_lines => &empty_lines,
+            .status => status.items,
+        };
+        // A pending key stops it at its first poll.
+        var pending = Probe{ .pending = true };
+        var stopping = build_checkpoint.BuildCheckpoint.init(&pending, Probe.inputPending);
+        const stopped = Run.run(case, text, cols, &stopping);
+        if (stopped) |bytes| alloc.free(bytes) else |_| {}
+        try std.testing.expectError(error.InputPending, stopped);
+        try std.testing.expectEqual(@as(usize, 1), pending.polls);
+        // With no key pending it polls and draws what it draws with no
+        // checkpoint.
+        var idle = Probe{ .pending = false };
+        var polling = build_checkpoint.BuildCheckpoint.init(&idle, Probe.inputPending);
+        const polled = try Run.run(case, text, cols, &polling);
+        defer alloc.free(polled);
+        const unpolled = try Run.run(case, text, cols, null);
+        defer alloc.free(unpolled);
+        try std.testing.expectEqualStrings(unpolled, polled);
+        try std.testing.expect(idle.polls > 0);
+    };
 }
