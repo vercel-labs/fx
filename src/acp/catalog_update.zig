@@ -220,16 +220,17 @@ const WaitPlan = enum {
     wait_both,
 };
 
-/// What `waitPlan` decides on. Only the reader's thread takes a read or a
-/// load, so one that it has not taken stays there until it does, and each
-/// writes its wake byte after it ended. So waiting while one is untaken can
-/// miss no wake, where waiting only while one runs could: it can end between
-/// the loop's take and this check.
+/// What `waitPlan` decides on. While no prompt runs, only the reader's thread
+/// takes a read or a load, so one that it has not taken stays there until it
+/// does, and each writes its wake byte after it ended. So waiting while one
+/// is untaken can miss no wake, where waiting only while one runs could: it
+/// can end between the loop's take and this check.
 const WaitFacts = struct {
     wake_open: bool,
     startup_read: Progress,
     follow_up: bool,
     prompt_runs: bool,
+    /// `.none` where `waitPlan` does not read it (`readsLoad`).
     load: Progress,
     /// `sendLanded` would take an ended load now. When subagents work it
     /// would not, and the host writes the pipe when they go quiet
@@ -283,7 +284,33 @@ test "the reader waits for every read or load it has not taken, and loops at onc
     try std.testing.expectEqual(WaitPlan.read_input, waitPlan(closed));
 }
 
+/// Pure: whether `waitPlan` reads the load. Without a follow-up, or while a
+/// prompt runs, it decides before it reads the load.
+fn readsLoad(follow_up: bool, prompt_runs: bool) bool {
+    return follow_up and !prompt_runs;
+}
+
+test "the reader's wait is the same with the load left out wherever it does not read the load" {
+    const progress = [_]Progress{ .none, .running, .ended };
+    const bools = [_]bool{ false, true };
+    var checked: usize = 0;
+    for (bools) |wake_open| for (progress) |startup_read| for (bools) |follow_up| for (bools) |prompt_runs| for (progress) |load| for (bools) |may_take_load| {
+        if (readsLoad(follow_up, prompt_runs)) continue;
+        const facts: WaitFacts = .{ .wake_open = wake_open, .startup_read = startup_read, .follow_up = follow_up, .prompt_runs = prompt_runs, .load = load, .may_take_load = may_take_load };
+        var unread = facts;
+        unread.load = .none;
+        try std.testing.expectEqual(waitPlan(facts), waitPlan(unread));
+        checked += 1;
+    };
+    // 2 * 3 * 2 * 2 * 3 * 2 = 144 cases, of which 2 * 3 * 3 * 2 = 36 read the load.
+    try std.testing.expectEqual(@as(usize, 108), checked);
+}
+
+/// Tests only: how many times the reader read the resolver's load.
+pub var test_load_reads: std.atomic.Value(usize) = .init(0);
+
 fn loadProgress(resolver: *const gateway_provider.CapabilityResolver) Progress {
+    if (comptime builtin.is_test) _ = test_load_reads.fetchAdd(1, .seq_cst);
     // Running first: a load the reader has not taken stays, so one that ends
     // between the two checks reads as ended.
     if (resolver.loadRunning()) return .running;
@@ -292,12 +319,20 @@ fn loadProgress(resolver: *const gateway_provider.CapabilityResolver) Progress {
 }
 
 fn waitFacts(state: *const server.ServerState) WaitFacts {
+    const follow_up = state.catalog_follow_up != null;
+    // A prompt's thread can take the load and free it (`loadWithin` in
+    // gateway_provider.zig), so the reader reads the load only when it sees
+    // no prompt. Only the reader's thread sets `active_prompt`, after the
+    // prompt's thread starts, and clears it once it joined that thread
+    // (`reapActivePrompt`), so then no prompt touches the resolver until the
+    // reader dispatches the next request.
+    const prompt_runs = state.active_prompt != null;
     return .{
         .wake_open = state.catalog_wake.isOpen(),
         .startup_read = server.startupReadProgress(state),
-        .follow_up = state.catalog_follow_up != null,
-        .prompt_runs = state.active_prompt != null,
-        .load = loadProgress(&state.capability_resolver),
+        .follow_up = follow_up,
+        .prompt_runs = prompt_runs,
+        .load = if (readsLoad(follow_up, prompt_runs)) loadProgress(&state.capability_resolver) else .none,
         .may_take_load = server.mayRefreshCatalog(state) and !server.startupCredentialPending(state),
     };
 }

@@ -7344,6 +7344,115 @@ test "a catalog load that ends between the ACP loop's send and its wait still wa
     try loopUntilConfigOptionUpdate(&fixture);
 }
 
+/// Tests only: a client that sends nothing, read with no file descriptor, so
+/// a wait that would poll returns at once.
+fn readNoInput(_: ?*anyopaque, _: []u8) usize {
+    return 0;
+}
+
+fn discardReply(_: ?*anyopaque, _: []const u8) !void {}
+
+test "the ACP loop's wait reads the catalog load only while a follow-up waits and no prompt runs" {
+    const alloc = std.testing.allocator;
+    var state = ServerState{ .alloc = alloc, .cfg = prompt_handler.testServerConfig(), .writer = jsonrpc.Writer.initCallback(null, discardReply) };
+    defer state.deinit();
+    var reader = jsonrpc.Reader.initCallback(null, readNoInput);
+    defer reader.deinit();
+    // Only its presence is read.
+    var prompt: ActivePrompt = undefined;
+    defer state.active_prompt = null;
+    defer catalog_update.clear(&state);
+
+    const cases = [_]struct { follow_up: bool, prompt_runs: bool, reads: usize }{
+        .{ .follow_up = true, .prompt_runs = true, .reads = 0 },
+        .{ .follow_up = false, .prompt_runs = false, .reads = 0 },
+        .{ .follow_up = false, .prompt_runs = true, .reads = 0 },
+        .{ .follow_up = true, .prompt_runs = false, .reads = 1 },
+    };
+    for (cases) |case| {
+        catalog_update.clear(&state);
+        if (case.follow_up) state.catalog_follow_up = .{ .session_id = try alloc.dupe(u8, "session-1"), .sent = try alloc.dupe(u8, "[]") };
+        state.active_prompt = if (case.prompt_runs) &prompt else null;
+        const before = catalog_update.test_load_reads.load(.seq_cst);
+        try std.testing.expect(!catalog_update.waitForInputOrLoad(&state, &reader));
+        std.testing.expectEqual(case.reads, catalog_update.test_load_reads.load(.seq_cst) - before) catch |err| {
+            std.debug.print("follow-up {}, prompt runs {}\n", .{ case.follow_up, case.prompt_runs });
+            return err;
+        };
+    }
+}
+
+test "a prompt that takes the load a cancelled session/load catalog wait left runs with no read of it by the ACP loop's wait" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    const HeldCatalog = struct {
+        released: std.Io.Event = .unset,
+
+        fn fetch(raw: ?*anyopaque, _: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.released.waitUncancelable(io_mod.getIo());
+            return .{ .failure = .{ .category = .transport } };
+        }
+    };
+    var catalog: HeldCatalog = .{};
+    var cfg = prompt_handler.testServerConfig();
+    cfg.auth_mode = .host_managed;
+    cfg.provider_set.gateway.model_catalog = .{ .context = &catalog, .fetch_fn = HeldCatalog.fetch, .reports_connection = true };
+    var state = ServerState{ .alloc = alloc, .cfg = cfg, .writer = jsonrpc.Writer.initCallback(null, discardReply) };
+    defer state.deinit();
+    defer catalog.released.set(io);
+    const provider = catalogProviderFor(&state, state.provider).?;
+
+    // A client without configOptionUpdates: its session/load waits for the
+    // catalog (`refreshModelCatalog`), and a cancel ends the wait. The session
+    // opens, and the load stays for the next use.
+    var cancelled = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Cancelled, state.capability_resolver.refreshWithin(alloc, provider, .{ .access = .host_managed, .endpoint = state.cfg.gateway_models_path, .cancel_flag = &cancelled }, gateway_provider.catalog_connect_wait_ms));
+    try std.testing.expect(state.capability_resolver.loadRunning());
+
+    // The next prompt's turn reads the catalog (`resolveModelCapabilities` in
+    // prompt.zig) on the prompt's thread: it waits for the load, takes it,
+    // and frees it.
+    const Prompt = struct {
+        state: *ServerState,
+        provider: model_catalog.Provider,
+        done: std.atomic.Value(bool) = .init(false),
+        failed: bool = false,
+
+        fn run(self: *@This()) void {
+            defer self.done.store(true, .release);
+            self.state.capability_resolver.refreshWithin(self.state.alloc, self.provider, .{ .access = .host_managed, .endpoint = self.state.cfg.gateway_models_path, .cancel_flag = null }, 60_000) catch {
+                self.failed = true;
+            };
+        }
+    };
+    var turn: Prompt = .{ .state = &state, .provider = provider };
+    var reader = jsonrpc.Reader.initCallback(null, readNoInput);
+    defer reader.deinit();
+    // Only its presence is read.
+    var prompt: ActivePrompt = undefined;
+    state.active_prompt = &prompt;
+    defer state.active_prompt = null;
+
+    const before = catalog_update.test_load_reads.load(.seq_cst);
+    var task = try std.Io.concurrent(io, Prompt.run, .{&turn});
+    // The loop's wait goes round while the prompt runs; the load ends after
+    // a few rounds. A wait that never lets the prompt end fails here.
+    const deadline = io_mod.milliTimestamp() + 10_000;
+    var rounds: usize = 0;
+    while (!turn.done.load(.acquire)) : (rounds += 1) {
+        try std.testing.expect(!catalog_update.waitForInputOrLoad(&state, &reader));
+        if (rounds == 64) catalog.released.set(io);
+        if (io_mod.milliTimestamp() > deadline) break;
+    }
+    catalog.released.set(io);
+    task.await(io);
+    try std.testing.expect(!turn.failed);
+    // The prompt took the load and freed it.
+    try std.testing.expect(!state.capability_resolver.loadRunning() and !state.capability_resolver.loadEnded());
+    try std.testing.expectEqual(before, catalog_update.test_load_reads.load(.seq_cst));
+}
+
 /// Tests only: `serve`'s loop from its wait, on a task of its own, until the
 /// update is out or the wait would leave the loop to read input.
 const QuietWakeReader = struct {
