@@ -505,7 +505,7 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
     const root = options.workspace_root;
     if (global_rule) |rule| {
         const start = out.written().len;
-        try appendSectionFrom(&out, "global-rules", pathing.workspaceRelative(root, rule.source), rule.body);
+        try appendSectionFrom(&out, model_context_encoding.global_rules_tag, pathing.workspaceRelative(root, rule.source), rule.body);
         try appendProjectInstructionLimitMarker(&out, &scratch, rule.source, pathing.workspaceRelative(root, rule.source), rule.observed_bytes, options.context_limits.project_instruction_file_bytes);
         try rendered_rules.append(arena, .{ .source = rule.source, .start = start, .end = out.written().len, .is_global = true });
     }
@@ -519,7 +519,7 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
     }
     if (project_rule) |rule| {
         const start = out.written().len;
-        try appendSectionFrom(&out, "project-rules", pathing.workspaceRelative(root, rule.source), rule.body);
+        try appendSectionFrom(&out, model_context_encoding.project_rules_tag, pathing.workspaceRelative(root, rule.source), rule.body);
         try appendProjectInstructionLimitMarker(&out, &scratch, rule.source, pathing.workspaceRelative(root, rule.source), rule.observed_bytes, options.context_limits.project_instruction_file_bytes);
         try appendRepositoryRulesNote(&out);
         try rendered_rules.append(arena, .{ .source = rule.source, .start = start, .end = out.written().len });
@@ -565,12 +565,15 @@ fn selectProjectContext(alloc: Allocator, options: SelectionOptions) context_con
             result.content = full;
         }
     }
+    // A file the total limit dropped never reached the model, so it is not
+    // delivered and holds no copy: a later turn sends it whole.
+    const kept_sources = try withoutDropped(arena, scratch.delivered_sources.items, dropped.items);
     if (options.initial) {
-        result.rule_stamps = try deliveredRuleStamps(alloc, try withoutDropped(arena, scratch.delivered_sources.items, dropped.items), scratch.read_stamps.items, scratch.host_bodies.items);
+        result.rule_stamps = try deliveredRuleStamps(alloc, kept_sources, scratch.read_stamps.items, scratch.host_bodies.items);
     } else {
         result.delivered_rules = try deliveredRuleCopies(alloc, try candidatesWithoutDropped(arena, selected, dropped.items), scratch.read_stamps.items);
     }
-    result.delivered_sources = try dupeOwnedStringSlice(alloc, scratch.delivered_sources.items);
+    result.delivered_sources = try dupeOwnedStringSlice(alloc, kept_sources);
     result.evaluated_endpoints = try dupeOwnedStringSlice(alloc, scratch.evaluated_endpoints.items);
     result.notices = try dupeOwnedStringSlice(alloc, scratch.notices.items);
     if (scratch.reminded_sources.items.len > 0) {
@@ -751,14 +754,12 @@ fn selectRuleUpdatesWithHome(
     const profile_path: ?[]const u8 = if (home_root) |root| try profile_paths.rootPath(arena, root, &.{"AGENTS.md"}) else null;
     const limit = input.context_limits.project_instruction_file_bytes;
 
-    const total_limit = input.context_limits.project_instructions_total_bytes;
-
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    var note_sources: std.ArrayList(context_contract.HeldRule) = .empty;
-    var copies: std.ArrayList(context_contract.HeldRule) = .empty;
-    var removed: std.ArrayList([]const u8) = .empty;
-    var held_back: usize = 0;
+    var batch: UpdateBatch = .{
+        .arena = arena,
+        .out = .init(alloc),
+        .total = input.context_limits.project_instructions_total_bytes,
+    };
+    defer batch.out.deinit();
     for (input.held) |held| {
         const kind = classifyRule(held.path, input.workspace_root, profile_path, home_root);
         const shown = pathing.workspaceRelative(input.workspace_root, held.path);
@@ -766,13 +767,13 @@ fn selectRuleUpdatesWithHome(
         // file it may not read, not even that it is gone, reaches the model.
         // The path was checked when fx first read it; a folder on it that a
         // symlink has replaced since could lead anywhere.
-        if (files == .filesystem and !try folderStillCanonical(arena, held.path)) {
+        if (files == .filesystem and !try context_contract.folderStillCanonical(arena, held.path)) {
             debug_trace.logf("context", "rule update skipped: a folder on the path moved path={s}", .{held.path});
             continue;
         }
+        // The policy judges the file by its own path, also when it is gone.
         const outside = kind == .folder and !pathing.pathInside(input.workspace_root, held.path);
-        const access: OutsideAccess = if (outside) outsideAccess(input.outside_read_policy, held.path) else .file;
-        if (access == .refused) {
+        if (outside and !readPolicyAllows(input.outside_read_policy, held.path)) {
             debug_trace.logf("context", "rule update skipped: the read policy refuses path={s}", .{held.path});
             continue;
         }
@@ -783,23 +784,11 @@ fn selectRuleUpdatesWithHome(
                 continue;
             },
         };
-        // Its folder allows only the news that the file is gone.
-        if (access == .folder and current != 0) {
-            debug_trace.logf("context", "rule update skipped: the read policy refuses path={s}", .{held.path});
-            continue;
-        }
         const view: rule_updates.Held = .{ .stamp = held.stamp, .text = held.text };
-        var block: std.Io.Writer.Allocating = .init(arena);
         switch (rule_updates.check(view, current)) {
             .keep => continue,
             .deleted => {
-                try appendRuleDeleted(&block, shown);
-                if (!try appendWithinTotal(&out, block.written(), total_limit)) {
-                    held_back += 1;
-                    continue;
-                }
-                try note_sources.append(arena, .{ .path = held.path, .stamp = 0, .text = null });
-                try removed.append(arena, held.path);
+                try batch.addDeleted(held.path, shown);
                 continue;
             },
             .read => {},
@@ -807,14 +796,7 @@ fn selectRuleUpdatesWithHome(
         const body = switch (try loadRuleFrom(arena, files, held.path, limit, if (kind == .profile) home_root else null)) {
             .body => |body| body,
             .missing, .blank => {
-                if (held.text == null and held.stamp == 0) continue;
-                try appendRuleDeleted(&block, shown);
-                if (!try appendWithinTotal(&out, block.written(), total_limit)) {
-                    held_back += 1;
-                    continue;
-                }
-                try note_sources.append(arena, .{ .path = held.path, .stamp = 0, .text = null });
-                try removed.append(arena, held.path);
+                if (held.text != null or held.stamp != 0) try batch.addDeleted(held.path, shown);
                 continue;
             },
             .omitted => |reason| {
@@ -823,14 +805,15 @@ fn selectRuleUpdatesWithHome(
             },
         };
         // A folder swapped while the file was read is caught here too.
-        if (files == .filesystem and !try folderStillCanonical(arena, held.path)) {
+        if (files == .filesystem and !try context_contract.folderStillCanonical(arena, held.path)) {
             debug_trace.logf("context", "rule update skipped: a folder on the path moved during the read path={s}", .{held.path});
             continue;
         }
         if (!try mayLoadInstruction(arena, &scratch, options, held.path, kind.loadReason())) continue;
+        var block: std.Io.Writer.Allocating = .init(arena);
         switch (try rule_updates.planAfterRead(arena, view, current, body.text)) {
             .none => {
-                try copies.append(arena, .{ .path = held.path, .stamp = current, .text = body.text });
+                try batch.copies.append(arena, .{ .path = held.path, .stamp = current, .text = body.text });
                 continue;
             },
             .diff => |diff| try appendRuleDiff(&block, shown, diff),
@@ -839,60 +822,67 @@ fn selectRuleUpdatesWithHome(
                 try appendRuleWhole(&block, kind, shown, pathing.workspaceRelative(input.workspace_root, std.Io.Dir.path.dirname(held.path) orelse held.path), body.text, replaces);
             },
         }
+        // The notice that the file was cut goes out only with its update.
+        const notices_before = scratch.notices.items.len;
         try appendProjectInstructionLimitMarker(&block, &scratch, held.path, shown, body.observed_bytes, limit);
         // A grant that a repository file gains mid-session is still repository content.
         if (kind != .profile) try appendRepositoryRulesNote(&block);
-        // A file held back keeps its old copy, so a later turn sends it.
-        if (!try appendWithinTotal(&out, block.written(), total_limit)) {
-            held_back += 1;
+        if (!try batch.add(block.written())) {
+            scratch.notices.shrinkRetainingCapacity(notices_before);
             continue;
         }
-        try copies.append(arena, .{ .path = held.path, .stamp = current, .text = body.text });
-        try note_sources.append(arena, .{ .path = held.path, .stamp = current, .text = null });
+        try batch.copies.append(arena, .{ .path = held.path, .stamp = current, .text = body.text });
+        try batch.note_sources.append(arena, .{ .path = held.path, .stamp = current, .text = null });
     }
-    if (held_back > 0) try addHeldBackNotice(&scratch, held_back, total_limit);
+    if (batch.held_back > 0) try addHeldBackNotice(&scratch, batch.held_back, batch.total);
 
     var result: context_contract.RuleUpdates = .{};
     errdefer result.deinit(alloc);
-    if (out.written().len > 0) result.content = try out.toOwnedSlice();
-    result.note_sources = try ownedRuleStamps(alloc, note_sources.items);
-    result.copies = try ownedRuleCopies(alloc, copies.items);
-    result.removed = try dupeOwnedStringSlice(alloc, removed.items);
+    if (batch.out.written().len > 0) result.content = try batch.out.toOwnedSlice();
+    result.note_sources = try ownedRuleStamps(alloc, batch.note_sources.items);
+    result.copies = try ownedRuleCopies(alloc, batch.copies.items);
+    result.removed = try dupeOwnedStringSlice(alloc, batch.removed.items);
     result.notices = try dupeOwnedStringSlice(alloc, scratch.notices.items);
     return result;
 }
 
-const OutsideAccess = enum {
-    /// The policy allows a read of the file.
-    file,
-    /// It refuses the file but allows its folder, as it refuses a file
-    /// that is gone: fx may say the file is gone, and nothing more.
-    folder,
-    refused,
+/// Whether the read policy allows a read of `path`. It judges a file that is
+/// gone by its path too, so a deletion is news only where a read would be
+/// allowed. Without a policy nothing outside the workspace is read.
+fn readPolicyAllows(read_policy: ?context_contract.InstructionReadPolicy, path: []const u8) bool {
+    const policy = read_policy orelse return false;
+    return policy.allows(policy.context, path);
+}
+
+/// The update notes of one turn, within the total instructions limit, with
+/// the copies and sources they leave the conversation.
+const UpdateBatch = struct {
+    arena: Allocator,
+    /// Owned by the caller's allocator; the result takes it.
+    out: std.Io.Writer.Allocating,
+    total: context_limits.Resolved,
+    note_sources: std.ArrayList(context_contract.HeldRule) = .empty,
+    copies: std.ArrayList(context_contract.HeldRule) = .empty,
+    removed: std.ArrayList([]const u8) = .empty,
+    held_back: usize = 0,
+
+    /// Adds `block` when it fits. A file held back keeps its old copy, so a
+    /// later turn sends it.
+    fn add(self: *UpdateBatch, block: []const u8) !bool {
+        if (try appendWithinTotal(&self.out, block, self.total)) return true;
+        self.held_back += 1;
+        return false;
+    }
+
+    /// Says that the file at `path` is gone, and drops its copy.
+    fn addDeleted(self: *UpdateBatch, path: []const u8, shown: []const u8) !void {
+        var block: std.Io.Writer.Allocating = .init(self.arena);
+        try appendRuleDeleted(&block, shown);
+        if (!try self.add(block.written())) return;
+        try self.note_sources.append(self.arena, .{ .path = path, .stamp = 0, .text = null });
+        try self.removed.append(self.arena, path);
+    }
 };
-
-/// What the outside-read policy lets fx learn about `path`. A `read_file`
-/// of a deleted file fails, so the policy refuses it; its folder then decides
-/// whether the model may hear that the file is gone.
-fn outsideAccess(read_policy: ?context_contract.InstructionReadPolicy, path: []const u8) OutsideAccess {
-    const policy = read_policy orelse return .refused;
-    if (policy.allows(policy.context, path)) return .file;
-    const folder = std.Io.Dir.path.dirname(path) orelse return .refused;
-    return if (policy.allows(policy.context, folder)) .folder else .refused;
-}
-
-/// Whether the folder holding `path` still resolves to itself, so no folder
-/// on the path is a symlink now. A folder that is gone counts as unchanged:
-/// the read then finds the file missing.
-fn folderStillCanonical(arena: Allocator, path: []const u8) Allocator.Error!bool {
-    const folder = std.Io.Dir.path.dirname(path) orelse return false;
-    const resolved = io_mod.realpathAlloc(arena, folder) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.FileNotFound, error.NotDir => return true,
-        else => return false,
-    };
-    return std.mem.eql(u8, resolved, folder);
-}
 
 /// Adds `block` to `out` when both fit in the total instructions limit, as
 /// the session-start instructions do (`capProjectInstructionsTotal`).
@@ -2449,18 +2439,51 @@ test "rule updates say nothing about a refused outside folder file, even when it
     try std.testing.expectEqual(@as(usize, 0), updates.removed.len);
 }
 
-/// A read policy like the agent's: it allows an existing path under `root`,
-/// and refuses one that is gone, as a `read_file` of it would fail.
-const ExistingUnderPolicy = struct {
+/// A read policy like the agent's: it judges a path by the rules that name
+/// it, whether the file is there or not. It allows each path under `root`
+/// but `refused`, and counts the questions it is asked.
+const PathRulePolicy = struct {
     root: []const u8,
+    refused: ?[]const u8 = null,
+    asked: usize = 0,
 
     fn allows(context: *anyopaque, path: []const u8) bool {
-        const self: *ExistingUnderPolicy = @ptrCast(@alignCast(context));
-        if (!pathing.pathInside(self.root, path)) return false;
-        _ = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{}) catch return false;
-        return true;
+        const self: *PathRulePolicy = @ptrCast(@alignCast(context));
+        self.asked += 1;
+        if (self.refused) |refused| if (std.mem.eql(u8, refused, path)) return false;
+        return pathing.pathInside(self.root, path);
+    }
+
+    fn policy(self: *PathRulePolicy) context_contract.InstructionReadPolicy {
+        return .{ .context = self, .allows = allows };
     }
 };
+
+test "rule updates neither read nor report an outside file the policy refuses by name" {
+    const alloc = std.testing.allocator;
+    const outside = "/other/AGENTS.md";
+    // The rules name the file alone, so its folder is still readable.
+    var policy: PathRulePolicy = .{ .root = "/other", .refused = outside };
+    const held = context_contract.HeldRule{ .path = outside, .stamp = 0, .text = "Other repository rules." };
+    defer FakeInstructionHost.reset(&.{});
+
+    for ([_][]const FakeInstructionHost.File{
+        &.{.{ .path = outside, .content = "Other repository rules, edited." }},
+        &.{},
+    }) |files| {
+        FakeInstructionHost.reset(files);
+        var updates = try selectRuleUpdatesWithHome(alloc, .{
+            .workspace_root = "/workspace",
+            .held = &.{held},
+            .instruction_files = FakeInstructionHost.instruction_files,
+            .outside_read_policy = policy.policy(),
+        }, "/home/visitor");
+        defer updates.deinit(alloc);
+        try std.testing.expectEqual(@as(?[]u8, null), updates.content);
+        try std.testing.expectEqual(@as(usize, 0), updates.removed.len);
+        try std.testing.expectEqual(@as(usize, 0), FakeInstructionHost.reads);
+    }
+}
 
 test "rule updates say an allowed outside folder file was deleted" {
     const alloc = std.testing.allocator;
@@ -2473,12 +2496,12 @@ test "rule updates say an allowed outside folder file was deleted" {
     const other = try io_mod.dirRealpathAlloc(arena_state.allocator(), fixture.tmp.dir, "other/AGENTS.md");
     const held = context_contract.HeldRule{ .path = other, .stamp = RuleUpdateFixture.stamp(other), .text = "Other repository rules." };
     try fixture.tmp.dir.deleteFile(io_mod.getIo(), "other/AGENTS.md");
-    var policy: ExistingUnderPolicy = .{ .root = other_root };
+    var policy: PathRulePolicy = .{ .root = other_root };
 
     var updates = try selectRuleUpdatesWithHome(alloc, .{
         .workspace_root = fixture.workspace,
         .held = &.{held},
-        .outside_read_policy = .{ .context = &policy, .allows = ExistingUnderPolicy.allows },
+        .outside_read_policy = policy.policy(),
     }, fixture.home);
     defer updates.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, updates.content.?, rule_update_deleted_text) != null);
@@ -2568,6 +2591,31 @@ test "rule updates stop at the total instructions limit and keep unsent files fo
     try std.testing.expect(updates.notices.len > 0);
 }
 
+test "a held-back update of a file past the file limit says only that it was held back" {
+    const alloc = std.testing.allocator;
+    var fixture = try RuleUpdateFixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const project = try fixture.path(arena_state.allocator(), "AGENTS.md");
+    const body = try arena_state.allocator().alloc(u8, 600);
+    @memset(body, 'p');
+    try writeTestFile(fixture.tmp.dir, "home/work/AGENTS.md", body);
+    var limits: context_limits.Values = .{};
+    limits.project_instruction_file_bytes = .{ .value = .{ .bytes = 400 }, .source = .command_line };
+    limits.project_instructions_total_bytes = .{ .value = .{ .bytes = 100 }, .source = .command_line };
+
+    var updates = try selectRuleUpdatesWithHome(alloc, .{
+        .workspace_root = fixture.workspace,
+        .held = &.{.{ .path = project, .stamp = 0, .text = null }},
+        .context_limits = limits,
+    }, fixture.home);
+    defer updates.deinit(alloc);
+    try std.testing.expectEqual(@as(?[]u8, null), updates.content);
+    try std.testing.expectEqual(@as(usize, 1), updates.notices.len);
+    try std.testing.expect(std.mem.find(u8, updates.notices[0], "were cut") == null);
+}
+
 test "a diff of a rule file past the file limit carries the limit marker" {
     const alloc = std.testing.allocator;
     var fixture = try RuleUpdateFixture.init(alloc);
@@ -2620,6 +2668,38 @@ test "a later selection gives the text and stamp of each folder file it delivers
     try std.testing.expectEqualStrings(nested, selected.delivered_rules[0].path);
     try std.testing.expectEqualStrings("Use spaces.", selected.delivered_rules[0].text);
     try std.testing.expectEqual(RuleUpdateFixture.stamp(nested), selected.delivered_rules[0].stamp);
+}
+
+test "a later selection does not count a file the total limit dropped as delivered" {
+    const alloc = std.testing.allocator;
+    var fixture = try RuleUpdateFixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const big = try arena.alloc(u8, 1500);
+    @memset(big, 'b');
+    try writeTestFile(fixture.tmp.dir, "home/work/sub/AGENTS.md", big);
+    try writeTestFile(fixture.tmp.dir, "home/work/two/AGENTS.md", big);
+    try writeTestFile(fixture.tmp.dir, "home/work/sub/file.txt", "x");
+    try writeTestFile(fixture.tmp.dir, "home/work/two/file.txt", "x");
+    var limits: context_limits.Values = .{};
+    limits.project_instructions_total_bytes = .{ .value = .{ .bytes = 2000 }, .source = .command_line };
+
+    var selected = try selectApplicableProjectContextWithHome(alloc, .{
+        .workspace_root = fixture.workspace,
+        .targets = &.{
+            .{ .path = try fixture.path(arena, "sub/file.txt"), .kind = .file },
+            .{ .path = try fixture.path(arena, "two/file.txt"), .kind = .file },
+        },
+        .delivered_sources = &.{},
+        .evaluated_endpoints = &.{},
+        .context_limits = limits,
+    }, fixture.home);
+    defer selected.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), selected.delivered_rules.len);
+    try std.testing.expectEqual(@as(usize, 1), selected.delivered_sources.len);
+    try std.testing.expectEqualStrings(selected.delivered_rules[0].path, selected.delivered_sources[0]);
 }
 
 test "rule updates leave out a changed folder file outside the workspace without a read policy" {

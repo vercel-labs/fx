@@ -3577,6 +3577,16 @@ pub const Runtime = struct {
         return std.meta.activeTag(task.input.intent);
     }
 
+    /// Whether the preparation that runs changes the provider: a provider
+    /// switch, or a team pick that turns AI Gateway on.
+    pub fn providerPreparationSwitchesProvider(self: *const Self) bool {
+        const task = self.provider_preparation orelse return false;
+        return switch (task.input.intent) {
+            .provider => true,
+            .team => |team| team.activate_gateway,
+        };
+    }
+
     pub fn cancelProviderPreparation(self: *Self) bool {
         const task = self.provider_preparation orelse return false;
         task.requestCancel();

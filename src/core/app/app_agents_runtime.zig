@@ -2958,7 +2958,10 @@ pub fn Runtime(comptime App: type) type {
             menu.edit_run = null;
             putDraftBack(app);
             if (comptime @hasDecl(App, "syncSkillListToDraft")) app.syncSkillListToDraft();
-            app.shell.render_requests.request(.footer);
+            // The list covered the screen's approval, so a yes waits for the
+            // frame that shows it again (`render_request.reasonsAffectApproval`).
+            const approval_waits = agents.screenAgentOf(app).approval_prompt.isActive();
+            app.shell.render_requests.request(if (approval_waits) .modal else .footer);
         }
 
         /// Sets the on-screen agent's draft aside, so the composer is the

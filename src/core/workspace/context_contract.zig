@@ -183,12 +183,33 @@ pub const InstructionFiles = union(enum) {
                 hasher.update(std.mem.asBytes(&file.total_bytes));
                 hasher.update(file.bytes);
             },
-            .host_unreadable, .none => return 0,
+            // A host that cannot read files cannot say that one is gone.
+            .host_unreadable => return error.Unreadable,
+            .none => return 0,
         }
         // 53 bits stay exact for any JSON reader of the saved session.
         return (hasher.final() & ((@as(u64, 1) << 53) - 1)) | 1;
     }
 };
+
+test "a host whose files cannot be read stamps no file as missing" {
+    const files: InstructionFiles = .host_unreadable;
+    try std.testing.expectError(error.Unreadable, files.sourceStampChecked(std.testing.allocator, "/workspace/AGENTS.md"));
+    try std.testing.expectEqual(@as(u64, 0), files.sourceStamp(std.testing.allocator, "/workspace/AGENTS.md"));
+}
+
+/// Whether the folder holding `path` still resolves to itself, so no folder
+/// on the path is a symlink now. A folder that is gone counts as unchanged:
+/// the read then finds the file missing.
+pub fn folderStillCanonical(arena: Allocator, path: []const u8) Allocator.Error!bool {
+    const folder = std.Io.Dir.path.dirname(path) orelse return false;
+    const resolved = io_mod.realpathAlloc(arena, folder) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.FileNotFound, error.NotDir => return true,
+        else => return false,
+    };
+    return std.mem.eql(u8, resolved, folder);
+}
 
 pub const ContextOmissionInput = struct {
     source: []const u8,

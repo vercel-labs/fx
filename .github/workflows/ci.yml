@@ -217,6 +217,9 @@ jobs:
       - name: Check continuation boundary
         run: ./scripts/check-continuation-boundary.sh
 
+      - name: Check live steering boundary
+        run: ./scripts/check-live-steering-boundary.sh
+
       - name: Check child environment boundary
         run: ./scripts/check-child-env-boundary.sh
 
@@ -418,6 +421,9 @@ jobs:
 
       - name: Model-check the compaction row's number
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/compaction_progress/check.sh
+
+      - name: Model-check live steering and its planted bugs
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/live_steering/check.sh
       - name: Model-check one turn with user hooks and its planted bugs
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/hooks/check.sh
 
@@ -446,6 +452,9 @@ jobs:
 
       - name: Walk the compaction row's number along its model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/compaction_progress/driver.ts --self-check
+
+      - name: Walk the live steering module along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/live_steering/driver.ts --self-check
 
       - name: Save Zig cache
         uses: ./.github/actions/save-zig-cache
@@ -2036,6 +2045,7 @@ jobs:
             scripts/check-image-fit-boundary.sh
             scripts/check-indexer-boundary.sh
             scripts/check-libfx-boundary.sh
+            scripts/check-live-steering-boundary.sh
             scripts/check-mods-store-boundary.sh
             scripts/check-process-door-boundary.sh
             scripts/check-provider-versions.sh
@@ -2079,6 +2089,7 @@ jobs:
             tests/tla/configured_provider/check.sh
             tests/tla/gateway_open/check.sh
             tests/tla/hooks/check.sh
+            tests/tla/live_steering/check.sh
             tests/tla/managed_execution/check.sh
             tests/tla/mcp_call/check.sh
             tests/tla/mods/check.sh
