@@ -2033,20 +2033,65 @@ test("visibleText leaves no byte of ESC 7 or ESC ( B", () => {
   expect(visibleText("pa01\x1b7pa02\x1b(Bpa03\x1b]0;title\x07pa04")).toBe("pa01pa02pa03pa04");
 });
 
+// Half the test's timeout, so a wait that never ends fails with what it
+// waited for while the test can still report it.
+const WAIT_TIMEOUT_MS = TIMEOUT / 2;
+
 // Waits on fx's output, not on a clock: each check runs when fx writes more.
-// The test's own timeout bounds the wait.
-async function waitForOutput(check: () => boolean, label: string): Promise<void> {
-  const exited = ptyFx!.exited.then(() => `fx exited while waiting for ${label}`);
-  while (!check()) {
-    const reason = await Promise.race([
-      new Promise<null>((resolve) => {
-        onPtyOutput = () => resolve(null);
-      }),
-      exited,
-    ]);
-    if (reason) throw new Error(reason);
+async function waitForOutput(
+  check: () => boolean,
+  label: string,
+  timeoutMs = WAIT_TIMEOUT_MS,
+  fxExited: Promise<unknown> = ptyFx!.exited,
+): Promise<void> {
+  const exited = fxExited.then(() => `fx exited while waiting for ${label}`);
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<string>((resolve) => {
+    deadline = setTimeout(() => resolve(waitForOutputTimeout(label, timeoutMs)), timeoutMs);
+  });
+  try {
+    while (!check()) {
+      const reason = await Promise.race([
+        new Promise<null>((resolve) => {
+          onPtyOutput = () => resolve(null);
+        }),
+        exited,
+        expired,
+      ]);
+      if (reason) throw new Error(reason);
+    }
+  } finally {
+    clearTimeout(deadline);
   }
 }
+
+/** Why `waitForOutput` gave up: what it waited for, and the end of fx's output, escaped. */
+function waitForOutputTimeout(label: string, timeoutMs: number): string {
+  return [
+    `waited ${timeoutMs} ms for ${label}; fx wrote ${ptyOutput.length} bytes`,
+    `last 2000 bytes of output: ${JSON.stringify(ptyOutput.slice(-2000))}`,
+  ].join("\n");
+}
+
+// FXC-4672: a wait had no deadline of its own, so a missed change hung until
+// the test's timeout and named nothing.
+test("waitForOutput gives up at its deadline and names what it waited for and the end of fx's output", async () => {
+  ptyOutput = `${"x".repeat(2100)}\x1b[?25lend`;
+  try {
+    const failure = await waitForOutput(() => false, "a change that never comes", 50, new Promise<never>(() => {})).then(
+      () => null,
+      (error: Error) => error,
+    );
+    const lines = failure?.message.split("\n") ?? [];
+    expect(lines).toEqual([
+      "waited 50 ms for a change that never comes; fx wrote 2109 bytes",
+      `last 2000 bytes of output: ${JSON.stringify(`${"x".repeat(1991)}\x1b[?25lend`)}`,
+    ]);
+    expect(lines.join("")).not.toMatch(/[\x00-\x1f\x7f]/);
+  } finally {
+    ptyOutput = "";
+  }
+}, 5_000);
 
 function writeToFx(bytes: string): void {
   ptyFx!.terminal!.write(bytes);
