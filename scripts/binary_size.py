@@ -13,7 +13,7 @@ import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 
-from scripts import child_process, zig_verbose
+from scripts import child_process, clean_git, zig_verbose
 from scripts.zig_imports import display
 
 
@@ -778,7 +778,7 @@ def format_attribution_markdown(
             f"{format_mib(total_delta_bytes, signed=True)})"
         ),
     ]
-    if pgso_ratio is not None and pgso_ratio > 0:
+    if type(pgso_ratio) in (int, float) and math.isfinite(pgso_ratio) and pgso_ratio > 0:
         est_pgso = round(total_delta_bytes * pgso_ratio)
         nightly_note = (
             f" (nightly `{pgso_nightly_sha[:10]}`, ratio {pgso_ratio:.4f})"
@@ -1014,9 +1014,11 @@ def main_attribute(argv: Sequence[str]) -> int:
                     output_binary=work / "head-unstripped",
                 )
                 base_wt = work / "base-wt"
+                git_env = clean_git.clean_git_environment()
                 add_wt = child_process.run(
-                    ["git", "-C", str(repo_root), "worktree", "add", "--detach", str(base_wt), args.base_sha],
+                    clean_git.git_command(repo_root, "worktree", "add", "--detach", str(base_wt), args.base_sha),
                     timeout_s=GIT_WORKTREE_TIMEOUT_S,
+                    env=git_env,
                     text=True,
                 )
                 if add_wt.returncode != 0:
@@ -1031,8 +1033,9 @@ def main_attribute(argv: Sequence[str]) -> int:
                     )
                 finally:
                     child_process.run(
-                        ["git", "-C", str(repo_root), "worktree", "remove", "--force", str(base_wt)],
+                        clean_git.git_command(repo_root, "worktree", "remove", "--force", str(base_wt)),
                         timeout_s=GIT_WORKTREE_TIMEOUT_S,
+                        env=git_env,
                     )
                 base_syms = read_elf64_function_symbols(base_elf)
                 head_syms = read_elf64_function_symbols(head_elf)
