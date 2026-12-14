@@ -3657,7 +3657,7 @@ pub fn placementAsApprovedWithReason(
         }
     }
     if (!command_admission.keepsPlacement(approved, placed.placement)) return null;
-    if (placed.placement == .remote and !std.mem.eql(u8, approved.placement_destination, placed_ctx.placement_destination)) return null;
+    if (placed.placement == .remote and (approved.placement_destination.len == 0 or !std.mem.eql(u8, approved.placement_destination, placed_ctx.placement_destination))) return null;
     return .{ .ctx = placed_ctx, .reason = placed.reason };
 }
 
