@@ -155,10 +155,24 @@ pub fn maskFreeText(alloc: Allocator, text: []const u8) Allocator.Error![]u8 {
 /// run of letters, digits, `_`, `-`, and `.`, each written as itself, as a
 /// JSON `\uXXXX` escape after any run of backslashes (so JSON inside a JSON
 /// string too), or as a URL `%XX` escape, so `\u0061pi_key` and `api%5Fkey`
-/// name a secret. A line ends at `\n`, `\r`, or the `\n` and `\r` escapes a
+/// name a secret. An escape need not be one: `%4api_key` is a literal key in
+/// JSON, and decoding it would read `Jpi_key`. So the text is read twice,
+/// with its bytes as they are and with escapes decoded, and the earlier
+/// line wins. A line ends at `\n`, `\r`, or the `\n` and `\r` escapes a
 /// JSON string writes for them, so a command's JSON result cuts at its own
-/// lines. One pass, no lookahead past an escape.
+/// lines. Two linear passes, no lookahead past an escape.
 fn secretLineStart(text: []const u8) ?usize {
+    const as_is = secretLineStartRead(text, .as_is);
+    const decoded = secretLineStartRead(text, .decoded);
+    if (as_is) |raw_start| return @min(raw_start, decoded orelse raw_start);
+    return decoded;
+}
+
+/// How `secretLineStart` reads a word byte: as it is, or with a JSON or
+/// URL escape decoded.
+const Escapes = enum { as_is, decoded };
+
+fn secretLineStartRead(text: []const u8, escapes: Escapes) ?usize {
     var line_start: usize = 0;
     var window: [text_utils.secret_key_word_max_bytes]u8 = undefined;
     var window_len: usize = 0;
@@ -171,7 +185,7 @@ fn secretLineStart(text: []const u8) ?usize {
             window_len = 0;
             continue;
         }
-        const decoded = wordByteAt(text, at) orelse {
+        const decoded = wordByteAt(text, at, escapes) orelse {
             window_len = 0;
             // Past a run of backslashes at once, but its last one, which can
             // start a `\n` escape.
@@ -193,11 +207,12 @@ fn secretLineStart(text: []const u8) ?usize {
 /// One byte of a word and how many bytes of the text spell it.
 const WordByte = struct { byte: u8, len: usize };
 
-/// The word byte at `at`, written as itself or escaped as
-/// `secretLineStart` says, or null when none starts there.
-fn wordByteAt(text: []const u8, at: usize) ?WordByte {
+/// The word byte at `at`, written as itself or, when `escapes` decodes
+/// them, escaped as `secretLineStart` says, or null when none starts there.
+fn wordByteAt(text: []const u8, at: usize, escapes: Escapes) ?WordByte {
     const byte = text[at];
     if (isWordByte(byte)) return .{ .byte = byte, .len = 1 };
+    if (escapes == .as_is) return null;
     if (byte == '%' and at + 3 <= text.len) {
         const value = std.fmt.parseInt(u8, text[at + 1 .. at + 3], 16) catch return null;
         return if (isWordByte(value)) .{ .byte = value, .len = 3 } else null;
@@ -451,6 +466,9 @@ test "free text reads a secret-named word that a JSON or URL escape spells" {
         "{\"cl\\u0069ent_s\\u0065cret\": \"opaque-c\"}",
         "https://example.com/p?api%5Fkey=opaque-d",
         "%54OKEN=opaque-e",
+        "{\"%4api_key\": \"opaque-g\"}",
+        "{\"\\u004api_key\": \"opaque-h\"}",
+        "x\\\\%4api_key: opaque-i",
     };
     inline for (shapes) |shape| {
         const preview = try previewResult(alloc, "head: ok\n" ++ shape);
@@ -597,6 +615,7 @@ test "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes" 
             "ok\\nx-api-key: v\\r\\nnext\n",
             "{\"o\":\"{\\\"\\\\u0061pi_key\\\": 1}\"}",
             "a?api%5Fkey=v&x=\\\\\\\\n",
+            "{\"%4api_key\": \"v\"}\n{\"\\u004api_key\": 1}",
         }) ++ @import("fuzz_corpus").ask_tool_call_json.*),
     });
 }
