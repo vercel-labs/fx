@@ -28,6 +28,7 @@ import { equivalentPngEncodings, solidPng } from "./fixtures/image-encoding";
 import { rotateFxLogin, startFakeIssuer, storedFxLoginToken, writeFxLogin } from "./fx-login-fakes";
 import { parseCompleteJsonlLines, rootSessionIds, savedText, sessionDir } from "./saved-sessions";
 import {
+  composerContains,
   FAKE_GATEWAY_MODEL,
   type FakeGatewayResponse,
   fakeGatewayFinalText,
