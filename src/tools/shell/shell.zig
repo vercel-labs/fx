@@ -5012,9 +5012,14 @@ test "registered shell empty observation waits through one managed execution" {
         .{ .allocator = alloc, .workspace_root = "/tmp" },
         .clean,
     );
+    const tmp_cwd = try resolveCwd(
+        environment_arena_state.allocator(),
+        .{ .allocator = alloc, .workspace_root = "/tmp" },
+        "/tmp",
+    );
     const command_ctx = command_admission.CommandContext{
         .command = "sleep 2; printf done",
-        .resolved_cwd = "/tmp",
+        .resolved_cwd = tmp_cwd,
         .target_os = @import("builtin").target.os.tag,
         .environment = environment,
     };
@@ -5155,11 +5160,12 @@ test "a shell run that goes on in the background keeps only its result in the tu
     var environment_arena_state = std.heap.ArenaAllocator.init(alloc);
     defer environment_arena_state.deinit();
     const environment = try commandEnvironment(environment_arena_state.allocator(), .{ .allocator = alloc, .workspace_root = "/tmp" }, .clean);
+    const tmp_cwd = try resolveCwd(environment_arena_state.allocator(), .{ .allocator = alloc, .workspace_root = "/tmp" }, "/tmp");
     const command = "sleep 1; printf done";
     const authority = command_admission.CommandExecutionAuthority{ .shell_allowed = .{
         .fingerprint = .init(.{
             .command = command,
-            .resolved_cwd = "/tmp",
+            .resolved_cwd = tmp_cwd,
             .target_os = builtin.target.os.tag,
             .environment = environment,
         }),
@@ -5270,10 +5276,15 @@ const SteeringCancelTest = struct {
         arguments: []const u8,
         turn_id: u64,
     ) !Started {
+        const tmp_cwd = try resolveCwd(
+            self.environment_arena.allocator(),
+            .{ .allocator = self.alloc, .workspace_root = "/tmp" },
+            "/tmp",
+        );
         const authority = command_admission.CommandExecutionAuthority{ .shell_allowed = .{
             .fingerprint = .init(.{
                 .command = command,
-                .resolved_cwd = "/tmp",
+                .resolved_cwd = tmp_cwd,
                 .target_os = @import("builtin").target.os.tag,
                 .environment = self.environment,
             }),
