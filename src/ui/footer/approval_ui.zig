@@ -290,7 +290,9 @@ fn projectInlineCommand(
 /// Walks the wrapped segments of an encoded command at the panel's content
 /// width. Measurement and painting share this segmentation so the row count
 /// cannot drift from the painted rows. Both inline and alternate review
-/// prefer word boundaries and retain terminal-safe hard-cut fallback.
+/// prefer word boundaries and retain terminal-safe hard-cut fallback. Every
+/// segment, an empty one too, is a slice of the command, so a caller can tell
+/// where in the command it starts.
 pub const CommandSegmentIterator = struct {
     remaining: []const u8,
     content_width: usize,
@@ -317,15 +319,16 @@ pub const CommandSegmentIterator = struct {
         if (self.remaining.len == 0) {
             if (!self.trailing_empty_line) return null;
             self.trailing_empty_line = false;
-            return "";
+            return self.remaining;
         }
         if (self.content_width == 0) return error.CommandDoesNotFit;
 
         var line_end = std.mem.findScalar(u8, self.remaining, '\n') orelse
             self.remaining.len;
         if (line_end == 0) {
+            const empty_line = self.remaining[0..0];
             self.consumeHardLine(line_end);
-            return "";
+            return empty_line;
         }
         // Rows of only zero-width characters go with the break after them
         // (`display_width.zeroWidthRowsLenAtLineStart`). After a break the
@@ -378,6 +381,25 @@ pub const CommandSegmentIterator = struct {
         self.trailing_empty_line = self.remaining.len == 0;
     }
 };
+
+// From #6337's deep review (FXC-4655): the alternate screen finds the row
+// where the command starts by each segment's place in the command, so every
+// segment, an empty one too, is a slice of the command.
+test "every command segment, an empty one too, is a slice of the command" {
+    const command = try std.testing.allocator.dupe(u8, "# shell.run profile=user shell=/bin/bash\n\nprintf done\n");
+    defer std.testing.allocator.free(command);
+    var segments = CommandSegmentIterator.initContentWidth(command, 12);
+    var count: usize = 0;
+    var empty_count: usize = 0;
+    while (try segments.next()) |segment| : (count += 1) {
+        if (segment.len == 0) empty_count += 1;
+        const start = @intFromPtr(segment.ptr);
+        try std.testing.expect(start >= @intFromPtr(command.ptr));
+        try std.testing.expect(start + segment.len <= @intFromPtr(command.ptr) + command.len);
+    }
+    try std.testing.expectEqual(@as(usize, 2), empty_count);
+    try std.testing.expect(count > 3);
+}
 
 fn inlineCommandRows(encoded: []const u8, width: u16) !u16 {
     if (encoded.len == 0) return 1;
@@ -632,10 +654,11 @@ pub fn fileApprovalAffirmativeReady(
     shell: anytype,
     approval: ApprovalProjection,
 ) bool {
-    const settled = approval_readiness.settledFileApproval(shell, approval) orelse return false;
+    const file_request = approval.request.file orelse return false;
+    const settled = approval_readiness.settledApproval(shell, approval) orelse return false;
     const allocated_rows = approval_readiness.committedFooterApprovalRows(shell) orelse return false;
     return projectFileApproval(
-        settled.file_request,
+        file_request,
         approval.choice_index,
         settled.cols,
         allocated_rows,
@@ -1828,8 +1851,23 @@ fn writeApprovalPlaceholder(writer: *std.Io.Writer, placeholder: []const u8) !vo
     }
 }
 
+/// Each choice whose whole label a panel row `width` columns wide shows: a
+/// choice row is two spaces, a two-column marker, then the label, cut at the
+/// width (`approvalChoiceLine`). A label cut short hides the scope it grants.
+pub fn approvalChoiceLabelsWhole(approval: ApprovalProjection, width: u16) [3]bool {
+    var whole: [3]bool = @splat(false);
+    for (&whole, 0..) |*fits, choice| {
+        const label = approvalChoiceLabel(approval, @intCast(choice));
+        fits.* = label.len > 0 and 4 + text_utils.terminalSafeVisibleWidth(label) <= width;
+    }
+    return whole;
+}
+
+/// The fixed words a choice's row paints. An amended choice's row paints its
+/// prefix, then the person's own draft scrolled to fit the rest
+/// (`composeApprovalAmendmentPanelRow`).
 fn approvalChoiceLabel(approval: ApprovalProjection, choice: u8) []const u8 {
-    if (!approval.request.confirmation_only and approval.amendmentChoice() == choice) return approvalAmendmentLabel(choice);
+    if (!approval.request.confirmation_only and approval.amendmentChoice() == choice) return approvalChoicePrefix(choice);
     return requestChoiceLabel(approval.request, choice);
 }
 
@@ -1891,14 +1929,6 @@ fn addProgramStatusChoices(request: permission_request.PermissionRequest, messag
         // The message numbers each choice itself.
         message.addChoice(if (std.mem.find(u8, numbered, ". ")) |end| numbered[end + 2 ..] else numbered, false);
     }
-}
-
-fn approvalAmendmentLabel(choice: u8) []const u8 {
-    return switch (choice) {
-        0 => "1. Yes, and tell fx what to do next",
-        2 => "3. No, and tell fx what to do differently",
-        else => "",
-    };
 }
 
 fn approvalAmendmentPlaceholder(choice: u8) []const u8 {
@@ -3015,6 +3045,35 @@ test "approval panel renders typed amendment in the selected choice row" {
     defer row.deinit(std.testing.allocator);
     try std.testing.expect(std.mem.find(u8, row.items, "1. Yes, summarize it") != null);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.items) <= 120);
+}
+
+// From #6337's deep review (FXC-4655): an amended choice's row paints its
+// prefix and the person's own draft, which scrolls to fit, so the prefix is
+// the label a frame must show whole, not the placeholder before typing.
+test "an amended yes counts as whole when its row shows the prefix the row paints" {
+    const alloc = std.testing.allocator;
+    var prompt = ApprovalPrompt{};
+    defer prompt.deinit(alloc);
+    try std.testing.expect(try prompt.syncRequest(alloc, .{ .label = "shell.run touch amend-36-marker" }));
+    _ = try prompt.decision.apply(alloc, .tab, prompt.request.?.amendment_allowed, null);
+    for ("ok") |byte| {
+        _ = try prompt.decision.apply(alloc, .{ .insert_ascii = byte }, prompt.request.?.amendment_allowed, null);
+    }
+
+    var row = try composeApprovalPanelRow(alloc, prompt.projection().?, 36, 4, interaction_state.approval_panel_rows_compact);
+    defer row.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, row.items, "1. Yes, ok") != null);
+    try std.testing.expect(approvalChoiceLabelsWhole(prompt.projection().?, 36)[0]);
+
+    // The prefix needs its own room: "  ❯ 1. Yes, " is 12 columns.
+    try std.testing.expect(approvalChoiceLabelsWhole(prompt.projection().?, 12)[0]);
+    try std.testing.expect(!approvalChoiceLabelsWhole(prompt.projection().?, 11)[0]);
+
+    // A draft longer than the row scrolls inside it, and the prefix stays.
+    for ("and then summarize every file it touched") |byte| {
+        _ = try prompt.decision.apply(alloc, .{ .insert_ascii = byte }, prompt.request.?.amendment_allowed, null);
+    }
+    try std.testing.expect(approvalChoiceLabelsWhole(prompt.projection().?, 20)[0]);
 }
 
 test "approval panel keeps the amendment tail and cursor visible" {

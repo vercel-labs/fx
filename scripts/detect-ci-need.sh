@@ -95,10 +95,11 @@
 # each check that tmux-helpers.ts starts also runs when that file changes.
 #
 # All six run when the change touches build.zig, build.zig.zon,
-# .github/workflows/ci.yml, this script, scripts/ci-diff-base.sh, which picks
-# the base it diffs against, or scripts/download-tla2tools.sh and the
-# scripts/download-verified.sh it runs, which every one of them uses to fetch
-# TLC. A change to shared code the checks also run, such
+# .github/workflows/ci.yml, this script, the scripts/clean-git.sh it sources,
+# scripts/ci-diff-base.sh, which picks the base it diffs against, or
+# scripts/download-tla2tools.sh and the scripts/download-verified.sh it runs,
+# which every one of them uses to fetch TLC. A change to shared code the checks
+# also run, such
 # as the agent loop, is checked by the run on main. Set CI_NEED_REQUESTED to a
 # reason to force every check.
 #
@@ -107,6 +108,13 @@
 # when those files are set. Exits non-zero when either revision cannot be read,
 # so the checks fail instead of passing without having looked at the change.
 set -euo pipefail
+
+# git runs on the checked repository alone, whatever the shell set
+# (clean-git.sh, beside this script).
+clean_git_script="${BASH_SOURCE[0]}"
+[[ "$clean_git_script" == /* ]] || clean_git_script="$PWD/$clean_git_script"
+# shellcheck source=scripts/clean-git.sh
+source "${clean_git_script%/*}/clean-git.sh"
 
 if [ "$#" -ne 2 ]; then
   printf 'usage: %s <base-revision> <head-revision>\n' "$0" >&2
@@ -169,7 +177,7 @@ require_all() {
 }
 
 for revision in "$base" "$head"; do
-  if ! git rev-parse --verify --quiet "$revision^{commit}" >/dev/null; then
+  if ! clean_git . rev-parse --verify --quiet "$revision^{commit}" >/dev/null; then
     printf 'error: cannot read revision %s; CI cannot decide which checks to run\n' "$revision" >&2
     exit 1
   fi
@@ -178,7 +186,7 @@ done
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 
-if ! git -c core.quotePath=false diff --name-only --no-renames -z "$base" "$head" > "$tmp"; then
+if ! clean_git . -c core.quotePath=false diff --name-only --no-renames -z "$base" "$head" > "$tmp"; then
   printf 'error: git diff %s %s failed; CI cannot decide which checks to run\n' "$base" "$head" >&2
   exit 1
 fi
@@ -190,7 +198,7 @@ fi
 while IFS= read -r -d '' path; do
   [ -n "$path" ] || continue
   case "$path" in
-    .github/workflows/ci.yml | scripts/detect-ci-need.sh | scripts/ci-diff-base.sh)
+    .github/workflows/ci.yml | scripts/detect-ci-need.sh | scripts/ci-diff-base.sh | scripts/clean-git.sh)
       require_all "$path: the checks changed" ;;
     build.zig | build.zig.zon)
       require_all "$path: build configuration changed" ;;

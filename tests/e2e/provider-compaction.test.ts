@@ -1817,6 +1817,44 @@ describe("provider compaction", () => {
     });
   }, 240_000);
 
+  test.skipIf(!tmuxAvailable())("on GPT-6, a compaction the provider refuses as too long says the conversation is too long", async () => {
+    const gpt = FAMILIES.openai.model;
+    await withTerminal(gpt, { compaction: () => ({ kind: "overflow" }) }, async (terminal, { counts, edits }) => {
+      await runTurns(terminal, 1, 6);
+      await terminal.sendText("/compact");
+      await terminal.waitForText("Context will be compacted before your next message.", 15_000);
+      await terminal.waitForStableComposer(10_000);
+      await runTurns(terminal, 7, 7);
+      expect(counts.provider).toBeGreaterThanOrEqual(1);
+      expect(counts.fx).toBeGreaterThanOrEqual(1);
+      expect(flat(await terminal.captureFullScrollback())).toContain("The conversation is too long for the provider to compact, so fx is writing its own summary of every turn. This can take a few minutes.");
+      expect(edits).toEqual([]);
+    });
+  }, 240_000);
+
+  test.skipIf(!tmuxAvailable())("on GPT-6, overflow recovery says the conversation is too long before fx writes its own summary", async () => {
+    const gpt = FAMILIES.openai.model;
+    let refused = false;
+    // The first request of turn 7 is refused as too long; fx compacts with
+    // its own summary, since no request it could hand the provider fits.
+    const step = (request: { body: Body }) => {
+      if (!refused && lastUserText(request.body).includes("TURN 7")) {
+        refused = true;
+        return { kind: "overflow" as const };
+      }
+      return terminalStep(request);
+    };
+    await withTerminal(gpt, { step }, async (terminal, { counts, edits }) => {
+      await runTurns(terminal, 1, 6);
+      await runTurns(terminal, 7, 7);
+      expect(refused).toBe(true);
+      expect(counts.provider).toBe(0);
+      expect(counts.fx).toBeGreaterThanOrEqual(1);
+      expect(flat(await terminal.captureFullScrollback())).toContain("The conversation is too long for the provider to compact, so fx is writing its own summary of every turn. This can take a few minutes.");
+      expect(edits).toEqual([]);
+    });
+  }, 240_000);
+
   test.skipIf(!tmuxAvailable())("a /compact after a switch from a waiting Claude compaction to GPT-6 notes GPT-6's saved thinking, and the next message compacts on GPT-6", async () => {
     const models = Object.values(FAMILIES).map((family) => ({ id: family.model, type: "language", tags: ["tool-use", "reasoning"], context_window: 400_000, max_tokens: 8192 }));
     const claude = FAMILIES.anthropic.model, gpt = FAMILIES.openai.model;

@@ -134,17 +134,8 @@ fn skillSourceScopeLabel(source: skill_runtime.SkillSource) []const u8 {
     return switch (source) {
         .global_fx => "fx · Global",
         .workspace_fx => "fx · Workspace",
-        .workspace_shared => "fx · Workspace",
-        .workspace_opencode => "OpenCode · Workspace",
-        .global_opencode => "OpenCode · Global",
-        .workspace_codex => "Codex · Workspace",
-        .global_codex => "Codex · Global",
-        .workspace_claude => "Claude · Workspace",
-        .global_claude => "Claude · Global",
         .workspace_agents => "Agents · Workspace",
         .global_agents => "Agents · Global",
-        .workspace_claw => "Claw · Workspace",
-        .global_claw => "Claw · Global",
         .mod => "Mod",
     };
 }
@@ -161,7 +152,7 @@ test "skills menu shows a plain title, only the active source, and single-line r
     const alloc = std.testing.allocator;
     const skills = [_]skill_runtime.Skill{
         testSkill("managed", .global_fx),
-        testSkill("workspace", .workspace_codex),
+        testSkill("workspace", .workspace_agents),
     };
     const projection: SkillsMenuProjection = .{ .active = true, .items = &skills, .selected_index = 1 };
     var prepared = try prepareInlineSkillsMenu(alloc, projection, 8);
@@ -175,7 +166,7 @@ test "skills menu shows a plain title, only the active source, and single-line r
     try std.testing.expect(std.mem.find(u8, title.items, "< All >") != null);
     try std.testing.expect(std.mem.find(u8, title.items, "skills 2") == null);
     try std.testing.expect(std.mem.find(u8, title.items, "Skills") == null);
-    try std.testing.expect(std.mem.find(u8, title.items, "OpenCode") == null);
+    try std.testing.expect(std.mem.find(u8, title.items, "Agents") == null);
 
     var gap = try composeSkillsMenuRow(alloc, prepared, 1, 120);
     defer gap.deinit(alloc);
@@ -185,7 +176,7 @@ test "skills menu shows a plain title, only the active source, and single-line r
     defer selected.deinit(alloc);
     try std.testing.expect(std.mem.startsWith(u8, selected.items, ui_render.selected_completion_style));
     try std.testing.expect(std.mem.find(u8, selected.items, "workspace") != null);
-    try std.testing.expect(std.mem.find(u8, selected.items, "Codex · Workspace") != null);
+    try std.testing.expect(std.mem.find(u8, selected.items, "Agents · Workspace") != null);
     try std.testing.expect(std.mem.find(u8, selected.items, "description") == null);
     try std.testing.expect(std.mem.find(u8, selected.items, "›") == null);
 
@@ -231,7 +222,7 @@ test "inline skills menu reserves a more row and prioritizes selection when tiny
 test "prepared skills menu borrows one indexed query without allocating" {
     const skills = [_]skill_runtime.Skill{
         testSkill("ignored", .global_fx),
-        testSkill("selected", .global_codex),
+        testSkill("selected", .global_agents),
     };
     const actual_indices = [_]u32{1};
     const projection: SkillsMenuProjection = .{
@@ -259,7 +250,7 @@ test "skills menu empty states name the reason and the next step" {
     const cases = [_]struct { projection: SkillsMenuProjection, message: []const u8, hint: []const u8 }{
         .{ .projection = .{ .active = true, .items = &.{} }, .message = "no skills.", .hint = "add one to ~/.fx/skills." },
         .{ .projection = .{ .active = true, .items = &skills, .query = "missing" }, .message = "no matching skills.", .hint = "" },
-        .{ .projection = .{ .active = true, .items = &skills, .source_filter = .codex }, .message = "no Codex skills.", .hint = "press tab to change the source." },
+        .{ .projection = .{ .active = true, .items = &skills, .source_filter = .agents }, .message = "no Agents skills.", .hint = "press tab to change the source." },
     };
     for (cases) |case| {
         var prepared = try prepareInlineSkillsMenu(alloc, case.projection, 6);
@@ -298,10 +289,10 @@ test "skills menu clips long names with a Unicode ellipsis" {
 test "skills menu source column stays fixed across scroll windows" {
     const alloc = std.testing.allocator;
     const skills = [_]skill_runtime.Skill{
-        testSkill("one", .global_opencode),
-        testSkill("longest-skill-name", .global_opencode),
-        testSkill("three", .global_opencode),
-        testSkill("four", .global_opencode),
+        testSkill("one", .global_agents),
+        testSkill("longest-skill-name", .global_agents),
+        testSkill("three", .global_agents),
+        testSkill("four", .global_agents),
     };
 
     var first_window = try prepareInlineSkillsMenu(alloc, .{ .active = true, .items = &skills }, 4);
@@ -314,8 +305,8 @@ test "skills menu source column stays fixed across scroll windows" {
     var second_row = try composeSkillsMenuRow(alloc, second_window, 2, 80);
     defer second_row.deinit(alloc);
 
-    const first_scope = std.mem.find(u8, first_row.items, "OpenCode · Global") orelse return error.MissingFirstScope;
-    const second_scope = std.mem.find(u8, second_row.items, "OpenCode · Global") orelse return error.MissingSecondScope;
+    const first_scope = std.mem.find(u8, first_row.items, "Agents · Global") orelse return error.MissingFirstScope;
+    const second_scope = std.mem.find(u8, second_row.items, "Agents · Global") orelse return error.MissingSecondScope;
     // Two-cell indent, the widest name, and the six-cell gap.
     try std.testing.expectEqual(@as(usize, 26), display_width.visibleWidthIgnoringAnsi(first_row.items[0..first_scope]));
     try std.testing.expectEqual(@as(usize, 26), display_width.visibleWidthIgnoringAnsi(second_row.items[0..second_scope]));

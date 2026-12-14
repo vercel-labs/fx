@@ -20,6 +20,7 @@ const debug_trace = @import("../../core/shared/debug_trace.zig");
 const net_proxy = @import("../../core/shared/net_proxy.zig");
 const gateway_client = @import("../../gateway/client.zig");
 const model_capabilities = @import("../../core/config/model_capabilities.zig");
+const refusal_reason = @import("refusal_reason.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -412,9 +413,13 @@ fn sendReview(
     var wiping: secret.Wiping = .init(alloc);
     var client = net_proxy.newClient(wiping.allocator());
     defer client.deinit();
-    // An answer at the cap fills this room and ends; a larger one fails the
-    // write of its first byte past it, which is the one check of the cap.
-    const answer_buffer = try wiping.allocator().alloc(u8, jev_answer_max_bytes);
+    // The room is one byte larger than the cap. An answer that ends when its
+    // server closes the connection, with no Content-Length and no chunks,
+    // asks the room for one more byte before it reads that end, so a room of
+    // exactly the cap would refuse an answer at the cap. An answer one byte
+    // past the cap fills the room and fails the length check below; a larger
+    // one fails the write of its byte past the room.
+    const answer_buffer = try wiping.allocator().alloc(u8, jev_answer_max_bytes + 1);
     defer wiping.allocator().free(answer_buffer);
     var out: std.Io.Writer = .fixed(answer_buffer);
 
@@ -445,10 +450,13 @@ fn sendReview(
         return outcome;
     };
     if (cancel_flag.load(.seq_cst)) return .cancelled;
+    if (out.buffered().len > jev_answer_max_bytes) return answerTooLarge();
 
     const status_code: u16 = @backingInt(result.status);
     if (result.status != .ok) {
-        const failure = permission_auto_classifier.TransportFailure.ofHttpStatus(status_code, null);
+        var failure = permission_auto_classifier.TransportFailure.ofHttpStatus(status_code, null);
+        // Only AI Gateway's words are a gateway reason; TypeSafe's own server keeps the status alone.
+        if (config.via_gateway) failure.gateway_reason = try refusal_reason.of(alloc, result.status, out.buffered(), config.api_key);
         debug_trace.logf("permission", "event=auto_review_typesafe_transport result=failed kind={s} http_status={d}", .{ @tagName(failure.kind), status_code });
         return .{ .failed = failure };
     }
@@ -572,8 +580,11 @@ test "jev decision parsing rejects malformed and out-of-contract bodies" {
 test "a jev answer's token count that no count can be is left out, and its decision stands" {
     const alloc = std.testing.allocator;
     // A negative count fits the JSON integer but no count. A count past the
-    // JSON integer's range comes as a number string.
+    // JSON integer's range comes as a number string. A count at either end of
+    // the range, 0 and the JSON integer's largest, is kept.
     const cases = [_]struct { body: []const u8, decision: []const u8, input: ?u64, output: ?u64 }{
+        .{ .body = "{\"answers\":{\"decision\":{\"choice\":\"clear\"}},\"usage\":{\"input_tokens\":0,\"output_tokens\":9223372036854775807}}", .decision = "clear", .input = 0, .output = 9223372036854775807 },
+        .{ .body = "{\"answers\":{\"decision\":{\"choice\":\"caution\"}},\"usage\":{\"inputTokens\":9223372036854775807,\"outputTokens\":0}}", .decision = "caution", .input = 9223372036854775807, .output = 0 },
         .{ .body = "{\"answers\":{\"decision\":{\"choice\":\"clear\"}},\"usage\":{\"input_tokens\":-1,\"output_tokens\":71}}", .decision = "clear", .input = null, .output = 71 },
         .{ .body = "{\"answers\":{\"decision\":{\"choice\":\"caution\"}},\"usage\":{\"inputTokens\":350,\"outputTokens\":-9223372036854775808}}", .decision = "caution", .input = 350, .output = null },
         .{ .body = "{\"answers\":{\"decision\":{\"choice\":\"clear\"}},\"usage\":{\"input_tokens\":18446744073709551616,\"output_tokens\":9223372036854775808}}", .decision = "clear", .input = null, .output = null },
@@ -658,15 +669,17 @@ test "a jev answer one byte past its cap is a failed review, and one at the cap 
     const alloc = std.testing.allocator;
     var cancel = std.atomic.Value(bool).init(false);
     const deadline: std.Io.Clock.Timestamp = .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(5000) });
-    // With a Content-Length and in chunks, whose reader reads the last chunk
-    // only after the body's last byte: a room one byte larger or smaller than
-    // the cap reads one of these answers the wrong way.
-    for ([_]bool{ false, true }) |chunked| for ([_]usize{ jev_answer_max_bytes - 1, jev_answer_max_bytes, jev_answer_max_bytes + 1, jev_answer_max_bytes + 2 }) |len| {
-        errdefer std.debug.print("answer bytes: {d} chunked: {}\n", .{ len, chunked });
+    // With a Content-Length; in chunks, whose reader reads the last chunk only
+    // after the body's last byte; and up to the server's close, whose reader
+    // asks for room for one more byte before it reads the close: a room of
+    // exactly the cap, or a check of the room alone, reads one of these
+    // answers the wrong way.
+    for ([_]FakeJevServer.Framing{ .content_length, .chunked, .close_delimited }) |framing| for ([_]usize{ jev_answer_max_bytes - 1, jev_answer_max_bytes, jev_answer_max_bytes + 1, jev_answer_max_bytes + 2 }) |len| {
+        errdefer std.debug.print("answer bytes: {d} framing: {s}\n", .{ len, @tagName(framing) });
         var server = try FakeJevServer.init(.padded_ok);
         defer server.deinit();
         server.padded_len = len;
-        server.chunked = chunked;
+        server.framing = framing;
         try server.start();
         var config = Config{ .api_key = "test-key", .endpoint = server.url };
         switch (try sendReview(@ptrCast(&config), alloc, "jev-latest", "{}", deadline, &cancel)) {
@@ -740,6 +753,41 @@ test "the permission reviewer wipes a refusal body that quotes its key" {
     try scan.expectWiped();
 }
 
+test "a review AI Gateway refuses keeps its reason, with the key masked" {
+    var cancel = std.atomic.Value(bool).init(false);
+    const deadline: std.Io.Clock.Timestamp = .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(5000) });
+
+    var budget = try FakeJevServer.initWithPath(.budget_refused, "/v4/ai/evaluation-model");
+    defer budget.deinit();
+    try budget.start();
+    var budget_config = Config{ .api_key = "gw-key", .endpoint = budget.url, .via_gateway = true };
+    const spent = try sendReview(@ptrCast(&budget_config), std.testing.allocator, gateway_model_id, "{}", deadline, &cancel);
+    try std.testing.expectEqual(@as(u16, 402), spent.failed.http_status);
+    try std.testing.expectEqualStrings("User budget exceeded. (HTTP 402 · quota_for_entity_exceeded)", spent.failed.gateway_reason.text());
+
+    var echoing = try FakeJevServer.initWithPath(.echoing_unauthorized, "/v4/ai/evaluation-model");
+    defer echoing.deinit();
+    try echoing.start();
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var echoing_config = Config{ .api_key = "SECRET_MARK", .endpoint = echoing.url, .via_gateway = true };
+    const refused = try sendReview(@ptrCast(&echoing_config), scan.allocator(), gateway_model_id, "{}", deadline, &cancel);
+    const reason = refused.failed.gateway_reason.text();
+    try std.testing.expect(std.mem.startsWith(u8, reason, "refused *********** x"));
+    try std.testing.expect(std.mem.find(u8, reason, "SECRET_MARK") == null);
+    try scan.expectWiped();
+}
+
+test "a review that TypeSafe's own server refuses keeps no gateway reason" {
+    var server = try FakeJevServer.init(.budget_refused);
+    defer server.deinit();
+    try server.start();
+    var cancel = std.atomic.Value(bool).init(false);
+    var config = Config{ .api_key = "test-key", .endpoint = server.url };
+    const refused = try sendReview(@ptrCast(&config), std.testing.allocator, "jev-latest", "{}", .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(5000) }), &cancel);
+    try std.testing.expectEqual(@as(u16, 402), refused.failed.http_status);
+    try std.testing.expectEqualStrings("", refused.failed.gateway_reason.text());
+}
+
 test "the fake jev server stops when no client connects" {
     var server = try FakeJevServer.init(.ok);
     defer server.deinit();
@@ -752,8 +800,11 @@ test "the fake jev server stops when no client connects" {
 
 const FakeJevServer = struct {
     /// `padded_ok`: `ok_body` and then spaces, `padded_len` bytes in all,
-    /// sent in chunks when `chunked` is set.
-    const Mode = enum { ok, internal_error, echoing_unauthorized, padded_ok };
+    /// framed as `framing` says.
+    const Mode = enum { ok, internal_error, echoing_unauthorized, padded_ok, budget_refused };
+    /// How the answer says where its body ends: by its Content-Length, by its
+    /// last chunk, or by the server closing the connection after it.
+    const Framing = enum { content_length, chunked, close_delimited };
     /// The largest chunk of a chunked `padded_ok` answer.
     const chunk_bytes = 64 * 1024;
     const ok_body =
@@ -762,13 +813,17 @@ const FakeJevServer = struct {
     /// A refusal that quotes the key the test sends, padded by `echoing_body_pad` bytes.
     const echoing_body_head = "{\"error\":{\"message\":\"refused SECRET_MARK ";
     const echoing_body_pad = 8 * 1024;
+    /// AI Gateway's answer once the key's user budget is spent.
+    const budget_body =
+        \\{"error":{"code":"quota_for_entity_exceeded","message":"User budget exceeded."}}
+    ;
 
     io_backend: std.Io.Threaded = .init_single_threaded,
     server: std.Io.net.Server,
     url: []u8,
     mode: Mode,
     padded_len: usize = 0,
-    chunked: bool = false,
+    framing: Framing = .content_length,
     path: []const u8 = "/v1/systemone",
     serving: testing_listener.ServerThread = .{},
     failure: ?anyerror = null,
@@ -819,8 +874,21 @@ const FakeJevServer = struct {
     fn serveOne(self: *FakeJevServer) void {
         defer self.serving.done.store(true, .seq_cst);
         self.serveOneFallible() catch |err| {
+            // The client stops reading an answer past its cap and closes the
+            // connection, so a write after that can fail; the test checks
+            // the client's refusal.
+            if (err == error.WriteFailed and self.mode == .padded_ok and self.padded_len > jev_answer_max_bytes) return;
             self.failure = err;
         };
+    }
+
+    /// The length the request head's Content-Length names, or 0 without one.
+    fn requestBodyLength(head: []const u8) usize {
+        const name = "\r\ncontent-length:";
+        const at = std.ascii.findIgnoreCase(head, name) orelse return 0;
+        const rest = head[at + name.len ..];
+        const end = std.mem.findScalar(u8, rest, '\r') orelse return 0;
+        return std.fmt.parseInt(usize, std.mem.trim(u8, rest[0..end], " "), 10) catch 0;
     }
 
     fn serveOneFallible(self: *FakeJevServer) !void {
@@ -846,26 +914,34 @@ const FakeJevServer = struct {
             tail = .{ tail[1], tail[2], tail[3], byte };
             if (std.mem.eql(u8, &tail, "\r\n\r\n")) break;
         }
+        // A close with request bytes still unread resets the connection, and
+        // the client can lose the answer's last bytes to it.
+        reader.interface.discardAll(requestBodyLength(self.captured())) catch |err| switch (err) {
+            error.EndOfStream => {},
+            else => return err,
+        };
         const body: []const u8 = switch (self.mode) {
             .ok, .padded_ok => ok_body,
             .internal_error => "internal error",
             .echoing_unauthorized => echoing_body_head,
+            .budget_refused => budget_body,
         };
         const status: []const u8 = switch (self.mode) {
             .ok, .padded_ok => "200 OK",
             .internal_error => "500 Internal Server Error",
             .echoing_unauthorized => "401 Unauthorized",
+            .budget_refused => "402 Payment Required",
         };
         // The echoing body is long, so the client's buffer grows while it reads it.
         const pad: usize = switch (self.mode) {
             .echoing_unauthorized => echoing_body_pad,
             .padded_ok => self.padded_len - ok_body.len,
-            .ok, .internal_error => 0,
+            .ok, .internal_error, .budget_refused => 0,
         };
         const body_end: []const u8 = if (self.mode == .echoing_unauthorized) "\"}}" else "";
         var write_buffer: [4096]u8 = undefined;
         var writer = stream.writer(zio, &write_buffer);
-        if (self.chunked) {
+        if (self.framing == .chunked) {
             try writer.interface.print("HTTP/1.1 {s}\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n{x}\r\n{s}\r\n", .{ status, body.len, body });
             var left = pad;
             while (left > 0) {
@@ -879,7 +955,11 @@ const FakeJevServer = struct {
             try writer.interface.flush();
             return;
         }
-        try writer.interface.print("HTTP/1.1 {s}\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ status, body.len + pad + body_end.len, body });
+        try writer.interface.print("HTTP/1.1 {s}\r\ncontent-type: application/json\r\n", .{status});
+        // Without a Content-Length, the body ends where the server closes the
+        // connection, after this function returns.
+        if (self.framing == .content_length) try writer.interface.print("content-length: {d}\r\n", .{body.len + pad + body_end.len});
+        try writer.interface.print("connection: close\r\n\r\n{s}", .{body});
         try writer.interface.splatByteAll(if (self.mode == .padded_ok) ' ' else 'x', pad);
         try writer.interface.writeAll(body_end);
         try writer.interface.flush();
