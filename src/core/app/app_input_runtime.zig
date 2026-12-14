@@ -27533,3 +27533,121 @@ test "a control answer grants a command approval no frame showed, and a file app
         try std.testing.expect(app.agent().approval_prompt.isActive());
     }
 }
+
+/// Hands the reader one whole OSC 5522 read whose data is `bytes` under
+/// `mime_b64`, as the terminal sends it.
+fn deliverTestClipboardRead(app: *RoutingFakeApp, ok_meta: []const u8, mime_b64: []const u8, bytes: []const u8) !void {
+    const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
+    const ok_body = try app.alloc.print("type=read:status=OK{s}", .{ok_meta});
+    defer app.alloc.free(ok_body);
+    const b64 = try app.alloc.alloc(u8, std.base64.standard.Encoder.calcSize(bytes.len));
+    defer app.alloc.free(b64);
+    _ = std.base64.standard.Encoder.encode(b64, bytes);
+    const data_body = try app.alloc.print("type=read:status=DATA:mime={s};{s}", .{ mime_b64, b64 });
+    defer app.alloc.free(data_body);
+    for ([_][]const u8{ ok_body, data_body, "type=read:status=DONE" }) |body| {
+        reader.beginPacket(app.alloc, 10);
+        for (body) |byte| _ = reader.feedOwnedByte(app.alloc, byte, 10);
+        for ("\x1b\\") |byte| _ = reader.feedOwnedByte(app.alloc, byte, 10);
+    }
+}
+
+/// What the composer and the approval hold after a landing outside the byte
+/// stream that came while a bracketed paste's start marker was half read.
+fn expectHalfMarkerPasteAnswersNothing(app: *RoutingFakeApp) !void {
+    // The rest of the marker, and a body that answers the approval if it is
+    // read as keys: `1` grants it once, and Enter submits.
+    try feedRoutingBytes(app, "0~1\r\x1b[201~");
+    try std.testing.expectEqual(@as(?ToolPermissionDecision, null), app.agent().worker.submitted_permission);
+    try std.testing.expect(app.agent().approval_prompt.isActive());
+}
+
+test "a paste event's text that lands while a bracketed paste's start marker is half read keeps the marker, so the paste answers no approval" {
+    const reply_rt = @import("terminal_clipboard_runtime.zig").Runtime(RoutingFakeApp);
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    var write_buf: [1024]u8 = undefined;
+    var write_sink: std.Io.Writer = .fixed(&write_buf);
+    app.terminal.test_write_sink = &write_sink;
+    // The terminal's paste event, and fx's request for its text, while the composer has the keys.
+    try deliverTestClipboardRead(&app, ":pw=c2VjcmV0MTIz", "Lg==", "text/plain");
+    try reply_rt.collectFacts(&app);
+    try std.testing.expect(app.terminal_input_runtime.terminal_clipboard_reader.pending());
+    try installRoutingCommandApproval(&app);
+    showRoutingApproval(&app);
+
+    // One read holds the text and the start of a bracketed paste's marker;
+    // the tick lands the text after the read.
+    try deliverTestClipboardRead(&app, "", "dGV4dC9wbGFpbg==", "cliptext");
+    for ("\x1b[20") |byte| try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expect(app.terminal_input_runtime.hasPendingTerminalAction());
+    try reply_rt.collectFacts(&app);
+    try std.testing.expectEqualStrings("cliptext", app.input_runtime.edit_state.input.items);
+
+    try expectHalfMarkerPasteAnswersNothing(&app);
+}
+
+test "a Ctrl+V clipboard read that finds no image while a bracketed paste's start marker is half read keeps the marker, so the paste answers no approval" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    var held: HeldClipboardRead = .{};
+    app.clipboard_read.loader = held.loader();
+    app.clipboard_text = "cliptext";
+    // Ctrl+V while the composer has the keys: fx's image read runs off the loop.
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expect(clipboardReadStarted(&app.clipboard_read));
+    try installRoutingCommandApproval(&app);
+    showRoutingApproval(&app);
+
+    // The start of a bracketed paste's marker, then the read finds no image
+    // and the tick pastes the clipboard text.
+    for ("\x1b[20") |byte| try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expect(app.terminal_input_runtime.hasPendingTerminalAction());
+    held.release.set(std.testing.io);
+    try collectRoutingClipboardRead(&app);
+    try std.testing.expectEqualStrings("cliptext", app.input_runtime.edit_state.input.items);
+
+    try expectHalfMarkerPasteAnswersNothing(&app);
+}
+
+test "a bracketed paste whose start marker is split across two reads, with no landing between them, answers no approval" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try installRoutingCommandApproval(&app);
+    showRoutingApproval(&app);
+
+    for ("\x1b[20") |byte| try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expect(app.terminal_input_runtime.hasPendingTerminalAction());
+
+    try expectHalfMarkerPasteAnswersNothing(&app);
+}
+
+test "a lone Esc that waits in the terminal's input when a paste event's text lands is still the person's Esc" {
+    const alloc = std.testing.allocator;
+    const reply_rt = @import("terminal_clipboard_runtime.zig").Runtime(RoutingFakeApp);
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    var write_buf: [1024]u8 = undefined;
+    var write_sink: std.Io.Writer = .fixed(&write_buf);
+    app.terminal.test_write_sink = &write_sink;
+    try deliverTestClipboardRead(&app, ":pw=c2VjcmV0MTIz", "Lg==", "text/plain");
+    try reply_rt.collectFacts(&app);
+    try std.testing.expect(app.terminal_input_runtime.terminal_clipboard_reader.pending());
+
+    // The person presses Esc; only the escape timeout tells it from the
+    // start of a sequence, and the text lands before it.
+    try deliverTestClipboardRead(&app, "", "dGV4dC9wbGFpbg==", "cliptext");
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
+    try reply_rt.collectFacts(&app);
+    try std.testing.expectEqualStrings("cliptext", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.terminal_input_runtime.hasPendingTerminalAction());
+    try Runtime(RoutingFakeApp).flushPendingEscape(&app, (&app).agent(), 0);
+
+    // That Esc arms the draft's clear, so a second one clears it.
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).flushPendingEscape(&app, (&app).agent(), 0);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+}
