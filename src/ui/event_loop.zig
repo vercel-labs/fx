@@ -57,17 +57,22 @@ fn handleCollectedByte(callbacks: EventLoopCallbacks, should_exit: *const bool, 
     if (ended(callbacks.ctx)) try callbacks.settle_delivery_epoch(callbacks.ctx);
 }
 
-/// Settles the delivery a read ended though the terminal still holds
-/// bytes: the read that handed on the type-ahead's paste end marker ends
-/// one, so a key typed after raw mode is a delivery of its own
-/// (`TerminalState.takeTypeaheadEnd`).
-fn settleTypeaheadEnd(terminal: anytype, callbacks: EventLoopCallbacks) !void {
+/// Whether the read just taken ended a delivery at the type-ahead's paste
+/// end marker: it handed the marker on with nothing else waiting
+/// (`TerminalState.takeTypeaheadEnd`), and nothing waits right after it. The
+/// delivery ends where a poll finds nothing, as every delivery does; this
+/// poll only comes before the read's bytes are handled, not after, so a key
+/// typed after raw mode while they are handled is a delivery of its own, and
+/// never the paste's suffix, which would drop it. A byte that already waits
+/// keeps the paste's suffix protection.
+fn typeaheadEndSettles(terminal: anytype) !bool {
     const Terminal = switch (@typeInfo(@TypeOf(terminal))) {
         .pointer => |pointer| pointer.child,
         else => @TypeOf(terminal),
     };
-    if (comptime !@hasDecl(Terminal, "takeTypeaheadEnd")) return;
-    if (terminal.takeTypeaheadEnd()) try callbacks.settle_delivery_epoch(callbacks.ctx);
+    if (comptime !@hasDecl(Terminal, "takeTypeaheadEnd")) return false;
+    if (!terminal.takeTypeaheadEnd()) return false;
+    return !(try terminal.pollInput(0)).readable;
 }
 
 /// Once a byte ends fx, the rest of its read is never handled: traces how
@@ -105,6 +110,7 @@ pub fn pump_ready_input(terminal: anytype, should_exit: *bool, callbacks: EventL
         }
 
         handled_input = true;
+        const end_settles = try typeaheadEndSettles(terminal);
         record_tape.recordStdin(buf[0..read_len]);
         for (buf[0..read_len], 0..) |byte, index| {
             try callbacks.handle_byte(callbacks.ctx, byte);
@@ -113,7 +119,7 @@ pub fn pump_ready_input(terminal: anytype, should_exit: *bool, callbacks: EventL
                 return .requested_exit;
             }
         }
-        try settleTypeaheadEnd(terminal, callbacks);
+        if (end_settles) try callbacks.settle_delivery_epoch(callbacks.ctx);
         poll_result = try terminal.pollInput(0);
     }
 
@@ -160,6 +166,7 @@ pub fn run(terminal: anytype, should_exit: *bool, poll_timeout_ms: i32, callback
                 return .input_closed;
             }
 
+            const end_settles = try typeaheadEndSettles(terminal);
             record_tape.recordStdin(buf[0..read_len]);
             for (buf[0..read_len], 0..) |byte, index| {
                 try callbacks.handle_byte(callbacks.ctx, byte);
@@ -168,7 +175,7 @@ pub fn run(terminal: anytype, should_exit: *bool, poll_timeout_ms: i32, callback
                     return .requested_exit;
                 }
             }
-            try settleTypeaheadEnd(terminal, callbacks);
+            if (end_settles) try callbacks.settle_delivery_epoch(callbacks.ctx);
             poll_result = try terminal.pollInput(0);
         }
 
@@ -304,15 +311,24 @@ fn useLongerPollTimeout(_: *anyopaque, default_timeout_ms: i32) i32 {
 }
 
 /// The delivery trace of `pump_ready_input` over a terminal that hands on a
-/// type-ahead paste, then has "e" ready at once: a byte per handled byte, and
-/// `|` per settled delivery.
-fn typeaheadEndTrace(end_is_boundary: bool, out: []u8) ![]const u8 {
+/// type-ahead paste, then "e": a byte per handled byte, and `|` per settled
+/// delivery. `end_is_boundary` says nothing but its text waited when the
+/// paste ended; `waits_after_read`, that "e" already waits right after the
+/// read that handed the end marker on.
+fn typeaheadEndTrace(end_is_boundary: bool, waits_after_read: bool, out: []u8) ![]const u8 {
     const Terminal = struct {
         step: usize = 0,
+        polls_after_read: usize = 0,
         end_is_boundary: bool,
+        waits_after_read: bool,
         ended: bool = false,
 
         pub fn pollInput(self: *@This(), _: i32) !shell_runtime.PollResult {
+            if (self.step == 1) {
+                defer self.polls_after_read += 1;
+                // Right after the end marker's read, "e" waits only if it came with it.
+                if (self.polls_after_read == 0) return .{ .readable = self.waits_after_read };
+            }
             return .{ .readable = self.step < 2 };
         }
         pub fn read(self: *@This(), out_buf: []u8) !usize {
@@ -348,7 +364,7 @@ fn typeaheadEndTrace(end_is_boundary: bool, out: []u8) ![]const u8 {
         }
         fn commit(_: *anyopaque) !void {}
     };
-    var terminal: Terminal = .{ .end_is_boundary = end_is_boundary };
+    var terminal: Terminal = .{ .end_is_boundary = end_is_boundary, .waits_after_read = waits_after_read };
     var trace: Trace = .{ .events = out };
     var should_exit = false;
     _ = try pump_ready_input(&terminal, &should_exit, .{
@@ -362,14 +378,15 @@ fn typeaheadEndTrace(end_is_boundary: bool, out: []u8) ![]const u8 {
     return out[0..trace.len];
 }
 
-test "the event loop settles a delivery at a type-ahead paste end that nothing waited after, so a later key is a delivery of its own" {
+test "the event loop settles a delivery at a type-ahead paste end that nothing waits after, so a key that comes while its bytes are handled is a delivery of its own" {
     var out: [32]u8 = undefined;
-    try std.testing.expectEqualStrings("\x1b[200~ab\x1b[201~|e|", try typeaheadEndTrace(true, &out));
+    try std.testing.expectEqualStrings("\x1b[200~ab\x1b[201~|e|", try typeaheadEndTrace(true, false, &out));
 }
 
-test "a type-ahead paste end that bytes waited after settles no delivery, so they stay its suffix" {
+test "a type-ahead paste end that a byte waits after, or that bytes waited after at its end, settles no delivery, so they stay its suffix" {
     var out: [32]u8 = undefined;
-    try std.testing.expectEqualStrings("\x1b[200~ab\x1b[201~e|", try typeaheadEndTrace(false, &out));
+    try std.testing.expectEqualStrings("\x1b[200~ab\x1b[201~e|", try typeaheadEndTrace(true, true, &out));
+    try std.testing.expectEqualStrings("\x1b[200~ab\x1b[201~e|", try typeaheadEndTrace(false, true, &out));
 }
 
 test "event loop commits once after every byte from the current read" {

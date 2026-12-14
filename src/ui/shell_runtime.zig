@@ -393,7 +393,7 @@ pub const TerminalState = struct {
             switch (ready_read.afterReady(self.read(&byte))) {
                 .bytes => {
                     launch.feed(byte[0]);
-                    if (self.takeTypeaheadEnd()) launch.endDelivery();
+                    if (self.takeTypeaheadEnd() and self.nothingWaits()) launch.endDelivery();
                 },
                 // Past the deadline, nothing waits after all.
                 .again => if (remaining_ms == 0) return launch.giveUp(.no_answer),
@@ -420,7 +420,7 @@ pub const TerminalState = struct {
             const n = self.read(&byte) catch return;
             if (n == 0) return;
             launch.feed(byte[0]);
-            if (self.takeTypeaheadEnd()) launch.endDelivery();
+            if (self.takeTypeaheadEnd() and self.nothingWaits()) launch.endDelivery();
         }
     }
 
@@ -632,9 +632,11 @@ pub const TerminalState = struct {
     }
 
     /// True once, right after a read handed on the end marker of a type-ahead
-    /// paste whose end was a delivery's: nothing waited in the tty but its
-    /// text (`Typeahead.takeEnd`). A key typed after it is a delivery of its
-    /// own, never the paste's suffix, which would drop it (`RULES.md` R3.8).
+    /// paste whose end may be a delivery's: nothing waited in the tty but its
+    /// text (`Typeahead.takeEnd`). Its reader ends the delivery there only
+    /// when nothing waits right after that read either, so a key typed later
+    /// is a delivery of its own, never the paste's suffix, which would drop it
+    /// (`RULES.md` R3.8), and a byte that already waits stays the suffix.
     pub fn takeTypeaheadEnd(self: *TerminalState) bool {
         return self.typeahead.takeEnd();
     }
@@ -658,6 +660,13 @@ pub const TerminalState = struct {
     pub fn inputWaiting(self: TerminalState) bool {
         const state = self.peekInput() catch return false;
         return state.readable;
+    }
+
+    /// Whether no terminal byte waits now, as far as fx can tell: a peek that
+    /// fails says a byte may wait.
+    pub fn nothingWaits(self: TerminalState) bool {
+        const state = self.peekInput() catch return false;
+        return !state.readable;
     }
 
     /// What stdin holds now, without waiting. It polls stdin alone, so a

@@ -159,7 +159,7 @@ fn readBackgroundBytes(terminal_state: *shell_runtime.TerminalState, deadline_ms
             .ended, .failed => break,
         };
         read.len += n;
-        if (terminal_state.takeTypeaheadEnd()) read.delivery_ends.set(read.len - 1);
+        if (terminal_state.takeTypeaheadEnd() and terminal_state.nothingWaits()) read.delivery_ends.set(read.len - 1);
         if (fenceStart(read.bytes()) != null) break;
     }
     // The read stopped at the fence or the end of `buf`, which the bytes decided, not the terminal: bytes still
