@@ -4327,7 +4327,7 @@ describe("fx ask's late probe answers and pasted text", () => {
       FX_SOUND: "0",
       FX_AUTO_UPGRADE: "0",
       FX_TRACE_LOG: trace,
-      FX_TRACE_SCOPES: "ask,cli_ask",
+      FX_TRACE_SCOPES: "ask,cli_ask,decision",
     };
     // The settings' permission mode decides.
     for (const [name, value] of Object.entries(gatewayEnv(home, gateway))) {
@@ -4660,7 +4660,7 @@ describe("fx ask's late probe answers and pasted text", () => {
     await ask.pty.waitForQuietOutput(500, MCP_TIMEOUT);
     // The server writes its log at its first reply.
     expect(existsSync(ask.files.mcpLog) ? readFileSync(ask.files.mcpLog, "utf8") : "").not.toContain("GOT_ELICIT_1_REPLY");
-    expect(ask.trace()).toContain("[cli_ask] decision input dropped bytes=2 reason=before a choice");
+    expect(ask.trace()).toContain("[decision] decision input dropped bytes=2 reason=before a choice");
     process.kill(ask.pty.pid, "SIGTERM");
     await ask.pty.waitForExit(TIMEOUT);
   }, MCP_TIMEOUT * 2);
@@ -4744,7 +4744,7 @@ describe("fx ask's late probe answers and pasted text", () => {
     expect(pasteModeOn(pty.output())).toBe(false);
     expect(existsSync(files.first)).toBe(false);
     expect(existsSync(files.second)).toBe(false);
-    expect(readFileSync(files.trace, "utf8")).toContain("[cli_ask] a paste is still open: its lines decide nothing until its end marker");
+    expect(readFileSync(files.trace, "utf8")).toContain("[decision] a paste is still open: its lines decide nothing until its end marker");
   }, TIMEOUT * 3);
 
   test("a paste with a forged end marker and a long rest, made while fx ask works, does not approve", async () => {
@@ -4809,12 +4809,14 @@ describe("fx ask's late probe answers and pasted text", () => {
     ask.release();
     await exitsZero(ask.pty);
     expect(leftInInput(ask.pty)).toBe("");
-    // fx read the rest without waiting, so it said nothing.
-    expect(ask.pty.output()).not.toContain(OPEN_PASTE_NOTICE);
+    // The terminal may hand the paste over in parts: then fx waited for the
+    // rest and said so, once at most.
+    expect(ask.pty.output().split(OPEN_PASTE_NOTICE).length - 1).toBeLessThanOrEqual(1);
     expect(ask.trace()).toContain("[ask] open paste at exit read bytes=");
   }, TIMEOUT * 3);
 
-  for (const [way, signal] of [["its end marker", null], ["a SIGTERM", "SIGTERM"], ["a Ctrl+C", "SIGINT"]] as const) {
+  const SIGNAL_STATUS = { SIGTERM: "143", SIGHUP: "129", SIGINT: "130" } as const;
+  for (const [way, signal] of [["its end marker", null], ["a SIGTERM", "SIGTERM"], ["a SIGHUP", "SIGHUP"], ["a Ctrl+C", "SIGINT"]] as const) {
     test(`fx ask waits at its end for a paste whose end has not come, and ${way} ends the wait with nothing left for the shell`, async () => {
       const ask = await startOnTestTerminal({ replyOnly: true, printStatus: true });
       await probeGaveUp(ask.trace);
@@ -4832,7 +4834,11 @@ describe("fx ask's late probe answers and pasted text", () => {
       if (signal !== null) expect(Date.now() - started).toBeLessThan(3_000);
       expect(leftInInput(ask.pty)).toBe("");
       const status = ask.pty.output().match(/__STATUS_\[(\d+)\]__/)?.[1];
-      expect(status).toBe(signal === null ? "0" : signal === "SIGTERM" ? "143" : "130");
+      expect(status).toBe(signal === null ? "0" : SIGNAL_STATUS[signal]);
+      // A close signal waits for no end marker: its drop of the queued rest
+      // is traced with the count; a Ctrl+C drops it as a cancel.
+      if (signal === "SIGTERM" || signal === "SIGHUP") expect(ask.trace()).toContain("reason=close signal");
+      if (signal === "SIGINT") expect(ask.trace()).toContain("reason=cancel");
     }, TIMEOUT * 3);
   }
 
@@ -4878,6 +4884,123 @@ describe("fx ask's late probe answers and pasted text", () => {
     await exitsZero(pty);
     expect(existsSync(files.approved)).toBe(false);
     expect(pty.output()).toContain("Input from a paste was still arriving, so this counts as no.");
+  }, TIMEOUT * 3);
+
+  /// Starts fx ask on a test terminal with `approvals` shell runs to approve,
+  /// each touching its own file. With no presentation, stdout goes to a file
+  /// and the prompts and paste mode go to the terminal on stderr. The first
+  /// model reply waits for `release`.
+  async function startForApprovals(options: { approvals: number; presentation: boolean }) {
+    const { root, home, workspace } = createShortRoot();
+    const files = { trace: join(root, "trace.log"), out: join(root, "out.txt") };
+    const approved = Array.from({ length: options.approvals }, (_, index) => join(root, `approved-${index}`));
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ permission_mode: "ask", sandbox: "none" }));
+    let release!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const replies: Parameters<typeof startFakeGateway>[0] = approved.map((path, index) =>
+      index === 0
+        ? async () => {
+            await released;
+            return fakeShellRun(`approve_${index}`, `touch ${shellQuote(path)}`);
+          }
+        : fakeShellRun(`approve_${index}`, `touch ${shellQuote(path)}`),
+    );
+    replies.push(fakeGatewayFinalText("Done.\n"));
+    const gateway = startFakeGateway(replies);
+    gateways.push(gateway);
+    const dir = join(root, "pty");
+    mkdirSync(dir);
+    const pty = await PtySession.launch(
+      options.presentation
+        ? { bin: FX_BIN, args: ["ask", "--no-save", "do the task"], env: ptyAskEnv(home, gateway, files.trace), cwd: workspace, dir }
+        : {
+            bin: "/bin/sh",
+            args: ["-c", `exec "$0" ask --no-save "do the task" 2>&1 >${shellQuote(files.out)}`, FX_BIN],
+            env: ptyAskEnv(home, gateway, files.trace),
+            cwd: workspace,
+            dir,
+          },
+    );
+    ptys.push(pty);
+    const prompts = () => (options.presentation ? pty.stderr() : pty.output()).split("Approve? [y/N]").length - 1;
+    return { pty, files, approved, release, prompts };
+  }
+
+  for (const length of [256, 300]) {
+    test(`a pasted first line of ${length} bytes at the approval prompt approves no later prompt`, async () => {
+      const ask = await startForApprovals({ approvals: 2, presentation: false });
+      expect(await ask.pty.waitForOutput((output) => pasteModeOn(output), TIMEOUT)).toBe(true);
+      ask.release();
+      expect(await ask.pty.waitForOutput(() => ask.prompts() >= 1, TIMEOUT)).toBe(true);
+      // The first line, start marker included, is as long as the prompt's
+      // read buffer or longer, so the read cuts it (vercel-labs/fx#6281
+      // review B1, vercel-labs/fx#5971 review B1).
+      ask.pty.write(`\x1b[200~${"a".repeat(length - 6)}\r`);
+      expect(await ask.pty.waitForOutput(() => ask.prompts() >= 2 || ask.pty.exited() !== null, TIMEOUT)).toBe(true);
+      // The same paste's next line and its end.
+      ask.pty.write("y\r\x1b[201~");
+      await typeNoUnlessEnded(ask.pty);
+      await exitsZero(ask.pty);
+      for (const path of ask.approved) expect(existsSync(path)).toBe(false);
+    }, TIMEOUT * 3);
+  }
+
+  test("a paste that starts while fx ask's startup probe reads approves nothing later", async () => {
+    const ask = await startOnTestTerminal();
+    expect(await ask.pty.waitForOutput((output) => output.includes("\x1b[6n"), TIMEOUT)).toBe(true);
+    // The paste starts while the probe waits for its answers, and the
+    // answers come after it (vercel-labs/fx#6281 review B2a).
+    ask.pty.write("\x1b[200~no thanks\r");
+    ask.pty.write(lateAnswers(ask.pty.output()));
+    ask.release();
+    expect(await waitForCondition(() => ask.pty.stderr().includes("Approve? [y/N]") || ask.pty.exited() !== null, TIMEOUT)).toBe(true);
+    ask.pty.write("y\r\x1b[201~");
+    await typeNoUnlessEnded(ask.pty);
+    await exitsZero(ask.pty);
+    expect(existsSync(ask.files.approved)).toBe(false);
+  }, TIMEOUT * 3);
+
+  test("a paste that starts while fx ask probes again after a prompt approves nothing later", async () => {
+    const ask = await startForApprovals({ approvals: 2, presentation: true });
+    await answerProbe(ask.pty);
+    ask.release();
+    expect(await waitForCondition(() => ask.prompts() >= 1, TIMEOUT)).toBe(true);
+    const probes = () => ask.pty.output().split("\x1b[6n").length - 1;
+    const probesBefore = probes();
+    ask.pty.write("n\r");
+    // The presentation asks for the cursor again once the prompt ended; the
+    // paste starts while that probe reads (vercel-labs/fx#6281 review B2b).
+    expect(await ask.pty.waitForOutput(() => probes() > probesBefore, TIMEOUT)).toBe(true);
+    ask.pty.write("\x1b[200~no thanks\r");
+    ask.pty.write("\x1b[1;1R");
+    expect(await waitForCondition(() => ask.prompts() >= 2 || ask.pty.exited() !== null, TIMEOUT)).toBe(true);
+    ask.pty.write("y\r\x1b[201~");
+    await typeNoUnlessEnded(ask.pty);
+    await exitsZero(ask.pty);
+    for (const path of ask.approved) expect(existsSync(path)).toBe(false);
+  }, TIMEOUT * 3);
+
+  test("with no presentation, Ctrl+Z turns bracketed paste mode off and the resume on again", async () => {
+    const ask = await startForApprovals({ approvals: 1, presentation: false });
+    expect(await ask.pty.waitForOutput((output) => pasteModeOn(output), TIMEOUT)).toBe(true);
+    // Checked by what fx writes after each signal (vercel-labs/fx#6281
+    // review B4, vercel-labs/fx#5971 review B2).
+    const count = (needle: string) => ask.pty.output().split(needle).length - 1;
+    const offBefore = count("\x1b[?2004l");
+    const onBefore = count("\x1b[?2004h");
+    process.kill(ask.pty.pid, "SIGTSTP");
+    expect(await ask.pty.waitForOutput(() => count("\x1b[?2004l") > offBefore, TIMEOUT)).toBe(true);
+    process.kill(ask.pty.pid, "SIGCONT");
+    expect(await ask.pty.waitForOutput(() => count("\x1b[?2004h") > onBefore && pasteModeOn(ask.pty.output()), TIMEOUT)).toBe(true);
+    ask.release();
+    expect(await ask.pty.waitForOutput(() => ask.prompts() >= 1, TIMEOUT)).toBe(true);
+    ask.pty.write("n\r");
+    await exitsZero(ask.pty);
+    expect(pasteModeOn(ask.pty.output())).toBe(false);
+    expect(existsSync(ask.approved[0]!)).toBe(false);
   }, TIMEOUT * 3);
 
   test("the rest of a paste that comes after the approval prompt showed does not approve", async () => {

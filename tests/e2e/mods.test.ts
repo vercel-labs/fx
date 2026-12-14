@@ -637,12 +637,79 @@ describe("fx mod add on a live terminal", () => {
       mkdirSync(dir, { recursive: true });
       const session = await PtySession.launch({ bin: FX_BIN, args: ["mod", "add", folder], env: definedEnv(f.env), cwd: f.workspace, dir });
       try {
-        // The answer waits in the terminal's input until fx reads the question.
+        // Only an answer typed after the question shows decides.
+        expect(await waitForInstallQuestion(session)).toBe(true);
         session.write(`${answer}\r`);
         const exit = await session.waitForExit(45_000);
         expect(exit?.code).toBe(code);
-        expect(session.stderr()).toContain("Install glm? [y/N]");
         expect(isModLink(f, "glm")).toBe(installed);
+      } finally {
+        await session.dispose();
+      }
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  /// Waits until the install question is on the terminal: stderr holds it,
+  /// and stdout, the terminal here, has bracketed paste mode on.
+  async function waitForInstallQuestion(session: PtySession): Promise<boolean> {
+    return session.waitForOutput((output) => output.includes("\x1b[?2004h") && session.stderr().includes("Install glm? [y/N]"), 30_000);
+  }
+
+  test("a y typed before the install question shows installs nothing", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      const dir = join(f.home, "live");
+      mkdirSync(dir, { recursive: true });
+      // fx starts only once the test made the go file, so the y is in the
+      // terminal's input before fx runs.
+      const go = join(dir, "go");
+      const session = await PtySession.launch({
+        bin: "/bin/sh",
+        args: ["-c", 'while [ ! -e "$0" ]; do /bin/sleep 0.01; done; exec "$1" mod add "$2"', go, FX_BIN, folder],
+        env: definedEnv(f.env),
+        cwd: f.workspace,
+        dir,
+      });
+      try {
+        // The y waits in the terminal's input before fx asks: the person has
+        // not seen the question (vercel-labs/fx#6281 review F1). The
+        // terminal's echo shows it holds the line.
+        session.write("y\r");
+        expect(await session.waitForOutput((output) => output.includes("y\r\n"), 10_000)).toBe(true);
+        writeFileSync(go, "");
+        expect(await waitForInstallQuestion(session)).toBe(true);
+        session.write("n\r");
+        const exit = await session.waitForExit(45_000);
+        expect(exit?.code).toBe(1);
+        expect(isModLink(f, "glm")).toBe(false);
+      } finally {
+        await session.dispose();
+      }
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  test("the install question marks a paste, a pasted y installs nothing, and the mode goes off at the end", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      const dir = join(f.home, "live");
+      mkdirSync(dir, { recursive: true });
+      const session = await PtySession.launch({ bin: FX_BIN, args: ["mod", "add", folder], env: definedEnv(f.env), cwd: f.workspace, dir });
+      try {
+        expect(await waitForInstallQuestion(session)).toBe(true);
+        // The terminal sends a paste between its markers, as bracketed paste
+        // mode asks (vercel-labs/fx#6281 review F1).
+        session.write("\x1b[200~y\r\x1b[201~");
+        const exit = await session.waitForExit(45_000);
+        expect(exit?.code).toBe(1);
+        expect(isModLink(f, "glm")).toBe(false);
+        const output = session.output();
+        expect(output.lastIndexOf("\x1b[?2004l")).toBeGreaterThan(output.lastIndexOf("\x1b[?2004h"));
       } finally {
         await session.dispose();
       }

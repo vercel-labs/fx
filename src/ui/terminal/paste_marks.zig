@@ -69,13 +69,16 @@ pub const Tracker = struct {
         return true;
     }
 
-    /// Feeds `bytes` and returns whether any of them was pasted or a marker.
+    /// Feeds `bytes` and returns whether any of them was pasted or part of
+    /// a whole marker. A typed escape sequence that is no marker, such as an
+    /// arrow key's, is no paste (vercel-labs/fx#6281 review F5).
     pub fn feedAll(self: *Tracker, bytes: []const u8) bool {
+        const markers_before = self.markers;
         var pasted = false;
         for (bytes) |byte| {
-            if (self.feed(byte) != .typed) pasted = true;
+            if (self.feed(byte) == .pasted) pasted = true;
         }
-        return pasted;
+        return pasted or self.markers != markers_before;
     }
 };
 
@@ -93,6 +96,14 @@ pub var fx_ask_paste_open = std.atomic.Value(bool).init(false);
 /// read took (vercel-labs/fx/188). The next read that takes all that waits
 /// ends it.
 pub var fx_ask_read_cut = std.atomic.Value(bool).init(false);
+
+/// Starts fx ask's paste state afresh for a run, so nothing an earlier run
+/// in the same process read carries over (vercel-labs/fx#6281 review F5).
+pub fn resetForRun() void {
+    fx_ask_stdin = .{ .published = &fx_ask_paste_open };
+    fx_ask_paste_open.store(false, .release);
+    fx_ask_read_cut.store(false, .release);
+}
 
 /// Whether fx ask must not give its terminal back yet: a paste it read part
 /// of is still open, or a read left input that may belong to one. Then the
@@ -155,7 +166,8 @@ test "bytes between a paste's markers are pasted, and the paste stays open acros
 
 test "a marker split across reads is still a marker" {
     var tracker: Tracker = .{};
-    try testing.expect(tracker.feedAll("\x1b[2"));
+    // Part of a marker is no paste yet: only the whole marker is one.
+    try testing.expect(!tracker.feedAll("\x1b[2"));
     try testing.expect(tracker.feedAll("00~"));
     try testing.expect(tracker.inside);
     try testing.expectEqual(Kind.pasted, tracker.feed('y'));
@@ -176,6 +188,21 @@ test "the tracker counts whole markers only, and publishes whether a paste is op
     try testing.expect(!open.load(.acquire));
 }
 
+test "a typed escape sequence is no paste, and a run starts with no paste open" {
+    var tracker: Tracker = .{};
+    try testing.expect(!tracker.feedAll("\x1b[A"));
+    try testing.expect(!tracker.feedAll("\x1b"));
+    try testing.expect(!tracker.feedAll("[Bq"));
+    try testing.expect(tracker.feedAll("\x1b[200~"));
+
+    _ = fx_ask_stdin.feedAll("\x1b[200~left open");
+    fx_ask_read_cut.store(true, .release);
+    try testing.expect(holdsTerminalAtExit());
+    resetForRun();
+    try testing.expect(!fx_ask_stdin.inside);
+    try testing.expect(!holdsTerminalAtExit());
+}
+
 test "an escape that is no marker leaves the paste state as it was" {
     var tracker: Tracker = .{};
     _ = tracker.feedAll("\x1b[A");
@@ -190,4 +217,62 @@ test "a free-text line keeps its pasted text without the markers, and an escape 
     try testing.expectEqualStrings("al\x1b[2Xice", withoutMarkers(&b));
     var c = "bob\x1b[20".*;
     try testing.expectEqualStrings("bob\x1b[20", withoutMarkers(&c));
+}
+
+test "the paste tracker counts only whole markers, knows an open paste, and keeps every other byte in order, on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzTracker, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x1b[200~ab\x1b[201~",
+            // A marker cut by an escape, then a whole one.
+            "\x1b[20\x1b[200~x",
+            // An arrow key, then an end marker with no paste open.
+            "a\x1b[A\x1b[201~",
+            "\x1b[200~\x1b[200~y\r\x1b[201~\x1b[2",
+        }) ++ @import("fuzz_corpus").paste_marks.*),
+    });
+}
+
+test "every saved input of the paste_marks fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").paste_marks, paste_marks_input_bytes);
+}
+
+/// The most bytes of an input that `fuzzTracker` reads. A saved input past it reads as empty.
+const paste_marks_input_bytes = 4096;
+
+/// One input is terminal bytes. A plain scan finds the whole markers, left
+/// to right, and the tracker, fed the same bytes, must count the same ones
+/// and end in the same paste state; `withoutMarkers` must keep every byte
+/// that is in no whole marker, in order.
+fn fuzzTracker(_: void, smith: *std.testing.Smith) !void {
+    var input: [paste_marks_input_bytes]u8 = undefined;
+    const len: usize = smith.slice(&input);
+    const bytes = input[0..len];
+
+    var expected_markers: usize = 0;
+    var expected_inside = false;
+    var kept: [paste_marks_input_bytes]u8 = undefined;
+    var kept_len: usize = 0;
+    var at: usize = 0;
+    while (at < bytes.len) {
+        const rest = bytes[at..];
+        if (std.mem.startsWith(u8, rest, "\x1b[200~") or std.mem.startsWith(u8, rest, "\x1b[201~")) {
+            expected_markers += 1;
+            expected_inside = rest[4] == '0';
+            at += 6;
+            continue;
+        }
+        kept[kept_len] = rest[0];
+        kept_len += 1;
+        at += 1;
+    }
+
+    var tracker: Tracker = .{};
+    _ = tracker.feedAll(bytes);
+    try testing.expectEqual(expected_markers, tracker.markers);
+    try testing.expectEqual(expected_inside, tracker.inside);
+
+    var line: [paste_marks_input_bytes]u8 = undefined;
+    @memcpy(line[0..len], bytes);
+    try testing.expectEqualSlices(u8, kept[0..kept_len], withoutMarkers(line[0..len]));
 }

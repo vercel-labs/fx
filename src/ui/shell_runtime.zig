@@ -281,6 +281,18 @@ pub const TerminalState = struct {
         self.raw_enabled = false;
     }
 
+    /// `disableRawMode` without dropping unread input: fx ask's probe keeps
+    /// what waits for its paste tracker and its prompts, since a paste's
+    /// start marker that a drop deleted unseen would leave the paste's rest
+    /// unmarked (vercel-labs/fx#6281 review B2).
+    pub fn disableRawModeKeepingInput(self: *TerminalState) void {
+        if (!self.raw_enabled) return;
+        if (comptime builtin.target.os.tag != .wasi) {
+            io_mod.tcsetattr(self.stdin_fd, .NOW, self.original_termios) catch {};
+        }
+        self.raw_enabled = false;
+    }
+
     pub fn installResizeSignal(self: *TerminalState, handler: ResizeHandler) void {
         if (!supports_resize_signal) return;
 

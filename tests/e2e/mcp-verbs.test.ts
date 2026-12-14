@@ -1574,6 +1574,44 @@ describe("/mcp in the shell", () => {
     }
   }, 60_000);
 
+  // /mcp's confirmation is a decision: a paste over it that pauses past
+  // every timer stays a paste until its end marker, and its late Enter never
+  // confirms (vercel-labs/fx#6281 review B3).
+  test.skipIf(!tmuxAvailable())("a paste over /mcp's confirmation that pauses past every timer approves no server", async () => {
+    const root = createRoot(
+      { mcpServers: {} },
+      { mcpServers: { proj: { command: "node", args: ["proj.js", "--port", "4100"] } } },
+    );
+    writeFileSync(join(root.workspace, "proj.js"), `import(${JSON.stringify(`file://${MODERN_FIXTURE}`)});\n`);
+    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true,
+      cwd: root.workspace,
+      width: 100,
+      height: 36,
+      env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("/mcp");
+    await tui.waitForText(/proj +waiting for approval +project/, 10_000);
+    await tui.sendKeys("Enter");
+    await tui.waitForText("  Approve       /mcp approve proj", 5_000);
+    await tui.sendKeys("Enter");
+    await tui.waitForText("enter confirm     esc cancel", 5_000);
+    // A paste starts and pauses in transit, longer than a stall and a late
+    // rest together: the pause is the input.
+    await tui.sendHexBytes(["1b", "5b", "32", "30", "30", "7e", "78"]);
+    await Bun.sleep(3_000);
+    // Its rest: an Enter, then its end marker.
+    await tui.sendHexBytes(["0d"]);
+    await tui.sendHexBytes(["1b", "5b", "32", "30", "31", "7e"]);
+    // The person's Esc, in a later delivery, cancels the confirmation.
+    await tui.sendKeys("Escape");
+    await tui.waitForText("↑↓ navigate     enter run     esc back", 10_000);
+    expect(await tui.capturePane()).toContain("  Approve       /mcp approve proj");
+    expect(await tui.captureFullScrollback()).not.toContain("Approved proj");
+  }, 60_000);
+
   test.skipIf(!tmuxAvailable())("/mcp alone opens the menu, whose choices run the verbs", async () => {
     // Every server works, as the menu's order is the subject: a server that keeps failing needs attention and
     // sorts first, and whether a far address fails at once depends on the network.

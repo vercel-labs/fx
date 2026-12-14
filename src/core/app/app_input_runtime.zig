@@ -885,6 +885,12 @@ pub fn Runtime(comptime App: type) type {
         /// (`paste_framing.LateRest`, vercel-labs/fx/164).
         pub fn settleLatePasteAtDeliveryEnd(app: *App) !void {
             if (!app.input_runtime.late_paste.endsAtDelivery()) return;
+            // A part of an escape at the end of that delivery came with the
+            // paste too: it is counted with the drop, and the decoder lets
+            // go of it, so it never joins the person's next key
+            // (vercel-labs/fx#6281 review F4).
+            app.input_runtime.late_paste.dropEvent();
+            app.terminal_input_runtime.resetEscapeDecoder();
             try endLatePaste(app, .late_end_marker);
         }
 
@@ -937,13 +943,21 @@ pub fn Runtime(comptime App: type) type {
             app.input_runtime.paste.resetWithTrace(.stalled);
             // Its sender may only have paused: what it still sends is dropped.
             app.input_runtime.late_paste.begin(owner, now);
+            // A menu that borrows the composer for its search acts on Enter,
+            // as `/settings` sets the permission mode: the paste's rest holds
+            // every key until its end marker, as a decision's does
+            // (vercel-labs/fx#6281 review B3).
+            const holds_to_end = owner == .composer and paste_rt.composerBorrowedAsQuery(app);
+            if (holds_to_end) app.input_runtime.late_paste.holdToEndMarker();
             app.terminal_input_runtime.resetEscapeDecoder();
             shell_runtime.resumeResizeCursorProbeAfterPaste(&app.terminal_input_runtime.terminal_cursor_probe, now);
             app.shell.render_requests.request(.footer);
             try status_note.showOn(app, .{
                 .topic = "input",
                 .tone = if (takes_text) .warning else .neutral,
-                .body = if (takes_text)
+                .body = if (holds_to_end)
+                    input_paste_runtime.decision_paste_open_notice
+                else if (takes_text)
                     "The paste stopped before it finished, so fx dropped it. Paste again."
                 else if (owner == .decision_prompt)
                     input_paste_runtime.decision_paste_open_notice
@@ -21108,6 +21122,23 @@ test "the late rest of a stalled paste never answers an approval, and keys after
         try feedRoutingBytes(&app, "\r");
         try std.testing.expectEqual(ToolPermissionDecision.always, app.agent().worker.submitted_permission.?);
     }
+}
+
+test "a part of an escape at the end of the late end marker's delivery never joins the next key" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{ .label = "shell.run rm -rf build" }));
+    try feedRoutingBytes(&app, "\x1b[200~part1");
+    _ = try stallRoutingPasteAt(&app, io_mod.milliTimestamp());
+    // One delivery: the paste's late end marker, then the start of an escape.
+    try feedRoutingBytes(&app, "\x1b[201~\x1b[1");
+    try std.testing.expect(!app.input_runtime.late_paste.active());
+    try std.testing.expect(app.agent().worker.submitted_permission == null);
+    // The person's key is whole: it moves the choice, it does not finish
+    // the escape that came with the paste.
+    try feedRoutingBytes(&app, "\x1b[C");
+    try std.testing.expectEqual(@as(u8, 1), app.agent().approval_prompt.decision.choice_index);
 }
 
 test "the late rest of a stalled paste never sends an approval's amendment, and typed keys after a quiet gap edit it" {

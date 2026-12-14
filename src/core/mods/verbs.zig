@@ -10,6 +10,7 @@ const output_contracts = @import("../output/output_contracts.zig");
 const profiles = @import("../profiles/profiles.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const decision_line = @import("../cli/decision_line.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
@@ -126,22 +127,19 @@ fn defaultConfirm(_: ?*anyopaque, err_writer: *Writer, verb: PromptVerb, mod_nam
         .add => "Install ",
         .update => "Update ",
     };
+    // Only a "y" typed after the question shows, outside every paste,
+    // installs (`decision_line.zig`).
+    var decision: decision_line.OneShot = .{};
+    decision.begin();
+    defer decision.end();
     try err_writer.print("\n{s}{f}? [y/N] ", .{ label, text_utils.terminalSafe(mod_name) });
     try err_writer.flush();
 
-    return readConfirmAnswer(std.Io.File.stdin());
+    return readConfirmAnswer(&decision, std.Io.File.stdin());
 }
 
-fn readConfirmAnswer(file: std.Io.File) anyerror!bool {
-    var read_buf: [256]u8 = undefined;
-    var reader = file.reader(io_mod.getIo(), &read_buf);
-    const line = reader.interface.takeDelimiter('\n') catch |err| {
-        if (terminal_hangup.lineReadGone(file.handle, err, reader.err)) return error.TerminalHungUp;
-        return false;
-    };
-    if (line == null and terminal_hangup.terminalInputGone(file.handle)) return error.TerminalHungUp;
-    const answer = std.mem.trim(u8, line orelse "", " \t\r\n");
-    return answer.len == 1 and (answer[0] == 'y' or answer[0] == 'Y');
+fn readConfirmAnswer(decision: *decision_line.OneShot, file: std.Io.File) anyerror!bool {
+    return decision.readYes(file, &.{"y"});
 }
 
 fn confirmFromPipeText(text: []const u8) anyerror!bool {
@@ -151,7 +149,8 @@ fn confirmFromPipeText(text: []const u8) anyerror!bool {
     const writer_end: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
     try writer_end.writeStreamingAll(io_mod.getIo(), text);
     writer_end.close(io_mod.getIo());
-    return readConfirmAnswer(reader_end);
+    var decision: decision_line.OneShot = .{};
+    return readConfirmAnswer(&decision, reader_end);
 }
 
 test "a [y/N] answer from a pipe: y confirms, any other line declines, and end of input declines" {
@@ -173,7 +172,8 @@ test "a [y/N] read from a revoked terminal is a hang-up, not a decline" {
     master.?.close(io_mod.getIo());
     master = null;
 
-    try std.testing.expectError(error.TerminalHungUp, readConfirmAnswer(slave));
+    var decision: decision_line.OneShot = .{};
+    try std.testing.expectError(error.TerminalHungUp, readConfirmAnswer(&decision, slave));
 }
 
 test "a terminal that hung up before the install question ends the verb with 129 and asks nothing" {

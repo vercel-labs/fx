@@ -216,18 +216,22 @@ pub fn settleOpenPasteAtExit() void {
 
 /// A close signal's step before the give-back: a paste that fx read part of
 /// is not waited for (R2.5), its queued rest is dropped, so the shell runs
-/// none of it (vercel-labs/fx/188). Async-signal-safe: atomic loads and one
-/// tcflush(3).
-pub fn dropOpenPasteAtClose() void {
+/// none of it (vercel-labs/fx/188). With `may_trace`, on a plain thread, the
+/// trace says how many bytes it dropped. Without it, async-signal-safe:
+/// atomic loads and one tcflush(3).
+pub fn dropOpenPasteAtClose(may_trace: bool) void {
     if (comptime builtin.target.os.tag == .wasi) return;
     if (!paste_marks.holdsTerminalAtExit()) return;
-    io_mod.dropQueuedInput(std.posix.STDIN_FILENO);
+    if (may_trace) return dropQueuedInputTraced(std.posix.STDIN_FILENO, "close signal");
+    // A terminal that takes no drop has hung up or gone; signal context
+    // cannot trace it.
+    _ = io_mod.dropQueuedInput(std.posix.STDIN_FILENO);
 }
 
 fn dropQueuedInputTraced(fd: std.posix.fd_t, reason: []const u8) void {
     const queued = shell_runtime.queuedInputBytes(fd) catch 0;
-    io_mod.dropQueuedInput(fd);
-    debug_trace.logf("ask", "open paste at exit dropped queued bytes={d} reason={s}", .{ queued, reason });
+    const dropped = io_mod.dropQueuedInput(fd);
+    debug_trace.logf("ask", "open paste at exit dropped queued bytes={d} reason={s} taken={}", .{ queued, reason, dropped });
 }
 
 const open_paste_notice = "Waiting for the end of a paste before fx exits. Press Ctrl+C to drop it.\n";
@@ -250,6 +254,7 @@ fn readOpenPasteToEnd(
     notice_fd: std.posix.fd_t,
 ) OpenPasteRead {
     var result: OpenPasteRead = .{ .end = .ended };
+    if (terminal_hangup.terminalHungUp(fd)) return .{ .end = .input_gone };
     const own = io_mod.tcgetattr(fd) catch null;
     if (own) |mode| {
         var reading = mode;
@@ -322,13 +327,24 @@ const paste_mode_off = "\x1b[?2004l";
 /// `ESC [ 201 ~` and never answers it by itself. `endPasteMode` turns it
 /// off; until then a close signal or a suspend does (`giveBackTerminal`).
 pub fn beginPasteMode(fd: std.posix.fd_t) void {
-    _ = std.c.write(fd, paste_mode_on.ptr, paste_mode_on.len);
+    // Published before the write, so a signal between them still turns the
+    // mode off (vercel-labs/fx#5971 review B2).
     giveback.paste_mode_fd.store(fd, .release);
+    // A Ctrl+Z turns the mode off and the resume on again, also with no
+    // presentation (vercel-labs/fx#6281 review B4).
+    giveback.installSuspend();
+    _ = std.c.write(fd, paste_mode_on.ptr, paste_mode_on.len);
+}
+
+/// Whether a prompt already turned bracketed paste mode on.
+pub fn pasteModeHeld() bool {
+    return giveback.paste_mode_fd.load(.acquire) >= 0;
 }
 
 pub fn endPasteMode() void {
     const fd = giveback.paste_mode_fd.swap(-1, .acq_rel);
     if (fd >= 0) _ = std.c.write(fd, paste_mode_off.ptr, paste_mode_off.len);
+    if (!giveback.prepared.load(.acquire)) giveback.uninstallSuspend();
 }
 
 /// The tools and workspace a started command's row is read against
@@ -1235,7 +1251,8 @@ pub const Runtime = struct {
         try self.writeTerminalBytes(restore_terminal_sequence);
         if (self.shell.stdout_file.handle == std.posix.STDOUT_FILENO) {
             giveback.prepared.store(false, .release);
-            giveback.uninstallSuspend();
+            // Paste mode still on keeps the suspend handler until it ends.
+            if (giveback.paste_mode_fd.load(.acquire) < 0) giveback.uninstallSuspend();
         }
     }
 
@@ -1508,7 +1525,7 @@ fn probeTerminal(
     terminal.captureOriginalTermios() catch return fallback;
     terminal.enableRawMode() catch return fallback;
     var answers_owed = false;
-    defer if (!answers_owed) terminal.disableRawMode();
+    defer if (!answers_owed) terminal.disableRawModeKeepingInput();
 
     const asks_background = sets_theme and !no_color and !theme_locked and ui_render.explicitThemeOverride() == null;
     if (sets_theme and !no_color and !theme_locked) {
@@ -3034,6 +3051,21 @@ test "the end of the input ends the wait for an open paste at exit" {
     pipes[0][1] = -1;
     var stop = std.atomic.Value(bool).init(false);
     const result = readOpenPasteToEnd(pipes[0][0], &marks, pipes[2][0], &stop, pipes[1][1]);
+    try std.testing.expectEqual(.input_gone, result.end);
+}
+
+test "a terminal that hangs up ends the wait for an open paste at exit" {
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pipes = try testOpenPastePipes();
+    defer closeOpenPastePipes(pipes);
+    const pty = try test_pty.TestPty.open();
+    defer test_pty.closeTestFd(pty.slave);
+    var marks: paste_marks.Tracker = .{};
+    _ = marks.feedAll("\x1b[200~echo one\n");
+    // The terminal emulator goes away: its side of the terminal closes.
+    test_pty.closeTestFd(pty.master);
+    var stop = std.atomic.Value(bool).init(false);
+    const result = readOpenPasteToEnd(pty.slave, &marks, pipes[2][0], &stop, pipes[1][1]);
     try std.testing.expectEqual(.input_gone, result.end);
 }
 

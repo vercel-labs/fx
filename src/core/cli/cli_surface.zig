@@ -10,6 +10,7 @@ const google_oauth = @import("../auth/google_oauth.zig");
 const grok_oauth = @import("../auth/grok_oauth.zig");
 const acp_runner = @import("acp_runner.zig");
 const cli_ask = @import("cli_ask.zig");
+const decision_line = @import("decision_line.zig");
 const cli_replay = @import("cli_replay.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const cli_flags = @import("cli_flags.zig");
@@ -3936,24 +3937,19 @@ fn promptYesNoConsentRetry(deps: RunDeps) !bool {
 }
 
 fn promptYesNoConsentRetryFromFd(deps: RunDeps, fd: std.posix.fd_t) !bool {
+    // Only a "y" or "yes" typed after the question shows, outside every
+    // paste, signs in again (`decision_line.zig`). Another fd is a test's.
+    var decision: decision_line.OneShot = .{};
+    if (fd == std.posix.STDIN_FILENO) decision.begin();
+    defer decision.end();
     // A closed stderr pipe ends the command as an output reader gone (exit 141). Only this prompt
     // needs BrokenPipe here, so isTerminalOrOutputGone stays as its other callers expect.
     writeStderr(deps, "Retry sign-in and ask for permission again? [y/N] ") catch |err| {
         if (isTerminalOrOutputGone(err) or err == error.BrokenPipe) return err;
         return false;
     };
-    var buf: [64]u8 = undefined;
-    const read_len = std.posix.read(fd, &buf) catch |err| {
-        if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
-        return false;
-    };
-    if (read_len == 0) {
-        if (terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
-        return false;
-    }
-    const line_end = std.mem.findScalar(u8, buf[0..read_len], '\n') orelse read_len;
-    const trimmed = std.mem.trim(u8, buf[0..line_end], " \t\r\n");
-    return std.ascii.eqlIgnoreCase(trimmed, "y") or std.ascii.eqlIgnoreCase(trimmed, "yes");
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    return decision.readYes(file, &.{ "y", "yes" });
 }
 
 fn storeGeminiInteractiveDefault(_: ?*anyopaque) host.SecretStoreWriteError!bool {

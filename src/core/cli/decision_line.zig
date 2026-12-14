@@ -1,0 +1,340 @@
+//! A decision that fx reads from the terminal as one line, such as a
+//! `[y/N]` answer. Only a line the person types after the prompt is on
+//! screen, outside every paste, decides: what waited before the prompt is
+//! dropped, bracketed paste mode marks every paste while the prompt waits,
+//! and a line that holds a paste marker, a line that its buffer cut, or
+//! bytes read past the line answer no (vercel-labs/fx#6281 review F1,
+//! vercel-labs/fx#5971 review F1). fx ask's prompts use `dropWaiting` and
+//! `takeLine` with fx ask's own paste tracker; every other `[y/N]` prompt
+//! uses `OneShot`.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("../shared/io.zig");
+const signal_disposition = @import("../shared/signal_disposition.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
+const ask_presentation = @import("../../ui/ask_presentation.zig");
+
+pub const paste_marks = ask_presentation.paste_marks;
+
+const has_terminal = switch (builtin.target.os.tag) {
+    .windows, .wasi, .freestanding => false,
+    else => true,
+};
+
+/// The most bytes one drop of a decision's waiting input reads, so input
+/// that never stops cannot hold the prompt.
+const drop_max_bytes = 64 * 1024;
+
+/// The line a decision prompt writes when its drop was tainted.
+pub const tainted_notice = "Input from a paste was still arriving, so this counts as no.\n";
+
+pub const Drop = struct {
+    /// Dropped bytes that were no paste marker.
+    text_bytes: usize = 0,
+    /// The input may still hold a paste's rest: the drop stopped at its cap
+    /// with input still waiting, or it read a paste marker
+    /// (vercel-labs/fx/175, vercel-labs/fx/187). Then the decision takes no
+    /// line from the terminal: it counts as the default, and the next prompt
+    /// drops again.
+    tainted: bool = false,
+};
+
+/// Drops the input that waits on terminal `fd` when a decision prompt shows,
+/// or after a line from a paste, reading it through the paste tracker
+/// `marks`. Input that waits came before the person saw the prompt
+/// (vercel-labs/fx/160), or it is the rest of a paste, which may leave the
+/// paste open across prompts: then the tracker keeps it open, and its later
+/// lines decide nothing however long it pauses (vercel-labs/fx/166). It reads
+/// with line editing off, so a line the input left unfinished is read too,
+/// and it never waits, so no timer decides anything: input that comes later
+/// is a delivery of its own. `read_cut`, when given, says whether the drop
+/// stopped at its cap with input left. A terminal that hung up ends it at
+/// once: a poll that reports a hang-up or an error with no input, a read of
+/// nothing, and a failed read all end it (vercel-labs/fx#5971 review B3).
+/// The terminal's mode goes back on every path. Never its bytes in the trace.
+pub fn dropWaiting(fd: std.posix.fd_t, marks: *paste_marks.Tracker, read_cut: ?*std.atomic.Value(bool), reason: []const u8) Drop {
+    if (comptime !has_terminal) return .{};
+    if (terminal_hangup.terminalHungUp(fd)) return .{};
+    const own = io_mod.tcgetattr(fd) catch return .{};
+    var reading = own;
+    reading.lflag.ICANON = false;
+    reading.lflag.ECHO = false;
+    reading.cc[@backingInt(std.posix.V.MIN)] = 0;
+    reading.cc[@backingInt(std.posix.V.TIME)] = 0;
+    io_mod.tcsetattr(fd, .NOW, reading) catch return .{};
+    defer io_mod.tcsetattr(fd, .NOW, own) catch |err| {
+        debug_trace.logf("decision", "terminal mode not put back after a decision's input drop err={s}", .{@errorName(err)});
+    };
+    const markers_before = marks.markers;
+    var dropped: usize = 0;
+    var result: Drop = .{};
+    while (true) {
+        if (dropped >= drop_max_bytes) {
+            // Input that never stops: it may be a paste whose rest is still
+            // in transit (vercel-labs/fx/175).
+            if (inputWaits(fd)) {
+                result.tainted = true;
+                if (read_cut) |cut| cut.store(true, .release);
+            }
+            break;
+        }
+        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        const ready = std.posix.poll(&fds, 0) catch break;
+        if (ready == 0) {
+            // Everything that waited is read: no cut paste is left behind.
+            if (read_cut) |cut| cut.store(false, .release);
+            break;
+        }
+        if (fds[0].revents & std.posix.POLL.IN == 0) break;
+        var bytes: [4096]u8 = undefined;
+        const n = std.posix.read(fd, &bytes) catch break;
+        if (n == 0) break;
+        for (bytes[0..n]) |byte| {
+            if (marks.feed(byte) != .marker) result.text_bytes += 1;
+        }
+        dropped += n;
+    }
+    // Any paste marker in what waited, an end marker that was the last byte
+    // included, means a paste came before the prompt, and its rest may still
+    // be in transit behind a forged end marker: the decision counts as the
+    // default (vercel-labs/fx/187). The tracker keeps its state for the next
+    // read.
+    if (marks.markers != markers_before) result.tainted = true;
+    if (dropped > 0) debug_trace.logf("decision", "decision input dropped bytes={d} reason={s} tainted={}", .{ dropped, reason, result.tainted });
+    if (marks.inside) debug_trace.logf("decision", "a paste is still open: its lines decide nothing until its end marker", .{});
+    return result;
+}
+
+fn inputWaits(fd: std.posix.fd_t) bool {
+    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    const ready = std.posix.poll(&fds, 0) catch return false;
+    return ready > 0 and fds[0].revents & std.posix.POLL.IN != 0;
+}
+
+/// One line from `reader`, which reads terminal or pipe `fd`. A line its
+/// buffer cut, or bytes it read past the line, never answer anything: they
+/// go through the paste tracker `marks`, the rest of the line is dropped
+/// through it too, and the read reports `error.LineCut`, which counts as no
+/// answer (vercel-labs/fx#6281 review B1). Then a paste's start marker in
+/// the cut part still opens the paste. A line it returns has not gone
+/// through `marks`: the caller feeds it.
+pub fn takeLine(
+    reader: *std.Io.File.Reader,
+    fd: std.posix.fd_t,
+    marks: *paste_marks.Tracker,
+    read_cut: ?*std.atomic.Value(bool),
+) anyerror!?[]const u8 {
+    const line = reader.interface.takeDelimiter('\n') catch |err| switch (err) {
+        error.StreamTooLong => {
+            const cut = reader.interface.buffered();
+            _ = marks.feedAll(cut);
+            const rest = dropWaiting(fd, marks, read_cut, "rest of a cut line");
+            // Never its bytes: they may be a secret someone pasted.
+            debug_trace.logf("decision", "line cut by its buffer: bytes={d} rest_bytes={d} counts as no answer", .{ cut.len, rest.text_bytes });
+            return error.LineCut;
+        },
+        else => {
+            if (terminal_hangup.lineReadGone(fd, err, reader.err)) return error.TerminalHungUp;
+            return err;
+        },
+    };
+    const past = reader.interface.buffered();
+    if (line != null and past.len > 0) {
+        _ = marks.feedAll(line.?);
+        _ = marks.feedAll(past);
+        debug_trace.logf("decision", "bytes read past a line: bytes={d} counts as no answer", .{past.len});
+        return error.LineCut;
+    }
+    return line;
+}
+
+/// The terminal to turn bracketed paste mode on for while a prompt reads
+/// stdin: stderr when it is a terminal, else stdout; null when stdin or both
+/// are not terminals.
+pub fn pasteModeTerminal() ?std.posix.fd_t {
+    if (comptime !has_terminal) return null;
+    const io = io_mod.getIo();
+    if (!(std.Io.File.stdin().isTty(io) catch false)) return null;
+    if (std.Io.File.stderr().isTty(io) catch false) return std.posix.STDERR_FILENO;
+    if (std.Io.File.stdout().isTty(io) catch false) return std.posix.STDOUT_FILENO;
+    return null;
+}
+
+/// One `[y/N]` decision outside fx ask, such as `fx mod add`'s install
+/// question. Call `begin` before the prompt is written, `readYes` after,
+/// and `end` on every path. On a terminal, `begin` drops what waited and
+/// turns bracketed paste mode on, with Ctrl+Z and the close signals turning
+/// it off again (`ask_presentation.beginPasteMode`); on a pipe it does
+/// nothing, so a scripted answer still answers.
+pub const OneShot = struct {
+    marks: paste_marks.Tracker = .{},
+    /// Whether the drop before the prompt found a paste.
+    tainted: bool = false,
+    /// Whether this prompt turned paste mode on, and so turns it off.
+    owns_paste_mode: bool = false,
+    on_terminal: bool = false,
+
+    pub fn begin(self: *OneShot) void {
+        if (comptime !has_terminal) return;
+        const fd = std.posix.STDIN_FILENO;
+        if (!(std.Io.File.stdin().isTty(io_mod.getIo()) catch false)) return;
+        self.on_terminal = true;
+        self.tainted = dropWaiting(fd, &self.marks, null, "before a [y/N] prompt").tainted;
+        if (ask_presentation.pasteModeHeld()) return;
+        const terminal = pasteModeTerminal() orelse return;
+        close_signals.install();
+        ask_presentation.beginPasteMode(terminal);
+        self.owns_paste_mode = true;
+    }
+
+    /// Whether the person typed one of `yes_words`, any case, as the whole
+    /// line. A line from a paste, a cut line, the end of input, and a drop
+    /// that found a paste are all no. A terminal that hung up is
+    /// `error.TerminalHungUp`.
+    pub fn readYes(self: *OneShot, file: std.Io.File, yes_words: []const []const u8) anyerror!bool {
+        if (self.tainted) {
+            debug_trace.logf("decision", "[y/N] counts as no: input from a paste was still arriving", .{});
+            return false;
+        }
+        var read_buf: [256]u8 = undefined;
+        var reader = file.reader(io_mod.getIo(), &read_buf);
+        const line = takeLine(&reader, file.handle, &self.marks, null) catch |err| switch (err) {
+            error.TerminalHungUp => return err,
+            else => return false,
+        };
+        if (line == null and terminal_hangup.terminalInputGone(file.handle)) return error.TerminalHungUp;
+        const text = line orelse return false;
+        if (self.marks.feedAll(text)) {
+            // A paste never decides by itself. Never its bytes: they may be
+            // a secret someone pasted.
+            debug_trace.logf("decision", "[y/N] line came in a paste: bytes={d} counts as no", .{text.len});
+            if (self.on_terminal) _ = dropWaiting(file.handle, &self.marks, null, "rest of a paste");
+            return false;
+        }
+        const answer = std.mem.trim(u8, text, " \t\r\n");
+        for (yes_words) |word| {
+            if (std.ascii.eqlIgnoreCase(answer, word)) return true;
+        }
+        return false;
+    }
+
+    pub fn end(self: *OneShot) void {
+        if (!self.owns_paste_mode) return;
+        self.owns_paste_mode = false;
+        ask_presentation.endPasteMode();
+        close_signals.uninstall();
+    }
+};
+
+/// While a `OneShot` holds paste mode, a close signal or Ctrl+C turns it off
+/// before the signal does what it did before. One prompt at a time holds it.
+const close_signals = if (has_terminal) struct {
+    const signals = [_]std.posix.SIG{ .INT, .TERM, .HUP };
+    var old: [signals.len]?std.posix.Sigaction = @splat(null);
+
+    fn install() void {
+        const action: std.posix.Sigaction = .{
+            .handler = .{ .handler = handle },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        for (signals, &old) |sig, *saved| saved.* = signal_disposition.installUnlessIgnored(sig, &action);
+    }
+
+    fn uninstall() void {
+        for (signals, &old) |sig, *saved| {
+            const previous = saved.* orelse continue;
+            std.posix.sigaction(sig, &previous, null);
+            saved.* = null;
+        }
+    }
+
+    /// Turns paste mode off, puts the signal's earlier action back, and
+    /// sends the signal again, which that action takes once this returns.
+    /// Async-signal-safe: atomic loads, write(2), sigaction(2), raise(3).
+    fn handle(sig: std.posix.SIG) callconv(.c) void {
+        ask_presentation.giveBackTerminal();
+        for (signals, old) |each, saved| {
+            if (each != sig) continue;
+            const previous = saved orelse return;
+            std.posix.sigaction(sig, &previous, null);
+        }
+        _ = std.c.raise(sig);
+    }
+} else struct {
+    fn install() void {}
+    fn uninstall() void {}
+};
+
+fn readYesFromPipe(text: []const u8, yes_words: []const []const u8) !bool {
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const reader_end: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
+    defer reader_end.close(io_mod.getIo());
+    const writer_end: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
+    try writer_end.writeStreamingAll(io_mod.getIo(), text);
+    writer_end.close(io_mod.getIo());
+    var prompt: OneShot = .{};
+    return prompt.readYes(reader_end, yes_words);
+}
+
+test "a [y/N] line from a pipe: a yes word answers yes, a pasted or cut line answers no" {
+    const yes = &[_][]const u8{ "y", "yes" };
+    try std.testing.expect(try readYesFromPipe("y\n", yes));
+    try std.testing.expect(try readYesFromPipe("YES\r\n", yes));
+    try std.testing.expect(!try readYesFromPipe("no\n", yes));
+    try std.testing.expect(!try readYesFromPipe("", yes));
+    try std.testing.expect(!try readYesFromPipe("\x1b[200~y\n", yes));
+    try std.testing.expect(!try readYesFromPipe("\x1b[200~\x1b[201~y\n", yes));
+    try std.testing.expect(!try readYesFromPipe("y" ++ @as([300]u8, @splat(' ')) ++ "\n", yes));
+}
+
+test "a line longer than its read buffer answers nothing, and its cut part still goes through the paste tracker" {
+    // The approval prompt's 256-byte read and an MCP answer's 64 KiB read
+    // share this step (vercel-labs/fx#6281 review B1, vercel-labs/fx#5971
+    // review B1); a 16-byte buffer stands for either.
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer {
+        _ = std.c.close(pipe[0]);
+        _ = std.c.close(pipe[1]);
+    }
+    const bytes = "\x1b[200~" ++ "aaaaaaaaaaaaaaaaaaaa" ++ "\n";
+    try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(pipe[1], bytes, bytes.len));
+    var buffer: [16]u8 = undefined;
+    const file: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
+    var reader = file.reader(io_mod.getIo(), &buffer);
+    var marks: paste_marks.Tracker = .{};
+    try std.testing.expectError(error.LineCut, takeLine(&reader, pipe[0], &marks, null));
+    try std.testing.expect(marks.inside);
+}
+
+test "a decision's drop of waiting input ends at once on a terminal that hung up, with no spin" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    const waiting = "\x1b[200~no\r";
+    try std.testing.expectEqual(@as(isize, waiting.len), std.c.write(pty.master, waiting, waiting.len));
+    // The terminal hangs up with input still waiting.
+    _ = std.c.close(pty.master);
+    var marks: paste_marks.Tracker = .{};
+    const started = io_mod.milliTimestamp();
+    // Whether the bytes written before the hang-up can still be read
+    // differs by system; the drop ends at once either way.
+    _ = dropWaiting(pty.slave, &marks, null, "test");
+    try std.testing.expect(io_mod.milliTimestamp() - started < 1_000);
+}
+
+test "a paste marker in what waited before a decision taints it, also an end marker that is the last byte" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    const waiting = "no thanks\x1b[201~";
+    try std.testing.expectEqual(@as(isize, waiting.len), std.c.write(pty.master, waiting, waiting.len));
+    var marks: paste_marks.Tracker = .{ .inside = true };
+    const drop = dropWaiting(pty.slave, &marks, null, "test");
+    try std.testing.expect(drop.tainted);
+    try std.testing.expect(!marks.inside);
+}
