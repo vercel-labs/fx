@@ -5313,13 +5313,13 @@ fn pushCommandOutputComplete(raw_ctx: *anyopaque, id: ?types.ToolLifecycleId) !v
             var held = ctx.held_command_output.swapRemove(index);
             defer held.deinit(ctx.alloc);
             // Each stream's last line, if it did not end, on a line of its own.
-            for ([_]*HeldStream{ &held.stdout, &held.stderr }) |stream| {
-                if (held.cut or stream.pending.items.len == 0) continue;
+            for ([_]*std.ArrayList(u8){ &held.stdout, &held.stderr }) |pending| {
+                if (held.cut or pending.items.len == 0) continue;
                 if (ctx.command_output_line_open) {
                     try ctx.writeStderr("\n");
                     ctx.command_output_line_open = false;
                 }
-                try writeHeldCommandOutputLine(ctx, &held, stream);
+                try writeHeldCommandOutputLine(ctx, &held, pending);
             }
         }
     }
@@ -5382,15 +5382,16 @@ fn onCommandOutputChunk(raw_ctx: *anyopaque, id: ?types.ToolLifecycleId, stream:
 }
 
 /// One command's output that the JSON modes hold back from stderr: each
-/// stream's held lines, kept apart as `result.text` keeps them, and whether
-/// the output was cut, after which none of the rest of either stream shows.
+/// stream's line not shown yet, kept apart as `result.text` keeps them, and
+/// whether the output was cut, after which none of the rest of either
+/// stream shows.
 const HeldCommandOutput = struct {
     call_id: []u8,
-    stdout: HeldStream = .{},
-    stderr: HeldStream = .{},
+    stdout: std.ArrayList(u8) = .empty,
+    stderr: std.ArrayList(u8) = .empty,
     cut: bool = false,
 
-    fn stream(self: *HeldCommandOutput, which: command_output_content.Stream) *HeldStream {
+    fn stream(self: *HeldCommandOutput, which: command_output_content.Stream) *std.ArrayList(u8) {
         return switch (which) {
             .stdout => &self.stdout,
             .stderr => &self.stderr,
@@ -5404,32 +5405,13 @@ const HeldCommandOutput = struct {
     }
 };
 
-/// One stream of a command's held output: the line not ended yet, and the
-/// lines already shown that a mask can still run on from
-/// (`ask_tool_call_json.showNextLine`).
-const HeldStream = struct {
-    pending: std.ArrayList(u8) = .empty,
-    runs_on: std.ArrayList(u8) = .empty,
-
-    fn deinit(self: *HeldStream, alloc: Allocator) void {
-        self.pending.deinit(alloc);
-        self.runs_on.deinit(alloc);
-    }
-};
-
-/// The longest line the JSON modes hold back. A longer line could hide a
-/// secret-named word across any point where it is split, so it ends the
-/// command's output on stderr.
+/// The longest line the JSON modes hold back, with the lines that line
+/// continuations join to it. A longer one could hide a secret-named word
+/// across any point where it is split, so it ends the command's output on
+/// stderr.
 const held_command_line_max_bytes = 64 * 1024;
 
-/// The most bytes of shown lines that one stream keeps for a mask to run on
-/// from, such as a long command joined by line continuations. A longer run
-/// ends the command's output on stderr, so the mask's cost per line stays
-/// bounded.
-const held_command_run_on_max_bytes = 8 * 1024;
-
 const held_command_line_cut_marker = std.fmt.comptimePrint("…[cut at a line longer than {d} bytes]\n", .{held_command_line_max_bytes});
-const held_command_run_on_cut_marker = std.fmt.comptimePrint("…[cut at joined lines longer than {d} bytes]\n", .{held_command_run_on_max_bytes});
 
 fn heldCommandOutputIndex(ctx: *AskContext, call_id: []const u8) ?usize {
     for (ctx.held_command_output.items, 0..) |held, index| {
@@ -5439,13 +5421,13 @@ fn heldCommandOutputIndex(ctx: *AskContext, call_id: []const u8) ?usize {
 }
 
 /// Command output on stderr in the JSON modes, whose stderr scripts and CI
-/// logs keep: each stream a whole line at a time, as
-/// `ask_tool_call_json.showNextLine` shows it, so stdout and stderr never
+/// logs keep: each stream a whole line at a time, with the lines line
+/// continuations join to it (`ask_tool_call_json.streamLineEnds`), as
+/// `ask_tool_call_json.showStreamLine` shows it, so stdout and stderr never
 /// join into one line. Nothing of the command shows after a line that names
-/// a secret, a mask over lines already shown, or a line or run of joined
-/// lines past its cap; a marker line replaces the rest. A chunk can end
-/// inside a word, so a line shows only once it ends. Caller holds
-/// `command_output_mutex`.
+/// a secret, a mask that runs past its line, or a line past its cap; a
+/// marker line replaces the rest. A chunk can end inside a word, so a line
+/// shows only once it ends. Caller holds `command_output_mutex`.
 fn writeHeldCommandOutput(ctx: *AskContext, call_id: []const u8, which: command_output_content.Stream, chunk: []const u8) !void {
     const index = heldCommandOutputIndex(ctx, call_id) orelse blk: {
         const owned_id = try ctx.alloc.dupe(u8, call_id);
@@ -5454,46 +5436,36 @@ fn writeHeldCommandOutput(ctx: *AskContext, call_id: []const u8, which: command_
         break :blk ctx.held_command_output.items.len - 1;
     };
     const held = &ctx.held_command_output.items[index];
-    const stream = held.stream(which);
+    const pending = held.stream(which);
     var rest = chunk;
     while (rest.len > 0 and !held.cut) {
         const line_len = if (std.mem.findScalar(u8, rest, '\n')) |line_end| line_end + 1 else rest.len;
-        if (line_len > held_command_line_max_bytes - stream.pending.items.len) {
+        if (line_len > held_command_line_max_bytes - pending.items.len) {
             return cutHeldCommandOutput(ctx, held, held_command_line_cut_marker);
         }
-        try stream.pending.appendSlice(ctx.alloc, rest[0..line_len]);
+        try pending.appendSlice(ctx.alloc, rest[0..line_len]);
         rest = rest[line_len..];
-        if (stream.pending.items[stream.pending.items.len - 1] == '\n') try writeHeldCommandOutputLine(ctx, held, stream);
+        if (ask_tool_call_json.streamLineEnds(pending.items)) try writeHeldCommandOutputLine(ctx, held, pending);
     }
 }
 
-/// Shows `stream`'s held line and clears it.
-fn writeHeldCommandOutputLine(ctx: *AskContext, held: *HeldCommandOutput, stream: *HeldStream) !void {
-    const next = try ask_tool_call_json.showNextLine(ctx.alloc, stream.runs_on.items, stream.pending.items);
-    const shown = switch (next) {
-        .cut => return cutHeldCommandOutput(ctx, held, ask_tool_call_json.secret_cut_marker ++ "]\n"),
-        .shown => |shown| shown,
-    };
-    defer ctx.alloc.free(shown.text);
-    if (!shown.runs_on) {
-        stream.runs_on.clearRetainingCapacity();
-    } else if (stream.pending.items.len > held_command_run_on_max_bytes - stream.runs_on.items.len) {
-        return cutHeldCommandOutput(ctx, held, held_command_run_on_cut_marker);
-    } else {
-        try stream.runs_on.appendSlice(ctx.alloc, stream.pending.items);
+/// Shows the held line in `pending` and clears it.
+fn writeHeldCommandOutputLine(ctx: *AskContext, held: *HeldCommandOutput, pending: *std.ArrayList(u8)) !void {
+    const line = try ask_tool_call_json.showStreamLine(ctx.alloc, pending.items);
+    defer if (line.text) |text| ctx.alloc.free(text);
+    pending.clearRetainingCapacity();
+    if (line.text) |text| {
+        try ctx.writeStderr(text);
+        if (text.len > 0) ctx.command_output_line_open = text[text.len - 1] != '\n';
     }
-    stream.pending.clearRetainingCapacity();
-    try ctx.writeStderr(shown.text);
-    if (shown.text.len > 0) ctx.command_output_line_open = shown.text[shown.text.len - 1] != '\n';
+    if (line.ends_stream) try cutHeldCommandOutput(ctx, held, ask_tool_call_json.secret_cut_marker ++ "]\n");
 }
 
 /// Ends the command's output on stderr with `marker`, a line of its own.
 fn cutHeldCommandOutput(ctx: *AskContext, held: *HeldCommandOutput, marker: []const u8) !void {
     held.cut = true;
-    for ([_]*HeldStream{ &held.stdout, &held.stderr }) |stream| {
-        stream.pending.clearRetainingCapacity();
-        stream.runs_on.clearRetainingCapacity();
-    }
+    held.stdout.clearRetainingCapacity();
+    held.stderr.clearRetainingCapacity();
     if (ctx.command_output_line_open) try ctx.writeStderr("\n");
     try ctx.writeStderr(marker);
     ctx.command_output_line_open = false;
@@ -13287,6 +13259,19 @@ test "fx ask --json stderr shows nothing of a command after a line longer than i
     try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "next line") == null);
 }
 
+test "fx ask --json stderr still shows a line exactly at its cap" {
+    const alloc = std.testing.allocator;
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    const at_cap: [held_command_line_max_bytes - 1]u8 = @splat('a');
+    try heldCommandStderr(alloc, &stderr_capture, &.{
+        .{ .bytes = &at_cap },
+        .{ .bytes = "\nnext line\n" },
+    });
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "more bytes]\nnext line\n") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, held_command_line_cut_marker) == null);
+}
+
 test "fx ask --json stderr holds a command's stdout and stderr lines apart" {
     const alloc = std.testing.allocator;
     var stderr_capture: TestCapture = .{};
@@ -13318,7 +13303,7 @@ test "fx ask --json stderr masks a line with the lines a mask runs on from" {
         .{
             .name = "a quoted password that runs on to the next line",
             .chunks = &.{.{ .bytes = "mysql -p'abc\nOpaqueQuoteVal994'\nplain\n" }},
-            .shown = "plain\n",
+            .shown = "mysql -p'[redacted]\n" ++ ask_tool_call_json.secret_cut_marker,
         },
     };
     for (cases) |case| {

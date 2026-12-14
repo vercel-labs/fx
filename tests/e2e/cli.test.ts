@@ -16762,9 +16762,11 @@ describe("cli: ask stream events", () => {
           // The stderr line still shows on its own line, and the stdout line is cut whole.
           expect(run.stderr, mode).toMatch(/^x$/m);
           expect(run.stderr, mode).toContain(SECRET_CUT_MARKER);
-          // Each password is masked with the line it runs on from, and the line after shows.
+          // A password after a line continuation is masked with the line before it.
           expect(run.stderr, mode).toContain("mysql \\\n  -p[redacted]\n");
-          expect(run.stderr, mode).toContain("plain after\n");
+          // A quote the password leaves open could cover the next lines, so nothing after it shows.
+          expect(run.stderr, mode).toContain(`mysql -p'[redacted]\n${SECRET_CUT_MARKER}`);
+          expect(run.stderr, mode).not.toContain("\nplain after\n");
         }
       } finally {
         gateway.stop();

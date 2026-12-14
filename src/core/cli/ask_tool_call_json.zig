@@ -187,102 +187,87 @@ fn holdsSecretWord(text: []const u8) bool {
     return secretLineStart(text) != null;
 }
 
-/// What a stream that shows free text a line at a time shows of its next
-/// line (`showNextLine`).
-pub const NextLine = union(enum) {
-    /// The line as it shows, owned by the caller. `runs_on` is true when a
-    /// mask can still reach the next line from this one: the line ends in a
-    /// shell line continuation, or a mask ran past its line break. Then the
-    /// next line is read together with this one.
-    shown: struct { text: []u8, runs_on: bool },
-    /// Nothing more of the stream shows: the line names a secret, or a mask
-    /// over it also covers lines already shown.
-    cut,
-};
-
-/// What a stream of free text that shows a line at a time, such as a
-/// command's output, shows of its next `line`, so that the lines together
-/// show no more than `maskFreeText` shows of the whole text. A line that
-/// holds a secret-named word is cut, with all after it. Any other line gets
-/// the display mask read together with `before`, the lines already shown
-/// that ran on (`NextLine.shown.runs_on`), so a MySQL password after a line
-/// continuation, or a quoted password that runs past its line break, is
-/// masked on this line too. When that mask also changes how `before` shows,
-/// a mask covers lines already shown, and the line is cut. The shown text is
-/// at most `text_max_bytes` and ends with `…[N more bytes]` when cut there.
-pub fn showNextLine(alloc: Allocator, before: []const u8, line: []const u8) Allocator.Error!NextLine {
-    if (holdsSecretWord(line)) return .cut;
-    const joined = try std.mem.concat(alloc, u8, &.{ before, line });
-    defer alloc.free(joined);
-    const valid = try text_utils.dupeValidUtf8(alloc, joined);
-    defer alloc.free(valid);
-    const valid_before = try text_utils.dupeValidUtf8(alloc, before);
-    defer alloc.free(valid_before);
-    const masked = try execution_memory.maskTextForDisplay(alloc, valid);
-    defer alloc.free(masked);
-    const masked_before = try execution_memory.maskTextForDisplay(alloc, valid_before);
-    defer alloc.free(masked_before);
-    if (!std.mem.startsWith(u8, masked, masked_before)) return .cut;
-    const tail = masked[masked_before.len..];
-    const runs_on = text_utils.endsInLineContinuation(line) or !std.mem.endsWith(u8, tail, "\n");
-    const shown = text_utils.utf8PrefixByBytes(tail, text_max_bytes);
-    const text = if (shown.len < tail.len)
-        try alloc.print("{s}…[{d} more bytes]", .{ shown, tail.len - shown.len })
-    else
-        try alloc.dupe(u8, shown);
-    return .{ .shown = .{ .text = text, .runs_on = runs_on } };
+/// Whether `held`, the text a stream holds back, ends a line the stream can
+/// show: it ends with a line break, and not with a shell line continuation,
+/// whose line a mask reads together with the next one, as with a MySQL
+/// password after `mysql \`.
+pub fn streamLineEnds(held: []const u8) bool {
+    return std.mem.endsWith(u8, held, "\n") and !text_utils.endsInLineContinuation(held);
 }
 
-test "a stream shows each line with the lines a mask runs on from" {
+/// What a stream of free text that shows a line at a time, such as a
+/// command's output, shows of one line (`showStreamLine`).
+pub const StreamLine = struct {
+    /// What shows of the line, owned by the caller; null when none of it
+    /// shows.
+    text: ?[]u8,
+    /// Whether nothing after this line shows: the line names a secret, or a
+    /// mask ran past its line break and could cover the lines after it.
+    ends_stream: bool,
+};
+
+/// What a stream that shows free text a line at a time shows of `line`, so
+/// that its lines together show no more than `maskFreeText` shows of the
+/// whole text: nothing of a line that holds a secret-named word, and the
+/// display mask on any other line, at most `text_max_bytes` and then
+/// `…[N more bytes]` and the line's own break. A mask that runs past the line's break, such as a
+/// quoted password whose quote the line leaves open, could cover the next
+/// lines, so the stream ends after this one.
+pub fn showStreamLine(alloc: Allocator, line: []const u8) Allocator.Error!StreamLine {
+    if (holdsSecretWord(line)) return .{ .text = null, .ends_stream = true };
+    const valid = try text_utils.dupeValidUtf8(alloc, line);
+    defer alloc.free(valid);
+    const masked = try execution_memory.maskTextForDisplay(alloc, valid);
+    defer alloc.free(masked);
+    const shown = text_utils.utf8PrefixByBytes(masked, text_max_bytes);
+    const ends_line = std.mem.endsWith(u8, line, "\n");
+    const text = if (shown.len < masked.len)
+        try alloc.print("{s}…[{d} more bytes]{s}", .{ shown, masked.len - shown.len, if (ends_line) "\n" else "" })
+    else
+        try alloc.dupe(u8, shown);
+    const runs_on = ends_line and !std.mem.endsWith(u8, masked, "\n");
+    return .{ .text = text, .ends_stream = runs_on };
+}
+
+test "a stream line ends at a line break that no line continuation escapes" {
+    try std.testing.expect(streamLineEnds("plain\n"));
+    try std.testing.expect(streamLineEnds("mysql \\\n  -pS3cretVal\n"));
+    try std.testing.expect(streamLineEnds("path\\\\\n"));
+    try std.testing.expect(!streamLineEnds("mysql \\\n"));
+    try std.testing.expect(!streamLineEnds("mysql \\\r\n"));
+    try std.testing.expect(!streamLineEnds("no break yet"));
+}
+
+test "a stream shows each line masked, and ends after a secret or a mask that runs on" {
     const alloc = std.testing.allocator;
-    const Step = struct { line: []const u8, shown: ?[]const u8, runs_on: bool = false };
-    const Case = struct { name: []const u8, steps: []const Step };
+    const Case = struct { name: []const u8, line: []const u8, shown: ?[]const u8, ends_stream: bool };
     const cases = [_]Case{
-        .{ .name = "plain lines", .steps = &.{
-            .{ .line = "one\n", .shown = "one\n" },
-            .{ .line = "two", .shown = "two", .runs_on = true },
-        } },
-        .{ .name = "a password after a line continuation", .steps = &.{
-            .{ .line = "mysql \\\n", .shown = "mysql \\\n", .runs_on = true },
-            .{ .line = "  -pS3cretVal\n", .shown = "  -p[redacted]\n" },
-            .{ .line = "next\n", .shown = "next\n" },
-        } },
-        .{ .name = "a quoted password that runs past its line break", .steps = &.{
-            .{ .line = "mysql -p'abc\n", .shown = "mysql -p'[redacted]", .runs_on = true },
-            .{ .line = "S3cretVal'\n", .shown = "'\n" },
-            .{ .line = "next\n", .shown = "next\n" },
-        } },
-        .{ .name = "a secret-named word", .steps = &.{
-            .{ .line = "ok\n", .shown = "ok\n" },
-            .{ .line = "api_key=S3cretVal\n", .shown = null },
-        } },
+        .{ .name = "a plain line", .line = "one\n", .shown = "one\n", .ends_stream = false },
+        .{ .name = "a line not ended", .line = "two", .shown = "two", .ends_stream = false },
+        .{ .name = "a password after a line continuation", .line = "mysql \\\n  -pS3cretVal\n", .shown = "mysql \\\n  -p[redacted]\n", .ends_stream = false },
+        .{ .name = "a quote the password leaves open", .line = "mysql -p'abc\n", .shown = "mysql -p'[redacted]", .ends_stream = true },
+        .{ .name = "a secret-named word", .line = "api_key=S3cretVal\n", .shown = null, .ends_stream = true },
     };
     for (cases) |case| {
         errdefer std.debug.print("failed case: {s}\n", .{case.name});
-        var before: std.ArrayList(u8) = .empty;
-        defer before.deinit(alloc);
-        for (case.steps) |step| {
-            const next = try showNextLine(alloc, before.items, step.line);
-            const expected = step.shown orelse {
-                try std.testing.expect(next == .cut);
-                break;
-            };
-            try std.testing.expect(next == .shown);
-            defer alloc.free(next.shown.text);
-            try std.testing.expectEqualStrings(expected, next.shown.text);
-            try std.testing.expectEqual(step.runs_on, next.shown.runs_on);
-            if (next.shown.runs_on) try before.appendSlice(alloc, step.line) else before.clearRetainingCapacity();
+        const line = try showStreamLine(alloc, case.line);
+        defer if (line.text) |text| alloc.free(text);
+        try std.testing.expectEqual(case.ends_stream, line.ends_stream);
+        if (case.shown) |shown| {
+            try std.testing.expectEqualStrings(shown, line.text.?);
+        } else {
+            try std.testing.expect(line.text == null);
         }
     }
 }
 
 test "a stream line longer than the limit ends with how many bytes it lost" {
     const alloc = std.testing.allocator;
-    const line: [text_max_bytes + 10]u8 = @splat('a');
-    const next = try showNextLine(alloc, "", &line);
-    try std.testing.expect(next == .shown);
-    defer alloc.free(next.shown.text);
-    try std.testing.expect(std.mem.endsWith(u8, next.shown.text, "…[10 more bytes]"));
+    const raw: [text_max_bytes + 10]u8 = @splat('a');
+    const line = try showStreamLine(alloc, &raw);
+    defer alloc.free(line.text.?);
+    try std.testing.expect(std.mem.endsWith(u8, line.text.?, "…[10 more bytes]"));
+    try std.testing.expect(!line.ends_stream);
 }
 
 /// Free text as `maskFreeText` shows it, before its marker.
@@ -913,30 +898,29 @@ fn fuzzToolCallJson(_: void, smith: *std.testing.Smith) !void {
     try expectStreamLinesShown(alloc, input);
 }
 
-/// Fuzzed bytes as a stream's lines, shown one at a time (`showNextLine`):
-/// each shown line is valid UTF-8 within the cut and shows no secret-named
-/// word.
+/// Fuzzed bytes as a stream's lines, shown one at a time as a held stream
+/// shows them (`streamLineEnds`, `showStreamLine`): each shown line is valid
+/// UTF-8 within the cut and shows no secret-named word.
 fn expectStreamLinesShown(alloc: Allocator, input: []const u8) !void {
-    var before: std.ArrayList(u8) = .empty;
-    var rest = input;
-    while (rest.len > 0) {
-        const line_len = if (std.mem.findScalar(u8, rest, '\n')) |line_end| line_end + 1 else rest.len;
-        const line = rest[0..line_len];
-        rest = rest[line_len..];
-        const next = showNextLine(alloc, before.items, line) catch return;
-        const shown = switch (next) {
-            .cut => return,
-            .shown => |shown| shown,
-        };
-        try std.testing.expect(shown.text.len <= text_max_bytes + cut_marker_max_bytes);
-        try std.testing.expect(std.unicode.utf8ValidateSlice(shown.text));
-        try expectNoSecretWordIn(shown.text);
-        if (!shown.runs_on) {
-            before.clearRetainingCapacity();
-        } else {
-            before.appendSlice(alloc, line) catch return;
-        }
+    var start: usize = 0;
+    for (input, 0..) |byte, at| {
+        if (byte != '\n' or !streamLineEnds(input[start .. at + 1])) continue;
+        if (!try expectStreamLineShown(alloc, input[start .. at + 1])) return;
+        start = at + 1;
     }
+    if (start < input.len) _ = try expectStreamLineShown(alloc, input[start..]);
+}
+
+/// Checks one shown line as `expectStreamLinesShown` says; false when the
+/// stream ends after it.
+fn expectStreamLineShown(alloc: Allocator, line: []const u8) !bool {
+    const shown = showStreamLine(alloc, line) catch return false;
+    if (shown.text) |text| {
+        try std.testing.expect(text.len <= text_max_bytes + cut_marker_max_bytes);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(text));
+        try expectNoSecretWordIn(text);
+    }
+    return !shown.ends_stream;
 }
 
 test "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes" {
