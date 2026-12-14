@@ -4118,6 +4118,43 @@ test "a Ctrl+O scan of a command result's envelope steps over it a window at a t
     try std.testing.expect(steps <= content.items.len / (build_checkpoint.work_quota / 2) + 8);
 }
 
+// From #6196's gate (FXC-4507): with no work counted, a cursor's scan of a
+// large envelope ran to its end while a key waited (R2.1).
+test "a Ctrl+O cursor counts the bytes it scans as work, so a pending key stops the scan" {
+    const alloc = std.testing.allocator;
+    const tag = "\n</stdout>\n";
+
+    // The bytes a step passes over: the scan of a 1 MiB envelope stops in
+    // its first windows.
+    {
+        var content: std.ArrayList(u8) = .empty;
+        defer content.deinit(alloc);
+        try content.appendSlice(alloc, "exit_code=0\n<stdout>\n");
+        try content.appendNTimes(alloc, 'o', 1024 * 1024);
+        try content.appendSlice(alloc, tag);
+        var reader = try testCommandResultReader(alloc, content.items);
+        defer reader.deinit();
+        var probe = PendingInputProbe{};
+        var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
+        const before = test_cursor_find_steps;
+        try std.testing.expectError(error.InputPending, commandResultBodyRanges(alloc, &reader, &checkpoint));
+        try std.testing.expect(test_cursor_find_steps - before <= 3);
+    }
+    // The bytes up to a found tag, and the bytes of a scan that ends with
+    // none, each with the quota nearly spent.
+    for ([_][]const u8{ "aaaa" ++ tag ++ "bbbb", "aaaabbbb" }) |text| {
+        var reader = try testCommandResultReader(alloc, text);
+        defer reader.deinit();
+        var probe = PendingInputProbe{};
+        var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
+        try build_checkpoint.consume(&checkpoint, build_checkpoint.work_quota - 1);
+        try std.testing.expectEqual(@as(usize, 0), probe.polls);
+        var cursor = PagedReaderCursor{ .reader = &reader, .checkpoint = &checkpoint };
+        defer cursor.deinit(alloc);
+        try std.testing.expectError(error.InputPending, cursor.findFrom(alloc, 0, tag));
+    }
+}
+
 test "paged command result removes an envelope split across source pages" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
