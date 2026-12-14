@@ -833,10 +833,8 @@ fn expectEachSendSynced(order: []const u8) !void {
     try std.testing.expect(std.mem.findScalar(u8, order, 'R') != null);
     for (order, 0..) |kind, at| {
         if (kind != 'R') continue;
-        if (at == 0 or order[at - 1] != 'Y') {
-            std.debug.print("send {d} left unsynced: {s}\n", .{ at, order });
-            return error.TestUnexpectedResult;
-        }
+        try std.testing.expect(at > 0);
+        try std.testing.expectEqual(@as(u8, 'Y'), order[at - 1]);
     }
 }
 
