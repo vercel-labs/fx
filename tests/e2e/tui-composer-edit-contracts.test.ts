@@ -21,6 +21,7 @@ import {
   fakeGatewayFinalText,
   fakeGatewayToolCall,
   hasEmptyComposer,
+  lastComposerLine,
   startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
@@ -1818,11 +1819,13 @@ for (
       // The recalled image carries its bytes, checked against its digest, so
       // the file fx captured it into is never read again (D84).
       scenario.damage(historyImageSnapshotPath(before));
+      // The sent prompt stays in the transcript with the composer's bar, so
+      // only the composer's own row shows the recall, with the image under
+      // a fresh id.
+      const recalled = (pane: string) => lastComposerLine(pane) === "┃ [Image 2] remember image";
+      expect(recalled(await active.capturePane())).toBe(false);
       await active.sendKeys("Up");
-      await active.waitForPane(
-        (pane) => composerContains(pane, "remember image") && composerContains(pane, "[Image 1]"),
-        TIMEOUT,
-      );
+      await active.waitForPane(recalled, TIMEOUT);
 
       expect(active.isAlive()).toBe(true);
       expect(readFileSync(stderrPath!, "utf8")).toBe("");
@@ -1855,14 +1858,13 @@ tmuxTest(
       TIMEOUT,
     );
 
+    // The sent prompt stays in the transcript with the composer's bar, so
+    // only the composer's own row shows the recall.
+    const recalled = (pane: string) =>
+      lastComposerLine(pane) === "┃ review history skill" && !composerContains(pane, "review · workspace .fx");
+    expect(recalled(await active.capturePane())).toBe(false);
     await active.sendKeys("Up");
-    await active.waitForPane(
-      (pane) =>
-        composerContains(pane, "history skill") &&
-        composerContains(pane, "review") &&
-        !composerContains(pane, "review · workspace .fx"),
-      TIMEOUT,
-    );
+    await active.waitForPane(recalled, TIMEOUT);
     await active.sendKeys("Enter");
     await waitForGatewayRequest(2);
 
