@@ -213,12 +213,20 @@ test "a draft file reads on fuzzed bytes without trusting them" {
             "{\"v\":1,\"saved_at_ms\":-9223372036854775808,\"text\":\"x\"}",
             "{\"v\":1,\"saved_at_ms\":0,\"text\":\"\\u001b[2J\"}",
             "{\"v\":1,\"saved_at_ms\":0,\"text\":[255]}",
-        })),
+        }) ++ @import("fuzz_corpus").draft_file.*),
     });
 }
 
+test "every saved input of the draft_file fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").draft_file, fuzz_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzDecode` reads. A saved input past it
+/// reads as empty.
+const fuzz_buffer_bytes = 512;
+
 fn fuzzDecode(_: void, smith: *testing.Smith) !void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [fuzz_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const decoded = decode(testing.allocator, buffer[0..len], 64, 0) catch return;
     switch (decoded) {

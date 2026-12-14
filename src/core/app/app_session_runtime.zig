@@ -32,7 +32,6 @@ const image_attachments = @import("../images/image_attachments.zig");
 const core_input_runtime = @import("../input/runtime.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
-const draft_saver = @import("../session/draft_saver.zig");
 const paste_blocks = @import("../input/pasted_blocks.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
