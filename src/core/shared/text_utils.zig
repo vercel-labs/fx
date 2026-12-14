@@ -2978,6 +2978,10 @@ const SecretSpan = struct {
     /// between them. Either way a wrapped row can hold a piece of it that
     /// matches no edge of the value.
     inexact: bool = false,
+    /// Where the quoted part of an assignment's value opens when the value
+    /// runs on into it from a word that ends in `=`, as `"y z"` does in
+    /// `KEY=x="y z"` (`AssignmentValueSpan.quoted_from`).
+    quoted_from: ?usize = null,
 };
 
 const TerminalSafeToken = struct {
@@ -3266,7 +3270,7 @@ fn coverSecrets(span_seg: Segment, span: SecretSpan) SecretSpan {
                     covered.quote = found.quote;
                     covered.inexact = covered.inexact or found.inexact;
                 }
-                skip_to = coverResumesAt(seg.text, at, found);
+                skip_to = coverResumesAt(at, found);
             }
         }
         const unit = seg.unitAt(at);
@@ -3280,25 +3284,20 @@ fn coverSecrets(span_seg: Segment, span: SecretSpan) SecretSpan {
 
 /// Where `coverSecrets` reads on after `found`, a secret it found at `at`.
 /// A token's value, or a cookie's, which runs to its line's end, holds nothing
-/// that ends later, and neither does an unquoted assignment value, which ends
-/// at its word, so each is stepped over; but an unquoted value that ends in a
-/// name and `=` right before a quote, as `PASSWORD=` does in
-/// `OPENAI_API_KEY=PASSWORD="x y"`, is stepped over only to that name, whose
-/// value the quote opens. A quoted assignment value can hold a field whose
-/// own value holds the quote, as `'{"password":"it's"}'` does, and a password
-/// value ends at its quote or word with a flag or key inside it that can take
-/// a longer value, so each is searched, within the read budget
+/// that ends later, and neither does an unquoted value, which ends at its
+/// word, so each is stepped over. A value that a quote ends can hold a field
+/// whose own value holds that quote, as `'{"password":"it's"}'` does, so it is
+/// searched; a value that runs on into a quoted part from a word, as `x='...'`
+/// does in `KEY=x='...'`, is searched from that part, since every name in the
+/// word takes a value that ends with the value's own end, and stepping over
+/// the word keeps a run such as `TOKEN=TOKEN=...` linear. A password value
+/// ends at its quote or word with a flag or key inside it that can take a
+/// longer value, so it is searched, within the read budget
 /// (`Segment.takeWork`).
-fn coverResumesAt(text: []const u8, at: usize, found: SecretSpan) usize {
-    const end = found.prefix_end + found.value_len;
-    if (std.mem.eql(u8, found.kind, "cookie")) return end;
+fn coverResumesAt(at: usize, found: SecretSpan) usize {
+    if (std.mem.eql(u8, found.kind, "cookie") or (!found.structured and found.quote == null)) return found.prefix_end + found.value_len;
     if (found.structured) return at;
-    if (std.mem.eql(u8, found.kind, "assignment") and found.quote != null) return found.prefix_end;
-    const opens_quote = end < text.len and (text[end] == '"' or text[end] == '\'');
-    if (!opens_quote or text[end - 1] != '=') return end;
-    var name_start = end - 1;
-    while (name_start > found.prefix_end and isAssignmentKeyChar(text[name_start - 1])) name_start -= 1;
-    return name_start;
+    return found.quoted_from orelse found.prefix_end;
 }
 
 /// Whether `text` holds a credential token that `maskSecrets` masks on its
@@ -3349,7 +3348,7 @@ fn throughAssignment(text: []const u8, token: SecretSpan) SecretSpan {
     const assignment = sensitiveAssignmentFrom(text, key_start) orelse return token;
     const value_end = assignment.prefix_end + assignment.value_len;
     if (value_end <= end) return token;
-    return .{ .prefix_end = token.prefix_end, .value_len = value_end - token.prefix_end, .kind = token.kind };
+    return .{ .prefix_end = token.prefix_end, .value_len = value_end - token.prefix_end, .kind = token.kind, .quote = assignment.quote, .inexact = assignment.inexact, .quoted_from = assignment.quoted_from };
 }
 
 fn matchesGithubToken(text: []const u8, start: usize) ?SecretSpan {
@@ -3418,7 +3417,7 @@ fn sensitiveAssignmentFrom(text: []const u8, start: usize) ?SecretSpan {
 
     const value_start = eq + 1;
     if (secretAssignmentValueSpan(text, start, value_start)) |value| {
-        return .{ .prefix_end = value.prefix_end, .value_len = value.value_len, .kind = "assignment", .quote = value.quote };
+        return .{ .prefix_end = value.prefix_end, .value_len = value.value_len, .kind = "assignment", .quote = value.quote, .inexact = value.quoted_from != null, .quoted_from = value.quoted_from };
     }
     return null;
 }
@@ -4559,6 +4558,10 @@ const AssignmentValueSpan = struct {
     /// The quote that ends the value: its own opening quote, or the `"` of
     /// a `"KEY=value"` assignment; null when whitespace ends it.
     quote: ?u8 = null,
+    /// Where the quoted part opens of a value that runs on into it from a
+    /// word that ends in `=`, as in `KEY=x="y z"`. The word holds no
+    /// whitespace or quote.
+    quoted_from: ?usize = null,
 };
 
 fn secretAssignmentValueSpan(
@@ -4651,6 +4654,16 @@ fn assignmentValueSpan(
     var end = value_start;
     while (end < text.len and text[end] != '\n' and text[end] != '\r' and !std.ascii.isWhitespace(text[end]) and text[end] != '"' and text[end] != '\'') : (end += 1) {}
     if (end == value_start) return null;
+    // A value that ends in `=` right before a quote, as in
+    // `OPENAI_API_KEY=x="y z"`, holds an assignment whose value is that quoted
+    // part, so it runs on to that part's end. `coverSecrets` then finds a
+    // field inside the quoted part whose own value holds the quote.
+    const opens_quote = end < text.len and (text[end] == '"' or text[end] == '\'');
+    if (opens_quote and text[end - 1] == '=') {
+        if (assignmentValueSpan(text, end - 1, end)) |inner| {
+            return .{ .prefix_end = value_start, .value_len = inner.prefix_end + inner.value_len - value_start, .quote = inner.quote, .quoted_from = end };
+        }
+    }
     return .{ .prefix_end = value_start, .value_len = end - value_start };
 }
 
@@ -6481,6 +6494,7 @@ test "an assignment value that ends in a nested assignment's name is masked thro
 
     try std.testing.expectEqualStrings("curl -H [redacted]\" done", try maskSecrets(arena, "curl -H Bearer OPENAI_API_KEY=PASSWORD=\"opaque secret+value\" done"));
     try std.testing.expectEqualStrings("env OPENAI_API_KEY=[redacted]' done", try maskSecrets(arena, "env OPENAI_API_KEY=MY_TOKEN='opaque secret+value' done"));
+    try std.testing.expectEqualStrings("env OPENAI_API_KEY=[redacted]\" done", try maskSecrets(arena, "env OPENAI_API_KEY=x=\"opaque secret+value\" done"));
 
     for ([_][]const u8{
         "Bearer OPENAI_API_KEY=PASSWORD=\"opaque secret+value\"",
@@ -6490,6 +6504,13 @@ test "an assignment value that ends in a nested assignment's name is masked thro
         "ghp_" ++ repeat("A", 36) ++ "_API_KEY=PASSWORD=\"opaque secret+value\"",
         "OPENAI_API_KEY=PASSWORD=\"opaque secret+value\" after",
         "Bearer OPENAI_API_KEY=PASSWORD=\"opaque secret+value...",
+        // The inner name need not name a secret: the quoted part is still
+        // the outer value's.
+        "OPENAI_API_KEY=x=\"opaque secret+value\" after",
+        "Bearer OPENAI_API_KEY=x=\"opaque secret+value\"",
+        "OPENAI_API_KEY=MY_TOKEN=x='opaque secret+value'",
+        "Bearer OPENAI_API_KEY=x=y=\"opaque secret+value\"",
+        "\x1b[1mBearer OPENAI_API_KEY=x='opaque secret+value'\x1b[0m",
         // A quoted value can hold a field whose own value holds the quote.
         "OPENAI_API_KEY=MY_TOKEN='{\"password\":\"it's opaque secret+value\"}'",
         "OPENAI_API_KEY=x='{\"password\":\"it's opaque secret+value\"}'",
@@ -6502,6 +6523,16 @@ test "an assignment value that ends in a nested assignment's name is masked thro
             try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
             try std.testing.expect(std.mem.find(u8, masked, "secret+value") == null);
         }
+    }
+
+    // A long run of names that ends in a quoted part is read once, not once
+    // for each name in it.
+    const names = try arena.alloc(u8, 6 * 100_000);
+    for (0..100_000) |i| @memcpy(names[6 * i ..][0..6], "TOKEN=");
+    const chain = try std.mem.concat(arena, u8, &.{ names, "x=\"opaque secret+value\" after" });
+    for ([_][]const u8{ try maskSecrets(arena, chain), try maskSecretsCutShort(arena, chain) }) |masked| {
+        try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
+        try std.testing.expect(std.mem.endsWith(u8, masked, "\" after"));
     }
 
     // An empty quoted value holds nothing, and the text after it stays.
