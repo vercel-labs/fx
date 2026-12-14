@@ -338,6 +338,15 @@ pub const SgrState = struct {
         return self.fg != .none or self.bg.isSet();
     }
 
+    /// Whether every attribute `other` has on is on here too, and each
+    /// color `other` sets is set here.
+    pub fn holds(self: SgrState, other: SgrState) bool {
+        inline for (attribute_opens) |attribute| {
+            if (@field(other, attribute[0]) and !@field(self, attribute[0])) return false;
+        }
+        return (other.fg == .none or self.fg != .none) and (!other.bg.isSet() or self.bg.isSet());
+    }
+
     /// Applies `seq`, a whole escape. Any escape but an SGR changes nothing.
     pub fn apply(self: *SgrState, seq: []const u8) void {
         const body = sgrBody(seq) orelse return;
@@ -3565,6 +3574,200 @@ test "a paced quoted list keeps its markers wherever a tick ends once its restor
             try expectPacedCells(alloc, text.items, &.{ split, text.items.len - split }, cols, want_cells);
         }
     };
+}
+
+// From #6171's deep review (FXC-4603): when two ticks ended in one close
+// after the restore log passed its limit, the wrap read both restores and
+// the parts of the close between them as one run, where the rest of the
+// close was not whole, or was whole only in an earlier marker's close
+// inside the second restore. So the item's rows lost their indent. A tick
+// cut only after the close's first SGR also has to find the rest of the
+// close, not the whole close, after the restore (FXC-4505).
+test "a paced quoted list keeps its markers when several ticks end in one close once its restore log passed its limit" {
+    const alloc = std.testing.allocator;
+    const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
+    const fg = "\x1b[38;2;200;100;50m";
+    const bold = "\x1b[1;38;2;200;100;50m";
+    const bold_italic = "\x1b[1;3;38;2;200;100;50m";
+    const bold_italic_bg = "\x1b[1;3;38;2;200;100;50;48;2;10;20;30m";
+    const Opens = struct { quote: []const u8, list: []const u8 };
+    const cases = [_]Opens{
+        .{ .quote = bold, .list = bold },
+        .{ .quote = bold_italic, .list = bold_italic },
+        .{ .quote = bold_italic_bg, .list = bold_italic_bg },
+        .{ .quote = fg, .list = bold_italic_bg },
+        .{ .quote = bold_italic_bg, .list = fg },
+    };
+    for (cases) |opens| for (0..24) |depth| {
+        var theme = shared_theme.fx_dark;
+        theme.quote_open = opens.quote;
+        theme.list_marker_open = opens.list;
+        shared_theme.activate(theme);
+        defer shared_theme.activate(shared_theme.fx_dark);
+        const Close = struct { start: usize, close: []const u8 };
+        var closes: std.ArrayList(Close) = .empty;
+        defer closes.deinit(alloc);
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        const Marker = struct { open: []const u8, body: []const u8, after: []const u8 };
+        const items = [_]Marker{
+            .{ .open = opens.list, .body = "\xe2\x80\xa2 ", .after = "item alpha beta gamma delta epsilon" },
+            .{ .open = opens.list, .body = "1.", .after = " item alpha beta gamma delta epsilon" },
+        };
+        for (items, 0..) |item, line| {
+            if (line > 0) try text.append(alloc, '\n');
+            const rail: Marker = .{ .open = opens.quote, .body = "\xe2\x94\x82 ", .after = "" };
+            for (0..depth + 1) |index| {
+                const marker = if (index < depth) rail else item;
+                try text.appendSlice(alloc, marker.open);
+                try text.appendSlice(alloc, marker.body);
+                const close = shared_theme.closingFor(marker.open);
+                try closes.append(alloc, .{ .start = text.items.len, .close = close });
+                try text.appendSlice(alloc, close);
+                try text.appendSlice(alloc, marker.after);
+            }
+        }
+        const cols: u16 = @intCast(2 * depth + 16);
+        const want = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, text.items, cols, null);
+        defer alloc.free(want);
+        const want_cells = try cellsWithoutEscapes(alloc, want);
+        defer alloc.free(want_cells);
+        errdefer std.debug.print("quote open {f} list open {f} at depth {d}\n", .{ std.zig.fmtString(opens.quote), std.zig.fmtString(opens.list), depth });
+        // Where the log passes its limit moves with the depth, so the
+        // depths bring it into the closes cut here: a line's last rail's
+        // and its item's.
+        for (closes.items, 0..) |close, index| {
+            const marker = index % (depth + 1);
+            if (marker + 2 < depth + 1) continue;
+            // Every set of cuts at the close's start, between its SGRs, and
+            // at its end.
+            var bounds: [8]usize = undefined;
+            var bound_count: usize = 0;
+            var at: usize = 0;
+            while (true) {
+                bounds[bound_count] = close.start + at;
+                bound_count += 1;
+                if (at == close.close.len) break;
+                at = std.mem.findScalarPos(u8, close.close, at, 'm').? + 1;
+            }
+            var set: usize = 1;
+            while (set < (@as(usize, 1) << @intCast(bound_count))) : (set += 1) {
+                var lens: [9]usize = undefined;
+                var len_count: usize = 0;
+                var last: usize = 0;
+                for (bounds[0..bound_count], 0..) |bound, bit| {
+                    if (set & (@as(usize, 1) << @intCast(bit)) == 0) continue;
+                    lens[len_count] = bound - last;
+                    len_count += 1;
+                    last = bound;
+                }
+                lens[len_count] = text.items.len - last;
+                len_count += 1;
+                errdefer std.debug.print("ticks of {any} bytes, cuts in the close at {d}\n", .{ lens[0..len_count], close.start });
+                try expectPacedCells(alloc, text.items, lens[0..len_count], cols, want_cells);
+            }
+        }
+    };
+}
+
+// From #6171's deep review (FXC-4603): deep in bold quote rails, a tick that
+// ended in a level-6 heading drawn as `ESC[2m│ ` made the next one start
+// with an unread restore, which holds the rails' `ESC[22m` before the
+// heading's own `ESC[2m`. The wrap took that `ESC[22m` for the close of a
+// dim rail, so the heading's rows took one more rail.
+test "a paced deep quote keeps a heading that starts as a marker as prose wherever a tick ends" {
+    const alloc = std.testing.allocator;
+    const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
+    const opens = [_][]const u8{
+        "\x1b[1;38;2;200;100;50m",
+        "\x1b[1;3;38;2;200;100;50m",
+        "\x1b[1;3;38;2;200;100;50;48;2;10;20;30m",
+    };
+    const headings = [_][]const u8{
+        "\x1b[2m\xe2\x94\x82 heading alpha beta gamma delta\x1b[22m",
+        "\x1b[2m\xe2\x80\xa2 heading alpha beta gamma delta\x1b[22m",
+        "\x1b[2m\xe2\x98\x90 heading alpha beta gamma delta\x1b[22m",
+    };
+    for (opens) |open| for (headings) |heading| for (4..10) |depth| {
+        var theme = shared_theme.fx_dark;
+        theme.quote_open = open;
+        theme.list_marker_open = open;
+        shared_theme.activate(theme);
+        defer shared_theme.activate(shared_theme.fx_dark);
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        for (0..depth) |_| {
+            try text.appendSlice(alloc, open);
+            try text.appendSlice(alloc, "\xe2\x94\x82 ");
+            try text.appendSlice(alloc, shared_theme.closingFor(open));
+        }
+        try text.appendSlice(alloc, heading);
+        const cols: u16 = @intCast(2 * depth + 12);
+        const want = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, text.items, cols, null);
+        defer alloc.free(want);
+        const want_cells = try cellsWithoutEscapes(alloc, want);
+        defer alloc.free(want_cells);
+        errdefer std.debug.print("theme marker open {f} at depth {d}\n", .{ std.zig.fmtString(open), depth });
+        for (1..text.items.len) |split| {
+            if (AssistantPacer.emittablePrefixLenInSlice(text.items[0..split]) != split) continue;
+            errdefer std.debug.print("tick ends after {f}\n", .{std.zig.fmtString(text.items[0..split])});
+            try expectPacedCells(alloc, text.items, &.{ split, text.items.len - split }, cols, want_cells);
+        }
+    };
+}
+
+// From #6171's deep review (FXC-4603): the wrap read a completed task's
+// close as `ESC[39m` alone and read no pacer restore in its marker, so under
+// a theme whose completed color is also bold, italic, or a background, the
+// task's rows lost the indent of the box's separator.
+test "a paced completed task keeps its indent in every completed style wherever ticks end" {
+    const alloc = std.testing.allocator;
+    const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
+    const opens = [_][]const u8{
+        shared_theme.fx_dark.task_completed_open,
+        "\x1b[1;38;2;200;100;50m",
+        "\x1b[1;3;38;2;200;100;50;48;2;10;20;30m",
+        "\x1b[3;48;2;10;20;30m",
+    };
+    for (opens) |open| {
+        var theme = shared_theme.fx_dark;
+        theme.task_completed_open = open;
+        theme.list_marker_open = "\x1b[1;38;2;1;2;3m";
+        shared_theme.activate(theme);
+        defer shared_theme.activate(shared_theme.fx_dark);
+        const close = shared_theme.closingFor(open);
+        const list_close = shared_theme.closingFor(theme.list_marker_open);
+        const text = try std.mem.concat(alloc, u8, &.{
+            open,                   "\xe2\x9c\x93", close,      " done alpha beta gamma delta\n",
+            theme.list_marker_open, "1.",           list_close, " ",
+            open,                   "\xe2\x9c\x93", close,      " done alpha beta gamma delta",
+        });
+        defer alloc.free(text);
+        const cols: u16 = 18;
+        const want = try assistant_wrap.wrapTranscriptAssistantTextInterruptible(alloc, text, cols, null);
+        defer alloc.free(want);
+        const want_cells = try cellsWithoutEscapes(alloc, want);
+        defer alloc.free(want_cells);
+        errdefer std.debug.print("completed open {f}\n", .{std.zig.fmtString(open)});
+        try std.testing.expectEqualStrings(
+            "  \xe2\x9c\x93 done alpha\n    beta gamma\n    delta\n  1. \xe2\x9c\x93 done alpha\n       beta gamma\n       delta",
+            want_cells,
+        );
+        for (1..text.len) |split| {
+            if (AssistantPacer.emittablePrefixLenInSlice(text[0..split]) != split) continue;
+            errdefer std.debug.print("tick ends after {f}\n", .{std.zig.fmtString(text[0..split])});
+            try expectPacedCells(alloc, text, &.{ split, text.len - split }, cols, want_cells);
+        }
+        var units: std.ArrayList(usize) = .empty;
+        defer units.deinit(alloc);
+        var at: usize = 0;
+        while (at < text.len) {
+            const len = AssistantPacer.firstCompleteUnitLen(text[at..]);
+            try units.append(alloc, len);
+            at += len;
+        }
+        try expectPacedCells(alloc, text, units.items, cols, want_cells);
+    }
 }
 
 /// Checks that `text`, shown by ticks of `lens` bytes, draws `want_cells`
