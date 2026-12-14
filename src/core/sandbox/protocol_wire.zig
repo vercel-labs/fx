@@ -130,7 +130,7 @@ pub const ParseError = error{
 
 pub fn parseErrorText(err: ParseError) []const u8 {
     return switch (err) {
-        error.FrameTooLarge => "frame exceeded 1048576 bytes",
+        error.FrameTooLarge => "frame too large",
         error.NestingTooDeep => "JSON nesting too deep",
         error.InvalidJson => "invalid JSON",
         error.InvalidProtocol => "invalid JSON-RPC frame",

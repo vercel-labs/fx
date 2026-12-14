@@ -229,14 +229,25 @@ fn authenticateGitPointer(
         error.OutOfMemory => return error.OutOfMemory,
         else => return "refusing to copy worktree: could not resolve git directory",
     };
+    const real_common = io_mod.realpathAlloc(arena, git_common_dir) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "refusing to copy worktree: could not resolve common git directory",
+    };
+
+    // Reject alternate object stores or symlinked objects dirs that could pull
+    // commits from an unrelated local repository outside consent (`vercel-labs/fx/180`).
+    if (try hasExternalObjectStore(arena, real_git_dir)) |msg| return msg;
+    if (!std.mem.eql(u8, real_common, real_git_dir)) {
+        if (try hasExternalObjectStore(arena, real_common)) |msg| return msg;
+    }
 
     if (st.kind == .directory) {
         const real_dot_git = io_mod.realpathAlloc(arena, dot_git) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return "refusing to copy worktree: could not resolve .git directory",
         };
-        if (!std.mem.eql(u8, real_dot_git, real_git_dir)) {
-            return "refusing to copy worktree: git directory does not match .git";
+        if (!std.mem.eql(u8, real_dot_git, real_git_dir) or !std.mem.eql(u8, real_dot_git, real_common)) {
+            return "refusing to copy worktree: git directory or commondir escapes .git";
         }
         return null;
     }
@@ -245,17 +256,16 @@ fn authenticateGitPointer(
         return "refusing to copy worktree: unsupported .git entry type";
     }
 
-    // If the gitdir itself is inside the consented worktree, it is covered by consent.
+    // If BOTH gitdir and commondir stay inside the consented worktree, they are covered by consent.
     if (copy_scope.covers(.{ .folders = &.{top} }, real_git_dir)) {
+        if (!copy_scope.covers(.{ .folders = &.{top} }, real_common)) {
+            return "refusing to copy worktree: .git commondir points outside the consented worktree";
+        }
         return null;
     }
 
     // External gitdir: authenticate linked worktree back-reference (`<git_dir>/gitdir`)
     // and ensure `<git_dir>` is a worktree entry under `<common_dir>/worktrees/`.
-    const real_common = io_mod.realpathAlloc(arena, git_common_dir) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return "refusing to copy worktree: could not resolve common git directory",
-    };
     const worktrees_dir = try std.Io.Dir.path.join(arena, &.{ real_common, "worktrees" });
     if (!copy_scope.covers(.{ .folders = &.{worktrees_dir} }, real_git_dir) or std.mem.eql(u8, real_git_dir, worktrees_dir)) {
         return "refusing to copy worktree: .git file points to an untrusted external git directory (not a linked worktree)";
@@ -295,6 +305,21 @@ fn authenticateGitPointer(
     if (!std.mem.eql(u8, real_backref, real_dot_git) and !std.mem.eql(u8, real_backref, top)) {
         return "refusing to copy worktree: .git file points to an unrelated worktree's git directory";
     }
+    return null;
+}
+
+fn hasExternalObjectStore(arena: Allocator, dir_path: []const u8) Allocator.Error!?[]const u8 {
+    const zio = io_mod.getIo();
+    const objects_path = try std.Io.Dir.path.join(arena, &.{ dir_path, "objects" });
+    if (std.Io.Dir.cwd().statFile(zio, objects_path, .{ .follow_symlinks = false })) |ost| {
+        if (ost.kind == .sym_link) {
+            return "refusing to copy worktree: git objects directory is a symlink";
+        }
+    } else |_| {}
+    const alt_path = try std.Io.Dir.path.join(arena, &.{ objects_path, "info", "alternates" });
+    if (std.Io.Dir.cwd().statFile(zio, alt_path, .{ .follow_symlinks = false })) |_| {
+        return "refusing to copy worktree: git objects/info/alternates is not allowed";
+    } else |_| {}
     return null;
 }
 

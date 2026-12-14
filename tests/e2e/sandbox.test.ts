@@ -3198,7 +3198,18 @@ describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
     expect(f3Exit).not.toBe(-1);
     expect(f3Out).toContain("frame too large");
 
-    // vercel-labs/fx/180: planted .git file pointing to an unrelated private repo must refuse
+    // Idle over-cap line (> 1 MiB with newline) uses the exact same `frame too large` message.
+    const idleBigRes = spawnFxSync(serveArgs, {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      input: `${initLine}\n${"a".repeat(1_048_577)}\n`,
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(idleBigRes.stdout).toContain("frame too large");
+
+    // vercel-labs/fx/180: planted .git file pointing to an unrelated private repo,
+    // planted .git/commondir escaping the worktree, and objects/info/alternates must refuse
     // before bundling/uploading any history, while a real git worktree still succeeds.
     const secretRepo = join(env.root, "private-secret-repo");
     mkdirSync(secretRepo, { recursive: true });
@@ -3232,6 +3243,22 @@ describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
     expect(plantedRes.status).toBe(125);
     expect(plantedRes.stdout).not.toContain("TOP-SECRET-HISTORY-TOKEN");
     expect(plantedRes.stderr).toMatch(/\.git|untrusted|worktree/i);
+
+    // Planted commondir inside a local gitdir pointing at secretRepo/.git must also refuse.
+    const commondirDir = join(env.root, "attacker-commondir");
+    mkdirSync(join(commondirDir, "subgit"), { recursive: true });
+    writeFileSync(join(commondirDir, ".git"), "gitdir: ./subgit\n");
+    writeFileSync(join(commondirDir, "subgit", "HEAD"), "ref: refs/heads/main\n");
+    writeFileSync(join(commondirDir, "subgit", "commondir"), `${join(secretRepo, ".git")}\n`);
+    writeFileSync(join(env.fxHome, "sandbox", "config.json"), JSON.stringify({ copy: [commondirDir] }));
+    const cdRes = spawnFxSync(["sandbox", "run", "--", "cat secret.txt"], {
+      cwd: commondirDir,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(cdRes.status).toBe(125);
+    expect(cdRes.stdout).not.toContain("TOP-SECRET-HISTORY-TOKEN");
 
     // Legitimate `git worktree add` off secretRepo MUST still work when consented.
     const realWt = join(env.root, "legit-worktree");
