@@ -21,7 +21,7 @@ pub const Kind = enum { copy, cut };
 
 /// What the status line says when the copy fails, or when a cut keeps its
 /// text.
-pub const copy_failed_note = "Failed to copy to clipboard.";
+const copy_failed_note = "Failed to copy to clipboard.";
 pub const cut_failed_note = "Failed to copy to clipboard, so the selection was not cut.";
 pub const changed_note = "The composer changed during the copy, so the selection was not cut. The clipboard has it.";
 
@@ -51,7 +51,7 @@ pub const Covers = struct {
 
     /// Whether something opened since `before`. One that closed since does
     /// not count: the person saw it at the key.
-    pub fn openedSince(self: Covers, before: Covers) bool {
+    fn openedSince(self: Covers, before: Covers) bool {
         if (!self.surfaces.subsetOf(before.surfaces)) return true;
         if (self.model_picker_holds_draft and !before.model_picker_holds_draft) return true;
         if (self.key_entry_holds and !before.key_entry_holds) return true;
