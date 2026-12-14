@@ -13,7 +13,7 @@ import re
 import struct
 from collections.abc import Iterable
 
-from scripts.pgso.model import PgsoError, path_error, read_text, write_text
+from scripts.pgso.model import PgsoError, path_error
 
 N_COLD_FUNC = 0x0400
 MAX_MACHO_BRANCH_ADDEND = 0x7FFFFF
@@ -80,20 +80,36 @@ def _format_asm_symbol(name: str) -> str:
     return '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def _read_raw_text(path: pathlib.Path, label: str) -> str:
+    """Read raw bytes via 1:1 latin-1 mapping so every byte 0x00..0xFF round-trips."""
+    try:
+        return path.read_bytes().decode("latin-1")
+    except OSError as error:
+        raise OutlinerSuffixError(f"could not read {label}: {path_error(path, error)}") from error
+
+
+def _write_raw_text(path: pathlib.Path, text: str, label: str) -> None:
+    """Write latin-1 text back as exact raw bytes without newline translation."""
+    try:
+        path.write_bytes(text.encode("latin-1"))
+    except OSError as error:
+        raise OutlinerSuffixError(f"could not write {label}: {path_error(path, error)}") from error
+
+
 def _decode_ir_name(raw_token: str) -> str:
     if not (len(raw_token) >= 2 and raw_token[0] == '"' and raw_token[-1] == '"'):
         return raw_token
-    inner = raw_token[1:-1].encode("utf-8")
+    inner = raw_token[1:-1].encode("latin-1")
     decoded = _IR_HEX_ESCAPE_RE.sub(
         lambda m: b"\\" if m.group(1) == b"\\" else bytes((int(m.group(1), 16),)),
         inner,
     )
-    return decoded.decode("utf-8", errors="surrogateescape")
+    return decoded.decode("latin-1")
 
 
 def parse_ir_target_info(ir_path: pathlib.Path) -> tuple[str, str | None]:
     """Return `(target_triple, target_cpu)` from textual LLVM IR, or fail closed."""
-    text = read_text(ir_path, "profile-use IR", errors="replace")
+    text = _read_raw_text(ir_path, "profile-use IR")
     triple_match = _IR_TRIPLE_RE.search(text[:8192])
     if triple_match is None:
         raise OutlinerSuffixError("profile-use IR is missing target triple")
@@ -105,7 +121,7 @@ def parse_ir_target_info(ir_path: pathlib.Path) -> tuple[str, str | None]:
 
 def parse_ir_cold_symbols(ir_path: pathlib.Path) -> set[str]:
     """Return exact Mach-O assembly symbol names for every `cold` defined IR function."""
-    text = read_text(ir_path, "profile-use IR", errors="replace")
+    text = _read_raw_text(ir_path, "profile-use IR")
     cold_groups = {m.group(1) for m in _IR_ATTR_GROUP_RE.finditer(text) if "cold" in m.group(2).split()}
     cold_symbols: set[str] = set()
     for line in text.splitlines():
@@ -156,7 +172,7 @@ def read_macho_cold_symbols(obj_path: pathlib.Path) -> set[str]:
                     nul = raw.find(b"\x00", stroff + strx, stroff + strsize)
                     if nul < 0:
                         raise OutlinerSuffixError("unterminated Mach-O symbol string")
-                    cold.add(raw[stroff + strx:nul].decode("utf-8", errors="surrogateescape"))
+                    cold.add(raw[stroff + strx:nul].decode("latin-1"))
             return cold
         offset += cmdsize
     raise OutlinerSuffixError("Mach-O object has no LC_SYMTAB")
@@ -232,7 +248,7 @@ def rewrite_assembly(
     apply_rewrites: bool = True,
 ) -> dict[str, object]:
     """Rewrite safe `OUTLINED_FUNCTION_*` suffixes in `in_asm` and write `out_asm`."""
-    lines = read_text(in_asm, "candidate assembly").splitlines(keepends=True)
+    lines = _read_raw_text(in_asm, "candidate assembly").splitlines(keepends=True)
     out_pat = re.compile(r"^_OUTLINED_FUNCTION_[0-9_]+$" if is_macos else r"^OUTLINED_FUNCTION_[0-9_]+$")
 
     all_defined: dict[str, int] = collections.Counter()
@@ -350,7 +366,7 @@ def rewrite_assembly(
         sub_idx = next((i for i in range(len(out_lines) - 1, -1, -1) if out_lines[i].strip() == ".subsections_via_symbols"), len(out_lines))
         out_lines[sub_idx:sub_idx] = desc_lines
 
-    write_text(out_asm, "".join(out_lines), "rewritten candidate assembly")
+    _write_raw_text(out_asm, "".join(out_lines), "rewritten candidate assembly")
     return {
         "applied": bool(mapping) or (not apply_rewrites),
         "fallback": False,

@@ -3313,8 +3313,8 @@ def emit_candidate_object(
             return
         except PipelineCancelled:
             raise
-        except PgsoError as error:
-            _record_outliner_suffix_fallback(paths, str(error))
+        except Exception as error:
+            _record_outliner_suffix_fallback(paths, f"{type(error).__name__}: {error}")
         finally:
             remove_file(raw_asm, "candidate raw assembly", missing_ok=True)
             remove_file(rewritten_asm, "candidate rewritten assembly", missing_ok=True)

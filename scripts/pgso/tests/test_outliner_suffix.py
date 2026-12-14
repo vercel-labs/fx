@@ -15,6 +15,7 @@ from scripts.pgso.model import PgsoError
 from scripts.pgso.pipeline import (
     PipelineCancelled,
     PipelinePaths,
+    emit_candidate_object,
     link_candidate,
     run_with_outliner_suffix_fallback,
 )
@@ -450,6 +451,105 @@ OUTLINED_FUNCTION_31:
             encoding="utf-8",
         )
         self.assertEqual({"_real_cold"}, outliner_suffix.parse_ir_cold_symbols(ir_path))
+
+    def test_byte_safe_io_preserves_non_utf8_bytes_verbatim(self) -> None:
+        raw_lines = [
+            b'\t.section .text.caller,"ax",@progbits\n',
+            b'caller:\n',
+            b'\tbl OUTLINED_FUNCTION_1\n',
+            b'\tret\n',
+            b'\t.section .text.OUTLINED_FUNCTION_0,"ax",@progbits\n',
+            b'OUTLINED_FUNCTION_0:\n',
+            b'\tadd x0, x0, #1\n',
+            b'\tmov x1, #5\n',
+            b'\tret\n',
+            b'\t.size OUTLINED_FUNCTION_0, .-OUTLINED_FUNCTION_0\n',
+            b'\t.section .text.OUTLINED_FUNCTION_1,"ax",@progbits\n',
+            b'OUTLINED_FUNCTION_1:\n',
+            b'\tmov x1, #5\n',
+            b'\tret\n',
+            b'\t.size OUTLINED_FUNCTION_1, .-OUTLINED_FUNCTION_1\n',
+            b'\t.section .rodata.raw,"a",@progbits\n',
+            b'"sym_\xee_raw":\n',
+            b'\t.asciz "raw_\xee\xaa\xff_bytes"\r\n',
+            b'\t.byte\t238                             // \xee\n',
+            b'\t.byte\t170                             // \xaa\n',
+        ]
+        in_asm = self.root / "non_utf8.s"
+        out_asm = self.root / "non_utf8_out.s"
+        in_asm.write_bytes(b"".join(raw_lines))
+        summary = outliner_suffix.rewrite_assembly(in_asm, out_asm, is_macos=False)
+        self.assertEqual(1, summary["rewritten_helpers"])
+        expected_lines = list(raw_lines)
+        expected_lines[2] = b"\tbl OUTLINED_FUNCTION_0+4\n"
+        self.assertEqual(b"".join(expected_lines), out_asm.read_bytes())
+
+    def test_local_fallback_catches_non_pgso_exceptions_and_propagates_cancel(self) -> None:
+        for exc_name, exc in (
+            ("UnicodeDecodeError", UnicodeDecodeError("utf-8", b"\xee", 0, 1, "invalid continuation byte")),
+            ("ValueError", ValueError("corrupt assembly line")),
+            ("OSError", OSError("transient read error")),
+        ):
+            with self.subTest(exc=exc_name):
+                paths = PipelinePaths.create(self.root / f"fb_{exc_name}", selector="file_index")
+                paths.profile_use_ir.write_text(
+                    'target triple = "aarch64-unknown-linux-musl"\n',
+                    encoding="utf-8",
+                )
+                tc = types.SimpleNamespace(
+                    target="aarch64-linux",
+                    llc=pathlib.Path("/usr/bin/llc"),
+                    llvm_mc=pathlib.Path("/usr/bin/llvm-mc"),
+                    platform=types.SimpleNamespace(candidate_object_flags=lambda _p: ()),
+                )
+                seen_argv: list[tuple[str, ...]] = []
+
+                def fake_run(argv: tuple[str, ...], **kwargs: object) -> None:
+                    seen_argv.append(tuple(argv))
+                    out_path = pathlib.Path(argv[-1])
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    out_path.write_bytes(b"\x7fELF" if "-filetype=obj" in argv else b"stub:\n\tret\n")
+
+                with (
+                    mock.patch("scripts.pgso.pipeline.run_checked", side_effect=fake_run),
+                    mock.patch("scripts.pgso.outliner_suffix.rewrite_assembly", side_effect=exc),
+                ):
+                    emit_candidate_object(tc, paths, production_flags=True)
+
+                self.assertTrue(paths.profile_use_object.is_file())
+                self.assertEqual(2, len(seen_argv))
+                self.assertIn("-filetype=asm", seen_argv[0])
+                self.assertIn("-filetype=obj", seen_argv[1])
+                rec = json.loads((paths.logs / "outliner-suffix.json").read_text(encoding="utf-8"))
+                self.assertFalse(rec["applied"])
+                self.assertTrue(rec["fallback"])
+                self.assertIn(exc_name, rec["fallback_reason"])
+                self.assertIn(str(exc), rec["fallback_reason"])
+
+        # PipelineCancelled and KeyboardInterrupt must still propagate.
+        for fatal in (PipelineCancelled("stop"), KeyboardInterrupt("ctrl-c")):
+            with self.subTest(fatal=type(fatal).__name__):
+                paths = PipelinePaths.create(self.root / f"fatal_{type(fatal).__name__}", selector="file_index")
+                paths.profile_use_ir.write_text(
+                    'target triple = "aarch64-unknown-linux-musl"\n',
+                    encoding="utf-8",
+                )
+                tc = types.SimpleNamespace(
+                    target="aarch64-linux",
+                    llc=pathlib.Path("/usr/bin/llc"),
+                    llvm_mc=pathlib.Path("/usr/bin/llvm-mc"),
+                    platform=types.SimpleNamespace(candidate_object_flags=lambda _p: ()),
+                )
+
+                def fake_asm(argv: tuple[str, ...], **kwargs: object) -> None:
+                    pathlib.Path(argv[-1]).write_bytes(b"stub:\n\tret\n")
+
+                with (
+                    mock.patch("scripts.pgso.pipeline.run_checked", side_effect=fake_asm),
+                    mock.patch("scripts.pgso.outliner_suffix.rewrite_assembly", side_effect=fatal),
+                    self.assertRaises(type(fatal)),
+                ):
+                    emit_candidate_object(tc, paths, production_flags=True)
 
 
 if __name__ == "__main__":
