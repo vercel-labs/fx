@@ -29,6 +29,7 @@ const subagent_tool_host = @import("../subagent/tool_host.zig");
 const subagent_child_state = @import("../subagent/child_state.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
+const worker_runtime = @import("../agent/worker_runtime.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -2367,6 +2368,10 @@ pub const Persistence = struct {
     /// record in the previous session's log, from an unsaved session or a
     /// failed write, which the switch drops for good, for the same notice.
     switch_unsaved_queued_prompts: usize = 0,
+    /// The steering the last switch took from the worker once it was idle, which the session it left still
+    /// owes (`WorkerRuntime.takeStrandedSteering`): named in the session it opens when the left session's log
+    /// does not keep it, or given back when the switch failed and the person stays in that session.
+    switch_stranded_steering: worker_runtime.StrandedSteering = .{},
     /// The session log's input ids of the prompts `switch_kept_queued_prompts`
     /// counts, from the allocator `deinit` takes, so a switch that fails after
     /// it cleared the queue withdraws them and they do not come back later.
@@ -2432,7 +2437,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 55) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 56) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -2467,6 +2472,7 @@ pub const Persistence = struct {
         storage.switch_stopped_tasks = 0;
         storage.switch_kept_queued_prompts = 0;
         storage.switch_unsaved_queued_prompts = 0;
+        storage.switch_stranded_steering = .{};
         storage.switch_recorded_input_ids = .empty;
         storage.switch_recorded_session = .{};
         storage.switch_dropped_unstarted_prompts = 0;
