@@ -831,7 +831,7 @@ pub fn Runtime(comptime App: type) type {
             expireCtrlCExitArm(app, now);
             expireEscClearArm(app, now);
             expireEscapeInterruptArm(app, agent, now);
-            try endQuietLatePaste(app, agent, now);
+            try endQuietLatePaste(app, now);
             try endStalledPaste(app, now);
         }
 
@@ -875,12 +875,10 @@ pub fn Runtime(comptime App: type) type {
                     // The byte after a bare Esc is replayed as an event of
                     // its own, which counts it.
                     late.keepEventBeforeLastByte();
-                    late.noteCancel();
                     return false;
                 },
                 .key => {
                     late.keepEvent();
-                    late.noteCancel();
                     return false;
                 },
             };
@@ -931,27 +929,11 @@ pub fn Runtime(comptime App: type) type {
         /// Ends the drop of a stalled paste's late bytes once none came for
         /// a stall's time, so the next key is the person's. Bytes that wait
         /// unread mean fx was slow to read, so the drop goes on. A decision's
-        /// hold never ends so, only when its decision closes with no cancel
-        /// key from it (`paste_framing.LateRest.noteDecisionState`).
-        fn endQuietLatePaste(app: *App, agent: *AppAgent, now: i64) !void {
-            const late = &app.input_runtime.late_paste;
-            if (late.holdsDecisionPaste()) {
-                const reason = late.noteDecisionState(decisionHoldShows(app, agent)) orelse return;
-                return endLatePaste(app, reason);
-            }
-            if (!late.quiet(now)) return;
+        /// hold is never quiet (`paste_framing.LateRest.quiet`).
+        fn endQuietLatePaste(app: *App, now: i64) !void {
+            if (!app.input_runtime.late_paste.quiet(now)) return;
             if (terminalInputWaiting(app)) return;
             try endLatePaste(app, .stalled);
-        }
-
-        /// Whether a decision shows that a paste's hold binds to: one that
-        /// takes a paste as a decision or as its amendment, or a question
-        /// (`input_paste_runtime.pasteCaptureTarget`).
-        fn decisionHoldShows(app: *App, agent: *AppAgent) bool {
-            return switch (paste_rt.pasteCaptureTarget(app, agent, 0).owner) {
-                .decision_prompt, .approval_amendment, .question_freeform => true,
-                .none, .composer, .auth_code, .auth_picker, .compact_menu => false,
-            };
         }
 
         /// fx's exit ends a drop that still goes on and traces how many
@@ -21898,21 +21880,44 @@ test "after a quiet gap in a decision's next block, Esc and Ctrl+C act as on a p
     }
 }
 
-test "a decision's hold ends when its decision closes from elsewhere, and a cancel carries it to the next decision and past the turn's end until a new paste" {
+test "a decision's hold outlives its decision, closed from elsewhere or by a cancel, and the turn, until a new paste" {
     const alloc = std.testing.allocator;
-    {
-        // An answer from elsewhere closes the approval: the next starts clean.
+    for ([_]bool{ false, true }) |in_next_block| {
+        // An answer from elsewhere closes the approval. The paste's rest in
+        // later reads is still the paste's, so it types and sends nothing,
+        // a slash command included (vercel-labs/fx/219, vercel-labs/fx/181).
+        errdefer std.log.err("in_next_block={}", .{in_next_block});
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         app.agent().stream.active = true;
         try openRoutingLateHoldDecision(&app, .approval);
-        try stallRoutingPasteIntoNextBlock(&app);
+        if (in_next_block) {
+            try stallRoutingPasteIntoNextBlock(&app);
+        } else {
+            try feedRoutingBytes(&app, "\x1b[200~part1");
+            _ = try stallRoutingPasteAt(&app, io_mod.milliTimestamp());
+        }
         app.agent().approval_prompt.clear(alloc);
         try tickRoutingInput(&app);
+        try std.testing.expect(app.input_runtime.late_paste.active());
+        app.agent().stream.active = false;
+        try tickRoutingInput(&app);
+        for ([_][]const u8{ "text\r", "/statusline\r" }) |rest| {
+            try feedRoutingBytes(&app, rest);
+            try std.testing.expect(app.input_runtime.late_paste.active());
+            try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+            try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
+            try std.testing.expect(!routingCompactMenuOpen(&app, .statusline));
+        }
+        // A new paste ends the hold. Inside the open block its markers are
+        // pasted text, so its end marker ends the block and its text goes
+        // with it.
+        try feedRoutingBytes(&app, "\x1b[200~ok\x1b[201~");
         try std.testing.expect(!app.input_runtime.late_paste.active());
-        try openRoutingLateHoldDecision(&app, .approval);
-        try feedRoutingBytes(&app, "1");
-        try std.testing.expect(app.agent().worker.submitted_permission != null);
+        try std.testing.expectEqualStrings(if (in_next_block) "" else "ok", app.input_runtime.edit_state.input.items);
+        try feedRoutingBytes(&app, "x");
+        try std.testing.expectEqualStrings(if (in_next_block) "x" else "okx", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
     }
     {
         // Esc cancels the approval and its turn. The hold carries into the
