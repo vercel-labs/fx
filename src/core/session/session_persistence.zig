@@ -4465,6 +4465,21 @@ test "closing an agent while a pending input restore that a session switch retir
     try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
 }
 
+/// Test-only: waits for `saver`'s current task to end, on the counter each
+/// such task raises at its end.
+fn waitDraftTaskEnded(saver: *const draft_saver.DraftSaver) void {
+    const io = io_mod.getIo();
+    while (true) {
+        const seen = hand_off.tasks_ended.load(.seq_cst);
+        const task = saver.task orelse return;
+        if (task.done.load(.acquire)) return;
+        io.futexWaitTimeout(u32, &hand_off.tasks_ended.raw, seen, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch |err| switch (err) {
+            // The loop looks again either way.
+            error.Canceled => {},
+        };
+    }
+}
+
 test "closing an agent ends its draft saver, so the draft folder's lock goes with it" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4477,7 +4492,7 @@ test "closing an agent ends its draft saver, so the draft folder's lock goes wit
     Persistence.initInto(&persistence);
     // A new session's draft folder, which one window at a time keeps.
     try persistence.draft.bind(1, folder, true, 1024, 0);
-    while (!persistence.draft.task.?.done.load(.acquire)) std.Thread.yield() catch {};
+    waitDraftTaskEnded(&persistence.draft);
     persistence.draft.poll(folder, "", 1024, 0);
     try std.testing.expect(persistence.draft.ready);
     // The agent closes on the input loop, as `/close` of the first instance ends its persistence.
@@ -4492,7 +4507,7 @@ test "closing an agent ends its draft saver, so the draft folder's lock goes wit
     var other: draft_saver.DraftSaver = .{};
     defer other.deinit();
     try other.bind(1, folder, true, 1024, 0);
-    while (!other.task.?.done.load(.acquire)) std.Thread.yield() catch {};
+    waitDraftTaskEnded(&other);
     other.poll(folder, "", 1024, 0);
     try std.testing.expect(other.ready);
 }
@@ -4528,7 +4543,7 @@ test "closing an agent while its draft's open still runs hands the open off, and
     var other: draft_saver.DraftSaver = .{};
     defer other.deinit();
     try other.bind(1, folder, true, 1024, 0);
-    while (!other.task.?.done.load(.acquire)) std.Thread.yield() catch {};
+    waitDraftTaskEnded(&other);
     other.poll(folder, "", 1024, 0);
     try std.testing.expect(other.ready);
 }
