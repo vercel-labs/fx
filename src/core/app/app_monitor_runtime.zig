@@ -112,9 +112,6 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// Saves records when monitors changed, and posts restart notes and
-        /// due events for every open top-level TUI instance. Runs on the main
-        /// loop each pass.
         /// Whether a monitor runs on any open instance. Main loop only.
         pub fn anyRunning(app: *App) bool {
             if (Agents.firstOpen(app) and app.main_agent.monitors.count() > 0) return true;
@@ -126,6 +123,9 @@ pub fn Runtime(comptime App: type) type {
             return false;
         }
 
+        /// Saves records when monitors changed, and posts restart notes and
+        /// due events for every open top-level TUI instance. Runs on the main
+        /// loop each pass.
         pub fn tick(app: *App) void {
             const now_ms = io_mod.milliTimestamp();
             if (Agents.firstOpen(app)) tickInstance(app, &app.main_agent, now_ms);

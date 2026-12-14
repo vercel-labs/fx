@@ -164,9 +164,10 @@ fn Runtime(comptime App: type) type {
             return app.runWorkGoing();
         }
 
-        /// While a monitor still runs, fx goes on with the run when its next
-        /// event comes, so the turn that one of its events opened ends
-        /// without a cue. The turn of a monitor's last event plays one.
+        /// While any monitor still runs, fx goes on with the run when its
+        /// next event comes, so a turn that a monitor's event opened ends
+        /// without a cue. Once the last monitor has stopped, the turn of its
+        /// last event plays one.
         fn monitorKeepsRunGoing(app: *App, notification: Notification) bool {
             if (notification.kind != .turn_end or !notification.opened_by_monitor) return false;
             if (comptime !@hasDecl(App, "monitorsRunning")) return false;

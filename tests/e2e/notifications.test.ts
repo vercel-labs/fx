@@ -655,7 +655,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "a monitor event plays no turn-end sound while its monitor runs, and its last event does",
+  "a monitor event plays no turn-end sound while any monitor runs, and the last monitor's last event does",
   async () => {
     // Each step of the command waits for a file the test writes, so each
     // event starts a turn of its own once the turn before it has ended.
