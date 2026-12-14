@@ -5201,6 +5201,8 @@ test "VT-8(c) cancelled sign-in is reaped before a second flow completes" {
     try std.testing.expectEqual(SignInTransition.cancelled, runtime.pollTransition(alloc));
     try std.testing.expect(runtime.attempt == null);
 
+    // The cancelled worker may still read `state.mode`: await it first.
+    runtime.awaitRetired(null);
     state.mode = .success;
     state.poll_started.store(false, .seq_cst);
     try std.testing.expect(try runtime.startPrepared(
