@@ -4636,6 +4636,17 @@ fn assignmentValueSpan(
     var end = value_start;
     while (end < text.len and text[end] != '\n' and text[end] != '\r' and !std.ascii.isWhitespace(text[end]) and text[end] != '"' and text[end] != '\'') : (end += 1) {}
     if (end == value_start) return null;
+    // A value that ends in `=` right before a quote, as in
+    // `OPENAI_API_KEY=PASSWORD="x y"`, holds an assignment whose value is that
+    // quoted part. Masking resumes after this value, past the inner name, so
+    // the value runs on to the inner value's end, or the quoted part would
+    // show with no name in front.
+    const opens_quote = end < text.len and (text[end] == '"' or text[end] == '\'');
+    if (opens_quote and text[end - 1] == '=') {
+        if (assignmentValueSpan(text, end - 1, end)) |inner| {
+            return .{ .prefix_end = value_start, .value_len = inner.prefix_end + inner.value_len - value_start, .quote = inner.quote };
+        }
+    }
     return .{ .prefix_end = value_start, .value_len = end - value_start };
 }
 
@@ -6457,6 +6468,34 @@ test "a key right after a terminal escape sequence is masked, whole or cut short
     for ([_][]const u8{ "Xghp_AnsiKey123456...", "[1mghp_AnsiKey123456...", "\x1b[1mXghp_AnsiKey123456..." }) |text| {
         try std.testing.expectEqualStrings(text, try maskSecretsCutShort(arena, text));
     }
+}
+
+test "an assignment value that ends in a nested assignment's name is masked through its quoted value" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expectEqualStrings("curl -H [redacted]\" done", try maskSecrets(arena, "curl -H Bearer OPENAI_API_KEY=PASSWORD=\"opaque secret+value\" done"));
+    try std.testing.expectEqualStrings("env OPENAI_API_KEY=[redacted]' done", try maskSecrets(arena, "env OPENAI_API_KEY=MY_TOKEN='opaque secret+value' done"));
+
+    for ([_][]const u8{
+        "Bearer OPENAI_API_KEY=PASSWORD=\"opaque secret+value\"",
+        "Bearer OPENAI_API_KEY=MY_TOKEN='opaque secret+value'",
+        "\x1b[1mBearer OPENAI_API_KEY=PASSWORD=\"opaque secret+value\"\x1b[0m",
+        "Bearer OPENAI_API_KEY=A_TOKEN=PASSWORD=\"opaque secret+value\"",
+        "Bearer OPENAI_API_KEY=x=\"opaque secret+value\"",
+        "ghp_" ++ repeat("A", 36) ++ "_API_KEY=PASSWORD=\"opaque secret+value\"",
+        "OPENAI_API_KEY=PASSWORD=\"opaque secret+value\" after",
+        "Bearer OPENAI_API_KEY=PASSWORD=\"opaque secret+value...",
+    }) |text| {
+        for ([_][]const u8{ try maskSecrets(arena, text), try maskSecretsCutShort(arena, text) }) |masked| {
+            try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
+            try std.testing.expect(std.mem.find(u8, masked, "secret+value") == null);
+        }
+    }
+
+    // An empty quoted value holds nothing, and the text after it stays.
+    try std.testing.expectEqualStrings("OPENAI_API_KEY=[redacted]\"\" after", try maskSecrets(arena, "OPENAI_API_KEY=PASSWORD=\"\" after"));
 }
 
 test "maskSecretsCutShortCollect matches maskSecretsCutShort and collects each whole value in order" {
