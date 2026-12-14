@@ -10760,9 +10760,10 @@ test "the guaranteed hidden drain leaves out a closed first instance" {
     defer app.input_runtime.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
     const second = try addTestInstanceAgent(&app, "second");
-    const helper = try addTestChildAgent(&app, "helper");
     try App.AgentsAppRuntime.closeFirstInstance(&app);
     try std.testing.expect(app.screenAgent() == &second.agent);
+    // Added after the close, which closes the first instance's own subagents.
+    const helper = try addTestChildAgent(&app, "helper");
     for ([_]*agents.Agent{ &app.main_agent, &second.agent, &helper.agent }) |agent| try queueTestPhaseUpdates(agent, 1);
     defer for ([_]*agents.Agent{ &app.main_agent, &second.agent, &helper.agent }) |agent| freeTestQueuedEvents(agent);
 
