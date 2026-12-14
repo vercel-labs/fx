@@ -501,6 +501,19 @@ pub const State = struct {
         };
     }
 
+    /// After the first frame: the host reads, on its own thread, whether
+    /// each stdio server's command names a program, so the status line names
+    /// one that would fail before a prompt starts it. It reads only the file
+    /// system and starts no process, and nothing here waits for it
+    /// (`Runtime.checkCommands`).
+    pub fn checkHostCommands(self: *State) void {
+        const lease = self.leaseHost() orelse return;
+        defer lease.deinit();
+        lease.host.runtime.checkCommands() catch |err| {
+            debug_trace.logf("mcp", "MCP commands not checked err={s}", .{@errorName(err)});
+        };
+    }
+
     pub const HostLease = struct {
         state: *State,
         host: *mcp_host.Host,
