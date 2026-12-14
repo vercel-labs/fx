@@ -986,7 +986,6 @@ fn appendSemanticNoticeEntry(
     errdefer types.freeSemanticNotice(alloc, owned);
     const entry_id = self.notebook.next_entry_id;
     clearAssistantTail(self, alloc);
-    replaceable_line.end(&self.notebook);
     derived.noteAppend(&self.notebook, null);
     try self.notebook.entries.append(alloc, .{ .semantic_notice = .{
         .id = entry_id,
@@ -999,6 +998,7 @@ fn appendSemanticNoticeEntry(
         .detail_visibility = owned.detail_visibility,
         .pending_replacement = pending_replacement,
     } });
+    replaceable_line.end(&self.notebook);
     self.notebook.next_entry_id +%= 1;
     return entry_id;
 }
@@ -2565,9 +2565,9 @@ pub fn appendRawBytesEntryClassifiedAt(
     const entry_id = self.notebook.next_entry_id;
     self.notebook.next_entry_id +%= 1;
     clearAssistantTail(self, alloc);
-    replaceable_line.end(&self.notebook);
     derived.noteAppend(&self.notebook, class);
     try self.notebook.entries.append(alloc, .{ .raw_bytes = .{ .id = entry_id, .created_at_ms = created_at_ms, .bytes = bytes, .class = class } });
+    replaceable_line.end(&self.notebook);
     return entry_id;
 }
 
@@ -2590,9 +2590,10 @@ pub fn insertRawBytesEntryClassifiedAfter(
         },
     };
     clearAssistantTail(self, alloc);
-    if (anchor_index + 1 == self.notebook.entries.items.len) replaceable_line.end(&self.notebook);
+    const at_tail = anchor_index + 1 == self.notebook.entries.items.len;
     noteInsert(&self.notebook, anchor_index + 1, class);
     try self.notebook.entries.insert(alloc, anchor_index + 1, entry);
+    if (at_tail) replaceable_line.end(&self.notebook);
     return entry_id;
 }
 
@@ -2613,9 +2614,10 @@ pub fn insertRawBytesEntryClassifiedAt(
         },
     };
     clearAssistantTail(self, alloc);
-    if (index >= self.notebook.entries.items.len) replaceable_line.end(&self.notebook);
+    const at_tail = index >= self.notebook.entries.items.len;
     noteInsert(&self.notebook, @min(index, self.notebook.entries.items.len), class);
     try self.notebook.entries.insert(alloc, @min(index, self.notebook.entries.items.len), entry);
+    if (at_tail) replaceable_line.end(&self.notebook);
     self.notebook.next_entry_id +%= 1;
     return entry_id;
 }
@@ -2650,7 +2652,6 @@ pub fn appendRawTranscriptEntryClassified(
     const entry_id = self.notebook.next_entry_id;
     self.notebook.next_entry_id +%= 1;
     clearAssistantTail(self, alloc);
-    replaceable_line.end(&self.notebook);
     derived.noteAppend(&self.notebook, class);
     try self.notebook.entries.append(alloc, .{ .raw_bytes = .{ .id = entry_id, .created_at_ms = io_mod.milliTimestamp(), .bytes = dup, .class = class } });
     entry_owns_dup = true;
@@ -2696,6 +2697,9 @@ pub fn updateRawBytesEntry(
     try self.assertCanMutateTranscript();
     // Only the replace's own line, the tail, stays replaceable.
     const keeps_replaceable_line = self.notebook.replaceable_last_line and idx == self.notebook.entries.items.len - 1;
+    // The line starts its length before the transcript's end, and the cap
+    // keeps no more than its own bytes, so a longer line has no start.
+    if (keeps_replaceable_line and new_bytes.len > self.notebook.max_transcript_bytes) return error.ReplaceableLineTooLong;
 
     const new_dup = try alloc.dupe(u8, new_bytes);
     var committed = false;
@@ -2725,7 +2729,7 @@ pub fn updateRawBytesEntry(
     alloc.free(old_bytes);
     committed = true;
 
-    if (keeps_replaceable_line) {
+    if (keeps_replaceable_line and new_bytes.len <= self.notebook.transcript.items.len) {
         self.notebook.replaceable_start = self.notebook.transcript.items.len - new_bytes.len;
         self.notebook.replaceable_last_line = true;
     } else {
@@ -2867,7 +2871,6 @@ fn appendUserTurnOwnedWithSkillTokensAndRetention(
     const entry_id = self.notebook.next_entry_id;
     self.notebook.next_entry_id +%= 1;
     clearAssistantTail(self, alloc);
-    replaceable_line.end(&self.notebook);
     derived.noteAppend(&self.notebook, null);
     try self.notebook.entries.append(alloc, .{ .user_turn = .{
         .id = entry_id,
@@ -2876,6 +2879,7 @@ fn appendUserTurnOwnedWithSkillTokensAndRetention(
         .skill_tokens = owned_skill_tokens,
     } });
     handed_off = true;
+    replaceable_line.end(&self.notebook);
     const retention_changed = try pruneOrphanedCommandStateAndReport(self, alloc);
     return .{
         .entry_id = entry_id,
@@ -2887,9 +2891,9 @@ pub fn appendAssistantTurnEntry(self: anytype, alloc: Allocator) !u32 {
     const entry_id = self.notebook.next_entry_id;
     self.notebook.next_entry_id +%= 1;
     clearAssistantTail(self, alloc);
-    replaceable_line.end(&self.notebook);
     derived.noteAppend(&self.notebook, null);
     try self.notebook.entries.append(alloc, .{ .assistant_turn = .{ .id = entry_id, .created_at_ms = io_mod.milliTimestamp(), .segments = .{} } });
+    replaceable_line.end(&self.notebook);
     try pruneOrphanedCommandState(self, alloc);
     return entry_id;
 }
@@ -2904,11 +2908,13 @@ fn appendAssistantBlockInPlace(
 ) !u32 {
     const entry_id = entry.id();
     clearAssistantTail(self, alloc);
-    replaceable_line.end(&self.notebook);
     derived.noteAppend(&self.notebook, derived.rawClass(entry));
+    const replaceable = replaceable_line.save(&self.notebook);
     try self.notebook.entries.append(alloc, entry);
+    replaceable_line.end(&self.notebook);
     errdefer {
         _ = self.notebook.entries.pop();
+        replaceable_line.restore(&self.notebook, replaceable);
     }
 
     try rebuildTranscriptForEntries(self, alloc, rebuild_reason);
@@ -3098,9 +3104,9 @@ fn appendFrozenTailEntry(
     errdefer copy.deinit(alloc);
     const id = shadow.notebook.next_entry_id;
     setEntryId(&copy, id);
-    replaceable_line.end(&shadow.notebook);
     derived.noteAppend(&shadow.notebook, derived.rawClass(copy));
     try shadow.notebook.entries.append(alloc, copy);
+    replaceable_line.end(&shadow.notebook);
     shadow.notebook.next_entry_id +%= 1;
     return id;
 }
@@ -3220,13 +3226,13 @@ fn commitAssistantStreamChunkFast(
     if (tail_segments) |segments| {
         segments.text.appendSliceAssumeCapacity(text);
     } else {
-        replaceable_line.end(&self.notebook);
         derived.noteAppend(&self.notebook, null);
         self.notebook.entries.appendAssumeCapacity(.{ .assistant_turn = .{
             .id = entry_id,
             .created_at_ms = io_mod.milliTimestamp(),
             .segments = pending_segments,
         } });
+        replaceable_line.end(&self.notebook);
         pending_segments = .{};
         self.notebook.next_entry_id +%= 1;
     }
