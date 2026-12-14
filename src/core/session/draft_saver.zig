@@ -19,27 +19,57 @@ pub const quiet_ms: i64 = 300;
 const Task = struct {
     future: ?std.Io.Future(void) = null,
     done: std.atomic.Value(bool) = .init(false),
+    op: Op,
     /// Owned: the folder that holds the draft.
     folder: []u8,
-    /// Owned: the text to keep, empty to remove the draft.
+    /// Owned: the text to keep, empty to remove the draft (`save`); after
+    /// `open`, the draft read back, or empty.
     text: []u8,
     max_bytes: usize,
     now_ms: i64,
+    /// After an `open` that asked for it: the folder's lock, held while
+    /// this process keeps the folder's draft.
+    lock: ?io_mod.TimedAdvisoryLock = null,
     failure: ?anyerror = null,
+
+    const Op = enum { save, open, open_exclusive };
 
     fn run(self: *Task) void {
         defer self.done.store(true, .release);
-        save(self.folder, self.text, self.max_bytes, self.now_ms) catch |err| {
-            self.failure = err;
-        };
+        switch (self.op) {
+            .save => save(self.folder, self.text, self.max_bytes, self.now_ms) catch |err| {
+                self.failure = err;
+            },
+            .open, .open_exclusive => self.open() catch |err| {
+                self.failure = err;
+            },
+        }
+    }
+
+    /// Takes the folder's lock when asked, then reads its draft.
+    fn open(self: *Task) !void {
+        if (self.op == .open_exclusive) {
+            var dir: io_mod.VerifiedDir = .{ .dir = try openFolder(self.folder) };
+            defer dir.close();
+            self.lock = try io_mod.acquireTimedAdvisoryLock(&dir, lock_name, 0);
+        }
+        if (load(self.folder, self.max_bytes, self.now_ms)) |text| {
+            if (self.text.len > 0) alloc.free(self.text);
+            self.text = text;
+        }
     }
 
     fn destroy(self: *Task) void {
+        if (self.lock) |*lock| lock.release();
         alloc.free(self.folder);
-        alloc.free(self.text);
+        if (self.text.len > 0) alloc.free(self.text);
         alloc.destroy(self);
     }
 };
+
+/// One process at a time keeps a new session's draft folder: two windows
+/// that each start a new session in one workspace share it.
+const lock_name = "draft.lock";
 
 /// Writes `text` as the draft in `folder`, creating the folder private to the
 /// owner when it is missing. Empty text removes the draft.
@@ -50,9 +80,8 @@ pub fn save(folder: []const u8, text: []const u8, max_bytes: usize, now_ms: i64)
     try draft_file.store(alloc, io, dir, text, max_bytes, now_ms);
 }
 
-/// The draft in `folder`, read on the caller's thread: at launch, before the
-/// first frame draws the box. Caller owns the text.
-pub fn load(folder: []const u8, max_bytes: usize, now_ms: i64) ?[]u8 {
+/// The draft in `folder`, read on a folder's open task. Caller owns the text.
+fn load(folder: []const u8, max_bytes: usize, now_ms: i64) ?[]u8 {
     const io = io_mod.getIo();
     var dir = std.Io.Dir.openDirAbsolute(io, folder, .{ .iterate = true }) catch return null;
     defer dir.close(io);
@@ -73,14 +102,23 @@ pub fn load(folder: []const u8, max_bytes: usize, now_ms: i64) ?[]u8 {
     }
 }
 
+/// Folders this module may create above a draft: `drafts` and its child,
+/// never the profile's own root, which fx makes elsewhere.
+const created_levels: u8 = 2;
+
 fn openFolder(folder: []const u8) !std.Io.Dir {
+    return openFolderCreating(folder, created_levels);
+}
+
+fn openFolderCreating(folder: []const u8, levels: u8) !std.Io.Dir {
     const io = io_mod.getIo();
     return std.Io.Dir.openDirAbsolute(io, folder, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => {
+            if (levels == 0) return err;
             // `~/.fx/drafts/<hash>` for a new session: `drafts` may be missing
             // too, and each folder made here is the owner's alone.
             const parent_path = std.Io.Dir.path.dirname(folder) orelse return err;
-            var parent = try openFolder(parent_path);
+            var parent = try openFolderCreating(parent_path, levels - 1);
             defer parent.close(io);
             const verified = try io_mod.openOrCreateVerifiedPrivateDirFromDir(parent, std.Io.Dir.path.basename(folder));
             return verified.dir;
@@ -95,8 +133,12 @@ pub const DraftSaver = struct {
     folder: ?[]u8 = null,
     /// Which session and state `folder` is for (`bind`).
     bound_key: u64 = 0,
-    /// Whether the draft of `folder` was offered to the box yet.
-    restored: bool = false,
+    /// Whether the folder's open task finished, so this process may write.
+    ready: bool = false,
+    /// Owned: the draft read back, until the box takes it (`takeOffered`).
+    offered: ?[]u8 = null,
+    /// The folder's lock, for a folder that needs one.
+    lock: ?io_mod.TimedAdvisoryLock = null,
     /// What the box held at its last change, and when it changed.
     seen_hash: u64 = empty_hash,
     changed_ms: i64 = 0,
@@ -134,6 +176,7 @@ pub const DraftSaver = struct {
             if (!task.done.load(.acquire)) return;
             self.finish(task);
         }
+        if (!self.ready) return;
         if (self.seen_hash == self.kept_hash or now_ms - self.changed_ms < quiet_ms) return;
         if (hashOf(text) != self.seen_hash) return;
         self.start(folder, text, max_bytes, now_ms) catch |err| {
@@ -145,7 +188,7 @@ pub const DraftSaver = struct {
     /// on this thread, so the last words typed survive the exit.
     pub fn flushForExit(self: *DraftSaver, folder: []const u8, text: []const u8, max_bytes: usize, now_ms: i64) void {
         if (self.task) |task| self.finish(task);
-        if (hashOf(text) == self.kept_hash) return;
+        if (!self.ready or hashOf(text) == self.kept_hash) return;
         save(folder, text, max_bytes, now_ms) catch |err| {
             debug_trace.logf("draft", "event=exit_save_failed bytes={d} err={s}", .{ text.len, @errorName(err) });
             return;
@@ -160,39 +203,49 @@ pub const DraftSaver = struct {
     }
 
     /// Serves `folder` from now on, after the write that runs for the old
-    /// one. `folder` is copied.
-    pub fn bind(self: *DraftSaver, key: u64, folder: []const u8) !void {
+    /// one, and starts its open task: the lock when `exclusive`, then the
+    /// draft it holds. Nothing is written until that task is done.
+    /// `folder` is copied.
+    pub fn bind(self: *DraftSaver, key: u64, folder: []const u8, exclusive: bool, max_bytes: usize, now_ms: i64) !void {
         const owned = try alloc.dupe(u8, folder);
-        if (self.task) |task| self.finish(task);
-        if (self.folder) |old| alloc.free(old);
+        errdefer alloc.free(owned);
+        self.deinit();
         self.* = .{ .folder = owned, .bound_key = key };
+        try self.startTask(if (exclusive) .open_exclusive else .open, owned, "", max_bytes, now_ms);
     }
 
-    /// The box's text is what the draft holds, as after a restore.
-    pub fn adopt(self: *DraftSaver, text: []const u8) void {
-        self.seen_hash = hashOf(text);
-        self.kept_hash = self.seen_hash;
+    /// The draft read back for the box, once. Caller owns it.
+    pub fn takeOffered(self: *DraftSaver) ?[]u8 {
+        const text = self.offered orelse return null;
+        self.offered = null;
+        return text;
     }
 
     /// Waits for a write that runs. For the session's close.
     pub fn deinit(self: *DraftSaver) void {
         if (self.task) |task| self.finish(task);
         if (self.folder) |folder| alloc.free(folder);
+        if (self.offered) |text| alloc.free(text);
+        if (self.lock) |*lock| lock.release();
         self.* = .{};
     }
 
     fn start(self: *DraftSaver, folder: []const u8, text: []const u8, max_bytes: usize, now_ms: i64) !void {
+        try self.startTask(.save, folder, text, max_bytes, now_ms);
+        self.kept_hash = self.seen_hash;
+        debug_trace.logf("draft", "event=save_started bytes={d}", .{text.len});
+    }
+
+    fn startTask(self: *DraftSaver, op: Task.Op, folder: []const u8, text: []const u8, max_bytes: usize, now_ms: i64) !void {
         const task = try alloc.create(Task);
         errdefer alloc.destroy(task);
         const owned_folder = try alloc.dupe(u8, folder);
         errdefer alloc.free(owned_folder);
         const owned_text = try alloc.dupe(u8, text);
         errdefer alloc.free(owned_text);
-        task.* = .{ .folder = owned_folder, .text = owned_text, .max_bytes = max_bytes, .now_ms = now_ms };
+        task.* = .{ .op = op, .folder = owned_folder, .text = owned_text, .max_bytes = max_bytes, .now_ms = now_ms };
         task.future = try io_mod.getIo().concurrent(Task.run, .{task});
         self.task = task;
-        self.kept_hash = self.seen_hash;
-        debug_trace.logf("draft", "event=save_started bytes={d}", .{text.len});
     }
 
     fn finish(self: *DraftSaver, task: *Task) void {
@@ -201,10 +254,26 @@ pub const DraftSaver = struct {
             future.await(io_mod.getIo());
             finished_wait.end();
         }
-        if (task.failure) |err| {
-            debug_trace.logf("draft", "event=save_failed bytes={d} err={s}", .{ task.text.len, @errorName(err) });
-            // The next change writes again.
-            self.kept_hash = 1;
+        switch (task.op) {
+            .save => if (task.failure) |err| {
+                debug_trace.logf("draft", "event=save_failed bytes={d} err={s}", .{ task.text.len, @errorName(err) });
+                // The next change writes again.
+                self.kept_hash = 1;
+            },
+            .open, .open_exclusive => if (task.failure) |err| {
+                // Another window keeps this folder's draft, or it cannot be
+                // opened: this one neither shows nor writes it.
+                debug_trace.logf("draft", "event=open_failed err={s}", .{@errorName(err)});
+            } else {
+                self.ready = true;
+                self.lock = task.lock;
+                task.lock = null;
+                if (task.text.len > 0) {
+                    self.offered = task.text;
+                    self.kept_hash = hashOf(task.text);
+                    task.text = &.{};
+                }
+            },
         }
         task.destroy();
         self.task = null;
@@ -221,6 +290,18 @@ test "a change is written only after the box is still, and a send removes the dr
 
     var saver: DraftSaver = .{};
     defer saver.deinit();
+    try saver.bind(1, folder, true, 1024, 900);
+    // A second process may not keep the same new-session folder.
+    var other: DraftSaver = .{};
+    defer other.deinit();
+    try other.bind(1, folder, true, 1024, 900);
+    if (saver.task) |task| saver.finish(task);
+    if (other.task) |task| other.finish(task);
+    try std.testing.expect(saver.ready != other.ready);
+    if (other.ready) std.mem.swap(DraftSaver, &saver, &other);
+    other.note("not mine", 950);
+    other.poll(folder, "not mine", 1024, 950 + quiet_ms);
+    try std.testing.expect(other.task == null);
     saver.note("hel", 1_000);
     saver.poll(folder, "hel", 1024, 1_100);
     try std.testing.expect(saver.task == null);

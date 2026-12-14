@@ -3260,37 +3260,29 @@ pub fn Runtime(comptime App: type) type {
             const v2 = agent.session_persistence.v2 orelse return;
             const saver = &agent.session_persistence.draft;
             const key = v2.draftKey();
+            const max_bytes = App.input_limits.composer_bytes;
+            const now_ms = io_mod.milliTimestamp();
             if (saver.bindsAnother(key)) {
                 const folder = v2.draftFolder(app.alloc, app.workspace_root) catch |err| {
                     debug_trace.logf("draft", "event=folder_unknown err={s}", .{@errorName(err)});
                     return;
                 };
                 defer app.alloc.free(folder);
-                saver.bind(key, folder) catch |err| {
+                // A new session's folder is the workspace's, which another
+                // window starting a new session there shares.
+                saver.bind(key, folder, !v2.saved(), max_bytes, now_ms) catch |err| {
                     debug_trace.logf("draft", "event=bind_failed err={s}", .{@errorName(err)});
                     return;
                 };
             }
             const input = &app.input_runtime;
             if (input.composer_history.activeIndex() != null or input.modelPickerHoldingDraft() != null) return;
-            const max_bytes = App.input_limits.composer_bytes;
-            const now_ms = io_mod.milliTimestamp();
             const folder = saver.folder.?;
-            if (!saver.restored) {
-                saver.restored = true;
-                if (input.edit_state.input.items.len == 0 and input.entities.pasted_blocks.items.len == 0) {
-                    if (draft_saver.load(folder, max_bytes, now_ms)) |text| {
-                        defer std.heap.c_allocator.free(text);
-                        input.textReplacementState().replace(app.alloc, text) catch |err| {
-                            debug_trace.logf("draft", "event=restore_failed bytes={d} err={s}", .{ text.len, @errorName(err) });
-                            return;
-                        };
-                        saver.adopt(text);
-                        if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
-                        debug_trace.logf("draft", "event=restored bytes={d}", .{text.len});
-                        return;
-                    }
-                }
+            if (saver.takeOffered()) |text| {
+                defer std.heap.c_allocator.free(text);
+                restoreDraft(app, text) catch |err| {
+                    debug_trace.logf("draft", "event=restore_failed bytes={d} err={s}", .{ text.len, @errorName(err) });
+                };
             }
             const expanded = paste_blocks.expand(app.alloc, input.edit_state.input.items, input.entities.pasted_blocks.items) catch |err| {
                 debug_trace.logf("draft", "event=expand_failed err={s}", .{@errorName(err)});
@@ -3299,6 +3291,23 @@ pub fn Runtime(comptime App: type) type {
             defer if (expanded.owned) app.alloc.free(expanded.text);
             saver.note(expanded.text, now_ms);
             saver.poll(folder, expanded.text, max_bytes, now_ms);
+        }
+
+        /// Puts a kept draft back in the box: in place of an empty box, or
+        /// after what the person typed meanwhile, so neither is lost.
+        fn restoreDraft(app: *App, text: []const u8) !void {
+            const input = &app.input_runtime;
+            const existing_len = input.edit_state.input.items.len;
+            if (existing_len == 0 and input.entities.pasted_blocks.items.len == 0) {
+                try input.textReplacementState().replace(app.alloc, text);
+            } else {
+                _ = input.edit_state.setCursor(existing_len);
+                const suffix = try std.mem.concat(app.alloc, u8, &.{ "\n\n", text });
+                defer app.alloc.free(suffix);
+                try input.insertionState().insertSlice(app.alloc, suffix);
+            }
+            if (comptime @hasField(App, "shell")) app.shell.render_requests.request(.footer);
+            debug_trace.logf("draft", "event=restored bytes={d} appended={}", .{ text.len, existing_len > 0 });
         }
 
         /// The exit keeps the box's last text itself, after any write that
