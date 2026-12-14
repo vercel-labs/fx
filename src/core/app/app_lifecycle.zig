@@ -270,7 +270,7 @@ fn installAbnormalExitHandlersWithProgress(
 
 /// The exit's last words, which every end of it writes: its own end, a cut,
 /// and a close signal's handler.
-pub const ExitLastWords = struct {
+const ExitLastWords = struct {
     /// The notices no frame showed yet, one a line (`OwedNotices.take`).
     owed_notices: []const u8 = "",
     /// The prompts the exit drops that no session keeps (R3.8).

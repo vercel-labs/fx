@@ -29,9 +29,6 @@ pub const SurfacePainter = struct {
 
 pub const TraceCounters = struct {
     body_paints: usize = 0,
-    footer_paints: usize = 0,
-    activity_paints: usize = 0,
-    frame_commits: usize = 0,
     retained_transcript_changed_cells: usize = 0,
 };
 
@@ -54,7 +51,6 @@ pub const BuildFrameOptions = struct {
     committed_layout: ?frame_layout.CommittedLayoutSnapshot = null,
     body: FrameBody = .transcript,
     transcript_body: TranscriptBodyDisposition = .paint,
-    captured_repaint: bool = false,
     scroll_plan: frame_scroll_plan.FrameScrollPlan,
     document_append: frame_scroll_plan.FrameDocumentAppend = .{},
     terminal_transition: terminal_diff.FrameTerminalTransition = .none,
@@ -157,7 +153,6 @@ pub fn buildAndFlushFrame(
         .metrics = metrics,
         .screen_colors = if (options.screen_theme) |screen| screen.colors else null,
     });
-    if (options.trace_counters) |counters| counters.frame_commits += 1;
 
     logFrameCommitResult(plan, result);
     observeCommittedFrame(alloc, &surface, &plan, result, &options);
@@ -244,7 +239,7 @@ fn prepareFramePlan(
 fn logFrameBuildPlan(plan: paint_plan.PaintPlan, options: BuildFrameOptions) void {
     debug_trace.logf(
         "frame_plan",
-        "build layout={d}x{d} transcript={d}..{d} footer={d}..{d} activity={d}..{d} invalidations={d} body={s} transcript_body={s} captured={s}",
+        "build layout={d}x{d} transcript={d}..{d} footer={d}..{d} activity={d}..{d} invalidations={d} body={s} transcript_body={s}",
         .{
             plan.layout.cols,
             plan.layout.rows,
@@ -257,7 +252,6 @@ fn logFrameBuildPlan(plan: paint_plan.PaintPlan, options: BuildFrameOptions) voi
             plan.invalidation.len,
             @tagName(options.body),
             @tagName(options.transcript_body),
-            if (options.captured_repaint) "true" else "false",
         },
     );
 }
@@ -292,11 +286,9 @@ fn paintFrameSurface(
     }
     if (options.footer_painter) |painter| {
         try painter.paint(painter.ctx, surface);
-        if (options.trace_counters) |counters| counters.footer_paints += 1;
     }
     if (options.activity_painter) |painter| {
         try painter.paint(painter.ctx, surface);
-        if (options.trace_counters) |counters| counters.activity_paints += 1;
     }
 }
 
@@ -419,12 +411,16 @@ fn appendFrameInvalidation(plan: *paint_plan.PaintPlan, range: paint_plan.FrameI
 }
 
 /// The rows a frame's bytes scroll the screen, fed to a copy of the shadow
-/// from before the frame. In a frame with no document append every one of
-/// them is an alignment row: a complete frame's neutral rows are none
-/// (`terminal_diff.validateCompleteWrite`).
-fn scrolledRowsForTest(before: *const vt_emulator.Grid, bytes: []const u8) !u16 {
+/// from before the frame, resized to the frame's layout first as
+/// `terminal_diff` does (`cloneAuthoritativeShadow`). In a frame with no
+/// document append every one of them is an alignment row: a complete
+/// frame's neutral rows are none (`terminal_diff.validateCompleteWrite`).
+fn scrolledRowsForTest(before: *const vt_emulator.Grid, layout: types.Layout, bytes: []const u8) !u16 {
     var screen = try before.clone(std.testing.allocator);
     defer screen.deinit();
+    try screen.resize(layout.cols, layout.rows);
+    screen.cursor_row = @min(@max(before.cursor_row, 1), layout.rows);
+    screen.cursor_col = @min(@max(before.cursor_col, 1), layout.cols);
     var stats: vt_emulator.FeedStats = .{};
     try screen.feedWithStats(bytes, &stats);
     return stats.scroll_rows;
@@ -581,9 +577,11 @@ const PaintCtx = struct {
     text: []const u8,
     owner: paint_plan.CellOwner,
     row: u16,
+    calls: usize = 0,
 
     fn painter(ctx: *anyopaque, surface: *frame_surface.FrameSurface) anyerror!void {
         const self: *PaintCtx = @ptrCast(@alignCast(ctx));
+        self.calls += 1;
         _ = try surface.writeAnsiBand(self.row, 1, self.text, self.owner, .same_owner);
     }
 };
@@ -651,11 +649,12 @@ test "buildAndFlushFrame runs body footer activity painters and one commit" {
         .trace_counters = &counters,
     });
 
+    // One commit: the frame committed, and the sink took one frame's bytes.
     try std.testing.expectEqual(terminal_diff.ShadowCommitState.committed, result.shadow_state);
+    try std.testing.expectEqual(@as(usize, 1), sink.write_calls);
     try std.testing.expectEqual(@as(usize, 1), counters.body_paints);
-    try std.testing.expectEqual(@as(usize, 1), counters.footer_paints);
-    try std.testing.expectEqual(@as(usize, 1), counters.activity_paints);
-    try std.testing.expectEqual(@as(usize, 1), counters.frame_commits);
+    try std.testing.expectEqual(@as(usize, 1), footer.calls);
+    try std.testing.expectEqual(@as(usize, 1), activity.calls);
     try std.testing.expectEqual(@as(u21, 'a'), shell.shadow.cellAt(1, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, 'b'), shell.shadow.cellAt(2, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, 'f'), shell.shadow.cellAt(3, 1).?.codepoint);
@@ -747,7 +746,7 @@ test "resize frame defers alignment scroll until shadow geometry settles" {
     try std.testing.expect(resize_result.is_committed());
     try std.testing.expectEqual(@as(u16, 0), resize_result.terminal_scroll_rows_committed);
     try std.testing.expect(!resize_result.document_append_applied());
-    try std.testing.expectEqual(@as(u16, 0), try scrolledRowsForTest(&before_resize, sink.bytes.items));
+    try std.testing.expectEqual(@as(u16, 0), try scrolledRowsForTest(&before_resize, plan.layout, sink.bytes.items));
     try std.testing.expect(std.mem.find(u8, sink.bytes.items, "\x1b[6;1H\n") == null);
     const resize_receipt = resize_result.scroll_commit_receipt orelse
         return error.TestExpectedScrollCommitReceipt;
@@ -772,7 +771,7 @@ test "resize frame defers alignment scroll until shadow geometry settles" {
     try std.testing.expect(settled_result.is_committed());
     try std.testing.expectEqual(@as(u16, 2), settled_result.terminal_scroll_rows_committed);
     try std.testing.expect(!settled_result.document_append_applied());
-    try std.testing.expectEqual(@as(u16, 2), try scrolledRowsForTest(&before_settled, sink.bytes.items));
+    try std.testing.expectEqual(@as(u16, 2), try scrolledRowsForTest(&before_settled, plan.layout, sink.bytes.items));
     const replaceable_clear = std.mem.find(
         u8,
         sink.bytes.items,
@@ -827,13 +826,55 @@ test "resize frame releases preserved rows while deferring inline scroll" {
     try std.testing.expect(result.is_committed());
     try std.testing.expectEqual(@as(u16, 2), result.terminal_scroll_rows_committed);
     try std.testing.expect(!result.document_append_applied());
-    try std.testing.expectEqual(@as(u16, 2), try scrolledRowsForTest(&before, sink.bytes.items));
+    try std.testing.expectEqual(@as(u16, 2), try scrolledRowsForTest(&before, resizedTestPlan().layout, sink.bytes.items));
     const receipt = result.scroll_commit_receipt orelse
         return error.TestExpectedScrollCommitReceipt;
     try std.testing.expectEqual(@as(u16, 4), receipt.planned_terminal_scroll_rows);
     try std.testing.expectEqual(@as(u16, 2), receipt.accepted_rows.preserved_release_rows);
     try std.testing.expectEqual(@as(u32, 0), receipt.accepted_rows.inline_advance_rows);
     try std.testing.expect(!receipt.complete());
+}
+
+test "a shrink frame's scrolled rows are counted at the frame's own size" {
+    var sink = BuilderSink{};
+    defer sink.deinit(std.testing.allocator);
+    var shell = try TestShell.init(std.testing.allocator, sink.sink());
+    shell.bind();
+    defer shell.deinit();
+    try shell.shadow.resize(8, 6);
+    try shell.shadow.feed(
+        "\x1b[1;1Hshell-A\x1b[2;1Hshell-B\x1b[3;1Hshell-C\x1b[4;1Hshell-D\x1b[5;1Htext\x1b[6;1Hfooter",
+    );
+
+    var body = PaintCtx{ .text = "next", .owner = .transcript, .row = 2 };
+    var footer = PaintCtx{ .text = "new", .owner = .footer, .row = 3 };
+    var activity = PaintCtx{ .text = "busy", .owner = .activity, .row = 1 };
+    var metrics: Metrics = .{};
+    const plan = testPlan();
+    var before = try shell.shadow.clone(std.testing.allocator);
+    defer before.deinit();
+    const result = try buildAndFlushFrame(std.testing.allocator, &shell, &metrics, .{
+        .plan = plan,
+        .committed_layout = .{
+            .layout_id = 1,
+            .owned_top = 5,
+            .owned_band = .{ .top = 5, .bottom = 6 },
+            .body_area = .{ .top = 5, .bottom = 5 },
+            .transcript_area = .{ .top = 5, .bottom = 5 },
+            .footer_area = .{ .top = 6, .bottom = 6 },
+            .terminal_rows = 6,
+            .terminal_cols = 8,
+        },
+        .scroll_plan = frame_scroll_plan.merge(4, 3, 2, 0),
+        .body_painter = .{ .ctx = &body, .paint = PaintCtx.painter },
+        .footer_painter = .{ .ctx = &footer, .paint = PaintCtx.painter },
+        .activity_painter = .{ .ctx = &activity, .paint = PaintCtx.painter },
+    });
+
+    try std.testing.expect(result.is_committed());
+    try std.testing.expect(result.terminal_scroll_rows_committed > 0);
+    // The rows the 4-row screen scrolled, not the 6-row screen before it.
+    try std.testing.expectEqual(result.terminal_scroll_rows_committed, try scrolledRowsForTest(&before, plan.layout, sink.bytes.items));
 }
 
 test "buildAndFlushFrame neutral presentation keeps repaint controls without style or hyperlink opens" {

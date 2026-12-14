@@ -1927,10 +1927,26 @@ test "intake uses a repair only when the tool accepts the repaired call" {
     try std.testing.expect(try intakeRepair(arena, subagent, "{\"action\":\"close\",\"agents\":\"[1]\"}") != .repaired);
 }
 
-test "read_file and grep_files advertise exactly the fields their decode takes, closed, with their bounds" {
-    inline for (.{ .{ read_file, &read_file_impl.fields }, .{ grep_files, &grep_files_impl.fields } }) |pair| {
+// glob_files, write_file, edit_file, and install_skill refuse an unknown
+// field in their decode but keep open schemas: closing them lowered Kimi K3's
+// pass rate on write_file tasks in the tool schema A/B
+// (`tests/evals/tool-schema-ab.ts`), and the same binary with the open
+// schemas did not.
+const open_schema_tools = [_][]const u8{ "glob_files", "write_file", "edit_file", "install_skill" };
+
+test "each tool that lists its fields advertises exactly them, and read_file and grep_files their bounds" {
+    inline for (.{
+        .{ read_file, &read_file_impl.fields },
+        .{ grep_files, &grep_files_impl.fields },
+        .{ glob_files, &glob_files_impl.fields },
+        .{ write_file, &write_file_impl.fields },
+        .{ edit_file, &edit_file_impl.fields },
+        .{ install_skill, &install_skill_impl.fields },
+        .{ toolbox, &toolbox_impl.fields },
+        .{ monitor, &monitor_impl.fields },
+        .{ read_tool_result, &read_tool_result_impl.fields },
+    }) |pair| {
         const schema = pair[0].model_schema.input_schema;
-        try std.testing.expectEqual(@as(?bool, false), schema.additionalProperties());
         try std.testing.expectEqual(pair[1].len, schema.propertyCount());
         for (pair[1], 0..) |name, index| try std.testing.expectEqualStrings(name, schema.propertyName(index));
     }
@@ -1989,4 +2005,47 @@ test "intake unwraps a shell cwd written as a link to itself" {
     const outcome = try intakeRepair(arena_state.allocator(), shell, "{\"action\":\"run\",\"command\":\"pwd\",\"cwd\":\"[sub](http://sub)\"}");
     try std.testing.expect(outcome == .repaired);
     try std.testing.expectEqualStrings("{\"action\":\"run\",\"command\":\"pwd\",\"cwd\":\"sub\"}", outcome.repaired.arguments_json);
+}
+
+test "every built-in tool but ask_user_question refuses a field outside its schema" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Each call is valid; the same call with one more field must fail.
+    // ask_user_question takes one required field, so a misspelled one
+    // already fails, and its validate refuses the legacy field it knows.
+    const Case = struct { tool: ToolSpec, valid: []const u8 };
+    const cases = [_]Case{
+        .{ .tool = toolbox, .valid = "{\"search\":\"x\"" },
+        .{ .tool = glob_files, .valid = "{\"pattern\":\"*\"" },
+        .{ .tool = grep_files, .valid = "{\"pattern\":\"x\"" },
+        .{ .tool = read_file, .valid = "{\"path\":\"a\"" },
+        .{ .tool = write_file, .valid = "{\"path\":\"a\",\"content\":\"b\"" },
+        .{ .tool = edit_file, .valid = "{\"path\":\"a\",\"old_string\":\"b\",\"new_string\":\"c\"" },
+        .{ .tool = web_fetch, .valid = "{\"url\":\"https://example.com\"" },
+        .{ .tool = web_search, .valid = "{\"query\":\"xy\"" },
+        .{ .tool = shell, .valid = "{\"action\":\"run\",\"command\":\"true\"" },
+        .{ .tool = monitor, .valid = "{\"action\":\"list\"" },
+        .{ .tool = install_skill, .valid = "{\"source\":\"a/b\"" },
+        .{ .tool = subagent, .valid = "{\"action\":\"status\"" },
+        .{ .tool = vision, .valid = "{\"focus\":\"x\",\"paths\":[\"a.png\"]" },
+        .{ .tool = read_tool_result, .valid = "{\"handle\":\"T1\"" },
+    };
+    try std.testing.expectEqual(all.len - 1, cases.len);
+    for (cases) |case| {
+        const closed: ?bool = for (open_schema_tools) |name| {
+            if (std.mem.eql(u8, name, case.tool.name)) break null;
+        } else false;
+        try std.testing.expectEqual(closed, case.tool.model_schema.input_schema.additionalProperties());
+        const valid = try arena.print("{s}}}", .{case.valid});
+        try std.testing.expect(try case.tool.decode(.{ .allocator = arena }, valid) == .input);
+        const extra = try arena.print("{s},\"line_cout\":1}}", .{case.valid});
+        switch (try case.tool.decode(.{ .allocator = arena }, extra)) {
+            .input => {
+                std.debug.print("{s} accepted a field outside its schema\n", .{case.tool.name});
+                return error.TestUnexpectedResult;
+            },
+            .failure => {},
+        }
+    }
 }

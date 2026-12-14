@@ -507,14 +507,13 @@ const Fetch = struct {
     future: std.Io.Future(void) = undefined,
     /// The next fetch on `Runtime.retired_fetches`.
     next: ?*Fetch = null,
-
-    /// Any thread that frees a fetch may reap it.
-    const alloc = std.heap.c_allocator;
 };
 
 pub const Runtime = struct {
     const Self = @This();
 
+    /// Thread-safe: each fetch's task allocates its catalog with it, and any
+    /// thread that reads the cache may free an ended fetch (`reapFetches`).
     alloc: Allocator,
     models_path: []const u8,
     catalog: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty,
@@ -584,7 +583,7 @@ pub const Runtime = struct {
         while (self.retired_fetches) |fetch| {
             self.retired_fetches = fetch.next;
             fetch.future.await(io_mod.getIo());
-            Fetch.alloc.destroy(fetch);
+            self.alloc.destroy(fetch);
         }
         self.discardStagedLocked();
         self.menu.deinit(self.alloc);
@@ -680,10 +679,10 @@ pub const Runtime = struct {
         owned_access: OwnedCatalogAccess,
         owned_sign_in: ?OwnedSignIn,
     ) ?*Fetch {
-        const fetch = Fetch.alloc.create(Fetch) catch return null;
+        const fetch = self.alloc.create(Fetch) catch return null;
         fetch.* = .{ .generation = generation };
         fetch.future = io_mod.getIo().concurrent(fetchTask, .{ self, fetch, provider, owned_access, owned_sign_in }) catch {
-            Fetch.alloc.destroy(fetch);
+            self.alloc.destroy(fetch);
             return null;
         };
         return fetch;
@@ -1401,7 +1400,7 @@ pub const Runtime = struct {
             const finished_wait = input_loop_guard.beginFinishedWait(true);
             fetch.future.await(io_mod.getIo());
             finished_wait.end();
-            Fetch.alloc.destroy(fetch);
+            self.alloc.destroy(fetch);
         }
     }
 
