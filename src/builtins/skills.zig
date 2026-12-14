@@ -1788,6 +1788,28 @@ test "install_skill clone output drain consumes stdout and stderr" {
     }
 }
 
+/// Drains a clone that holds its pipes open for 5 s and writes nothing, and
+/// expects `stop` to end the drain with `expected`. A drain that does not
+/// look at `stop` between reads reads to the clone's end and returns no
+/// error, so the expectation fails then, in 5 s, instead of hanging.
+fn expectHeldCloneStops(stop: InstallStop, expected: anyerror) !void {
+    const argv = [_][]const u8{ "/bin/sh", "-c", "exec sleep 5" };
+    var child = try std.process.spawn(io_mod.getIo(), .{
+        .argv = &argv,
+        .stdin = .ignore,
+        .stderr = .pipe,
+        .stdout = .pipe,
+    });
+    defer child.kill(io_mod.getIo());
+    try std.testing.expectError(expected, drainCloneOutput(std.testing.allocator, &child, stop));
+}
+
+test "a held clone stops at its cancel and at its deadline, between reads" {
+    var cancel = std.atomic.Value(bool).init(true);
+    try expectHeldCloneStops(.{ .cancel = &cancel }, error.Canceled);
+    try expectHeldCloneStops(.{ .deadline_ms = io_mod.awakeMilliTimestamp() }, error.SkillInstallTimedOut);
+}
+
 test "normalizeInstallRequest rejects blank input" {
     try std.testing.expectError(error.InvalidSkillInstallSource, normalizeInstallRequest(std.testing.allocator, " \t\r\n", null));
 }
@@ -1897,6 +1919,58 @@ test "installFromDirectory installs root skill using fallback when no frontmatte
     const content = try readAbsoluteFile(alloc, installed_path, 1024 * 1024);
     defer alloc.free(content);
     try std.testing.expectEqualStrings("# Untitled\n\nbody\n", content);
+}
+
+/// A local install on its own task, which copies under `mutex`.
+const CopyWaitInstall = struct {
+    alloc: Allocator,
+    dest_dir: []const u8,
+    pack_dir: []const u8,
+    mutex: *std.Io.Mutex,
+    ended: std.Io.Event = .unset,
+    result: anyerror!InstallResult = error.NotRun,
+
+    fn run(self: *CopyWaitInstall) void {
+        defer self.ended.set(io_mod.getIo());
+        self.result = installFromSourceStoppable(self.alloc, self.dest_dir, self.pack_dir, null, .{ .copy_mutex = self.mutex });
+    }
+};
+
+test "one install at a time copies into the skills folder" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTempFile(&tmp, "pack/SKILL.md", "# Untitled\n\nbody\n");
+    try tmp.dir.createDirPath(io, "dest");
+    const pack_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "pack");
+    defer alloc.free(pack_dir);
+    const dest_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "dest");
+    defer alloc.free(dest_dir);
+
+    // Another install copies now.
+    var mutex: std.Io.Mutex = .init;
+    mutex.lockUncancelable(io);
+    var copying = true;
+    var install: CopyWaitInstall = .{ .alloc = alloc, .dest_dir = dest_dir, .pack_dir = pack_dir, .mutex = &mutex };
+    var future = try io.concurrent(CopyWaitInstall.run, .{&install});
+    defer {
+        if (copying) mutex.unlock(io);
+        future.await(io);
+        if (install.result) |*result| result.deinit(alloc) else |_| {}
+    }
+
+    // It waits for that copy to end. Without the mutex it would copy now,
+    // and end within the wait.
+    try std.testing.expectError(error.Timeout, install.ended.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(300), .clock = .awake } }));
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "dest/pack/SKILL.md", .{}));
+
+    mutex.unlock(io);
+    copying = false;
+    install.ended.waitUncancelable(io);
+    const result = try install.result;
+    try std.testing.expectEqual(@as(usize, 1), result.installed.items.len);
+    try tmp.dir.access(io, "dest/pack/SKILL.md", .{});
 }
 
 test "installFromDirectory filters root skill by parsed or fallback name" {

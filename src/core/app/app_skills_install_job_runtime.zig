@@ -16,10 +16,6 @@ const skill_commands = @import("../skills/skill_commands.zig");
 /// How long a job's clone may run before it is stopped.
 pub const clone_budget_ms: i64 = 120_000;
 
-/// How often the exit's wait for a cancelled job looks again. A task's await has no deadline, so the exit polls the
-/// job's `done` flag until its handover deadline, as the `/trace` job's exit does.
-const exit_poll_ms: u64 = 5;
-
 /// How a job ended: the install's result, or the error that stopped it before it had one.
 pub const Outcome = union(enum) {
     running,
@@ -39,6 +35,9 @@ const Job = struct {
     cancel: std.atomic.Value(bool) = .init(false),
     /// Set by the job's task when it returns. The terminal's thread reads `outcome` only after this is set.
     done: std.atomic.Value(bool) = .init(false),
+    /// Set with `done`, for a wait with a deadline: a task's await has none, so the exit waits on this until its
+    /// handover deadline.
+    ended: std.Io.Event = .unset,
     outcome: Outcome = .running,
     future: ?std.Io.Future(void) = null,
     /// The next job on `State.retired`.
@@ -65,7 +64,10 @@ const Job = struct {
 
     /// The job's task: the install writes `outcome`, then `done` tells the terminal's thread it may read it.
     fn run(self: *Job, copy_mutex: *std.Io.Mutex) void {
-        defer self.done.store(true, .release);
+        defer {
+            self.done.store(true, .release);
+            self.ended.set(io_mod.getIo());
+        }
         const result = self.install_fn(self.alloc, self.skills_dir, .{ .source = self.source, .filter = self.filter }, .{
             .cancel = &self.cancel,
             .deadline_ms = self.deadline_ms,
@@ -204,12 +206,21 @@ pub const State = struct {
     }
 
     fn leaveJobForExit(job: *Job, deadline_ms: i64) void {
+        const io = io_mod.getIo();
         while (!job.done.load(.acquire)) {
-            if (io_mod.awakeMilliTimestamp() >= deadline_ms) {
+            const remaining_ms = deadline_ms - io_mod.awakeMilliTimestamp();
+            if (remaining_ms <= 0) {
                 debug_trace.logf("shutdown", "event=skills_install_left reason=exit_deadline", .{});
                 return;
             }
-            io_mod.sleep(exit_poll_ms * std.time.ns_per_ms);
+            job.ended.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(remaining_ms), .clock = .awake } }) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => {
+                    io.recancel();
+                    debug_trace.logf("shutdown", "event=skills_install_left reason=exit_canceled", .{});
+                    return;
+                },
+            };
         }
         job.awaitEnded();
     }

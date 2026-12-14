@@ -3363,6 +3363,10 @@ const SkillsInstallReplayApp = struct {
 const HeldSkillInstall = struct {
     var calls: std.atomic.Value(usize) = .init(0);
     var released: std.atomic.Value(bool) = .init(false);
+    /// The thread that runs the command, set before it runs. An install that runs there, as one on the input loop
+    /// does, returns at once and says so in `ran_on_command_thread`, so a test of it fails instead of hanging.
+    var command_thread: ?std.Thread.Id = null;
+    var ran_on_command_thread: std.atomic.Value(bool) = .init(false);
 
     const provider = skill_commands.Provider{
         .parse_command_fn = test_builtin_skills.command_provider.parse_command_fn,
@@ -3373,6 +3377,8 @@ const HeldSkillInstall = struct {
     fn reset() void {
         calls.store(0, .seq_cst);
         released.store(false, .seq_cst);
+        command_thread = null;
+        ran_on_command_thread.store(false, .seq_cst);
     }
 
     fn install(
@@ -3382,6 +3388,10 @@ const HeldSkillInstall = struct {
         stop: skill_commands.InstallStop,
     ) anyerror!skill_commands.CommandResult {
         _ = calls.fetchAdd(1, .seq_cst);
+        if (command_thread) |thread| if (std.Thread.getCurrentId() == thread) {
+            ran_on_command_thread.store(true, .seq_cst);
+            return .{ .notice = .{ .text = try alloc.print("Installed: {s}", .{command.source}), .reload = true } };
+        };
         while (!released.load(.seq_cst)) {
             if (stop.cancel) |cancel| if (cancel.load(.seq_cst)) {
                 return .{ .notice = .{ .text = try alloc.print("Stopped installing from {s}.", .{command.source}) } };
@@ -3411,15 +3421,6 @@ const HeldSkillInstall = struct {
             // A failed yield only spins once more.
             std.Thread.yield() catch {};
         }
-    }
-
-    /// Releases the clone after `give_up_ms`, or once `stop` is set, so an input loop that waits for it returns,
-    /// late. For a thread of its own.
-    fn releaseLater(stop: *const std.atomic.Value(bool), give_up_ms: i64) void {
-        const deadline_ms = io_mod.awakeMilliTimestamp() + give_up_ms;
-        // A failed yield only spins once more.
-        while (!stop.load(.seq_cst) and io_mod.awakeMilliTimestamp() < deadline_ms) std.Thread.yield() catch {};
-        released.store(true, .seq_cst);
     }
 };
 
@@ -3834,25 +3835,24 @@ test "skills install groups command notice fragments for entry replay" {
 test "skills install: the input loop never waits for a held clone, and the tick shows its result" {
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     HeldSkillInstall.reset();
-    var stop = std.atomic.Value(bool).init(false);
-    const releaser = try std.Thread.spawn(.{}, HeldSkillInstall.releaseLater, .{ &stop, 2_000 });
-    defer releaser.join();
-    defer stop.store(true, .seq_cst);
     var app = SkillsInstallJobApp{ .alloc = std.testing.allocator };
     defer app.deinit();
+    // On a failed check, before the App's end, so no held install outlives the test.
+    errdefer HeldSkillInstall.released.store(true, .seq_cst);
 
     const reports = input_loop_guard.reportCountForTest();
+    HeldSkillInstall.command_thread = std.Thread.getCurrentId();
     input_loop_guard.enter();
     try Handlers(SkillsInstallJobApp).commandHandleSkills(@ptrCast(&app), "install held/pack");
     input_loop_guard.leave();
-    // The command returned while the clone still holds: the loop did not wait for it.
-    try std.testing.expect(!HeldSkillInstall.released.load(.seq_cst));
+    // The install runs on a task of its own, so the loop did not wait for it.
+    try std.testing.expect(!HeldSkillInstall.ran_on_command_thread.load(.seq_cst));
     try std.testing.expect(app.shows("Installing from held/pack..."));
     try HeldSkillInstall.waitCalls(1);
     try app.tick();
     try std.testing.expect(!app.shows("Installed: held/pack"));
 
-    stop.store(true, .seq_cst);
+    HeldSkillInstall.released.store(true, .seq_cst);
     const waitFor = @import("../shared/testing_listener.zig").waitFor;
     try std.testing.expect(waitFor(&app.skills_install_job.job.?.done, 5_000));
     try app.tick();
@@ -3867,6 +3867,10 @@ test "skills install: a newer install drops the older result, and an interrupt s
     HeldSkillInstall.reset();
     var app = SkillsInstallJobApp{ .alloc = std.testing.allocator };
     defer app.deinit();
+    // On a failed check, before the App's end: it can leave a job that nothing cancels, such as an older job that was
+    // never retired, and that job must end so that the test ends. A passing run ends with a held clone that the
+    // App's end cancels.
+    errdefer HeldSkillInstall.released.store(true, .seq_cst);
 
     try Handlers(SkillsInstallJobApp).commandHandleSkills(@ptrCast(&app), "install old/pack");
     try HeldSkillInstall.waitCalls(1);
