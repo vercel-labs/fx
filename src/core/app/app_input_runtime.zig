@@ -853,10 +853,6 @@ pub fn Runtime(comptime App: type) type {
         fn dropLatePasteEvent(app: *App, event: input_action.TerminalInputEvent) !bool {
             const late = &app.input_runtime.late_paste;
             if (!late.active()) return false;
-            // A decision's paste quarantine holds only decisions: while none
-            // shows, keys reach the composer and free text, and only the
-            // paste's end marker or a new paste ends it (vercel-labs/fx/177).
-            const holds = !late.until_end_marker or decisionShows(app);
             const kept_key = switch (event) {
                 .paste_byte => false,
                 .raw => |raw| raw.byte == ctrl_c_byte,
@@ -876,18 +872,12 @@ pub fn Runtime(comptime App: type) type {
                     else => false,
                 },
             };
-            if (kept_key or !holds) {
+            if (kept_key) {
                 late.keepEvent();
                 return false;
             }
             late.dropEvent();
             return true;
-        }
-
-        /// Whether a decision owns the input now, as a paste starting now
-        /// would find it (`pasteCaptureTarget`).
-        fn decisionShows(app: *App) bool {
-            return paste_rt.pasteCaptureTarget(app, agents.screenAgentOf(app), std.math.maxInt(usize)).owner == .decision_prompt;
         }
 
         /// Ends a decision's late drop at the end of the delivery that carried

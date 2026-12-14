@@ -48,11 +48,11 @@ fn holdsSecret(owner: Owner) bool {
 /// Enter it sends late would decide (vercel-labs/fx/163). Its drop ends only
 /// at the end of the delivery that carried its end marker, since the bytes
 /// in that delivery came with the paste (vercel-labs/fx/164). No key ends
-/// it: a paste can carry an Esc or a Ctrl+C byte of its own, which looks the
-/// same as the person's (vercel-labs/fx/177). Esc and Ctrl+C still cancel or
-/// deny, and the caller holds only decisions with it, so the composer and
-/// free text work while a paste whose end never comes stays open; a new
-/// paste ends it.
+/// it, and it holds every screen: while the paste is open, no byte can be
+/// told from typing, and a paste can carry an Esc or a Ctrl+C byte of its
+/// own that clears the decision (vercel-labs/fx/177, vercel-labs/fx/181).
+/// Esc and Ctrl+C still cancel, deny, or arm the exit. A new paste ends it,
+/// and its text goes to its owner as a paste.
 pub const LateRest = struct {
     /// The owner of the paste that stalled, or `.none` when nothing is dropped.
     owner: Owner = .none,
