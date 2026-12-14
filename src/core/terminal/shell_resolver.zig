@@ -1015,7 +1015,7 @@ test "while child_cooperation is off, a terminal's shell unsets the chat, agent,
     );
     defer std.testing.allocator.free(bootstrap);
     try std.testing.expectEqualStrings(
-        "set +x +v\nexport AI_AGENT='fx'; unset FX_SESSION_ID; unset FX_AGENT; unset FX_PARENT_SESSION_ID; unset FX_BIN; unset FX_MCP_CALL_SOCKET; unset FX_MCP_CALL_TOKEN; '/tmp/fx' '--fx-internal-terminal-control' " ++
+        "set +x +v\nexport AI_AGENT='fx'; unset FX_SESSION_ID; unset FX_AGENT; unset FX_PARENT_SESSION_ID; unset FX_BIN; unset FX_MCP_CALL_SOCKET; unset FX_MCP_CALL_TOKEN; unset FX_SANDBOX_OWNER; '/tmp/fx' '--fx-internal-terminal-control' " ++
             "'/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
         bootstrap,
     );

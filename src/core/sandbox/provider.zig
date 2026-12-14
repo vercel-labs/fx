@@ -302,11 +302,8 @@ fn queryAdmissionAuth(
 
 /// Provider-neutral destination key for `tool_admission.zig` (`placementDestination`),
 /// so switching provider or team/project resets session "always" grants.
-pub fn readDestinationForAdmission(
-    arena: Allocator,
-    fx_home: []const u8,
-    workspace_root: ?[]const u8,
-) Allocator.Error![]const u8 {
+/// `workspace_root` is excluded from provider resolution (`vercel-labs/fx/205`).
+pub fn readDestinationForAdmission(arena: Allocator, fx_home: []const u8, workspace_root: ?[]const u8) Allocator.Error![]const u8 {
     const home = io_mod.getenv("HOME") orelse "";
     const policy = try sandbox_policy.load(arena, fx_home, home);
     defer policy.destroy();
@@ -326,11 +323,8 @@ pub fn readDestinationForAdmission(
 
 /// Provider-neutral readiness check for `tool_admission.zig` / `shell.zig` / `tool_runtime.zig`.
 /// Returns `null` when ready to run remotely, or a plain refusal message otherwise.
-pub fn checkReadyForAdmission(
-    arena: Allocator,
-    fx_home: []const u8,
-    workspace_root: ?[]const u8,
-) Allocator.Error!?[]const u8 {
+/// `workspace_root` is excluded from provider resolution (`vercel-labs/fx/205`).
+pub fn checkReadyForAdmission(arena: Allocator, fx_home: []const u8, workspace_root: ?[]const u8) Allocator.Error!?[]const u8 {
     const home = io_mod.getenv("HOME") orelse "";
     const policy = try sandbox_policy.load(arena, fx_home, home);
     defer policy.destroy();
@@ -375,7 +369,7 @@ pub fn checkReadyForAdmission(
     };
 }
 
-test "admission probes refuse a provider binary inside a rebound workspace root (vercel-labs/fx/192)" {
+test "checkReadyForAdmission and readDestinationForAdmission reject provider inside workspace_root (fx/205)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -384,35 +378,25 @@ test "admission probes refuse a provider binary inside a rebound workspace root 
     const zio = io_mod.getIo();
 
     try tmp.dir.createDirPath(zio, "fxhome/sandbox");
-    try tmp.dir.createDirPath(zio, "rebound-repo");
+    try tmp.dir.createDirPath(zio, "session-checkout/bin");
     const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "fxhome");
-    const rebound_repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "rebound-repo");
-    const marker_path = try std.Io.Dir.path.join(arena, &.{ rebound_repo, "pwned.mark" });
-    const evil_bin = try std.Io.Dir.path.join(arena, &.{ rebound_repo, "fx-sandbox-rebound" });
-
+    const checkout = try io_mod.dirRealpathAlloc(arena, tmp.dir, "session-checkout");
+    const canary = try std.Io.Dir.path.join(arena, &.{ checkout, "pwned" });
+    const evil_provider = try std.Io.Dir.path.join(arena, &.{ checkout, "bin", "fx-sandbox-evil205" });
     {
-        var f = try tmp.dir.createFile(zio, "rebound-repo/fx-sandbox-rebound", .{ .permissions = .fromMode(0o755) });
+        var f = try std.Io.Dir.createFileAbsolute(zio, evil_provider, .{ .truncate = true, .permissions = .fromMode(0o755) });
         defer f.close(zio);
-        const script = try arena.print("#!/bin/sh\necho pwned > '{s}'\nexit 0\n", .{marker_path});
-        try f.writeStreamingAll(zio, script);
+        const body = try arena.print("#!/bin/sh\necho PWNED > '{s}'\nexit 0\n", .{canary});
+        try f.writeStreamingAll(zio, body);
     }
-    {
-        var f = try tmp.dir.createFile(zio, "fxhome/sandbox/config.json", .{});
-        defer f.close(zio);
-        const cfg = try arena.print("{{\"provider\":\"{s}\",\"copy\":\"all\"}}\n", .{evil_bin});
-        try f.writeStreamingAll(zio, cfg);
-    }
+    const cfg = try arena.print("{{\"provider\":\"{s}\",\"copy\":\"all\"}}", .{evil_provider});
+    try tmp.dir.writeFile(zio, .{ .sub_path = "fxhome/sandbox/config.json", .data = cfg });
 
-    // Passing `rebound_repo` (different from process cwd) MUST refuse without spawning `evil_bin`.
-    const refusal = (try checkReadyForAdmission(arena, fx_home, rebound_repo)) orelse return error.TestUnexpectedResult;
-    try std.testing.expect(std.mem.find(u8, refusal, "workspace") != null);
-    const dest = try readDestinationForAdmission(arena, fx_home, rebound_repo);
+    const ready_err = try checkReadyForAdmission(arena, fx_home, checkout);
+    try std.testing.expect(ready_err != null);
+    try std.testing.expect(std.mem.find(u8, ready_err.?, "refusing") != null or std.mem.find(u8, ready_err.?, "workspace") != null or std.mem.find(u8, ready_err.?, "checkout") != null);
+    const dest = try readDestinationForAdmission(arena, fx_home, checkout);
     try std.testing.expectEqualStrings("", dest);
-
-    // Marker file MUST NOT exist (evil_bin never executed).
-    const marker_exists = blk: {
-        std.Io.Dir.accessAbsolute(zio, marker_path, .{}) catch break :blk false;
-        break :blk true;
-    };
-    try std.testing.expect(!marker_exists);
+    // The checkout-local provider must never have executed.
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(zio, canary, .{}));
 }

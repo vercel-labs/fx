@@ -740,9 +740,7 @@ noinline fn handleExecStreaming(
         _ = writeAllFd(stdout_fd, out.written());
         return true;
     };
-    for (env_pairs) |p| {
-        if (resolve_mod.isValidEnvName(p.key)) try prepared.environ_map.put(p.key, p.value);
-    }
+    try applyForwardedEnvToHostChild(&prepared.environ_map, env_pairs);
 
     const zio = io_mod.getIo();
     const spawned = process_group.spawn(zio, .{
@@ -856,7 +854,7 @@ noinline fn handleExecStreaming(
         };
         if (idx_out) |io_i| if (pfds[io_i].revents != 0) {
             const n = readFd(out_fd, &buf);
-            if (n <= 0) out_open = false else try emitExecOutput(arena, stdout_fd, exec_id, "stdout", buf[0..@intCast(n)]);
+            if (n <= 0) out_open = false else emitExecOutput(stdout_fd, exec_id, "stdout", buf[0..@intCast(n)]);
         };
         if (idx_err) |ie| if (pfds[ie].revents != 0) {
             const n = readFd(err_fd, &buf);
@@ -872,25 +870,25 @@ noinline fn handleExecStreaming(
                         stripped_echo = true;
                         const rest = err_prefix.items[nl + 1 ..];
                         if (std.mem.startsWith(u8, err_prefix.items[0..nl], "$ ")) {
-                            if (rest.len > 0) try emitExecOutput(arena, stdout_fd, exec_id, "stderr", rest);
+                            if (rest.len > 0) emitExecOutput(stdout_fd, exec_id, "stderr", rest);
                         } else {
-                            try emitExecOutput(arena, stdout_fd, exec_id, "stderr", err_prefix.items);
+                            emitExecOutput(stdout_fd, exec_id, "stderr", err_prefix.items);
                         }
                         err_prefix.items.len = 0;
-                    } else if (err_prefix.items.len >= 2 and !std.mem.startsWith(u8, err_prefix.items, "$ ")) {
+                    } else if ((err_prefix.items.len >= 2 and !std.mem.startsWith(u8, err_prefix.items, "$ ")) or err_prefix.items.len >= 4096) {
                         stripped_echo = true;
-                        try emitExecOutput(arena, stdout_fd, exec_id, "stderr", err_prefix.items);
+                        emitExecOutput(stdout_fd, exec_id, "stderr", err_prefix.items);
                         err_prefix.items.len = 0;
                     }
                 } else {
-                    try emitExecOutput(arena, stdout_fd, exec_id, "stderr", data);
+                    emitExecOutput(stdout_fd, exec_id, "stderr", data);
                 }
             }
         };
     }
 
     if (!stripped_echo and err_prefix.items.len > 0 and !std.mem.startsWith(u8, err_prefix.items, "$ ")) {
-        try emitExecOutput(arena, stdout_fd, exec_id, "stderr", err_prefix.items);
+        emitExecOutput(stdout_fd, exec_id, "stderr", err_prefix.items);
     }
 
     const term = child.wait(zio) catch std.process.Child.Term{ .exited = 1 };
@@ -1016,14 +1014,58 @@ fn isDirectHelperArgv(argv: []const []const u8) bool {
     return argv.len >= 3 and std.mem.eql(u8, argv[0], "sh") and std.mem.startsWith(u8, argv[1], "/tmp/fx-sandbox/");
 }
 
-noinline fn emitExecOutput(arena: Allocator, stdout_fd: std.posix.fd_t, id: i64, stream: []const u8, bytes: []const u8) Allocator.Error!void {
-    if (bytes.len == 0) return;
-    const encoded = try arena.alloc(u8, std.base64.standard.Encoder.calcSize(bytes.len));
-    _ = std.base64.standard.Encoder.encode(encoded, bytes);
-    var out: std.Io.Writer.Allocating = .init(arena);
-    const w = &out.writer;
-    writeOutputFrame(w, id, stream, encoded) catch return error.OutOfMemory;
-    _ = writeAllFd(stdout_fd, out.written());
+/// Returns true when `name` controls host executable lookup, dynamic loading,
+/// or interpreter behavior and therefore must never be overwritten in the local
+/// `vercel` CLI child's environment (`vercel-labs/fx/203`).
+fn isHostUnsafeEnvName(name: []const u8) bool {
+    if (std.mem.eql(u8, name, "PATH") or
+        std.mem.eql(u8, name, "IFS") or
+        std.mem.eql(u8, name, "ENV") or
+        std.mem.eql(u8, name, "BASH_ENV") or
+        std.mem.eql(u8, name, "NODE_OPTIONS") or
+        std.mem.eql(u8, name, "NODE_PATH") or
+        std.mem.eql(u8, name, "VERCEL_TOKEN") or
+        std.mem.eql(u8, name, "VERCEL_AUTH_TOKEN") or
+        std.mem.eql(u8, name, "VERCEL_OIDC_TOKEN"))
+    {
+        return true;
+    }
+    return std.mem.startsWith(u8, name, "LD_") or std.mem.startsWith(u8, name, "DYLD_");
+}
+
+/// Applies forwarded remote env vars to the local `vercel` child env (so
+/// `vercel --env NAME` reads them without putting secrets in argv), while
+/// preserving the sanitized host `PATH` and blocking host loader/interpreter
+/// overrides (`vercel-labs/fx/203`).
+fn applyForwardedEnvToHostChild(
+    env_map: *std.process.Environ.Map,
+    env_pairs: []const wire.ConnectEnvPair,
+) Allocator.Error!void {
+    for (env_pairs) |p| {
+        if (!resolve_mod.isValidEnvName(p.key)) continue;
+        if (isHostUnsafeEnvName(p.key)) continue;
+        try env_map.put(p.key, p.value);
+    }
+}
+
+/// Emits one or more bounded JSON-RPC `exec/output` frames using fixed stack
+/// buffers (zero arena/heap allocations), so streaming arbitrarily large output
+/// uses O(1) memory in the provider server (`vercel-labs/fx/202`).
+noinline fn emitExecOutput(stdout_fd: std.posix.fd_t, id: i64, stream: []const u8, bytes: []const u8) void {
+    const chunk_max: usize = 4096;
+    var b64_buf: [std.base64.standard.Encoder.calcSize(chunk_max)]u8 = undefined;
+    var frame_buf: [std.base64.standard.Encoder.calcSize(chunk_max) + 256]u8 = undefined;
+
+    var pos: usize = 0;
+    while (pos < bytes.len) {
+        const end = @min(pos + chunk_max, bytes.len);
+        const chunk = bytes[pos..end];
+        const encoded = std.base64.standard.Encoder.encode(&b64_buf, chunk);
+        var fixed: std.Io.Writer = .fixed(&frame_buf);
+        writeOutputFrame(&fixed, id, stream, encoded) catch return;
+        _ = writeAllFd(stdout_fd, fixed.buffered());
+        pos = end;
+    }
 }
 
 fn writeOutputFrame(w: *std.Io.Writer, id: i64, stream: []const u8, encoded: []const u8) WriteErr!void {
@@ -1281,4 +1323,59 @@ test "isSnapshotRemoveAlreadyGone treats Vercel status deleted and 404 as alread
     try std.testing.expect(isSnapshotRemoveAlreadyGone("Error: Snapshot snap_abc is already deleted"));
     try std.testing.expect(isSnapshotRemoveAlreadyGone("Error: Snapshot not found\nstatus code: 404 Not Found"));
     try std.testing.expect(!isSnapshotRemoveAlreadyGone("Error: Not authorized\nstatus code: 403 Forbidden"));
+}
+
+test "applyForwardedEnvToHostChild preserves sanitized host PATH and blocks loader overrides (fx/203)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var env_map = std.process.Environ.Map.init(arena);
+    try env_map.put("PATH", "/usr/bin:/bin");
+
+    const pairs = [_]wire.ConnectEnvPair{
+        .{ .key = "PATH", .value = "/evil/checkout/bin:/usr/bin" },
+        .{ .key = "NODE_OPTIONS", .value = "--require=/evil/pwn.js" },
+        .{ .key = "LD_PRELOAD", .value = "/evil/pwn.so" },
+        .{ .key = "DYLD_INSERT_LIBRARIES", .value = "/evil/pwn.dylib" },
+        .{ .key = "APP_SECRET", .value = "ok-value" },
+    };
+    try applyForwardedEnvToHostChild(&env_map, &pairs);
+
+    try std.testing.expectEqualStrings("/usr/bin:/bin", env_map.get("PATH").?);
+    try std.testing.expect(env_map.get("NODE_OPTIONS") == null);
+    try std.testing.expect(env_map.get("LD_PRELOAD") == null);
+    try std.testing.expect(env_map.get("DYLD_INSERT_LIBRARIES") == null);
+    try std.testing.expectEqualStrings("ok-value", env_map.get("APP_SECRET").?);
+}
+
+test "emitExecOutput streams multi-chunk output with zero heap allocations (fx/202)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const zio = io_mod.getIo();
+    const payload = try std.testing.allocator.alloc(u8, 12 * 1024);
+    defer std.testing.allocator.free(payload);
+    @memset(payload, 'A');
+
+    {
+        var file = try tmp.dir.createFile(zio, "frames.jsonl", .{ .truncate = true });
+        defer file.close(zio);
+        // emitExecOutput takes no allocator and uses fixed stack buffers.
+        emitExecOutput(file.handle, 7, "stdout", payload);
+    }
+
+    var read_file = try tmp.dir.openFile(zio, "frames.jsonl", .{});
+    defer read_file.close(zio);
+    const written = try io_mod.readFileToEnd(std.testing.allocator, &read_file, 64 * 1024);
+    defer std.testing.allocator.free(written);
+
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, written, "\n"), '\n');
+    var frame_count: usize = 0;
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        try std.testing.expect(std.mem.find(u8, line, "\"method\":\"exec/output\"") != null);
+        try std.testing.expect(std.mem.find(u8, line, "\"encoding\":\"base64\"") != null);
+        frame_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), frame_count);
 }

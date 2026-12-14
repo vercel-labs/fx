@@ -8,7 +8,15 @@ import sys
 import tempfile
 import unittest
 
-from scripts.tests.workflow_text import comment_out, first_code_line, has_line, step_index, workflow_job, workflow_step
+from scripts.tests.workflow_text import (
+    comment_out,
+    first_code_line,
+    has_line,
+    permissions_entries,
+    step_index,
+    workflow_job,
+    workflow_step,
+)
 
 from scripts.binary_size import (
     CEILINGS_FILE,
@@ -440,8 +448,10 @@ def action_step(action: str, name: str) -> str:
 
 
 def reads_contents(workflow: str) -> bool:
-    """The workflow token gets read access to the repository contents."""
-    return re.search(r"^permissions:\n  contents: read(?:[ \t]+(?:#.*)?)?$", workflow, re.MULTILINE) is not None
+    """The workflow token gets read access to the repository contents: the
+    workflow's own permissions: block, read by permissions_entries, sets
+    `contents: read`."""
+    return (permissions_entries(workflow, "") or {}).get("contents") == "read"
 
 
 class ActionStepTests(unittest.TestCase):
@@ -610,6 +620,22 @@ class BinarySizeWorkflowTests(unittest.TestCase):
         self.assertTrue(reads_contents(self.workflow))
         self.assertFalse(reads_contents(self.workflow.replace("  contents: read", "  # contents: read")))
         self.assertFalse(reads_contents(self.workflow.replace("  contents: read", "  contents: write")))
+
+    def test_the_permissions_check_reads_only_the_workflows_whole_block(self) -> None:
+        # The deep review of #6247: the check read only `contents: read` as
+        # the first line right after a bare `permissions:` line, so a comment
+        # after the header failed it, and a block that YAML refuses, with the
+        # key twice or a second permissions: key, passed.
+        block = "permissions:\n  contents: read\n"
+        self.assertIn(f"\n{block}", self.workflow)
+        self.assertTrue(reads_contents(self.workflow.replace(block, "permissions: # least\n  actions: read\n  contents: read # only\n", 1)))
+        for bad in (
+            "permissions:\n  contents: read\n  contents: write\n",
+            "permissions:\n  contents: read\npermissions: write-all\n",
+            "permissions:#least\n  contents: read\n",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(AssertionError):
+                reads_contents(self.workflow.replace(block, bad, 1))
 
     def test_workflow_builds_measures_and_reports_both_commits(self) -> None:
         workflow = self.workflow

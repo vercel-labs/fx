@@ -1427,6 +1427,62 @@ describe("fx sandbox run (PR 3)", () => {
     }
   }, TIMEOUT);
 
+
+  test("PR4 security regressions (fx/195, fx/196, fx/197): strips origin credentials, escapes terminal sequences in diff, and rejects composed symlink escape on pull", () => {
+    // fx/195: embedded credentials in remote.origin.url never cross into sandbox or CLI argv.
+    {
+      const env = createSandboxEnv();
+      const secret = "ghp_PR4_ORIGIN_CRED_CANARY_195";
+      execFileSync("git", ["-C", env.workspace, "remote", "add", "origin", `https://user:${secret}@github.com/example/repo.git`]);
+      const res = spawnFxSync(
+        ["sandbox", "run", "--", "git -C \"$(git rev-parse --git-common-dir)\" config --get remote.origin.url 2>/dev/null || true"],
+        { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+      );
+      expect(res.status).toBe(0);
+      expect(res.stdout).not.toContain(secret);
+      expect(JSON.stringify(readCalls(env))).not.toContain(secret);
+    }
+
+    // fx/196: sandbox diff sanitizes ESC / OSC52 / BEL control bytes in remote patches.
+    {
+      const env = createSandboxEnv();
+      const edit = spawnFxSync(
+        ["sandbox", "run", "--", "printf 'hi \\033]52;c;cHduZWQ=\\007 \\033[31mred\\033[0m\\n' > README.md"],
+        { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+      );
+      expect(edit.status).toBe(0);
+      const diff = spawnFxSync(["sandbox", "diff"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(diff.status).toBe(0);
+      expect(diff.stdout).not.toContain("\x1b");
+      expect(diff.stdout).not.toContain("\x07");
+      expect(diff.stdout).toContain("\\x1b]52;c;cHduZWQ=\\x07");
+    }
+
+    // fx/197: composed symlinks (a -> . and b -> a/..) are rejected on pull without touching Mac.
+    {
+      const env = createSandboxEnv();
+      const mk = spawnFxSync(
+        ["sandbox", "run", "--", "ln -s . a && ln -s a/.. b"],
+        { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+      );
+      expect(mk.status).toBe(0);
+      const pull = spawnFxSync(["sandbox", "pull"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(pull.status).toBe(125);
+      expect(existsSync(join(env.workspace, "a"))).toBe(false);
+      expect(existsSync(join(env.workspace, "b"))).toBe(false);
+    }
+  }, TIMEOUT);
+
   test("PR5 A1-A3, A9, A13: plain-folder one-way copy, warm 1-call, incremental <= 3 calls, skips build dirs, keeps sandbox files, pull <path>", () => {
     const env = createSandboxEnv({ initGit: false });
     writeFileSync(join(env.workspace, "hello.txt"), "hello-plain\n");
@@ -4267,9 +4323,17 @@ case "$cmd" in
               ;;
             --env)
               kv="\${2:-}"
-              k="\${kv%%=*}"
-              v="\${kv#*=}"
-              export "$k=$v"
+              case "$kv" in
+                *=*)
+                  k="\${kv%%=*}"
+                  v="\${kv#*=}"
+                  export "$k=$v"
+                  ;;
+                *)
+                  export "$kv"
+                  ;;
+              esac
+              printf '%s\\n' "$kv" >> "$STATE/exec-env-args.log"
               shift 2
               ;;
             --)
@@ -4584,8 +4648,18 @@ exit 1
         const line = bigBuf.slice(0, nl);
         bigBuf = bigBuf.slice(nl + 1);
         if (!line) continue;
-        const frame = JSON.parse(line) as { id?: number; method?: string; params?: { data: string }; result?: { exitCode: number } };
-        if (frame.method === "exec/output") bigPayload += frame.params!.data;
+        const frame = JSON.parse(line) as {
+          id?: number;
+          method?: string;
+          params?: { data: string; encoding?: string };
+          result?: { exitCode: number };
+        };
+        if (frame.method === "exec/output") {
+          bigPayload +=
+            frame.params!.encoding === "base64"
+              ? Buffer.from(frame.params!.data, "base64").toString("utf8")
+              : frame.params!.data;
+        }
         if (frame.id === 2 && frame.result) bigExit = frame.result.exitCode;
       }
     }
@@ -4612,10 +4686,25 @@ exit 1
     );
     const eofReader = eofProc.stdout.getReader();
     let eofBuf = "";
-    while (!eofBuf.includes("EOF_READY")) {
+    let eofDecoded = "";
+    while (!eofDecoded.includes("EOF_READY")) {
       const { value, done } = await eofReader.read();
       if (done) break;
       eofBuf += dec.decode(value, { stream: true });
+      for (;;) {
+        const nl = eofBuf.indexOf("\n");
+        if (nl < 0) break;
+        const line = eofBuf.slice(0, nl);
+        eofBuf = eofBuf.slice(nl + 1);
+        if (!line) continue;
+        const frame = JSON.parse(line) as { method?: string; params?: { data: string; encoding?: string } };
+        if (frame.method === "exec/output") {
+          eofDecoded +=
+            frame.params!.encoding === "base64"
+              ? Buffer.from(frame.params!.data, "base64").toString("utf8")
+              : frame.params!.data;
+        }
+      }
     }
     const orphanPid = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
     expect(orphanPid).toBeGreaterThan(1);
@@ -4647,5 +4736,98 @@ exit 1
     sigProc.kill("SIGTERM");
     const sigExit = await sigProc.exited;
     expect(sigExit).toBe(143);
+  }, TIMEOUT);
+
+  test("PR10 security regressions (fx/207, fx/208): template forwards env by name without secret in argv and bounds unterminated output", async () => {
+    const env = createSandboxEnv({
+      sandboxExecution: true,
+      extraConfig: { provider: "sec207" },
+    });
+    const fakeCliState = join(env.root, "fake-sec207-state");
+    mkdirSync(fakeCliState, { recursive: true });
+    const fakeCli = writeFakeProviderCli(env.root, fakeCliState);
+    const provPath = join(env.fxHome, "sandbox", "providers", "fx-sandbox-sec207");
+
+    const createRes = spawnFxSync(["sandbox", "provider", "new", "sec207"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+    });
+    expect(createRes.status).toBe(0);
+
+    const provEnv = { ...process.env, FAKE_DEMO_STATE: fakeCliState, FX_SANDBOX_PROVIDER_CLI: fakeCli };
+    const proc = Bun.spawn([provPath], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: provEnv,
+    });
+    proc.stdin.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "sandbox/create",
+        params: { name: "secbox" },
+      })}\n`,
+    );
+    // fx/207: secret value reaches command via inherited env, NOT in --env argv.
+    // fx/208: 64 KiB of newline-free output streams in bounded <= 4096 B frames.
+    proc.stdin.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "sandbox/exec",
+        params: {
+          sandbox: "secbox",
+          env: { TOP_SECRET_207: "super-secret-value-207" },
+          argv: ["sh", "-c", 'printf "%s:" "$TOP_SECRET_207"; awk \'BEGIN{for(i=0;i<65536;i++) printf "Z"}\''],
+        },
+      })}\n`,
+    );
+
+    const reader = proc.stdout.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    let decoded = "";
+    let maxFrameLen = 0;
+    let exitCode: number | null = null;
+    while (exitCode === null) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      for (;;) {
+        const nl = buf.indexOf("\n");
+        if (nl < 0) break;
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const frame = JSON.parse(line) as {
+          id?: number;
+          method?: string;
+          params?: { data: string; encoding?: string };
+          result?: { exitCode: number };
+        };
+        if (frame.method === "exec/output") {
+          maxFrameLen = Math.max(maxFrameLen, line.length);
+          decoded +=
+            frame.params!.encoding === "base64"
+              ? Buffer.from(frame.params!.data, "base64").toString("utf8")
+              : frame.params!.data;
+        }
+        if (frame.id === 2 && frame.result) exitCode = frame.result.exitCode;
+      }
+    }
+    proc.stdin.end();
+    await proc.exited;
+
+    expect(exitCode).toBe(0);
+    // fx/207: value delivered to remote command, NEVER present in CLI --env argv log.
+    expect(decoded.startsWith("super-secret-value-207:")).toBe(true);
+    const envArgLog = readFileSync(join(fakeCliState, "exec-env-args.log"), "utf8");
+    expect(envArgLog).toContain("TOP_SECRET_207");
+    expect(envArgLog).not.toContain("super-secret-value-207");
+    // fx/208: all 65536 newline-free bytes delivered in bounded <= 4096 B frames.
+    expect(decoded.length).toBe("super-secret-value-207:".length + 65536);
+    expect(maxFrameLen).toBeLessThanOrEqual(4096);
   }, TIMEOUT);
 });

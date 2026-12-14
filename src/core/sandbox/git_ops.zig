@@ -671,8 +671,8 @@ pub fn buildCopyCommit(arena: Allocator, wt: WorktreeInfo) Allocator.Error!?[]co
 }
 
 /// Strips embedded credentials (`userinfo@`) from a git remote URL so host
-/// tokens or passwords never cross into the sandbox (`vercel-labs/fx/77`).
-/// Returned slice lives in `arena`.
+/// tokens or passwords never cross into the sandbox (`vercel-labs/fx/77`,
+/// `vercel-labs/fx/195`). Returned slice lives in `arena`.
 pub fn stripOriginCredentials(arena: Allocator, raw_url: []const u8) Allocator.Error![]const u8 {
     const trimmed = std.mem.trim(u8, raw_url, " \t\r\n");
     if (trimmed.len == 0) return "";
@@ -708,7 +708,7 @@ pub fn stripOriginCredentials(arena: Allocator, raw_url: []const u8) Allocator.E
 }
 
 /// Reads `remote.origin.url` if configured (returns `""` if none), with any
-/// embedded credentials stripped (`vercel-labs/fx/77`).
+/// embedded credentials stripped (`vercel-labs/fx/77`, `vercel-labs/fx/195`).
 pub fn readOriginUrl(arena: Allocator, wt: WorktreeInfo) Allocator.Error![]const u8 {
     const limits: safe_git.Limits = .{ .timeout_ms = git_op_timeout_ms };
     const run = try safe_git.runHardened(
@@ -900,16 +900,40 @@ fn findDefaultRemoteRef(arena: Allocator, wt: WorktreeInfo, limits: safe_git.Lim
 /// linear O(N) pass with strict length bounds (`vercel-labs/fx/72`):
 /// - Rejects patches larger than `max_patch_bytes` and paths longer than `max_patch_path_bytes`.
 /// - Rejects any target path leaving the worktree (`..`, leading `/`, `.git`).
-/// - Precomputes parent depth once per file header (never per hunk line) and
-///   rejects any added or modified symlink (`120000`) whose target is overlong,
-///   multi-line, absolute, escapes above the worktree root, targets `.git`, or
-///   uses a binary patch where the target cannot be verified.
+const max_symlink_hops: usize = 40;
+const max_patch_symlinks: usize = 1024;
+const max_symlink_path_components: usize = 512;
+
+const PatchSymlink = struct {
+    rel_path: []const u8,
+    target: []const u8,
+};
+
+const PatchSymlinkState = enum {
+    not_in_patch,
+    deleted_or_non_symlink,
+    symlink,
+};
+
+/// Validates a unified git diff patch for pull safety, including composed
+/// symlink chains across patch entries (`vercel-labs/fx/197`).
 /// Returns `null` when safe, or a short reason string when refused.
 pub fn validatePullPatch(patch_bytes: []const u8) ?[]const u8 {
+    return validatePullPatchInWorktree(patch_bytes, null);
+}
+
+/// Validates a unified git diff patch against both patch-defined symlinks and,
+/// when `worktree_root` is non-null, existing symlinks in the host worktree
+/// (`vercel-labs/fx/197`).
+pub fn validatePullPatchInWorktree(patch_bytes: []const u8, worktree_root: ?[]const u8) ?[]const u8 {
     if (patch_bytes.len > max_patch_bytes) return "patch exceeds maximum size limit";
 
-    var current_parent_depth: isize = 0;
-    var has_current_path = false;
+    var patch_symlinks_buf: [max_patch_symlinks]PatchSymlink = undefined;
+    var patch_symlinks_len: usize = 0;
+    var non_symlink_paths_buf: [max_patch_symlinks][]const u8 = undefined;
+    var non_symlink_paths_len: usize = 0;
+
+    var current_rel_path: ?[]const u8 = null;
     var creates_or_edits_symlink = false;
     var symlink_added_lines: usize = 0;
     var deleting_file = false;
@@ -919,8 +943,7 @@ pub fn validatePullPatch(patch_bytes: []const u8) ?[]const u8 {
     while (it.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
         if (std.mem.startsWith(u8, line, "diff --git ")) {
-            current_parent_depth = 0;
-            has_current_path = false;
+            current_rel_path = null;
             creates_or_edits_symlink = false;
             symlink_added_lines = 0;
             deleting_file = false;
@@ -931,13 +954,11 @@ pub fn validatePullPatch(patch_bytes: []const u8) ?[]const u8 {
             const p = line[4..];
             if (std.mem.eql(u8, p, "/dev/null")) {
                 deleting_file = true;
-                has_current_path = false;
-                current_parent_depth = 0;
+                current_rel_path = null;
             } else {
                 const rel = stripGitDiffPrefix(p, "b/");
                 if (!isSafeRelativePatchPath(rel)) return "patch targets an unsafe path outside the worktree or inside .git";
-                has_current_path = true;
-                current_parent_depth = parentDepth(rel);
+                current_rel_path = rel;
             }
             continue;
         }
@@ -946,6 +967,10 @@ pub fn validatePullPatch(patch_bytes: []const u8) ?[]const u8 {
             if (!std.mem.eql(u8, p, "/dev/null")) {
                 const rel = stripGitDiffPrefix(p, "a/");
                 if (!isSafeRelativePatchPath(rel)) return "patch references an unsafe path outside the worktree or inside .git";
+                if (deleting_file and non_symlink_paths_len < max_patch_symlinks) {
+                    non_symlink_paths_buf[non_symlink_paths_len] = rel;
+                    non_symlink_paths_len += 1;
+                }
             }
             continue;
         }
@@ -969,6 +994,14 @@ pub fn validatePullPatch(patch_bytes: []const u8) ?[]const u8 {
             }
             if (std.mem.startsWith(u8, line, "@@ ")) {
                 in_hunk = true;
+                if (!creates_or_edits_symlink and !deleting_file) {
+                    if (current_rel_path) |rel| {
+                        if (non_symlink_paths_len < max_patch_symlinks) {
+                            non_symlink_paths_buf[non_symlink_paths_len] = rel;
+                            non_symlink_paths_len += 1;
+                        }
+                    }
+                }
                 continue;
             }
         } else if (creates_or_edits_symlink and !deleting_file) {
@@ -977,19 +1010,194 @@ pub fn validatePullPatch(patch_bytes: []const u8) ?[]const u8 {
                 if (symlink_added_lines > 1) {
                     return "patch contains a malformed multi-line symlink target";
                 }
-                if (!has_current_path) {
+                const rel = current_rel_path orelse {
                     return "patch contains a symlink hunk without a target path";
-                }
+                };
                 const target = line[1..];
-                if (!isSafeSymlinkTargetDepth(current_parent_depth, target)) {
+                if (!isSafeSymlinkTargetDepth(parentDepth(rel), target)) {
                     return "patch creates or modifies a symlink pointing outside the worktree or into .git";
                 }
+                if (patch_symlinks_len >= max_patch_symlinks) {
+                    return "patch contains too many symlink entries to verify safely";
+                }
+                patch_symlinks_buf[patch_symlinks_len] = .{ .rel_path = rel, .target = target };
+                patch_symlinks_len += 1;
             } else if (std.mem.startsWith(u8, line, "@@ ")) {
                 continue;
             }
         }
     }
+
+    const patch_symlinks = patch_symlinks_buf[0..patch_symlinks_len];
+    const non_symlinks = non_symlink_paths_buf[0..non_symlink_paths_len];
+    for (patch_symlinks) |link| {
+        if (!resolveSymlinkWithinWorktree(link.rel_path, link.target, patch_symlinks, non_symlinks, worktree_root)) {
+            return "patch creates or modifies a symlink chain resolving outside the worktree or into .git";
+        }
+    }
     return null;
+}
+
+fn lookupPatchSymlink(
+    rel_path: []const u8,
+    patch_symlinks: []const PatchSymlink,
+    non_symlinks: []const []const u8,
+) struct { state: PatchSymlinkState, target: []const u8 } {
+    // Later entries in the patch win if a path appears more than once.
+    var i: usize = patch_symlinks.len;
+    while (i > 0) {
+        i -= 1;
+        if (std.mem.eql(u8, patch_symlinks[i].rel_path, rel_path)) {
+            return .{ .state = .symlink, .target = patch_symlinks[i].target };
+        }
+    }
+    for (non_symlinks) |p| {
+        if (std.mem.eql(u8, p, rel_path)) {
+            return .{ .state = .deleted_or_non_symlink, .target = "" };
+        }
+    }
+    return .{ .state = .not_in_patch, .target = "" };
+}
+
+/// Resolves a symlink `(link_rel_path -> initial_target)` component by component
+/// through both patch-defined symlinks and existing host worktree symlinks,
+/// enforcing that no step escapes the worktree root, enters `.git`, or loops
+/// (`vercel-labs/fx/197`).
+fn resolveSymlinkWithinWorktree(
+    link_rel_path: []const u8,
+    initial_target: []const u8,
+    patch_symlinks: []const PatchSymlink,
+    non_symlinks: []const []const u8,
+    worktree_root: ?[]const u8,
+) bool {
+    var resolved: [max_symlink_path_components][]const u8 = undefined;
+    var resolved_len: usize = 0;
+
+    // Seed with the canonical parent components of `link_rel_path` (resolving
+    // any symlinked parent directories too).
+    var pending: [max_symlink_path_components][]const u8 = undefined;
+    var pending_len: usize = 0;
+    // Storage for host readLink targets expanded during this resolution.
+    var host_target_storage: [16 * 1024]u8 = undefined;
+    var host_target_used: usize = 0;
+
+    // Build initial pending queue in reverse stack order (top = next segment):
+    // parent segments of `link_rel_path` followed by segments of `initial_target`.
+    var temp_segs: [max_symlink_path_components][]const u8 = undefined;
+    var temp_len: usize = 0;
+    if (std.Io.Dir.path.dirname(link_rel_path)) |parent| {
+        var pit = std.mem.splitScalar(u8, parent, '/');
+        while (pit.next()) |seg| {
+            if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+            if (temp_len >= max_symlink_path_components) return false;
+            temp_segs[temp_len] = seg;
+            temp_len += 1;
+        }
+    }
+    var tit = std.mem.splitScalar(u8, initial_target, '/');
+    while (tit.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (temp_len >= max_symlink_path_components) return false;
+        temp_segs[temp_len] = seg;
+        temp_len += 1;
+    }
+    while (temp_len > 0) {
+        temp_len -= 1;
+        pending[pending_len] = temp_segs[temp_len];
+        pending_len += 1;
+    }
+
+    var hops: usize = 0;
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var abs_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const zio = io_mod.getIo();
+
+    while (pending_len > 0) {
+        pending_len -= 1;
+        const seg = pending[pending_len];
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        if (std.ascii.eqlIgnoreCase(seg, ".git")) return false;
+        if (std.mem.eql(u8, seg, "..")) {
+            if (resolved_len == 0) return false;
+            resolved_len -= 1;
+            continue;
+        }
+
+        // Form relative path of candidate `resolved + [seg]`.
+        var rel_len: usize = 0;
+        for (resolved[0..resolved_len]) |comp| {
+            if (rel_len + comp.len + 1 >= path_buf.len) return false;
+            @memcpy(path_buf[rel_len .. rel_len + comp.len], comp);
+            rel_len += comp.len;
+            path_buf[rel_len] = '/';
+            rel_len += 1;
+        }
+        if (rel_len + seg.len >= path_buf.len) return false;
+        @memcpy(path_buf[rel_len .. rel_len + seg.len], seg);
+        rel_len += seg.len;
+        const candidate_rel = path_buf[0..rel_len];
+
+        // Check if `candidate_rel` is a symlink (in patch overlay or host worktree).
+        var expanded_target: ?[]const u8 = null;
+        const patch_hit = lookupPatchSymlink(candidate_rel, patch_symlinks, non_symlinks);
+        switch (patch_hit.state) {
+            .symlink => expanded_target = patch_hit.target,
+            .deleted_or_non_symlink => {},
+            .not_in_patch => {
+                if (worktree_root) |wt_root| {
+                    if (wt_root.len + 1 + rel_len < abs_buf.len) {
+                        @memcpy(abs_buf[0..wt_root.len], wt_root);
+                        abs_buf[wt_root.len] = '/';
+                        @memcpy(abs_buf[wt_root.len + 1 .. wt_root.len + 1 + rel_len], candidate_rel);
+                        const abs_path = abs_buf[0 .. wt_root.len + 1 + rel_len];
+                        if (std.Io.Dir.cwd().statFile(zio, abs_path, .{ .follow_symlinks = false })) |st| {
+                            if (st.kind == .sym_link) {
+                                var link_tmp: [max_symlink_target_bytes]u8 = undefined;
+                                const link_len = std.Io.Dir.cwd().readLink(zio, abs_path, &link_tmp) catch return false;
+                                if (host_target_used + link_len > host_target_storage.len) return false;
+                                @memcpy(host_target_storage[host_target_used .. host_target_used + link_len], link_tmp[0..link_len]);
+                                expanded_target = host_target_storage[host_target_used .. host_target_used + link_len];
+                                host_target_used += link_len;
+                            }
+                        } else |err| switch (err) {
+                            error.FileNotFound, error.NotDir => {},
+                            else => return false,
+                        }
+                    }
+                }
+            },
+        }
+
+        if (expanded_target) |sym_target| {
+            hops += 1;
+            if (hops > max_symlink_hops) return false;
+            if (sym_target.len == 0 or sym_target.len > max_symlink_target_bytes) return false;
+            if (sym_target[0] == '/' or sym_target[0] == '\\') return false;
+            if (std.mem.findScalar(u8, sym_target, 0) != null) return false;
+
+            // Push target's segments onto the pending stack (relative to `resolved`).
+            var sub_segs: [max_symlink_path_components][]const u8 = undefined;
+            var sub_len: usize = 0;
+            var sit = std.mem.splitScalar(u8, sym_target, '/');
+            while (sit.next()) |s| {
+                if (s.len == 0 or std.mem.eql(u8, s, ".")) continue;
+                if (sub_len >= max_symlink_path_components) return false;
+                sub_segs[sub_len] = s;
+                sub_len += 1;
+            }
+            while (sub_len > 0) {
+                sub_len -= 1;
+                if (pending_len >= max_symlink_path_components) return false;
+                pending[pending_len] = sub_segs[sub_len];
+                pending_len += 1;
+            }
+        } else {
+            if (resolved_len >= max_symlink_path_components) return false;
+            resolved[resolved_len] = seg;
+            resolved_len += 1;
+        }
+    }
+    return true;
 }
 
 fn stripGitDiffPrefix(raw: []const u8, prefix: []const u8) []const u8 {
@@ -1057,7 +1265,7 @@ pub fn applyPatchHardened(
     worktree_root: []const u8,
     patch_bytes: []const u8,
 ) Allocator.Error!ApplyPatchResult {
-    if (validatePullPatch(patch_bytes)) |reason| {
+    if (validatePullPatchInWorktree(patch_bytes, worktree_root)) |reason| {
         return .{ .unsafe_patch = reason };
     }
 
@@ -1337,37 +1545,6 @@ test "readMacExcludes refuses symlinked .git/info/exclude and ignores repo core.
     try std.testing.expect(std.mem.find(u8, excludes, "SECRET-DO-NOT-DISCLOSE") == null);
 }
 
-test "stripOriginCredentials strips embedded HTTP/SSH userinfo and preserves clean URLs" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    try std.testing.expectEqualStrings(
-        "https://github.com/example/repo.git",
-        try stripOriginCredentials(arena, "https://user:ghp_secret123@github.com/example/repo.git"),
-    );
-    try std.testing.expectEqualStrings(
-        "https://github.com/example/repo.git",
-        try stripOriginCredentials(arena, "https://ghp_secret123@github.com/example/repo.git"),
-    );
-    try std.testing.expectEqualStrings(
-        "ssh://github.com/example/repo.git",
-        try stripOriginCredentials(arena, "ssh://git:secret@github.com/example/repo.git"),
-    );
-    try std.testing.expectEqualStrings(
-        "git@github.com:example/repo.git",
-        try stripOriginCredentials(arena, "git@github.com:example/repo.git"),
-    );
-    try std.testing.expectEqualStrings(
-        "user@github.com:example/repo.git",
-        try stripOriginCredentials(arena, "user:secret@github.com:example/repo.git"),
-    );
-    try std.testing.expectEqualStrings(
-        "https://github.com/example/repo.git",
-        try stripOriginCredentials(arena, "https://github.com/example/repo.git\n"),
-    );
-}
-
 test "authenticateGitPointer rejects nested objects/pack, loose object, and ref symlinks while allowing real repos (fx/185)" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1455,4 +1632,128 @@ test "authenticateGitPointer rejects nested objects/pack, loose object, and ref 
 
     // 5. Restored clean repo passes again.
     try std.testing.expectEqual(@as(?[]const u8, null), try authenticateGitPointer(arena, work, work_git, work_git));
+}
+
+test "stripOriginCredentials strips embedded HTTP/SSH userinfo and preserves clean URLs (fx/195)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expectEqualStrings(
+        "https://github.com/example/repo.git",
+        try stripOriginCredentials(arena, "https://user:ghp_secret123@github.com/example/repo.git"),
+    );
+    try std.testing.expectEqualStrings(
+        "https://github.com/example/repo.git",
+        try stripOriginCredentials(arena, "https://ghp_secret123@github.com/example/repo.git"),
+    );
+    try std.testing.expectEqualStrings(
+        "ssh://github.com/example/repo.git",
+        try stripOriginCredentials(arena, "ssh://git:secret@github.com/example/repo.git"),
+    );
+    try std.testing.expectEqualStrings(
+        "git@github.com:example/repo.git",
+        try stripOriginCredentials(arena, "git@github.com:example/repo.git"),
+    );
+    try std.testing.expectEqualStrings(
+        "user@github.com:example/repo.git",
+        try stripOriginCredentials(arena, "user:secret@github.com:example/repo.git"),
+    );
+    try std.testing.expectEqualStrings(
+        "https://github.com/example/repo.git",
+        try stripOriginCredentials(arena, "https://github.com/example/repo.git\n"),
+    );
+}
+
+test "validatePullPatch rejects composed symlink chains escaping the worktree (fx/197)" {
+    // a -> . and b -> a/.. compose to escape the worktree root even though each passes lexical depth alone.
+    const composed_escape =
+        \\diff --git a/a b/a
+        \\new file mode 120000
+        \\--- /dev/null
+        \\+++ b/a
+        \\@@ -0,0 +1 @@
+        \\+.
+        \\diff --git a/b b/b
+        \\new file mode 120000
+        \\--- /dev/null
+        \\+++ b/b
+        \\@@ -0,0 +1 @@
+        \\+a/..
+        \\
+    ;
+    try std.testing.expect(validatePullPatch(composed_escape) != null);
+
+    // Reverse order (b declared before a) must also be rejected.
+    const composed_reverse =
+        \\diff --git a/b b/b
+        \\new file mode 120000
+        \\--- /dev/null
+        \\+++ b/b
+        \\@@ -0,0 +1 @@
+        \\+a/..
+        \\diff --git a/a b/a
+        \\new file mode 120000
+        \\--- /dev/null
+        \\+++ b/a
+        \\@@ -0,0 +1 @@
+        \\+.
+        \\
+    ;
+    try std.testing.expect(validatePullPatch(composed_reverse) != null);
+
+    // Symlink loop must be rejected.
+    const loop_patch =
+        \\diff --git a/a b/a
+        \\new file mode 120000
+        \\--- /dev/null
+        \\+++ b/a
+        \\@@ -0,0 +1 @@
+        \\+b
+        \\diff --git a/b b/b
+        \\new file mode 120000
+        \\--- /dev/null
+        \\+++ b/b
+        \\@@ -0,0 +1 @@
+        \\+a
+        \\
+    ;
+    try std.testing.expect(validatePullPatch(loop_patch) != null);
+
+    // Existing host symlink `dotlink -> .` composed with patch symlink `esc -> dotlink/..` must be rejected.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const zio = io_mod.getIo();
+    try tmp.dir.symLink(zio, ".", "dotlink", .{ .is_directory = true });
+    const wt_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(wt_root);
+
+    const host_composed =
+        \\diff --git a/esc b/esc
+        \\new file mode 120000
+        \\--- /dev/null
+        \\+++ b/esc
+        \\@@ -0,0 +1 @@
+        \\+dotlink/..
+        \\
+    ;
+    try std.testing.expect(validatePullPatchInWorktree(host_composed, wt_root) != null);
+
+    // Safe composed symlink staying inside the worktree still passes.
+    const safe_chain =
+        \\diff --git a/sub/a b/sub/a
+        \\new file mode 120000
+        \\--- /dev/null
+        \\+++ b/sub/a
+        \\@@ -0,0 +1 @@
+        \\+../dir
+        \\diff --git a/sub/b b/sub/b
+        \\new file mode 120000
+        \\--- /dev/null
+        \\+++ b/sub/b
+        \\@@ -0,0 +1 @@
+        \\+a/file.txt
+        \\
+    ;
+    try std.testing.expectEqual(@as(?[]const u8, null), validatePullPatchInWorktree(safe_chain, wt_root));
 }

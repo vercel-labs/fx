@@ -163,6 +163,9 @@ provider_exec() {
   shift 2
 
   # TODO: Replace with your CLI's exec command.
+  # Export forwarded values into the child environment (skipping host-unsafe
+  # loader/PATH names) and pass only `--env NAME` on argv so secret values never
+  # appear in host process listings (`ps`).
   set -- -- "$@"
   i="${FX_EXEC_ENV_COUNT:-0}"
   k=""
@@ -171,7 +174,13 @@ provider_exec() {
     i=$((i - 1))
     eval "k=\$FX_EXEC_ENV_KEY_$i"
     eval "v=\$FX_EXEC_ENV_VAL_$i"
-    set -- --env "$k=$v" "$@"
+    case "$k" in
+      PATH|IFS|ENV|BASH_ENV|NODE_OPTIONS|NODE_PATH|LD_*|DYLD_*)
+        continue
+        ;;
+    esac
+    export "$k=$v"
+    set -- --env "$k" "$@"
   done
   if [ -n "$workdir" ]; then
     set -- --cwd "$workdir" "$@"
@@ -443,31 +452,13 @@ send_error() {
   write_frame "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${code},\"message\":${qmsg}}}"
 }
 
-emit_output_line() {
+emit_output_file() {
   id="$1"
   stream="$2"
-  chunk="$3"
-  nl_esc="$4"
-  # Fast path: short safe ASCII line emits with zero forks and atomic PIPE_BUF write.
-  if [ "${#chunk}" -le 1500 ]; then
-    case "$chunk" in
-      "")
-        if [ -n "$nl_esc" ]; then
-          printf '{"jsonrpc":"2.0","method":"exec/output","params":{"id":%s,"stream":"%s","data":"%s"}}\n' "$id" "$stream" "$nl_esc"
-        fi
-        return
-        ;;
-      *[!A-Za-z0-9_./:@+=,\ -]*)
-        ;;
-      *)
-        printf '{"jsonrpc":"2.0","method":"exec/output","params":{"id":%s,"stream":"%s","data":"%s%s"}}\n' "$id" "$stream" "$chunk" "$nl_esc"
-        return
-        ;;
-    esac
-  fi
-  # Slow / large-line path: read chunk from stdin in awk (avoids Linux 128 KiB MAX_ARG_STRLEN)
-  # and emit <= 3500-byte JSON frames (< 4096 B PIPE_BUF so each frame is atomic on POSIX pipes).
-  printf '%s' "$chunk" | LC_ALL=C awk '
+  chunk_file="$3"
+  # Fallback when base64 is unavailable: reads a bounded <= 2048 B chunk file
+  # directly in awk and emits <= 3500 B atomic JSON frames.
+  LC_ALL=C awk '
   function escape_chunk(str,    out, m, c, code) {
     out = ""
     while (length(str) > 0) {
@@ -493,9 +484,8 @@ emit_output_line() {
   BEGIN {
     id = ARGV[1]
     stream = ARGV[2]
-    nl_esc = ARGV[3]
-    ctrl = ARGV[4]
-    ARGV[1] = ""; ARGV[2] = ""; ARGV[3] = ""; ARGV[4] = ""
+    ctrl = ARGV[3]
+    ARGV[1] = ""; ARGV[2] = ""; ARGV[3] = ""
     ARGC = 1
     buf = ""
     first = 1
@@ -506,32 +496,36 @@ emit_output_line() {
     first = 0
   }
   END {
-    # 512 raw bytes * 6 worst-case (\u00XX) = 3072 B + ~100 B envelope < 4096 B PIPE_BUF.
     step = 512
     n = length(buf)
-    if (n == 0) {
-      if (nl_esc != "") {
-        printf "{\"jsonrpc\":\"2.0\",\"method\":\"exec/output\",\"params\":{\"id\":%s,\"stream\":\"%s\",\"data\":\"%s\"}}\n", id, stream, nl_esc
-      }
-      exit 0
-    }
     for (p = 1; p <= n; p += step) {
       part = substr(buf, p, step)
-      tail = (p + step > n) ? nl_esc : ""
-      printf "{\"jsonrpc\":\"2.0\",\"method\":\"exec/output\",\"params\":{\"id\":%s,\"stream\":\"%s\",\"data\":\"%s%s\"}}\n", id, stream, escape_chunk(part), tail
+      printf "{\"jsonrpc\":\"2.0\",\"method\":\"exec/output\",\"params\":{\"id\":%s,\"stream\":\"%s\",\"data\":\"%s\"}}\n", id, stream, escape_chunk(part)
     }
-  }' "$id" "$stream" "$nl_esc" "$CTRL_BYTES"
+  }' "$id" "$stream" "$CTRL_BYTES" < "$chunk_file"
 }
 
 stream_pipe() {
   id="$1"
   stream="$2"
-  while IFS= read -r chunk; do
-    emit_output_line "$id" "$stream" "$chunk" '\n'
+  # Read fixed <= 2048 B chunks from the pipe so unterminated / binary output
+  # streams live in O(1) host memory (never accumulating an unbounded line).
+  chunk_file="$TMP_ROOT/chunk.${id}.${stream}.$$"
+  while :; do
+    dd bs=2048 count=1 > "$chunk_file" 2>/dev/null || break
+    if [ ! -s "$chunk_file" ]; then
+      break
+    fi
+    if command -v base64 >/dev/null 2>&1; then
+      b64=$(base64 < "$chunk_file" | tr -d '\r\n')
+      if [ -n "$b64" ]; then
+        write_frame "{\"jsonrpc\":\"2.0\",\"method\":\"exec/output\",\"params\":{\"id\":${id},\"stream\":\"${stream}\",\"encoding\":\"base64\",\"data\":\"${b64}\"}}"
+      fi
+    else
+      emit_output_file "$id" "$stream" "$chunk_file"
+    fi
   done
-  if [ -n "$chunk" ]; then
-    emit_output_line "$id" "$stream" "$chunk" ''
-  fi
+  rm -f -- "$chunk_file"
 }
 
 # Strict POSIX awk recursive-descent JSON-RPC 2.0 request parser.
