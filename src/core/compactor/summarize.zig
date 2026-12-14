@@ -819,7 +819,7 @@ fn copyTurn(alloc: Allocator, turn: checkpoint.Turn) Allocator.Error!checkpoint.
 
 fn copyTools(alloc: Allocator, tools: []const checkpoint.Tool) Allocator.Error![]const checkpoint.Tool {
     const copies = try alloc.alloc(checkpoint.Tool, tools.len);
-    // check_alloc_literals: `alloc` is `copyCompacted`'s `out` arena, this function's only caller.
+    // check_alloc_literals: `alloc` is the result's `out` arena, which both callers, `copyCompacted` and `copyTurn`, pass.
     for (copies, tools) |*slot, tool| slot.* = .{ .number = tool.number, .line = try alloc.dupe(u8, tool.line), .why = try alloc.dupe(u8, tool.why) };
     return copies;
 }
