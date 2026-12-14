@@ -1432,7 +1432,12 @@ pub fn sanitizeDiffForDisplay(arena: Allocator, raw: []const u8) Allocator.Error
         } else {
             const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 0;
             if (seq_len >= 2 and i + seq_len <= raw.len) {
-                const cp = std.unicode.utf8Decode(raw[i .. i + seq_len]) catch 0;
+                const cp: u21 = switch (seq_len) {
+                    2 => std.unicode.utf8Decode2(raw[i..][0..2].*) catch 0,
+                    3 => std.unicode.utf8Decode3(raw[i..][0..3].*) catch 0,
+                    4 => std.unicode.utf8Decode4(raw[i..][0..4].*) catch 0,
+                    else => 0,
+                };
                 const is_c1 = cp >= 0x80 and cp <= 0x9f;
                 const is_bidi = (cp >= 0x202a and cp <= 0x202e) or (cp >= 0x2066 and cp <= 0x2069);
                 if (cp >= 0x80 and !is_c1 and !is_bidi) {
