@@ -82,6 +82,7 @@ const mode_registry = @import("../core/modes/mode_registry.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const display_width = @import("../core/shared/display_width.zig");
 const link_rows = @import("../core/shared/link_rows.zig");
+const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const command_output_text = @import("command_output_text.zig");
 const CommandOutputText = command_output_text.CommandOutputText;
@@ -2378,7 +2379,7 @@ fn handleManualCompact(
             compact_usage.reasoning_tokens != null)
         {
             usage_total.add(compact_usage);
-            SessionCallbacks.replyUsage(@ptrCast(&ctx), compact_usage) catch |err| {
+            SessionCallbacks.replyUsage(@ptrCast(&ctx), .{ .usage = compact_usage }) catch |err| {
                 debug_trace.logf("session", "event=manual_compact_usage_record_failed surface=acp err={s}", .{@errorName(err)});
             };
         }
@@ -6003,11 +6004,12 @@ fn pushEvent(raw_ctx: *anyopaque, event: worker_runtime.WorkerEvent) !void {
         .clear_route_recovery_status => try ctx.clearModelRecoveryStatus(),
         // A libfx steer cuts a streaming reply short, as in the fx CLI, but
         // waits once the model streams a tool call's arguments.
-        .turn_phase_update => |update| if (ctx.state.cfg.minimalKernel()) {
-            server.noteSteeringPhase(ctx.state, update.step_id, switch (update.phase) {
-                .working, .thinking, .generating => .reply,
-                .running, .waiting_for_subagent => .tools,
-            });
+        .turn_phase_update => |update| if (ctx.state.cfg.minimalKernel()) switch (update.phase) {
+            // Working comes before the model does anything, or once no tool
+            // call of the step runs here, whatever the step.
+            .working => server.noteSteeringToolsPhaseEnded(ctx.state, update.step_id),
+            .thinking, .generating => server.noteSteeringPhase(ctx.state, update.step_id, .reply),
+            .running, .waiting_for_subagent => server.noteSteeringPhase(ctx.state, update.step_id, .tools),
         },
         else => {},
     }
@@ -6301,17 +6303,14 @@ fn pushCommandOutputComplete(raw_ctx: *anyopaque, lifecycle_id: ?types.ToolLifec
 
 fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u8, credential_source: ?types.CredentialSource) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    var buf: [1024]u8 = undefined;
+    // The CLI, the TUI, and subagents format the error the same way, which
+    // masks every key the provider quotes (R1.4, R4.8).
     const auth_failure = auth_runtime.FailureSnapshot.fromHttp(status, credential_source);
-    const owned_message = if (auth_failure) |failure|
+    const msg = if (auth_failure) |failure|
         try failure.renderText(ctx.alloc)
     else
-        null;
-    defer if (owned_message) |message| ctx.alloc.free(message);
-    const msg = owned_message orelse if (detail.len > 0)
-        std.mem.print(&buf, "HTTP {d}: {s}", .{ @backingInt(status), detail }) catch "HTTP error"
-    else
-        std.mem.print(&buf, "HTTP {d}", .{@backingInt(status)}) catch "HTTP error";
+        try gateway_error_format.formatHttpErrorMessage(ctx.alloc, status, detail);
+    defer ctx.alloc.free(msg);
     // The failure that ends the turn stays an agent message even for a
     // client that shows notices: a failed turn returns only its stop reason,
     // and ACP v1 says an agent must not rely on a notice to report a fatal
@@ -7014,6 +7013,34 @@ test "a libfx steer cuts short a step that is Working, Thinking, or Generating, 
         session.steering.open(alloc);
         try session.steering.enqueue(alloc, "use tabs");
         var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = case[0] } });
+        try std.testing.expectEqual(case[1], session.cancel_flag.load(.seq_cst));
+    }
+}
+
+// From #6039's deep review (FXC-4659): a step whose failed attempt streamed a tool call stayed in the tools phase
+// through its resend, as the resend's Working came under the same step.
+test "a libfx steer waits for a step's tool call and cuts the step short once Working ends that phase in the same step" {
+    const cases = [_]struct { types.TurnPhase, bool }{
+        .{ .working, true },
+        .{ .thinking, false },
+        .{ .generating, false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed phase: {s}\n", .{@tagName(case[0])});
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const alloc = arena_state.allocator();
+        var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+        defer state.deinit();
+        state.writer = jsonrpc.Writer.initCallback(null, discardFrameForTest);
+        state.cfg.minimal_kernel = true;
+        const session = &state.active_session.?;
+        session.steering.open(alloc);
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = .running } });
+        try session.steering.enqueue(alloc, "use tabs");
+        try std.testing.expect(!session.steering.claimInterrupt(&session.cancel_flag));
         try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = case[0] } });
         try std.testing.expectEqual(case[1], session.cancel_flag.load(.seq_cst));
     }
@@ -8469,6 +8496,28 @@ test "fx's failure text starts a line of its own after open agent text" {
     }
 }
 
+test "an HTTP error that ends an ACP turn masks the keys it quotes, as the CLI and the TUI do" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: AgentTextCapture = .{};
+    defer capture.text.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, AgentTextCapture.write);
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+
+    const detail =
+        \\{"error":{"message":"Rejected vck_AcpWhole1234567890ab, cut AIzaSyAcpCut1..., and xai-AcpCut1234…","type":"invalid_request_error"}}
+    ;
+    try pushHttpError(@ptrCast(&ctx), .forbidden, detail, null);
+
+    const shared = try gateway_error_format.formatHttpErrorMessage(alloc, .forbidden, detail);
+    defer alloc.free(shared);
+    try std.testing.expectEqualStrings(shared, capture.text.items);
+    for ([_][]const u8{ "vck_AcpWhole", "AIzaSyAcpCut", "xai-AcpCut" }) |fragment| {
+        try std.testing.expect(std.mem.find(u8, capture.text.items, fragment) == null);
+    }
+}
+
 test "fx's own text after open agent text adds no second break, sends nothing when empty, and keeps a notice's paragraph" {
     const alloc = std.testing.allocator;
     var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
@@ -8802,6 +8851,47 @@ test "ACP auth failure emits a valid detail-free JSON-RPC notification" {
     try std.testing.expect(std.mem.find(u8, captured, "access-token-secret") == null);
     try std.testing.expect(std.mem.find(u8, captured, "provider rejected") == null);
     try std.testing.expect(std.mem.find(u8, captured, "\x1b") == null);
+}
+
+test "ACP HTTP error shows every known token shape its detail quotes masked" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-http-error.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.writer = .{ .stdout = capture };
+    var ctx = AcpContext{
+        .alloc = alloc,
+        .state = &state,
+        .session_id = "session_1",
+    };
+    const tokens = [_][]const u8{
+        "sk-fxsentinel0d7acp0001",
+        "ghp_" ++ text_utils.repeat("Fk0", 12),
+        "vck_fxsentinel0d7acphttp000003",
+        "ya29.a0fxsentinel0d7acp0004googleaccess",
+    };
+    const detail = "rejected " ++ tokens[0] ++ " " ++ tokens[1] ++ " " ++ tokens[2] ++ " " ++ tokens[3];
+
+    const deps = agentRuntimeDeps(&ctx);
+    try deps.push_http_error(deps.ctx, .forbidden, detail, null);
+    try capture.sync(io_mod.getIo());
+
+    var captured_file = try tmp.dir.openFile(io_mod.getIo(), "acp-http-error.jsonl", .{});
+    defer captured_file.close(io_mod.getIo());
+    const captured = try io_mod.readFileToEnd(alloc, &captured_file, 16 * 1024);
+    defer alloc.free(captured);
+    for (tokens) |token| try std.testing.expect(std.mem.find(u8, captured, token) == null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, captured, .{});
+    defer parsed.deinit();
+    const content = parsed.value.object.get("params").?.object.get("update").?.object.get("content").?.object;
+    try std.testing.expectEqualStrings(
+        "HTTP 403: rejected [redacted] [redacted] [redacted] [redacted]",
+        content.get("text").?.string,
+    );
 }
 
 test "ACP tool updates preserve typed permission failures without truncation" {

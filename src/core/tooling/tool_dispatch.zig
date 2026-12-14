@@ -1854,6 +1854,34 @@ test "the denied web_search trace masks a key the query cut short" {
     try std.testing.expect(std.mem.find(u8, trace, "opaque") == null);
 }
 
+test "the denied web_search trace masks a whole Google API key that more token bytes follow" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "web-search-denied-trace.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "permission");
+
+    // A real key is `AIza` and 35 bytes; a key that runs into more token
+    // bytes is still a key (vercel-labs/fx/236).
+    const call: message.ToolCall = .{ .id = "c1", .name = "web_search", .arguments_json = "{\"query\":\"why AIzaSyD-fake0fake1fake2fake3fake4fake56Suffix7Tail rejected\"}" };
+    traceDeniedWebSearch(.{}, call, .user_denied);
+    debug_trace.shutdown();
+
+    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
+    defer file.close(std.testing.io);
+    const trace = try io_mod.readFileToEnd(alloc, &file, 8192);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=web_search_denied") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "fake0fake1") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "query=why [redacted] rejected") != null);
+}
+
 test "the denied web_search trace parses the query on the leak-checked scratch allocator" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

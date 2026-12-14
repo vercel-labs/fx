@@ -564,6 +564,7 @@ const Entry = struct {
         const identity = try input.identity.dupe(owned);
         const extra_environment = try owned.alloc(command_runner.EnvironmentVariable, input.extra_environment.len);
         for (input.extra_environment, extra_environment) |source, *target| {
+            // check_alloc_literals: `owned` is `arena.allocator()`, a `std.heap.ArenaAllocator` made above.
             target.* = .{ .name = try owned.dupe(u8, source.name), .value = try owned.dupe(u8, source.value) };
         }
         const after_startup = try owned.dupe(u8, input.after_startup);
