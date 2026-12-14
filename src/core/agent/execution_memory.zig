@@ -8,6 +8,7 @@ const url_reader = @import("../shared/url_reader.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const types = @import("../shared/types.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
+const toolbox = @import("../tooling/toolbox.zig");
 
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
@@ -698,19 +699,67 @@ pub fn redactToolArgumentsJson(
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    writeRedactedJsonValue(alloc, &out.writer, parsed.value, policy, false) catch |err| switch (err) {
+    const written = if (isToolboxFetchRun(tool_name, parsed.value))
+        writeToolboxFetchRun(alloc, &out.writer, parsed.value.object)
+    else
+        writeRedactedJsonValue(alloc, &out.writer, parsed.value, policy, false);
+    written catch |err| switch (err) {
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
     };
     return out.toOwnedSlice();
 }
+
+const unread_fetch_arguments = "\"" ++ url_reader.unreadable_text ++ "\"";
 
 /// Arguments that are not a JSON value fx writes, or for web_fetch not an
 /// object. No reader can tell a web_fetch call's URL in them, so none of
 /// them shows: they show as one JSON string, as `url_reader` shows a URL it
 /// cannot read. Other text is masked as text.
 fn maskUnreadArguments(alloc: Allocator, policy: ArgumentRedactionPolicy, arguments_json: []const u8) Allocator.Error![]u8 {
-    if (policy.web_fetch) return alloc.dupe(u8, "\"" ++ url_reader.unreadable_text ++ "\"");
+    if (policy.web_fetch) return alloc.dupe(u8, unread_fetch_arguments);
     return maskTextForDisplay(alloc, arguments_json);
+}
+
+/// Whether a toolbox call names web_fetch as its run. What shows does not
+/// depend on whether toolbox runs the call (`toolbox.carriedCall`): a run it
+/// refuses, such as one with a field toolbox does not take, still holds the
+/// URL the model wrote.
+fn isToolboxFetchRun(tool_name: []const u8, value: std.json.Value) bool {
+    if (!toolbox.isCall(tool_name) or value != .object) return false;
+    const run = value.object.get("run") orelse return false;
+    return run == .string and std.mem.eql(u8, std.mem.trim(u8, run.string, " \t\r\n"), "web_fetch");
+}
+
+/// A toolbox run of web_fetch, with its `arguments` shown as a direct
+/// fetch's are. Arguments written as JSON text stay text.
+fn writeToolboxFetchRun(alloc: Allocator, writer: *std.Io.Writer, run: std.json.ObjectMap) !void {
+    try writer.writeByte('{');
+    var iter = run.iterator();
+    var first = true;
+    while (iter.next()) |entry| {
+        if (!first) try writer.writeByte(',');
+        first = false;
+        const key = entry.key_ptr.*;
+        const value = entry.value_ptr.*;
+        try text_utils.writeJsonCompact(key, writer);
+        try writer.writeByte(':');
+        if (!std.mem.eql(u8, key, "arguments")) {
+            try writeRedactedJsonValue(alloc, writer, value, .{}, shouldRedactArgumentValue(key, value));
+            continue;
+        }
+        switch (value) {
+            .object => try writeRedactedJsonValue(alloc, writer, value, .{ .web_fetch = true }, false),
+            .string => |text| {
+                const shown = try redactToolArgumentsJson(alloc, "web_fetch", text);
+                defer alloc.free(shown);
+                if (std.mem.eql(u8, shown, unread_fetch_arguments)) {
+                    try text_utils.writeJsonCompact(url_reader.unreadable_text, writer);
+                } else try text_utils.writeJsonCompact(shown, writer);
+            },
+            else => try text_utils.writeJsonCompact(url_reader.unreadable_text, writer),
+        }
+    }
+    try writer.writeByte('}');
 }
 
 fn writeRedactedJsonValue(
@@ -756,7 +805,7 @@ fn writeRedactedJsonValue(
                         writer,
                         entry.value_ptr.*,
                         policy,
-                        shouldRedactArgumentValue(entry.key_ptr.*),
+                        shouldRedactArgumentValue(entry.key_ptr.*, entry.value_ptr.*),
                     );
                 }
             }
@@ -785,9 +834,20 @@ fn writeMaskedJsonString(
     try text_utils.writeJsonCompact(masked, writer);
 }
 
-fn shouldRedactArgumentValue(key: []const u8) bool {
+/// Whether an argument's value hides by its key: a credential name fx lists,
+/// such as `authorization` or `cookie`, or a key that fx's one key rule names
+/// with any separator (`text_utils.hasSecretKeyPart`, R1.8), such as
+/// `api_token` or `AWS_SECRET_ACCESS_KEY`. Under the key rule a flag or null
+/// holds no secret and the number of a count (`text_utils.isCountKey`)
+/// stays, as `fx ask --json` shows them.
+fn shouldRedactArgumentValue(key: []const u8, value: std.json.Value) bool {
     if (isCredentialArgumentKey(key)) return true;
-    return false;
+    if (!text_utils.hasSecretKeyPart(key)) return false;
+    return switch (value) {
+        .bool, .null => false,
+        .integer, .float, .number_string => !text_utils.isCountKey(key),
+        .string, .array, .object => true,
+    };
 }
 
 fn isCredentialArgumentKey(key: []const u8) bool {
@@ -1036,6 +1096,18 @@ test "display masking preserves benign secret-like words" {
     try std.testing.expectEqualStrings(input, masked);
 }
 
+test "redactToolArgumentsJson hides values under every key that fx's key rule names, but flags and counts" {
+    const alloc = std.testing.allocator;
+    const shown = try redactToolArgumentsJson(alloc, "shell",
+        \\{"api_token":"opaque-1","x-api-key":"opaque-2","AWS_SECRET_ACCESS_KEY":"opaque-3","github_token":["opaque-4"],"database_url":"postgres://u:p@h/o5","max_tokens":5,"has_token":true,"tokens_used":null,"command":"ls"}
+    );
+    defer alloc.free(shown);
+    try std.testing.expect(std.mem.find(u8, shown, "opaque") == null);
+    try std.testing.expectEqualStrings(
+        \\{"api_token":"[REDACTED]","x-api-key":"[REDACTED]","AWS_SECRET_ACCESS_KEY":"[REDACTED]","github_token":"[REDACTED]","database_url":"[REDACTED]","max_tokens":5,"has_token":true,"tokens_used":null,"command":"ls"}
+    , shown);
+}
+
 test "redactToolArgumentsJson hides a web_fetch user name before a later ://" {
     const alloc = std.testing.allocator;
     const redacted = try redactToolArgumentsJson(
@@ -1082,6 +1154,37 @@ test "redactToolArgumentsJson shows a web_fetch URL exactly as url_reader.writeD
         try std.testing.expectEqualStrings(shown, parsed.value.object.get("url").?.string);
         try std.testing.expect(std.mem.find(u8, redacted, "tok_test_123") == null);
     }
+}
+
+test "redactToolArgumentsJson shows a toolbox run of web_fetch as a direct fetch, even a run toolbox refuses" {
+    const alloc = std.testing.allocator;
+    const url = "http://alice:hunter2@example.com/a";
+    const shown_url = try url_reader.displayAlloc(alloc, url);
+    defer alloc.free(shown_url);
+    const Case = struct { raw: []const u8, shown: []const u8 };
+    const object_shown = try alloc.print("{{\"run\":\"web_fetch\",\"arguments\":{{\"url\":{f}}},\"note\":1}}", .{std.json.fmt(shown_url, .{})});
+    defer alloc.free(object_shown);
+    const text_arguments = try alloc.print("{{\"url\":{f}}}", .{std.json.fmt(shown_url, .{})});
+    defer alloc.free(text_arguments);
+    const text_shown = try alloc.print("{{\"run\":\" web_fetch \",\"arguments\":{f}}}", .{std.json.fmt(text_arguments, .{})});
+    defer alloc.free(text_shown);
+    const cases = [_]Case{
+        // `note` is a field toolbox refuses, so the run is not carried.
+        .{ .raw = "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"" ++ url ++ "\"},\"note\":1}", .shown = object_shown },
+        .{ .raw = "{\"run\":\" web_fetch \",\"arguments\":\"{\\\"url\\\":\\\"" ++ url ++ "\\\"}\"}", .shown = text_shown },
+        .{ .raw = "{\"run\":\"web_fetch\",\"arguments\":[\"" ++ url ++ "\"]}", .shown = "{\"run\":\"web_fetch\",\"arguments\":\"[redacted URL]\"}" },
+        .{ .raw = "{\"run\":\"web_fetch\",\"arguments\":\"" ++ url ++ "\"}", .shown = "{\"run\":\"web_fetch\",\"arguments\":\"[redacted URL]\"}" },
+    };
+    for (cases) |case| {
+        const redacted = try redactToolArgumentsJson(alloc, "toolbox", case.raw);
+        defer alloc.free(redacted);
+        errdefer std.debug.print("arguments: {s}\nshown: {s}\n", .{ case.raw, redacted });
+        try std.testing.expectEqualStrings(case.shown, redacted);
+    }
+    // A run of another tool keeps the generic mask.
+    const other = try redactToolArgumentsJson(alloc, "toolbox", "{\"run\":\"read_file\",\"arguments\":{\"url\":[1]}}");
+    defer alloc.free(other);
+    try std.testing.expectEqualStrings("{\"run\":\"read_file\",\"arguments\":{\"url\":[1]}}", other);
 }
 
 test "redactToolArgumentsJson shows none of a web_fetch call's arguments that do not parse, since no reader can read its URL from them" {
@@ -1273,7 +1376,8 @@ fn fuzzRedactToolArguments(_: void, smith: *std.testing.Smith) !void {
     var storage: [256 * 1024]u8 = undefined;
     var fba: std.heap.FixedBufferAllocator = .init(&storage);
     const alloc = fba.allocator();
-    const tool_name = if (input.len > 0 and input[0] & 1 == 1) "web_fetch" else "shell";
+    const first: u8 = if (input.len > 0) input[0] else 0;
+    const tool_name = if (first & 1 == 1) "web_fetch" else if (first & 2 == 2) "toolbox" else "shell";
     const redacted = redactToolArgumentsJson(alloc, tool_name, input) catch return;
     if (json_depth.exceedsDepth(input, json_depth.stringify_max_depth)) return;
     if (!(std.json.validate(alloc, input) catch return)) return;
@@ -1287,6 +1391,7 @@ test "redactToolArgumentsJson keeps fuzzed arguments valid JSON" {
             "{\"command\":\"send 925 \\\"(for example API_KEY=\\\\\\\"...\\\\\\\") now\\\" | tail -1;\"}",
             "{\"url\":\"https://user:pass@example.com/?token=abc\",\"token\":\"ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}",
             "[[[[\"password=hunter2\"]]]]",
+            "\n{\"run\":\"web_fetch\",\"arguments\":\"{\\\"url\\\":\\\"http://user:pass@example.com/\\\"}\",\"note\":1}",
         }) ++ @import("fuzz_corpus").tool_arguments_redaction.*),
     });
 }

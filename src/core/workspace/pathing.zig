@@ -387,6 +387,19 @@ fn classifyExternalPathInput(cleaned: []const u8) error{InvalidPath}!ExternalPat
     return .{ .workspace_relative = cleaned };
 }
 
+/// The absolute path a file tool's `input_path` names before any symlink in it is followed: the workspace or home
+/// folder joined with it, `.` and `..` folded away, as `resolveFileMutationTargetBounded` starts from. The result is
+/// in `scratch`. The control-file check reads it so the place the agent named counts, whatever the links resolve to.
+pub fn fileTargetWrittenPath(
+    workspace_root: []const u8,
+    input_path: []const u8,
+    scratch: []u8,
+) FileTargetResolveError![]const u8 {
+    const cleaned = std.mem.trim(u8, input_path, path_entry_whitespace);
+    if (cleaned.len == 0) return error.InvalidPath;
+    return (try resolveBoundedFileTargetInput(workspace_root, cleaned, scratch)).absolute;
+}
+
 fn resolveBoundedFileTargetInput(
     workspace_root: []const u8,
     cleaned: []const u8,

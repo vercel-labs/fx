@@ -8,6 +8,7 @@ const command_output_runtime = @import("command_output_runtime.zig");
 const source_preparation = @import("source_preparation.zig");
 const transcript_runtime = @import("runtime.zig");
 const transcript_store = @import("store.zig");
+const replaceable_line = @import("replaceable_line.zig");
 const question_resolution = @import("../render_engine/question_resolution.zig");
 
 const Allocator = std.mem.Allocator;
@@ -69,8 +70,7 @@ pub const ResumeProjection = struct {
         const entry_id = entry.id();
         try transcript_store.appendBuiltEntry(&self.runtime, self.alloc, entry);
         self.runtime.notebook.next_entry_id +%= 1;
-        self.runtime.notebook.replaceable_last_line = false;
-        self.runtime.notebook.replaceable_start = 0;
+        replaceable_line.end(&self.runtime.notebook);
         return entry_id;
     }
 
@@ -434,8 +434,8 @@ pub const ResumeProjection = struct {
 
         if (!retention_changed) {
             self.runtime.notebook.transcript.clearRetainingCapacity();
-            self.runtime.notebook.replaceable_last_line = false;
-            self.runtime.notebook.replaceable_start = 0;
+            // The clear removed the line, so the line ends with it.
+            replaceable_line.end(&self.runtime.notebook);
             _ = try transcript_store.appendCappedWithinCapacity(
                 &self.runtime.notebook.transcript,
                 self.alloc,

@@ -582,32 +582,47 @@ test "reviews recorded from many threads stay bounded, whole, and counted" {
             }
         }
     };
+    // Each snapshot has one slot past its ring, so a ring that held more than
+    // its capacity shows it.
     const Reader = struct {
         fn run(done: *std.atomic.Value(bool), errors: *std.atomic.Value(u32), out: []Review) void {
             while (!done.load(.acquire)) {
                 const n = snapshotRecent(out);
                 if (n > recent_capacity) _ = errors.fetchAdd(1, .monotonic);
-                for (out[0..n]) |*review| {
+                for (out[0..@min(n, recent_capacity)]) |*review| {
                     if (!reviewIsWhole(review)) _ = errors.fetchAdd(1, .monotonic);
                 }
-                const h = snapshotHeld(out[0..held_capacity]);
-                for (out[0..h]) |*review| {
+                const h = snapshotHeld(out[0 .. held_capacity + 1]);
+                if (h > held_capacity) _ = errors.fetchAdd(1, .monotonic);
+                for (out[0..@min(h, held_capacity)]) |*review| {
                     if (!reviewIsWhole(review) or review.outcome == .clear) _ = errors.fetchAdd(1, .monotonic);
                 }
             }
         }
     };
 
-    const out = try testing.allocator.alloc(Review, recent_capacity);
+    const out = try testing.allocator.alloc(Review, @max(recent_capacity, held_capacity) + 1);
     defer testing.allocator.free(out);
     var done = std.atomic.Value(bool).init(false);
     var errors = std.atomic.Value(u32).init(0);
-    const reader = try std.Thread.spawn(.{}, Reader.run, .{ &done, &errors, out });
     var threads: [thread_count]std.Thread = undefined;
-    for (&threads, 0..) |*thread, index| thread.* = try std.Thread.spawn(.{}, Worker.run, .{index});
-    for (threads) |thread| thread.join();
-    done.store(true, .release);
-    reader.join();
+    // Every thread joins once when this block ends, a failed spawn included,
+    // so none outlives the values it points at. The reader's defer runs after
+    // the workers' because it is registered first, and it sets `done` before
+    // it joins.
+    {
+        const reader = try std.Thread.spawn(.{}, Reader.run, .{ &done, &errors, out });
+        defer {
+            done.store(true, .release);
+            reader.join();
+        }
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&threads, 0..) |*thread, index| {
+            thread.* = try std.Thread.spawn(.{}, Worker.run, .{index});
+            started += 1;
+        }
+    }
 
     try testing.expectEqual(@as(u32, 0), errors.load(.monotonic));
     const total = totals();

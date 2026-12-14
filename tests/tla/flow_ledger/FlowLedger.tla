@@ -194,6 +194,15 @@
 \*                          nothing.
 \*   "mutant_launch_silent" waits as the design does, but guesses without
 \*                          the trace.
+\* The theme probe's query goes out after the cursor query and ends with a
+\* device attributes fence. Terminals answer in order, so once the fence
+\* comes (`fenced`) an answer that has not come never will, and the design
+\* stops waiting (`WaitEndsAtFence`):
+\*   "launch_before_fence"  the code before it: the fence does not end the
+\*                          wait, which runs on to cursor_reply_deadline_ms.
+\*   "mutant_fence_drops_answer" checks for the fence before it reads the
+\*                          answer that came in the same read, so it guesses
+\*                          though the terminal answered.
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS H, S, P, K, MaxLive, MaxVer, MaxGen, MaxChanges, MaxResets, Variant, Keys, Take
@@ -244,22 +253,26 @@ VARIABLES
     launch,     \* "asking" until fx reads the cursor answer, then "known" or "guessed"
     invented,   \* blank rows above fx's first row that fx counts as the shell's
     answered,   \* the terminal answered within cursor_reply_deadline_ms
-    traced      \* fx traced `launch_cursor_unknown`
+    traced,     \* fx traced `launch_cursor_unknown`
+    fenced      \* the theme probe's fence came
 
 vars == <<screen, sb, pres, preLost, ledger, live, liveFinal, card, prepLive, paced,
           gen, alt, framed, written, prepared, resets, changes, idle, phase, key, keyWork,
           recovering, liveSincePartial, behind, owed, cut, base, shrunk, screenTop, grown,
-          launch, invented, answered, traced>>
+          launch, invented, answered, traced, fenced>>
 keyVars == <<key, keyWork>>
 recoveryVars == <<recovering, liveSincePartial, behind, owed, cut, base, shrunk, screenTop, grown>>
-launchVars == <<launch, invented, answered, traced>>
+launchVars == <<launch, invented, answered, traced, fenced>>
 
 Blank == <<"blank">>
 \* A row a busy terminal took only part of.
 Damaged == <<"x">>
 Min(a, b) == IF a < b THEN a ELSE b
 Max(a, b) == IF a > b THEN a ELSE b
-LaunchModeled == Variant \in {"launch_main", "launch_design", "mutant_launch_silent"}
+LaunchModeled == Variant \in {"launch_main", "launch_design", "mutant_launch_silent",
+                              "launch_before_fence", "mutant_fence_drops_answer"}
+\* The variants where the fence ends the wait.
+FenceEndsWait == Variant \in {"launch_design", "mutant_fence_drops_answer"}
 
 PreRow(i) == <<"p", i>>
 \* The rows fx counts as the shell's: its text, then any blank rows fx
@@ -352,6 +365,7 @@ Init ==
     /\ invented = 0
     /\ answered = FALSE
     /\ traced = FALSE
+    /\ fenced = FALSE
 
 \* A frame moves the debt: in the design whenever rows are owed. Only a
 \* planted bug clears `paced`: the pacing flag, or a debt the anchor does
@@ -966,30 +980,51 @@ OthersUnchanged == UNCHANGED <<screen, sb, preLost, ledger, live, liveFinal, car
 
 \* The terminal answers at once.
 CursorReply ==
-    /\ launch = "asking"
+    /\ launch = "asking" /\ ~fenced
     /\ launch' = "known" /\ answered' = TRUE
-    /\ UNCHANGED <<pres, invented, traced>> /\ OthersUnchanged
+    /\ UNCHANGED <<pres, invented, traced, fenced>> /\ OthersUnchanged
 
 \* The answer comes after the 100 ms fx used to wait, but within
 \* cursor_reply_deadline_ms of the query. The design still waits for it;
 \* main had stopped waiting and guessed, silently.
 LateCursorReply ==
-    /\ launch = "asking"
+    /\ launch = "asking" /\ ~fenced
     /\ answered' = TRUE
     /\ IF Variant = "launch_main"
        THEN Guess(FALSE)
        ELSE launch' = "known" /\ UNCHANGED <<pres, invented, traced>>
-    /\ OthersUnchanged
+    /\ UNCHANGED fenced /\ OthersUnchanged
 
 \* No answer within cursor_reply_deadline_ms, as from a terminal that
 \* ignores the query: fx guesses, and the design traces it.
 NoCursorReply ==
     /\ launch = "asking"
     /\ answered' = FALSE
-    /\ Guess(Variant = "launch_design")
+    /\ Guess(Variant \in {"launch_design", "launch_before_fence", "mutant_fence_drops_answer"})
+    /\ UNCHANGED fenced /\ OthersUnchanged
+
+\* The terminal ignores the cursor query and answers the theme probe's
+\* later one, up to its fence (`theme_detection.zig`
+\* `readBackgroundReplyUntilDeadline`). The answer can no longer come.
+FenceFirst ==
+    /\ launch = "asking" /\ ~fenced
+    /\ fenced' = TRUE /\ answered' = FALSE
+    /\ IF FenceEndsWait
+       THEN Guess(TRUE)
+       ELSE UNCHANGED <<launch, pres, invented, traced>>
     /\ OthersUnchanged
 
-LaunchStep == CursorReply \/ LateCursorReply \/ NoCursorReply
+\* The answer and the fence come in one read. The theme probe hands the
+\* answer on before it reports the fence, so fx knows its row.
+AnswerThenFence ==
+    /\ launch = "asking" /\ ~fenced
+    /\ fenced' = TRUE /\ answered' = TRUE
+    /\ IF Variant = "mutant_fence_drops_answer"
+       THEN Guess(TRUE)
+       ELSE launch' = "known" /\ UNCHANGED <<pres, invented, traced>>
+    /\ OthersUnchanged
+
+LaunchStep == CursorReply \/ LateCursorReply \/ NoCursorReply \/ FenceFirst \/ AnswerThenFence
 
 \* Every other step waits until fx knows where its rows begin: the first
 \* frame needs it.
@@ -1064,9 +1099,13 @@ KeyWaitsForOneSlice == key => keyWork <= K + S
 \* cursor_reply_deadline_ms, and then fx traced `launch_cursor_unknown`.
 NoInventedRows == invented > 0 => (~answered /\ traced)
 
+\* fx never waits past the theme probe's fence for a cursor answer, which
+\* the terminal would have sent before it.
+WaitEndsAtFence == fenced => launch # "asking"
+
 TypeOK == /\ ledger \in Nat /\ pres \in 0..S /\ Len(screen) = S /\ prepLive \in Nat
           /\ launch \in {"asking", "known", "guessed"} /\ invented \in Nat
-          /\ answered \in BOOLEAN /\ traced \in BOOLEAN
+          /\ answered \in BOOLEAN /\ traced \in BOOLEAN /\ fenced \in BOOLEAN
           /\ key \in BOOLEAN /\ keyWork \in Nat
           /\ recovering \in BOOLEAN /\ liveSincePartial \in BOOLEAN /\ behind \in BOOLEAN
           /\ owed \in Nat /\ cut \in BOOLEAN /\ base \in Nat /\ shrunk \in BOOLEAN

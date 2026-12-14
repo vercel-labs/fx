@@ -11,7 +11,7 @@ test that run git build its command and environment here.
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 
 def clean_git_environment(environ: Mapping[str, str] = os.environ, **variables: str) -> dict[str, str]:
@@ -32,5 +32,20 @@ NO_PERSONAL_FILES = ("-c", f"core.excludesFile={os.devnull}", "-c", f"core.attri
 def git_command(root: str | os.PathLike[str], *args: str) -> list[str]:
     """The command that runs git with `args` on the repository at `root`,
     with no personal excludes or attributes file. Run it in
-    `clean_git_environment`."""
-    return ["git", "-C", os.fspath(root), *NO_PERSONAL_FILES, *args]
+    `clean_git_environment`. A relative `root` is made absolute, so a caller
+    that also starts git in `root` does not name it twice. The current
+    folder stays `.`: making it absolute asks the system for it, which
+    fails when it was deleted, while git names that itself."""
+    path = os.fspath(root)
+    folder = path if path == os.curdir else os.path.abspath(path)
+    return ["git", "-C", folder, *NO_PERSONAL_FILES, *args]
+
+
+def command_name(argv: Sequence[str]) -> str:
+    """The program and its first word, as a message names a command: `git
+    rev-list` for a command from `git_command`, not `git -C`."""
+    words = list(argv)
+    personal = len(NO_PERSONAL_FILES)
+    if words[:2] == ["git", "-C"] and tuple(words[3 : 3 + personal]) == NO_PERSONAL_FILES:
+        words = [words[0], *words[3 + personal :]]
+    return " ".join(words[:2])

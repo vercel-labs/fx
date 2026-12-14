@@ -156,19 +156,21 @@ const packed_schemas = model_tool_schema.packMany(.{
             .{ .name = "include", .json_type = .string, .description = "Only search files matching this glob, such as *.py." },
             .{ .name = "case_insensitive", .json_type = .boolean },
             .{ .name = "mode", .json_type = .string, .shape = &.{ .enum_values = &.{ "matches", "files_with_matches", "count" } }, .description = "matches lists lines (default), files_with_matches lists paths, count gives totals." },
-            .{ .name = "context_lines", .json_type = .integer, .description = "Lines to show before and after each match." },
-            .{ .name = "head_limit", .json_type = .integer, .description = "Maximum results." },
-            .{ .name = "offset", .json_type = .integer, .description = "Results to skip, for paging." },
+            .{ .name = "context_lines", .json_type = .integer, .bounds = &.{ .minimum = 0, .maximum = grep_files_impl.context_lines_cap }, .description = "Lines to show before and after each match." },
+            .{ .name = "head_limit", .json_type = .integer, .bounds = &.{ .minimum = 1 }, .description = "Maximum results." },
+            .{ .name = "offset", .json_type = .integer, .bounds = &.{ .minimum = 0 }, .description = "Results to skip, for paging." },
         },
         .required = &.{"pattern"},
+        .additional_properties = false,
     },
     .read_file = model_tool_schema.ObjectSchemaSpec{
         .properties = &.{
             .{ .name = "path", .json_type = .string, .description = path_description },
-            .{ .name = "start_line", .json_type = .integer, .description = "1-based first line." },
-            .{ .name = "line_count", .json_type = .integer },
+            .{ .name = "start_line", .json_type = .integer, .bounds = &.{ .minimum = 1 }, .description = "1-based first line." },
+            .{ .name = "line_count", .json_type = .integer, .bounds = &.{ .minimum = 1 } },
         },
         .required = &.{"path"},
+        .additional_properties = false,
     },
     .write_file = model_tool_schema.ObjectSchemaSpec{
         .properties = &.{
@@ -386,6 +388,7 @@ pub const grep_files = ToolSpec{
     .label_arg_default = "pattern",
     .permission_target_kind = .path_optional_existing,
     .decode = grep_files_impl.decode,
+    .input_rules = grep_files_impl.input_rules,
     .validate = grep_files_impl.validate,
     .call = grep_files_impl.call,
     .reads_only_fn = grep_files_impl.readsOnly,
@@ -409,6 +412,7 @@ pub const read_file = ToolSpec{
     .label_arg_default = "file",
     .permission_target_kind = .path_existing,
     .decode = read_file_impl.decode,
+    .input_rules = read_file_impl.input_rules,
     .validate = read_file_impl.validate,
     .call = read_file_impl.call,
     .reads_only_fn = read_file_impl.readsOnly,
@@ -990,9 +994,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "f1bc270758a5643e532a74f9f9564e4f368a9711660c1611c2ba8a96c7d4ccbe"
+            "c3b8752f7b7d4a3a97f76a6c9f14401ac887fc039d5afbd40a7c9e22c7dbf7be"
         else
-            "976c2862ccd234c5d72be7f8fa39ce31d7ff34f2b1a4be5d6fc5b09fd51abd57",
+            "0088f26bef17383fa105cef9b2731ee0902ea933189cee5d107d6d7fbe77f37a",
         &actual_hex,
     );
 }
@@ -1923,10 +1927,125 @@ test "intake uses a repair only when the tool accepts the repaired call" {
     try std.testing.expect(try intakeRepair(arena, subagent, "{\"action\":\"close\",\"agents\":\"[1]\"}") != .repaired);
 }
 
+// glob_files, write_file, edit_file, and install_skill refuse an unknown
+// field in their decode but keep open schemas: closing them lowered Kimi K3's
+// pass rate on write_file tasks in the tool schema A/B
+// (`tests/evals/tool-schema-ab.ts`), and the same binary with the open
+// schemas did not.
+const open_schema_tools = [_][]const u8{ "glob_files", "write_file", "edit_file", "install_skill" };
+
+test "each tool that lists its fields advertises exactly them, and read_file and grep_files their bounds" {
+    inline for (.{
+        .{ read_file, &read_file_impl.fields },
+        .{ grep_files, &grep_files_impl.fields },
+        .{ glob_files, &glob_files_impl.fields },
+        .{ write_file, &write_file_impl.fields },
+        .{ edit_file, &edit_file_impl.fields },
+        .{ install_skill, &install_skill_impl.fields },
+        .{ toolbox, &toolbox_impl.fields },
+        .{ monitor, &monitor_impl.fields },
+        .{ read_tool_result, &read_tool_result_impl.fields },
+    }) |pair| {
+        const schema = pair[0].model_schema.input_schema;
+        try std.testing.expectEqual(pair[1].len, schema.propertyCount());
+        for (pair[1], 0..) |name, index| try std.testing.expectEqualStrings(name, schema.propertyName(index));
+    }
+    const read_json = try tool_specs.toolGatewaySchemaJson(std.testing.allocator, read_file);
+    defer std.testing.allocator.free(read_json);
+    try std.testing.expect(std.mem.find(u8, read_json, "\"start_line\":{\"type\":\"integer\",\"minimum\":1,") != null);
+    try std.testing.expect(std.mem.find(u8, read_json, "\"line_count\":{\"type\":\"integer\",\"minimum\":1") != null);
+    const grep_json = try tool_specs.toolGatewaySchemaJson(std.testing.allocator, grep_files);
+    defer std.testing.allocator.free(grep_json);
+    try std.testing.expect(std.mem.find(u8, grep_json, "\"context_lines\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":5,") != null);
+    try std.testing.expect(std.mem.find(u8, grep_json, "\"head_limit\":{\"type\":\"integer\",\"minimum\":1,") != null);
+    try std.testing.expect(std.mem.find(u8, grep_json, "\"offset\":{\"type\":\"integer\",\"minimum\":0,") != null);
+}
+
+test "intake reads limit as the count of read_file and grep_files only when the count field is absent" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Call = struct { tool: ToolSpec, sent: []const u8 };
+    const Case = struct { tool: ToolSpec, sent: []const u8, repaired: []const u8 };
+    for ([_]Case{
+        .{ .tool = read_file, .sent = "{\"path\":\"a.txt\",\"limit\":1}", .repaired = "{\"path\":\"a.txt\",\"line_count\":1}" },
+        .{ .tool = read_file, .sent = "{\"path\":\"a.txt\",\"limit\":\"2\",\"line_count\":null}", .repaired = "{\"path\":\"a.txt\",\"line_count\":2}" },
+        .{ .tool = grep_files, .sent = "{\"pattern\":\"x\",\"limit\":1}", .repaired = "{\"pattern\":\"x\",\"head_limit\":1}" },
+        .{ .tool = grep_files, .sent = "{\"pattern\":\"x\",\"limit\":\"2\",\"offset\":\"2\"}", .repaired = "{\"pattern\":\"x\",\"offset\":2,\"head_limit\":2}" },
+    }) |case| {
+        const outcome = try intakeRepair(arena, case.tool, case.sent);
+        try std.testing.expect(outcome == .repaired);
+        try std.testing.expectEqualStrings(case.repaired, outcome.repaired.arguments_json);
+    }
+    // A typo, an alias beside its field, and an offset of unknown base are
+    // never guessed: the call stays as sent, so decode's correction reaches
+    // the model.
+    for ([_]Call{
+        .{ .tool = read_file, .sent = "{\"path\":\"a.txt\",\"line_cout\":1}" },
+        .{ .tool = read_file, .sent = "{\"path\":\"a.txt\",\"line_count\":2,\"limit\":1}" },
+        .{ .tool = read_file, .sent = "{\"path\":\"a.txt\",\"offset\":5}" },
+        .{ .tool = read_file, .sent = "{\"path\":\"a.txt\",\"limit\":1,\"line_cout\":1}" },
+        .{ .tool = grep_files, .sent = "{\"pattern\":\"x\",\"head_limt\":1}" },
+        .{ .tool = grep_files, .sent = "{\"pattern\":\"x\",\"head_limit\":2,\"limit\":1}" },
+        .{ .tool = grep_files, .sent = "{\"pattern\":\"x\",\"limit\":0}" },
+    }) |case| {
+        try std.testing.expect(try intakeRepair(arena, case.tool, case.sent) == .invalid);
+    }
+    for ([_]Call{
+        .{ .tool = read_file, .sent = "{\"path\":\"a.txt\",\"start_line\":0,\"line_count\":0}" },
+        .{ .tool = grep_files, .sent = "{\"pattern\":\"x\",\"head_limit\":2,\"offset\":4}" },
+    }) |case| {
+        try std.testing.expect(try intakeRepair(arena, case.tool, case.sent) == .valid);
+    }
+}
+
 test "intake unwraps a shell cwd written as a link to itself" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const outcome = try intakeRepair(arena_state.allocator(), shell, "{\"action\":\"run\",\"command\":\"pwd\",\"cwd\":\"[sub](http://sub)\"}");
     try std.testing.expect(outcome == .repaired);
     try std.testing.expectEqualStrings("{\"action\":\"run\",\"command\":\"pwd\",\"cwd\":\"sub\"}", outcome.repaired.arguments_json);
+}
+
+test "every built-in tool but ask_user_question refuses a field outside its schema" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Each call is valid; the same call with one more field must fail.
+    // ask_user_question takes one required field, so a misspelled one
+    // already fails, and its validate refuses the legacy field it knows.
+    const Case = struct { tool: ToolSpec, valid: []const u8 };
+    const cases = [_]Case{
+        .{ .tool = toolbox, .valid = "{\"search\":\"x\"" },
+        .{ .tool = glob_files, .valid = "{\"pattern\":\"*\"" },
+        .{ .tool = grep_files, .valid = "{\"pattern\":\"x\"" },
+        .{ .tool = read_file, .valid = "{\"path\":\"a\"" },
+        .{ .tool = write_file, .valid = "{\"path\":\"a\",\"content\":\"b\"" },
+        .{ .tool = edit_file, .valid = "{\"path\":\"a\",\"old_string\":\"b\",\"new_string\":\"c\"" },
+        .{ .tool = web_fetch, .valid = "{\"url\":\"https://example.com\"" },
+        .{ .tool = web_search, .valid = "{\"query\":\"xy\"" },
+        .{ .tool = shell, .valid = "{\"action\":\"run\",\"command\":\"true\"" },
+        .{ .tool = monitor, .valid = "{\"action\":\"list\"" },
+        .{ .tool = install_skill, .valid = "{\"source\":\"a/b\"" },
+        .{ .tool = subagent, .valid = "{\"action\":\"status\"" },
+        .{ .tool = vision, .valid = "{\"focus\":\"x\",\"paths\":[\"a.png\"]" },
+        .{ .tool = read_tool_result, .valid = "{\"handle\":\"T1\"" },
+    };
+    try std.testing.expectEqual(all.len - 1, cases.len);
+    for (cases) |case| {
+        const closed: ?bool = for (open_schema_tools) |name| {
+            if (std.mem.eql(u8, name, case.tool.name)) break null;
+        } else false;
+        try std.testing.expectEqual(closed, case.tool.model_schema.input_schema.additionalProperties());
+        const valid = try arena.print("{s}}}", .{case.valid});
+        try std.testing.expect(try case.tool.decode(.{ .allocator = arena }, valid) == .input);
+        const extra = try arena.print("{s},\"line_cout\":1}}", .{case.valid});
+        switch (try case.tool.decode(.{ .allocator = arena }, extra)) {
+            .input => {
+                std.debug.print("{s} accepted a field outside its schema\n", .{case.tool.name});
+                return error.TestUnexpectedResult;
+            },
+            .failure => {},
+        }
+    }
 }

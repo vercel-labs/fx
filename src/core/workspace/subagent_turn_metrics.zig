@@ -380,19 +380,21 @@ test "turns recorded from many threads stay bounded and each end lands on its st
             }
         }
     };
+    // The reader's buffer has one slot past the ring, so a ring that held
+    // more than its capacity shows it.
     const Reader = struct {
         fn run(done: *std.atomic.Value(bool), errors: *std.atomic.Value(u32), out: []Turn) void {
             while (!done.load(.acquire)) {
                 const n = snapshot(out);
                 if (n > ring_capacity) _ = errors.fetchAdd(1, .monotonic);
-                for (out[0..n]) |*turn| {
+                for (out[0..@min(n, ring_capacity)]) |*turn| {
                     if (!turnIsWhole(turn)) _ = errors.fetchAdd(1, .monotonic);
                 }
             }
         }
     };
 
-    const out = try testing.allocator.alloc(Turn, ring_capacity);
+    const out = try testing.allocator.alloc(Turn, ring_capacity + 1);
     defer testing.allocator.free(out);
     var done = std.atomic.Value(bool).init(false);
     var errors = std.atomic.Value(u32).init(0);

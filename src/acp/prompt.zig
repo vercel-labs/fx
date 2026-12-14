@@ -931,7 +931,11 @@ const AcpContext = struct {
             else => null,
         };
         defer if (parsed_arguments) |*parsed| parsed.deinit();
-        const raw_input = if (parsed_arguments) |*parsed| parsed.value else null;
+        // Arguments that did not read show none, also when the runtime stood
+        // `{}` in for them, as `fx ask` shows them (`arguments` is null).
+        const raw_input = if (call.argument_integrity != .valid)
+            null
+        else if (parsed_arguments) |*parsed| parsed.value else null;
 
         // A check for another agent's call says whose it is, so main's screen
         // never shows it as main's own.
@@ -1524,7 +1528,7 @@ test "an ACP server's end collects the fx mcp call bridge's stop, so no task of 
     // The open session's command still runs after its shell call returned, as
     // a background terminal's does, so the session's end at the server's end
     // ends the bridge's last registration (`endMcpCallAgent`).
-    const registration = try mcp_call_bridge.register(mcpCallAgent(&state), null, "", null);
+    const registration = try mcp_call_bridge.register(mcpCallAgent(&state), null, "", .{});
     mcp_call_bridge.unfollow(registration);
 
     state.deinit();
@@ -1864,32 +1868,42 @@ const AcpElicitationResponderContext = struct {
 /// only its text. Returns the original slice when no escape byte is present;
 /// callers free the result only when it differs from the input.
 pub fn stripAnsiAlloc(alloc: Allocator, text: []const u8) ![]const u8 {
-    return (try stripAnsiPrefixAlloc(alloc, text, std.math.maxInt(usize))).text;
+    return (try stripAnsiWith(alloc, text, .{ .bracket = .at_opener })).text;
 }
 
 /// What `stripAnsiPrefixAlloc` keeps of a text, and whether it left text out.
 pub const StrippedPrefix = struct { text: []const u8, cut: bool };
 
-/// `stripAnsiAlloc`, kept to the first `max_bytes` bytes of the text it shows,
-/// cut before a character that would pass them. The escapes come out before
-/// the cut, so the cut never splits one, and a link the cut leaves open closes
-/// with its target, so text that fx puts after the result, such as a cut
-/// marker, is never read as part of an escape or a link. `cut` is true when
-/// shown text was left out; escapes left out are not counted. Returns a prefix
+/// `stripAnsiAlloc`, kept to its first `max_bytes` bytes, the Markdown of its
+/// links included, and cut before a character that would pass them. The
+/// escapes come out before the cut, so the cut never splits one, and a link
+/// the cut leaves open closes with its target, so text that fx puts after the
+/// result, such as a cut marker, is never read as part of an escape or a
+/// link. A link shows nothing until its first character, so a cut there
+/// leaves no empty `[]`. A link whose Markdown would not fit in the bytes
+/// left, with an address that can be longer than all of them, shows only its
+/// text: a preview shows what was printed. `cut` is true when shown text was
+/// left out; escapes and addresses left out are not counted. Returns a prefix
 /// of `text` when it holds no escape byte; callers free the result only when
 /// it does not start where `text` does.
 pub fn stripAnsiPrefixAlloc(alloc: Allocator, text: []const u8, max_bytes: usize) !StrippedPrefix {
+    return stripAnsiWith(alloc, text, .{ .bracket = .at_text, .max_bytes = max_bytes });
+}
+
+fn stripAnsiWith(alloc: Allocator, text: []const u8, options: StripOptions) !StrippedPrefix {
     if (std.mem.findScalar(u8, text, 0x1b) == null) {
-        const prefix = text_utils.utf8PrefixByBytes(text, max_bytes);
+        const prefix = text_utils.utf8PrefixByBytes(text, options.max_bytes);
         return .{ .text = prefix, .cut = prefix.len < text.len };
     }
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var link: ?OpenLink = null;
-    const cut = try stripAnsiInto(alloc, &out, text, &link, .{ .bracket = .at_opener, .max_bytes = max_bytes });
-    // A link left open by a chunk boundary or the cut still closes with its
-    // target so the emitted Markdown stays balanced.
-    if (link) |open| try appendMarkdownLinkClose(alloc, &out, open.uri);
+    const cut = try stripAnsiInto(alloc, &out, text, &link, options);
+    // A link left open by the end of the text or the cut still closes with
+    // its target so the emitted Markdown stays balanced.
+    if (link) |open| {
+        if (open.shown) try appendMarkdownLinkClose(alloc, &out, open.uri);
+    }
     return .{ .text = try out.toOwnedSlice(alloc), .cut = cut };
 }
 
@@ -1899,6 +1913,9 @@ const OpenLink = struct {
     uri: []const u8,
     /// Whether the output holds the link's `[`.
     shown: bool,
+    /// Whether the link shows only its text, because its Markdown did not
+    /// fit in the bytes left.
+    plain: bool = false,
 };
 
 /// How `stripAnsiInto` shows a text.
@@ -1906,19 +1923,22 @@ const StripOptions = struct {
     /// Where a link's `[` goes: at its opener, or before its first
     /// character, so that a link with no text shows nothing.
     bracket: enum { at_opener, at_text },
-    /// The most bytes of text to show, cut before a character that would
-    /// pass them.
+    /// The most bytes to write, the Markdown of links included, cut before
+    /// a character that would pass them.
     max_bytes: usize = std.math.maxInt(usize),
 };
 
 /// Appends `text` to `out` without its escapes, with each link as Markdown,
 /// starting inside the link that `link` holds open. Leaves in `link` the link
-/// that the text leaves open, with no close in `out`. Returns true when it
-/// left shown text out at `options.max_bytes`.
+/// that the text leaves open, with no close in `out`; what it appends and
+/// that close together stay within `options.max_bytes`. A link whose
+/// Markdown would not fit shows only its text. Returns true when it left
+/// shown text out at `options.max_bytes`.
 fn stripAnsiInto(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, link: *?OpenLink, options: StripOptions) !bool {
-    var kept: usize = 0;
+    const start = out.items.len;
     var index: usize = 0;
     while (index < text.len) {
+        const left = options.max_bytes -| (out.items.len - start);
         if (text[index] == 0x1b) {
             const end = display_width.ansiSequenceEnd(text, index);
             // An OSC 8 is read as the terminal reads it (`link_rows`): one
@@ -1926,8 +1946,8 @@ fn stripAnsiInto(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, li
             if (link_rows.linkAddress(text[index..end])) |address| {
                 if (address.len > 0) {
                     if (link.* == null and text_utils.isLinkAddressText(address)) {
-                        if (options.bracket == .at_opener) try out.append(alloc, '[');
-                        link.* = .{ .uri = address, .shown = options.bracket == .at_opener };
+                        link.* = .{ .uri = address, .shown = false };
+                        if (options.bracket == .at_opener) try openLinkMarkdown(alloc, out, &link.*.?, left, 0);
                     }
                 } else if (link.*) |open| {
                     if (open.shown) try appendMarkdownLinkClose(alloc, out, open.uri);
@@ -1940,17 +1960,32 @@ fn stripAnsiInto(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, li
             // cut falls between two characters.
             const byte = text[index];
             const units: usize = if (byte & 0xc0 == 0x80) 1 else std.unicode.utf8ByteSequenceLength(byte) catch 1;
-            if (units > options.max_bytes - kept) return true;
             if (link.*) |*open| {
-                if (!open.shown) try out.append(alloc, '[');
-                open.shown = true;
+                if (!open.shown and !open.plain) try openLinkMarkdown(alloc, out, open, left, units);
             }
+            const close_len = if (link.*) |open| (if (open.shown) markdownLinkCloseLen(open.uri) else 0) else 0;
+            if (units > options.max_bytes -| (out.items.len - start) -| close_len) return true;
             try out.append(alloc, byte);
-            kept += 1;
             index += 1;
         }
     }
     return false;
+}
+
+/// Writes the `[` of `open` when it, the next `units` bytes of text, and the
+/// link's close fit in the `left` bytes; else the link shows only its text.
+fn openLinkMarkdown(alloc: Allocator, out: *std.ArrayList(u8), open: *OpenLink, left: usize, units: usize) !void {
+    if (1 + units + markdownLinkCloseLen(open.uri) > left) {
+        debug_trace.logf("acp", "showed a link's text without its address, which did not fit: address_bytes={d} bytes_left={d}", .{ open.uri.len, left });
+        open.plain = true;
+        return;
+    }
+    try out.append(alloc, '[');
+    open.shown = true;
+}
+
+fn markdownLinkCloseLen(uri: []const u8) usize {
+    return "](".len + uri.len + ")".len;
 }
 
 /// Strips the escapes of text that comes in chunks, such as one stream of a
@@ -3083,6 +3118,7 @@ pub fn handlePromptWithInputId(
     if (comptime !host_target.is_wasm) if (state.cfg.allowsAcpMcp()) if (session.mcp_host) |h| {
         const toolbox_arena = dynamic_tool_arena.allocator();
         agent_config.toolbox_mcp_servers = try h.catalog.serverNames(toolbox_arena);
+        agent_config.toolbox_mcp_tools = h.catalog.menuTools(toolbox_arena, agent_config.toolbox_mcp_servers, permissions.mcpRules(ctx.permissionMode(), session.permission_rules));
     };
     maybeStartAcpTitleTask(state, session, owned_prompt, recovery_checkpoint != null, ctx.observer);
     scope.complete_title_task = true;
@@ -3500,13 +3536,20 @@ fn initialDynamicTools(
     if (comptime host_target.is_wasm) return host_tools;
     const session = if (ctx.state.active_session) |*active| active else return host_tools;
     const session_mcp_host = if (ctx.state.cfg.allowsAcpMcp()) session.mcp_host else null;
-    const loaded = if (session_mcp_host) |h| try h.catalog.snapshotAlwaysLoadedTools(
+    const loaded = if (session_mcp_host) |h| h.catalog.snapshotAlwaysLoadedTools(
         arena,
         permissions.mcpRules(ctx.permissionMode(), session.permission_rules),
         ctx.state.context_limits,
         .unrestricted,
         &session.cancel_flag,
-    ) else return host_tools;
+    ) catch |err| {
+        // The prompt's cancel came before the servers' tools loaded. The
+        // turn goes on with the host's tools and ends at its first cancel
+        // check, so the prompt ends cancelled, as a cancel anywhere else
+        // ends it, and its open turn closes the same way (R2.4).
+        if (err == error.Cancelled and session.cancel_flag.load(.seq_cst)) return host_tools;
+        return err;
+    } else return host_tools;
     if (loaded.notice) |notice| try pushContextNotice(@ptrCast(ctx), notice);
     if (loaded.tools.len == 0) return host_tools;
     var tools: std.ArrayList(agent_stream_provider.DynamicFunctionTool) = .empty;
@@ -4114,6 +4157,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .push_route_recovery_status = pushRouteRecoveryStatus,
         .save_route_recovery_status = SessionCallbacks.routeRecoveryStatus,
         .save_recovery_record = if (session.sink.keeps(.request_records)) SessionCallbacks.requestRecord else null,
+        .sync_session_log = if (session.sink.keeps(.request_records)) SessionCallbacks.syncWritten else null,
         .push_tool_lifecycle = pushToolLifecycle,
         .push_diff_block = pushDiffBlock,
         .push_system_notice = pushSystemNotice,
@@ -5215,21 +5259,17 @@ fn onWebFetchProgress(raw_ctx: *anyopaque, _: []const u8, progress: types.WebFet
     progress_ctx.ctx.sendWebFetchProgress(progress_ctx.tool_call_id, progress) catch {};
 }
 
-/// The query and the address are the model's words, so they lose their
-/// escapes (`stripAnsiAlloc`) before the label clips them and adds fx's
-/// "...", which a link or an escape left open would otherwise take.
+/// The query and the address are the model's words, so the label shows them
+/// through `progressLabelAlloc`: without escapes, and with a link that the
+/// clip cuts closed before fx's "...".
 fn writeWebSearchProgressUpdate(alloc: Allocator, writer: *std.Io.Writer, tool_call_id: []const u8, progress: types.WebSearchProgress) !void {
     const query = switch (progress) {
         .query_started => |value| value,
         .results_received => |entry| entry.query,
     };
-    const plain_query = try stripAnsiAlloc(alloc, query);
-    defer if (plain_query.ptr != query.ptr) alloc.free(plain_query);
-    const plain: types.WebSearchProgress = switch (progress) {
-        .query_started => .{ .query_started = plain_query },
-        .results_received => |entry| .{ .results_received = .{ .query = plain_query, .result_count = entry.result_count } },
-    };
-    const text = try tool_presentation.formatWebSearchProgressPlain(alloc, plain);
+    const label = try progressLabelAlloc(alloc, query, tool_presentation.web_search_progress_query_width);
+    defer alloc.free(label);
+    const text = try tool_presentation.formatWebSearchProgressShown(alloc, progress, label);
     defer alloc.free(text);
     try acp_types.writeToolCallUpdate(writer, tool_call_id, .in_progress, text);
 }
@@ -5238,15 +5278,48 @@ fn writeWebFetchProgressUpdate(alloc: Allocator, writer: *std.Io.Writer, tool_ca
     const url = switch (progress) {
         .fetching, .converting => |value| value,
     };
-    const plain_url = try stripAnsiAlloc(alloc, url);
-    defer if (plain_url.ptr != url.ptr) alloc.free(plain_url);
-    const plain: types.WebFetchProgress = switch (progress) {
-        .fetching => .{ .fetching = plain_url },
-        .converting => .{ .converting = plain_url },
-    };
-    const text = try tool_presentation.formatWebFetchProgressPlain(alloc, plain);
+    const label = try progressLabelAlloc(alloc, url, tool_presentation.web_fetch_progress_url_width);
+    defer alloc.free(label);
+    const text = try tool_presentation.formatWebFetchProgressShown(alloc, progress, label);
     defer alloc.free(text);
     try acp_types.writeToolCallUpdate(writer, tool_call_id, .in_progress, text);
+}
+
+/// `text` as a label of at most `max_width` columns, as
+/// `text_utils.clippedLabel` clips one, in the Markdown that `stripAnsiAlloc`
+/// makes. The columns count only the text it shows: escapes and the brackets
+/// and target of a link do not take any. A text too wide is cut after the last
+/// character that fits in `max_width - 3` columns, outside every escape, and
+/// then stripped, so a link that the cut leaves open closes with its target,
+/// and fx's "..." comes after it. A link that would open just after the cut
+/// never opens. The caller owns the result.
+fn progressLabelAlloc(alloc: Allocator, text: []const u8, max_width: usize) ![]u8 {
+    const fits = display_width.fitsWidthIgnoringAnsi(text, max_width);
+    const kept = if (fits) text else text[0..shownPrefixEnd(text, max_width -| 3)];
+    const plain = try stripAnsiAlloc(alloc, kept);
+    defer if (plain.ptr != kept.ptr) alloc.free(plain);
+    return alloc.print("{s}{s}", .{ plain, if (fits) "" else "..." });
+}
+
+/// Where the longest prefix of `text` ends whose shown characters fit in
+/// `max_width` columns, just after its last character: an escape after it
+/// is left out.
+fn shownPrefixEnd(text: []const u8, max_width: usize) usize {
+    var width: usize = 0;
+    var index: usize = 0;
+    var end: usize = 0;
+    while (index < text.len) {
+        if (text[index] == 0x1b) {
+            index = display_width.ansiSequenceEnd(text, index);
+            continue;
+        }
+        const unit = display_width.displayUnitAt(text, index);
+        if (unit.cell_width > max_width - width) break;
+        width += unit.cell_width;
+        index += unit.byte_len;
+        end = index;
+    }
+    return end;
 }
 
 fn recordToolCallRejected(
@@ -6033,6 +6106,7 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
                 .id = started.id.call_id,
                 .name = started.tool_name,
                 .arguments_json = started.arguments_json orelse "{}",
+                .argument_integrity = started.argument_integrity,
                 .resolved_display_target = started.resolved_display_target,
             });
         },
@@ -7818,11 +7892,65 @@ test "ACP web progress updates show the query and the address without escapes, w
     for ([_]Case{
         .{ .progress = .{ .search = .{ .query_started = "\x1b[31mred\x1b[0m query" } }, .shown = "Searching red query" },
         .{ .progress = .{ .search = .{ .results_received = .{ .query = link ++ "docs\x1b]8;;\x1b\\", .result_count = 2 } } }, .shown = "Found 2 results for [docs](https://a.example)" },
-        .{ .progress = .{ .search = .{ .query_started = link ++ text_utils.repeat("q", 130) } }, .shown = "Searching [" ++ text_utils.repeat("q", 116) ++ "..." },
+        .{ .progress = .{ .search = .{ .query_started = link ++ text_utils.repeat("q", 130) } }, .shown = "Searching [" ++ text_utils.repeat("q", 117) ++ "](https://a.example)..." },
         .{ .progress = .{ .fetch = .{ .fetching = "https://a.example/\x1b[31mpage" } }, .shown = "Fetching https://a.example/page" },
         .{ .progress = .{ .fetch = .{ .converting = "https://a.example/\x1b[1mpage\x1b[0m" } }, .shown = "Converting https://a.example/page" },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case.shown});
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        switch (case.progress) {
+            .search => |progress| try writeWebSearchProgressUpdate(alloc, &out.writer, "call_web", progress),
+            .fetch => |progress| try writeWebFetchProgressUpdate(alloc, &out.writer, "call_web", progress),
+        }
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(case.shown, contentText(parsed.value).?);
+    }
+}
+
+// From #6218's gate (FXC-4447): the label clipped the query after its link
+// became Markdown, so a link at the start lost its target and left an
+// unmatched `[`, and a link that ended at the clip lost its closing `)`.
+test "ACP web progress labels count only the text a link shows and close a link the clip cuts" {
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://a.example\x1b\\";
+    const close = "\x1b]8;;\x1b\\";
+    const target = "](https://a.example)";
+    const Case = struct { name: []const u8, progress: union(enum) { search: types.WebSearchProgress, fetch: types.WebFetchProgress }, shown: []const u8 };
+    for ([_]Case{
+        .{
+            .name = "a link at the start that the clip cuts",
+            .progress = .{ .search = .{ .query_started = link ++ text_utils.repeat("q", 130) ++ close } },
+            .shown = "Searching [" ++ text_utils.repeat("q", 117) ++ target ++ "...",
+        },
+        .{
+            .name = "a link in the middle, whose Markdown takes no columns",
+            .progress = .{ .search = .{ .query_started = "see " ++ link ++ "docs" ++ close ++ " " ++ text_utils.repeat("w", 111) } },
+            .shown = "Searching see [docs" ++ target ++ " " ++ text_utils.repeat("w", 111),
+        },
+        .{
+            .name = "a link that ends at the clip",
+            .progress = .{ .search = .{ .results_received = .{ .query = text_utils.repeat("q", 113) ++ link ++ "docs" ++ close ++ " and more", .result_count = 1 } } },
+            .shown = "Found 1 result for " ++ text_utils.repeat("q", 113) ++ "[docs" ++ target ++ "...",
+        },
+        .{
+            .name = "a link that would open just after the clip",
+            .progress = .{ .search = .{ .query_started = text_utils.repeat("q", 117) ++ link ++ "docs" ++ close } },
+            .shown = "Searching " ++ text_utils.repeat("q", 117) ++ "...",
+        },
+        .{
+            .name = "wide characters, cut by columns between two of them",
+            .progress = .{ .search = .{ .query_started = text_utils.repeat("\u{754c}", 61) } },
+            .shown = "Searching " ++ text_utils.repeat("\u{754c}", 58) ++ "...",
+        },
+        .{
+            .name = "an address with a link that the clip cuts",
+            .progress = .{ .fetch = .{ .fetching = link ++ text_utils.repeat("p", 100) ++ close } },
+            .shown = "Fetching [" ++ text_utils.repeat("p", 93) ++ target ++ "...",
+        },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
         switch (case.progress) {
@@ -9058,8 +9186,11 @@ test "stripAnsiPrefixAlloc cuts the text it shows, not its escapes, between two 
         .{ .text = "a\x1b[1m\u{e9}", .max = 2, .shown = "a", .cut = true },
         // Escapes alone after the limit leave no text out.
         .{ .text = "ab\x1b[0m", .max = 2, .shown = "ab", .cut = false },
-        // A link the cut leaves open closes with its target.
-        .{ .text = "\x1b]8;;https://a.example\x07link text\x1b]8;;\x07", .max = 4, .shown = "[link](https://a.example)", .cut = true },
+        // A link the cut leaves open closes with its target, and its
+        // Markdown counts toward the limit.
+        .{ .text = "\x1b]8;;https://a.example\x07link text\x1b]8;;\x07", .max = 25, .shown = "[link](https://a.example)", .cut = true },
+        .{ .text = "ab\x1b]8;;https://a.example\x07link text\x1b]8;;\x07", .max = 25, .shown = "ab[li](https://a.example)", .cut = true },
+        .{ .text = "\x1b]8;;https://a.example\x07ab\x1b]8;;\x07cd", .max = 24, .shown = "[ab](https://a.example)c", .cut = true },
         // With no escape, a prefix of the text, cut between two characters.
         .{ .text = "a\u{e9}", .max = 2, .shown = "a", .cut = true },
         .{ .text = "abc", .max = 3, .shown = "abc", .cut = false },
@@ -9069,6 +9200,38 @@ test "stripAnsiPrefixAlloc cuts the text it shows, not its escapes, between two 
         defer if (result.text.ptr != case.text.ptr) alloc.free(result.text);
         try std.testing.expectEqualStrings(case.shown, result.text);
         try std.testing.expectEqual(case.cut, result.cut);
+        try std.testing.expect(result.text.len <= case.max);
+    }
+}
+
+// From #6212's review (FXC-4474): a link that opened at the cut left an empty
+// `[](address)`, and a link's address made the preview longer than its limit
+// by the address's length.
+test "stripAnsiPrefixAlloc shows a link only when its text and address fit" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, max: usize, shown: []const u8, cut: bool };
+    for ([_]Case{
+        // A link that opens at the cut shows nothing.
+        .{ .text = "abcd\x1b]8;;https://a.example\x07link\x1b]8;;\x07", .max = 4, .shown = "abcd", .cut = true },
+        // A link with no text shows nothing.
+        .{ .text = "a\x1b]8;;https://a.example\x07\x1b]8;;\x07b", .max = 10, .shown = "ab", .cut = false },
+        // A link whose Markdown would pass the limit shows only its text.
+        .{ .text = "ab\x1b]8;;https://a.example\x07link text\x1b]8;;\x07", .max = 23, .shown = "ablink text", .cut = false },
+        .{ .text = "\x1b]8;;https://a.example/" ++ text_utils.repeat("x", 300) ++ "\x07docs\x1b]8;;\x07 ready", .max = 200, .shown = "docs ready", .cut = false },
+        // The link after it can still show as a link.
+        .{
+            .text = "\x1b]8;;https://a.example/" ++ text_utils.repeat("x", 300) ++ "\x07docs\x1b]8;;\x07 \x1b]8;;https://b.example\x07more\x1b]8;;\x07",
+            .max = 200,
+            .shown = "docs [more](https://b.example)",
+            .cut = false,
+        },
+    }) |case| {
+        errdefer std.debug.print("{f} max={d}\n", .{ std.zig.fmtString(case.text), case.max });
+        const result = try stripAnsiPrefixAlloc(alloc, case.text, case.max);
+        defer alloc.free(result.text);
+        try std.testing.expectEqualStrings(case.shown, result.text);
+        try std.testing.expectEqual(case.cut, result.cut);
+        try std.testing.expect(result.text.len <= case.max);
     }
 }
 
@@ -9249,7 +9412,9 @@ const acp_strip_ansi_buffer_bytes = 1024;
 /// each escape sequence in it (FXC-4316). The text must be every byte that
 /// is no escape, in order, and each link's Markdown: a `[` where a link
 /// whose address fx's Markdown would link opens, and `](address)` where it
-/// closes or the text ends. No escape byte reaches the client.
+/// closes or the text ends. No escape byte reaches the client. Cut to a limit
+/// by `stripAnsiPrefixAlloc`, the text stays within it, the Markdown of its
+/// links included (FXC-4474).
 fn fuzzStripAnsi(_: void, smith: *std.testing.Smith) !void {
     const alloc = std.testing.allocator;
     var buffer: [acp_strip_ansi_buffer_bytes]u8 = undefined;
@@ -9311,6 +9476,13 @@ fn fuzzStripAnsi(_: void, smith: *std.testing.Smith) !void {
         try expected.appendSlice(alloc, "](");
         try expected.appendSlice(alloc, open);
         try expected.append(alloc, ')');
+    }
+
+    for ([_]usize{ 0, 1, 4, 24, 200 }) |max| {
+        const prefix = try stripAnsiPrefixAlloc(alloc, text, max);
+        defer if (prefix.text.ptr != text.ptr) alloc.free(prefix.text);
+        try std.testing.expect(prefix.text.len <= max);
+        try std.testing.expect(std.mem.findScalar(u8, prefix.text, 0x1b) == null);
     }
 
     const stripped = try stripAnsiAlloc(alloc, text);
@@ -9383,6 +9555,14 @@ test "ACP pending tool_call updates keep provider ids stable and dedupe" {
         .arguments_json = "{",
         .argument_integrity = .malformed_json,
     });
+    // The runtime's start event carries `{}` in place of arguments that did
+    // not read, which parses; it still shows none.
+    _ = try ctx.sendToolCallPending(alloc, .{
+        .id = "malformed_placeholder_call",
+        .name = "read_file",
+        .arguments_json = "{}",
+        .argument_integrity = .malformed_json,
+    });
     try capture.sync(io_mod.getIo());
 
     var captured_file = try tmp.dir.openFile(io_mod.getIo(), "acp-tool-call.jsonl", .{});
@@ -9405,13 +9585,13 @@ test "ACP pending tool_call updates keep provider ids stable and dedupe" {
             try std.testing.expectEqualStrings("ls", raw_input.get("command").?.string);
             try std.testing.expectEqualStrings("[REDACTED]", raw_input.get("api_key").?.string);
             pending_count += 1;
-        } else if (std.mem.eql(u8, call_id, "malformed_call")) {
+        } else if (std.mem.eql(u8, call_id, "malformed_call") or std.mem.eql(u8, call_id, "malformed_placeholder_call")) {
             try std.testing.expect(update.get("rawInput") == null);
             malformed_count += 1;
         }
     }
     try std.testing.expectEqual(@as(usize, 1), pending_count);
-    try std.testing.expectEqual(@as(usize, 1), malformed_count);
+    try std.testing.expectEqual(@as(usize, 2), malformed_count);
 }
 
 test "FXC-2296: sendToolCallPending allocation sweep returns OutOfMemory and never WriteFailed" {
@@ -11236,6 +11416,46 @@ test "a continued turn that fx leaves out gives its stopped turn back before a r
                 try std.testing.expect(std.mem.find(u8, sent.items, "\"sessionUpdate\":\"session_info_update\",\"title\":\"Stopped prompt\"") != null);
             },
         }
+    }
+}
+
+// From the review of #5644: the snapshot's cancel escaped the prompt as a
+// JSON-RPC internal error, where the turn ends cancelled.
+test "a prompt cancelled before its always-loaded MCP tools load goes on with the host's tools and starts no server" {
+    const alloc = std.testing.allocator;
+    var fixture: fake_server.Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    for ([_]bool{ true, false }) |always_loaded| {
+        var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+        defer state.deinit();
+        const configs = [_]mcp_contract.McpServerConfig{
+            .{ .name = "fake", .command = fixture.server, .always_loaded = always_loaded },
+            .{ .name = "other", .command = fixture.server },
+        };
+        const session = &state.active_session.?;
+        session.mcp_host = try mcp_host.Host.create(alloc, io_mod.getIo(), &configs, &fixture.inherited, fixture.options(), builtin_tools.registry);
+        session.cancel_flag.store(true, .seq_cst);
+
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        defer ctx.deinitPublishedToolCalls();
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const tools = try initialDynamicTools(&ctx, arena);
+        try std.testing.expectEqual(state.host_tools.dynamic_tools.len, tools.len);
+
+        // The owner takes its requests in turn, so once a later one is
+        // answered, a start asked for before it shows in the statuses.
+        const runtime = &session.mcp_host.?.runtime;
+        _ = try runtime.tools(arena, "other", null);
+        var seen: usize = 0;
+        for (try runtime.statusesNow(arena)) |status| {
+            if (!std.mem.eql(u8, status.name, "fake")) continue;
+            seen += 1;
+            try std.testing.expectEqual(mcp_runtime.State.idle, status.state);
+        }
+        try std.testing.expectEqual(@as(usize, 1), seen);
     }
 }
 

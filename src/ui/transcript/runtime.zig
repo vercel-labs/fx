@@ -159,7 +159,7 @@ const JoinedPageStore = struct {
     archived: []const TranscriptEntry,
     held: []const TranscriptEntry,
 
-    fn len(self: JoinedPageStore) usize {
+    pub fn len(self: JoinedPageStore) usize {
         return self.trimmed + self.archived.len + self.held.len;
     }
 
@@ -180,6 +180,11 @@ const JoinedPageStore = struct {
         return entry == .raw_bytes and
             entry.raw_bytes.class == .command_output and
             entry.raw_bytes.tail_trimmed;
+    }
+
+    fn trimmedRowsCost(entry: TranscriptEntry) usize {
+        if (!isEmptyTrimmedCommandOutput(entry)) return 1;
+        return @max(entry.raw_bytes.trimmed_rows, 1);
     }
 
     fn countsTowardPage(self: JoinedPageStore, index: usize) bool {
@@ -212,9 +217,15 @@ const JoinedPageStore = struct {
         return entry == .raw_bytes and entry.raw_bytes.class == .tool_status;
     }
 
+    /// What the entry adds to a page's render: an empty trimmed row stands
+    /// for the rows compacted into it, which the page draws from the replay.
+    pub fn cost(self: JoinedPageStore, index: usize) usize {
+        return trimmedRowsCost(self.entryAt(index) orelse return 1);
+    }
+
     fn sourceRange(self: JoinedPageStore, request: full_transcript_page.Request) full_transcript_page.SourceRange {
         const total = self.len();
-        var range = full_transcript_page.sourceRange(request, total);
+        var range = full_transcript_page.weightedSourceRange(request, self);
         if (range.start > self.trimmed and range.start < total and self.isEmptyTrimmedAt(range.start)) {
             while (range.start > self.trimmed and self.isEmptyTrimmedAt(range.start - 1)) {
                 range.start -= 1;
@@ -5221,6 +5232,28 @@ test "prepared canonical command mutation stays bounded across twenty four thous
     }
 }
 
+test "a command output batch that keeps no record leaves the replaceable line after it" {
+    // #6343's deep review: a batch whose first record alone is over the
+    // command's retention cap keeps no record and appends no entry, so the
+    // tail does not change and its replaceable line stays.
+    const alloc = testing_allocator.no_resize;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    runtime.notebook.command_output_block_cap = 4096;
+    var metrics: Metrics = .{};
+    // Past the compact rows, so the next whole record goes as a batch.
+    for (0..command_output_runtime.compact_output_row_limit + 1) |_| {
+        try runtime.writeCommandOutputChunk(alloc, &metrics, test_command_output_styles, .stdout, "r\n", true);
+    }
+    const line = try runtime.appendReplaceableTranscriptLine(alloc, &metrics, "STATUS_ONE\n");
+    const entries_len = runtime.notebook.entries.items.len;
+    const too_big = text_utils.repeat("x", 5000) ++ "\n";
+    try runtime.writeCommandOutputChunk(alloc, &metrics, test_command_output_styles, .stdout, too_big, true);
+    try std.testing.expect(runtime.notebook.command_output_blocks.items[0].retention_overflow);
+    try std.testing.expectEqual(entries_len, runtime.notebook.entries.items.len);
+    try std.testing.expectEqual(line, runtime.replaceableEntryId().?);
+}
+
 test "oversized open command record stops growing after overflow" {
     const alloc = testing_allocator.no_resize;
     var runtime = TranscriptRuntime{
@@ -8984,13 +9017,7 @@ pub const TranscriptRuntime = struct {
         const id = lifecycle_id orelse return null;
         for (self.notebook.command_output_blocks.items) |block| {
             if (!command_output_runtime.sameLifecycleId(block.lifecycle_id, id)) continue;
-            if (block.entry_id) |entry_id| return entry_id;
-            if (block.live_entry_ids.items.len > 0) return block.live_entry_ids.items[0];
-            if (block.source_entry_ids.items.len > 0) return block.source_entry_ids.items[0];
-            for (block.lines.items) |line| {
-                if (line.entry_id) |entry_id| return entry_id;
-            }
-            return null;
+            return command_output_runtime.commandBlockEntryId(block);
         }
         return null;
     }
@@ -9069,24 +9096,7 @@ pub const TranscriptRuntime = struct {
         source_entry_id: u32,
     ) ?u32 {
         for (self.notebook.command_output_blocks.items) |block| {
-            var owns_source = block.entry_id == source_entry_id;
-            if (!owns_source) {
-                for (block.source_entry_ids.items) |source_id| {
-                    if (source_id == source_entry_id) {
-                        owns_source = true;
-                        break;
-                    }
-                }
-            }
-            if (!owns_source) {
-                for (block.live_entry_ids.items) |live_entry_id| {
-                    if (live_entry_id == source_entry_id) {
-                        owns_source = true;
-                        break;
-                    }
-                }
-            }
-            if (!owns_source) continue;
+            if (!command_output_runtime.commandBlockOwnsEntry(block, source_entry_id)) continue;
             const lifecycle_id = block.lifecycle_id orelse return null;
             for (self.notebook.tool_details.items) |detail| {
                 if (command_output_runtime.sameLifecycleId(
@@ -10442,6 +10452,11 @@ pub const TranscriptRuntime = struct {
         debug_trace.logf("scroll", "footer_close_reset footer_bottom={d} terminal_rows={d} source_visual_rows={d} committed_footer_rows={d} footer_picker_rows={d} footer_banner_rows={d} footer_surface_opening={any}", .{ plan.layout.footer_area.bottom, self.layout.rows, source_rows, self.committed_frame_layout.footer_area.height(), input.footer.picker_rows, input.footer.banner_rows, footer_surface_opening });
         // Pinned by resize_tests.zig "a footer surface closed after transcript growth leaves the composer on the bottom row".
         try self.requestTerminalReset(metrics);
+        // This frame paints the reset from the viewport it just anchored, so
+        // that anchor's invalidation belongs to this frame. Left pending, it
+        // would refuse the next frame's append and force a full repaint
+        // (FXC-4207). Every other pending invalidation stays.
+        self.render_requests.dropPendingInvalidation(.{ .reason = .viewport_reanchor, .top = self.owned_top_row, .bottom = self.layout.rows });
         var reset_input = input;
         reset_input.owned_top = self.owned_top_row;
         return render_engine.frame_fixed_point.solve(Context, ctx, reset_input, prepare_candidate, resolve_candidate);
@@ -10636,6 +10651,10 @@ pub const TranscriptRuntime = struct {
             .stable => |value| value,
             .invalid, .recovering => return null,
         };
+        // A split view is not the flow's rows in order, so its commit makes
+        // no anchor (`consumeTranscriptTransition`, FXC-4206): readers of a
+        // stable anchor's selection rely on it.
+        if (@import("builtin").optimize == .debug) std.debug.assert(!anchor.selection.split_active);
         if (!std.mem.startsWith(u8, rendered_flow, anchor.flow)) return null;
         return .{
             .selection = anchor.selection,
@@ -12779,10 +12798,10 @@ pub const TranscriptRuntime = struct {
             .stable => |value| value,
             .invalid, .recovering => return null,
         };
-        // Only the append's own states seed the paint, as before the proof
-        // kept one. The proof's state is at any visual row, also inside a
-        // wrapped line, and a paint resumed from there carries that row's
-        // style onto the rows after it (`tests/e2e/ask-presentation.test.ts`
+        // Only the append's own states seed the projection resume, as before
+        // the proof kept one. The proof's state is at any visual row, also
+        // inside a wrapped line, and a paint resumed from there carries that
+        // row's style onto the rows after it (`tests/e2e/ask-presentation.test.ts`
         // "TTY tables on a four-column pane keep their styles and links out
         // of the text after them").
         var append_states = anchor.flow_boundaries;
@@ -13202,7 +13221,6 @@ pub const TranscriptRuntime = struct {
         self: *const TranscriptRuntime,
         prepared: *const transcript_painter.PreparedTranscriptSurfacePaint,
         scroll_facts: TranscriptScrollFacts,
-        destructive_invalidation: bool,
         target_flow: []const u8,
         target_history_visual_offset: u32,
         proof: FrameProof,
@@ -13221,54 +13239,52 @@ pub const TranscriptRuntime = struct {
                     target_history_visual_offset,
                 );
                 // A history replay writes its rows from the transcript top
-                // and needs nothing from the screen a destructive
-                // invalidation spoiled. The plan grants those rows without
-                // knowing about the invalidation, so the replay cannot wait
-                // on it either; only a continuation of the retained screen
-                // does.
-                if (!destructive_invalidation or replay_from_history) {
-                    if (replay_from_history) {
-                        const replay = self.compatibleCommittedHistoryReplayRange(
-                            prepared,
-                            anchor,
-                            target_flow,
-                            target_history_visual_offset,
-                        );
-                        if (replay) |history_replay| {
-                            return .{
-                                .flow_len = history_replay.flow_start,
-                                .history_replay = history_replay,
-                                .visual_offset = anchor.history_visual_offset,
-                                .visual_rows = projectionVisualRowsInArea(
-                                    anchor.total_visual_rows,
-                                    anchor.history_visual_offset,
-                                    self.committed_frame_layout.transcript_area,
-                                ),
-                                .cursor_row = self.committed_frame_layout.transcript_area.top,
-                                .cursor_col = 1,
-                            };
-                        }
-                    }
-                    if (!destructive_invalidation and
-                        proof.view_shown and self.committedLayoutMatches(anchor) and
-                        target_flow.len >= anchor.flow.len and
-                        std.mem.startsWith(u8, target_flow, anchor.flow))
-                    {
-                        // The append starts where the cursor stands in the
-                        // flow: before a line end the cursor still owes.
-                        const flow_len = anchorCursorFlowOffset(anchor) orelse return null;
+                // and needs nothing from the screen.
+                if (replay_from_history) {
+                    const replay = self.compatibleCommittedHistoryReplayRange(
+                        prepared,
+                        anchor,
+                        target_flow,
+                        target_history_visual_offset,
+                    );
+                    if (replay) |history_replay| {
                         return .{
-                            .flow_len = flow_len,
-                            .visual_offset = committedProjectionVisualOffset(anchor),
+                            .flow_len = history_replay.flow_start,
+                            .history_replay = history_replay,
+                            .visual_offset = anchor.history_visual_offset,
                             .visual_rows = projectionVisualRowsInArea(
                                 anchor.total_visual_rows,
-                                committedProjectionVisualOffset(anchor),
+                                anchor.history_visual_offset,
                                 self.committed_frame_layout.transcript_area,
                             ),
-                            .cursor_row = anchor.cursor_row,
-                            .cursor_col = anchor.cursor_col,
+                            .cursor_row = self.committed_frame_layout.transcript_area.top,
+                            .cursor_col = 1,
                         };
                     }
+                }
+                // The screen proof says whether the screen still holds the
+                // anchor's view; it already stops at rows the shadow does
+                // not follow (`screen_proof.run`, `shadowStaleFrom`), so no
+                // pending invalidation decides it a second time: the plan
+                // has granted the rows this append writes (FXC-4207).
+                if (proof.view_shown and self.committedLayoutMatches(anchor) and
+                    target_flow.len >= anchor.flow.len and
+                    std.mem.startsWith(u8, target_flow, anchor.flow))
+                {
+                    // The append starts where the cursor stands in the
+                    // flow: before a line end the cursor still owes.
+                    const flow_len = anchorCursorFlowOffset(anchor) orelse return null;
+                    return .{
+                        .flow_len = flow_len,
+                        .visual_offset = committedProjectionVisualOffset(anchor),
+                        .visual_rows = projectionVisualRowsInArea(
+                            anchor.total_visual_rows,
+                            committedProjectionVisualOffset(anchor),
+                            self.committed_frame_layout.transcript_area,
+                        ),
+                        .cursor_row = anchor.cursor_row,
+                        .cursor_col = anchor.cursor_col,
+                    };
                 }
             },
             .recovering => |receipt| {
@@ -13466,10 +13482,10 @@ pub const TranscriptRuntime = struct {
         replay_displaced_footer_history: bool,
     ) !TranscriptScrollFacts {
         switch (self.transcript_commit_state) {
-            // The projection resumes at the top of the visible rows, at or
-            // after where the last append started: seed that kept state so
-            // it advances from there instead of feeding the flow from 0.
-            .stable => if (prepared.projection_resume_flow_offset == null) {
+            // Seed the kept state where the last append started, so a
+            // projection resume at or after it advances from there instead
+            // of feeding the flow from 0.
+            .stable => if (prepared.projection_seed == null) {
                 if (self.keptProjectionSeed(prepared.bytes)) |kept| {
                     try transcript_painter.seedPreparedPresentationBoundary(alloc, prepared, kept.offset, kept.presentation());
                 }
@@ -13786,7 +13802,6 @@ pub const TranscriptRuntime = struct {
         const append_base = try self.resolveTransitionAppendBase(
             prepared,
             scroll_facts,
-            destructive_invalidation,
             target_flow,
             target.history_visual_offset,
             proof,
@@ -14272,7 +14287,16 @@ pub const TranscriptRuntime = struct {
             transition.retention_identity = .{};
 
             self.notebook.last_rendered_cols = transition.target_layout.terminal_cols;
-            if (self.flow_unwritten) {
+            const screen_in_flow_order = !transition.selection.split_active;
+            if (!screen_in_flow_order) {
+                // A split selection shows rows that do not follow each other
+                // in the flow, so the screen is not the flow's rows from an
+                // offset, in order, and is not a stable screen. None of the
+                // flow is on the terminal in order yet: the next frame paints
+                // its view in place and owes every row above it (FXC-4206).
+                self.transcript_commit_state.deinit(alloc);
+                self.flow_unwritten = true;
+            } else if (self.flow_unwritten) {
                 self.flow_unwritten = false;
                 if (comptime @import("builtin").is_test) {
                     if (transition.visual_offset > transition.history_visual_offset) self.test_first_commits_owing_rows += 1;
@@ -14318,8 +14342,9 @@ pub const TranscriptRuntime = struct {
             previous_cache.deinit(alloc);
             debug_trace.logf(
                 "scroll",
-                "transcript_transition_commit state=stable start={d} visual_offset={d} history_visual_offset={d} layout_id={x} cursor={d},{d}",
+                "transcript_transition_commit state={s} start={d} visual_offset={d} history_visual_offset={d} layout_id={x} cursor={d},{d}",
                 .{
+                    if (screen_in_flow_order) "stable" else "invalid_split",
                     transition.selection.start_line,
                     transition.visual_offset,
                     transition.history_visual_offset,
@@ -15002,12 +15027,6 @@ pub const TranscriptRuntime = struct {
     /// (`transcript_io.owedOutputHandle`).
     pub fn owedOutputHandle(self: *const TranscriptRuntime) ?std.posix.fd_t {
         return transcript_io.owedOutputHandle(self);
-    }
-
-    /// False while a busy terminal still cannot take the rest of the last
-    /// write; no frame is built until it can (`transcript_io.terminalTakesBytes`).
-    pub fn terminalTakesBytes(self: *TranscriptRuntime) bool {
-        return transcript_io.terminalTakesBytes(self);
     }
 
     /// The terminal holds the last frame fx committed, whole: no frame a busy
@@ -15719,7 +15738,8 @@ pub const TranscriptRuntime = struct {
         if (request.anchor == .archive) {
             // An older cycle's page comes from the cycle's own entries.
             const held = self.archiveFor(request.anchor.archive.back) orelse return error.TranscriptArchiveNotLoaded;
-            const range = full_transcript_page.sourceRange(request, held.runtime.notebook.entries.items.len);
+            const cycle = JoinedPageStore{ .archived = &.{}, .held = held.runtime.notebook.entries.items };
+            const range = full_transcript_page.weightedSourceRange(request, cycle);
             var source = try self.snapshotArchivedRange(held, request, range);
             source.range = range;
             return source;
@@ -16062,6 +16082,9 @@ pub const TranscriptRuntime = struct {
             if (snapshotContainsEntry(entries, entry_id)) return true;
         }
         const page_bounds = bounds orelse return false;
+        for (block.pruned_ranges.items) |range| {
+            if (range.anchor_entry_id >= page_bounds.min and range.anchor_entry_id <= page_bounds.max) return true;
+        }
         return sortedEntryIdsIntersect(block.source_entry_ids.items, page_bounds) or
             sortedEntryIdsIntersect(block.live_entry_ids.items, page_bounds);
     }
@@ -16650,7 +16673,7 @@ pub const TranscriptRuntime = struct {
                     collapsed.bottom,
                 },
             );
-            shell.render_requests.replacePendingInvalidation(collapsed);
+            shell.render_requests.replacePendingInvalidation(collapsed, range);
         } else {
             shell.render_requests.requestInvalidation(range);
         }
@@ -16802,7 +16825,7 @@ fn resolveRecoveryMaterializedEndpoint(
         planned.flow_len = null;
         return planned;
     }
-    if (band_replay) if (result.cut) |cut| if (cut == .document_clear) {
+    if (band_replay and result.cut == .document_clear) {
         // The bytes stopped in the band clear before the replay's rows: no
         // row of the frame reached the terminal, and the clear may have
         // erased rows of the frame before, so the end the frame started from
@@ -16811,7 +16834,7 @@ fn resolveRecoveryMaterializedEndpoint(
         var before = transition.materialized_without_append;
         before.flow_len = null;
         return before;
-    };
+    }
     if (commit.complete or !endpointResumable(transition)) return planned;
     return if (result.document_append_applied()) planned else transition.materialized_without_append;
 }
@@ -17377,6 +17400,33 @@ test "resume recovery selects a safe materialized endpoint for every outcome" {
     try std.testing.expectEqual(@as(u32, 1), absent.materialized_visual_offset);
     try std.testing.expectEqual(@as(u16, 1), absent.materialized_visual_rows);
     try std.testing.expectEqual(@as(?usize, 6), absent.materialized_flow_len);
+
+    // A history replay cut in its band clear wrote none of its rows and may
+    // have erased rows of the frame before, so it resumes from before its
+    // append with no end known. One cut inside its document resumes from
+    // before its append with the end it started from (FXC-3246).
+    transition.document_append = .{ .bytes = "first\n", .start_row = 2, .start_col = 3, .clear = .{ .rows = 4 } };
+    transition.materialized_without_append = runtime.materializedEndpointWithoutAppend(false, transition.document_append, planned);
+    try std.testing.expect(transition.materialized_without_append.flow_len != null);
+    var clear_cut = result;
+    clear_cut.cut = .document_clear;
+    var unknown_end = transition.materialized_without_append;
+    unknown_end.flow_len = null;
+    try std.testing.expectEqualDeep(unknown_end, resolveRecoveryMaterializedEndpoint(&transition, clear_cut, commit));
+    var document_cut = result;
+    document_cut.cut = .document_append;
+    try std.testing.expectEqualDeep(transition.materialized_without_append, resolveRecoveryMaterializedEndpoint(&transition, document_cut, commit));
+    // A replay cut before its append wrote nothing, so nothing was erased:
+    // it keeps the end it started from.
+    var early_cut = result;
+    early_cut.cut = .before_document_append;
+    try std.testing.expectEqualDeep(transition.materialized_without_append, resolveRecoveryMaterializedEndpoint(&transition, early_cut, commit));
+    // An append with no band clear cut in its leading move erased no row
+    // either, so it keeps that end too.
+    transition.document_append = .{ .bytes = "first\n", .start_row = 2, .start_col = 3 };
+    transition.materialized_without_append = runtime.materializedEndpointWithoutAppend(false, transition.document_append, planned);
+    try std.testing.expect(transition.materialized_without_append.flow_len != null);
+    try std.testing.expectEqualDeep(transition.materialized_without_append, resolveRecoveryMaterializedEndpoint(&transition, clear_cut, commit));
 }
 
 test "a partial publication keeps its flow and debt and requests the next frame" {
@@ -18471,6 +18521,27 @@ test "frame invalidation overflow collapses to owned band with dominant reason" 
     try std.testing.expectEqual(@as(u16, 24), pending.ranges()[0].bottom);
 }
 
+test "an external clear that overflows the pending ranges still marks the shadow stale" {
+    var runtime = TranscriptRuntime{ .layout = invalidationTestLayout(), .owned_top_row = 7 };
+    defer runtime.deinit(std.testing.allocator);
+
+    var i: u8 = 0;
+    while (i < render_engine.paint_plan.max_frame_invalidation_ranges) : (i += 1) {
+        const row: u16 = 7 + i;
+        try runtime.recordFrameInvalidation(.{ .reason = .partial_write, .top = row, .bottom = row });
+    }
+    try std.testing.expectEqual(@as(u16, std.math.maxInt(u16)), runtime.render_requests.shadowStaleFrom());
+
+    // The collapse keeps `partial_write`, the more severe reason, but the
+    // clear still says the shadow does not follow the terminal from row 12
+    // (`tests/tla/screen_proof/ScreenProof.tla` ShadowDiverges).
+    try runtime.recordFrameInvalidation(.{ .reason = .external_clear, .top = 12, .bottom = 12 });
+    const pending = runtime.render_requests.pendingInvalidations();
+    try std.testing.expectEqual(@as(u8, 1), pending.len);
+    try std.testing.expectEqual(render_engine.paint_plan.FrameInvalidationReason.partial_write, pending.ranges()[0].reason);
+    try std.testing.expectEqual(@as(u16, 12), runtime.render_requests.shadowStaleFrom());
+}
+
 test "preserved row acknowledgment lowers ownership and viewport boundaries" {
     var runtime = TranscriptRuntime{
         .layout = invalidationTestLayout(),
@@ -18703,7 +18774,7 @@ fn expectHistoryReplayBoundary(target_flow: []const u8, source_pending_wrap: boo
     try std.testing.expect(!transition.document_append.isEmpty());
     try std.testing.expect(!transition.document_append.start_pending_wrap);
     try std.testing.expectEqual(@as(u16, 1), transition.document_append.start_col);
-    const base = (try runtime.resolveTransitionAppendBase(&prepared, facts, false, transition.target_flow, facts.target_visual_offset, .{})).?;
+    const base = (try runtime.resolveTransitionAppendBase(&prepared, facts, transition.target_flow, facts.target_visual_offset, .{})).?;
     var boundary = try transcript_painter.prepareTranscriptDocumentAppend(alloc, transition.target_flow, layout.cols, base.flow_len, base.flow_len, false);
     defer boundary.deinit(alloc);
     try std.testing.expectEqual(source_pending_wrap, boundary.start_pending_wrap);
@@ -18812,7 +18883,7 @@ fn expectResetGetsNoAppendBase(runtime: *TranscriptRuntime, alloc: Allocator) !v
         var proof_save: ?FlowBoundary = null;
         defer if (proof_save) |*boundary| boundary.deinit(alloc);
         const proof = try runtime.frameProof(alloc, &prepared, source.bytes, prepared.projectionArea(), &proof_save);
-        const base = try runtime.resolveTransitionAppendBase(&prepared, facts, false, source.bytes, facts.target_visual_offset, proof);
+        const base = try runtime.resolveTransitionAppendBase(&prepared, facts, source.bytes, facts.target_visual_offset, proof);
         if (reset) {
             try std.testing.expect(base == null);
         } else {
@@ -18934,7 +19005,6 @@ test "history replay starts at committed source top and follows resize eligibili
     const append_base = (try runtime.resolveTransitionAppendBase(
         &prepared,
         facts,
-        false,
         source.bytes,
         facts.target_visual_offset,
         proof,
@@ -18960,7 +19030,6 @@ test "history replay starts at committed source top and follows resize eligibili
     const resize_append_base = (try runtime.resolveTransitionAppendBase(
         &prepared,
         resize_facts,
-        false,
         source.bytes,
         resize_facts.target_visual_offset,
         proof,
@@ -19221,7 +19290,7 @@ fn recoveringAppendBaseForShownWith(
     var save: ?FlowBoundary = null;
     defer if (save) |*boundary| boundary.deinit(alloc);
     const proof = try runtime.frameProof(alloc, &prepared, source.bytes, area, &save);
-    const base = try runtime.resolveTransitionAppendBase(&prepared, facts, false, source.bytes, facts.target_visual_offset, proof);
+    const base = try runtime.resolveTransitionAppendBase(&prepared, facts, source.bytes, facts.target_visual_offset, proof);
     if (rewritten) |row| if (base) |resolved| {
         const shadow = runtime.shadow_vt orelse return error.TestExpectedShadowVt;
         try shadow.rowTextTrimmed(resolved.cursor_row, &row.shown);
@@ -20494,7 +20563,7 @@ fn testCommandOutputState(runtime: *const TranscriptRuntime, alloc: Allocator) !
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const writer = &out.writer;
-    try writer.print("next={d} open={?d}\n", .{ runtime.notebook.next_entry_id, runtime.notebook.command_output_display.open_command_block });
+    try writer.print("next={d} open={?d} floor={d}\n", .{ runtime.notebook.next_entry_id, runtime.notebook.command_output_display.open_command_block, runtime.notebook.derived.floor() });
     for (runtime.notebook.entries.items) |entry| {
         try writer.print("entry {d}", .{entry.id()});
         if (entry == .raw_bytes) try writer.print(" {t} {s}", .{ entry.raw_bytes.class, entry.raw_bytes.bytes });
@@ -20549,8 +20618,127 @@ fn decodedWriteKeepsNotebookOnFailure(earlier: []const u8, write: []const u8) !v
     }
 }
 
+test "a decoded command output write that fails an allocation keeps the replaceable line before it" {
+    // #6290's deep review: the write's undo gave back the entries but not
+    // the replaceable line that its append ended.
+    const alloc = testing_allocator.no_resize;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var runtime = testCommandOutputRuntime();
+        defer runtime.deinit(alloc);
+        var metrics: Metrics = .{};
+        const line = try runtime.appendReplaceableTranscriptLine(alloc, &metrics, "STATUS_ONE\n");
+        const start = runtime.notebook.replaceable_start;
+
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        runtime.writeCommandOutputChunk(failing.allocator(), &metrics, test_command_output_styles, .stdout, "one\ntw", true) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(line, runtime.replaceableEntryId().?);
+            try std.testing.expectEqual(start, runtime.notebook.replaceable_start);
+            continue;
+        };
+        try std.testing.expect(!failing.has_induced_failure);
+        try std.testing.expect(runtime.replaceableEntryId() == null);
+        return;
+    }
+}
+
 test "a decoded command output write that fails an allocation leaves the notebook as it was" {
     try decodedWriteKeepsNotebookOnFailure("", "one\ntw");
     try decodedWriteKeepsNotebookOnFailure("one\ntw", "o\nthree\rTHREE\nfo");
     try decodedWriteKeepsNotebookOnFailure("a\rb", "c\x1b[31md\n\xc3");
+}
+
+test "a decoded command output write updates the anchor of a pruned range before the block's lines" {
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: Metrics = .{};
+    try runtime.writeCommandOutputChunk(alloc, &metrics, test_command_output_styles, .stdout, "one\ntwo\nthree\n", true);
+    for (0..3) |_| try std.testing.expect(try command_output_runtime.trimRetainedCommandOutputLine(&runtime, alloc, 0, 0));
+    _ = try command_output_runtime.syncCommandOutputBlockEntries(&runtime, alloc);
+    try std.testing.expect(runtime.notebook.command_output_blocks.items[0].pruned_ranges.items.len > 0);
+
+    // An escape sequence takes the decoder, not the count of plain rows.
+    try runtime.writeCommandOutputChunk(alloc, &metrics, test_command_output_styles, .stdout, "\x1b[1mfour\nfive\nsix\nseven\neight\nnine\n", true);
+    try std.testing.expect(runtime.notebook.command_output_blocks.items[0].lines.items.len > 0);
+    // The write left every entry as a full sync of every block would.
+    try std.testing.expect(!try command_output_runtime.syncCommandOutputBlockEntries(&runtime, alloc));
+}
+
+/// Writes three lines to a command's output and prunes every one, so the
+/// block shows rows only on the anchor of its pruned range. Returns the
+/// anchor's index in the entries.
+fn testPruneEveryCommandOutputLine(runtime: *TranscriptRuntime, alloc: Allocator, lifecycle_id: ?types.ToolLifecycleId) !usize {
+    var metrics: Metrics = .{};
+    if (lifecycle_id) |id| {
+        try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, test_command_output_styles, id, .stdout, "one\ntwo\nthree\n", true);
+    } else {
+        try runtime.writeCommandOutputChunk(alloc, &metrics, test_command_output_styles, .stdout, "one\ntwo\nthree\n", true);
+    }
+    for (0..3) |_| try std.testing.expect(try command_output_runtime.trimRetainedCommandOutputLine(runtime, alloc, 0, 0));
+    _ = try command_output_runtime.syncCommandOutputBlockEntries(runtime, alloc);
+    const block = runtime.notebook.command_output_blocks.items[0];
+    try std.testing.expectEqual(@as(?u32, null), block.entry_id);
+    try std.testing.expectEqual(@as(usize, 0), block.live_entry_ids.items.len + block.source_entry_ids.items.len);
+    try std.testing.expectEqual(@as(usize, 1), block.pruned_ranges.items.len);
+    const anchor = block.pruned_ranges.items[0].anchor_entry_id;
+    for (runtime.notebook.entries.items, 0..) |entry, index| {
+        if (entry.id() == anchor) return index;
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "a write to a command whose lines are all pruned notes the anchor of its pruned range" {
+    // #6369's deep review: the note took the block's own entry and its
+    // lines' entries, and missed its pruned ranges' anchors.
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const anchor_index = try testPruneEveryCommandOutputLine(&runtime, alloc, null);
+    runtime.notebook.derived.settle();
+
+    var metrics: Metrics = .{};
+    try runtime.writeCommandOutputChunk(alloc, &metrics, test_command_output_styles, .stdout, "four\nfive\n", true);
+    try std.testing.expectEqual(@as(usize, 5), runtime.notebook.command_output_blocks.items[0].total_lines);
+    try std.testing.expect(runtime.notebook.derived.floor() <= anchor_index);
+}
+
+test "every lookup of a command's entries counts the anchors of its pruned ranges" {
+    // #6369's deep review: these lookups read the block's own entry and its
+    // lines' entries, and missed its pruned ranges' anchors.
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const id = types.ToolLifecycleId{ .turn_id = 4, .call_id = "command-pruned" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "run_command",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"printf demo\"}",
+    } });
+    const anchor_index = try testPruneEveryCommandOutputLine(&runtime, alloc, id);
+    const anchor = runtime.notebook.entries.items[anchor_index].id();
+    const status_entry_id = runtime.toolActivityRecord(id).?.entry_id;
+
+    try std.testing.expectEqual(anchor, command_output_runtime.openCommandOutputDirtyEntryId(&runtime).?);
+    try std.testing.expectEqual(anchor, command_output_runtime.commandOutputDirtyEntryIdForLifecycle(&runtime, id).?);
+    try std.testing.expectEqual(anchor, runtime.commandOutputEntryIdForLifecycle(id).?);
+    try std.testing.expectEqual(status_entry_id, runtime.detailEntryIdForCommandOutputSource(anchor).?);
+}
+
+test "a Ctrl+O page that holds only a pruned range's anchor takes the command's block" {
+    // #6369's deep review: the page took a block by its own entry and its
+    // lines' entries, and missed its pruned ranges' anchors.
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const anchor_index = try testPruneEveryCommandOutputLine(&runtime, alloc, null);
+    const page = runtime.notebook.entries.items[anchor_index .. anchor_index + 1];
+    try std.testing.expect(TranscriptRuntime.snapshotCommandBlockIntersects(
+        page,
+        TranscriptRuntime.snapshotEntryIdBounds(page),
+        runtime.notebook.command_output_blocks.items[0],
+    ));
 }

@@ -2846,6 +2846,118 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
     TIMEOUT,
   );
 
+  // The bytes after a late end marker in its delivery came with the paste,
+  // such as the rest of a paste that held an end marker of its own. In an
+  // amendment on Yes, an Enter among them would approve and run the command.
+  test(
+    "an Enter after the end marker in the late rest of a paste that stalled in an amendment approves nothing",
+    async () => {
+      const ctx = await openApprovalPrompt("late amendment rest");
+      const accepted = join(ctx.root.workspace, "generic-preview-accepted.txt");
+
+      await ctx.session.sendKeys("Tab");
+      await ctx.session.sendLiteralText("keep");
+      await waitForPaneState(ctx.session, "amendment on Yes", (value) =>
+        hasApprovalSelection(value, 1, "Yes, keep"),
+      );
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("part1")));
+      await waitForInputTrace(ctx.tracePath, "approval amendment paste dropped bytes=5 reason=stalled");
+      // One delivery: the rest, its end marker, an Enter, and the end marker
+      // of the paste that held one.
+      await ctx.session.sendHexBytes(concatHex(textHex("part2"), PASTE_END, ["0d"], PASTE_END));
+      const trace = await waitForInputTrace(
+        ctx.tracePath,
+        "approval amendment paste late input dropped bytes=6 reason=late_end_marker",
+      );
+      expect(trace).not.toContain("part2");
+      const pane = await ctx.session.waitForText("Input that arrived right after the paste", TIMEOUT);
+      expect(pane).toContain(APPROVAL_PROMPT);
+      expect(hasApprovalSelection(pane, 1, "Yes, keep")).toBe(true);
+      expect(ctx.gateway.requests).toHaveLength(1);
+      expect(existsSync(accepted)).toBe(false);
+
+      // The person's own Enter, in a later delivery, approves.
+      await ctx.session.sendKeys("Enter");
+      await ctx.session.waitForText("late amendment rest handled", TIMEOUT);
+      expect(existsSync(accepted)).toBe(true);
+      expect(requestContainsExactString(ctx.gateway.requests[1]!.body, "keep")).toBe(true);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  // After a stall, a start marker in the late end marker's delivery opens the
+  // paste's next block. Its markers frame it, so the Ctrl+C bytes inside it
+  // are pasted: they deny nothing.
+  test(
+    "Ctrl+C bytes inside the next block of a paste that stalled over an approval deny nothing",
+    async () => {
+      const ctx = await openApprovalPrompt("late block rest");
+      const accepted = join(ctx.root.workspace, "generic-preview-accepted.txt");
+
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("part1")));
+      await waitForInputTrace(ctx.tracePath, "decision prompt paste dropped bytes=5 reason=stalled");
+      await ctx.session.sendHexBytes(concatHex(
+        textHex("tail1"),
+        PASTE_END,
+        PASTE_START,
+        textHex("X"),
+        ["03", "03", "03"],
+        textHex("Y"),
+        PASTE_END,
+      ));
+      await waitForInputTrace(
+        ctx.tracePath,
+        "decision prompt paste late input dropped bytes=10 reason=late_end_marker",
+      );
+      const pane = await ctx.session.waitForText("Input that arrived right after the paste", TIMEOUT);
+      expect(pane).toContain(APPROVAL_PROMPT);
+      expect(ctx.gateway.requests).toHaveLength(1);
+      expect(existsSync(accepted)).toBe(false);
+
+      await resolveApprovalWithDeny(ctx.session);
+      await ctx.session.waitForText("late block rest handled", TIMEOUT);
+      expect(ctx.gateway.requests).toHaveLength(2);
+      expect(existsSync(accepted)).toBe(false);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
+  // The next block of a decision's paste can pause in transit too. No quiet
+  // gap ends its hold, so a digit or an Enter that comes after the pause
+  // approves nothing (vercel-labs/fx/204).
+  test(
+    "a digit or an Enter after a pause in the next block of a paste that stalled over an approval runs nothing",
+    async () => {
+      const ctx = await openApprovalPrompt("paused block rest");
+      const accepted = join(ctx.root.workspace, "generic-preview-accepted.txt");
+
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("part1")));
+      await waitForInputTrace(ctx.tracePath, "decision prompt paste dropped bytes=5 reason=stalled");
+      await ctx.session.sendHexBytes(concatHex(textHex("tail1"), PASTE_END, PASTE_START, textHex("X")));
+      // The pause is the input: longer than a stall.
+      await sleep(1500);
+      await ctx.session.sendHexBytes(textHex("1"));
+      await ctx.session.sendHexBytes(["0d"]);
+      await ctx.session.sendHexBytes(PASTE_END);
+      const trace = await waitForInputTrace(
+        ctx.tracePath,
+        "decision prompt paste late input dropped bytes=8 reason=late_end_marker",
+      );
+      expect(trace).not.toContain("late input dropped bytes=6 reason=stalled");
+      expect(await ctx.session.capturePane()).toContain(APPROVAL_PROMPT);
+      expect(ctx.gateway.requests).toHaveLength(1);
+      expect(existsSync(accepted)).toBe(false);
+
+      await resolveApprovalWithDeny(ctx.session);
+      await ctx.session.waitForText("paused block rest handled", TIMEOUT);
+      expect(existsSync(accepted)).toBe(false);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
   // A paste can pause in transit for any length of time, so no timer can
   // tell a paused paste from an ended one. A paste over an approval stays a
   // paste until its end marker, and a digit it sends after a long pause
@@ -5296,6 +5408,86 @@ describe("terminal status signals on a direct PTY", () => {
   );
 
   test(
+    "an open question box, its footer, and its status report come back after Ctrl+L and a same-size SIGWINCH",
+    async () => {
+      // A terminal attached again, as by dtach, starts blank and asks fx to
+      // draw again with Ctrl+L or a SIGWINCH at the size fx already had.
+      const root = createIsolatedRoot("ask");
+      const gateway = startFakeGateway([
+        outerToolCalls([{ id: "redraw_question", name: "ask_user_question", input: JSON.parse(VALID_QUESTION_ARGUMENTS) }]),
+        outerText("redraw question answered"),
+      ]);
+      gateways.push(gateway);
+      const ptyDir = join(root.root, "pty");
+      mkdirSync(ptyDir, { recursive: true });
+      const pty = await PtySession.launch({
+        bin: FX_BIN,
+        cwd: root.workspace,
+        dir: ptyDir,
+        cols: 100,
+        rows: 30,
+        env: definedStringEnv({
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          TERM: "xterm-256color",
+          FX_SOUND: "0",
+          ...fakeGatewayEnv(root, gateway),
+        }),
+      });
+      const blocked = "\x1b]7501;state=blocked:kind=question:app=fx:msg=";
+      const footerHint = "enter answer";
+      const paintedAgain = async (from: number) =>
+        await pty.waitForOutput((out) => {
+          const after = out.slice(from);
+          return after.includes(QUESTION_PROMPT) && after.includes(footerHint) && after.includes(blocked);
+        }, TIMEOUT / 6);
+      try {
+        expect(await pty.waitForOutput((out) => out.includes("\x1b]7501;state=idle:app=fx\x1b\\"), TIMEOUT)).toBe(true);
+        pty.write("Ask the redraw question.\r");
+        expect(
+          await pty.waitForOutput((out) => out.includes(blocked) && out.includes(footerHint), TIMEOUT),
+        ).toBe(true);
+        expect(await pty.waitForQuietOutput(300, TIMEOUT)).toBe(true);
+
+        const beforeCtrlL = pty.output().length;
+        pty.write("\x0c");
+        expect(await paintedAgain(beforeCtrlL)).toBe(true);
+        expect(await pty.waitForQuietOutput(300, TIMEOUT)).toBe(true);
+
+        const beforeWinch = pty.output().length;
+        process.kill(pty.pid, "SIGWINCH");
+        expect(await paintedAgain(beforeWinch)).toBe(true);
+        expect(await pty.waitForQuietOutput(300, TIMEOUT)).toBe(true);
+
+        // The question is still open and still answers.
+        pty.write("2");
+        expect(
+          await pty.waitForOutput((out) => out.includes("\x1b]7501;state=done:app=fx\x1b\\"), TIMEOUT),
+        ).toBe(true);
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.requests[1]!.body).toContain("Run tests");
+
+        // A redraw after the turn ended reports the result the user saw as
+        // idle, so a host that notifies on `done` does not notify again.
+        const idle = "\x1b]7501;state=idle:app=fx\x1b\\";
+        const done = "\x1b]7501;state=done:app=fx\x1b\\";
+        for (const redraw of [() => pty.write("\x0c"), () => process.kill(pty.pid, "SIGWINCH")]) {
+          expect(await pty.waitForQuietOutput(300, TIMEOUT)).toBe(true);
+          const before = pty.output().length;
+          redraw();
+          expect(await pty.waitForOutput((out) => out.slice(before).includes(idle), TIMEOUT / 6)).toBe(true);
+          expect(pty.output().slice(before)).not.toContain(done);
+        }
+        pty.write("/quit\r");
+        expect(await pty.waitForExit(TIMEOUT)).toEqual({ code: 0, signal: null });
+        expect(pty.stderr()).toBe("");
+      } finally {
+        await pty.dispose();
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "legacy iTerm2 PTY keeps the OSC 0 title plain without OSC 9;4 sequences",
     async () => {
       const root = createIsolatedRoot("ask");
@@ -5461,4 +5653,178 @@ describe("terminal status signals on a direct PTY", () => {
     },
     TIMEOUT * 2,
   );
+});
+
+async function waitForTraceLine(tracePath: string, needle: string, label: string) {
+  const seen = await waitForCondition(
+    () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes(needle),
+    TIMEOUT,
+  );
+  if (!seen) throw new Error(`timed out waiting for ${label}: ${needle}`);
+}
+
+function traceLinesWith(tracePath: string, needle: string): string[] {
+  if (!existsSync(tracePath)) return [];
+  return readFileSync(tracePath, "utf8").split("\n").filter((line) => line.includes(needle));
+}
+
+/** Waits until the trace holds `count` lines with `needle`, and returns them. */
+async function waitForTraceCount(tracePath: string, needle: string, count: number, label: string): Promise<string[]> {
+  const seen = await waitForCondition(() => traceLinesWith(tracePath, needle).length >= count, TIMEOUT);
+  if (!seen) throw new Error(`timed out waiting for ${label}: ${count}x ${needle}`);
+  return traceLinesWith(tracePath, needle);
+}
+
+/** Resizes the pane and waits until fx has settled at the new size. */
+async function resizeAndSettle(ctx: { session: TmuxSession; tracePath: string }, cols: number, rows: number) {
+  const settled = traceLinesWith(ctx.tracePath, "settled_reset_committed").length;
+  await ctx.session.resizeWindow(cols, rows, 0);
+  await waitForTraceCount(ctx.tracePath, "settled_reset_committed", settled + 1, `settle at ${cols}x${rows}`);
+}
+
+function approvalAnswersIn(tracePath: string): string[] {
+  return readFileSync(tracePath, "utf8")
+    .split("\n")
+    .filter((line) => line.includes("event=permission_decision"));
+}
+
+// A pane below fx's 5-row minimum draws no frame, so an approval asked then is
+// never on screen (FXC-4491). A yes key must wait for the frame that shows it.
+describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
+  for (const key of ["Enter", "1", "2"] as const) {
+    test(`a command approval asked while the pane is too small takes no ${key}, then answers once it shows`, async () => {
+      const held = controlledGatewayResponse(outerCommandCall());
+      const ctx = await launchScenario([held.next, outerText("unseen approval handled")], "input,permission,resize");
+      const marker = join(ctx.root.workspace, "generic-preview-accepted.txt");
+      await ctx.session.sendText("Run the generic approval fixture.");
+      await held.requested;
+      await ctx.session.resizeWindow(120, 4, 0);
+      await waitForTraceLine(ctx.tracePath, "invalid_dimensions err=TerminalTooSmall", "too-small resize");
+      held.release();
+      await waitForTraceLine(ctx.tracePath, "event=permission_requested", "approval asked while too small");
+      expect((await ctx.session.capturePaneGrid()).join("\n")).not.toContain(APPROVAL_PROMPT);
+
+      if (key === "Enter") await ctx.session.sendKeys("Enter");
+      else await ctx.session.sendLiteralText(key);
+      const blocked = await waitForTraceCount(ctx.tracePath, "approval_answer_blocked", 1, "the blocked answer");
+      expect(blocked[0]).toContain("reason=not_shown");
+      expect(existsSync(marker)).toBe(false);
+      expect(approvalAnswersIn(ctx.tracePath)).toEqual([]);
+      expect(traceLinesWith(ctx.tracePath, "approval response submitted")).toEqual([]);
+
+      await ctx.session.resizeWindow(120, 40, 0);
+      const shown = await ctx.session.waitForText(APPROVAL_PROMPT, TIMEOUT);
+      // The dropped key left the selection on the first choice.
+      expect(shown).toContain("❯ 1. Yes");
+      expect(existsSync(marker)).toBe(false);
+
+      await ctx.session.sendKeys("Enter");
+      await ctx.session.waitForText("unseen approval handled", TIMEOUT);
+      expect(existsSync(marker)).toBe(true);
+      expect(approvalAnswersIn(ctx.tracePath)).toHaveLength(1);
+    }, 90_000);
+  }
+
+  // The person must see what a yes grants: the command's first row and the
+  // whole label of the selected choice, whose words state the grant's scope.
+  test("a command approval whose command is not on screen takes no yes, says why, and still takes No", async () => {
+    const ctx = await openApprovalPrompt("hidden command approval", { FX_TRACE_SCOPES: "input,permission,resize" });
+    const marker = join(ctx.root.workspace, "generic-preview-accepted.txt");
+    // Wait until fx has settled at 30x5, so only the hidden command can stop a yes.
+    await resizeAndSettle(ctx, 30, 5);
+    const small = await ctx.session.waitForText("Widen to see the command", TIMEOUT);
+    expect(small).not.toContain("touch");
+    await ctx.session.sendKeys("Enter");
+    await waitForTraceCount(ctx.tracePath, "approval_answer_blocked", 1, "the blocked Enter");
+    await ctx.session.sendLiteralText("1");
+    const blocked = await waitForTraceCount(ctx.tracePath, "approval_answer_blocked", 2, "the blocked 1");
+    expect(blocked.every((line) => line.includes("reason=not_shown"))).toBe(true);
+    expect(existsSync(marker)).toBe(false);
+    expect(approvalAnswersIn(ctx.tracePath)).toEqual([]);
+
+    await ctx.session.sendLiteralText("3");
+    await waitForTraceLine(ctx.tracePath, "event=permission_decision", "the denial");
+    // The reply is wider than 30 columns, so read it at a size that holds it.
+    await ctx.session.resizeWindow(120, 40, 0);
+    await ctx.session.waitForText("hidden command approval handled", TIMEOUT);
+    expect(existsSync(marker)).toBe(false);
+    const answers = approvalAnswersIn(ctx.tracePath);
+    expect(answers).toHaveLength(1);
+    expect(answers[0]).toContain("decision=deny");
+  }, 60_000);
+
+  test("in a narrow pane a choice whose label is cut takes no Enter, and a whole one does", async () => {
+    const ctx = await openApprovalPrompt("narrow approval", { FX_TRACE_SCOPES: "input,permission,resize" });
+    const marker = join(ctx.root.workspace, "generic-preview-accepted.txt");
+    await resizeAndSettle(ctx, 40, 8);
+    await ctx.session.waitForPane((pane) => pane.includes("touch") && pane.includes("❯ 1. Yes"), TIMEOUT);
+    await ctx.session.sendKeys("Down");
+    const second = await ctx.session.waitForText("❯ 2. Yes, and", TIMEOUT);
+    expect(second).not.toContain("this exact command");
+    await ctx.session.sendKeys("Enter");
+    const blocked = await waitForTraceCount(ctx.tracePath, "approval_answer_blocked", 1, "the blocked Enter");
+    expect(blocked[0]).toContain("decision=always");
+    expect(existsSync(marker)).toBe(false);
+    expect(approvalAnswersIn(ctx.tracePath)).toEqual([]);
+
+    await ctx.session.sendKeys("Up");
+    await ctx.session.waitForText("❯ 1. Yes", TIMEOUT);
+    await ctx.session.sendKeys("Enter");
+    await ctx.session.waitForText("narrow approval handled", TIMEOUT);
+    expect(existsSync(marker)).toBe(true);
+    const answers = approvalAnswersIn(ctx.tracePath);
+    expect(answers).toHaveLength(1);
+    expect(answers[0]).toContain("decision=once");
+  }, 60_000);
+
+  // The saved-session rule confirmation grants too, so its Confirm waits for
+  // a frame like any yes (it ran before the check on main).
+  test("a saved-session permission rule asked while the pane is too small is not saved until it shows", async () => {
+    // One turn first, so the session is saved and /permissions remember is allowed.
+    const ctx = await launchScenario([outerText("rule fixture saved")], "input,permission,resize");
+    await ctx.session.sendText("Save this session.");
+    await ctx.session.waitForText("rule fixture saved", TIMEOUT);
+    await ctx.session.sendLiteralText(`/permissions remember allow shell ${JSON.stringify({ action: "run", command: "echo rule-fixture" })}`);
+    await ctx.session.resizeWindow(120, 4, 0);
+    await waitForTraceLine(ctx.tracePath, "invalid_dimensions err=TerminalTooSmall", "too-small resize");
+    // The first Enter opens the confirmation with no frame; the second is its yes.
+    await ctx.session.sendKeys("Enter");
+    await waitForTraceLine(ctx.tracePath, "event=rule_management_prepare_done", "the confirmation");
+    await ctx.session.sendKeys("Enter");
+    const blocked = await waitForTraceCount(ctx.tracePath, "approval_answer_blocked", 1, "the blocked confirm");
+    expect(blocked[0]).toContain("reason=not_shown");
+
+    await ctx.session.resizeWindow(120, 40, 0);
+    const shown = await ctx.session.waitForText("Remember allow for this saved session", TIMEOUT);
+    expect(shown).not.toContain("saved-session permission rule updated");
+    await ctx.session.sendKeys("Enter");
+    await ctx.session.waitForText("saved-session permission rule updated", TIMEOUT);
+  }, 60_000);
+
+  // From #6337's deep review (FXC-4655): an amended yes paints "1. Yes, " and
+  // the person's draft, scrolled to fit, so a narrow pane that shows that
+  // prefix whole takes its Enter.
+  test("an amended yes in a 36-column pane answers Enter", async () => {
+    const ctx = await openApprovalPrompt("narrow amended approval", { FX_TRACE_SCOPES: "input,permission,resize" });
+    const marker = join(ctx.root.workspace, "generic-preview-accepted.txt");
+    await resizeAndSettle(ctx, 36, 24);
+    await ctx.session.waitForPane((pane) => pane.includes("touch") && pane.includes("❯ 1. Yes"), TIMEOUT);
+    await ctx.session.sendKeys("Tab");
+    await ctx.session.sendLiteralText("ok");
+    await ctx.session.waitForText("❯ 1. Yes, ok", TIMEOUT);
+    await ctx.session.sendKeys("Enter");
+    await waitForTraceLine(ctx.tracePath, "event=permission_decision", "the amended yes");
+    expect(await waitForCondition(() => existsSync(marker), TIMEOUT)).toBe(true);
+    expect(traceLinesWith(ctx.tracePath, "approval_answer_blocked")).toEqual([]);
+    const answers = approvalAnswersIn(ctx.tracePath);
+    expect(answers).toHaveLength(1);
+    expect(answers[0]).toContain("decision=once");
+  }, 60_000);
+
+  test("a command approval at a normal size answers an Enter at once", async () => {
+    const ctx = await openApprovalPrompt("seen approval", { FX_TRACE_SCOPES: "input,permission" });
+    await ctx.session.sendKeys("Enter");
+    await ctx.session.waitForText("seen approval handled", TIMEOUT);
+    expect(existsSync(join(ctx.root.workspace, "generic-preview-accepted.txt"))).toBe(true);
+  }, 60_000);
 });

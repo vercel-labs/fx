@@ -2572,6 +2572,36 @@ print(json.dumps({"defined": 0, "hot": 0, "optsize": 0, "minsize": 0}))""",
                             ).exists()
                         )
 
+    def test_cold_memops_fixed_helpers_enabled_only_for_linux_x86_64_fx_and_unit_tests(self) -> None:
+        from scripts.pgso import linux
+        from scripts.pgso.pipeline import rewrite_sparse_constants
+
+        cases = (
+            ("x86_64-linux", linux.X86_64, "fx", True),
+            ("x86_64-linux", linux.X86_64, "unit_tests", True),
+            ("x86_64-linux", linux.X86_64, "ui_activity", False),
+            ("aarch64-linux", linux.ARM64, "fx", False),
+            ("aarch64-macos", macos, "fx", False),
+        )
+        for target, plat, selector, expected in cases:
+            with self.subTest(target=target, selector=selector):
+                actions = self.root / f"memops-fixed-actions-{target}-{selector}"
+                paths = PipelinePaths.create(self.root / f"memops-fixed-{target}-{selector}", selector=selector)
+                paths.profile_use_bitcode.write_bytes(b"BC\xc0\xde" + b"bitcode")
+                toolchain = dataclasses.replace(
+                    self.profile_use_toolchain(actions),
+                    target=target,
+                    platform=plat,
+                )
+                rewrite_sparse_constants(toolchain, paths)
+                lines = actions.read_text().splitlines()
+                memops_lines = [line for line in lines if "cold-memops " in line]
+                if selector in ("fx", "unit_tests"):
+                    self.assertEqual(1, len(memops_lines), lines)
+                    self.assertEqual(expected, "--fixed-helpers" in memops_lines[0], memops_lines[0])
+                else:
+                    self.assertEqual([], memops_lines, lines)
+
     def test_cold_arm64_scheduling_runs_only_for_linux_arm64_fx_and_unit_tests(self) -> None:
         from scripts.pgso import linux
         from scripts.pgso.pipeline import rewrite_sparse_constants

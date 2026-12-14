@@ -162,7 +162,7 @@ pub fn CompletionRuntime(comptime App: type) type {
         /// The provider picker takes keys with no turn active, or while the
         /// turn's request waits for the person's answer, when a switch ends
         /// that wait (`app_auth_runtime.zig` requestWaitsForAnswer).
-        fn providerPickerTakesKeys(app: *App, agent: *AppAgent) bool {
+        pub fn providerPickerTakesKeys(app: *App, agent: *AppAgent) bool {
             if (!agent.stream.active) return true;
             if (comptime !@hasField(App, "auth")) return false;
             return app_auth_runtime.Runtime(App).requestWaitsForAnswer(app, agent);

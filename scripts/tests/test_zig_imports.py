@@ -24,7 +24,7 @@ from collections.abc import Callable
 from unittest import mock
 
 from scripts import check_boundaries, zig_facts, zig_imports, zig_text
-from scripts.tests.git_env import PlainGitModule
+from scripts.tests.git_env import PlainGitModule, run_git
 from scripts.tests.sigterm import default_sigterm
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -1500,23 +1500,97 @@ class PythonAssertTests(unittest.TestCase):
     An assert that only narrows a type may stay: under -O the next line
     fails on the value anyway."""
 
-    def test_no_python_file_under_scripts_checks_with_assert(self) -> None:
+    def test_no_tracked_python_file_checks_with_assert(self) -> None:
+        # Every tracked Python file, not a list of folders, so a copy of a
+        # helper in a new folder is read too (#6301's review: benchmarks/).
+        names = [name for name in run_git(ROOT, "ls-files", "-z", "--", "*.py").split("\0") if name]
+        self.assertIn("benchmarks/first_frame_test.py", names)
         found = []
-        for path in sorted((ROOT / "scripts").rglob("*.py")):
-            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        for name in names:
+            for node in ast.walk(ast.parse((ROOT / name).read_text(encoding="utf-8"))):
                 if isinstance(node, ast.Assert) and not narrows_a_type(node.test):
-                    found.append(f"{path.relative_to(ROOT)}:{node.lineno}: assert {ast.unparse(node.test)}")
+                    found.append(f"{name}:{node.lineno}: assert {ast.unparse(node.test)}")
         self.assertEqual([], found)
+
+    def test_only_a_test_that_narrows_a_type_narrows_one(self) -> None:
+        narrowing = (
+            "isinstance(x, int)",
+            "callable(f)",
+            "x is not None",
+            "a.b is not None",
+            "a[0] is not None",
+            "x is not None and isinstance(y, str) and callable(z)",
+            "isinstance(a.b, int)",
+            "isinstance(a[0], (int, str))",
+            "callable(a.f)",
+            "a.b[0].c is not None",
+        )
+        checking = (
+            "x == 1",
+            "x",
+            "not x",
+            "len(x)",
+            "obj.isinstance(x, int)",
+            "x is None",
+            "x is not False",
+            "x is not None or y is not None",
+            "x is not None and y == 1",
+            "a is not None is not None",
+            "0 < x < 3",
+            # A call's value is not kept, so no next line fails on it.
+            "f() is not None",
+            "f().attr is not None",
+            "f()[0] is not None",
+            "a[f()] is not None",
+            "a[(y := 1)] is not None",
+            "(x == 1).real is not None",
+            "isinstance(f(), int)",
+            "isinstance(x := f(), int)",
+            "isinstance()",
+            "isinstance(x, int, y)",
+            "isinstance(obj=x, classinfo=int)",
+            "callable(f())",
+            "callable()",
+        )
+        for text in narrowing:
+            with self.subTest(text):
+                self.assertTrue(narrows_a_type(ast.parse(text, mode="eval").body))
+        for text in checking:
+            with self.subTest(text):
+                self.assertFalse(narrows_a_type(ast.parse(text, mode="eval").body))
 
 
 def narrows_a_type(test: ast.expr) -> bool:
-    """Whether an assert's test is only `isinstance(...)`, `callable(...)`,
-    or `value is not None`, or such tests joined by `and`."""
+    """Whether an assert's test is only `isinstance(place, types)`,
+    `callable(place)`, or `place is not None` for a kept place
+    (`kept_place`), or such tests joined by `and`."""
     if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
         return all(narrows_a_type(value) for value in test.values)
-    if isinstance(test, ast.Call) and isinstance(test.func, ast.Name):
-        return test.func.id in ("isinstance", "callable")
-    return isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.IsNot) and isinstance(test.comparators[0], ast.Constant) and test.comparators[0].value is None
+    if isinstance(test, ast.Call) and isinstance(test.func, ast.Name) and not test.keywords:
+        if test.func.id == "isinstance":
+            return len(test.args) == 2 and kept_place(test.args[0])
+        if test.func.id == "callable":
+            return len(test.args) == 1 and kept_place(test.args[0])
+        return False
+    if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.IsNot)):
+        return False
+    none = test.comparators[0]
+    return isinstance(none, ast.Constant) and none.value is None and kept_place(test.left)
+
+
+def kept_place(node: ast.expr) -> bool:
+    """Whether `node` names a value that a later line reads again: a name,
+    or an attribute or an item of one, by an index that runs nothing. A
+    call's value, or a value built in the test, is not kept, so no later
+    line fails on it under -O."""
+    if isinstance(node, ast.Name):
+        return True
+    if isinstance(node, ast.Attribute):
+        return kept_place(node.value)
+    if isinstance(node, ast.Subscript):
+        runs = (ast.Call, ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom)
+        return kept_place(node.value) and not any(isinstance(inner, runs) for inner in ast.walk(node.slice))
+    return False
 
 
 if __name__ == "__main__":
