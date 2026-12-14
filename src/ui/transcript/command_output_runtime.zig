@@ -347,6 +347,25 @@ pub const ShownEntryIds = struct {
         return found;
     }
 
+    /// The highest id the walk yields, read as `lowest` reads the lowest:
+    /// the last id of each part but the pruned ranges, and every range. A
+    /// preparation reads it for each block on every frame, so it does not
+    /// walk a block's lines.
+    pub fn highest(block: *const CommandOutputBlock) ?u32 {
+        var ids: ShownEntryIds = .{ .block = block };
+        var found: ?u32 = null;
+        while (ids.part != .done) : (ids.part = @fromBackingInt(@intCast(@backingInt(ids.part) + 1))) {
+            var index = ids.partLength();
+            while (index > 0) {
+                index -= 1;
+                const id = ids.idAt(index) orelse continue;
+                found = @max(found orelse id, id);
+                if (ids.part != .pruned) break;
+            }
+        }
+        return found;
+    }
+
     fn partLength(self: *const ShownEntryIds) usize {
         return switch (self.part) {
             .first => 1,

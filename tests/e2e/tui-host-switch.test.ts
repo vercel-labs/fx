@@ -6717,11 +6717,12 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           () => {
             const seen = traceText().slice(mark);
             return (
-              seen.includes("fork question ignored byte=0x4 reason=not_an_answer") &&
-              seen.includes("fork question ignored byte=0x9 reason=not_an_answer") &&
-              seen.includes("fork question ignored byte=0xb reason=not_an_answer") &&
-              seen.includes("fork question ignored byte=0xa reason=not_an_answer") &&
-              seen.includes("fork question ignored byte=0x7a reason=not_an_answer") &&
+              seen.includes("fork question ignored key=ctrl_d reason=not_an_answer") &&
+              seen.includes("fork question ignored key=tab reason=not_an_answer") &&
+              seen.includes("fork question ignored key=ctrl_k reason=not_an_answer") &&
+              seen.includes("fork question ignored key=ctrl_j reason=not_an_answer") &&
+              seen.includes("fork question ignored key=text reason=not_an_answer") &&
+              !seen.includes("ignored byte=") &&
               seen.includes("fork question ignored shortcut reason=not_an_answer")
             );
           },

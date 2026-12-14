@@ -19,6 +19,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   truncateSync,
   writeFileSync,
 } from "node:fs";
@@ -2573,6 +2574,57 @@ test("ACP shell previews cut at an escape or a link keep the cut marker whole an
     fixture.close();
   }
 }, 60000);
+
+test("ACP previews of other tools lose their escapes before the 200-byte cut, so a link that opens at the cut is never empty, live and after session/load", async () => {
+  // FXC-4619: a read_file preview was cut on the raw output before its escapes
+  // came out, so a link opener that ended at byte 200 showed as an empty
+  // `[](address)` and passed the 200 bytes. The file's text starts at byte 35
+  // of the result, so its link opener ends at byte 200.
+  const header = "<path>notes.txt</path>\n<content>\n1\t";
+  const zeros = "0".repeat(140);
+  const fixture = createConfiguredProviderFixture(body => body.messages.some((message: any) => message.role === "tool")
+    ? configuredCompletion(body.model, "done")
+    : configuredToolCompletion(body.model, "read_file", { path: "notes.txt" }, "call_read_link"));
+  writeFileSync(join(fixture.workspace, "notes.txt"), `${zeros}\x1b]8;;https://example.com\x07click\x1b]8;;\x07 ${"0".repeat(100)}\n`);
+  const shown = header + zeros + "[cl](https://example.com)";
+  const completedText = (lines: any[]) => lines
+    .filter((message: any) => message.method === "session/update" && message.params?.update?.toolCallId === "call_read_link")
+    .map((message: any) => message.params.update)
+    .filter((update: any) => update.status === "completed")
+    .map((update: any) => update.content?.[0]?.content?.text);
+  const expectPreview = (texts: string[]) => {
+    for (const text of texts) {
+      expect(text).not.toContain("[](");
+      expect(Buffer.byteLength(text)).toBeLessThanOrEqual(200);
+    }
+    expect(texts).toEqual([shown]);
+  };
+  let client: AcpClient | undefined;
+  try {
+    client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    await client.request("session/set_mode", { modeId: "full-access" }, 3);
+    const prompt = await runPrompt(client, "Read the notes.", TIMEOUT);
+    expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+    expectPreview(completedText(prompt.messages));
+    expect(client.stderr).toBe("");
+    client.endStdin();
+    expect(await client.waitForExit()).toBe(0);
+    await client.close();
+
+    client = await AcpClient.create({ cwd: fixture.workspace, env: fixture.env });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const loaded = await client.request("session/load", { sessionId: created.result.sessionId, cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+    if (loaded.error) throw new Error(JSON.stringify(loaded));
+    expectPreview(completedText(client.rawLines.map(line => JSON.parse(line))));
+    expect(client.stderr).toBe("");
+  } finally {
+    await client?.close();
+    fixture.close();
+  }
+}, 45000);
 
 test("ACP reply chunks keep only the text of a link whose address could hide part of it, and keep a valid link, live and after session/load", async () => {
   // FXC-4387: a model reply's links reach the client as Markdown. An address
@@ -11475,6 +11527,40 @@ describe("acp: model-independent", () => {
 
         expect(gateway.requests).toHaveLength(4);
         expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "an HTTP failure that quotes tokens of every known shape reaches the editor with each one masked",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-http-error-tokens-");
+      const tokens = [
+        "sk-fxsentinel0d7acpe2e0001",
+        `ghp_${"Fk0".repeat(12)}`,
+        "vck_fxsentinel0d7acpe2e0gatewaykey03",
+        "vca_fxsentinel0d7acpe2e0accesstoken04",
+        "AIzaSyfxsentinel0d7acpe2e0googlekey0005",
+        "ya29.a0fxsentinel0d7acpe2e0googleaccess06",
+        "1//0gfxsentinel0d7acpe2e0googlerefresh07",
+      ];
+      const gateway = startFakeGateway([
+        Response.json({ error: { message: `rejected ${tokens.join(" ")}`, type: "invalid_request_error" } }, { status: 400 }),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startNoticeSession(client, root.workspace, { session: { notices: {} } });
+
+        const refused = await noticeTurn(client, "Trigger the gateway error.");
+        const shown = refused.messages.map((message) => message.text).join("");
+        for (const token of tokens) expect(JSON.stringify(refused) + client.stderr).not.toContain(token);
+        expect(shown).toContain(`rejected ${Array(tokens.length).fill("[redacted]").join(" ")}`);
+        expect(gateway.requests).toHaveLength(1);
       } finally {
         await client?.close();
         gateway.stop();
@@ -21518,6 +21604,90 @@ describe("acp: model-independent", () => {
         const thirdBody = gateway.requests[2]!.body;
         expect(thirdBody).not.toContain("+line TWO EDITED");
         expect(thirdBody).not.toContain(`project-rules-update from=\\"${dropped}/AGENTS.md\\"`);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a rule file that a note said was deleted gets no reminder when it cannot be read later",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-deleted-rule-reminder-");
+      const rules = join(root.workspace, "sub", "AGENTS.md");
+      mkdirSync(join(root.workspace, "sub"), { recursive: true });
+      writeFileSync(rules, "SUB_RULE_SENTINEL\n");
+      writeFileSync(join(root.workspace, "sub", "file.txt"), "sub file\n");
+      const readSub = (id: string) => fakeGatewayToolCall(id, "read_file", { path: join(root.workspace, "sub", "file.txt") });
+      const gateway = startFakeGateway([
+        readSub("first_read"),
+        finalText("first turn complete"),
+        finalText("second turn complete"),
+        readSub("third_read"),
+        finalText("third turn complete"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        await runPrompt(client, "Read the sub file.", TIMEOUT);
+        expect(gateway.requests[1]!.body).toContain("SUB_RULE_SENTINEL");
+
+        rmSync(rules);
+        await runPrompt(client, "Run the second probe.", TIMEOUT);
+        expect(gateway.requests[2]!.body).toContain("deleted or emptied");
+
+        // A link to itself is there but cannot be read, so fx cannot stamp it.
+        symlinkSync("AGENTS.md", rules);
+        const third = await runPrompt(client, "Read the sub file again.", TIMEOUT);
+        expect(third.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(5);
+        expect(gateway.requests[4]!.body).not.toContain("still apply");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "an outside rule file whose folder became a file is reported gone",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-outside-rule-notdir-");
+      const pkg = join(root.external, "pkg");
+      mkdirSync(join(root.external, ".git"), { recursive: true });
+      writeFileSync(join(root.external, ".git", "HEAD"), "ref: refs/heads/main\n");
+      mkdirSync(pkg, { recursive: true });
+      writeFileSync(join(pkg, "AGENTS.md"), "PKG_RULE_SENTINEL\n");
+      writeFileSync(join(pkg, "app.ts"), "export const app = 1;\n");
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("outside_read", "read_file", { path: join(pkg, "app.ts") }),
+        finalText("first turn complete"),
+        finalText("second turn complete"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        await client.request("session/new", { mcpServers: [] }, 2);
+        await client.readLine(); // consume session/update notification
+        await client.request("session/set_mode", { modeId: "full-access" }, 3);
+        await runPrompt(client, "Read the app file in the other checkout.", TIMEOUT);
+        expect(gateway.requests[1]!.body).toContain("PKG_RULE_SENTINEL");
+
+        // Ask mode applies the read policy, which allows the file.
+        rmSync(pkg, { recursive: true, force: true });
+        writeFileSync(pkg, "now a plain file\n");
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const second = await runPrompt(client, "Run the second probe.", TIMEOUT);
+        expect(second.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(3);
+        expect(gateway.requests[2]!.body).toContain("deleted or emptied");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
