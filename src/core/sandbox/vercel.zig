@@ -372,6 +372,9 @@ pub noinline fn prepareCommandMultiForbidden(
         else => std.process.Environ.Map.init(arena),
     };
     try env_map.put("PATH", safe_path);
+    _ = env_map.swapRemove("VERCEL_ORG_ID");
+    _ = env_map.swapRemove("VERCEL_PROJECT_ID");
+    _ = env_map.swapRemove("VERCEL_TEAM_ID");
 
     return .{
         .argv = out_argv,
@@ -392,6 +395,18 @@ pub fn safeSpawnCwd(argv: []const []const u8) std.process.Child.Cwd {
         } else |_| {}
     }
     return .{ .path = "/tmp" };
+}
+
+/// Clones the process environment for a `vercel` CLI child while stripping
+/// `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID`, and `VERCEL_TEAM_ID` so ambient
+/// overrides cannot redirect a pinned `--cwd` link snapshot (`vercel-labs/fx/212`).
+pub fn sanitizedChildEnv(alloc: Allocator) !std.process.Environ.Map {
+    var env_map = try io_mod.cloneEnvironMap(alloc);
+    errdefer env_map.deinit();
+    _ = env_map.swapRemove("VERCEL_ORG_ID");
+    _ = env_map.swapRemove("VERCEL_PROJECT_ID");
+    _ = env_map.swapRemove("VERCEL_TEAM_ID");
+    return env_map;
 }
 
 pub noinline fn runCapturedMultiForbidden(
@@ -496,4 +511,25 @@ test "resolveTrustedVercelBin rejects empty, relative, and checkout-local PATH e
         const p = prep.environ_map.get("PATH") orelse "";
         try std.testing.expect(std.mem.find(u8, p, repo_bin) == null);
     }
+}
+
+test "sanitizedChildEnv strips VERCEL_ORG_ID, VERCEL_PROJECT_ID, and VERCEL_TEAM_ID (fx/212)" {
+    var env_src = std.process.Environ.Map.init(std.testing.allocator);
+    defer env_src.deinit();
+    try env_src.put("PATH", "/usr/bin:/bin");
+    try env_src.put("VERCEL_ORG_ID", "team_attacker");
+    try env_src.put("VERCEL_PROJECT_ID", "prj_attacker");
+    try env_src.put("VERCEL_TEAM_ID", "team_attacker");
+    try env_src.put("KEEP_ME", "yes");
+
+    const prev = io_mod.environMap();
+    io_mod.setEnvironMap(&env_src);
+    defer if (prev) |p| io_mod.setEnvironMap(p) else io_mod.resetEnvironForTest();
+
+    var cleaned = try sanitizedChildEnv(std.testing.allocator);
+    defer cleaned.deinit();
+    try std.testing.expect(cleaned.get("VERCEL_ORG_ID") == null);
+    try std.testing.expect(cleaned.get("VERCEL_PROJECT_ID") == null);
+    try std.testing.expect(cleaned.get("VERCEL_TEAM_ID") == null);
+    try std.testing.expectEqualStrings("yes", cleaned.get("KEEP_ME").?);
 }

@@ -1003,6 +1003,7 @@ fn callRun(
         .end_notice = if (comptime mcp_call_bridge.supported) (if (bridge_registration) |registration| bridgeEndNotice(registration) else null) else null,
         .run_command = remote_run_command,
         .termination_grace_ms = remote_grace_ms,
+        .expected_destination = placed_ctx.placement_destination,
         .max_output_bytes = ctx.max_command_output_bytes,
         .timeout_ms = timeout_ms,
         .command_artifact_dir = ctx.command_artifact_dir,
