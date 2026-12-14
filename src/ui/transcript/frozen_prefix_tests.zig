@@ -755,6 +755,7 @@ test "output into the running command keeps every action and refreshes only its 
     // `expectSameAsFull` projects in full itself, so only each frame counts.
     var built: usize = 0;
     var refreshed: usize = 0;
+    const maps = source_preparation.override_index_maps_for_test;
     for ([_][]const u8{ "four\nfive\n", "si", "x\n", "seven\rSEVEN\n" }) |chunk| {
         try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, running, .stdout, chunk, true);
         const builds = Builds.start();
@@ -766,6 +767,8 @@ test "output into the running command keeps every action and refreshes only its 
     }
     try std.testing.expectEqual(@as(usize, 0), built);
     try std.testing.expectEqual(@as(usize, 4), refreshed);
+    // The command's rows went in in order, so no frame mapped them.
+    try std.testing.expectEqual(maps, source_preparation.override_index_maps_for_test);
 
     // The command's end changes its row's status, so the step projects again.
     _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
