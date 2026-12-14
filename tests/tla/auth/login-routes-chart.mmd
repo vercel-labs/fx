@@ -1,0 +1,60 @@
+%% One agent's turn in design A of LoginRoutes.tla: each fx process has one
+%% vault with one slot per credential and one refresh owner per slot, and the
+%% turn sends with the credential of its agent's route. Design A holds every
+%% rule and Settles. fx has no vault yet; LoginRoutes-current.cfg is fx today.
+stateDiagram-v2
+    state "Waiting for a prompt" as Idle
+    state "Taking a copy of its route's login" as Acquire
+    state "Waiting while another turn refreshes the login" as Await
+    state "Waiting for the login's store lock" as Lock
+    state "Inside the lock, reading the saved login" as Decide
+    state "Saving the new login" as Save
+    state "Sending the request" as Sending
+    state "Request answered" as Done
+    state "Request failed, saved login kept" as Failed
+    state "Login gone, asking the person to sign in" as NeedsSignIn
+
+    [*] --> Idle
+    Idle --> Acquire : the person sends a prompt
+    Acquire --> Sending : the process holds a copy the provider has not refused
+    Acquire --> Await : another turn already refreshes this login
+    Acquire --> Lock : no usable copy, this turn becomes the refresh owner
+    Acquire --> Failed : this turn already refreshed twice
+    Await --> Acquire : the other turn ends its refresh
+    Lock --> Decide : the lock is free
+    Decide --> Sending : the saved login is live and not the refused one, use it
+    Decide --> Save : the issuer gives a new token for the saved one
+    Decide --> Failed : the issuer can't be reached
+    Decide --> NeedsSignIn : signed out, revoked, or a spent refresh token
+    Save --> Sending : saved, lock released
+    Sending --> Done : the provider accepts the token
+    Sending --> Acquire : the provider answers 401 for the first time
+    Sending --> Failed : the provider answers 401 again
+    Sending --> NeedsSignIn : the process signed out of this login meanwhile
+
+%% Rule breaks (check.sh shows each one; paths from TLC with one worker):
+%% LoginRoutes-current.cfg (fx today) breaks ExactBinding. Shortest path
+%%   (5 steps): the subagent, routed to c2, starts a turn and takes the
+%%   process's one credential c1, takes the lock, reads the saved c1 login,
+%%   uses it, and sends with c1.
+%% LoginRoutes-design-b-reads.cfg breaks NoRedundantRead. Shortest path
+%%   (7 steps): both agents of one process share one login; each keeps its
+%%   own copy, so the second reads the store while the first holds a live one.
+%% mutant-decide-outside-lock breaks SignOutSticks. Shortest path (7 steps):
+%%   the turn reads the saved login before the lock, the person signs out,
+%%   the turn takes the lock, uses its old read, and sends the signed-out login.
+%% mutant-signout-keeps-memory breaks SignOutSticks. Shortest path (6 steps):
+%%   a turn reads the saved login and keeps a copy, the person signs out, the
+%%   process keeps its copy, and the turn sends it.
+%% mutant-clear-on-offline breaks ClearOnlyWithCause. Shortest path (6 steps):
+%%   the token passes its refresh deadline, the issuer can't be reached, and
+%%   the turn deletes the saved login.
+%%
+%% Events this chart leaves out:
+%%   the person points an idle agent at another login (SwitchRoute),
+%%   sign-out under the lock, which deletes the saved login and drops the
+%%     process's copies,
+%%   a process killed at any step (its locks and copies go; only a kill while
+%%     saving leaves a redeemed refresh token unsaved),
+%%   token expiry, a revoked grant, and the issuer going offline or back,
+%%   design B, where each agent keeps its own copy and refreshes it itself.

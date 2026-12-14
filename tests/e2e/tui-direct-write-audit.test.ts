@@ -1569,6 +1569,68 @@ describe("tui: direct-write audit", () => {
     expect(failedFixtures(fixtures)).toEqual([]);
   }, FIXTURE_AUDITS_TIMEOUT_MS);
 
+  // A name that holds a stdio handle read through a path, an optional's
+  // unwrap, or a pointer's dereference is a stdio handle too.
+  test("checks a buffered writer and a write of a name that holds a stdio handle read through a path, .?, or .*", () => {
+    const fixtures: Fixture[] = [];
+    const sources = [
+      { source: "out.?", lines: [`fn rogue(io: std.Io) void {`, `    const out: ?std.Io.File = std.Io.File.stdout();`] },
+      { source: "stdout.*", lines: [`fn rogue(stdout: *const std.Io.File, io: std.Io) void {`] },
+      { source: "self.stdout_file", lines: [`const Shell = struct { stdout_file: std.Io.File };`, `fn rogue(self: *Shell, io: std.Io) void {`] },
+      { source: "self.stdout_file.?", lines: [`const Shell = struct { stdout_file: ?std.Io.File };`, `fn rogue(self: *Shell, io: std.Io) void {`] },
+    ];
+    for (const { source, lines } of sources) {
+      for (const call of ["initStreaming", "writeStreamingAll"] as const) {
+        const use = call === "initStreaming"
+          ? [`    var buf: [64]u8 = undefined;`, `    _ = std.Io.File.Writer.initStreaming(h, io, &buf);`]
+          : [`    h.writeStreamingAll(io, "leak") catch {};`];
+        fixtures.push({
+          name: `a ${call} of a name that holds ${source}`,
+          path: "src/core/buffered_writers.zig",
+          accepted: false,
+          functionName: "rogue",
+          primitives: [call === "initStreaming" ? "buffered_stdio_acquisition" : "stdio_write"],
+          source: [`const std = @import("std");`, ...lines, `    const h = ${source};`, ...use, `}`].join("\n"),
+        });
+      }
+    }
+    fixtures.push({
+      name: "a write of a name that holds a struct's log file, read through .?",
+      path: "src/core/buffered_writers.zig",
+      accepted: true,
+      source: [
+        `const std = @import("std");`,
+        `const Logger = struct { log_file: ?std.Io.File };`,
+        `fn open(self: *Logger, io: std.Io) void {`,
+        `    const h = self.log_file.?;`,
+        `    h.writeStreamingAll(io, "log") catch {};`,
+        `}`,
+      ].join("\n"),
+    });
+    expect(failedFixtures(fixtures)).toEqual([]);
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
+
+  // A writer that a struct takes for its stdout or stderr is delegated
+  // however the code reads it: by a path, an optional's unwrap, or a
+  // pointer's dereference.
+  test("checks a delegated writer read through a path, .?, or .*", () => {
+    const fixtures: Fixture[] = ["writer", "self.writer", "self.writer.?", "writer.*", "self.writer.?.*"].map((path) => ({
+      name: `a stdout writer delegated through ${path}`,
+      path: "src/core/buffered_writers.zig",
+      accepted: false,
+      functionName: "rogue",
+      primitives: ["writer_delegation"],
+      source: [
+        `const std = @import("std");`,
+        `const Sinks = struct { stdout: *std.Io.Writer };`,
+        `fn rogue(${path.startsWith("self.") ? "self" : "writer"}: anytype) Sinks {`,
+        `    return .{ .stdout = &${path}.interface };`,
+        `}`,
+      ].join("\n"),
+    }));
+    expect(failedFixtures(fixtures)).toEqual([]);
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
+
   // A rule names whole primitives, so a rule for a stdio acquisition or write
   // allows no longer primitive that holds its name unless it names that one
   // too: an acquisition and a write on one line are one site,
