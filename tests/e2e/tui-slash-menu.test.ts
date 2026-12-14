@@ -1894,6 +1894,42 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "moving the /theme preview between two themes with the same colors keeps showing those colors",
+    async () => {
+      // Two files, one palette: the second preview frees the first one's
+      // theme, so the shown colors must not borrow from it. The first file
+      // is large, so the memory that held its theme goes back to the system.
+      const colors = { dim: "#C8A0F0", hint: "#E0FFE0", divider: "#3C8C3C", statusline: "#9CC79C" };
+      const large = JSON.stringify({ $schema: `https://example.com/${"x".repeat(400_000)}`, type: "dark", colors });
+      const small = JSON.stringify({ type: "dark", colors });
+      const { home, tapePath, stderrPath } = await startSavedThemeSession("twins", {}, { "twin-a.json": large, "twin-b.json": small });
+      const s = session!;
+      await waitForSettledPane(s, () => true);
+      await s.sendLiteralText("/theme twin");
+      await waitForThemeHighlight(s, "twin-a");
+      await s.waitForEscapes((escapes) => escapes.includes("\x1b[38;2;200;160;240m"), 5_000);
+      await waitForSettledPane(s, () => true);
+      for (const [key, name] of [["Down", "twin-b"], ["Up", "twin-a"], ["Down", "twin-b"]] as const) {
+        const start = drawnLength(tapePath);
+        await s.sendKeys(key);
+        await waitForThemeHighlight(s, name);
+        await waitForSettledPane(s, () => true);
+        // The two rows the highlight left and reached are painted again,
+        // their descriptions in the twins' dim color.
+        const drawn = drawnSince(tapePath, start);
+        expect(drawn).toContain("\x1b[38;2;200;160;240m");
+        expect(drawn).not.toContain("\x1b[38;5;245m");
+        expect(drawn).not.toContain("\xaa");
+      }
+      await s.sendKeys("Escape");
+      await waitForSettledPane(s, () => true);
+      expect(savedTheme(home)).toBeUndefined();
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "a /theme preview shows the status line in the colors the real switch gives it",
     async () => {
       const { home, stderrPath } = await startSavedThemeSession("status", {});

@@ -33,6 +33,7 @@ pub const State = struct {
     resolved: Resolved = .{},
 
     pub fn deinit(self: *State) void {
+        if (self.shown) |*shown| shown.deinit();
         self.resolved.deinit();
         self.* = .{};
     }
@@ -40,12 +41,13 @@ pub const State = struct {
 
 const Shown = struct {
     /// The escape map from the theme in use to the shown theme, and the fill
-    /// behind a sent message, which no slot holds. Its escapes borrow the two
-    /// themes and the fill buffers here, so a `Shown` stays where it was built.
+    /// behind a sent message, which no slot holds. The map owns copies of its
+    /// escapes in `escapes`, because the themes it was built from can be
+    /// freed while it shows: the list frees a theme file's theme when it
+    /// moves to another file with the same colors, which keeps this map.
     map_buf: [theme_retint.max_tokens + 1]theme_retint.Token = undefined,
     map_len: usize = 0,
-    fill_from_buf: [user_message_card.fill_style_bytes]u8 = undefined,
-    fill_to_buf: [user_message_card.fill_style_bytes]u8 = undefined,
+    escapes: std.heap.ArenaAllocator,
     colors: ScreenColors,
     /// The themes the map is between, so a change of either, as when another
     /// surface chose a theme, builds it again.
@@ -55,8 +57,22 @@ const Shown = struct {
     /// the scrollback holds rows in its colors.
     scrolled_into_history: bool = false,
 
+    fn deinit(self: *Shown) void {
+        self.escapes.deinit();
+    }
+
     fn map(self: *const Shown) []const theme_retint.Token {
         return self.map_buf[0..self.map_len];
+    }
+
+    /// Adds `token` to the map as a copy, so it outlives the escapes it was
+    /// built from.
+    fn add(self: *Shown, token: theme_retint.Token) error{OutOfMemory}!void {
+        const arena = self.escapes.allocator();
+        const from = try arena.dupe(u8, token.from);
+        const to = try arena.dupe(u8, token.to);
+        self.map_buf[self.map_len] = .{ .from = from, .to = to };
+        self.map_len += 1;
     }
 };
 
@@ -140,27 +156,26 @@ pub fn Runtime(comptime App: type) type {
                 scrolled_into_history = shown.scrolled_into_history and shown.from_key == from_key;
             }
 
-            app.theme_preview.shown = .{
+            var next: Shown = .{
+                .escapes = .init(app.alloc),
                 .colors = .of(to),
                 .from_key = from_key,
                 .to_key = to_key,
                 .scrolled_into_history = scrolled_into_history,
             };
-            const shown = &app.theme_preview.shown.?;
+            errdefer next.deinit();
             var slot_buf: [theme_retint.max_tokens]theme_retint.Token = undefined;
-            for (theme_retint.tokens(from, to, &slot_buf)) |token| {
-                shown.map_buf[shown.map_len] = token;
-                shown.map_len += 1;
-            }
+            for (theme_retint.tokens(from, to, &slot_buf)) |token| try next.add(token);
             const to_background = if (to.background) |rgb| ui_render.TerminalRgb{ .r = rgb.r, .g = rgb.g, .b = rgb.b } else ui_render.activeTerminalBackground();
+            var fill_from_buf: [user_message_card.fill_style_bytes]u8 = undefined;
+            var fill_to_buf: [user_message_card.fill_style_bytes]u8 = undefined;
             const fill: theme_retint.Token = .{
-                .from = user_message_card.activeFillStyle(&shown.fill_from_buf),
-                .to = user_message_card.fillStyleFor(to, to_background, ui_render.truecolorIsEnabled(), &shown.fill_to_buf),
+                .from = user_message_card.activeFillStyle(&fill_from_buf),
+                .to = user_message_card.fillStyleFor(to, to_background, ui_render.truecolorIsEnabled(), &fill_to_buf),
             };
-            if (fill.from.len > 0 and !std.mem.eql(u8, fill.from, fill.to)) {
-                shown.map_buf[shown.map_len] = fill;
-                shown.map_len += 1;
-            }
+            if (fill.from.len > 0 and !std.mem.eql(u8, fill.from, fill.to)) try next.add(fill);
+            if (app.theme_preview.shown) |*old| old.deinit();
+            app.theme_preview.shown = next;
             // The agent's programs get the mode of the background shown
             // (`tests/tla/theme/TerminalColors.tla` OneMode).
             shared_theme.noteShownBackground(shownBackgroundLight(to));
@@ -168,7 +183,8 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn stopShowing(app: *App) void {
-            const shown = app.theme_preview.shown orelse return;
+            var shown = app.theme_preview.shown orelse return;
+            defer shown.deinit();
             app.theme_preview.shown = null;
             const now = shared_theme.current();
             shared_theme.noteShownBackground(shownBackgroundLight(now));
@@ -256,6 +272,21 @@ fn themeKey(theme: shared_theme.Theme) u64 {
         if (color) |rgb| hasher.update(&.{ 1, rgb.r, rgb.g, rgb.b }) else hasher.update(&.{0});
     }
     return hasher.final();
+}
+
+test "a shown map keeps its escapes after the themes it was built from are freed" {
+    const alloc = std.testing.allocator;
+    var shown: Shown = .{ .escapes = .init(alloc), .colors = .of(shared_theme.fx_dark), .from_key = 0, .to_key = 0 };
+    defer shown.deinit();
+    const from = try alloc.dupe(u8, "\x1b[38;5;245m");
+    const to = try alloc.dupe(u8, "\x1b[38;2;200;160;240m");
+    try shown.add(.{ .from = from, .to = to });
+    @memset(from, 'x');
+    @memset(to, 'x');
+    alloc.free(from);
+    alloc.free(to);
+    try std.testing.expectEqualStrings("\x1b[38;5;245m", shown.map()[0].from);
+    try std.testing.expectEqualStrings("\x1b[38;2;200;160;240m", shown.map()[0].to);
 }
 
 test "two themes that differ only in one slot are told apart, and a copy is not" {
