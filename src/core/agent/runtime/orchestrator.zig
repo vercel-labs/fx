@@ -8929,18 +8929,9 @@ fn prepareExternalFailureDiagnostic(
     raw: []const u8,
     fallback: []const u8,
 ) !types.ModelFailureDiagnostic {
-    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    const owned_source = if (trimmed.len > 0 and !hasDiagnosticIdentifier(trimmed))
-        try alloc.print("{s}: {s}", .{ fallback, trimmed })
-    else
-        null;
-    defer if (owned_source) |source| alloc.free(source);
-    const source = owned_source orelse if (trimmed.len > 0) trimmed else fallback;
-    // A provider can quote a key it cut short, which `maskSecrets` finds
-    // only whole; the cut below could also drop its `...` (R4.8).
     var mask_arena = std.heap.ArenaAllocator.init(alloc);
     defer mask_arena.deinit();
-    const masked = try text_utils.maskSecretsCutShort(mask_arena.allocator(), source);
+    const masked = try maskedExternalFailure(mask_arena.allocator(), raw, fallback);
 
     var encoded = try text_utils.encodeTerminalSafe(
         alloc,
@@ -8950,6 +8941,94 @@ fn prepareExternalFailureDiagnostic(
     defer encoded.deinit(alloc);
     if (encoded.bytes.len == 0) return types.ModelFailureDiagnostic.init(fallback);
     return types.ModelFailureDiagnostic.init(encoded.bytes);
+}
+
+/// A provider's failure detail with `fallback` in front when it names no
+/// error of its own, and with secrets masked. Lives in `arena`.
+fn maskedExternalFailure(arena: Allocator, raw: []const u8, fallback: []const u8) ![]const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    const source = if (trimmed.len == 0)
+        fallback
+    else if (hasDiagnosticIdentifier(trimmed))
+        trimmed
+    else
+        try arena.print("{s}: {s}", .{ fallback, trimmed });
+    // A provider can quote a key it cut short, which `maskSecrets` finds
+    // only whole; a later cut could also drop its `...` (R4.8).
+    return text_utils.maskSecretsCutShort(arena, source);
+}
+
+/// The most of a provider's failure message that the notice ending a turn
+/// shows, in source bytes (R3.7). A provider's own words, such as a refusal
+/// that links to where to ask for access, fit whole.
+const provider_failure_notice_max_bytes: usize = 4096;
+const provider_failure_notice_cut_marker = " …";
+
+/// The notice that ends a turn on a provider's failure: the provider's whole
+/// message, masked and terminal-safe. A message longer than
+/// `provider_failure_notice_max_bytes` is cut between words, so a link in it
+/// is never cut in half. Lives in `arena`.
+fn providerFailureNotice(arena: Allocator, completion: types.ModelCompletion, fallback: []const u8) ![]const u8 {
+    const masked = try maskedExternalFailure(arena, completion.provider_failure_detail orelse "", fallback);
+    const kept = wholeWordsPrefix(masked, provider_failure_notice_max_bytes - provider_failure_notice_cut_marker.len);
+    // `kept` already fits in source bytes; an escape that makes a control
+    // byte visible may lengthen it, and must not cut it again.
+    const encoded = try text_utils.encodeTerminalSafe(arena, kept, std.math.maxInt(usize));
+    if (kept.len == masked.len) return encoded.bytes;
+    return std.mem.concat(arena, u8, &.{ encoded.bytes, provider_failure_notice_cut_marker });
+}
+
+/// The longest start of `text`, at most `max_bytes`, that ends between
+/// words. Text with no space in that room is cut at a UTF-8 boundary.
+fn wholeWordsPrefix(text: []const u8, max_bytes: usize) []const u8 {
+    if (text.len <= max_bytes) return text;
+    const whitespace = " \t\r\n";
+    const room = text_utils.utf8PrefixByBytes(text, max_bytes);
+    if (std.mem.findScalar(u8, whitespace, text[room.len]) != null) return std.mem.trimEnd(u8, room, whitespace);
+    const space = std.mem.findLastAny(u8, room, whitespace) orelse return room;
+    const words = std.mem.trimEnd(u8, room[0..space], whitespace);
+    return if (words.len == 0) room else words;
+}
+
+test "a provider's refusal reaches the turn's notice whole, with its link" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const refusal = "cyber_policy: This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. If you’re doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak access via https://platform.openai.com/settings/organization/status-and-access before retrying.";
+    const notice = try providerFailureNotice(arena, .{ .provider_failure_detail = refusal }, "provider_error");
+    try std.testing.expectEqualStrings(refusal, notice);
+}
+
+test "a provider failure message longer than the notice is cut between words, never inside a link" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const room = provider_failure_notice_max_bytes - provider_failure_notice_cut_marker.len;
+    // The link starts 20 bytes before the room ends.
+    var message: std.ArrayList(u8) = .empty;
+    try message.appendSlice(arena, "policy:");
+    while (message.items.len + " word".len + " see ".len <= room - 20) try message.appendSlice(arena, " word");
+    try message.appendSlice(arena, " see https://platform.example.com/settings/organization/status-and-access before retrying.");
+    const notice = try providerFailureNotice(arena, .{ .provider_failure_detail = message.items }, "provider_error");
+    const see_tail = "word see" ++ provider_failure_notice_cut_marker;
+    try std.testing.expectEqualStrings(see_tail, notice[notice.len -| see_tail.len..]);
+    try std.testing.expect(notice.len <= provider_failure_notice_max_bytes);
+    try std.testing.expect(std.mem.find(u8, notice, "https://") == null);
+
+    // A cut that falls just after a word keeps that word.
+    var exact: std.ArrayList(u8) = .empty;
+    // Its own `a:` keeps fx from putting the fallback in front.
+    try exact.appendSlice(arena, "a:");
+    while (exact.items.len + " word".len < room) try exact.appendSlice(arena, " word");
+    try exact.appendSlice(arena, " last tail");
+    try std.testing.expectEqual(room, std.mem.find(u8, exact.items, " tail").?);
+    const exact_notice = try providerFailureNotice(arena, .{ .provider_failure_detail = exact.items }, "provider_error");
+    const last_tail = "word last" ++ provider_failure_notice_cut_marker;
+    try std.testing.expectEqualStrings(last_tail, exact_notice[exact_notice.len -| last_tail.len..]);
+
+    // A control byte stays a visible escape.
+    const escaped = try providerFailureNotice(arena, .{ .provider_failure_detail = "bad_request: stop\x1b[2Jnow" }, "provider_error");
+    try std.testing.expect(std.mem.findScalar(u8, escaped, 0x1b) == null);
 }
 
 fn hasDiagnosticIdentifier(text: []const u8) bool {
@@ -14436,7 +14515,10 @@ fn processQueuedPromptLoop(
                     attempt_completion.tool_calls.len,
                 });
                 if (attempt_completion.provider_failure_cause == .non_retryable) {
-                    try deps.pushTurnFailureNotice(diagnostic.view());
+                    // The person reads the provider's whole message, with
+                    // its links; the diagnostic is a status line's short form.
+                    try deps.pushTurnFailureNotice(try providerFailureNotice(arena, attempt_completion, finish_reason.label()));
+                    if (deps.provider_refusal) |out| out.* = types.ProviderRefusal.init(gateway_model);
                     restorePromptAfterTerminalFailure(deps, job, config);
                     const failed_assistant_source = stream_ctx.interruption_source_or("");
                     if (stop_state.retained_candidate == null and

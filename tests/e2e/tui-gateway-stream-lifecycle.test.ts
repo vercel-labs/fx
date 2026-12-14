@@ -4680,6 +4680,46 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   );
 
   test(
+    "a provider's refusal shows its whole message with a working link, and the last line names the model",
+    async () => {
+      // The words an OpenAI model's policy classifier sends when it refuses a turn.
+      const link = "https://platform.openai.com/settings/organization/status-and-access";
+      const message = `This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. If you’re doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak access via ${link} before retrying.`;
+      const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+        "fx-tui-provider-refusal-",
+        [
+          () => fakeGatewaySse([
+            { type: "error", error: { code: "cyber_policy", message } },
+            { type: "finish", finishReason: { unified: "error", raw: "provider_error" } },
+          ]),
+          () => fakeGatewayFinalText("must not be requested"),
+        ],
+      );
+
+      await session!.sendText("Simplify the original test.");
+      // The failed prompt goes back into the composer, so the turn's end is its last line.
+      await session!.waitForText("refused the request", TIMEOUT);
+      const compact = await session!.captureFullScrollback();
+      const rows = compact.split("\n").map((row) => row.trim());
+
+      expect(queuedGateway.requests).toHaveLength(1);
+      // The compact view shows a long link as its host, linked to the whole URL.
+      expect(compact.replace(/\s+/g, " ")).toContain("apply for Daybreak access via platform.openai.com before retrying.");
+      expect(compact).not.toContain("https://pl");
+      expect(rows.filter((row) => row.includes("refused the request"))).toEqual([`✗ The provider of ${MODEL} refused the request.`]);
+      expect(compact).not.toContain("model error");
+
+      // The full view shows the whole URL, in one piece.
+      await session!.sendKeys("C-o");
+      await session!.waitForText(link, TIMEOUT);
+      const full = await session!.captureFullScrollback();
+      expect(full.split("\n").some((row) => row.trim().startsWith(link))).toBe(true);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a rejected request waits for the user and Enter sends it again",
     async () => {
       const finalText = "REJECTED_THEN_ANSWERED";

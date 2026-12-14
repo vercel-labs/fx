@@ -573,6 +573,8 @@ pub const FakeAgentRuntimeDeps = struct {
     /// For each `answer_break`, how many `assistant_sources` came before it.
     answer_break_at: std.ArrayList(usize) = .empty,
     system_notices: std.ArrayList([]u8) = .empty,
+    /// The refusal the runtime reports through `provider_refusal`.
+    provider_refusal: ?types.ProviderRefusal = null,
     /// Notices the core pushes as session notices, such as an effort the
     /// model does not offer. The CLI shows each one as a system notice.
     session_notices: std.ArrayList([]u8) = .empty,
@@ -1124,6 +1126,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .push_tool_lifecycle = pushToolLifecycle,
             .push_diff_block = pushDiff,
             .push_system_notice = systemNotice,
+            .provider_refusal = &self.provider_refusal,
             .push_session_notice = sessionNotice,
             .push_interactive_notice = if (self.enable_interactive_notices) interactiveNotice else null,
             .push_context_notice = contextNotice,
