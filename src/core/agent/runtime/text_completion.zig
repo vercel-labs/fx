@@ -182,10 +182,11 @@ fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
             // Provider error bodies are third-party text: mask secrets and
             // neutralize control bytes before the detail reaches /trace.
             const detail = failure.detail orelse "";
-            const masked = try text_utils.maskSecrets(alloc, detail);
-            // `maskSecrets` returns `detail` itself when it masks nothing, and
-            // `streamed` frees that.
-            defer if (masked.ptr != detail.ptr) alloc.free(masked);
+            // A provider can quote a key it cut short, which `maskSecrets`
+            // finds only whole; the preview's cut could also drop its `...`.
+            var mask_arena = std.heap.ArenaAllocator.init(alloc);
+            defer mask_arena.deinit();
+            const masked = try text_utils.maskSecretsCutShort(mask_arena.allocator(), detail);
             var detail_buf: [512]u8 = undefined;
             const safe_detail = debug_trace.preview(debug_trace.terminalPreview(&detail_buf, masked), 240);
             var outcome = try failed(alloc, .provider, "kind={s} detail={s}", .{ @tagName(failure.kind), safe_detail });
@@ -1547,6 +1548,31 @@ test "a stream provider that sets only its compaction policy counts the replies 
     const caller = summary_model.caller();
     try testing.expect(caller.modelBindsReasoning("anthropic/claude-opus-5.5"));
     try testing.expect(!caller.modelBindsReasoning("google/gemini-3-flash"));
+}
+
+test "a failed request's detail masks a key the provider cut short" {
+    const testing = std.testing;
+    const Fake = struct {
+        fn stream(_: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
+            try request.admission.admit();
+            return .{ .failed = .{ .kind = .server_error, .detail = try alloc.dupe(u8, "Key ghp_SplitSecret123456... was rejected."), .ownership = .owned } };
+        }
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+    const outcome = try complete(testing.allocator, .{
+        .stream_provider = .{ .context = null, .stream_fn = Fake.stream },
+        .credential = .{ .direct = .{ .secret_bytes = "key" } },
+        .model = "m",
+        .retry_count = 0,
+        .cancel_flag = &cancel,
+        .max_bytes = 1024,
+        .trace_ctx = .{},
+        .system = "s",
+        .user = "u",
+    });
+    defer testing.allocator.free(outcome.failed.detail);
+    try testing.expect(std.mem.find(u8, outcome.failed.detail, "ghp_Sp") == null);
+    try testing.expect(std.mem.find(u8, outcome.failed.detail, "[redacted]") != null);
 }
 
 test "a marked 401 in the compactor replays once without loading a stored credential" {
