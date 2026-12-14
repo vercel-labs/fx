@@ -11406,10 +11406,25 @@ pub const TranscriptRuntime = struct {
                     receipt.projection_rebase_pending or !recovery_progress_compatible;
                 const recovery_tracks_semantic_progress =
                     receipt.tracks_semantic_progress and source_compatible;
+                const retained_semantic_progress_rows =
+                    if (recovery_progress_compatible and
+                    recovery_tracks_semantic_progress)
+                        receipt.remaining_semantic_progress_rows
+                    else
+                        0;
+                // New rows push rows off the top only past the view the
+                // recovery scrolls from once it pays what it owes, as a
+                // stable frame counts from its view; a row that lands in a
+                // free row scrolls nothing (FXC-3851). That view comes from
+                // the progress, not from the attempt's offset, which can be a
+                // history floor or a view painted at another area height.
                 const growth_rows: u32 = if (recovery_progress_compatible and
                     recovery_tracks_semantic_progress and
                     source_prefix_growth)
-                    target_total_visual_rows - receipt.attempt_total_visual_rows
+                    @min(
+                        target_total_visual_rows - receipt.attempt_total_visual_rows,
+                        target_offset -| (receipt.accepted_visual_offset +| retained_semantic_progress_rows),
+                    )
                 else
                     0;
                 const measured_resize_rebase =
@@ -11423,12 +11438,6 @@ pub const TranscriptRuntime = struct {
                     receipt.remaining_semantic_rows
                 else
                     0;
-                const retained_semantic_progress_rows =
-                    if (recovery_progress_compatible and
-                    recovery_tracks_semantic_progress)
-                        receipt.remaining_semantic_progress_rows
-                    else
-                        0;
                 const candidate_semantic_rows = retained_semantic_rows + growth_rows;
                 const candidate_semantic_progress_rows =
                     retained_semantic_progress_rows + growth_rows;
