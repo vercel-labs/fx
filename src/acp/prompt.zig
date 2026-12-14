@@ -1524,7 +1524,7 @@ test "an ACP server's end collects the fx mcp call bridge's stop, so no task of 
     // The open session's command still runs after its shell call returned, as
     // a background terminal's does, so the session's end at the server's end
     // ends the bridge's last registration (`endMcpCallAgent`).
-    const registration = try mcp_call_bridge.register(mcpCallAgent(&state), null, "", null);
+    const registration = try mcp_call_bridge.register(mcpCallAgent(&state), null, "", .{});
     mcp_call_bridge.unfollow(registration);
 
     state.deinit();

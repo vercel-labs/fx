@@ -7375,7 +7375,7 @@ test "fx ask's end collects the fx mcp call bridge's stop, so no task of the bri
     // The run's command still runs after its shell call returned, as a
     // background command's does, so the run's end ends the bridge's last
     // registration (`agentEnded`).
-    const registration = mcp_call_bridge.register(ctx.mcpCallAgent(), null, "", null) catch |err| {
+    const registration = mcp_call_bridge.register(ctx.mcpCallAgent(), null, "", .{}) catch |err| {
         ctx.deinit();
         return err;
     };

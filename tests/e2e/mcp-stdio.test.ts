@@ -6685,6 +6685,18 @@ describe("fx mcp call", () => {
   const callTo = (outFile: string, text = "hello") =>
     `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"${text}"}' > ${outFile} 2> err.txt; echo "exit=$?"; cat err.txt; echo "out=$(wc -c < ${outFile} | tr -d ' ')"`;
 
+  test("with experimental.child_cooperation on, fx session info lists a session's MCP tools among its operations, names no chat for --no-save, and fx mcp call still works", async () => {
+    const root = bridgeRoot("bridge-session-info", { experimental: { child_cooperation: true } });
+    const seen = await runBridgeCommand(root, `"${FX_BIN}" session info --json > info.json; echo "info=$?"; ${callTo("out.txt")}`);
+    expect(seen).toContain("info=0");
+    expect(seen).toContain("exit=0");
+    const info = JSON.parse(readFileSync(join(root.workspace, "info.json"), "utf8"));
+    expect(info.ops).toEqual(["hello", "info", "call", "list", "search", "help"]);
+    // `fx ask --no-save` runs with no chat.
+    expect(info.session_id).toBeNull();
+    expect(info.agent).toBeNull();
+  }, 120_000);
+
   // ---- a shell command's `fx mcp call` on a tool whose first answer is an input_required round ----
   // The round reaches the session's input responder, as any call's does. Without a terminal there is none, so the
   // host ends the call; with one, the user answers and the call finishes. fx mcp call itself never reports that the
