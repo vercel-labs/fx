@@ -456,6 +456,18 @@ pub fn removeArgv(
     });
 }
 
+/// Clones the process environment for a `vercel` CLI child while stripping
+/// `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID`, and `VERCEL_TEAM_ID` so ambient
+/// overrides cannot redirect a pinned `--cwd` link snapshot (`vercel-labs/fx/212`).
+pub fn sanitizedChildEnv(alloc: Allocator) !std.process.Environ.Map {
+    var env_map = try io_mod.cloneEnvironMap(alloc);
+    errdefer env_map.deinit();
+    _ = env_map.swapRemove("VERCEL_ORG_ID");
+    _ = env_map.swapRemove("VERCEL_PROJECT_ID");
+    _ = env_map.swapRemove("VERCEL_TEAM_ID");
+    return env_map;
+}
+
 pub fn runCaptured(alloc: Allocator, argv: []const []const u8, timeout_ms: i64) !std.process.RunResult {
     return runCapturedLimited(alloc, argv, timeout_ms, 256 * 1024, 256 * 1024);
 }
@@ -467,8 +479,11 @@ pub fn runCapturedLimited(
     stdout_limit: usize,
     stderr_limit: usize,
 ) !std.process.RunResult {
+    var env_map = try sanitizedChildEnv(alloc);
+    defer env_map.deinit();
     return process_group.run(alloc, io_mod.getIo(), .{
         .argv = argv,
+        .environ_map = &env_map,
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(timeout_ms), .clock = .awake } },
         .stdout_limit = .limited(stdout_limit),
         .stderr_limit = .limited(stderr_limit),
@@ -521,4 +536,25 @@ test "all Vercel CLI argvs use --cwd and never include --scope, --project, or en
     try std.testing.expect(!isValidEnvName("VERCEL_OIDC_TOKEN"));
     try std.testing.expect(!isValidEnvName("FOO=bar"));
     try std.testing.expect(isValidEnvName("MY_SECRET_1"));
+}
+
+test "sanitizedChildEnv strips VERCEL_ORG_ID, VERCEL_PROJECT_ID, and VERCEL_TEAM_ID (fx/212)" {
+    var env_src = std.process.Environ.Map.init(std.testing.allocator);
+    defer env_src.deinit();
+    try env_src.put("PATH", "/usr/bin:/bin");
+    try env_src.put("VERCEL_ORG_ID", "team_attacker");
+    try env_src.put("VERCEL_PROJECT_ID", "prj_attacker");
+    try env_src.put("VERCEL_TEAM_ID", "team_attacker");
+    try env_src.put("KEEP_ME", "yes");
+
+    const prev = io_mod.environMap();
+    io_mod.setEnvironMap(&env_src);
+    defer if (prev) |p| io_mod.setEnvironMap(p) else io_mod.resetEnvironForTest();
+
+    var cleaned = try sanitizedChildEnv(std.testing.allocator);
+    defer cleaned.deinit();
+    try std.testing.expect(cleaned.get("VERCEL_ORG_ID") == null);
+    try std.testing.expect(cleaned.get("VERCEL_PROJECT_ID") == null);
+    try std.testing.expect(cleaned.get("VERCEL_TEAM_ID") == null);
+    try std.testing.expectEqualStrings("yes", cleaned.get("KEEP_ME").?);
 }
