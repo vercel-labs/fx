@@ -4730,19 +4730,24 @@ fn startsToken(text: []const u8, start: usize) bool {
     return start == 0 or !isTokenChar(text[start - 1]) or escapeSequenceEndsAt(text, start);
 }
 
-/// Whether a terminal escape sequence ends right before `end` (ECMA-48): a
-/// control sequence (`ESC [` or C1 CSI, then parameter and intermediate
-/// bytes, then a final byte), or `ESC`, intermediate bytes, and a final byte,
-/// such as `ESC ( B` or `ESC 7`. Only the two-byte form ends in a digit,
-/// so the walk back starts only from a final byte (0x40 to 0x7e) and covers
-/// the parameter bytes before it, which no other start's walk covers: the
-/// checks of a text's starts stay linear.
+/// Whether a terminal escape sequence ends right before `end` (ECMA-48):
+/// `ESC`, intermediate bytes (0x20 to 0x2f), and a final byte (0x30 to
+/// 0x7e), such as `ESC 7`, `ESC ( B`, or `ESC ( 0`; or a control sequence,
+/// `ESC [` or C1 CSI, then parameter and intermediate bytes (0x20 to 0x3f),
+/// then a final byte (0x40 to 0x7e). Each walk back covers only the bytes
+/// its kind allows before a final byte, and a final byte is not one of
+/// them, so no two starts' walks cover the same byte: the checks of a
+/// text's starts stay linear.
 fn escapeSequenceEndsAt(text: []const u8, end: usize) bool {
     const esc = 0x1b;
-    if (end < 2 or text[end - 1] < 0x30 or text[end - 1] > 0x7e) return false;
-    if (text[end - 2] == esc) return true;
-    if (text[end - 1] < 0x40) return false;
+    if (end < 2) return false;
+    const final = text[end - 1];
+    if (final < 0x30 or final > 0x7e) return false;
     var at = end - 1;
+    while (at > 0 and text[at - 1] >= 0x20 and text[at - 1] <= 0x2f) at -= 1;
+    if (at > 0 and text[at - 1] == esc) return true;
+    if (final < 0x40) return false;
+    at = end - 1;
     while (at > 0 and text[at - 1] >= 0x20 and text[at - 1] <= 0x3f) at -= 1;
     if (at == 0) return false;
     const before = text[at - 1];
@@ -6339,6 +6344,8 @@ test "a key right after a terminal escape sequence is masked, whole or cut short
         .{ .text = "\u{9b}1m" ++ github, .masked = "\u{9b}1m[redacted]" },
         .{ .text = "\x1b(B" ++ github, .masked = "\x1b(B[redacted]" },
         .{ .text = "\x1b7" ++ github, .masked = "\x1b7[redacted]" },
+        .{ .text = "\x1b(0" ++ github, .masked = "\x1b(0[redacted]" },
+        .{ .text = "\x1b#8AKIA1234567890ABCDEF", .masked = "\x1b#8[redacted]" },
     };
     for (whole_cases) |case| {
         try std.testing.expectEqualStrings(case.masked, try maskSecrets(arena, case.text));
@@ -6349,6 +6356,7 @@ test "a key right after a terminal escape sequence is masked, whole or cut short
         .{ .text = "Key \x1b[1mghp_AnsiKey123456...\x1b[0m", .masked = "Key \x1b[1m[redacted]...\x1b[0m" },
         .{ .text = "\x1b[31;1mxoxb-12\u{2026}", .masked = "\x1b[31;1m[redacted]\u{2026}" },
         .{ .text = "\x1b(Bsk-proj-abc...", .masked = "\x1b(B[redacted]..." },
+        .{ .text = "\x1b(0sk-proj-abc...", .masked = "\x1b(0[redacted]..." },
     };
     for (cut_cases) |case| {
         try std.testing.expectEqualStrings(case.masked, try maskSecretsCutShort(arena, case.text));
@@ -6361,6 +6369,13 @@ test "a key right after a terminal escape sequence is masked, whole or cut short
     try std.testing.expectEqualStrings(digits, try maskSecretsCutShort(arena, digits));
     const styled = try std.mem.concat(arena, u8, &.{ "\x1b[", digits, "m", github });
     try std.testing.expect(std.mem.endsWith(u8, try maskSecrets(arena, styled), "m[redacted]"));
+    // So is a long run of intermediate bytes before digits.
+    const spaces = try arena.alloc(u8, 400_000);
+    @memset(spaces, ' ');
+    const spaced = try std.mem.concat(arena, u8, &.{ spaces, digits });
+    try std.testing.expectEqualStrings(spaced, try maskSecretsCutShort(arena, spaced));
+    const designated = try std.mem.concat(arena, u8, &.{ "\x1b", spaces, "0", github });
+    try std.testing.expect(std.mem.endsWith(u8, try maskSecrets(arena, designated), " 0[redacted]"));
 
     // A key start inside a word is still not a key, escape or not.
     for ([_][]const u8{ "Xghp_AnsiKey123456...", "[1mghp_AnsiKey123456...", "\x1b[1mXghp_AnsiKey123456..." }) |text| {
