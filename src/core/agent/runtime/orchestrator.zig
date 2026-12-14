@@ -12092,6 +12092,13 @@ fn processQueuedPromptLoop(
             },
         };
         step_scope.stream_ctx = &stream_ctx;
+        // A step begins only once every tool of the step before it ended, so the turn works on this step from
+        // here, and its model has done nothing yet. Publishing that ends the tools phase the step before left
+        // set, so a steer during this step's compaction and its PreCompact hooks, or anything else that reads
+        // the phase, sees no tools to wait for, while a step's own tools still keep it waiting between its calls
+        // (`tests/e2e/tui-hooks.test.ts` "steering during a PreCompact hook after a step that ran tools stops the
+        // hook and joins the turn").
+        runtime_assistant_stream.publishTurnPhase(&stream_ctx, .working);
 
         if (earlier_run.toRestore()) |checkpoint| {
             earlier_run.restored = true;
