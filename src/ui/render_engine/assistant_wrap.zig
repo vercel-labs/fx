@@ -520,7 +520,10 @@ fn wrapAssistantTextWithBaseGutter(
             zero_width_run_bytes = 0;
         }
         const replace_wide_unit = too_wide.replaces(content_cols, w_usize);
-        const w = too_wide.width(content_cols, w_usize);
+        const unit_w = too_wide.width(content_cols, w_usize);
+        // At the row's end the marks after a tab join the character, which
+        // then needs more columns (FXC-4388).
+        const w = if (replace_wide_unit) unit_w else widthWithMarksAfterTabs(text, i, unit, unit_w, col, cols, content_cols);
 
         if (ch == ' ' and display_width.shouldWrapAt(col, w, cols)) {
             // The blanks and zero-width characters that end the line after
@@ -688,7 +691,9 @@ fn wrapAssistantTextWithBaseGutter(
         } else {
             try out.appendSlice(alloc, text[i .. i + unit.byte_len]);
         }
-        col += w;
+        // A wrap moved the character off the row's end, where its tabs draw
+        // spaces, which no mark joins.
+        col += if (replace_wide_unit) unit_w else widthWithMarksAfterTabs(text, i, unit, unit_w, col, cols, content_cols);
         // A space in the line's marker is the marker's, so no break.
         if (ch == ' ' and has_word_on_row and i >= line_marker_end) {
             word_breaks.record(out.items, .{
@@ -1300,6 +1305,60 @@ fn tabAndMarkRunEnd(text: []const u8, start: usize) usize {
         const step = noCellStep(text, i) orelse break;
         i = step.end;
         if (step.marks) end = i;
+    }
+    return end;
+}
+
+/// The columns that `unit`, the character at `text[index..]`, takes when it
+/// starts at one-based `col`, `w` wide on its own. When the column after it
+/// is the row's last or past it, a tab there moves nowhere and draws
+/// nothing (`display_width.nextTabStopColumn`), so the zero-width marks on
+/// both sides of the tabs after it come right after it in the rows, which
+/// read them as one character, as `1`, a tab, U+FE0F, and U+20E3 draw one
+/// 2-column keycap (FXC-4388). That character's width counts only when a
+/// row holds it; a wider one draws as `?` (`transcript_blocks.unitOnRow`).
+fn widthWithMarksAfterTabs(text: []const u8, index: usize, unit: display_width.DisplayUnit, w: u16, col: u16, cols: u16, content_cols: u16) u16 {
+    if (@as(u32, col) + w < cols) return w;
+    // One character holds at most `max_unit_bytes`, so the marks past them
+    // change nothing.
+    var joined: [display_width.max_unit_bytes]u8 = undefined;
+    if (unit.byte_len >= joined.len) return w;
+    @memcpy(joined[0..unit.byte_len], text[index..][0..unit.byte_len]);
+    var len = unit.byte_len;
+    var at = index + unit.byte_len;
+    var crosses_tab = false;
+    while (at < text.len and len < joined.len) {
+        if (text[at] == '\t') {
+            crosses_tab = true;
+            at = std.mem.findNonePos(u8, text, at, "\t") orelse text.len;
+            continue;
+        }
+        const marks_end = marksEndWithin(text, at, joined.len - len);
+        if (marks_end == at) break;
+        const take = @min(marks_end - at, joined.len - len);
+        @memcpy(joined[len..][0..take], text[at..][0..take]);
+        len += take;
+        at = marks_end;
+    }
+    // With no tab between, the character holds its marks already.
+    if (!crosses_tab) return w;
+    const together = display_width.displayUnitAt(joined[0..len], 0);
+    if (together.byte_len <= unit.byte_len or together.cell_width <= w or together.cell_width > content_cols) return w;
+    return @intCast(together.cell_width);
+}
+
+/// Where the zero-width marks at `text[start..]` end, as
+/// `display_width.nonAsciiMarksEnd` finds it, but read only until they hold
+/// `room` bytes. A character holds at most `display_width.max_unit_bytes`,
+/// so the marks past them join nothing, and a long run of marks costs no
+/// more to join than a short one. The end can pass `room` by part of one
+/// mark.
+pub fn marksEndWithin(text: []const u8, start: usize, room: usize) usize {
+    var end = start;
+    while (end - start < room and end < text.len and text[end] >= 0x80) {
+        const unit = display_width.displayUnitAt(text, end);
+        if (unit.byte_len == 0 or unit.cell_width > 0) break;
+        end += unit.byte_len;
     }
     return end;
 }
@@ -3392,6 +3451,47 @@ test "wrapAssistantText keeps Unicode display units intact at row boundaries" {
         while (lines.next()) |line| {
             try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= 3);
         }
+    }
+}
+
+// From #6179 (FXC-4388): the wrap measured a keycap's `1` alone when a tab
+// that draws nothing, at the row's last column, came between it and its
+// U+FE0F U+20E3, but the rows hold the two side by side, and the terminal
+// draws them as one 2-column keycap: past the row's end, where it wraps it
+// with no gutter, or with the next character past the row's end.
+test "a character whose marks follow a tab at the row's end fits its row as one wide character" {
+    const alloc = std.testing.allocator;
+    const vt_emulator = @import("../../core/terminal/engine.zig");
+    const Path = enum { prose, transcript, literal };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for ([_][]const u8{ "1\t\u{fe0f}\u{20e3}", "#\t\u{fe0f}\u{20e3}", "\u{2764}\t\u{fe0f}", "1\t\t\u{fe0f}\u{20e3}", "1\u{fe0f}\t\u{20e3}" }) |joined| {
+        for ([_]u16{ 1, 6, 80 }) |cols| for ([_][]const u8{ "", "a " }) |lead| for (0..@as(usize, cols) + 4) |k| {
+            text.clearRetainingCapacity();
+            try text.appendSlice(alloc, lead);
+            try text.appendNTimes(alloc, 'x', k);
+            try text.appendSlice(alloc, joined);
+            try text.appendSlice(alloc, "yyy");
+            for (std.enums.values(Path)) |path| {
+                const out = switch (path) {
+                    .prose => try wrapAssistantText(alloc, text.items, cols),
+                    .transcript => try wrapTranscriptAssistantTextInterruptible(alloc, text.items, cols, null),
+                    .literal => try wrapLiteralCommandOutput(alloc, text.items, cols),
+                };
+                defer alloc.free(out);
+                errdefer std.debug.print("{s} at {d} columns: \"{f}\" wraps as \"{f}\"\n", .{ @tagName(path), cols, std.zig.fmtString(text.items), std.zig.fmtString(out) });
+                // Each row fits as the terminal draws it, so the terminal
+                // starts no row of its own.
+                const rows = std.mem.count(u8, out, "\n") + 1;
+                const fed = try std.mem.replaceOwned(u8, alloc, out, "\n", "\r\n");
+                defer alloc.free(fed);
+                var grid = try vt_emulator.Grid.init(alloc, cols, @intCast(rows + 2));
+                defer grid.deinit();
+                var stats: vt_emulator.FeedStats = .{};
+                try grid.feedWithStats(fed, &stats);
+                try std.testing.expectEqual(rows, stats.max_row_touched);
+            }
+        };
     }
 }
 
