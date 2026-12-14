@@ -171,6 +171,7 @@ function opsFor(label: string, s: Model): Op[] {
     case "Continue": return [{ op: "start", resume: true, continues: true, crashes: s.deaths }];
     case "UserCancels": return [{ op: "event", name: "user_cancel" }];
     case "UserActs": return [{ op: "event", name: "user_continue" }];
+    case "PickDuringPoll": return [{ op: "event", name: "model_picked" }];
     case "NetDown": case "NetUp": case "GatewayBreak": case "GatewayHeal": case "NeedUserFault":
     case "TroubleClears": case "FilterFault": case "FilterClears": case "RefusalFault": case "RefusalClears":
     case "LocalFault": case "LocalClears":
@@ -303,7 +304,10 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
       // A failure never resends at once (NoHotRetry); time, a relaunch, or
       // the user comes first. Every step that sends in the model sends here.
       const sent = own.some((result) => result.plan?.send);
-      expect("send planned", Sends.has(step.label) && t.inflight, sent);
+      // A model picked during a sign-in resend answers that resend's
+      // failure, so the request goes out at once (PickAnswersPoll).
+      const pickAnswered = s.picked && s.polling && (step.label === "Respond" || step.label === "LocalFails");
+      expect("send planned", (Sends.has(step.label) || pickAnswered) && t.inflight, sent);
       // A send leaves out the effort updates once the request dropped them,
       // and only then (DropsUpdatesOnce).
       const send = own.find((result) => result.plan?.send)?.plan?.send;
@@ -464,6 +468,11 @@ if (options.selfCheck) {
     {
       name: "waits its own backoff for a failure that names the provider's waits",
       target: "    if (failure.resend_waits_ms) |waits| return waitOnSchedule(state, failure, waits, now_ms);\n",
+      planted: "",
+    },
+    {
+      name: "drops a model picked during a sign-in resend when that resend fails",
+      target: "    if (polled and answer == .model_picked) return answerPolledPick(state, failure, now_ms);\n",
       planted: "",
     },
   ];

@@ -184,6 +184,10 @@ pub const RequestRecovery = struct {
     own_resend: ?types.OwnResend = null,
     /// The kind of this request's last failed send (`failed`), reported with every status after it.
     last_failure: ?Failure.Kind = null,
+    /// The module took a model the person picked, so the request's next send
+    /// goes out on it (`takePickedModel`). A pick the module has no use for
+    /// sets nothing (`tests/tla/subagent/ViewWaits.tla` PickForItsWaitOnly).
+    pick_taken: bool = false,
     /// The kind and attempt of the last status saved in the session log.
     saved: ?struct { kind: types.RouteRecoveryStatus.Kind, attempt: usize } = null,
     ticker: ?std.Io.Future(void) = null,
@@ -539,14 +543,15 @@ pub const RequestRecovery = struct {
     }
 
     /// Reports a failed send. Returns the send the module asks for at once,
-    /// which only compaction, a sign-in failure the user already answered, a
-    /// blocked reply, and a refusal of the send's effort updates do. Any other kind makes the module wait or ask the user; the caller
-    /// then calls `waitForSend`.
+    /// which only compaction, a failure the user already answered while a
+    /// sign-in resend was on the wire, a blocked reply, and a refusal of the
+    /// send's effort updates do. Any other kind makes the module wait or ask
+    /// the user; the caller then calls `waitForSend`.
     pub fn failed(self: *RequestRecovery, failure: Failure) !?Send {
         // An answer given before this failure answers nothing, except a
         // sign-in that finished, or a model the person picked, while a resend
-        // for a sign-in was on the wire: the module keeps that one and
-        // resends at once. It ignores the answer in every other phase.
+        // for a sign-in was on the wire: the module keeps that one for the
+        // resend's failure. It ignores the answer in every other phase.
         if (self.continue_flag) |flag| if (flag.swap(false, .seq_cst)) {
             _ = try self.deliverAnswer(.user_continue, "failed_send");
         };
@@ -973,8 +978,22 @@ pub const RequestRecovery = struct {
         defer self.mutex.unlock(io);
         if (!recovery.usesAnswer(&self.state, value)) {
             debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event={s} origin={s} reason=nothing_waits_for_it", .{ @tagName(value), origin });
+        } else if (value == .model_picked) {
+            self.pick_taken = true;
         }
         return self.stepLocked(value);
+    }
+
+    /// Whether the send about to go out takes the model the person picked:
+    /// true once for each pick the module took, whether it sent at once or
+    /// after the failure of a resend that was on the wire.
+    pub fn takePickedModel(self: *RequestRecovery) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const taken = self.pick_taken;
+        self.pick_taken = false;
+        return taken;
     }
 
     /// Steps the module and carries out its plan in field order. Returns

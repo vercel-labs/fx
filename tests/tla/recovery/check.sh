@@ -32,6 +32,8 @@
 #                       on a host that can ask                             NeverGivesUp
 #   not-sent-relaunch-asks  a relaunch asks again instead of sending such
 #                       a request once                                     NotSentResendsOnRelaunch
+#   pick-dropped        a model picked during a sign-in wait's resend
+#                       changes nothing when that resend fails             PickAnswersPoll
 #
 # RecoveryTimed.tla adds a discrete clock. recovery-timed.cfg must pass, and
 # each of its mutations plants one defect:
@@ -255,6 +257,7 @@ Recovery recovery-mutation-schedule-on-uncapped NeverGivesUp
 Recovery recovery-mutation-updates-return DropsUpdatesOnce
 Recovery recovery-mutation-not-sent-ends NeverGivesUp
 Recovery recovery-mutation-not-sent-relaunch-asks NotSentResendsOnRelaunch
+Recovery recovery-mutation-pick-dropped PickAnswersPoll
 RecoveryTimed recovery-timed -
 RecoveryTimed recovery-mutation-unbounded-wait WaitBounded
 RecoveryTimed recovery-mutation-frozen-countdown StatusFresh
