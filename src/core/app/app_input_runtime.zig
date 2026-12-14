@@ -15625,6 +15625,42 @@ fn clipboardReadStarted(read: *clipboard_read.Runtime) bool {
     return read.phase != .idle;
 }
 
+test "a Ctrl+V text read that lands while a paste's start marker is half read leaves the marker whole, so the paste never answers an approval" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.clipboard_text = "clip";
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x16, RoutingFakeApp.input_byte_limit, 100);
+    // The approval shows after the key, while the read runs.
+    try activateRoutingDecision(&app, .approval);
+    // A terminal paste begins, and the read lands between the two parts of
+    // its start marker.
+    for ("\x1b[20") |byte| try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
+    try std.testing.expectEqualStrings("clip", app.input_runtime.edit_state.input.items);
+
+    // Typed, `1` then Enter would allow the tool. Pasted, they are text.
+    try feedRoutingBytes(&app, "0~1\r\x1b[201~");
+    try std.testing.expect(app.agent().worker.submitted_permission == null);
+    try std.testing.expect(app.agent().approval_prompt.isActive());
+    try std.testing.expect(!app.input_runtime.paste.active());
+    try std.testing.expectEqualStrings("clip", app.input_runtime.edit_state.input.items);
+}
+
+test "a Ctrl+V text read that lands while a character is half typed keeps the character whole" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.clipboard_text = "clip";
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x16, RoutingFakeApp.input_byte_limit, 100);
+    // The first byte of "é" comes before the read lands, and the second
+    // after it.
+    try Runtime(RoutingFakeApp).handleByte(&app, 0xc3, RoutingFakeApp.input_byte_limit, 100);
+    try collectRoutingClipboardRead(&app);
+    try feedRoutingBytes(&app, "\xa9");
+    try std.testing.expectEqualStrings("clip\u{e9}", app.input_runtime.edit_state.input.items);
+}
+
 test "a clipboard read that finishes while the model catalog borrows the composer waits until it closes" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
