@@ -4835,6 +4835,10 @@ pub fn Runtime(comptime App: type) type {
                 _ = disarmEscapeClear(app);
                 return;
             }
+            if (try app_session_runtime.Runtime(App).cancelTitleRename(app, agent)) {
+                _ = disarmEscapeClear(app);
+                return;
+            }
             if (!draftHasState(app, agent)) {
                 _ = disarmEscapeClear(app);
                 return;
@@ -7487,6 +7491,58 @@ test "app_input_runtime Escape dismisses an idle inline slash completion" {
     try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(&app.input_runtime.edit_state));
     try std.testing.expect(completion_rt.visibleInlineSlashCompletion(&app, (&app).agent()) == null);
     try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
+}
+
+test "only idle Escape cancels a pending /rename, after menus and active turns" {
+    var app = try RoutingFakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    const agent = app.agent();
+    const titles = &agent.session_persistence.title_generation;
+    const Task = @import("../session/session_title_generation.zig").Task;
+    const request: Task.Init = .{
+        .session_id = "current",
+        .model = "test",
+        .prompt_excerpt = "draft",
+        .source = .recent_messages,
+        .stream_provider = @import("../agent/stream_provider.zig").unavailable_provider,
+    };
+    const task = try Task.create(request);
+    titles.startRename(task);
+    const R = Runtime(RoutingFakeApp);
+    agent.session_persistence.session_picker.active = true;
+    try R.resolveEscape(&app, agent, false, 1);
+    try std.testing.expect(!agent.session_persistence.session_picker.active);
+    try std.testing.expect(titles.rename_task == task);
+
+    agent.stream.active = true;
+    try R.resolveEscape(&app, agent, true, 2);
+    try std.testing.expect(app.input_runtime.gestures.escapeInterruptArmed());
+    try R.resolveEscape(&app, agent, true, 3);
+    try std.testing.expect(agent.worker.cancel_requested);
+    try std.testing.expect(titles.rename_task == task);
+    try std.testing.expect(!task.cancel_requested.load(.acquire));
+
+    const notices = app.notice_write_count;
+    try R.resolveEscape(&app, agent, false, 4);
+    try std.testing.expect(titles.rename_task == null);
+    try std.testing.expect(titles.retired_renames[0] == task);
+    try std.testing.expect(task.cancel_requested.load(.acquire));
+    try R.resolveEscape(&app, agent, false, 5);
+    try std.testing.expectEqual(notices + 1, app.notice_write_count);
+
+    // A retry can start before the cancelled request has stopped.
+    try std.testing.expect(!titles.renameSlotsFull());
+    const retry = try Task.create(request);
+    titles.startRename(retry);
+    try R.resolveEscape(&app, agent, false, 6);
+    try std.testing.expect(titles.renameSlotsFull());
+    retry.done.store(true, .release);
+    try std.testing.expect(titles.takeCompletedRename() == null);
+    try std.testing.expect(!titles.renameSlotsFull());
+    try std.testing.expect(titles.retired_renames[0] == task);
+    task.done.store(true, .release);
+    try std.testing.expect(titles.takeCompletedRename() == null);
+    try std.testing.expect(titles.retired_renames[0] == null);
 }
 
 test "app_input_runtime double Escape interrupts an active operation with arm, expiry, and disarm" {

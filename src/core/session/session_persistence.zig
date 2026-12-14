@@ -1551,11 +1551,15 @@ test "the folder restart starts fx with the launch's flags and the mode the pers
 }
 
 pub const TitleGenerationLoad = struct {
+    const max_rename_tasks = 2;
+
     task: ?*session_title_generation.Task = null,
     /// The request a bare `/rename` started, which names the session again
     /// from its newest messages. Kept apart from `task`, so neither request
     /// drops the other.
     rename_task: ?*session_title_generation.Task = null,
+    /// Leave room for one immediate retry while a cancelled request stops.
+    retired_renames: [max_rename_tasks]?*session_title_generation.Task = @splat(null),
     last: LastResult = .{},
     /// The session whose title request started. The gate checks it, because
     /// a first turn the next prompt interrupts reaches the history only after
@@ -1606,6 +1610,9 @@ pub const TitleGenerationLoad = struct {
             task.destroy();
         }
         self.dropRename("deinit");
+        for (self.retired_renames) |retired| {
+            if (retired) |task| task.destroy();
+        }
         self.* = .{};
     }
 
@@ -1614,23 +1621,37 @@ pub const TitleGenerationLoad = struct {
         if (self.rename_task) |task| task.cancel();
     }
 
-    /// Holds the task a bare `/rename` spawned; the caller checks first that
-    /// none runs (`rename_task == null`).
+    pub fn renameSlotsFull(self: *const TitleGenerationLoad) bool {
+        return self.freeRenameSlot() == null;
+    }
+
+    fn freeRenameSlot(self: *const TitleGenerationLoad) ?usize {
+        return std.mem.findScalar(?*session_title_generation.Task, &self.retired_renames, null);
+    }
+
     pub fn startRename(self: *TitleGenerationLoad, task: *session_title_generation.Task) void {
-        std.debug.assert(self.rename_task == null);
+        std.debug.assert(self.rename_task == null and !self.renameSlotsFull());
         self.rename_task = task;
     }
 
-    /// Cancels and frees a `/rename` request that has not been applied, such
-    /// as when the person types a title of their own first.
+    /// Release the slot at once. Joining here could hold up input until the
+    /// provider answers, even after cancellation.
     pub fn dropRename(self: *TitleGenerationLoad, reason: []const u8) void {
         const task = self.rename_task orelse return;
-        debug_trace.logf("session", "event=title_rename_dropped reason={s} session={s}", .{ reason, task.session_id });
         self.rename_task = null;
-        task.destroy();
+        task.cancel();
+        self.retired_renames[self.freeRenameSlot().?] = task;
+        debug_trace.logf("session", "event=title_rename_dropped reason={s} session={s}", .{ reason, task.session_id });
     }
 
     pub fn takeCompletedRename(self: *TitleGenerationLoad) ?*session_title_generation.Task {
+        for (&self.retired_renames) |*slot| {
+            const retired = slot.* orelse continue;
+            if (!retired.isDone()) continue;
+            slot.* = null;
+            retired.destroy();
+            debug_trace.logf("session", "event=title_rename_reaped", .{});
+        }
         const task = self.rename_task orelse return null;
         if (!task.isDone()) return null;
         self.rename_task = null;

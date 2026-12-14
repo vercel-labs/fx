@@ -18,6 +18,7 @@ import {
   fakeGatewayFinalText,
   fakeGatewayTitleDefault,
   fakeShellRun,
+  paneExitMatches,
   startDynamicFakeGateway,
   startUpgradeServer,
   TmuxSession,
@@ -734,17 +735,22 @@ function startRenameGateway(titleResponses: FakeGatewayTitleResponse[]) {
   });
 }
 
-async function startRenameTui(root: FixtureRoot, gateway: ReturnType<typeof startRenameGateway>): Promise<TmuxSession> {
+async function startRenameTui(root: FixtureRoot, gateway: ReturnType<typeof startRenameGateway>, resume = false): Promise<TmuxSession> {
   const tui = await TmuxSession.create({
-    cmd: JSON.stringify(FX_BIN),
+    cmd: JSON.stringify(FX_BIN) + (resume ? " -c" : ""),
     cwd: root.workspace,
     isolated: true,
     remainOnExit: true,
     stderrPath: join(root.root, "stderr.log"),
-    env: baseEnv(root, gateway),
+    env: { ...baseEnv(root, gateway), FX_TRACE_LOG: join(root.root, "trace.log"), FX_TRACE_SCOPES: "session" },
   });
-  await tui.waitForStableComposer(15000);
-  return tui;
+  try {
+    await tui.waitForStableComposer(15000);
+    return tui;
+  } catch (error) {
+    await tui.kill();
+    throw error;
+  }
 }
 
 test.skipIf(SKIP_TMUX)("tui /rename with no title names the session again from its recent messages", async () => {
@@ -813,6 +819,62 @@ test.skipIf(SKIP_TMUX)("tui /rename with no title keeps the old title and says w
   }
 }, 90_000);
 
+for (const outcome of ["success", "failure"]) {
+  test.skipIf(SKIP_TMUX)(`tui /rename lets one idle Esc keep the title and draft despite a late ${outcome}`, async () => {
+    const root = createFixtureRoot("tui-rename-escape", JSON.stringify({ status_line: { session: true } }));
+    const tracePath = join(root.root, "trace.log");
+    const held = Promise.withResolvers<void>();
+    const gateway = startRenameGateway([fakeGatewayFinalText(GENERATED_TITLE), async () => {
+      await held.promise;
+      return outcome === "success" ? fakeGatewayFinalText(RENAMED_TITLE) : new Response("forbidden", { status: 403 });
+    }, fakeGatewayFinalText("Next title")]);
+    let tui: TmuxSession | undefined;
+    try {
+      tui = await startRenameTui(root, gateway);
+      await tui.sendText(FIRST_PROMPT);
+      await tui.waitForReplyAndTurnEnd("MAIN_ANSWER_1");
+      await tui.waitForText(GENERATED_TITLE);
+      await tui.sendText("/rename");
+      await waitUntil(() => titleRequests(gateway).length === 2, "the held /rename request");
+      await tui.sendLiteral("keep this");
+      await tui.waitForText("keep this");
+      await tui.sendKeys("Escape");
+      const kept = `kept "${GENERATED_TITLE}": the title request was cancelled`;
+      await tui.waitForText(kept, 5000);
+      await tui.sendLiteral(" draft");
+      await tui.waitForText("keep this draft", 5000);
+
+      held.resolve();
+      await waitUntil(() => traceHas(tracePath, "event=title_rename_reaped"), "the cancelled title task to end");
+      await tui.sendLiteral(" too");
+      const after = await tui.waitForText("keep this draft too");
+      expect(after.match(/kept "/g)).toHaveLength(1);
+      expect(after).toContain(kept);
+      expect(after).toContain(`· ${GENERATED_TITLE}`);
+      expect(after).not.toContain(RENAMED_TITLE);
+      expect(after).not.toContain("the title model refused");
+      expect(lastTitle(root)).toBe(GENERATED_TITLE);
+
+      await tui.sendKeys("C-u");
+      await tui.sendText("/exit");
+      await waitUntil(() => paneExitMatches(tui!.paneStatus(), 0), "fx to exit successfully");
+      expect(readFileSync(join(root.root, "stderr.log"), "utf8")).toBe("");
+      await tui.kill();
+      tui = await startRenameTui(root, gateway, true);
+      await tui.waitForText(`· ${GENERATED_TITLE}`);
+      await tui.sendText("/rename");
+      await tui.waitForText('renamed to "Next title"');
+      expect(lastTitle(root)).toBe("Next title");
+      expect(readFileSync(join(root.root, "stderr.log"), "utf8")).toBe("");
+    } finally {
+      held.resolve();
+      await tui?.kill();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 90_000);
+}
+
 test.skipIf(SKIP_TMUX)("tui /rename with no title ends with its session, and its answer never reaches the next one", async () => {
   const root = createFixtureRoot("tui-rename-session-switch");
   const tracePath = join(root.root, "trace.log");
@@ -824,15 +886,7 @@ test.skipIf(SKIP_TMUX)("tui /rename with no title ends with its session, and its
   }]);
   let tui: TmuxSession | undefined;
   try {
-    tui = await TmuxSession.create({
-      cmd: JSON.stringify(FX_BIN),
-      cwd: root.workspace,
-      isolated: true,
-      remainOnExit: true,
-      stderrPath: join(root.root, "stderr.log"),
-      env: { ...baseEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "session" },
-    });
-    await tui.waitForStableComposer(15000);
+    tui = await startRenameTui(root, gateway);
     await tui.sendText(FIRST_PROMPT);
     await tui.waitForText("MAIN_ANSWER_1", 20000);
     await tui.waitForPane(turnSettled, 15000);

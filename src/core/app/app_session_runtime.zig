@@ -5495,7 +5495,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasDecl(App, "sessionTitleModel")) return unavailable_here;
             if (comptime !provider_runtime.supported(App)) return unavailable_here;
 
-            if (agent.session_persistence.title_generation.rename_task != null) return .already_running;
+            const titles = &agent.session_persistence.title_generation;
+            if (titles.rename_task != null) return .already_running;
+            if (titles.renameSlotsFull()) return .{ .unavailable = "previous title requests are still stopping" };
             const excerpt = try session_title_generation.recentMessagesExcerpt(app.alloc, agent.session.agent.history.items) orelse return .nothing_to_name;
             defer app.alloc.free(excerpt);
             const session_id = activeSessionId(agent) orelse return .no_session;
@@ -5503,7 +5505,7 @@ pub fn Runtime(comptime App: type) type {
                 return .{ .unavailable = session_title_generation.no_title_model_text };
             return switch (spawnTitleTask(app, agent, session_id, title_model, excerpt, .recent_messages)) {
                 .spawned => |task| started: {
-                    agent.session_persistence.title_generation.startRename(task);
+                    titles.startRename(task);
                     debug_trace.logf("session", "event=title_rename_started session={s}", .{session_id});
                     break :started .started;
                 },
@@ -5520,6 +5522,16 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !provider_runtime.supported(App)) return default_model;
             if (provider_runtime.providerOf(app, agent) != .gateway) return default_model;
             return token_pass_team.modelForSideCall(.title, provider_runtime.modelOf(app, agent), default_model);
+        }
+
+        pub fn cancelTitleRename(app: *App, agent: *AppAgent) !bool {
+            if (comptime host_target.is_wasm or !agents.hasAgentField(App, "session_persistence")) return false;
+            const titles = &agent.session_persistence.title_generation;
+            const task = titles.rename_task orelse return false;
+            if (task.isDone()) return false;
+            titles.dropRename("escape");
+            try writeTitleRenameKept(app, agent, .cancelled, "");
+            return true;
         }
 
         /// Applies `agent`'s finished title requests on the main loop: the one a
@@ -16344,6 +16356,7 @@ fn awaitTitleTask(app: *TitleGenerationFakeApp) !void {
 fn awaitTitleRename(app: *TitleGenerationFakeApp) !void {
     const task = app.agent().session_persistence.title_generation.rename_task orelse return error.TestExpectedRenameTask;
     task.join();
+    try std.testing.expect(!try Runtime(TitleGenerationFakeApp).cancelTitleRename(app, app.agent()));
     _ = try Runtime(TitleGenerationFakeApp).pollSessionTitleGeneration(app, app.agent());
     try std.testing.expect(app.agent().session_persistence.title_generation.rename_task == null);
 }
