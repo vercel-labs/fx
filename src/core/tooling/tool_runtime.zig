@@ -1581,8 +1581,9 @@ fn callBridgeToolWithin(
     const answer = while (true) {
         // The runtime sends no call cancelled before it is queued
         // (`Runtime.submit`). This check, also after a wait for room, ends
-        // such a call before its binding check and its row, with a reply
-        // that says nothing ran.
+        // such a call before the catalog checks its binding, loads its list,
+        // or reports its start to the observer, with a reply that says
+        // nothing ran.
         if (cancel.load(.acquire)) return bridge_call_cancelled;
         break call_tool(runtime, arena, tool, arguments_json, mcp_call_capability.max_result_bytes, .{
             .observer = ctx.observer,
@@ -10419,8 +10420,7 @@ test "2019_T3: checkNestedCall with allow_always on shell interact and stop stor
 
         fn deinit(self: *@This()) void {
             for (self.grants.items) |grant| {
-                self.alloc.free(grant.tool_name);
-                self.alloc.free(grant.target_path);
+                types.freePermissionGrant(self.alloc, grant);
             }
             self.grants.deinit(self.alloc);
         }

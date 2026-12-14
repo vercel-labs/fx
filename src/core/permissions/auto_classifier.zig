@@ -496,6 +496,8 @@ pub const WaitStatus = struct {
 
 /// Why one review send failed (`review_retry.zig`).
 pub const TransportFailure = review_retry.Failure;
+/// AI Gateway's reason for a refused send (`review_retry.zig`).
+pub const GatewayReason = review_retry.GatewayReason;
 /// The status line a review's wait shows (`WaitStatus.show_fn`).
 pub const ReviewStatus = review_retry.Status;
 
@@ -514,6 +516,8 @@ pub const AttemptLog = struct {
         /// Static text.
         error_name: []const u8 = "",
         http_status: u16 = 0,
+        /// AI Gateway's reason for a refused send, or empty.
+        gateway_reason: review_retry.GatewayReason = .{},
     };
 
     items: [capacity]Attempt = undefined,
@@ -574,6 +578,7 @@ const SendReport = struct {
             .elapsed_ms = elapsed_ms,
             .error_name = if (failure) |value| value.error_name else "",
             .http_status = if (failure) |value| value.http_status else 0,
+            .gateway_reason = if (failure) |value| value.gateway_reason else .{},
         });
         if (!recording) return;
         review_record.append(.{

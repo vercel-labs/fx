@@ -369,6 +369,10 @@ pub const ToolLifecycleEvent = union(enum) {
         /// (`execution_memory.redactToolArgumentsJson`): what a host sends
         /// or shows.
         arguments_json: ?[]const u8 = null,
+        /// Whether the call's own arguments read as a JSON object. When they
+        /// do not, `arguments_json` holds the `{}` the runtime stood in for
+        /// them, which no host shows as the call's arguments.
+        argument_integrity: ToolArgumentIntegrity = .valid,
         /// The call's own arguments when the masked copy differs from them,
         /// else null. Only the terminal's transcript reads it, and keeps it
         /// as the call's arguments, as its provisional row and a resumed
@@ -1600,6 +1604,9 @@ pub const PersistedToolResult = struct {
     /// Plain human-facing output when it differs from the scalar-encoded
     /// model `output`, saved as a separate v2 `tool_display_output` item. Owned.
     display_output: ?[]u8 = null,
+    /// Inline view cap the store used when it cut this result above the 4 KiB
+    /// saved preview, saved as a separate v2 `tool_result_view_cap` item.
+    view_cap_bytes: ?usize = null,
 };
 
 /// What the saved tool call a `read_tool_result` call reopened by its record
@@ -1889,6 +1896,9 @@ pub const ToolResultMemory = struct {
     output_bytes: usize = 0,
     stored_output_bytes: usize = 0,
     truncated: bool = false,
+    /// Inline view cap used when the store cut this result above the 4 KiB
+    /// saved preview. Null when the saved preview already matches the live view.
+    view_cap_bytes: ?usize = null,
     model_view_covers_full_file: ?bool = null,
     committed_file_presentation: ?CommittedFilePresentation = null,
     command_output_replay: ?CommandOutputReplay = null,
@@ -2020,6 +2030,7 @@ pub const ModelCallRecord = struct {
     /// The model that answered in place of the requested one, when a custom
     /// connection's reply named a different model. Null otherwise.
     served_model: ?[]const u8 = null,
+    routed_model: ?[]const u8 = null,
     /// The gateway's generation id, or the provider's response id.
     generation_id: ?[]const u8 = null,
     /// The finish reason's name for a completed call.
@@ -2138,6 +2149,8 @@ pub fn dupeModelCallRecord(alloc: std.mem.Allocator, record: ModelCallRecord) !M
     errdefer if (copy.served_by) |text| alloc.free(text);
     copy.served_model = try dupeOptionalText(alloc, record.served_model);
     errdefer if (copy.served_model) |text| alloc.free(text);
+    copy.routed_model = try dupeOptionalText(alloc, record.routed_model);
+    errdefer if (copy.routed_model) |text| alloc.free(text);
     copy.generation_id = try dupeOptionalText(alloc, record.generation_id);
     errdefer if (copy.generation_id) |text| alloc.free(text);
     copy.finish = try dupeOptionalText(alloc, record.finish);
@@ -2157,7 +2170,7 @@ fn dupeOptionalText(alloc: std.mem.Allocator, text: ?[]const u8) !?[]const u8 {
 pub fn freeModelCallRecordStrings(alloc: std.mem.Allocator, record: ModelCallRecord) void {
     alloc.free(record.provider);
     alloc.free(record.model);
-    inline for (.{ record.served_by, record.served_model, record.generation_id, record.finish, record.failure, record.retry_cause, record.resent_cause }) |text| {
+    inline for (.{ record.served_by, record.served_model, record.routed_model, record.generation_id, record.finish, record.failure, record.retry_cause, record.resent_cause }) |text| {
         if (text) |value| alloc.free(value);
     }
 }
@@ -2416,6 +2429,7 @@ pub fn dupeToolResultMemory(alloc: std.mem.Allocator, memory: ToolResultMemory) 
         .output_bytes = memory.output_bytes,
         .stored_output_bytes = memory.stored_output_bytes,
         .truncated = memory.truncated,
+        .view_cap_bytes = memory.view_cap_bytes,
         .model_view_covers_full_file = memory.model_view_covers_full_file,
         .committed_file_presentation = committed_file_presentation,
         .command_output_replay = command_output_replay,
@@ -2464,6 +2478,7 @@ test "dupeToolResultMemory copies survive teardown of every source allocation" {
         .output_bytes = 128,
         .stored_output_bytes = 64,
         .truncated = true,
+        .view_cap_bytes = 8192,
         .model_view_covers_full_file = false,
         .command_output_replay = .{ .available = .{ .handle = try alloc.dupe(u8, "cmd-replay-1"), .framed_bytes = 42 } },
         .command_process_presentation = .{ .exit_code = 3 },
@@ -2493,6 +2508,7 @@ test "dupeToolResultMemory copies survive teardown of every source allocation" {
     try std.testing.expectEqual(@as(usize, 128), copy.output_bytes);
     try std.testing.expectEqual(@as(usize, 64), copy.stored_output_bytes);
     try std.testing.expect(copy.truncated);
+    try std.testing.expectEqual(@as(?usize, 8192), copy.view_cap_bytes);
     try std.testing.expectEqual(@as(?bool, false), copy.model_view_covers_full_file);
     switch (copy.command_output_replay.?) {
         .available => |descriptor| {
@@ -2688,6 +2704,11 @@ pub const ChatMessage = struct {
     /// In-memory only: links steering to `input_accepted` until persisted into
     /// `PersistedSteering.input_id`. Never sent to providers or written to JSON.
     input_id: ?u64 = null,
+    /// In-memory only: this message's index in the request before the
+    /// request's own projection merged, dropped, or rewrote any message, so a
+    /// provider compaction finds where the sent request's compacted turns
+    /// end. Never sent to providers or written to JSON.
+    request_source: ?u32 = null,
     /// What a request to any model but the replay's own sends in place of
     /// this message, as a user message: fx's exact text of the turns a
     /// provider's compaction block stands for, which only the model that
@@ -3172,6 +3193,7 @@ pub const ModelCompletion = struct {
     /// connection's reply (`config/served_model.zig` `fromReply`). Null when
     /// the reply named none or the requested model.
     served_model: ?[]const u8 = null,
+    routed_model: ?[]const u8 = null,
     /// Gateway-applied service tier. Null when the provider did not confirm it.
     service_tier: ?ProviderServiceTier = null,
     /// Gateway generation or resolved-model metadata was malformed or conflicting.
@@ -4816,6 +4838,7 @@ fn dupePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolResult
         .subagent_started = result.subagent_started,
         .opened_record = opened_record,
         .display_output = display_output,
+        .view_cap_bytes = result.view_cap_bytes,
     };
 }
 
@@ -4834,6 +4857,25 @@ pub fn freePersistedToolResult(alloc: std.mem.Allocator, result: PersistedToolRe
     if (result.command_output_replay) |replay| freeCommandOutputReplay(alloc, replay);
     freeOpenedRecord(alloc, result.opened_record);
     if (result.display_output) |value| alloc.free(value);
+}
+
+test "dupePersistedToolResult preserves view_cap_bytes" {
+    const alloc = std.testing.allocator;
+    const source: PersistedToolResult = .{
+        .tool_call_id = @constCast("call-1"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast("preview"),
+        .output_handle = @constCast("result-1"),
+        .preview = @constCast("preview"),
+        .output_bytes = 24_000,
+        .stored_output_bytes = 24_000,
+        .truncated = true,
+        .view_cap_bytes = 8192,
+    };
+    const copy = try dupePersistedToolResult(alloc, source);
+    defer freePersistedToolResult(alloc, copy);
+    try std.testing.expectEqual(@as(?usize, 8192), copy.view_cap_bytes);
 }
 
 pub fn dupeCommandOutputReplay(
@@ -5312,8 +5354,7 @@ test "a grant's copy frees what it copied when an allocation fails" {
             const grant: PermissionGrant = .{ .tool_name = @constCast("read_file"), .target_path = @constCast("/tmp/a"), .shell_epoch = 3 };
             const copy = try dupePermissionGrant(alloc, grant);
             defer {
-                alloc.free(copy.tool_name);
-                alloc.free(copy.target_path);
+                freePermissionGrant(alloc, copy);
             }
             try std.testing.expectEqualStrings("read_file", copy.tool_name);
             try std.testing.expectEqualStrings("/tmp/a", copy.target_path);
@@ -5364,8 +5405,7 @@ pub fn dupePermissionGrantSlice(alloc: std.mem.Allocator, grants: []const Permis
     errdefer {
         var i: usize = 0;
         while (i < copied) : (i += 1) {
-            alloc.free(copy[i].tool_name);
-            alloc.free(copy[i].target_path);
+            freePermissionGrant(alloc, copy[i]);
         }
     }
 
@@ -5379,8 +5419,7 @@ pub fn dupePermissionGrantSlice(alloc: std.mem.Allocator, grants: []const Permis
 
 pub fn freePermissionGrantSlice(alloc: std.mem.Allocator, grants: []PermissionGrant) void {
     for (grants) |grant| {
-        alloc.free(grant.tool_name);
-        alloc.free(grant.target_path);
+        freePermissionGrant(alloc, grant);
     }
     alloc.free(grants);
 }

@@ -8,6 +8,7 @@ const ComposerMenu = composer_menu.ComposerMenu;
 const activity_status = @import("../output/activity_status.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
+const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agent_runtime = @import("app_agent_runtime.zig");
 const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
@@ -395,8 +396,7 @@ fn writeWorkspaceSnapshot(
 
 fn requestResumeExit(app: anytype) void {
     const App = @TypeOf(app.*);
-    app_session_runtime.Runtime(App).requestResumeHandoff(agents.screenAgentOf(app));
-    app.should_exit = true;
+    app_agents_runtime.Runtime(App).decideExit(app, agents.screenAgentOf(app));
 }
 
 pub fn Handlers(comptime App: type) type {
@@ -2408,10 +2408,6 @@ fn handleRenameCommand(app: anytype, rest: []const u8) !void {
         return;
     };
 
-    // The person's own title wins over one a bare `/rename` still waits for.
-    if (comptime agents.hasAgentField(@TypeOf(app.*), "session_persistence")) {
-        agent.session_persistence.title_generation.dropRename("person_named");
-    }
     app.shell.render_requests.request(.footer);
     const title = SessionRuntime.cachedSessionTitle(agent) orelse "";
     const unchanged = if (previous_title) |previous| std.mem.eql(u8, previous, title) else false;

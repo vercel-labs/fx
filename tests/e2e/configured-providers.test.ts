@@ -15,6 +15,7 @@ import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondi
 import { waitForNewTraceReport } from "./trace-report";
 import { solidPng } from "./fixtures/image-encoding";
 import { bunSpawnFx } from "./fx-spawn";
+import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
 
 async function withReasoning(response: Response, ...deltas: Record<string, unknown>[]) {
   const prefix = deltas.map(delta => `data: ${JSON.stringify({ choices: [{ index: 0, delta }] })}\n\n`).join("");
@@ -2479,17 +2480,10 @@ describe("custom connection command auth", () => {
         stderr: "pipe",
       });
 
-      const pidAppeared = await waitForCondition(() => {
-        if (!existsSync(pidFile)) return false;
-        const parsed = Number(readFileSync(pidFile, "utf8").trim());
-        if (Number.isInteger(parsed) && parsed > 0) {
-          helperPid = parsed;
-          return true;
-        }
-        return false;
-      }, 5000);
-      expect(pidAppeared).toBe(true);
-      expect(helperPid).not.toBeNull();
+      // The shell creates the file before it writes the pid: wait for the
+      // whole line (FXC-4311).
+      helperPid = await pidWrittenTo(pidFile, { timeoutMs: 5000 });
+      expect(processAlive(helperPid)).toBe(true);
 
       child.kill("SIGINT");
       const exitPromise = child.exited;
@@ -2502,19 +2496,10 @@ describe("custom connection command auth", () => {
         throw new Error("SIGINT did not end fx ask while waiting for command auth helper");
       }
 
-      const helperGone = await waitForCondition(() => {
-        try {
-          process.kill(helperPid!, 0);
-          return false;
-        } catch {
-          return true;
-        }
-      }, 3000);
+      const helperGone = await waitForCondition(() => !processAlive(helperPid!), 3000);
       expect(helperGone).toBe(true);
     } finally {
-      if (helperPid !== null) {
-        try { process.kill(helperPid, "SIGKILL"); } catch {}
-      }
+      if (helperPid !== null && processAlive(helperPid)) signalProcess(helperPid, "SIGKILL");
       f.close();
     }
   }, 25000);

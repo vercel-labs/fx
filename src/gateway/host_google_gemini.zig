@@ -1,7 +1,8 @@
 //! Google Gemini model requests sent through a host transport, for runtimes
 //! such as libfx whose network access belongs to the host. The request and its
-//! parsing are the CLI's own; only the HTTP client differs. The host adds the
-//! Gemini API key header; only the API key route is supported today.
+//! parsing are the CLI's own; only the HTTP client differs. The host explicitly
+//! selects the API key or Google plan route and adds the matching credential
+//! header at its fetch edge; credentials never enter Zig.
 const std = @import("std");
 const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
@@ -9,6 +10,7 @@ const model_catalog = @import("../core/gateway/model_catalog.zig");
 const chat_completions_protocol = @import("chat_completions_protocol.zig");
 const gemini_interactions_protocol = @import("gemini_interactions_protocol.zig");
 const google_gemini = @import("google_gemini.zig");
+const gateway_client = @import("client.zig");
 const google_gemini_models = @import("google_gemini_models.zig");
 const host_stream = @import("host_stream_provider.zig");
 const secret = @import("../core/auth/secret.zig");
@@ -18,6 +20,7 @@ const Allocator = std.mem.Allocator;
 
 pub const Context = struct {
     transport: host_stream.Transport,
+    route: google_gemini.Route = .api_key,
 };
 
 /// The context must outlive every stream started through the provider.
@@ -40,47 +43,41 @@ fn buildRequest(_: ?*anyopaque, alloc: Allocator, request: stream_provider.Reque
 }
 
 fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequest) anyerror!stream_provider.Result {
-    const route = google_gemini.routeForCredential(request.credential.credentialSource()) orelse {
-        return stream_provider.failResult(error.GeminiCredentialRequired);
-    };
-    return streamForRoute(raw, alloc, request, route);
-}
-
-fn streamForRoute(
-    raw: ?*anyopaque,
-    alloc: Allocator,
-    request: stream_provider.ModelRequest,
-    route: google_gemini.Route,
-) anyerror!stream_provider.Result {
+    const context: *Context = @ptrCast(@alignCast(raw.?));
+    const route = context.route;
     if (host_stream.deadlineExpired(request.deadline)) return error.Timeout;
     if (request.cancel_flag.load(.seq_cst)) return stream_provider.failResult(error.Cancelled);
-    // The host transport contract carries only the API key route today.
-    if (route != .api_key) {
-        return stream_provider.failResult(error.GooglePlanRouteUnsupported);
-    }
     if (request.credential.credentialSource() != .host_managed) {
         return stream_provider.failResult(error.GeminiCredentialRequired);
+    }
+    if (google_gemini.unavailableModel(route, request.model)) |message| {
+        try request.admission.admit();
+        return .{ .failed = .{ .kind = .invalid_request, .detail = @constCast(message) } };
     }
     _ = google_gemini.resolveThinkingLevel(request.model, request.provider_options.reasoning) catch |err| {
         return stream_provider.failResult(err);
     };
 
-    const context: *Context = @ptrCast(@alignCast(raw.?));
     const transport = context.transport;
     const payload = request.prepared_request_body orelse
         try google_gemini.buildRequest(alloc, request.data());
     defer if (request.prepared_request_body == null) alloc.free(payload);
 
-    const endpoint = google_gemini.interactionsEndpoint(alloc) catch |err| return stream_provider.failResult(err);
+    const endpoint = google_gemini.endpointForRoute(alloc, route) catch |err| return stream_provider.failResult(err);
     defer alloc.free(endpoint);
 
     var extra_buf: [google_gemini.max_extra_headers]std.http.Header = undefined;
     const extra = google_gemini.extraHeaders(&extra_buf, null);
-    var headers_buf: [google_gemini.max_extra_headers + 1]std.http.Header = undefined;
+    var headers_buf: [google_gemini.max_extra_headers + 2]std.http.Header = undefined;
     headers_buf[0] = .{ .name = "content-type", .value = "application/json" };
     @memcpy(headers_buf[1..][0..extra.len], extra);
 
-    const opened = try host_stream.openPost(alloc, transport, request, endpoint, headers_buf[0 .. extra.len + 1], payload);
+    var count = extra.len + 1;
+    if (route == .plan) {
+        headers_buf[count] = .{ .name = "user-agent", .value = gateway_client.user_agent };
+        count += 1;
+    }
+    const opened = try host_stream.openPost(alloc, transport, request, endpoint, headers_buf[0..count], payload);
     defer transport.close(opened.handle);
     if (opened.status != .ok) {
         return mapHttpError(alloc, transport, opened, request, route);
@@ -140,10 +137,12 @@ fn mapHttpError(
     );
     return .{ .failed = .{
         .kind = plan.kind,
+        .daily_limit = plan.daily_limit,
         .needs_account_change = plan.needs_account_change,
         .http_status = opened.status,
         .detail = detail,
         .retry_after_seconds = plan.retry_after_seconds,
+        .resend_waits_ms = plan.resend_waits_ms,
         .ownership = .owned,
     } };
 }
@@ -291,16 +290,109 @@ test "host Google stream refuses non-host credentials and unsupported effort wit
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
 }
 
-test "host Google stream fails closed on the plan route without sending" {
+test "host Google plan stream sends to /v1beta/interactions:createPerUserQuota without credentials and parses the reply" {
+    var fake = FakeTransport{
+        .model = "gemini-4-hydrogen",
+        .prepared_body = "{\"model\":\"gemini-4-hydrogen\",\"store\":false,\"stream\":true}",
+        .responses = &.{.{ .status = 200, .body = reply_sse }},
+    };
+    defer fake.deinit();
+    var context = Context{ .transport = fake.transport(), .route = .plan };
+    var result = try provider(&context).stream(std.testing.allocator, fake.request(.host_managed));
+    defer result.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expectEqualStrings("POST", fake.methods[0]);
+    try std.testing.expectEqualStrings("https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota", fake.urls[0]);
+    try std.testing.expectEqualStrings(
+        "[{\"name\":\"content-type\",\"value\":\"application/json\"}," ++
+            "{\"name\":\"accept\",\"value\":\"text/event-stream\"}," ++
+            "{\"name\":\"user-agent\",\"value\":\"" ++ gateway_client.user_agent ++ "\"}]",
+        fake.headers[0],
+    );
+    try std.testing.expectEqualStrings(fake.prepared_body, fake.bodies[0]);
+    try std.testing.expectEqualStrings("libfx on google", result.completed.completion.content.?);
+    try std.testing.expectEqual(@as(usize, 1), fake.consumed);
+    try std.testing.expectEqual(@as(usize, 1), fake.closed);
+}
+
+test "host Google plan stream classifies plan 429 allowance, 403 not entitled, 401 auth, and 503 resend waits" {
+    {
+        const allowance_body =
+            \\{"error":{"code":"too_many_requests","message":"You've reached your monthly AI Ultra allowance for gemini-4-hydrogen. Your monthly allowance refreshes in 5 hours, 18 minutes."}}
+        ;
+        var fake = FakeTransport{
+            .model = "gemini-4-hydrogen",
+            .responses = &.{.{ .status = 429, .body = allowance_body, .retry_after = 19104 }},
+        };
+        defer fake.deinit();
+        var context = Context{ .transport = fake.transport(), .route = .plan };
+        var result = try provider(&context).stream(std.testing.allocator, fake.request(.host_managed));
+        defer result.deinit(std.testing.allocator);
+
+        try std.testing.expectEqual(stream_provider.FailureKind.quota_exhausted, result.failed.kind);
+        try std.testing.expect(result.failed.daily_limit);
+        try std.testing.expectEqual(@as(?u64, 19104), result.failed.retry_after_seconds);
+        try std.testing.expect(std.mem.find(u8, result.failed.detail.?, "Monthly Google AI Ultra plan allowance used up; resets in 5 h 18 min. All Gemini models share it.") != null);
+    }
+    {
+        const not_entitled_body =
+            \\{"error":{"code":403,"message":"Your Google account needs an active Google AI Ultra subscription. Please upgrade your tier.","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"PerMonth","quotaValue":"0"}]}]}}
+        ;
+        var fake = FakeTransport{
+            .model = "gemini-4-hydrogen",
+            .responses = &.{.{ .status = 403, .body = not_entitled_body }},
+        };
+        defer fake.deinit();
+        var context = Context{ .transport = fake.transport(), .route = .plan };
+        var result = try provider(&context).stream(std.testing.allocator, fake.request(.host_managed));
+        defer result.deinit(std.testing.allocator);
+
+        try std.testing.expectEqual(stream_provider.FailureKind.forbidden, result.failed.kind);
+        try std.testing.expect(result.failed.needs_account_change);
+        try std.testing.expect(std.mem.find(u8, result.failed.detail.?, "active Google AI Ultra subscription") != null);
+    }
+    {
+        const auth_body = "{\"error\":{\"code\":401,\"message\":\"Request had invalid authentication credentials.\"}}";
+        var fake = FakeTransport{
+            .model = "gemini-4-hydrogen",
+            .responses = &.{.{ .status = 401, .body = auth_body }},
+        };
+        defer fake.deinit();
+        var context = Context{ .transport = fake.transport(), .route = .plan };
+        var result = try provider(&context).stream(std.testing.allocator, fake.request(.host_managed));
+        defer result.deinit(std.testing.allocator);
+
+        try std.testing.expectEqual(stream_provider.FailureKind.unauthorized, result.failed.kind);
+        try std.testing.expectEqualStrings("Google authentication failed. Sign in with Google again.", result.failed.detail.?);
+    }
+    {
+        const unavailable_body = "{\"error\":{\"code\":503,\"message\":\"The service is currently unavailable.\"}}";
+        var fake = FakeTransport{
+            .model = "gemini-4-hydrogen",
+            .responses = &.{.{ .status = 503, .body = unavailable_body }},
+        };
+        defer fake.deinit();
+        var context = Context{ .transport = fake.transport(), .route = .plan };
+        var result = try provider(&context).stream(std.testing.allocator, fake.request(.host_managed));
+        defer result.deinit(std.testing.allocator);
+
+        try std.testing.expectEqual(stream_provider.FailureKind.unavailable, result.failed.kind);
+        try std.testing.expectEqualSlices(u32, &.{ 2_000, 4_000 }, result.failed.resend_waits_ms orelse &.{});
+    }
+}
+
+test "host Google plan stream refuses saved fx Google subscription credentials without sending" {
     var fake = FakeTransport{
         .model = "gemini-4-hydrogen",
         .responses = &.{.{ .status = 200, .body = reply_sse }},
     };
     defer fake.deinit();
-    var context = Context{ .transport = fake.transport() };
+    var context = Context{ .transport = fake.transport(), .route = .plan };
+    const saved_plan: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "ya29.saved-fx", .source = .google_subscription } };
     try std.testing.expectError(
-        error.GooglePlanRouteUnsupported,
-        streamForRoute(&context, std.testing.allocator, fake.request(.host_managed), .plan),
+        error.GeminiCredentialRequired,
+        provider(&context).stream(std.testing.allocator, fake.request(saved_plan)),
     );
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
 }
@@ -316,4 +408,14 @@ test "host Google catalog returns the fixed Google table without a host fetch" {
 
     try std.testing.expectEqual(@as(usize, 4), catalog.items.len);
     try std.testing.expectEqualStrings("gemini-4-hydrogen", catalog.items[0].id);
+}
+
+test "host Google plan rejects key-only models before a host fetch" {
+    var fake = FakeTransport{ .model = "gemini-3.8-flash", .responses = &.{} };
+    defer fake.deinit();
+    var context = Context{ .transport = fake.transport(), .route = .plan };
+    var result = try provider(&context).stream(std.testing.allocator, fake.request(.host_managed));
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqual(stream_provider.FailureKind.invalid_request, result.failed.kind);
 }

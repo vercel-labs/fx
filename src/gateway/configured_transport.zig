@@ -314,12 +314,13 @@ fn post(
     http.transfer_encoding = .{ .content_length = payload.len };
     var buffer: [8192]u8 = undefined;
     if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
-    request.delivery.markPossiblySent();
+    if (!request.delivery.beginDelivery()) return error.Cancelled;
     var body = try http.sendBodyUnflushed(&buffer);
     try body.writer.writeAll(payload);
     try body.end();
     if (http.connection) |connection| try connection.flush();
     var response = http.receiveHead(&.{}) catch |err| return watch.failure(err);
+    request.delivery.confirmDelivery();
     if (watch.commitHead()) |err| return err;
     wait.* = .streaming;
     if (response.head.status != .ok) {
@@ -553,7 +554,10 @@ fn fetchModelsWithAuth(
 /// servers send it, or a bare array of the same entries. An entry with no
 /// usable id is skipped; a body of another shape is malformed.
 pub fn parseModelIds(alloc: Allocator, body: []const u8) Allocator.Error!ModelsResult {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| switch (err) {
+    // The list can quote the key the request sent, and the parse copies its
+    // strings, so its blocks go back wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .failure = .malformed },
     };
@@ -626,6 +630,19 @@ fn testParseAllocations(alloc: Allocator) !void {
         },
         .failure => return error.TestUnexpectedResult,
     }
+}
+
+test "FXC-4281: a model list that quotes a secret gives back wiped every block of its parse" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    // Escaped, the secret is only in the copies the parse decodes.
+    const body =
+        \\{"note":"refused SECRET\u005fMARK","data":[{"id":"one"},{"id":"two"}]}
+    ;
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var result = try parseModelIds(scan.allocator(), body);
+    try std.testing.expectEqual(@as(usize, 2), result.ids.items.len);
+    freeIds(scan.allocator(), &result.ids);
+    try scan.expectWiped();
 }
 
 test "model list parsing releases its ids on any allocation failure" {

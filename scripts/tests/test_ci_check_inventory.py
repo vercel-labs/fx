@@ -9,7 +9,7 @@ import re
 import unittest
 
 from scripts import ci_check_inventory as inventory
-from scripts.tests.workflow_text import workflow_step
+from scripts.tests.workflow_text import header_line, step_index, step_start, workflow_job, workflow_job_span, workflow_step
 
 
 def workflow() -> str:
@@ -23,30 +23,37 @@ def pinned() -> dict:
 def cut_step(text: str, name: str) -> tuple[str, str]:
     """`text` without the step named `name`, and that step's text."""
     line = f"      - name: {name}\n"
-    assert text.count(line) == 1, name
-    start = text.index(line)
+    start = step_index(text, line)
     end = start + len(line) + len(workflow_step(text, line))
+    if step_start(text[end:], line) != -1:
+        raise AssertionError(f"two {name} steps")
     return text[:start] + text[end:], text[start:end]
 
 
 def insert_step(text: str, job: str, step: str) -> str:
     """`text` with `step` as the first step of `job`."""
-    header = text.index(f"\n  {job}:\n")
-    steps = text.index("    steps:\n", header) + len("    steps:\n")
-    return text[:steps] + step + text[steps:]
+    start, end = workflow_job_span(text, job)
+    steps = header_line("    ", "steps").search(text, start, end)
+    if steps is None:
+        raise AssertionError(f"the {job} job has no steps: line")
+    return text[: steps.end()] + step + text[steps.end() :]
 
 
 def replace_once(text: str, old: str, new: str) -> str:
     """`text` with its one `old` replaced, so a plant whose pattern ci.yml
     no longer has fails instead of planting nothing."""
-    assert text.count(old) == 1, f"{text.count(old)} matches for {old!r}"
+    if text.count(old) != 1:
+        raise AssertionError(f"{text.count(old)} matches for {old!r}")
     return text.replace(old, new, 1)
 
 
 def add_step_line(text: str, name: str, line: str) -> str:
     """`text` with `line` added to the step named `name`, after its name."""
     name_line = f"      - name: {name}\n"
-    return replace_once(text, name_line, name_line + line)
+    body_start = step_index(text, name_line) + len(name_line)
+    if step_start(text[body_start:], name_line) != -1:
+        raise AssertionError(f"two {name} steps")
+    return text[:body_start] + line + text[body_start:]
 
 
 class InventoryTests(unittest.TestCase):
@@ -102,7 +109,7 @@ class PlantedBugTests(unittest.TestCase):
         self.assert_caught(broken, "checks: Check CLI shape changed its job_if")
 
     def test_a_job_dropped_from_build_and_test_is_caught(self) -> None:
-        broken = replace_once(replace_once(workflow(), " checks-models,", ""), "length == 22 and", "length == 21 and")
+        broken = replace_once(replace_once(workflow(), " checks-models,", ""), "length == 23 and", "length == 22 and")
         self.assert_caught(broken, "checks-models: Walk the compaction row's number along its model changed its required_by")
 
     def test_a_weakened_command_is_caught(self) -> None:
@@ -151,6 +158,48 @@ class PlantedBugTests(unittest.TestCase):
         listed["steps"].append({**listed["steps"][0], "step": "A check that was never written"})
         found = inventory.problems(workflow(), listed)
         self.assertIn(f"{listed['steps'][0]['job']}: A check that was never written no longer runs", found)
+
+    def test_a_plant_goes_into_the_job_inside_jobs(self) -> None:
+        # The deep review of #5903: a job's name outside `jobs:` took the plant.
+        decoy = "env:\n  checks:\n    steps:\n      - run: decoy\n"
+        text = f"on: push\n{decoy}jobs:\n  checks:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: real\n"
+        planted = insert_step(text, "checks", "      - run: planted\n")
+        self.assertIn(decoy, planted)
+        self.assertEqual("    runs-on: ubuntu-24.04\n    steps:\n      - run: planted\n      - run: real\n", workflow_job(planted, "checks"))
+
+    def test_a_plant_goes_under_the_jobs_own_steps_line(self) -> None:
+        # The deep review of #5976: a deeper `steps:` line, as in a block
+        # scalar, took the plant.
+        job = "    env:\n      DOC: |\n        steps:\n    steps:\n      - run: real\n"
+        planted = insert_step(f"on: push\njobs:\n  checks:\n{job}", "checks", "      - run: planted\n")
+        self.assertEqual(job.replace("      - run: real\n", "      - run: planted\n      - run: real\n"), workflow_job(planted, "checks"))
+
+    def test_a_plant_into_a_job_without_steps_fails_clearly(self) -> None:
+        text = "on: push\njobs:\n  checks:\n    env:\n      DOC: |\n        steps:\n    uses: ./.github/workflows/other.yml\n"
+        with self.assertRaisesRegex(AssertionError, "the checks job has no steps: line"):
+            insert_step(text, "checks", "      - run: planted\n")
+
+    def test_a_cut_takes_the_step_not_a_deeper_copy_of_its_name(self) -> None:
+        doc = "      - name: Doc\n        run: |\n          - name: Check\n"
+        step = "      - name: Check\n        run: real\n"
+        text = f"on: push\njobs:\n  checks:\n    steps:\n{doc}{step}"
+        self.assertEqual((f"on: push\njobs:\n  checks:\n    steps:\n{doc}", step), cut_step(text, "Check"))
+
+    def test_a_step_line_goes_into_the_step_not_a_deeper_copy_of_its_name(self) -> None:
+        # The deep review of #6030: a deeper copy of the name line made two
+        # matches.
+        head = "on: push\njobs:\n  checks:\n    steps:\n      - name: Doc\n        run: |\n          - name: Check\n"
+        text = f"{head}      - name: Check\n        run: real\n"
+        self.assertEqual(
+            f"{head}      - name: Check\n        if: false\n        run: real\n", add_step_line(text, "Check", "        if: false\n")
+        )
+        with self.assertRaisesRegex(AssertionError, "two Check steps"):
+            add_step_line(f"{text}      - name: Check\n        run: again\n", "Check", "        if: false\n")
+
+    def test_a_step_line_for_a_renamed_step_fails_instead_of_editing_a_deeper_copy(self) -> None:
+        text = "on: push\njobs:\n  checks:\n    steps:\n      - name: Doc\n        run: |\n          - name: Check\n      - name: Renamed\n        run: real\n"
+        with self.assertRaisesRegex(ValueError, "no step line"):
+            add_step_line(text, "Check", "        if: false\n")
 
 
 class ReadingTests(unittest.TestCase):

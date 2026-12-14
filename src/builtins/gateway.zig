@@ -1191,7 +1191,8 @@ fn fetchCreditsWithFetch(
 
     var retried = false;
     var result = fetchCreditsAnswer(alloc, api_key, team_path orelse credits_path, cancel_flag, fetch_fn, wait_fn, &retried) catch |err| {
-        const malformed = catalog_fetch_failure.classify(err).category == .malformed_response;
+        // An answer over the reader's cap is malformed, as for the catalog.
+        const malformed = err == error.GatewayJsonResponseTooLarge or catalog_fetch_failure.classify(err).category == .malformed_response;
         debug_trace.logf("credits", "fetch failed err={s} retried={}", .{ @errorName(err), retried });
         return creditsErrorSnapshot(alloc, if (malformed) "unexpected response from gateway" else "failed to fetch credits from gateway");
     };
@@ -1210,7 +1211,10 @@ fn fetchCreditsWithFetch(
         return .{ .err_message = message };
     }
 
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, result.body, .{}) catch {
+    // An answer can quote the key too, and the parse copies its strings, so
+    // its blocks go back wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), result.body, .{}) catch {
         return creditsErrorSnapshot(alloc, "invalid JSON response from gateway");
     };
     defer parsed.deinit();
@@ -2901,6 +2905,33 @@ test "a credits refusal that quotes the key leaves it out of the message and wip
     try std.testing.expect(std.mem.find(u8, message, credits_canary_key) == null);
     try std.testing.expect(std.mem.find(u8, message, "HTTP 400") != null);
     try std.testing.expect(std.mem.find(u8, message, "Invalid key") != null);
+    try scan.expectWiped();
+}
+
+/// Answers 200 with credits that quote the secret escaped, so only the copies
+/// the parse decodes hold it.
+fn stubFetchCreditsQuotingSecretEscaped(
+    alloc: Allocator,
+    _: ?[]const u8,
+    _: []const u8,
+    _: *std.atomic.Value(bool),
+) anyerror!gateway_client.GetResult {
+    const body = "{\"balance\":\"12.50\",\"total_used\":\"3.00\",\"note\":\"refused SECRET\\u005fMARK\"}";
+    return .{ .status = .ok, .body = try alloc.dupe(u8, body) };
+}
+
+test "FXC-4107: a credits answer that quotes a secret gives back wiped every block of its parse" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var snapshot = fetchCreditsWithFetch(
+        scan.allocator(),
+        "test-key",
+        null,
+        &test_credits_never_cancelled,
+        stubFetchCreditsQuotingSecretEscaped,
+        stubRecordCreditsWait,
+    );
+    try std.testing.expectEqualStrings("12.50", snapshot.balance orelse return error.TestExpectedBalance);
+    snapshot.deinit(scan.allocator());
     try scan.expectWiped();
 }
 

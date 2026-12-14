@@ -4,6 +4,7 @@ const agents = @import("../agents/agents.zig");
 const session_sink = @import("../session/session_sink.zig");
 const session_callbacks = @import("../agent/runtime/session_callbacks.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
+const composer_menu = @import("composer_menu.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const configured_provider = @import("../config/configured_provider.zig");
@@ -100,8 +101,88 @@ fn preparedDiffPayloadWithFullAllocator(
 const out_of_credits_options = [_]types.QuestionOption{
     .{ .label = "I added credits, retry", .description = "Send the request again." },
     .{ .label = "Switch to another model", .description = "Open the model picker with your message back in the composer." },
+    .{ .label = "Switch provider", .description = "Open /provider. Your message comes back after a switch." },
     .{ .label = "Cancel this turn", .description = "Stop this request." },
 };
+
+/// A subagent's wait continues on its own pick, and no provider switch ends
+/// it (`app_auth_runtime.zig` requestWaitsForAnswer), so its picker leaves
+/// out "Switch provider".
+const subagent_out_of_credits_options = [_]types.QuestionOption{
+    out_of_credits_options[0],
+    out_of_credits_options[1],
+    out_of_credits_options[3],
+};
+
+fn outOfCreditsOptions(subagent: bool) []const types.QuestionOption {
+    return if (subagent) &subagent_out_of_credits_options else &out_of_credits_options;
+}
+
+test "a subagent's out-of-credits picker offers no provider switch" {
+    for (outOfCreditsOptions(true)) |option| {
+        try std.testing.expect(!std.mem.eql(u8, option.label, "Switch provider"));
+    }
+    try std.testing.expectEqual(@as(usize, 3), outOfCreditsOptions(true).len);
+    try std.testing.expectEqualStrings("Switch provider", outOfCreditsOptions(false)[2].label);
+}
+
+const daily_limit_switch_model: types.QuestionOption = .{
+    .label = "Switch to another model",
+    .description = "Open the model picker with your message back in the composer.",
+};
+const daily_limit_api_key: types.QuestionOption = .{
+    .label = "Use a Gemini API key",
+    .description = "Enter a Gemini API key in /provider google api-key with your message kept in the composer.",
+};
+const daily_limit_cancel: types.QuestionOption = .{ .label = "Cancel this turn", .description = "Stop this request." };
+
+/// The Google AI Ultra plan's monthly allowance covers every Gemini model, so
+/// its picker offers a Gemini API key, not another model. Another provider
+/// works on either route; a subagent's picker leaves it out, as for credits.
+const plan_daily_limit_options = [_]types.QuestionOption{ daily_limit_api_key, out_of_credits_options[2], daily_limit_cancel };
+const key_daily_limit_options = [_]types.QuestionOption{ daily_limit_switch_model, out_of_credits_options[2], daily_limit_cancel };
+const subagent_plan_daily_limit_options = [_]types.QuestionOption{ daily_limit_api_key, daily_limit_cancel };
+const subagent_key_daily_limit_options = [_]types.QuestionOption{ daily_limit_switch_model, daily_limit_cancel };
+
+fn dailyLimitOptions(on_google_plan: bool, subagent: bool) []const types.QuestionOption {
+    if (on_google_plan) return if (subagent) &subagent_plan_daily_limit_options else &plan_daily_limit_options;
+    return if (subagent) &subagent_key_daily_limit_options else &key_daily_limit_options;
+}
+
+/// The daily-limit picker's choice for `label`, the option picked; a label
+/// the picker did not offer, or Esc, cancels.
+fn dailyLimitChoice(on_google_plan: bool, subagent: bool, label: []const u8) agent_runtime.DailyLimitChoice {
+    for (dailyLimitOptions(on_google_plan, subagent)) |option| {
+        if (!std.mem.eql(u8, option.label, label)) continue;
+        if (std.mem.eql(u8, label, daily_limit_switch_model.label)) return .switch_model;
+        if (std.mem.eql(u8, label, daily_limit_api_key.label)) return .use_api_key;
+        if (std.mem.eql(u8, label, out_of_credits_options[2].label)) return .switch_provider;
+    }
+    return .cancel;
+}
+
+test "the daily-limit picker offers another provider to the main conversation only" {
+    const Case = struct { plan: bool, subagent: bool, labels: []const []const u8 };
+    const cases = [_]Case{
+        .{ .plan = true, .subagent = false, .labels = &.{ "Use a Gemini API key", "Switch provider", "Cancel this turn" } },
+        .{ .plan = false, .subagent = false, .labels = &.{ "Switch to another model", "Switch provider", "Cancel this turn" } },
+        .{ .plan = true, .subagent = true, .labels = &.{ "Use a Gemini API key", "Cancel this turn" } },
+        .{ .plan = false, .subagent = true, .labels = &.{ "Switch to another model", "Cancel this turn" } },
+    };
+    for (cases) |case| {
+        const options = dailyLimitOptions(case.plan, case.subagent);
+        try std.testing.expectEqual(case.labels.len, options.len);
+        for (case.labels, options) |label, option| try std.testing.expectEqualStrings(label, option.label);
+    }
+    try std.testing.expectEqual(agent_runtime.DailyLimitChoice.switch_provider, dailyLimitChoice(true, false, "Switch provider"));
+    try std.testing.expectEqual(agent_runtime.DailyLimitChoice.switch_provider, dailyLimitChoice(false, false, "Switch provider"));
+    try std.testing.expectEqual(agent_runtime.DailyLimitChoice.cancel, dailyLimitChoice(true, true, "Switch provider"));
+    try std.testing.expectEqual(agent_runtime.DailyLimitChoice.cancel, dailyLimitChoice(true, false, "Switch to another model"));
+    try std.testing.expectEqual(agent_runtime.DailyLimitChoice.cancel, dailyLimitChoice(false, false, "Use a Gemini API key"));
+    try std.testing.expectEqual(agent_runtime.DailyLimitChoice.use_api_key, dailyLimitChoice(true, false, "Use a Gemini API key"));
+    try std.testing.expectEqual(agent_runtime.DailyLimitChoice.switch_model, dailyLimitChoice(false, true, "Switch to another model"));
+    try std.testing.expectEqual(agent_runtime.DailyLimitChoice.cancel, dailyLimitChoice(true, false, ""));
+}
 
 /// The out-of-credits picker's choice for `label`, the option picked. Only a
 /// retry goes on with the turn, so only it marks `worker`'s work for Herdr.
@@ -111,6 +192,7 @@ fn outOfCreditsChoice(worker: anytype, label: []const u8) agent_runtime.OutOfCre
         return .retry;
     }
     if (std.mem.eql(u8, label, out_of_credits_options[1].label)) return .switch_model;
+    if (std.mem.eql(u8, label, out_of_credits_options[2].label)) return .switch_provider;
     return .cancel;
 }
 
@@ -119,7 +201,7 @@ test "only the out-of-credits retry marks the turn as working" {
     // The user's answer to the picker marks nothing by itself (the worker's
     // test "a turn's start, an accepted answer or approval, and a continued
     // request mark began work until it is taken"); the choice does.
-    const expected = [_]agent_runtime.OutOfCreditsChoice{ .retry, .switch_model, .cancel };
+    const expected = [_]agent_runtime.OutOfCreditsChoice{ .retry, .switch_model, .switch_provider, .cancel };
     for (out_of_credits_options, expected) |option, choice| {
         var worker = worker_runtime.WorkerRuntime{};
         defer worker.deinit(alloc);
@@ -370,6 +452,10 @@ pub fn Bindings(comptime App: type) type {
                     null,
                 .finalize_turn = agentFinalizeTurn,
                 .take_steering_boundary = if (comptime @hasDecl(@TypeOf(agent.worker), "takeSteeringBoundary")) agentTakeSteeringBoundary else null,
+                .admit_model_request = if (comptime @hasDecl(@TypeOf(agent.worker), "admitModelRequest")) agentAdmitModelRequest else null,
+                .deliver_model_request = if (comptime @hasDecl(@TypeOf(agent.worker), "deliverModelRequest")) agentDeliverModelRequest else null,
+                .withdraw_model_request = if (comptime @hasDecl(@TypeOf(agent.worker), "withdrawModelRequest")) agentWithdrawModelRequest else null,
+                .confirm_model_request = if (comptime @hasDecl(@TypeOf(agent.worker), "confirmModelRequest")) agentConfirmModelRequest else null,
                 .wait_for_handoff_mail = if (comptime @hasField(App, "child_handoffs") and @hasDecl(@TypeOf(agent.worker), "waitForJoinedMail")) agentWaitForHandoffMail else null,
                 .append_runtime_context = agentAppendRuntimeContext,
                 .append_static_context = agentAppendStaticContext,
@@ -571,12 +657,19 @@ pub fn Bindings(comptime App: type) type {
                     return null;
                 }
             }
-            if (app.auth.preparedCredentialChange(refreshed) == .authority) {
-                return error.CredentialAuthorityChanged;
-            }
+            // The refreshed login must be the request's own source and account.
+            // The app's selection, read under its lock, also decides when it
+            // is on the same provider; a hidden agent's own provider can
+            // differ from the fork on screen's (R4.8).
+            const decision = app.auth.workerRefreshDecision(.{ .source = source, .account_id = expected_account_id }, refreshed);
+            if (decision == .refuse) return error.CredentialAuthorityChanged;
 
             const worker_token = try alloc.dupe(u8, refreshed.token);
             errdefer secret.zeroAndFree(alloc, worker_token);
+            // The selection is on another provider, such as the fork on
+            // screen's: only this request sends the login, and the selection
+            // stays as it is. Such a login names no team.
+            if (decision == .worker_only) return .{ .token = worker_token };
             // The login matches the app's current choice, which can be a team
             // the user picked after the request started, so the request sends
             // this team from now on.
@@ -621,7 +714,7 @@ pub fn Bindings(comptime App: type) type {
             };
         }
 
-        pub fn pacerPausedByPrompt(app: *const App, agent: *const AppAgent) bool {
+        pub fn pacerPausedByPrompt(app: *App, agent: *const AppAgent) bool {
             const approval = if (comptime agents.hasAgentField(App, "approval_prompt"))
                 agent.approval_prompt.isActive()
             else
@@ -630,8 +723,10 @@ pub fn Bindings(comptime App: type) type {
                 agent.question_prompt.isActive()
             else
                 false;
+            // A key entry that a turn or the full transcript hides takes no
+            // keys, so the turn's text goes on.
             const api_key = if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "apiKeyEntryActive"))
-                app.auth.apiKeyEntryActive()
+                app.auth.apiKeyEntryActive() and composer_menu.Menus(App).signInPlace(app, agent) != .hidden
             else
                 false;
             return approval or question or api_key;
@@ -652,6 +747,7 @@ pub fn Bindings(comptime App: type) type {
                 .hold_model_call = workerBridgeHoldModelCall,
                 .open_model_picker = workerBridgeOpenModelPicker,
                 .open_google_api_key_picker = workerBridgeOpenGoogleApiKeyPicker,
+                .open_provider_picker = workerBridgeOpenProviderPicker,
                 .semantic_notice = workerBridgeSemanticNotice,
                 .credential_refreshed = workerBridgeCredentialRefreshed,
                 .command_output = workerBridgeCommandOutput,
@@ -916,6 +1012,26 @@ pub fn Bindings(comptime App: type) type {
                 }
             }
             return if (waited) .delivered else .none;
+        }
+
+        fn agentAdmitModelRequest(ctx: *anyopaque, turn_id: u64) bool {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            return agent.worker.admitModelRequest(turn_id);
+        }
+
+        fn agentDeliverModelRequest(ctx: *anyopaque, turn_id: u64) bool {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            return agent.worker.deliverModelRequest(turn_id);
+        }
+
+        fn agentWithdrawModelRequest(ctx: *anyopaque, turn_id: u64) void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            agent.worker.withdrawModelRequest(turn_id);
+        }
+
+        fn agentConfirmModelRequest(ctx: *anyopaque, turn_id: u64) void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            agent.worker.confirmModelRequest(turn_id);
         }
 
         fn agentTakeSteeringBoundary(
@@ -1388,6 +1504,9 @@ pub fn Bindings(comptime App: type) type {
 
         fn agentSaveJsHostTurnPiece(ctx: *anyopaque, progress: agent_runtime.TurnProgress) anyerror!void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            // The piece is saved on the turn's own stack, so it waits behind an
+            // earlier turn's commit as a compaction does.
+            if (comptime runtime_profile.allows(App, .cooperative_agent)) try agent.worker.holdTurnPiece();
             app_session_runtime.Runtime(App).saveJsHostTurnPiece(appOf(agent), agent, progress);
         }
 
@@ -1649,9 +1768,10 @@ pub fn Bindings(comptime App: type) type {
         /// picker cancels.
         fn agentAskOutOfCredits(ctx: *anyopaque) !agent_runtime.OutOfCreditsChoice {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const subagent = if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false;
             const entry = types.QuestionBatchEntry{
                 .question = "Out of credits. What should fx do?",
-                .options = &out_of_credits_options,
+                .options = outOfCreditsOptions(subagent),
             };
             const answers = try agent.worker.requestRouteRecoveryAnswerBlocking(std.heap.c_allocator, &.{entry});
             defer if (answers) |owned| {
@@ -1677,25 +1797,7 @@ pub fn Bindings(comptime App: type) type {
             on_google_plan: bool,
         ) !agent_runtime.DailyLimitChoice {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
-            const switch_label = "Switch to another model";
-            const api_key_label = "Use a Gemini API key";
-            const cancel_label = "Cancel this turn";
-            const switch_option: types.QuestionOption = .{
-                .label = switch_label,
-                .description = "Open the model picker with your message back in the composer.",
-            };
-            const api_key_option: types.QuestionOption = .{
-                .label = api_key_label,
-                .description = "Enter a Gemini API key in /provider google api-key with your message kept in the composer.",
-            };
-            const cancel_option: types.QuestionOption = .{
-                .label = cancel_label,
-                .description = "Stop this request.",
-            };
-            const options: []const types.QuestionOption = if (on_google_plan)
-                &.{ api_key_option, cancel_option }
-            else
-                &.{ switch_option, cancel_option };
+            const subagent = if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else false;
             const question = if (on_google_plan)
                 try std.heap.c_allocator.dupe(u8, "Monthly Google AI Ultra plan allowance used up. What should fx do?")
             else if (model.len > 0)
@@ -1705,7 +1807,7 @@ pub fn Bindings(comptime App: type) type {
             defer std.heap.c_allocator.free(question);
             const entry = types.QuestionBatchEntry{
                 .question = question,
-                .options = options,
+                .options = dailyLimitOptions(on_google_plan, subagent),
             };
             const answers = try agent.worker.requestRouteRecoveryAnswerBlocking(std.heap.c_allocator, &.{entry});
             defer if (answers) |owned| {
@@ -1713,9 +1815,7 @@ pub fn Bindings(comptime App: type) type {
                 std.heap.c_allocator.free(owned);
             };
             const label = if (answers) |owned| (if (owned.len > 0) owned[0] else "") else "";
-            if (!on_google_plan and std.mem.eql(u8, label, switch_label)) return .switch_model;
-            if (on_google_plan and std.mem.eql(u8, label, api_key_label)) return .use_api_key;
-            return .cancel;
+            return dailyLimitChoice(on_google_plan, subagent, label);
         }
 
         fn agentFormatToolExecutionError(ctx: *anyopaque, arena: Allocator, tool_name: []const u8, err: anyerror) ![]const u8 {
@@ -1853,18 +1953,18 @@ pub fn Bindings(comptime App: type) type {
                 // A card's picker owns the borrowed composer while a draft is
                 // stashed; seeding the inline "/model " flow there would
                 // overwrite its query or the effort and fast stages. A Ctrl+P
-                // picker already picks main's model for main's own worker. A
+                // picker already picks the screen agent's model for its worker. A
                 // worker's key prompt gives way, as its close below gives back
                 // its draft.
                 if (workerPickerStaysOut(app, agent)) return;
                 // A picker this agent's own worker opened changes that agent's
-                // model, so the choice reaches the subagent that waits, not
-                // the one on screen (`tests/tla/subagent/ViewWaits.tla`
-                // ActionReachesOwner). A Ctrl+P picker gives its draft back
-                // first, as it does for a card's "Change model". Main's own
-                // worker picks the model on screen.
-                const target: ?*AppAgent = if (agent.role == .subagent) agent else null;
-                try input_completion_runtime.CompletionRuntime(App).openModelPickerForAgent(app, target, "worker_model_picker");
+                // model, whichever agent is on screen, so the picker names it
+                // (`tests/tla/subagent/ViewWaits.tla` ActionReachesOwner); a
+                // picker with no target would change the screen's. The first
+                // instance's model is the app's selection
+                // (`provider_runtime.replaceModelFor`). A Ctrl+P picker gives
+                // its draft back first, as it does for a card's "Change model".
+                try input_completion_runtime.CompletionRuntime(App).openModelPickerForAgent(app, agent, "worker_model_picker");
             }
         }
 
@@ -1877,7 +1977,7 @@ pub fn Bindings(comptime App: type) type {
             {
                 const reason = "worker_google_api_key_prompt";
                 // A picker opened for an agent's model holds the composer,
-                // and main's own Ctrl+P picker already serves main's worker.
+                // and a Ctrl+P picker already serves the screen agent's worker.
                 if (workerPickerStaysOut(app, agent)) return;
                 // A hidden subagent's prompt takes the composer, so a Ctrl+P
                 // flow or an earlier key prompt gives its draft back as its
@@ -1887,15 +1987,38 @@ pub fn Bindings(comptime App: type) type {
             }
         }
 
+        /// The out-of-credits picker's "Switch provider" opens `/provider`
+        /// as typing it would. The picker takes the composer as its query,
+        /// so a draft there, or one a picker set aside, stays and the notice
+        /// says what to run.
+        fn workerBridgeOpenProviderPicker(ctx: *anyopaque) !void {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            if (comptime !@hasDecl(App, "runProviderCommand") or !@hasField(App, "input_runtime")) return;
+            if (workerPickerStaysOut(app, agent) or app.input_runtime.composerHoldsInput()) {
+                debug_trace.logf("provider", "provider picker not opened reason=composer_occupied", .{});
+                try app.writeDomainNotice(.{
+                    .topic = "provider",
+                    .tone = .neutral,
+                    .body = "Clear the composer and run /provider to switch provider.",
+                }, true);
+                return;
+            }
+            try app.runProviderCommand(agent);
+        }
+
         /// Whether a picker that set the person's draft aside keeps the
-        /// composer from a picker or key prompt `agent`'s worker asks for.
+        /// composer from a picker or key prompt `agent`'s worker asks for. A
+        /// Ctrl+P picker changes the model of the agent the person sees, so
+        /// it already serves that agent's worker, and no other's, also while
+        /// a hidden agent's events run in its visit.
         fn workerPickerStaysOut(app: *App, agent: *AppAgent) bool {
             const InputRuntime = @TypeOf(app.input_runtime);
             if (comptime !@hasField(InputRuntime, "model_picker_draft")) return false;
             const picker = app.input_runtime.modelPickerHoldingDraft() orelse return false;
             return switch (picker) {
                 .agent_choice => true,
-                .ctrl_p => agent.role != .subagent,
+                .ctrl_p => agent == input_completion_runtime.CompletionRuntime(App).composerAgentOf(app),
                 .google_api_key => false,
             };
         }
@@ -1915,10 +2038,18 @@ pub fn Bindings(comptime App: type) type {
             const app = appOf(agent);
             var owned = try credential.clone(app.alloc);
             defer owned.deinit(app.alloc);
-            if (app.auth.preparedCredentialChange(owned) == .authority) {
-                return error.CredentialAuthorityChanged;
+            switch (app.auth.adoptWorkerRefresh(app.alloc, &owned)) {
+                .adopted => {},
+                // The selection moved to another provider after the worker
+                // read it, such as a switch that applied since; the request
+                // already sends its own login.
+                .other_provider => debug_trace.logf("auth", "refreshed login kept by its request only source={t} reason=selection_on_another_provider", .{owned.source}),
+                // The person signed out or chose another team or source on
+                // the same provider after the worker read the selection. The
+                // event is stale: the selection stays as the person left it,
+                // and the event loop goes on (R3.1).
+                .authority_changed => debug_trace.logf("auth", "refreshed login dropped source={t} reason=selection_changed", .{owned.source}),
             }
-            _ = app.auth.adoptPreparedCredential(app.alloc, &owned);
         }
 
         fn workerBridgeCommandOutput(
@@ -2299,6 +2430,9 @@ const FakeShell = struct {
 };
 
 const FakeAgent = struct {
+    /// The app of an agent that is not the app's `main_agent`
+    /// (`app_agents_runtime.appOf`).
+    app: ?*anyopaque = null,
     role: agents.Role = .instance,
     change_tracker: change_tracker_mod.ChangeTracker = .{},
     total_input_tokens: u64 = 0,
@@ -2350,6 +2484,9 @@ const FakeApp = struct {
     selected_model: std.ArrayList(u8) = .empty,
     model_completion_values: []const []const u8 = &.{},
     main_agent: FakeAgent = .{},
+    /// A hosted agent: a subagent, or a later instance. `hosted` points it at
+    /// its app.
+    hosted_agent: FakeAgent = .{},
     model_choice_target: ?*FakeAgent = null,
     shell: FakeShell = .{},
     terminal: struct {
@@ -2386,6 +2523,8 @@ const FakeApp = struct {
 
     fn deinit(self: *FakeApp) void {
         self.agent().worker.deinit();
+        self.hosted_agent.worker.deinit();
+        self.hosted_agent.change_tracker.deinit(self.alloc);
         self.input_runtime.deinit(self.alloc);
         self.selected_model.deinit(self.alloc);
         self.agent().change_tracker.deinit(self.alloc);
@@ -2393,6 +2532,13 @@ const FakeApp = struct {
         self.pacer.deinit(self.alloc);
         self.transcript.deinit(self.alloc);
         self.last_notice_topic.deinit(self.alloc);
+    }
+
+    /// The hosted agent, as `role`, once the app is in place.
+    fn hosted(self: *FakeApp, role: agents.Role) *FakeAgent {
+        self.hosted_agent.app = self;
+        self.hosted_agent.role = role;
+        return &self.hosted_agent;
     }
 
     pub fn modelCompletions(self: *FakeApp, _: []const u8, out: *[32][]const u8) usize {
@@ -2768,6 +2914,49 @@ test "worker credential publication adopts secret rotation on the app owner" {
 
     try std.testing.expectEqualStrings("fresh-token", app.auth.apiKey().?);
     try std.testing.expectEqualStrings("team_123", app.auth.gatewayTeam().?);
+}
+
+test "a worker credential event the selection no longer takes is dropped, and the drain goes on" {
+    const alloc = std.testing.allocator;
+    const Case = enum { signed_out, other_team, other_provider };
+    for (std.enums.values(Case)) |case| {
+        var app: CredentialRefreshApp = .{};
+        defer app.deinit();
+        // What the person did after the worker read the selection.
+        switch (case) {
+            .signed_out => {},
+            .other_team => {
+                var chosen = credentials.Credential{ .token = try alloc.dupe(u8, "team-two-token"), .source = .fx_login, .team_id = try alloc.dupe(u8, "team_456") };
+                defer chosen.deinit(alloc);
+                _ = app.auth.adoptCredential(alloc, &chosen);
+            },
+            .other_provider => {
+                var key = credentials.Credential{ .token = try alloc.dupe(u8, "gateway-key"), .source = .ai_gateway_api_key };
+                defer key.deinit(alloc);
+                _ = app.auth.adoptCredential(alloc, &key);
+            },
+        }
+        var refreshed = if (case == .other_provider)
+            credentials.Credential{ .token = try alloc.dupe(u8, "codex-token"), .source = .chatgpt_subscription, .account_id = try alloc.dupe(u8, "acct_1") }
+        else
+            credentials.Credential{ .token = try alloc.dupe(u8, "fresh-token"), .source = .fx_login, .team_id = try alloc.dupe(u8, "team_123") };
+        defer refreshed.deinit(alloc);
+
+        // The drain calls this with `try`, so no error is the loop going on.
+        try Bindings(CredentialRefreshApp).workerBridgeCredentialRefreshed((&app).agent(), refreshed);
+
+        switch (case) {
+            .signed_out => try std.testing.expect(app.auth.selected_credential == null),
+            .other_team => {
+                try std.testing.expectEqualStrings("team-two-token", app.auth.apiKey().?);
+                try std.testing.expectEqualStrings("team_456", app.auth.gatewayTeam().?);
+            },
+            .other_provider => {
+                try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, app.auth.credentialSource().?);
+                try std.testing.expectEqualStrings("gateway-key", app.auth.apiKey().?);
+            },
+        }
+    }
 }
 
 test "a long TUI reply queues about one text event per model chunk, not one per word" {
@@ -3565,10 +3754,10 @@ test "a worker's model picker that runs out of memory gives back the draft it se
             defer app.deinit();
             app.model_completion_values = &completions;
             try app.selected_model.appendSlice(alloc, current_model);
-            if (subagent) app.agent().role = .subagent;
+            const asker = if (subagent) app.hosted(.subagent) else (&app).agent();
             try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
             once.fail_index = once.index + fail_index;
-            const deps = Bindings(FakeApp).workerEventHandlers((&app).agent());
+            const deps = Bindings(FakeApp).workerEventHandlers(asker);
 
             const result = deps.open_model_picker(deps.ctx);
             if (result) |_| {} else |err| try std.testing.expectEqual(error.OutOfMemory, err);
@@ -3585,7 +3774,7 @@ test "a worker's model picker that runs out of memory gives back the draft it se
             }
             if (!once.induced) {
                 try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .agent_choice);
-                try std.testing.expect(app.model_choice_target == if (subagent) app.agent() else null);
+                try std.testing.expect(app.model_choice_target == asker);
                 break;
             }
         }
@@ -3624,18 +3813,48 @@ test "worker bridge model picker callback over a Ctrl+P picker serves a subagent
     defer app.deinit();
     app.model_completion_values = &completions;
     try app.selected_model.appendSlice(app.alloc, current_model);
-    app.agent().role = .subagent;
+    const subagent = app.hosted(.subagent);
     try app.input_runtime.textReplacementState().replace(app.alloc, "typed draft");
     app.input_runtime.setDraftAsideForModelPicker(.ctrl_p);
     try app.input_runtime.textReplacementState().replace(app.alloc, "pro");
-    const deps = Bindings(FakeApp).workerEventHandlers((&app).agent());
+    const deps = Bindings(FakeApp).workerEventHandlers(subagent);
 
     try deps.open_model_picker(deps.ctx);
 
-    try std.testing.expect(app.model_choice_target == app.agent());
+    try std.testing.expect(app.model_choice_target == subagent);
     try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .agent_choice);
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("typed draft", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
+}
+
+test "worker bridge model picker callback serves a later instance's worker, over a Ctrl+P picker too" {
+    const current_model = "anthropic/claude-opus-4.8";
+    const completions = [_][]const u8{
+        "provider/model-0",
+        current_model,
+    };
+    for ([_]bool{ false, true }) |over_ctrl_p| {
+        var app = FakeApp.init(std.testing.allocator);
+        defer app.deinit();
+        app.model_completion_values = &completions;
+        try app.selected_model.appendSlice(app.alloc, current_model);
+        // A later instance, not on screen, keeps its own model; the first
+        // instance's Ctrl+P picker serves only the agent on screen.
+        const later = app.hosted(.instance);
+        try app.input_runtime.textReplacementState().replace(app.alloc, "typed draft");
+        if (over_ctrl_p) {
+            app.input_runtime.setDraftAsideForModelPicker(.ctrl_p);
+            try app.input_runtime.textReplacementState().replace(app.alloc, "pro");
+        }
+        const deps = Bindings(FakeApp).workerEventHandlers(later);
+
+        try deps.open_model_picker(deps.ctx);
+
+        try std.testing.expect(app.model_choice_target == later);
+        try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .agent_choice);
+        try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings("typed draft", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
+    }
 }
 
 test "worker bridge model picker callback stays out of a card's model picker" {
@@ -3753,9 +3972,10 @@ test "agentAskDailyLimit formats question and options per route with no retry" {
         "Monthly Google AI Ultra plan allowance used up. What should fx do?",
         app.agent().worker.recovery_question.items,
     );
-    try std.testing.expectEqual(@as(usize, 2), app.agent().worker.recovery_options.items.len);
+    try std.testing.expectEqual(@as(usize, 3), app.agent().worker.recovery_options.items.len);
     try std.testing.expectEqualStrings("Use a Gemini API key", app.agent().worker.recovery_options.items[0]);
-    try std.testing.expectEqualStrings("Cancel this turn", app.agent().worker.recovery_options.items[1]);
+    try std.testing.expectEqualStrings("Switch provider", app.agent().worker.recovery_options.items[1]);
+    try std.testing.expectEqualStrings("Cancel this turn", app.agent().worker.recovery_options.items[2]);
     app.agent().worker.recovery_reply = "Switch to another model";
     try std.testing.expectEqual(agent_runtime.DailyLimitChoice.cancel, try ask(deps.ctx, "gemini-4-hydrogen", true));
 
@@ -3767,9 +3987,10 @@ test "agentAskDailyLimit formats question and options per route with no retry" {
         "Daily limit reached for gemini-4-hydrogen. What should fx do?",
         app.agent().worker.recovery_question.items,
     );
-    try std.testing.expectEqual(@as(usize, 2), app.agent().worker.recovery_options.items.len);
+    try std.testing.expectEqual(@as(usize, 3), app.agent().worker.recovery_options.items.len);
     try std.testing.expectEqualStrings("Switch to another model", app.agent().worker.recovery_options.items[0]);
-    try std.testing.expectEqualStrings("Cancel this turn", app.agent().worker.recovery_options.items[1]);
+    try std.testing.expectEqualStrings("Switch provider", app.agent().worker.recovery_options.items[1]);
+    try std.testing.expectEqualStrings("Cancel this turn", app.agent().worker.recovery_options.items[2]);
 }
 
 test "eb03: copyOwnedSteering preserves input_id across arena copy" {
@@ -3901,6 +4122,36 @@ test "eb03: buildWorkerDeps wires withdraw_accepted_input only when v2 session i
     var pending = try v2.pendingAcceptedInputs(alloc);
     defer pending.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), pending.ids.len);
+}
+
+const PacerKeyEntryApp = struct {
+    main_agent: struct {
+        stream: types.StreamState = .{},
+    } = .{},
+    auth: struct {
+        api_key_inline: bool = false,
+
+        pub fn apiKeyEntryActive(_: *const @This()) bool {
+            return true;
+        }
+
+        pub fn pickerView(self: *const @This()) struct { active: bool, stage: auth_runtime.PickerStage, api_key_inline: bool } {
+            return .{ .active = true, .stage = .api_key, .api_key_inline = self.api_key_inline };
+        }
+    } = .{},
+};
+
+test "pacerPausedByPrompt pauses for a key entry only while it shows" {
+    const pausedByPrompt = Bindings(PacerKeyEntryApp).pacerPausedByPrompt;
+    var app: PacerKeyEntryApp = .{};
+    try std.testing.expect(pausedByPrompt(&app, &app.main_agent));
+    // A turn that does not wait for the sign-in hides the picker's key
+    // entry (`composer_menu.SignInPicker.place`), so the turn's text goes on.
+    app.main_agent.stream.active = true;
+    try std.testing.expect(!pausedByPrompt(&app, &app.main_agent));
+    // The composer's key field shows under any turn.
+    app.auth.api_key_inline = true;
+    try std.testing.expect(pausedByPrompt(&app, &app.main_agent));
 }
 
 test "workerBridgeDrainAssistantText blocks while pacer has pending output" {

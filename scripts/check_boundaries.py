@@ -5,9 +5,11 @@ scripts/check-<name>-boundary.sh runs this check for it:
 
     python3 -B -m scripts.check_boundaries NAME...
 
-Every rule reads Zig source the way Zig does: each fact about a file, its
-imports, tests, container-level variables, std.mem.eql calls, its calls, and
-which of its text is code, comes from Zig's own parser (scripts/zig_facts.py). Every
+Every rule reads Zig source the way Zig does: each fact about a file, such
+as its imports, tests, container-level variables, std.mem.eql calls, process
+starts, @field names, switches, calls, which of its text is code and which
+is strings, and, with --names, every name, function, and binding, comes from
+Zig's own parser (scripts/zig_facts.py, which lists every fact). Every
 rule reads a path as its exact bytes and applies to the file Zig reads: each
 import path is resolved by its rule, from the folder of the importing file
 as written (`import_path`), and as the file it really is when it is a link
@@ -28,8 +30,10 @@ import path holds a NUL byte.
 from __future__ import annotations
 
 import bisect
+import enum
 import os
 import json
+import posixpath
 import re
 import stat
 import subprocess
@@ -40,6 +44,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from scripts import child_process, zig_facts, zig_text
+from scripts.clean_git import clean_git_environment, git_command
 from scripts.zig_imports import ImportPathError, display, import_path, real_path
 
 # A generated, test-only list that imports every file with tests for the unit
@@ -201,16 +206,17 @@ class FieldSwitchScan:
 class TargetPickScan:
     """No function in the files of `sources`, outside a test, that picks the
     build target beside store work: the sink picks the store by the build
-    target once. The function `picks_allowed_in` names in its file may, as it
+    target once. Each function `picks_allowed_in` names in its file may, as it
     picks far more than the store by the target. A pick is a name in
     `picks`, or the name of a `const` or `var` outside a test whose value
     holds a pick and, read through parentheses, `comptime`, and `@as`, is one
-    of `alias_kinds`, or, written in parentheses or `comptime`, is any kind
-    but `wrapped_not_alias_kinds`, as the old check took such a value; until
-    no new name comes. A value of `field_name_kinds`, an @field call, holds a
-    pick only in the names it gives itself, not in its object. Store
-    work is a name in `store_calls`, or a field and its object in
-    `store_fields`, such as `open` of `Store`. Zig's own parser reads every
+    of `alias_kinds`, or, written in parentheses or `comptime`, also inside
+    `@as`, is any kind but `wrapped_not_alias_kinds`, as the old check took
+    such a value; until no new name comes. A value of `field_name_kinds`, an
+    @field call, holds a pick only in the names it gives itself, not in its
+    object. Store work is a name in `store_calls`, or a field and its object in
+    `store_fields`, such as `open` of `Store`, with the object read through
+    each side of an `if`, `orelse`, or `catch`. Zig's own parser reads every
     name (zig_facts' `names`): a quoted name is decoded, an @field call's
     name is read through a constant, a branch, `++`, or a multiline string,
     and a comment or another string is no name. Not read, as before: an
@@ -223,7 +229,7 @@ class TargetPickScan:
     uses the pick to choose a type: a false alarm, which a code change
     answers, where a miss would let a store pick through."""
 
-    sources: str
+    sources: str | tuple[str, ...]
     message: str
     picks: tuple[str, ...]
     alias_kinds: tuple[str, ...]
@@ -572,8 +578,9 @@ SESSION_LOG_NAMES = (
     r"\bextern\b",
     r"@extern\s*\(",
     # The build target's store pick, which the sink's case types make once
-    # (`v2` is `noreturn` where a host keeps no session logs). The sink's own
-    # test finds an `is_wasm` pick beside store work in src/acp.
+    # (`v2` is `noreturn` where a host keeps no session logs). The rule's
+    # TargetPickScan finds a pick of the build target beside store work in
+    # src/acp, by `is_wasm`, a name given one, or a wasm architecture check.
     r"\bhas_v2_session_store\b",
     r"\bdurable_sessions\b",
 )
@@ -982,7 +989,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             # code change.
             alias_kinds=(
                 "identifier", "field_access", "bool_not", "bool_and", "bool_or", "equal_equal", "bang_equal",
-                "call_one", "call_one_comma", "call", "call_comma", "orelse", "catch", "@field",
+                "call_one", "call_one_comma", "call", "call_comma", "try", "unwrap_optional", "orelse", "catch", "@field",
                 "switch", "switch_comma", "block", "block_semicolon", "block_two", "block_two_semicolon",
             ),
             # The old check took any value in parentheses or `comptime` that
@@ -1120,6 +1127,38 @@ class Import:
         return (self.path,) if self.real in (None, self.path) else (self.path, self.real)
 
 
+def plain_rule_path(path: str) -> bool:
+    """Whether a rule may name `path`: each part between its slashes is a
+    name other than `.` and `..`. So it is relative to the repository and is
+    its own normal form, the spelling git, `import_path`, and `real_path`
+    give each file, which `inside` and the rules' lists compare as written.
+    `src/core/recovery/`, `./src`, `..`, `/src`, and `//src` each name a
+    folder that can be there, but no file of the tree by that spelling. A
+    NUL byte names no file at all."""
+    return "\0" not in path and all(part not in ("", ".", "..") for part in path.split("/"))
+
+
+def pathspec(path: str, *, exclude: bool = False) -> str:
+    """The git pathspec that names `path` as written, to list it or, with
+    `exclude`, to leave it out. git reads a pathspec that starts with `:` as
+    magic, and one with `*`, `?`, or `[` as a pattern, an excluded one too,
+    and then lists or leaves out other files than the rule names, so each
+    is `literal`. Every pathspec the check gives git is built here."""
+    magic = "exclude,literal" if exclude else "literal"
+    return f":({magic}){path}"
+
+
+def need_plain(path: str) -> None:
+    """Fails the check unless a rule may name `path` (`plain_rule_path`). It
+    names the plain spelling only when there is one a rule may name."""
+    if plain_rule_path(path):
+        return
+    plain = posixpath.normpath(path)
+    hint = f": write {plain}" if plain_rule_path(plain) else ""
+    shown = path or '""'
+    raise CheckError(f"{shown} is named in a boundary rule but no path matches it as written{hint}")
+
+
 def inside(path: str, place: str) -> bool:
     """Whether `path` is the file `place` or lies in the folder `place`."""
     return path == place or path.startswith(place + "/")
@@ -1138,18 +1177,22 @@ class Tree:
         self.facts: dict[str, zig_facts.Facts] = {}
         self.parsed: dict[str, list[Import]] = {}
         self.reals: dict[str, str | None] = {}
+        self.listings: dict[tuple[str, ...], list[str]] = {}
         self.listed: dict[tuple[str, ...], list[str]] = {}
 
-    def files(self, *pathspecs: str) -> list[str]:
-        """Every Zig file git lists for `pathspecs`, tracked or untracked but
-        not ignored, by its exact name."""
-        if pathspecs in self.listed:
-            return self.listed[pathspecs]
+    def listing(self, *pathspecs: str) -> list[str]:
+        """Every name git lists for `pathspecs`, tracked or untracked but not
+        ignored, as git writes it, and nothing read from the disk. The check
+        runs git only here, on this tree alone (`clean_git`): a variable such
+        as GIT_LITERAL_PATHSPECS or GIT_DIR, or a personal ignore file, would
+        make git list other files or none, and the check pass on them."""
+        if pathspecs in self.listings:
+            return self.listings[pathspecs]
         try:
             result = child_process.run(
-                ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *pathspecs],
+                git_command(self.root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *pathspecs),
                 timeout_s=GIT_SECONDS,
-                cwd=self.root,
+                env=clean_git_environment(),
             )
         except subprocess.TimeoutExpired:
             raise CheckError(f"git ls-files did not finish in {GIT_SECONDS} s") from None
@@ -1160,8 +1203,14 @@ class Tree:
         if result.returncode != 0:
             reason = result.stderr.decode("utf-8", "surrogateescape").strip()
             raise CheckError(f"git ls-files failed with status {result.returncode}" + (f": {reason}" if reason else ""))
-        names = (os.fsdecode(name) for name in result.stdout.split(b"\0") if name)
-        self.listed[pathspecs] = sorted({name for name in names if name.endswith(".zig") and self.is_file(name)})
+        self.listings[pathspecs] = [os.fsdecode(name) for name in result.stdout.split(b"\0") if name]
+        return self.listings[pathspecs]
+
+    def files(self, *pathspecs: str) -> list[str]:
+        """Every Zig file git lists for `pathspecs` (`listing`), by its exact
+        name, that is a file."""
+        if pathspecs not in self.listed:
+            self.listed[pathspecs] = sorted({name for name in self.listing(*pathspecs) if name.endswith(".zig") and self.is_file(name)})
         return self.listed[pathspecs]
 
     def mode(self, path: str) -> int | None:
@@ -1181,12 +1230,36 @@ class Tree:
         mode = self.mode(path)
         return mode is not None and stat.S_ISREG(mode)
 
+    def plain(self, path: str) -> None:
+        """Fails the check unless `path` is one a rule may name (`need_plain`),
+        after git listed the tree once, with nothing in the tree read: a file
+        that cannot be read elsewhere in the tree fails only a rule that reads
+        it. Outside a repository git's error is
+        the one shown, whatever the order a rule checks its paths in: a rule
+        path is not in the tree there only because git cannot say what is
+        (#6286's review). git is asked for the whole tree, never for `path`,
+        which can hold a NUL byte. Every check of a rule path starts here."""
+        self.listing(".")
+        need_plain(path)
+
     def need(self, path: str, folder: bool = False) -> None:
         """Fails the check unless `path` is in the tree, as a folder or a file:
-        a rule about a module that moved would check nothing."""
+        a rule about a module that moved would check nothing. Every path a
+        rule names comes here: it must be one a rule may name (`Tree.plain`,
+        which `Tree.sources`, `front_door`, and `name_front_door` also call
+        before git reads the path), and it must not lead through a link.
+        Otherwise the rule would guard nothing."""
+        self.plain(path)
         there = (self.root / path).is_dir() if folder else self.is_file(path)
         if not there:
             raise CheckError(f"{path} is named in a boundary rule but is not in the tree")
+        # git lists no file through a link to a folder, and an import is
+        # read as the file it really is, so a rule path that leads through
+        # a link matches nothing either.
+        real = self.real(path)
+        if real != path:
+            hint = f": write {real}" if real is not None and plain_rule_path(real) else ""
+            raise CheckError(f"{path} is named in a boundary rule but leads through a link, so no path matches it as written{hint}")
 
     def real(self, path: str) -> str | None:
         """The real path of `path` (`real_path`), found once for each path."""
@@ -1197,14 +1270,18 @@ class Tree:
     def sources(self, sources: str | tuple[str, ...]) -> list[str]:
         """The files of a folder, or the files a rule lists by name, each of
         which must be there."""
+        # A path no file matches fails before git reads it, which could
+        # refuse it as outside the repository or list nothing for it.
+        for name in (sources,) if isinstance(sources, str) else sources:
+            self.plain(name)
         if isinstance(sources, str):
             # git is asked first, so outside a repository its error is the one shown.
-            files = self.files(sources)
+            files = self.files(pathspec(sources))
             self.need(sources, folder=True)
             return files
         # git is asked for every folder before any name is needed, so a file
         # listed before a folder does not hide git's error.
-        listed = {name: self.files(name) for name in sources if not name.endswith(".zig")}
+        listed = {name: self.files(pathspec(name)) for name in sources if not name.endswith(".zig")}
         found = []
         for name in sources:
             if name.endswith(".zig"):
@@ -1229,26 +1306,26 @@ class Tree:
         of Zig's parser; with `code`, each file's code view too, with `calls`,
         its calls, with `strings`, its strings view, and with `names`, its
         names, functions, and bindings. A file read again keeps the views it
-        had, and only the views it lacks are read."""
+        had, and only the views it lacks are read: a view is read only when
+        a file of the run lacks it."""
+        wanted = [view for view, asked in (("code", code), ("calls", calls), ("strings", strings), ("names", names)) if asked]
 
-        def lacks(path: str) -> bool:
+        def lacking(path: str) -> list[str]:
             facts = self.facts.get(path)
             if facts is None:
-                return True
+                # Not read yet: the default facts and every view asked for.
+                return [*wanted, ""]
             if facts.error is not None:
-                return False
-            return (
-                (code and facts.code is None)
-                or (calls and facts.calls is None)
-                or (strings and facts.strings is None)
-                or (names and facts.names is None)
-            )
+                return []
+            return [view for view in wanted if getattr(facts, view) is None]
 
-        missing = [path for path in dict.fromkeys(paths) if lacks(path)]
+        lacked = {path: lacking(path) for path in dict.fromkeys(paths)}
+        missing = [path for path, views in lacked.items() if views]
         if not missing:
             return
+        views = {view for path in missing for view in lacked[path]}
         try:
-            read = zig_facts.read(self.root, missing, code, calls, strings, names)
+            read = zig_facts.read(self.root, missing, "code" in views, "calls" in views, "strings" in views, "names" in views)
         except zig_facts.FactsError as error:
             raise CheckError(str(error)) from None
         for path, facts in read.items():
@@ -1288,7 +1365,10 @@ class Tree:
 
 def front_door(tree: Tree, rule: FrontDoor) -> list[str]:
     door = f"{rule.folder}/{rule.door}"
-    sources = tree.files(".", f":(exclude){rule.folder}", f":(exclude){UNIT_TEST_LIST}", f":(exclude){FUZZ_ROOT}")
+    # Before git reads the folder (Tree.sources).
+    tree.plain(rule.folder)
+    tree.plain(rule.door)
+    sources = tree.files(".", pathspec(rule.folder, exclude=True), pathspec(UNIT_TEST_LIST, exclude=True), pathspec(FUZZ_ROOT, exclude=True))
     tree.need(rule.folder, folder=True)
     tree.need(door)
     tree.load(sources)
@@ -1305,6 +1385,9 @@ def front_door(tree: Tree, rule: FrontDoor) -> list[str]:
 def own_imports(tree: Tree, rule: OwnImports) -> list[str]:
     found = []
     sources = tree.sources(rule.sources)
+    # A path the rule allows must be one a rule may name, there, and not
+    # through a link, as every rule path is: otherwise it allows nothing.
+    need_paths(tree, rule)
     tree.load(sources)
     for source in sources:
         home = source.rsplit("/", 1)[0] if isinstance(rule.sources, tuple) else rule.sources
@@ -1324,12 +1407,49 @@ def own_imports(tree: Tree, rule: OwnImports) -> list[str]:
     return found
 
 
+class PathKind(enum.Enum):
+    """What a list of paths in a rule may hold."""
+
+    # A file only.
+    FILE = enum.auto()
+    # A folder, or a file when the path ends in `.zig`.
+    PLACE = enum.auto()
+
+
+# Each list of paths of each kind of rule, in the order its scan needs
+# them, and what the list may hold. An entry of a list is a path, or a
+# tuple whose first item is the path.
+RULE_PATHS: dict[type, tuple[tuple[str, PathKind], ...]] = {
+    OwnImports: (("paths", PathKind.FILE),),
+    NoReach: (("banned", PathKind.PLACE), ("step_banned", PathKind.PLACE)),
+    Scan: (("allowed", PathKind.PLACE), ("allowed_in", PathKind.FILE)),
+    DoorScan: (("allowed", PathKind.PLACE), ("allowed_in", PathKind.FILE), ("allowed_decls", PathKind.FILE)),
+    FieldSwitchScan: (("allowed", PathKind.PLACE),),
+    TargetPickScan: (("picks_allowed_in", PathKind.FILE),),
+    StartDoor: (("allowed", PathKind.FILE), ("exceptions", PathKind.FILE)),
+}
+
+
+def need_paths(tree: Tree, rule: object) -> None:
+    """Fails the check unless each path of the rule's lists is in the tree as
+    its list may hold it (`RULE_PATHS`), asking for each path and kind once,
+    in the rule's order, so a missing one is named the same way on every
+    run. A folder in a list of files fails, even when another list of the
+    rule names it as a place."""
+    wanted: dict[tuple[str, bool], None] = {}
+    for field, kind in RULE_PATHS[type(rule)]:
+        for entry in getattr(rule, field):
+            path = entry if isinstance(entry, str) else entry[0]
+            wanted[(path, kind is PathKind.PLACE and not path.endswith(".zig"))] = None
+    for path, folder in wanted:
+        tree.need(path, folder=folder)
+
+
 def no_reach(tree: Tree, rule: NoReach) -> tuple[list[str], list[str]]:
     # git is asked first, so outside a repository its error is the one shown.
     sources = tree.sources(rule.folder)
     # A banned file or folder that moved would leave the rule nothing to guard.
-    for place in (*rule.banned, *rule.step_banned):
-        tree.need(place, folder=not place.endswith(".zig"))
+    need_paths(tree, rule)
     own = set(sources)
     tree.load(sources)
     direct, steps = [], []
@@ -1368,10 +1488,7 @@ def scan(tree: Tree, rule: Scan) -> list[str]:
     patterns = [re.compile(pattern) for pattern in rule.patterns]
     found = []
     sources = tree.sources(rule.sources)
-    for place in rule.allowed:
-        tree.need(place, folder=not place.endswith(".zig"))
-    for path, _name in rule.allowed_in:
-        tree.need(path)
+    need_paths(tree, rule)
     sources = [source for source in sources if not any(inside(source, place) for place in rule.allowed)]
     code = rule.view in ("code", "code_and_strings")
     strings = rule.view in ("strings", "code_and_strings")
@@ -1464,10 +1581,7 @@ def door_scan(tree: Tree, rule: DoorScan) -> list[str]:
     found = []
     # git is asked first, so outside a repository its error is the one shown.
     every = tree.sources(rule.sources)
-    for place in rule.allowed:
-        tree.need(place, folder=not place.endswith(".zig"))
-    for path, _ in (*rule.allowed_in, *rule.allowed_decls):
-        tree.need(path)
+    need_paths(tree, rule)
     sources = [source for source in every if not any(inside(source, place) for place in rule.allowed)]
     tree.load(sources, code=code, calls=True)
     for source in sources:
@@ -1503,8 +1617,7 @@ def field_switch_scan(tree: Tree, rule: FieldSwitchScan) -> list[str]:
     found = []
     # git is asked first, so outside a repository its error is the one shown.
     every = tree.sources(rule.sources)
-    for place in rule.allowed:
-        tree.need(place, folder=not place.endswith(".zig"))
+    need_paths(tree, rule)
     sources = [source for source in every if not any(inside(source, place) for place in rule.allowed)]
     tree.load(sources)
     for source in sources:
@@ -1529,9 +1642,8 @@ def target_pick_scan(tree: Tree, rule: TargetPickScan) -> list[str]:
     found = []
     # git is asked first, so outside a repository its error is the one shown.
     sources = tree.sources(rule.sources)
-    allowed = dict(rule.picks_allowed_in)
-    for place in allowed:
-        tree.need(place)
+    allowed = set(rule.picks_allowed_in)
+    need_paths(tree, rule)
     tree.load(sources, names=True)
     for source in sources:
         facts = tree.facts_of(source, names=True)
@@ -1560,7 +1672,7 @@ def target_pick_scan(tree: Tree, rule: TargetPickScan) -> list[str]:
                     added = True
         hits = set()
         for span in facts.fn_spans:
-            if span.in_test or allowed.get(source) == span.name:
+            if span.in_test or (source, span.name) in allowed:
                 continue
             inside = names_between(facts.names, starts, span.start, span.end)
             picked = any(name.name in picks for name in inside)
@@ -1590,7 +1702,9 @@ def names_constant(tree: Tree, source: str, value: tuple[str, ...], rule: NameFr
 
 
 def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
-    sources = tree.files(".", f":(exclude){rule.module}")
+    # Before git reads it (Tree.sources).
+    tree.plain(rule.module)
+    sources = tree.files(".", pathspec(rule.module, exclude=True))
     tree.need(rule.module)
     tree.load([*sources, rule.module])
     # A constant that the module renamed, made a function, or gave another
@@ -1617,11 +1731,9 @@ def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
 def start_door(tree: Tree, rule: StartDoor) -> list[str]:
     # git is asked first, so outside a repository its error is the one shown.
     every = tree.sources(rule.sources)
-    for place in rule.allowed:
-        tree.need(place)
+    need_paths(tree, rule)
     excepted: dict[str, set[str]] = {}
     for path, function, _reason in rule.exceptions:
-        tree.need(path)
         excepted.setdefault(path, set()).add(function)
     sources = [source for source in every if source not in rule.allowed]
     tree.load(sources)

@@ -433,7 +433,7 @@ class ZeroFilledCopyTests(LlvmCase):
 
     def test_zero_filled_copy_coalesces_nonzero_byte_array_runs(self) -> None:
         url = b"https://ai-gateway.vercel.sh/v4/ai/language-model"
-        assert len(url) == 49
+        self.assertEqual(49, len(url))
         padded = url + b"\x00" * (512 - len(url))
         ir_bytes = "".join(f"\\{b:02X}" if b < 32 or b >= 127 or b in (34, 92) else chr(b) for b in padded)
         source = self.assemble(

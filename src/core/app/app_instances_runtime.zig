@@ -274,7 +274,7 @@ pub fn Runtime(comptime App: type) type {
         /// Launches an instance that shows fork `fork_id` of session
         /// `source_id`, in `profile_name` or the launch profile, with the
         /// fork's notice, for a `/fork` that leaves its source's turn waiting
-        /// for a sign-in (`forkBeforeSelectedPrompt` in
+        /// for a sign-in (`forkAtSelection` in
         /// `app_session_runtime.zig`).
         /// It runs as `source` runs, as an in-place fork would: in its
         /// permission mode and its run's choices and turn settings, never the
@@ -612,8 +612,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             if (AgentsRuntime.openInstanceCount(app) <= 1) {
-                SessionRuntime.requestResumeHandoff(agents.screenAgentOf(app));
-                app.should_exit = true;
+                AgentsRuntime.decideExit(app, agents.screenAgentOf(app));
                 return;
             }
             if (app.agent_on_screen) |child| {

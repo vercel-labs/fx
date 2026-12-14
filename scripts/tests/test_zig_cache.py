@@ -56,7 +56,7 @@ def runs_on_main(workflow: str) -> bool:
     return re.search(r"(?m)^  (?:push|schedule|workflow_run):", triggers) is not None
 
 
-CALLED_WORKFLOW = re.compile(r"(?m)^    uses: \./\.github/workflows/([^\s@]+)[ \t]*(?:#.*)?$")
+CALLED_WORKFLOW = re.compile(r"(?m)^    uses: \./\.github/workflows/([^\s@]+)(?:[ \t]+(?:#.*)?)?$")
 
 
 def workflows_main_runs(workflows: dict[str, str]) -> set[str]:
@@ -180,7 +180,9 @@ def macos_fill_problems(workflow: str) -> list[str]:
     if sorted(triggers) != ["schedule", "workflow_dispatch"]:
         found.append(f"{MACOS_FILL} starts on {triggers}, not only on schedule and workflow_dispatch")
     for job_name, job_text in workflow_jobs(workflow).items():
-        if not job_text.startswith(MAIN_GUARD) and f"\n{MAIN_GUARD}" not in job_text.split("    steps:\n", 1)[0]:
+        steps = header_line("    ", "steps").search(job_text)
+        before_steps = job_text if steps is None else job_text[: steps.start()]
+        if not job_text.startswith(MAIN_GUARD) and f"\n{MAIN_GUARD}" not in before_steps:
             found.append(f"{MACOS_FILL}: {job_name} runs without the refs/heads/main guard")
     return found
 
@@ -374,6 +376,17 @@ class ZigCacheTests(unittest.TestCase):
             [], zig_cache_problems({"dev-release.yml": dev_release, "dev-build.yml": build, "tla.yml": restorer})
         )
 
+    def test_a_call_with_a_glued_hash_names_another_file(self) -> None:
+        # A `#` glued to the path is part of it, as YAML reads it, so the
+        # call names no workflow here; a comment after whitespace does not.
+        build = "on:\n  workflow_call:\njobs:\n" + job(SETUP.format(key="ci-build") + SAVE, "build")
+        caller = "on:\n  push:\njobs:\n  build:\n    uses: ./.github/workflows/dev-build.yml{}\n"
+        workflows = {"dev-build.yml": build}
+        self.assertEqual({"dev-release.yml"}, workflows_main_runs({**workflows, "dev-release.yml": caller.format("#x")}))
+        self.assertEqual(
+            {"dev-release.yml", "dev-build.yml"}, workflows_main_runs({**workflows, "dev-release.yml": caller.format(" # x")})
+        )
+
     def test_a_key_saved_only_by_a_workflow_no_main_run_calls_fails(self) -> None:
         build = "on:\n  workflow_call:\njobs:\n" + job(SETUP.format(key="ci-build") + SAVE, "build")
         for caller in ("  pull_request:\n", "  workflow_dispatch:\n"):
@@ -432,6 +445,18 @@ class ZigCacheTests(unittest.TestCase):
                 self.assertEqual(
                     [f"{MACOS_FILL}: unit runs without the refs/heads/main guard"], macos_fill_problems(changed)
                 )
+
+    def test_a_deeper_steps_line_does_not_hide_the_main_guard(self) -> None:
+        # The deep review of #6030: a `steps:` line in an env block scalar
+        # cut the job before its guard.
+        on = "on:\n  schedule:\n    - cron: '0 3 * * *'\n  workflow_dispatch:\n"
+        job = f"    runs-on: macos-15\n    env:\n      DOC: |\n        steps:\n{MAIN_GUARD}    steps:\n      - run: real\n"
+        self.assertEqual([], macos_fill_problems(f"{on}jobs:\n  unit:\n{job}"))
+        # A guard after the job's own steps: line is not the job's guard.
+        late = job.replace(MAIN_GUARD, "") + MAIN_GUARD
+        self.assertEqual(
+            [f"{MACOS_FILL}: unit runs without the refs/heads/main guard"], macos_fill_problems(f"{on}jobs:\n  unit:\n{late}")
+        )
 
     def test_a_macos_cache_no_job_saves_fails(self) -> None:
         workflows = {path.name: path.read_text(encoding="utf-8") for path in workflow_files()}

@@ -15,6 +15,8 @@ from unittest import mock
 
 from scripts.pgso import pipeline, stale
 from scripts.pgso.model import PgsoError
+from scripts.tests.imported_helpers import covered, imported_helpers, scripts_run_by
+from scripts.tests.workflow_text import trigger_blocks, workflow_jobs
 
 PGSO = pathlib.Path(__file__).resolve().parents[1]
 
@@ -736,37 +738,59 @@ WORKFLOWS = PGSO.parents[1] / ".github" / "workflows"
 
 
 def triggers(text: str) -> dict[str, list[str]]:
-    """The events under `on:`, each with its `paths:` entries."""
-    block = re.search(r"^on:\n((?:  .*\n|\n)+)", text, re.MULTILINE).group(1)
-    events: dict[str, list[str]] = {}
-    for line in block.splitlines():
-        if event := re.fullmatch(r"  ([a-z_]+):.*", line):
-            events[event.group(1)] = []
-            current = event.group(1)
-        elif path := re.fullmatch(r"      - (.+)", line):
-            events[current].append(path.group(1).strip('"'))
-    return events
+    """The events under `on:`, read from whole trigger header lines, each with
+    its `paths:` entries."""
+    return {
+        event: [path.strip('"') for path in re.findall(r"(?m)^      - (.+)$", block)]
+        for event, block in trigger_blocks(text).items()
+    }
+
+
+def permissions_entries(text: str, indent: str) -> dict[str, str] | None:
+    """The `permissions:` key at exactly `indent` in `text`, or None when there
+    is none: its one-line value under `""`, or each `key: value` line of its
+    block, two spaces deeper, up to the next line at `indent` or less that is
+    not a comment. A comment after whitespace is not part of a value. A line
+    that starts with the key but is no whole header, such as
+    `permissions:#note`, which YAML does not read as the key, and a block
+    line that is not one `key: value`, raise."""
+    found: dict[str, str] | None = None
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        if not line.startswith(f"{indent}permissions:"):
+            continue
+        header = re.fullmatch(rf"{indent}permissions:(?:[ \t]+(.*?))?[ \t]*", line)
+        if header is None:
+            raise AssertionError(f"not a whole permissions: header: {line!r}")
+        if found is not None:
+            raise AssertionError(f"a second permissions: key: {line!r}")
+        value = header.group(1) or ""
+        value = "" if value.startswith("#") else re.split(r"[ \t]+#", value, maxsplit=1)[0]
+        found = {"": value} if value else {}
+        for entry in lines[index + 1 :]:
+            if not entry.strip() or entry.lstrip().startswith("#"):
+                continue
+            if len(entry) - len(entry.lstrip(" ")) <= len(indent):
+                break
+            pair = re.fullmatch(rf"{indent}  ([A-Za-z_-]+):[ \t]+(\S+)(?:[ \t]+#.*)?[ \t]*", entry)
+            if pair is None:
+                raise AssertionError(f"a permissions: line that is not one key: value: {entry!r}")
+            found[pair.group(1)] = pair.group(2)
+    return found
 
 
 def permissions(text: str) -> dict[str, dict[str, str]]:
-    """Each `permissions:` block, under the workflow (`""`) or its job id."""
+    """Each `permissions:` block, under the workflow (`""`) or its job id. Jobs
+    are read with workflow_jobs, so a job header or `jobs:` with a comment
+    after it is read as one."""
     found: dict[str, dict[str, str]] = {}
-    job, in_jobs = "", False
-    lines = text.splitlines()
-    for index, line in enumerate(lines):
-        if line == "jobs:":
-            in_jobs = True
-        elif in_jobs and (name := re.fullmatch(r"  ([A-Za-z0-9_-]+):", line)):
-            job = name.group(1)
-        if block := re.fullmatch(r"( *)permissions:(.*)", line):
-            indent, inline = len(block.group(1)), block.group(2).strip()
-            entries = {"": inline} if inline else {}
-            for entry in lines[index + 1:]:
-                if not entry.startswith(" " * (indent + 2)):
-                    break
-                key, _, value = entry.strip().partition(":")
-                entries[key] = value.strip()
-            found["" if indent == 0 else job] = entries
+    workflow_level = permissions_entries(text, "")
+    if workflow_level is not None:
+        found[""] = workflow_level
+    for job, body in workflow_jobs(text).items():
+        entries = permissions_entries(body, "    ")
+        if entries is not None:
+            found[job] = entries
     return found
 
 
@@ -781,11 +805,37 @@ class StaleWorkflowRulesTests(unittest.TestCase):
         self.assertEqual(
             {
                 "schedule": [],
-                "pull_request": ["scripts/pgso/**", "build.zig", ".github/workflows/pgso-stale-linux-arm64.yml"],
+                "pull_request": [
+                    "scripts/pgso/**",
+                    "scripts/child_process.py",
+                    "scripts/clean_git.py",
+                    "scripts/release_dry_run.py",
+                    "scripts/smoke-binary.sh",
+                    "scripts/zig_imports.py",
+                    "scripts/zig_verbose.py",
+                    "build.zig",
+                    ".github/workflows/pgso-stale-linux-arm64.yml",
+                ],
                 "workflow_dispatch": [],
             },
             triggers(text),
         )
+
+    def test_linux_runs_on_pull_requests_for_every_helper_the_check_imports(self) -> None:
+        # A change to a script that stale.py imports, directly or through
+        # another, starts the check (FXC-4337).
+        text = (WORKFLOWS / "pgso-stale-linux-arm64.yml").read_text(encoding="utf-8")
+        helpers = {helper for helper in imported_helpers("scripts/pgso/stale.py") if not helper.startswith("scripts/pgso/")}
+        self.assertIn("scripts/zig_verbose.py", helpers)
+        self.assertEqual([], sorted(helpers - set(triggers(text)["pull_request"])))
+
+    def test_linux_runs_on_pull_requests_for_every_script_the_check_runs(self) -> None:
+        # The candidate job runs scripts/smoke-binary.sh, so a change to it
+        # alone starts the check (FXC-4348).
+        text = (WORKFLOWS / "pgso-stale-linux-arm64.yml").read_text(encoding="utf-8")
+        runs = scripts_run_by("pgso-stale-linux-arm64.yml")
+        self.assertEqual({"scripts/pgso/stale.py", "scripts/smoke-binary.sh"}, runs)
+        self.assertEqual([], sorted(script for script in runs if not covered(script, triggers(text)["pull_request"])))
 
     def test_only_the_report_job_may_write_and_only_issues(self) -> None:
         for check in stale.TARGETS.values():
@@ -795,6 +845,29 @@ class StaleWorkflowRulesTests(unittest.TestCase):
                 permissions(text),
                 check.workflow,
             )
+
+    def test_the_permissions_reader_reads_only_whole_lines(self) -> None:
+        # The deep review of #6193: `permissions:#note` read as the key, and a
+        # comment after `jobs:` or a job header hid the job, so its block was
+        # read under the job above it, or as the workflow's.
+        with self.assertRaisesRegex(AssertionError, "not a whole permissions: header"):
+            permissions("permissions:#note\n")
+        text = (WORKFLOWS / "pgso-stale-macos-arm64.yml").read_text(encoding="utf-8")
+        self.assertIn("\njobs:\n", text)
+        self.assertIn("\n  report:\n", text)
+        commented = text.replace("\njobs:\n", "\njobs: # every job\n", 1).replace("\n  report:\n", "\n  report: # opens the issue\n", 1)
+        self.assertEqual(permissions(text), permissions(commented))
+        self.assertEqual({"contents": "read", "issues": "write"}, permissions(commented)["report"])
+        self.assertEqual({"": {"": "write-all"}}, permissions("permissions: write-all\t# wide\njobs:\n  a:\n    runs-on: x\n"))
+        for bad in ("permissions:\n  contents:read\n", "permissions:\n  contents: read#x more\n", "permissions:\n   contents: read\n"):
+            with self.subTest(bad=bad), self.assertRaises(AssertionError):
+                permissions(bad + "jobs:\n  a:\n    runs-on: x\n")
+
+    def test_the_trigger_reader_reads_only_whole_header_lines(self) -> None:
+        # A `#` glued to a trigger header is no trigger, as YAML reads it.
+        with self.assertRaisesRegex(AssertionError, "no trigger header"):
+            triggers("on:\n  pull_request:#note\n  schedule:\njobs:\n")
+        self.assertEqual({"schedule": [], "workflow_dispatch": []}, triggers("on: # rare\n  schedule: # nightly\n    - cron: '0 1 * * *'\n  workflow_dispatch:\njobs:\n"))
 
     def test_the_rule_readers_see_a_planted_fault(self) -> None:
         text = (WORKFLOWS / "pgso-stale-macos-arm64.yml").read_text(encoding="utf-8")
