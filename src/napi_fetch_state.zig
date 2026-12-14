@@ -139,9 +139,11 @@ pub fn decide(phase: Phase, event: Event) Decision {
                 .phase = .{ .terminal = .{ .handle = handle, .kind = .aborted, .started = phase == .streaming } },
                 .action = .applied,
             },
-            .terminal => |terminal| if (terminal.kind == .success)
+            // A response that ended still has bytes the core has not read, in
+            // success or in failure; a cancel drops them.
+            .terminal => |terminal| if (terminal.kind != .aborted)
                 .{
-                    .phase = .{ .terminal = .{ .handle = terminal.handle, .kind = .aborted, .started = true } },
+                    .phase = .{ .terminal = .{ .handle = terminal.handle, .kind = .aborted, .started = terminal.started } },
                     .action = .applied,
                 }
             else
@@ -573,9 +575,9 @@ test "N-API fetch consumption replays failure and old new handle transitions" {
 
 test "N-API fetch read gives every pushed byte before the response's end or failure" {
     const handle: Handle = 5;
-    const success: Phase = .{ .terminal = .{ .handle = handle, .kind = .success } };
-    const failure: Phase = .{ .terminal = .{ .handle = handle, .kind = .failure } };
-    const aborted: Phase = .{ .terminal = .{ .handle = handle, .kind = .aborted } };
+    const success = decide(.{ .streaming = handle }, .{ .finish = handle }).phase;
+    const failure = decide(.{ .streaming = handle }, .{ .fail = handle }).phase;
+    const aborted = decide(.{ .streaming = handle }, .cancel).phase;
     try std.testing.expectEqual(ReadStep.bytes, readStep(.{ .streaming = handle }, handle, 4));
     try std.testing.expectEqual(ReadStep.wait, readStep(.{ .streaming = handle }, handle, 0));
     try std.testing.expectEqual(ReadStep.bytes, readStep(success, handle, 4));
@@ -597,6 +599,32 @@ test "N-API fetch read gives every pushed byte before the response's end or fail
     }) |phase| {
         try std.testing.expectEqual(ReadStep.stale, readStep(phase, handle, 4));
     }
+}
+
+test "N-API fetch cancel after a failure drops what the core has not read" {
+    const handle: Handle = 9;
+    // The host gave the status, pushed a frame, and its read failed; then a
+    // cancel came before the core read the status or the frame.
+    const failed_streaming = decide(.{ .streaming = handle }, .{ .fail = handle }).phase;
+    const cancelled = decide(failed_streaming, .cancel);
+    try expectDecision(.{
+        .phase = .{ .terminal = .{ .handle = handle, .kind = .aborted, .started = true } },
+        .action = .applied,
+    }, cancelled);
+    try std.testing.expectEqual(StatusStep.stale, statusStep(cancelled.phase, handle));
+    try std.testing.expectEqual(ReadStep.stale, readStep(cancelled.phase, handle, 4));
+    try std.testing.expectEqual(ReadStep.stale, readStep(cancelled.phase, handle, 0));
+    try expectDecision(.{ .phase = cancelled.phase, .action = .no_request }, decide(cancelled.phase, .cancel));
+
+    // The request failed before any status, then a cancel came.
+    const failed_waiting = decide(.{ .awaiting_response = handle }, .{ .fail = handle }).phase;
+    const cancelled_waiting = decide(failed_waiting, .cancel);
+    try expectDecision(.{
+        .phase = .{ .terminal = .{ .handle = handle, .kind = .aborted } },
+        .action = .applied,
+    }, cancelled_waiting);
+    try std.testing.expectEqual(StatusStep.stale, statusStep(cancelled_waiting.phase, handle));
+    try std.testing.expectEqual(ReadStep.stale, readStep(cancelled_waiting.phase, handle, 0));
 }
 
 test "N-API fetch status stays readable when the response fails after it" {
