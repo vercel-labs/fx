@@ -2740,9 +2740,9 @@ pub const Persistence = struct {
     /// record in the previous session's log, from an unsaved session or a
     /// failed write, which the switch drops for good, for the same notice.
     switch_unsaved_queued_prompts: usize = 0,
-    /// The steering the last switch took from the worker once it was idle, which the session it left still
-    /// owes (`WorkerRuntime.takeStrandedSteering`): named in the session it opens when the left session's log
-    /// does not keep it, or given back when the switch failed and the person stays in that session.
+    /// The steering the last switch took from the idle worker as it left the session that still owes it
+    /// (`WorkerRuntime.takeStrandedSteering`): named, whether the switch then opened a session or failed, when
+    /// the left session's log does not keep it.
     switch_stranded_steering: worker_runtime.StrandedSteering = .{},
     /// The session log's input ids of the prompts `switch_kept_queued_prompts`
     /// counts, from the allocator `deinit` takes, so a switch that fails after
@@ -2764,6 +2764,9 @@ pub const Persistence = struct {
     /// queued and not started, for the same notice. A subagent's session does
     /// not come back, so they are lost.
     switch_dropped_queued_prompts: usize = 0,
+    /// How many prompts a model request of the last switch's stopped
+    /// subagents carried with no response byte back, for the same notice.
+    switch_dropped_unconfirmed_prompts: usize = 0,
     /// Deferred save-failure notice preserved across `beginLiveSessionCancellation`
     /// and `clearTranscript` until the switched session is ready on screen.
     switch_deferred_save_failure: ?anyerror = null,
@@ -2815,7 +2818,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 58) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 59) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -2856,6 +2859,7 @@ pub const Persistence = struct {
         storage.switch_left_session = false;
         storage.switch_dropped_unstarted_prompts = 0;
         storage.switch_dropped_queued_prompts = 0;
+        storage.switch_dropped_unconfirmed_prompts = 0;
         storage.switch_deferred_save_failure = null;
         storage.written_save_failure = null;
         storage.title_generation = .{};

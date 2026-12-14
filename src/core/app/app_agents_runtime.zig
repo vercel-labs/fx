@@ -2703,16 +2703,16 @@ pub fn Runtime(comptime App: type) type {
 
         /// Whether the run on screen has work going besides the screen
         /// agent's own turn: the instance at the top of its tree runs, waits,
-        /// or has events the loop has not applied, when another agent of the
-        /// run is on screen; a subagent anywhere in that tree works or holds
-        /// an unapplied result; or a host in the tree stays busy until its
-        /// report is posted or handed over. The terminal's program status
-        /// and the turn-end sound wait for all of it, whichever agent of the
-        /// run is on screen. Main loop only.
+        /// has events the loop has not applied, or still paces its reply out,
+        /// when another agent of the run is on screen; a subagent anywhere in
+        /// that tree works or holds an unapplied result; or a host in the
+        /// tree stays busy until its report is posted or handed over. The
+        /// terminal's program status and the turn-end sound wait for all of
+        /// it, whichever agent of the run is on screen. Main loop only.
         pub fn runWorkBesidesScreen(app: *App) bool {
             const screen = agents.screenAgentOf(app);
             const root = screenRunRoot(app);
-            if (root != screen and (turnInFlight(root) or root.worker.hasPendingEvents())) return true;
+            if (root != screen and (turnInFlight(root) or root.worker.hasPendingEvents() or hiddenPacerOf(app, root).hasPending())) return true;
             if (hostBusy(app, app_session_runtime.Runtime(App).ownSubagentHost(root))) return true;
             for (app.child_agents.items) |child| {
                 // The cheap checks go first: the tree walk runs only for busy ones.
@@ -2837,6 +2837,16 @@ pub fn Runtime(comptime App: type) type {
         pub fn runWorkGoing(app: *App) bool {
             const screen = agents.screenAgentOf(app);
             return turnInFlight(screen) or screen.worker.hasPendingEvents() or runWorkBesidesScreen(app);
+        }
+
+        /// Whether the terminal's program status reports how `agent`'s turns
+        /// end: it is on screen, or it is the instance at the top of the run
+        /// of the subagent on screen. It reads `agent_on_screen`, so a visit
+        /// to a hidden agent changes nothing.
+        pub fn reportsRunResult(app: *App, agent: *const AppAgent) bool {
+            const child = app.agent_on_screen orelse return agent == &app.main_agent;
+            if (agent == &child.agent) return true;
+            return child.agent.role == .subagent and rootInstance(app, child) == agent;
         }
 
         /// The activity row for an agent on screen whose turn ended while its
@@ -3804,6 +3814,15 @@ pub fn Runtime(comptime App: type) type {
         /// child is on screen, its own slot's otherwise.
         fn pacerOf(app: *App, child: *ChildAgent) *AssistantPacer {
             return if (app.agent_on_screen == child) &app.pacer else &child.screen.pacer;
+        }
+
+        /// The pacer that holds the text of `agent`, which is not the screen
+        /// agent: its own slot's, or, while it is on screen and a visit puts
+        /// another agent's slot on the screen, that slot's (`visitScreen`).
+        fn hiddenPacerOf(app: *App, agent: *AppAgent) *AssistantPacer {
+            const on_screen: *AppAgent = if (app.agent_on_screen) |child| &child.agent else &app.main_agent;
+            const holder = if (agent == on_screen) agents.screenAgentOf(app) else agent;
+            return &screenOf(app, hostedOf(app, holder)).pacer;
         }
 
         /// The app's subagents in the order they started, for `/trace` and a
@@ -4887,16 +4906,20 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
-        /// Drops the prompts `agent` waited to send, which its worker never had, and counts the ones the person
-        /// typed that its worker had queued and not started, which leave with it, whether its session log kept
-        /// them or not. Call once its worker was told to stop: a stopped worker
-        /// starts no queued prompt, so none it counts starts after. The close or the switch that drops it says so
-        /// once, for every agent it drops (R3.8). At exit, `discardChildSubmissions` counts the first kind for the
-        /// exit line instead.
+        /// Drops the prompts `agent` waited to send, which its worker never had, and counts what the person typed
+        /// that its worker still held, which leaves with it: the prompts it had queued and not started and the
+        /// steering a cancelled turn took that no request carried, whether its session log kept them or not, and
+        /// the steering a request carried with no response byte back, as the exit counts it
+        /// (`closeQueuesForExit`). Call once its worker was told to stop. The count closes its queue in the same
+        /// step (`WorkerRuntime.closeQueueForExit`), so no prompt or steer it counts is sent after. The close or the
+        /// switch that drops it says so once, for every agent it drops (R3.8). At exit,
+        /// `discardChildSubmissions` counts the first kind for the exit line instead.
         fn dropPrompts(app: *App, agent: *AppAgent) DroppedPrompts {
-            return .{
-                .unsent = input_submit_runtime.SubmitRuntime(App).discardSubmissions(app, agent, "agent_closed"),
-                .queued = agent.worker.countPendingUserPrompts().total(),
+            const unsent = input_submit_runtime.SubmitRuntime(App).discardSubmissions(app, agent, "agent_closed");
+            const held = agent.worker.closeQueueForExit();
+            return switch (agent.role) {
+                .subagent => .{ .unsent = unsent, .queued = held.total(), .subagent_unconfirmed = held.unconfirmed.total() },
+                .instance => .{ .unsent = unsent, .queued = held.total(), .unconfirmed = held.unconfirmed.unrecorded },
             };
         }
 

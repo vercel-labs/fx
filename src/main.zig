@@ -1406,6 +1406,10 @@ const App = struct {
         return AgentsAppRuntime.runWorkGoing(self);
     }
 
+    pub fn reportsRunResult(self: *App, agent: *const agents.Agent) bool {
+        return AgentsAppRuntime.reportsRunResult(self, agent);
+    }
+
     pub fn approvalWaitsOnPerson(self: *App, agent: *const agents.Agent) bool {
         return AgentsAppRuntime.approvalWaitsOnPerson(self, agent);
     }
@@ -8728,6 +8732,187 @@ test "the screen's subagents count as working until their host is quiet" {
     try std.testing.expect(!app.runWorkBesidesScreen());
 }
 
+/// A subagent host with no child working and no message waiting. Only the
+/// fields `quiet` reads are set.
+fn quietTestHost() subagent_tool_host.Runtime {
+    var idle: subagent_tool_host.Runtime = undefined;
+    idle.admission_mutex = .init;
+    idle.pending = .empty;
+    idle.busy = .empty;
+    return idle;
+}
+
+fn showForTest(app: *App, child: ?*app_agents_runtime.ChildAgent) void {
+    app.agent_on_screen = child;
+    app.screen_owner = if (child) |value| &value.agent else null;
+}
+
+test "the run of a subagent on screen works while the hidden instance at its top runs, applies, or paces a turn" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    var main_host = quietTestHost();
+    var alpha_host = quietTestHost();
+    app.main_agent.session_persistence.subagent_host = &main_host;
+    defer app.main_agent.session_persistence.subagent_host = null;
+    // Alpha is main's subagent, and gamma is alpha's.
+    const alpha = try addTestChildAgent(&app, "alpha");
+    const gamma = try addTestChildAgent(&app, "gamma");
+    alpha.parent_host = &main_host;
+    alpha.agent.session_persistence.subagent_host = &alpha_host;
+    gamma.parent_host = &alpha_host;
+    defer {
+        alpha.parent_host = null;
+        alpha.agent.session_persistence.subagent_host = null;
+        gamma.parent_host = null;
+    }
+    defer showForTest(&app, null);
+
+    for ([_]*app_agents_runtime.ChildAgent{ alpha, gamma }) |shown| {
+        errdefer std.debug.print("on screen: {s}\n", .{shown.id});
+        showForTest(&app, shown);
+        try std.testing.expect(!app.runWorkBesidesScreen());
+
+        app.main_agent.worker.worker_processing = true;
+        try std.testing.expect(app.runWorkBesidesScreen());
+        app.main_agent.worker.worker_processing = false;
+
+        // Main's turn has ended, but the loop has not applied its events.
+        try app.main_agent.worker.pushEvent(alloc, .{ .assistant_presentation = .{ .text = @constCast("queued") } });
+        try std.testing.expect(app.runWorkBesidesScreen());
+        var events = app.main_agent.worker.takeEvents();
+        for (events.items) |event| worker_runtime.freeWorkerEvent(alloc, event);
+        events.deinit(alloc);
+
+        // Main's slot still paces its reply out, so its turn has not ended.
+        try app.main_screen.pacer.enqueue(alloc, "Main's reply");
+        try std.testing.expect(app.runWorkBesidesScreen());
+        try std.testing.expect(app.runWorkGoing());
+        app.main_screen.pacer.clear(alloc);
+        try std.testing.expect(!app.runWorkBesidesScreen());
+        try std.testing.expect(!app.runWorkGoing());
+    }
+}
+
+test "the run of a subagent on screen works while its launched instance paces a reply, also while a visit borrows the screen" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    var second_host = quietTestHost();
+    const second = try addTestInstanceAgent(&app, "second");
+    const beta = try addTestChildAgent(&app, "beta");
+    second.agent.session_persistence.subagent_host = &second_host;
+    beta.parent_host = &second_host;
+    defer {
+        second.agent.session_persistence.subagent_host = null;
+        beta.parent_host = null;
+    }
+    defer showForTest(&app, null);
+
+    // Beta on screen: the second instance's reply is in its own slot.
+    showForTest(&app, beta);
+    try std.testing.expect(!app.runWorkBesidesScreen());
+    try second.screen.pacer.enqueue(alloc, "Second's reply");
+    try std.testing.expect(app.runWorkBesidesScreen());
+    second.screen.pacer.clear(alloc);
+    try std.testing.expect(!app.runWorkBesidesScreen());
+
+    // The second instance on screen, and a visit puts beta's slot on the
+    // screen: the instance's pacer waits in beta's slot meanwhile.
+    showForTest(&app, second);
+    try app.pacer.enqueue(alloc, "Second's reply");
+    std.mem.swap(@TypeOf(app.pacer), &app.pacer, &beta.screen.pacer);
+    app.screen_owner = &beta.agent;
+    try std.testing.expect(app.runWorkBesidesScreen());
+    beta.screen.pacer.clear(alloc);
+    try std.testing.expect(!app.runWorkBesidesScreen());
+    std.mem.swap(@TypeOf(app.pacer), &app.pacer, &beta.screen.pacer);
+}
+
+test "the turn-end sound waits for events the agent on screen has not applied" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    try std.testing.expect(!app.runWorkGoing());
+    try app.main_agent.worker.pushEvent(alloc, .{ .assistant_presentation = .{ .text = @constCast("queued") } });
+    try std.testing.expect(app.runWorkGoing());
+    try std.testing.expect(!app.runWorkBesidesScreen());
+    var events = app.main_agent.worker.takeEvents();
+    for (events.items) |event| worker_runtime.freeWorkerEvent(alloc, event);
+    events.deinit(alloc);
+    try std.testing.expect(!app.runWorkGoing());
+}
+
+test "the terminal reports the result of the turns of the agent on screen and of the instance at the top of its run" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    var main_host: subagent_tool_host.Runtime = undefined;
+    var alpha_host: subagent_tool_host.Runtime = undefined;
+    var second_host: subagent_tool_host.Runtime = undefined;
+    app.main_agent.session_persistence.subagent_host = &main_host;
+    defer app.main_agent.session_persistence.subagent_host = null;
+    const alpha = try addTestChildAgent(&app, "alpha");
+    const beta = try addTestChildAgent(&app, "beta");
+    const gamma = try addTestChildAgent(&app, "gamma");
+    const second = try addTestInstanceAgent(&app, "second");
+    const delta = try addTestChildAgent(&app, "delta");
+    // Alpha and beta are main's, gamma is alpha's, and delta is the second
+    // instance's.
+    alpha.parent_host = &main_host;
+    beta.parent_host = &main_host;
+    alpha.agent.session_persistence.subagent_host = &alpha_host;
+    gamma.parent_host = &alpha_host;
+    second.agent.session_persistence.subagent_host = &second_host;
+    delta.parent_host = &second_host;
+    defer {
+        for ([_]*app_agents_runtime.ChildAgent{ alpha, beta, gamma, delta }) |child| child.parent_host = null;
+        alpha.agent.session_persistence.subagent_host = null;
+        second.agent.session_persistence.subagent_host = null;
+    }
+    defer showForTest(&app, null);
+    const first = &app.main_agent;
+
+    try std.testing.expect(app.reportsRunResult(first));
+    try std.testing.expect(!app.reportsRunResult(&alpha.agent));
+    try std.testing.expect(!app.reportsRunResult(&second.agent));
+
+    showForTest(&app, alpha);
+    try std.testing.expect(app.reportsRunResult(&alpha.agent));
+    try std.testing.expect(app.reportsRunResult(first));
+    try std.testing.expect(!app.reportsRunResult(&beta.agent));
+    try std.testing.expect(!app.reportsRunResult(&second.agent));
+
+    // Deeper down, the subagent between them is not the run's top.
+    showForTest(&app, gamma);
+    try std.testing.expect(app.reportsRunResult(&gamma.agent));
+    try std.testing.expect(app.reportsRunResult(first));
+    try std.testing.expect(!app.reportsRunResult(&alpha.agent));
+
+    showForTest(&app, second);
+    try std.testing.expect(app.reportsRunResult(&second.agent));
+    try std.testing.expect(!app.reportsRunResult(first));
+
+    // A visit to main does not make main's turns the run on screen.
+    showForTest(&app, delta);
+    app.screen_owner = first;
+    try std.testing.expect(app.reportsRunResult(&second.agent));
+    try std.testing.expect(app.reportsRunResult(&delta.agent));
+    try std.testing.expect(!app.reportsRunResult(first));
+}
+
 test "a closed window closes as a hang-up for a turn on any agent, not for an ended turn the main loop has not applied" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
@@ -9133,6 +9318,84 @@ fn queueTestPrompt(agent: *agents.Agent, text: []const u8) !void {
     };
     errdefer worker_runtime.freeQueuedPrompt(alloc, prompt);
     try agent.worker.enqueuePrompt(alloc, prompt);
+}
+
+/// Leaves in `agent`'s worker what a cancelled turn strands of the person's steering, with no session log record:
+/// a steer whose model request got no response byte, and one that no request carried.
+fn strandTestSteering(agent: *agents.Agent) !void {
+    const alloc = std.heap.c_allocator;
+    var output = std.heap.ArenaAllocator.init(alloc);
+    defer output.deinit();
+    const worker = &agent.worker;
+    const turn_id: u64 = 41;
+    try std.testing.expect(worker.beginDirectProcessing(turn_id));
+    for (0..2) |index| {
+        const steer: worker_runtime.QueuedPrompt = .{
+            .turn_id = turn_id,
+            .author = .user,
+            .prompt = try alloc.dupe(u8, "steer"),
+            .images = &.{},
+            .model = try alloc.dupe(u8, "test-model"),
+            .api_key = try alloc.dupe(u8, "test-key"),
+            .permission_mode = .ask,
+            .history = try alloc.alloc(types.HistoryTurn, 0),
+            .grants = try alloc.alloc(types.PermissionGrant, 0),
+        };
+        try std.testing.expect(try worker.admitActiveSteering(alloc, steer));
+        _ = try worker.takeSteeringBoundaryInto(alloc, output.allocator(), turn_id, .model);
+        // Only the first steer's request leaves; the cancel ends the turn before the next one.
+        if (index == 0) try std.testing.expect(worker.deliverModelRequest(turn_id));
+    }
+    worker.finishProcessing();
+}
+
+test "a switch counts the steering its stopped subagent's cancelled turn stranded" {
+    var fixture: NullSinkApp = undefined;
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    const app = &fixture.app;
+    const child = try addTestChildAgent(app, "child-1");
+    try strandTestSteering(&child.agent);
+
+    const stopped = try App.AgentsAppRuntime.stopSubagentsForSwitch(app, &app.main_agent);
+
+    try std.testing.expectEqual(@as(usize, 1), stopped.dropped.queued);
+    try std.testing.expectEqual(@as(usize, 1), stopped.dropped.subagent_unconfirmed);
+    try std.testing.expectEqual(@as(usize, 0), stopped.dropped.unconfirmed);
+}
+
+test "closing an instance names the steering its cancelled turn stranded" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const second = try addTestInstanceAgent(&app, "second");
+    try strandTestSteering(&second.agent);
+
+    try App.AgentsAppRuntime.closeInstance(&app, second);
+
+    const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
+    defer alloc.free(transcript);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "1 prompt may not have reached the model. It was not saved, so it cannot come back. 1 queued prompt was not sent."));
+}
+
+test "closing the first instance names the steering its own and its subagent's cancelled turns stranded" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    _ = try addTestInstanceAgent(&app, "second");
+    const child = try addTestChildAgent(&app, "child-1");
+    try strandTestSteering(&app.main_agent);
+    try strandTestSteering(&child.agent);
+
+    try App.AgentsAppRuntime.closeFirstInstance(&app);
+
+    const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
+    defer alloc.free(transcript);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "1 prompt may not have reached the model. It was not saved, so it cannot come back. 2 queued prompts were not sent. 1 subagent prompt may not have reached the model."));
 }
 
 test "a clipboard read finds the agent that asked: on screen, hidden with its own draft and transcript, or gone" {
