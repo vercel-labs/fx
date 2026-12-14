@@ -2679,7 +2679,11 @@ fn parseSettingsValueForLayer(
     if (layer == .profile) {
         if (root.object.get("providers")) |value| settings.providers = try configured_provider.Registry.parse(alloc, value);
         if (root.object.get("shortcuts")) |value| try parseShortcutsSetting(alloc, &settings, value);
-        if (root.object.get(fast_talker.key)) |value| settings.fast_talker = try fast_talker.parse(alloc, value);
+        // libfx has no profile and never turns on live steering
+        // (`experiments.on`), so it leaves the Fast Talker settings out.
+        if (!build_options.libfx) {
+            if (root.object.get(fast_talker.key)) |value| settings.fast_talker = try fast_talker.parse(alloc, value);
+        }
     }
     if (layer != .project) try parseProfileOnlyFields(
         &settings,
