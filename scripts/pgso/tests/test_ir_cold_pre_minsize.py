@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from unittest import mock
 
+from scripts import zig_text
 from scripts.pgso import pipeline
 from scripts.pgso.model import PgsoError, sha256_file
 from scripts.pgso.pipeline import (
@@ -33,7 +34,7 @@ def _zig_function_exists(symbol: str) -> bool:
     for end in range(len(parts) - 1, 0, -1):
         path = src.joinpath(*parts[:end]).with_suffix(".zig")
         if path.is_file():
-            text = path.read_text(encoding="utf-8")
+            text = zig_text.read(path)
             *containers, fn = parts[end:]
             for name in containers:
                 start = re.search(rf"^( *)(?:pub )?const {re.escape(name)} = struct \{{$", text, re.M)
