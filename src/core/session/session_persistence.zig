@@ -4819,7 +4819,10 @@ test "closing an agent while its draft's write runs hands the write off with no 
     try std.testing.expect(!home.draftExists());
 }
 
-test "a handed-off draft write keeps the folder's lock until it landed, so another window cannot take the folder meanwhile" {
+/// Test-only: a draft write is held when the saver ends by `mode`; another
+/// window cannot take the folder until the write landed and its task was
+/// freed.
+fn expectHandedOffWriteKeepsLock(mode: draft_saver.DraftSaver.EndMode) !void {
     var home = try DraftTestHome.init();
     defer home.deinit();
     var persistence: Persistence = .{};
@@ -4835,6 +4838,8 @@ test "a handed-off draft write keeps the folder's lock until it landed, so anoth
     defer draft_saver.letHeldTaskGoForTest();
     try startDraftWrite(&persistence.draft, 2, "two", 2_000);
     draft_saver.waitHeldTaskForTest();
+    persistence.endDraft(mode);
+    try std.testing.expectEqual(@as(usize, 1), handedOffTasksForTest());
     persistence.deinit(std.testing.allocator);
 
     // Another window that starts a new session in this workspace.
@@ -4854,6 +4859,14 @@ test "a handed-off draft write keeps the folder's lock until it landed, so anoth
     try third.rebind(1, home.place(), 1024, 4_000);
     settleDraft(&third);
     try std.testing.expect(third.ready);
+}
+
+test "a draft write that a close hands off keeps the folder's lock until it landed, so another window cannot take the folder meanwhile" {
+    try expectHandedOffWriteKeepsLock(.remove);
+}
+
+test "a draft write that the exit's end hands off keeps the folder's lock until it landed" {
+    try expectHandedOffWriteKeepsLock(.keep);
 }
 
 test "an agent's close removes the draft its box no longer shows, but the exit's end and a kept draft the box has not taken keep it" {
