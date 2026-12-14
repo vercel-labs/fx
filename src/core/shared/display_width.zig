@@ -706,6 +706,35 @@ pub noinline fn ansiSequenceEnd(text: []const u8, index: usize) usize {
     return if (kind < 0x80) @min(index + 2, text.len) else index + 1;
 }
 
+/// Whether the escape at `bytes[start..end]`, where `end` is
+/// `ansiSequenceEnd(bytes, start)`, is whole: a later byte cannot make it
+/// longer. One that ends with `bytes` before its final byte or terminator,
+/// such as a lone ESC, `ESC [ 3`, or an OSC with no BEL or ST, is not, so a
+/// reader that gets text in chunks holds it for the next chunk.
+pub fn ansiSequenceComplete(bytes: []const u8, start: usize, end: usize) bool {
+    if (end <= start + 1) return false;
+    if (start + 1 >= bytes.len) return false;
+    const kind = bytes[start + 1];
+    if (kind == '[') {
+        if (end <= start + 2) return false;
+        const last = bytes[end - 1];
+        return last >= '@' and last <= '~';
+    }
+    if (kind == ']') {
+        if (end <= start + 2) return false;
+        const last = bytes[end - 1];
+        if (last == 0x07) return true;
+        if (end >= start + 4 and bytes[end - 2] == 0x1b and last == '\\') return true;
+        return false;
+    }
+    // ESC ( B is whole at its final byte. One that a byte cut short,
+    // with more bytes after it, cannot grow.
+    if (isEscapeIntermediate(kind)) {
+        return end < bytes.len or isEscapeFinal(bytes[end - 1]);
+    }
+    return end == start + 2;
+}
+
 /// An escape sequence is ESC, then any intermediate bytes, then one final
 /// byte (ECMA-35), as in ESC ( B.
 pub fn isEscapeIntermediate(byte: u8) bool {

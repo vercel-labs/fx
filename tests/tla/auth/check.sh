@@ -34,8 +34,19 @@
 #   today-plain-skew        an MCP request added the saved skew to the clock
 #                           with a checked +, which aborted fx on a skew
 #                           near i64's maximum                                NoAbort
-#   mutation-keep-login     a refresh that fails keeps the saved login        BadReplySignsOut
+#   today-grok-clears       a Grok refresh that failed for any reason, a 503
+#                           from user info after a rotation too, deleted the
+#                           saved login                                       ClearOnlyWithCause
+#   today-lifetime-after-take  a Grok refresh took the rotated token before
+#                           it checked the lifetime, and its parser refused a
+#                           lifetime of zero or less, so the kept login held
+#                           the refresh token xAI had spent              RotatedTokenKept
+#   today-failed-save-spent a Grok refresh whose replacement's save failed kept
+#                           the spent refresh token, not the rotated one RotatedTokenKept
+#   mutation-keep-login     a Codex refresh that fails keeps the saved login  BadReplySignsOut
 #   mutation-old-token      a refresh that rotated the token saves the old one RotatedTokenSaved
+#   mutation-drop-rotated   a kept Grok login leaves out the rotated refresh
+#                           token, which xAI then refuses                     RotatedTokenKept
 #   mutation-wrap-skew      the sum wraps instead of stopping at the limit, so
 #                           the largest skew reads a live login as not due    SendReadsExpiry
 #
@@ -62,6 +73,23 @@
 #   witness-retaken   the model reaches a retry that takes the hold of
 #                   an fx that died                                  NoRetake
 #
+#
+# Model-check several agents in several fx processes, each agent sending with
+# the credential of its own route (LoginRoutes.tla, not landed: fx has no
+# per-route vault yet). LoginRoutes-current.cfg is fx today, where a process
+# holds one credential for every agent, and ExactBinding must catch it.
+# Designs A (one vault per process, one refresh owner per credential) and B
+# (each agent refreshes its own copy) must pass, also with every agent on one
+# shared login; LoginRoutes-design-b-reads.cfg shows that B repeats store
+# reads (NoRedundantRead). Each mutant plants one defect in design A, and the
+# rule it names must catch it:
+#
+#   decide-outside-lock     reads the saved login before the lock     SignOutSticks
+#   signout-keeps-memory    keeps the process's copy after a sign-out SignOutSticks
+#   clear-on-offline        deletes the login when the issuer is down ClearOnlyWithCause
+#
+# The two simulate configs run random behaviors of design A, up to 40 steps
+# each, with and without environment events. No driver walks it yet.
 #
 #
 # Model-check fx processes that change one shared profile file of the
@@ -102,8 +130,12 @@ SubscriptionRefresh refresh -
 SubscriptionRefresh refresh-today-late-clear NoDoubleFree
 SubscriptionRefresh refresh-today-checked-deadline NoAbort
 SubscriptionRefresh refresh-today-plain-skew NoAbort
+SubscriptionRefresh refresh-today-grok-clears ClearOnlyWithCause
+SubscriptionRefresh refresh-today-lifetime-after-take RotatedTokenKept
+SubscriptionRefresh refresh-today-failed-save-spent RotatedTokenKept
 SubscriptionRefresh refresh-mutation-keep-login BadReplySignsOut
 SubscriptionRefresh refresh-mutation-old-token RotatedTokenSaved
+SubscriptionRefresh refresh-mutation-drop-rotated RotatedTokenKept
 SubscriptionRefresh refresh-mutation-wrap-skew SendReadsExpiry
 KeptDropped KeptDropped -
 KeptDropped KeptDropped.stress -
@@ -112,6 +144,17 @@ KeptDropped KeptDropped-subtract NeverLost
 KeptDropped KeptDropped-mutant-clear-all NeverLost
 KeptDropped KeptDropped-mutant-any-hold NeverLost
 KeptDropped KeptDropped-witness-retaken NoRetake
+LoginRoutes LoginRoutes-current ExactBinding
+LoginRoutes LoginRoutes-design-a -
+LoginRoutes LoginRoutes-design-b -
+LoginRoutes LoginRoutes-design-a-shared-login -
+LoginRoutes LoginRoutes-design-b-shared-login -
+LoginRoutes LoginRoutes-design-b-reads NoRedundantRead
+LoginRoutes LoginRoutes-mutant-decide-outside-lock SignOutSticks
+LoginRoutes LoginRoutes-mutant-signout-keeps-memory SignOutSticks
+LoginRoutes LoginRoutes-mutant-clear-on-offline ClearOnlyWithCause
+LoginRoutes LoginRoutes-simulate-ideal simulate -simulate num=20000 -depth 40 -seed 1
+LoginRoutes LoginRoutes-simulate-nonideal simulate -simulate num=20000 -depth 40 -seed 1
 StoreUpdate StoreUpdate -
 StoreUpdate StoreUpdate-mutant-unlocked NoLostAnswer
 StoreUpdate StoreUpdate-mutant-overwrite-unread KeptAtStart

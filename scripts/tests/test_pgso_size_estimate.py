@@ -467,7 +467,12 @@ class WorkflowTests(unittest.TestCase):
         self.step = estimate_step(self.workflow)
 
     def test_the_estimate_runs_on_pull_requests_and_never_fails_the_job(self) -> None:
-        self.assertTrue(has_line(self.step, "if: matrix.os == 'linux' && github.event_name == 'pull_request'"))
+        self.assertTrue(
+            has_line(
+                self.step,
+                "if: ${{ !cancelled() && matrix.os == 'linux' && github.event_name == 'pull_request' }}",
+            )
+        )
         self.assertTrue(has_line(self.step, "continue-on-error: true"))
         self.assertTrue(has_line(self.step, "GH_TOKEN: ${{ github.token }}"))
         self.assertIn('--release-safe-binary "$RUNNER_TEMP/fx-binary-size-evidence/head-fx"', self.step)
@@ -535,8 +540,23 @@ class WorkflowTests(unittest.TestCase):
             step_index(self.workflow, "      - name: Estimate the PGSO size\n"),
         )
         action = (REPO_ROOT / ".github" / "actions" / "binary-size-report" / "action.yml").read_text(encoding="utf-8")
-        self.assertIn("--warning-bytes 52429", action)
+        self.assertIn("--warning-bytes 16384", action)
         self.assertEqual(estimator.__name__ in action, False)
+
+    def test_output_json_writes_ratio_and_estimate(self) -> None:
+        gh, _ = fake_gh(nightly_answers())
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-est-json-") as tmp:
+            root = pathlib.Path(tmp)
+            binary = root / "fx"
+            binary.write_bytes(b"\0" * 16_000_000)
+            out_json = root / "estimate.json"
+            lines, _ = estimator.estimate_report(REPO, "aarch64-linux", binary, gh, output_json=out_json)
+            self.assertTrue(any("Linux arm64" in line for line in lines))
+            payload = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual("aarch64-linux", payload["measured_target"])
+            self.assertEqual(NIGHT_SHA, payload["nightly_sha"])
+            self.assertIn("aarch64-linux", payload["targets"])
+            self.assertGreater(payload["targets"]["aarch64-linux"]["ratio"], 0.4)
 
     def test_binary_size_runs_this_test(self) -> None:
         self.assertIn("scripts.tests.test_pgso_size_estimate", self.workflow)

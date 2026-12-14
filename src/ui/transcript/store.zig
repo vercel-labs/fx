@@ -30,6 +30,7 @@ const render_engine = @import("../render_engine.zig");
 const question_resolution = render_engine.question_resolution;
 const source_preparation = @import("source_preparation.zig");
 const derived = @import("derived/derived.zig");
+const replaceable_line = @import("replaceable_line.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const user_message_card = @import("../assistant/user_message_card.zig");
 const input_visual_layout = @import("../input/visual_layout.zig");
@@ -309,6 +310,8 @@ fn compactEntriesToRetainedSet(
     alloc: Allocator,
     retained_entry_ids: *const EntryIdSet,
 ) void {
+    const count = self.notebook.entries.items.len;
+    if (count > 0 and !retained_entry_ids.contains(self.notebook.entries.items[count - 1].id())) replaceable_line.end(&self.notebook);
     var write_index: usize = 0;
     for (self.notebook.entries.items, 0..) |entry, read_index| {
         if (!retained_entry_ids.contains(entry.id())) {
@@ -545,27 +548,25 @@ pub fn refreshFoldedCommandSummaryIndices(self: anytype, alloc: Allocator) !void
 
 fn refreshReplaceableStateAfterEntriesRebuild(self: anytype) void {
     if (!self.notebook.replaceable_last_line) return;
-    if (self.notebook.entries.items.len == 0) {
-        self.notebook.replaceable_last_line = false;
-        self.notebook.replaceable_start = 0;
-        return;
-    }
+    if (self.notebook.entries.items.len == 0) return replaceable_line.end(&self.notebook);
 
     const tail = self.notebook.entries.items[self.notebook.entries.items.len - 1];
     switch (tail) {
         .raw_bytes => |e| {
-            if (e.bytes.len <= self.notebook.transcript.items.len) {
+            if (e.lifecycle_pinned) {
+                // A pinned line is never the replace's own line.
+                debug_trace.logf("transcript.replaceable_flip", "retention: tail is pinned, entries={d}", .{self.notebook.entries.items.len});
+                replaceable_line.end(&self.notebook);
+            } else if (e.bytes.len <= self.notebook.transcript.items.len) {
                 self.notebook.replaceable_start = self.notebook.transcript.items.len - e.bytes.len;
             } else {
                 debug_trace.logf("transcript.replaceable_flip", "retention: tail_bytes>transcript, tail={d} transcript={d}", .{ e.bytes.len, self.notebook.transcript.items.len });
-                self.notebook.replaceable_last_line = false;
-                self.notebook.replaceable_start = 0;
+                replaceable_line.end(&self.notebook);
             }
         },
         else => {
             debug_trace.logf("transcript.replaceable_flip", "retention: tail is {s}, entries={d}", .{ @tagName(tail), self.notebook.entries.items.len });
-            self.notebook.replaceable_last_line = false;
-            self.notebook.replaceable_start = 0;
+            replaceable_line.end(&self.notebook);
         },
     }
 }
@@ -796,8 +797,7 @@ pub fn clearTranscript(self: anytype, alloc: Allocator) void {
         if (comptime @hasDecl(@TypeOf(self.*), "resetTranscriptAnchor")) self.resetTranscriptAnchor("clear_transcript_state") else self.invalidateTranscriptAnchor("clear_transcript_state");
     }
     self.notebook.command_output_display = .{};
-    self.notebook.replaceable_last_line = false;
-    self.notebook.replaceable_start = 0;
+    replaceable_line.end(&self.notebook);
     self.resetPaintedTranscriptView(owned_top);
     requestTranscriptPaint(self);
 }
@@ -893,8 +893,7 @@ pub fn resetVisualEpoch(self: anytype, alloc: Allocator, welcome: []const u8) !v
         self.closeFullTranscriptState();
     }
     self.notebook.command_output_display = .{};
-    self.notebook.replaceable_last_line = false;
-    self.notebook.replaceable_start = 0;
+    replaceable_line.end(&self.notebook);
     self.resetPaintedTranscriptView(null);
     self.recomputeCursorFromTranscript();
     if (comptime @hasDecl(@TypeOf(self.*), "invalidateTranscriptAnchor")) {
@@ -941,8 +940,6 @@ pub fn appendPinnedLineAtomic(
     const entry_index = rawEntryIndex(&shadow, entry_id) orelse
         return error.MissingLifecycleTranscriptEntry;
     shadow.notebook.entries.items[entry_index].raw_bytes.lifecycle_pinned = true;
-    shadow.notebook.replaceable_last_line = false;
-    shadow.notebook.replaceable_start = 0;
     try pruneOrphanedCommandState(&shadow, alloc);
     try rebuildTranscriptCacheFromEntries(
         &shadow,
@@ -987,10 +984,11 @@ fn appendSemanticNoticeEntry(
 
     const owned = try types.dupeSemanticNotice(alloc, notice);
     errdefer types.freeSemanticNotice(alloc, owned);
+    try self.notebook.entries.ensureUnusedCapacity(alloc, 1);
     const entry_id = self.notebook.next_entry_id;
     clearAssistantTail(self, alloc);
     derived.noteAppend(&self.notebook, null);
-    try self.notebook.entries.append(alloc, .{ .semantic_notice = .{
+    self.notebook.entries.appendAssumeCapacity(.{ .semantic_notice = .{
         .id = entry_id,
         .created_at_ms = owned.at_ms orelse io_mod.milliTimestamp(),
         .topic = owned.topic,
@@ -1001,6 +999,7 @@ fn appendSemanticNoticeEntry(
         .detail_visibility = owned.detail_visibility,
         .pending_replacement = pending_replacement,
     } });
+    replaceable_line.end(&self.notebook);
     self.notebook.next_entry_id +%= 1;
     return entry_id;
 }
@@ -1226,6 +1225,11 @@ pub fn writeRecordedCommandOutputChunkAtomic(
             &mutation,
         );
     }
+    // An appended entry drops a shown assistant tail, which only a shadow's
+    // failed commit gives back.
+    if (self.assistant_tail.items.len == 0) {
+        return command_output_runtime.applyDecodedCommandOutputInPlace(self, alloc, metrics, styles, lifecycle_id, stream, text, null);
+    }
 
     var shadow = try cloneRecordedMutationState(self, alloc);
     defer shadow.deinit(alloc);
@@ -1264,25 +1268,27 @@ pub fn writeRecordedCommandOutputChunkAtomic(
 // Once the stored replay owns a finished command's tail, its empty rows
 // have no display or block identity. Compact only the mutation shadow so a
 // failed publication leaves the live notebook and its anchors untouched.
+// Each run keeps its first row, which carries the run's `trimmed_rows`, so a
+// Ctrl+O page still weighs the run by the rows it stands for.
 fn compactTrimmedOutput(shadow: anytype, alloc: Allocator, anchor: ?u32) bool {
     const entries = &shadow.notebook.entries;
-    // Page selection counts source positions before filtering hidden rows.
-    // Keep one full page per run so no page can span a previously wider gap.
-    const page_size = @import("../../core/output/full_transcript_page.zig").max_source_entries;
-    var hidden: usize = 0;
+    var run_head: ?usize = null;
     var kept: usize = 0;
     for (entries.items, 0..) |*entry, index| {
         if (entry.* == .raw_bytes and entry.raw_bytes.class == .command_output and
             entry.raw_bytes.tail_trimmed and entry.raw_bytes.bytes.len == 0 and
             !entry.raw_bytes.lifecycle_pinned and entry.raw_bytes.id != anchor)
         {
-            hidden += 1;
-            if (hidden > page_size) {
+            if (run_head) |head| {
+                const rows = @max(entry.raw_bytes.trimmed_rows, 1);
+                const head_rows = &entries.items[head].raw_bytes.trimmed_rows;
+                head_rows.* = @max(head_rows.*, 1) +| rows;
                 if (kept == index) derived.noteMoved(&shadow.notebook, index);
                 entry.deinit(alloc);
                 continue;
             }
-        } else hidden = 0;
+            run_head = kept;
+        } else run_head = null;
         if (kept != index) entries.items[kept] = entry.*;
         kept += 1;
     }
@@ -1470,6 +1476,7 @@ fn replacePinnedToolStatusAtomicInternal(
     if (reposition) {
         const entry = shadow.notebook.entries.orderedRemove(shadow_index);
         shadow.notebook.entries.appendAssumeCapacity(entry);
+        replaceable_line.end(&shadow.notebook);
     }
     var retention_anchor = entry_id;
     if (reservations.turn_cancellation_line) |cancellation_line| {
@@ -1734,11 +1741,13 @@ fn replacePinnedToolStatusFast(
     var replacement_owned = true;
     errdefer if (replacement_owned) alloc.free(replacement);
 
+    const notes = derived.savedNotes(&self.notebook);
     noteRawChange(&self.notebook, entry_index, new_bytes, .tool_status);
     const old_bytes = self.notebook.entries.items[entry_index].raw_bytes.bytes;
     self.notebook.entries.items[entry_index].raw_bytes.bytes = replacement;
     defer if (replacement_owned) {
         self.notebook.entries.items[entry_index].raw_bytes.bytes = old_bytes;
+        derived.restoreNotes(&self.notebook, notes);
     };
 
     const rendered = try renderPlainEntries(
@@ -2049,6 +2058,7 @@ pub fn cloneEntryForSnapshot(alloc: Allocator, entry: TranscriptEntry) !Transcri
                 .class = raw.class,
                 .lifecycle_pinned = raw.lifecycle_pinned,
                 .tail_trimmed = raw.tail_trimmed,
+                .trimmed_rows = raw.trimmed_rows,
                 .turn_recap = turn_recap,
             } };
         },
@@ -2522,8 +2532,9 @@ fn noteInsert(notebook: anytype, index: usize, class: RawEntryClass) void {
 /// Appends `entry`, which its caller built and hands over, to the notebook a
 /// resumed transcript builds before it installs it.
 pub fn appendBuiltEntry(self: anytype, alloc: Allocator, entry: TranscriptEntry) !void {
+    try self.notebook.entries.ensureUnusedCapacity(alloc, 1);
     derived.noteAppend(&self.notebook, derived.rawClass(entry));
-    try self.notebook.entries.append(alloc, entry);
+    self.notebook.entries.appendAssumeCapacity(entry);
 }
 
 /// Gives `target` the entries, tool details, and command output blocks of
@@ -2558,11 +2569,13 @@ pub fn appendRawBytesEntryClassifiedAt(
     class: RawEntryClass,
     created_at_ms: i64,
 ) !u32 {
+    try self.notebook.entries.ensureUnusedCapacity(alloc, 1);
     const entry_id = self.notebook.next_entry_id;
     self.notebook.next_entry_id +%= 1;
     clearAssistantTail(self, alloc);
     derived.noteAppend(&self.notebook, class);
-    try self.notebook.entries.append(alloc, .{ .raw_bytes = .{ .id = entry_id, .created_at_ms = created_at_ms, .bytes = bytes, .class = class } });
+    self.notebook.entries.appendAssumeCapacity(.{ .raw_bytes = .{ .id = entry_id, .created_at_ms = created_at_ms, .bytes = bytes, .class = class } });
+    replaceable_line.end(&self.notebook);
     return entry_id;
 }
 
@@ -2574,6 +2587,7 @@ pub fn insertRawBytesEntryClassifiedAfter(
     class: RawEntryClass,
 ) !?u32 {
     const anchor_index = rawEntryIndex(self, after_entry_id) orelse return null;
+    try self.notebook.entries.ensureUnusedCapacity(alloc, 1);
     const entry_id = self.notebook.next_entry_id;
     self.notebook.next_entry_id +%= 1;
     const entry: TranscriptEntry = .{
@@ -2585,8 +2599,10 @@ pub fn insertRawBytesEntryClassifiedAfter(
         },
     };
     clearAssistantTail(self, alloc);
+    const at_tail = anchor_index + 1 == self.notebook.entries.items.len;
     noteInsert(&self.notebook, anchor_index + 1, class);
-    try self.notebook.entries.insert(alloc, anchor_index + 1, entry);
+    self.notebook.entries.insertAssumeCapacity(anchor_index + 1, entry);
+    if (at_tail) replaceable_line.end(&self.notebook);
     return entry_id;
 }
 
@@ -2597,6 +2613,7 @@ pub fn insertRawBytesEntryClassifiedAt(
     bytes: []const u8,
     class: RawEntryClass,
 ) !u32 {
+    try self.notebook.entries.ensureUnusedCapacity(alloc, 1);
     const entry_id = self.notebook.next_entry_id;
     const entry: TranscriptEntry = .{
         .raw_bytes = .{
@@ -2607,8 +2624,10 @@ pub fn insertRawBytesEntryClassifiedAt(
         },
     };
     clearAssistantTail(self, alloc);
+    const at_tail = index >= self.notebook.entries.items.len;
     noteInsert(&self.notebook, @min(index, self.notebook.entries.items.len), class);
-    try self.notebook.entries.insert(alloc, @min(index, self.notebook.entries.items.len), entry);
+    self.notebook.entries.insertAssumeCapacity(@min(index, self.notebook.entries.items.len), entry);
+    if (at_tail) replaceable_line.end(&self.notebook);
     self.notebook.next_entry_id +%= 1;
     return entry_id;
 }
@@ -2639,21 +2658,9 @@ pub fn appendRawTranscriptEntryClassified(
     const dup = try alloc.dupe(u8, text);
     var entry_owns_dup = false;
     errdefer if (!entry_owns_dup) alloc.free(dup);
-
-    const entry_id = self.notebook.next_entry_id;
-    self.notebook.next_entry_id +%= 1;
-    clearAssistantTail(self, alloc);
-    derived.noteAppend(&self.notebook, class);
-    try self.notebook.entries.append(alloc, .{ .raw_bytes = .{ .id = entry_id, .created_at_ms = io_mod.milliTimestamp(), .bytes = dup, .class = class } });
-    entry_owns_dup = true;
-    var rollback_entry = true;
-    errdefer if (rollback_entry) {
-        var removed = self.notebook.entries.orderedRemove(self.notebook.entries.items.len - 1);
-        removed.deinit(alloc);
-        self.notebook.next_entry_id -%= 1;
-    };
-
-    self.notebook.transcript_cache_origin_untrimmed = false;
+    // The steps that can fail come first: the entry's room, then the
+    // transcript's write, which reserves its own room before it changes.
+    try self.notebook.entries.ensureUnusedCapacity(alloc, 1);
     _ = try appendCappedWithinCapacity(
         &self.notebook.transcript,
         alloc,
@@ -2662,10 +2669,17 @@ pub fn appendRawTranscriptEntryClassified(
         &self.notebook.replaceable_last_line,
         &self.notebook.replaceable_start,
     );
-    self.notebook.replaceable_last_line = false;
+    self.notebook.transcript_cache_origin_untrimmed = false;
+
+    const entry_id = self.notebook.next_entry_id;
+    self.notebook.next_entry_id +%= 1;
+    clearAssistantTail(self, alloc);
+    derived.noteAppend(&self.notebook, class);
+    self.notebook.entries.appendAssumeCapacity(.{ .raw_bytes = .{ .id = entry_id, .created_at_ms = io_mod.milliTimestamp(), .bytes = dup, .class = class } });
+    entry_owns_dup = true;
+    replaceable_line.end(&self.notebook);
     _ = self.advanceCursor(text);
     requestTranscriptPaintFrom(self, entry_id);
-    rollback_entry = false;
     try pruneOrphanedCommandState(self, alloc);
     return entry_id;
 }
@@ -2686,6 +2700,11 @@ pub fn updateRawBytesEntry(
     const idx = match_idx orelse return false;
 
     try self.assertCanMutateTranscript();
+    // Only the replace's own line, the tail, stays replaceable.
+    const keeps_replaceable_line = self.notebook.replaceable_last_line and idx == self.notebook.entries.items.len - 1;
+    // The line starts its length before the transcript's end, and the cap
+    // keeps no more than its own bytes, so a longer line has no start.
+    if (keeps_replaceable_line and new_bytes.len > self.notebook.max_transcript_bytes) return error.ReplaceableLineTooLong;
 
     const new_dup = try alloc.dupe(u8, new_bytes);
     var committed = false;
@@ -2694,11 +2713,13 @@ pub fn updateRawBytesEntry(
     // Swap the pointer so renderEntriesToBytes sees the new content.
     // The paired errdefer restores the pointer on any later failure so
     // the entry keeps owning `old_bytes` (still alive until commit).
+    const notes = derived.savedNotes(&self.notebook);
     noteRawChange(&self.notebook, idx, new_bytes, self.notebook.entries.items[idx].raw_bytes.class);
     const old_bytes = self.notebook.entries.items[idx].raw_bytes.bytes;
     self.notebook.entries.items[idx].raw_bytes.bytes = new_dup;
     errdefer if (!committed) {
         self.notebook.entries.items[idx].raw_bytes.bytes = old_bytes;
+        derived.restoreNotes(&self.notebook, notes);
     };
 
     const new_buffer = try renderPlainEntries(
@@ -2715,11 +2736,11 @@ pub fn updateRawBytesEntry(
     alloc.free(old_bytes);
     committed = true;
 
-    if (idx == self.notebook.entries.items.len - 1) {
+    if (keeps_replaceable_line and new_bytes.len <= self.notebook.transcript.items.len) {
         self.notebook.replaceable_start = self.notebook.transcript.items.len - new_bytes.len;
         self.notebook.replaceable_last_line = true;
     } else {
-        self.notebook.replaceable_last_line = false;
+        replaceable_line.end(&self.notebook);
     }
     try pruneOrphanedCommandState(self, alloc);
     self.recomputeCursorFromTranscript();
@@ -2854,17 +2875,19 @@ fn appendUserTurnOwnedWithSkillTokensAndRetention(
         freeSkillTokenSpans(alloc, owned_skill_tokens);
     };
     owned_skill_tokens = try dupeSkillTokenSpans(alloc, skill_tokens);
+    try self.notebook.entries.ensureUnusedCapacity(alloc, 1);
     const entry_id = self.notebook.next_entry_id;
     self.notebook.next_entry_id +%= 1;
     clearAssistantTail(self, alloc);
     derived.noteAppend(&self.notebook, null);
-    try self.notebook.entries.append(alloc, .{ .user_turn = .{
+    self.notebook.entries.appendAssumeCapacity(.{ .user_turn = .{
         .id = entry_id,
         .created_at_ms = io_mod.milliTimestamp(),
         .turn = turn,
         .skill_tokens = owned_skill_tokens,
     } });
     handed_off = true;
+    replaceable_line.end(&self.notebook);
     const retention_changed = try pruneOrphanedCommandStateAndReport(self, alloc);
     return .{
         .entry_id = entry_id,
@@ -2873,11 +2896,13 @@ fn appendUserTurnOwnedWithSkillTokensAndRetention(
 }
 
 pub fn appendAssistantTurnEntry(self: anytype, alloc: Allocator) !u32 {
+    try self.notebook.entries.ensureUnusedCapacity(alloc, 1);
     const entry_id = self.notebook.next_entry_id;
     self.notebook.next_entry_id +%= 1;
     clearAssistantTail(self, alloc);
     derived.noteAppend(&self.notebook, null);
-    try self.notebook.entries.append(alloc, .{ .assistant_turn = .{ .id = entry_id, .created_at_ms = io_mod.milliTimestamp(), .segments = .{} } });
+    self.notebook.entries.appendAssumeCapacity(.{ .assistant_turn = .{ .id = entry_id, .created_at_ms = io_mod.milliTimestamp(), .segments = .{} } });
+    replaceable_line.end(&self.notebook);
     try pruneOrphanedCommandState(self, alloc);
     return entry_id;
 }
@@ -2891,11 +2916,17 @@ fn appendAssistantBlockInPlace(
     rebuild_reason: []const u8,
 ) !u32 {
     const entry_id = entry.id();
+    try self.notebook.entries.ensureUnusedCapacity(alloc, 1);
     clearAssistantTail(self, alloc);
+    const notes = derived.savedNotes(&self.notebook);
     derived.noteAppend(&self.notebook, derived.rawClass(entry));
-    try self.notebook.entries.append(alloc, entry);
+    const replaceable = replaceable_line.save(&self.notebook);
+    self.notebook.entries.appendAssumeCapacity(entry);
+    replaceable_line.end(&self.notebook);
     errdefer {
         _ = self.notebook.entries.pop();
+        replaceable_line.restore(&self.notebook, replaceable);
+        derived.restoreNotes(&self.notebook, notes);
     }
 
     try rebuildTranscriptForEntries(self, alloc, rebuild_reason);
@@ -3085,8 +3116,10 @@ fn appendFrozenTailEntry(
     errdefer copy.deinit(alloc);
     const id = shadow.notebook.next_entry_id;
     setEntryId(&copy, id);
+    try shadow.notebook.entries.ensureUnusedCapacity(alloc, 1);
     derived.noteAppend(&shadow.notebook, derived.rawClass(copy));
-    try shadow.notebook.entries.append(alloc, copy);
+    shadow.notebook.entries.appendAssumeCapacity(copy);
+    replaceable_line.end(&shadow.notebook);
     shadow.notebook.next_entry_id +%= 1;
     return id;
 }
@@ -3212,6 +3245,7 @@ fn commitAssistantStreamChunkFast(
             .created_at_ms = io_mod.milliTimestamp(),
             .segments = pending_segments,
         } });
+        replaceable_line.end(&self.notebook);
         pending_segments = .{};
         self.notebook.next_entry_id +%= 1;
     }
@@ -3404,6 +3438,22 @@ pub fn settleTranscriptPublication(self: anytype, alloc: Allocator, checkpoint: 
     _ = try rebaseTranscriptRewrite(self, self, alloc, checkpoint);
     requestTranscriptPaint(self);
     return true;
+}
+
+test "a turn's summary after a question's resolution line is a finalized publication entry" {
+    // #6215's deep review: the resolution line's replaceable state stayed on
+    // after the summary, so the summary counted as the replace's own line
+    // and was never a finalized publication entry.
+    const Runtime = @import("runtime.zig").TranscriptRuntime;
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
+    defer runtime.deinit(alloc);
+    var metrics = Metrics{};
+    _ = try runtime.appendReplaceableTranscriptLineClassified(alloc, &metrics, "Answered: yes\n", .question_resolution);
+    const summary_id = try runtime.appendTurnSummaryEntry(alloc, .{ .turn_duration_ms = 1200 });
+    const summary = runtime.notebook.entries.items[runtime.notebook.entries.items.len - 1];
+    try std.testing.expectEqual(summary_id, summary.id());
+    try std.testing.expect(finalizedPublicationEntry(&runtime, &runtime, summary));
 }
 
 fn finalizedPublicationEntry(self: anytype, next: anytype, entry: TranscriptEntry) bool {
@@ -3711,7 +3761,12 @@ pub fn replaceTrailingTranscriptLine(self: anytype, alloc: Allocator, metrics: *
 pub fn appendReplaceableTranscriptLineSilent(self: anytype, alloc: Allocator, text: []const u8) !u32 {
     if (text.len == 0) return 0;
     try self.assertCanMutateTranscript();
-    self.notebook.transcript_cache_origin_untrimmed = false;
+    // The steps that can fail come first: the entry's copy and room, then
+    // the transcript's write, which reserves its own room before it changes.
+    const dup = try alloc.dupe(u8, text);
+    var handed_off = false;
+    errdefer if (!handed_off) alloc.free(dup);
+    try self.notebook.entries.ensureUnusedCapacity(alloc, 1);
     const appended = try appendCappedWithinCapacity(
         &self.notebook.transcript,
         alloc,
@@ -3720,19 +3775,19 @@ pub fn appendReplaceableTranscriptLineSilent(self: anytype, alloc: Allocator, te
         &self.notebook.replaceable_last_line,
         &self.notebook.replaceable_start,
     );
-    self.notebook.replaceable_start = self.notebook.transcript.items.len - appended;
-    self.notebook.replaceable_last_line = true;
+    self.notebook.transcript_cache_origin_untrimmed = false;
+    const start = self.notebook.transcript.items.len - appended;
 
     // Mirror the replaceable line into the entries list as its own
     // raw_bytes entry. Subsequent replaces target this trailing
     // entry via `replaceTrailingTranscriptLineSilent` so spinners
     // stay a single entry rather than accumulating historical
-    // ticks in the entries list.
-    const dup = try alloc.dupe(u8, text);
-    var handed_off = false;
-    errdefer if (!handed_off) alloc.free(dup);
+    // ticks in the entries list. The append ends any earlier line, so
+    // this line is set after it.
     const entry_id = try appendRawBytesEntry(self, alloc, dup);
     handed_off = true;
+    self.notebook.replaceable_start = start;
+    self.notebook.replaceable_last_line = true;
     try pruneOrphanedCommandState(self, alloc);
     return entry_id;
 }
@@ -3748,6 +3803,18 @@ pub fn replaceTrailingTranscriptLineSilent(self: anytype, alloc: Allocator, text
 
     if (self.notebook.replaceable_start > self.notebook.transcript.items.len) return false;
     try self.assertCanMutateTranscript();
+    // The steps that can fail come first: the tail entry's new bytes, and
+    // the transcript's room for the line, so the cut and the write after
+    // them cannot fail.
+    const tail: ?*TranscriptEntry = if (self.notebook.entries.items.len > 0 and
+        self.notebook.entries.items[self.notebook.entries.items.len - 1] == .raw_bytes)
+        &self.notebook.entries.items[self.notebook.entries.items.len - 1]
+    else
+        null;
+    const new_bytes: ?[]u8 = if (tail != null) try alloc.dupe(u8, text) else null;
+    var entry_owns_bytes = false;
+    errdefer if (!entry_owns_bytes) if (new_bytes) |bytes| alloc.free(bytes);
+    try self.notebook.transcript.ensureTotalCapacity(alloc, self.notebook.replaceable_start + text.len);
     self.notebook.transcript_cache_origin_untrimmed = false;
     self.notebook.transcript.items.len = self.notebook.replaceable_start;
     _ = try appendCappedWithinCapacity(
@@ -3763,16 +3830,12 @@ pub fn replaceTrailingTranscriptLineSilent(self: anytype, alloc: Allocator, text
     // entry represents the replaceable content. Swap its bytes in
     // place so the entry count stays stable across ticks and the
     // spinner remains a single logical entry.
-    if (self.notebook.entries.items.len > 0) {
-        const tail = &self.notebook.entries.items[self.notebook.entries.items.len - 1];
-        if (tail.* == .raw_bytes) {
-            noteRawChange(&self.notebook, self.notebook.entries.items.len - 1, text, tail.raw_bytes.class);
-            const old = tail.raw_bytes.bytes;
-            const new_bytes = try alloc.dupe(u8, text);
-            alloc.free(old);
-            tail.raw_bytes.bytes = new_bytes;
-            try pruneOrphanedCommandState(self, alloc);
-        }
+    if (tail) |entry| {
+        noteRawChange(&self.notebook, self.notebook.entries.items.len - 1, text, entry.raw_bytes.class);
+        alloc.free(entry.raw_bytes.bytes);
+        entry.raw_bytes.bytes = new_bytes.?;
+        entry_owns_bytes = true;
+        try pruneOrphanedCommandState(self, alloc);
     }
     reconcileTranscriptAnchorAfterSourceChange(
         self,
@@ -3826,6 +3889,10 @@ pub noinline fn cappedTailStart(bytes: []const u8, limit: usize) usize {
     return raw_cut;
 }
 
+/// Appends `text` to `list`, cutting whole lines from the front so the list
+/// stays within `cap`, and moves or ends the replaceable line with the cut.
+/// It reserves the room first, the one step that can fail, so a failed
+/// allocation leaves the list and the replaceable line as they were.
 pub fn appendCappedWithinCapacity(
     list: *std.ArrayList(u8),
     alloc: Allocator,
@@ -3836,11 +3903,12 @@ pub fn appendCappedWithinCapacity(
 ) !usize {
     if (text.len > cap) {
         const start = cappedTailStart(text, cap);
+        try list.ensureTotalCapacity(alloc, text.len - start);
         debug_trace.logf("transcript_cap", "oversized write dropped {d} leading bytes (text.len={d} cap={d})", .{ start, text.len, cap });
         list.clearRetainingCapacity();
         replaceable_last_line.* = false;
         replaceable_start.* = 0;
-        try list.appendSlice(alloc, text[start..]);
+        list.appendSliceAssumeCapacity(text[start..]);
         return text.len - start;
     }
 
@@ -3855,10 +3923,11 @@ pub fn appendCappedWithinCapacity(
                 break;
             }
         }
+        const remaining = list.items.len - cut;
+        try list.ensureTotalCapacity(alloc, remaining + text.len);
 
         debug_trace.logf("transcript_cap", "trimmed {d} leading bytes before append (prior_len={d} text.len={d} cap={d})", .{ cut, list.items.len, text.len, cap });
 
-        const remaining = list.items.len - cut;
         @memmove(list.items[0..remaining], list.items[cut..]);
         list.items.len = remaining;
 
@@ -3929,6 +3998,105 @@ test "appendCappedWithinCapacity oversized newline tail can retain less than cap
     try std.testing.expectEqual(expected_retained_len, appended);
     try std.testing.expectEqual(expected_retained_len, list.items.len);
     try std.testing.expect(list.items.len < cap);
+}
+
+/// Appends `text` to a list that holds `before` and no spare room, with its
+/// first allocation refused, and expects the list and the replaceable line
+/// as they were.
+fn expectFailedCappedAppendKeepsState(before: []const u8, text: []const u8, cap: usize, start: usize) !void {
+    const alloc = testing_allocator.no_resize;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(alloc);
+    try list.appendSlice(alloc, before);
+    list.shrinkAndFree(alloc, list.items.len);
+    var replaceable = true;
+    var replaceable_start = start;
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, appendCappedWithinCapacity(&list, failing.allocator(), text, cap, &replaceable, &replaceable_start));
+    try std.testing.expectEqualStrings(before, list.items);
+    try std.testing.expect(replaceable);
+    try std.testing.expectEqual(start, replaceable_start);
+}
+
+test "appendCappedWithinCapacity that fails an allocation leaves the list and the replaceable line as they were" {
+    // #6343's deep review: both of its trimming branches changed the list
+    // and the replaceable line before the append that can fail.
+    // The trim branch: the cut would take the first line, before the line's start.
+    try expectFailedCappedAppendKeepsState("one\ntwo\n", "three\n", 12, 4);
+    // The oversized branch: the text alone is over the cap, and its kept
+    // tail needs more room than the list has.
+    try expectFailedCappedAppendKeepsState("one\ntwo\n", "abcdefghijklmnopqrst", 10, 4);
+    // No trim at all.
+    try expectFailedCappedAppendKeepsState("one\n", "two\n", 64, 0);
+}
+
+const FloorTestRuntime = @import("runtime.zig").TranscriptRuntime;
+
+/// Runs `write` on a runtime with two settled rows, with each of its
+/// allocations failing in turn: a failed write that left the rows as they
+/// were leaves the dirty floor as it was
+/// (`tests/tla/incremental_transcript/IncrementalTranscript.tla` `Fail`),
+/// and a write that changed them, even one that failed after, lowers it.
+fn expectFailedWriteKeepsFloor(comptime write: fn (*FloorTestRuntime, Allocator, Allocator) anyerror!void) !void {
+    const alloc = testing_allocator.no_resize;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var runtime = FloorTestRuntime{ .layout = .{ .cols = 80, .rows = 24, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 } };
+        defer runtime.deinit(alloc);
+        _ = try runtime.appendRawTranscriptEntryClassified(alloc, "one\n", .tool_status);
+        _ = try runtime.appendRawTranscriptEntryClassified(alloc, "two\n", .tool_status);
+        runtime.notebook.derived.settle();
+        const before = try testRowsText(&runtime, std.testing.allocator);
+        defer std.testing.allocator.free(before);
+
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        const result = write(&runtime, alloc, failing.allocator());
+        const after = try testRowsText(&runtime, std.testing.allocator);
+        defer std.testing.allocator.free(after);
+        const changed = !std.mem.eql(u8, before, after);
+        try std.testing.expectEqual(changed, runtime.notebook.derived.floor() != derived.clean);
+        result catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        try std.testing.expect(changed);
+        try std.testing.expect(!failing.has_induced_failure);
+        return;
+    }
+}
+
+/// Each row's id, class, and bytes, so two states compare as text. The
+/// caller owns the result.
+fn testRowsText(runtime: *const FloorTestRuntime, alloc: Allocator) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    for (runtime.notebook.entries.items) |entry| try out.writer.print("{d} {t} {s}\n", .{ entry.id(), entry.raw_bytes.class, entry.raw_bytes.bytes });
+    return out.toOwnedSlice();
+}
+
+fn updateFirstRow(runtime: *FloorTestRuntime, _: Allocator, alloc: Allocator) !void {
+    try std.testing.expect(try updateRawBytesEntry(runtime, alloc, runtime.notebook.entries.items[0].id(), "ONE\n"));
+}
+
+fn replaceFirstStatus(runtime: *FloorTestRuntime, _: Allocator, alloc: Allocator) !void {
+    try std.testing.expect(try replacePinnedToolStatusFast(runtime, alloc, 0, "ONE\n"));
+}
+
+fn appendRowInPlace(runtime: *FloorTestRuntime, owner: Allocator, alloc: Allocator) !void {
+    const bytes = try owner.dupe(u8, "three\n");
+    const entry: TranscriptEntry = .{ .raw_bytes = .{ .id = runtime.notebook.next_entry_id, .bytes = bytes, .class = .tool_status } };
+    _ = appendAssistantBlockInPlace(runtime, alloc, entry, "test_append") catch |err| {
+        owner.free(bytes);
+        return err;
+    };
+}
+
+test "an in-place write that fails an allocation leaves the dirty floor as it was" {
+    // #6369's deep review: these writes noted their change before the steps
+    // that can fail, and their rollback did not take the note back.
+    try expectFailedWriteKeepsFloor(updateFirstRow);
+    try expectFailedWriteKeepsFloor(replaceFirstStatus);
+    try expectFailedWriteKeepsFloor(appendRowInPlace);
 }
 
 test "refreshFoldedCommandSummaryIndices uses final preparation indices" {

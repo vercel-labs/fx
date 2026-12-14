@@ -47,14 +47,20 @@ pub const Input = struct {
     }
 };
 
+/// The fields read_tool_result takes, in the order its schema advertises them
+/// (`src/builtins/tools.zig` pins the two lists equal).
+pub const fields = [_][]const u8{ "handle", "query", "start_byte", "byte_count", "search" };
+
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
     var decoder: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "read_tool_result" };
     var parsed = decoder.parse(args_json) catch |err| return .{ .failure = try decoder.takeFailure(err) };
     defer parsed.deinit();
+    if (try besideRequestFailure(ctx.allocator, parsed.value.object)) |failure| return .{ .failure = failure };
     // The row reads the request the same way (read_tool_result_presentation.zig).
     const args = (try tool_args.unwrapRequest(parsed.arena.allocator(), parsed.value.object)) orelse {
         return .{ .failure = try ctx.allocator.dupe(u8, "read_tool_result field \"request\" must be an object") };
     };
+    decoder.onlyFields(args, &fields) catch |err| return .{ .failure = try decoder.takeFailure(err) };
     if (args.get("search")) |value| {
         // search reads saved history and ignores a handle, so a call that
         // sends both meant to look inside the handle's output.
@@ -98,6 +104,19 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     if (query) |value| input.selector = .{ .query = try ctx.allocator.dupe(u8, value) };
 
     return .{ .input = .{ .ptr = input, .deinit_fn = inputDeinit } };
+}
+
+/// A call that wraps its fields in `request` sends nothing beside it, since
+/// unwrapping reads only `request`. Returns the refusal, owned by the caller,
+/// or null when the call has no wrapper or nothing beside it.
+fn besideRequestFailure(alloc: Allocator, args: std.json.ObjectMap) Allocator.Error!?[]u8 {
+    const request = args.get("request") orelse return null;
+    if (request == .null) return null;
+    const name = tool_args.firstUnknownField(args, &.{"request"}) orelse return null;
+    return try alloc.print(
+        "read_tool_result has no field {f} beside \"request\"; its fields are {s}, all inside \"request\" or all without it",
+        .{ std.json.fmt(name, .{}), comptime tool_args.fieldList(&fields) },
+    );
 }
 
 fn decodeSearch(alloc: Allocator, value: std.json.Value) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
@@ -325,7 +344,8 @@ pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
 pub const presentation = read_result_presentation.presentation;
 
 test "read_tool_result decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
-    const arguments = "{\"handle\":\"result-1\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    // The null field's escaped name decodes to 8 KiB, which only the parse holds.
+    const arguments = "{\"handle\":\"result-1\",\"" ++ text_utils.repeat("\\u0070", 8 * 1024) ++ "\":null}";
     var turn: testing_allocator.TurnArena = .init();
     defer turn.deinit();
     const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
@@ -435,6 +455,36 @@ test "read_tool_result decodes nested model requests" {
         .range => return error.TestUnexpectedDecodeFailure,
         .search => return error.TestUnexpectedDecodeFailure,
     }
+}
+
+test "read_tool_result refuses a field beside its request wrapper, even one it takes inside" {
+    const fields_text = "its fields are handle, query, start_byte, byte_count, search, all inside \"request\" or all without it";
+    try expectDecodeFailure(
+        "{\"request\":{\"handle\":\"T1\"},\"byte_cout\":10}",
+        "read_tool_result has no field \"byte_cout\" beside \"request\"; " ++ fields_text,
+    );
+    try expectDecodeFailure(
+        "{\"query\":\"x\",\"request\":{\"handle\":\"T1\"}}",
+        "read_tool_result has no field \"query\" beside \"request\"; " ++ fields_text,
+    );
+    try expectDecodeFailure(
+        "{\"request\":\"{\\\"handle\\\":\\\"T1\\\"}\",\"a\\u001b[2J\":1}",
+        "read_tool_result has no field \"a\\u001b[2J\" beside \"request\"; " ++ fields_text,
+    );
+    // A null request is refused for what it is, not for the fields beside it.
+    try expectDecodeFailure("{\"request\":null,\"handle\":\"T1\"}", request_refusal);
+
+    const alloc = std.testing.allocator;
+    const decoded = try decode(.{ .allocator = alloc }, "{\"request\":{\"handle\":\"T1\"},\"byte_cout\":null}");
+    const input = switch (decoded) {
+        .input => |value| value,
+        .failure => |failure| {
+            alloc.free(failure);
+            return error.TestUnexpectedDecodeFailure;
+        },
+    };
+    defer input.deinit(alloc);
+    try std.testing.expectEqualStrings("T1", input.as(Input).handle);
 }
 
 const request_refusal = "read_tool_result field \"request\" must be an object";

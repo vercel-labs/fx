@@ -119,18 +119,32 @@ pub const Progress = struct {
     written_fn: ?*const fn (context: *anyopaque, percent: u8) void = null,
     /// A summary request is about to be sent; called before each one.
     asked_fn: ?*const fn (context: *anyopaque) void = null,
-    /// The provider wrote no compaction block, so fx writes its own summary
-    /// of every turn, which takes longer; called once, before that summary.
-    provider_failed_fn: ?*const fn (context: *anyopaque, reason: FailureReason) void = null,
+    /// The model's provider writes compaction blocks, but this compaction
+    /// gets none, so fx writes its own summary of every turn, which takes
+    /// longer; called once, before that summary.
+    own_summary_fn: ?*const fn (context: *anyopaque, reason: OwnSummaryReason) void = null,
 
     fn report(self: ?Progress, step: Step) !void {
         if (self) |reported| try reported.report_fn(reported.context, step);
     }
 
-    fn providerFailed(self: ?Progress, reason: FailureReason) void {
+    fn ownSummary(self: ?Progress, reason: OwnSummaryReason) void {
         const reported = self orelse return;
-        if (reported.provider_failed_fn) |tell| tell(reported.context, reason);
+        if (reported.own_summary_fn) |tell| tell(reported.context, reason);
     }
+};
+
+/// Why a compaction on a model whose provider writes compaction blocks gets
+/// fx's own summary instead.
+pub const OwnSummaryReason = union(enum) {
+    /// The provider was asked for its block and wrote none.
+    block_failed: FailureReason,
+    /// The provider refused the agent's request as too long, so no request
+    /// it could compact fits.
+    overflow_recovery,
+    /// The compaction runs outside a request, so the provider has none to
+    /// compact.
+    no_request,
 };
 
 /// Appends the chat messages the model saw for `history`. The session owns
@@ -267,8 +281,10 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
             if (try compactWithProvider(work, request, arena, provider_window, earlier, provider_turns)) |result| return result;
             if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
         } else {
-            // Overflow recovery has no request the provider could compact.
-            trace.failure(trace_ctx, .provider_block_failed, "model={s} reason=no_request; fx writes its own summary and keeps no turns", .{caller.model});
+            // Overflow recovery and a compaction outside a turn have no
+            // request the provider could compact.
+            trace.failure(trace_ctx, .provider_block_failed, "model={s} reason=no_request overflow={}; fx writes its own summary and keeps no turns", .{ caller.model, request.size.overflow });
+            Progress.ownSummary(request.progress, if (request.size.overflow) .overflow_recovery else .no_request);
         }
     }
     // A fold already chose every turn, so it keeps none to check.
@@ -346,7 +362,6 @@ fn finished(
             .removed_turn_count = chosen.cut.turns,
             .compaction_count = latestCompactionCount(history) + 1,
             .kept_turns = chosen.retained_history.len,
-            .open_turn_in_parts = if (payload.open) |open| open.last_part > 0 else false,
         },
         .model_text = try out.dupe(u8, model_text),
         .retained_history = chosen.retained_history,
@@ -455,7 +470,7 @@ fn compactWithProvider(
         .block => |block| block,
         .failed => |failure| {
             trace.failure(trace_ctx, .provider_block_failed, "model={s} reason={s} {s}; fx writes its own summary and keeps no turns", .{ caller.model, @tagName(failure.reason), failure.detail });
-            Progress.providerFailed(request.progress, failure.reason);
+            Progress.ownSummary(request.progress, .{ .block_failed = failure.reason });
             return null;
         },
     };
@@ -780,6 +795,81 @@ test "a provider's block counts the raw turns it keeps, as fx's own summary does
     // A session that stays open after the compaction reads the same kept
     // turns as a resume of it (`Agent.restoreRequestTokenCalibration`).
     try std.testing.expectEqual(result.retained_history.len, result.checkpoint.kept_turns);
+}
+
+test "a compaction that gets no provider block says why before fx writes its own summary" {
+    const Provider = struct {
+        fn capabilities(_: *anyopaque, _: []const u8) @import("../config/model_capabilities.zig").Capabilities {
+            return .{};
+        }
+
+        fn send(_: *anyopaque, alloc: Allocator, _: Call) CallError!Reply {
+            return .{ .failed = .{ .reason = .provider, .detail = try alloc.dupe(u8, "kind=bad_request") } };
+        }
+
+        fn refuseBlock(_: *anyopaque, alloc: Allocator, _: ProviderCall) CallError!ProviderReply {
+            return .{ .failed = .{ .reason = .overflow, .detail = try alloc.dupe(u8, "kind=request_too_large") } };
+        }
+
+        fn appendNothing(_: Allocator, _: *std.ArrayList(types.ChatMessage), _: []const types.HistoryTurn) AppendMessagesError!void {}
+    };
+    const Told = struct {
+        reasons: [2]?OwnSummaryReason = @splat(null),
+        count: usize = 0,
+
+        fn report(_: *anyopaque, _: Step) anyerror!void {}
+
+        fn ownSummary(context: *anyopaque, reason: OwnSummaryReason) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.reasons[self.count] = reason;
+            self.count += 1;
+        }
+    };
+    const Case = struct { sends_after_conversation: bool, overflow: bool, expected: OwnSummaryReason };
+    const cases = [_]Case{
+        // A compaction outside a turn, such as an ACP /compact.
+        .{ .sends_after_conversation = false, .overflow = false, .expected = .no_request },
+        // Overflow recovery: the agent's request was refused as too long.
+        .{ .sends_after_conversation = false, .overflow = true, .expected = .overflow_recovery },
+        // The provider was asked and refused the compaction as too long.
+        .{ .sends_after_conversation = true, .overflow = false, .expected = .{ .block_failed = .overflow } },
+    };
+    var unused: u8 = 0;
+    var cancel = std.atomic.Value(bool).init(false);
+    var history: [6]types.HistoryTurn = undefined;
+    for (&history) |*turn| turn.* = .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer") } };
+    for (cases) |case| {
+        var told: Told = .{};
+        const outcome = compact(std.testing.allocator, std.testing.allocator, .{
+            .history = &history,
+            .append_messages = Provider.appendNothing,
+            .toolbox_name = null,
+            .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000, .overflow = case.overflow, .request_tokens = if (case.overflow) 130_000 else null },
+            .caller = .{
+                .context = &unused,
+                .vtable = &.{ .capabilities = Provider.capabilities, .send = Provider.send, .compact_with_provider = Provider.refuseBlock },
+                .model = "openai/gpt-6.3-astra",
+                .provider = .gateway,
+                .credential_source = .ai_gateway_api_key,
+                .sends_after_conversation = case.sends_after_conversation,
+                .provider_compaction = .openai,
+            },
+            .progress = .{ .context = &told, .report_fn = Told.report, .own_summary_fn = Told.ownSummary },
+            .records = null,
+            .cancel_flag = &cancel,
+            .trace_ctx = .{},
+        });
+        // fx's own summary then fails here, since `send` refuses it; only the
+        // notice before it matters.
+        if (outcome) |maybe| {
+            if (maybe) |result| {
+                var kept = result;
+                kept.deinit();
+            }
+        } else |_| {}
+        try std.testing.expectEqual(@as(usize, 1), told.count);
+        try std.testing.expectEqualDeep(@as(?OwnSummaryReason, case.expected), told.reasons[0]);
+    }
 }
 
 test "a question's result gives the user's answers, not the questions" {

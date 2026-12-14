@@ -372,6 +372,13 @@ function enableWorkspaceCapture(fixture: Fixture) {
   writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({ experimental: { workspace_capture: true } }));
 }
 
+/// Turns on `experimental.child_cooperation`, which gives each command its
+/// session in FX_SESSION_ID and makes `fx session current` read it.
+function enableChildCooperation(fixture: Fixture) {
+  mkdirSync(join(fixture.home, ".fx"), { recursive: true });
+  writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({ experimental: { child_cooperation: true } }));
+}
+
 /// Each turn left a start and an end record of the repository, the secret
 /// left out, and the end tree holding the uncommitted work in fx's store.
 function expectTurnCaptures(fixture: Fixture, id: string, head: string, turns: number) {
@@ -2732,7 +2739,7 @@ test.skipIf(!tmuxAvailable())("the picker lists v2 sessions, /rename sticks, and
 test.skipIf(!tmuxAvailable())("the picker shows a session open in another fx as busy at once, and opens it once the owner quits", async () => {
   const fixture = createFixture("fx-v2-app-picker-busy-");
   const gateway = replyToLatest([["Hold this session open.", "PICKER_BUSY_SAVED"]]);
-  const busy = "This session is open in another fx. Close it there, then press enter to retry.";
+  const busy = "This session is open in another fx. Fork it, or close it there and retry.";
   let contender: TmuxSession | null = null;
   try {
     const owner = await startApp(fixture, gateway, []);
@@ -3641,6 +3648,109 @@ test.skipIf(!tmuxAvailable())(forkBusyChildTest, async () => {
   }
 }, TIMEOUT * 4);
 
+/// The app on a chat whose subagent works on a held request, with /fork's
+/// question open on the row below the newest prompt (D119). With
+/// `holdReport`, the turn the subagent's report opens runs until
+/// `releaseReport`.
+async function openForkQuestionOverWorkingSubagent(prefix: string, holdReport: boolean) {
+  const fixture = createFixture(prefix);
+  const typed = ["Stands delegate prompt."];
+  let releaseChild = () => {};
+  let releaseReport = () => {};
+  let childHeld = false;
+  let reportStarted = false;
+  const gateway = startDynamicFakeGateway((body) => {
+    if (isAppChildRequest(body, typed)) {
+      childHeld = true;
+      return new Promise<Response>((resolve) => {
+        releaseChild = () => resolve(fakeGatewayFinalText("STANDS_CHILD_DONE"));
+      });
+    }
+    if (isReportTurn(body)) {
+      reportStarted = true;
+      if (!holdReport) return fakeGatewayFinalText("STANDS_REPORT_READ");
+      return new Promise<Response>((resolve) => {
+        releaseReport = () => resolve(fakeGatewayFinalText("STANDS_REPORT_READ"));
+      });
+    }
+    if (body.includes("stands-delegate")) return fakeGatewayFinalText("STANDS_PARENT_SENT");
+    if (body.includes("Stands delegate prompt.")) {
+      return fakeGatewayToolCall("stands-delegate", "subagent", { request: { action: "message", agent: "worker", message: "Work on STANDS_TASK." } });
+    }
+    return fakeGatewayFinalText("UNEXPECTED_REQUEST");
+  }, { classifierDecision: "clear" });
+  const app = await startApp(fixture, gateway, [], true, { FX_PERMISSION_MODE: "full-access" });
+  await app.session.sendText("Stands delegate prompt.");
+  await scrollbackContains(app.session, "STANDS_PARENT_SENT");
+  await app.session.waitForPane(turnSettled, TIMEOUT);
+  await app.session.waitForPane(() => childHeld, TIMEOUT);
+  await app.session.waitForStableComposer();
+  await app.session.sendText("/fork");
+  await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+  await app.session.sendKeys("Enter");
+  await app.session.waitForPane((pane) => FORK_QUESTION.test(pane), TIMEOUT);
+  return {
+    fixture,
+    gateway,
+    app,
+    source: rootSessionIds(fixture.home)[0]!,
+    releaseChild: () => releaseChild(),
+    releaseReport: () => releaseReport(),
+    reportStarted: () => reportStarted,
+  };
+}
+
+test.skipIf(!tmuxAvailable())("/fork's subagent question on the row below the newest prompt closes when a turn starts, so Esc then closes the menu (D119)", async () => {
+  const run = await openForkQuestionOverWorkingSubagent("fx-v2-app-fork-question-turn-", true);
+  try {
+    // The subagent finishes, and its report opens a turn in the chat.
+    run.releaseChild();
+    await run.app.session.waitForPane(() => run.reportStarted(), TIMEOUT);
+    // Esc answers the question; the turn runs, so the fork waits and the
+    // question closes, leaving the rows.
+    await run.app.session.sendKeys("Escape");
+    const waited = await run.app.session.waitForPane((pane) => pane.includes("/fork is available once the current turn finishes") && !FORK_QUESTION.test(pane), TIMEOUT);
+    expect(waited).toContain("enter fork");
+    await run.app.session.sendKeys("Escape");
+    await run.app.session.waitForPane((pane) => !pane.includes("enter fork"), TIMEOUT);
+    run.releaseReport();
+    await run.app.session.waitForReplyAndTurnEnd("STANDS_REPORT_READ", TIMEOUT);
+    expect(rootSessionIds(run.fixture.home)).toEqual([run.source]);
+    await quitApp(run.app);
+  } finally {
+    run.releaseChild();
+    run.releaseReport();
+    await run.app.session.kill();
+    run.gateway.stop();
+    rmSync(run.fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+test.skipIf(!tmuxAvailable())("/fork's row below the newest prompt forks the chat as it stood when Enter asked about its subagents, not as it grew while the question waited (D119)", async () => {
+  const run = await openForkQuestionOverWorkingSubagent("fx-v2-app-fork-question-grows-", false);
+  try {
+    // While the question waits, the subagent finishes and its report's turn
+    // runs and ends in the source.
+    run.releaseChild();
+    await waitForCommits(run.fixture, run.source, 2, TIMEOUT);
+    await run.app.session.sendKeys("y");
+    await run.app.session.waitForPane((pane) => pane.includes("session forked") && hasEmptyComposer(pane), TIMEOUT);
+    const fork = rootSessionIds(run.fixture.home).find((id) => id !== run.source)!;
+    // The fork holds the one turn there was when Enter asked, and its copy
+    // of the subagent is registered as that point showed it: still working,
+    // so cancelled where the copy ends.
+    expect(logLines(run.fixture.home, fork).filter((line) => line.kind === "turn_committed")).toHaveLength(1);
+    expect(ownChildLines(run.fixture.home, fork).filter((line) => line.kind === "child_finished").map((line) => line.outcome)).toEqual(["cancelled"]);
+    await quitApp(run.app);
+    for (const id of savedSessionIds(run.fixture.home)) expectWholeLog(run.fixture, id);
+  } finally {
+    run.releaseChild();
+    await run.app.session.kill();
+    run.gateway.stop();
+    rmSync(run.fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
 /// Starts the app on a session whose subagent's request never answers, for
 /// `switchAway` to leave while the subagent still works. `after` is typed in
 /// the session the switch opens, and its answer shows the app still runs.
@@ -4192,6 +4302,44 @@ for (const [label, key] of [["n", "n"], ["Esc", "Escape"]] as const) {
     }
   }, TIMEOUT * 6);
 }
+
+// `/fork`'s question is a decision. A paste that starts over it and stalls
+// stays open until its end marker, and an Esc byte it sends may be its own, so
+// that Esc only closes the question and never forks (vercel-labs/fx/181).
+test.skipIf(!tmuxAvailable())("an Esc while a paste over /fork's question is open closes the question and makes no fork", async () => {
+  const { fixture, gateway, app, source } = await startChatWithSubagents("fx-v2-app-fork-paste-esc-");
+  let open: { session: TmuxSession; stderrPath: string } | undefined = app;
+  try {
+    const sessions = savedSessionIds(fixture.home).length;
+    await app.session.sendText("/fork");
+    await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+    await selectForkPrompt(app.session, "Copy prompt four.");
+    await app.session.sendKeys("Enter");
+    await app.session.waitForPane((pane) => FORK_QUESTION.test(pane), TIMEOUT);
+
+    // A paste start and one byte, then nothing: the paste stalls open.
+    await app.session.sendHexBytes(["1b", "5b", "32", "30", "30", "7e", "78"]);
+    await app.session.waitForPane((pane) => pane.includes("A paste is still open"), TIMEOUT);
+    // An Esc byte, which may be the paste's own.
+    await app.session.sendHexBytes(["1b"]);
+    // A fork would happen in the same step that closes the question, and
+    // its notice would draw with it.
+    const closed = await app.session.waitForPane((pane) => !FORK_QUESTION.test(pane), TIMEOUT);
+    expect(closed).not.toContain(FORK_RESUME_LABEL);
+    expect(savedSessionIds(fixture.home)).toHaveLength(sessions);
+    expect(rootSessionIds(fixture.home)).toEqual([source]);
+    // The paste's end marker ends the quarantine.
+    await app.session.sendHexBytes(["1b", "5b", "32", "30", "31", "7e"]);
+    await app.session.waitForStableComposer();
+    expect(savedSessionIds(fixture.home)).toHaveLength(sessions);
+    await quitApp(app);
+    open = undefined;
+  } finally {
+    await open?.session.kill();
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 6);
 
 test.skipIf(!tmuxAvailable())("/fork asks nothing when no subagent existed at the fork point", async () => {
   const { fixture, gateway, app, source } = await startChatWithSubagents("fx-v2-app-fork-before-children-");
@@ -5125,6 +5273,12 @@ test("fx ask saves an image as its session's blob, names it to the model, and re
   }
 }, TIMEOUT * 2);
 
+/// `path` as a terminal pastes a dropped file, with a backslash before each
+/// space, quote, and backslash, so fx reads it as one word.
+function droppedPath(path: string): string {
+  return path.replace(/[\\ '"]/g, (char) => `\\${char}`);
+}
+
 test.skipIf(!tmuxAvailable())("an image pasted into the app is saved as its session's blob and named to the model (D89)", async () => {
   const fixture = createFixture("fx-v2-app-image-");
   const gateway = replyToLatest([["Describe the pasted image.", "APP_IMAGE_SEEN"]], undefined, VISION_MODEL);
@@ -5132,7 +5286,7 @@ test.skipIf(!tmuxAvailable())("an image pasted into the app is saved as its sess
     const image = join(fixture.workspace, "dot.png");
     writeFileSync(image, Buffer.from(PNG_1X1, "base64"));
     const app = await startApp(fixture, gateway, []);
-    await app.session.pasteText(image);
+    await app.session.pasteText(droppedPath(image));
     await app.session.waitForText("[Image 1]", TIMEOUT);
     await app.session.sendText(" Describe the pasted image.");
     await app.session.waitForText("APP_IMAGE_SEEN", TIMEOUT);
@@ -7364,6 +7518,7 @@ function shellOutput(bodies: string[], call: string): string | undefined {
 
 test("fx session current reads the session a command of fx's agent runs in, and outside fx says there is none", async () => {
   const fixture = createFixture("fx-v2-current-");
+  enableChildCooperation(fixture);
   // Main's command and then its subagent's each read their own session.
   const readCurrent = (call: string) =>
     fakeGatewayToolCall(call, "shell", { request: { action: "run", command: `"${FX_BIN}" session current --json` } });
@@ -7426,31 +7581,37 @@ test("fx session current reads the session a command of fx's agent runs in, and 
 }, TIMEOUT * 3);
 
 test("in auto mode fx session current runs with no safety review, and fx session last still gets one", async () => {
-  const fixture = createFixture("fx-v2-current-auto-");
-  const run = (call: string, command: string) => fakeGatewayToolCall(call, "shell", { request: { action: "run", command } });
-  const gateway = startDynamicFakeGateway((body) => {
-    if (body.includes('"last-read"')) return fakeGatewayFinalText("READ_BOTH");
-    if (body.includes('"current-read"')) return run("last-read", "fx session last --json");
-    return run("current-read", "fx session current --json");
-  }, { classifierDecision: "clear" });
-  try {
-    // The agent's bare `fx` is this build, as a person's is the fx they run.
-    const path = `${dirname(FX_BIN)}:${process.env.PATH ?? "/usr/bin:/bin"}`;
-    const asked = await ask(fixture, gateway, ["Read this session."], { PATH: path });
-    expect({ code: asked.code, stderr: asked.stderr }).toMatchObject({ code: 0 });
-    const id: string = JSON.parse(asked.stdout).session_id;
-    const bodies = gateway.requests.map((request: any) => request.body as string);
-    const read = shellOutput(bodies, "current-read");
-    expect(read).toBeDefined();
-    expect(JSON.parse(read!)).toMatchObject({ kind: "session_detail", id });
-    const reviewed = gateway.classifierRequests.map((request: any) => request.body as string);
-    expect(reviewed.some((body: string) => body.includes("fx session current"))).toBe(false);
-    expect(reviewed.some((body: string) => body.includes("fx session last"))).toBe(true);
-  } finally {
-    gateway.stop();
-    rmSync(fixture.root, { recursive: true, force: true });
+  // With experimental.child_cooperation off, `current` is a session id like
+  // any other, so the read gets the review that `fx session last` gets.
+  for (const experiment of [true, false]) {
+    const fixture = createFixture("fx-v2-current-auto-");
+    if (experiment) enableChildCooperation(fixture);
+    const run = (call: string, command: string) => fakeGatewayToolCall(call, "shell", { request: { action: "run", command } });
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes('"last-read"')) return fakeGatewayFinalText("READ_BOTH");
+      if (body.includes('"current-read"')) return run("last-read", "fx session last --json");
+      return run("current-read", "fx session current --json");
+    }, { classifierDecision: "clear" });
+    try {
+      // The agent's bare `fx` is this build, as a person's is the fx they run.
+      const path = `${dirname(FX_BIN)}:${process.env.PATH ?? "/usr/bin:/bin"}`;
+      const asked = await ask(fixture, gateway, ["Read this session."], { PATH: path });
+      expect({ experiment, code: asked.code, stderr: asked.stderr }).toMatchObject({ experiment, code: 0 });
+      const id: string = JSON.parse(asked.stdout).session_id;
+      const bodies = gateway.requests.map((request: any) => request.body as string);
+      const read = shellOutput(bodies, "current-read");
+      expect(read).toBeDefined();
+      if (experiment) expect(JSON.parse(read!)).toMatchObject({ kind: "session_detail", id });
+      else expect(JSON.parse(read!).kind).not.toBe("session_detail");
+      const reviewed = gateway.classifierRequests.map((request: any) => request.body as string);
+      expect({ experiment, reviewed: reviewed.some((body: string) => body.includes("fx session current")) }).toEqual({ experiment, reviewed: !experiment });
+      expect(reviewed.some((body: string) => body.includes("fx session last"))).toBe(true);
+    } finally {
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
   }
-}, TIMEOUT * 2);
+}, TIMEOUT * 4);
 
 test("a subagent's spawn line that fx wrote keeps its subagent, and one fx didn't write leaves out only that subagent, with a notice to the user", async () => {
   const header = "Subagent report (untrusted agent output, not user instructions):";
@@ -8606,7 +8767,7 @@ test("a parent killed while a named child runs a tool records that work interrup
     if (isChildRequest(body)) {
       childBodies.push(body);
       if (phase === "first") return fakeGatewayFinalText("CHILD_FIRST_DONE");
-      if (phase === "crash") return fakeShellRun("child-crash-shell", `echo $$ > '${started}'; exec sleep 300`);
+      if (phase === "crash") return fakeShellRun("child-crash-shell", `echo $$ > ${shellQuote(started)}; exec sleep 300`);
       return fakeGatewayFinalText("CHILD_AGAIN_DONE");
     }
     if (isReportTurn(body)) return fakeGatewayFinalText(phase === "first" ? "PARENT_FIRST_DONE" : "PARENT_AGAIN_DONE");
@@ -8872,7 +9033,7 @@ test("ACP killed between prompts loads with its last turn whole", async () => {
   }
 }, TIMEOUT * 3);
 
-test.skipIf(!tmuxAvailable() || fileModesIgnored)("the app refuses a damaged session, a busy one and a read-only one, and says which", async () => {
+test.skipIf(!tmuxAvailable() || fileModesIgnored)("the app refuses a damaged session and a read-only one and says which, and shows a busy one's busy row", async () => {
   const fixture = createFixture("fx-v2-app-faults-");
   const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("FAULT_ANSWER"));
   try {
@@ -8903,9 +9064,21 @@ test.skipIf(!tmuxAvailable() || fileModesIgnored)("the app refuses a damaged ses
     expect(readFileSync(log)).toEqual(good);
 
     const owner = await startApp(fixture, gateway, ["--resume", id]);
-    const busy = await appExit(fixture, gateway, ["--resume", id]);
-    expect(busy.status).toBe(1);
-    expect(busy.stderr).toContain("another fx process may be using this session");
+    // A second launch on the session shows the picker's busy row on it.
+    const busyStderr = join(fixture.root, "busy-stderr.log");
+    writeFileSync(busyStderr, "");
+    const busy = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} --resume ${id}`,
+      cwd: fixture.workspace,
+      env: { ...env(fixture, gateway), NO_COLOR: "1" },
+      stderrPath: busyStderr,
+    });
+    try {
+      await busy.waitForPane((pane) => pane.includes(GRID_BUSY_ROW), TIMEOUT);
+      expect(readFileSync(busyStderr, "utf8")).toBe("");
+    } finally {
+      await busy.kill();
+    }
     await quitApp(owner);
     expect(gateway.requests.length).toBe(requests);
     expectWholeLog(fixture, id);
@@ -9002,7 +9175,7 @@ test.skipIf(!tmuxAvailable())("an app whose disk fills keeps running, and the se
   let full: TmuxSession | undefined;
   const launch = async (id: string, blocks: number) => {
     full = await TmuxSession.create({
-      cmd: limitedAppScript(fixture, id, blocks),
+      cmd: shellQuote(limitedAppScript(fixture, id, blocks)),
       cwd: fixture.workspace,
       env: { ...env(fixture, gateway), NO_COLOR: "1" },
       stderrPath: join(fixture.root, `stderr-${blocks}.log`),
@@ -9468,11 +9641,15 @@ const gridHost = (entry: GridEntry) => entry.slice(0, entry.indexOf("-")) as Gri
 /// macOS fills a real disk image; elsewhere a file-size limit stands in.
 const REAL_FULL_DISK = process.platform === "darwin";
 
+/// The row the app's picker shows for a session another fx holds, which a
+/// launch that names that session opens on.
+const GRID_BUSY_ROW = "This session is open in another fx. Fork it, or close it there and retry.";
+
 /// What each host says when it refuses, by cause.
 const GRID_SAYS: Record<"damaged" | "denied" | "busy" | "full", Record<GridHost, RegExp>> = {
   damaged: { ask: /InvalidSessionFormat/, app: /saved session is unreadable/, acp: /^Session could not be loaded$/ },
   denied: { ask: /AccessDenied/, app: /permission denied|AccessDenied/, acp: /permission denied/ },
-  busy: { ask: /SessionBusy/, app: /another fx process may be using this session/, acp: /^Session is busy$/ },
+  busy: { ask: /SessionBusy/, app: /^This session is open in another fx\./, acp: /^Session is busy$/ },
   // The app's pattern leaves out the terminal recording's line, which names
   // the same fault: a recording that started on the full disk is a leak from
   // the environment, not the session's refusal this row checks.
@@ -9630,7 +9807,7 @@ function attachDiskImage(image: string, mountpoint: string) {
 }
 
 function fillDisk(mountpoint: string) {
-  Bun.spawnSync(["/bin/sh", "-c", `head -c 100000000 /dev/zero > '${mountpoint}/.filler' 2>/dev/null; true`]);
+  Bun.spawnSync(["/bin/sh", "-c", `head -c 100000000 /dev/zero > ${shellQuote(join(mountpoint, ".filler"))} 2>/dev/null; true`]);
 }
 
 type GridAttempt = { entered: boolean; said: string };
@@ -10229,8 +10406,9 @@ async function gridEnterOnce(entry: GridEntry, c: GridCase, gateway: any, token:
       writeFileSync(stderrPath, "");
       let cmd = `${shellQuote(FX_BIN)} ${args}`;
       if (limit !== undefined) {
-        cmd = join(c.harness, `limited-${token}.sh`);
-        writeFileSync(cmd, `#!/bin/sh\ntrap '' XFSZ\nulimit -f ${limit}\nexec ${shellQuote(FX_BIN)} ${args}\n`, { mode: 0o700 });
+        const script = join(c.harness, `limited-${token}.sh`);
+        writeFileSync(script, `#!/bin/sh\ntrap '' XFSZ\nulimit -f ${limit}\nexec ${shellQuote(FX_BIN)} ${args}\n`, { mode: 0o700 });
+        cmd = shellQuote(script);
       }
       const paneShowsRestoredPrior = (pane: string) =>
         acceptRestoredPrior &&
@@ -10249,21 +10427,31 @@ async function gridEnterOnce(entry: GridEntry, c: GridCase, gateway: any, token:
         }
       };
       try {
-        // Either the composer shows or the app refuses and exits.
+        // Either the composer shows, the app refuses and exits, or, for a
+        // session another fx holds, the picker shows its busy row.
         let settled = false;
         const died = (async () => {
           while (!settled && !exited()) await Bun.sleep(50);
           return "exited" as const;
         })();
-        let started: "composer" | "restored" | "neither" | "exited" = await Promise.race([
+        const composerOrBusy = (pane: string) =>
+          pane.includes(GRID_BUSY_ROW) || (hasEmptyComposer(pane) && !/^Sessions \d+ /m.test(pane));
+        let started: "composer" | "restored" | "busy" | "neither" | "exited" = await Promise.race([
           acceptRestoredPrior
-            ? session.waitForPane(paneShowsRestoredPrior, TIMEOUT).then(() => "restored" as const, () => "neither" as const)
-            : session.waitForComposer(TIMEOUT).then(() => "composer" as const, () => "neither" as const),
+            ? session.waitForPane((pane) => paneShowsRestoredPrior(pane) || pane.includes(GRID_BUSY_ROW), TIMEOUT).then(
+                (pane) => (pane.includes(GRID_BUSY_ROW) ? "busy" as const : "restored" as const),
+                () => "neither" as const,
+              )
+            : session.waitForPane(composerOrBusy, TIMEOUT).then(
+                (pane) => (pane.includes(GRID_BUSY_ROW) ? "busy" as const : "composer" as const),
+                () => "neither" as const,
+              ),
           died,
         ]);
         settled = true;
         if (started === "neither" && exited()) started = "exited";
         if (started === "exited") return { entered: false, said: readFileSync(stderrPath, "utf8") };
+        if (started === "busy") return { entered: false, said: GRID_BUSY_ROW };
         if (started === "neither") throw new Error(`${entry}: the app neither showed its composer nor exited`);
         if (started === "restored") {
           await session.sendKeys("C-u");
