@@ -959,16 +959,19 @@ tmuxTest("the launched process PID skips a child pane shell when the temp folder
     }
     try {
       // The watcher starts the command just after the pane starts.
+      const started = session;
       let pid = 0;
-      const deadline = Date.now() + 5_000;
-      while (pid === 0) {
+      let lastError: unknown;
+      const found = await waitForCondition(() => {
         try {
-          pid = session.processPid();
+          pid = started.processPid();
+          return true;
         } catch (err) {
-          if (Date.now() > deadline) throw err;
-          await Bun.sleep(25);
+          lastError = err;
+          return false;
         }
-      }
+      }, 5_000);
+      if (!found) throw lastError;
       const name = execFileSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim();
       expect(name.split("/").at(-1)).toBe("sleep");
     } finally {
