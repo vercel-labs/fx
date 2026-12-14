@@ -7174,6 +7174,13 @@ describe("acp: model-independent", () => {
           const summaries = gateway.requests.slice(before);
           expect(summaries.length).toBeGreaterThanOrEqual(1);
           for (const request of summaries) expect(request.body).not.toContain("compacts only right before a request");
+
+          const afterCompact = gateway.requests.length;
+          const next = await noticeTurn(client, "Continue after compact.");
+          expect(next.stopReason).toBe("end_turn");
+          expect(gateway.requests).toHaveLength(afterCompact + 1);
+          expect(gateway.requests[afterCompact]!.body).not.toContain("compacts only right before a request");
+          expect(next.messages.map((message) => message.text).join("")).toContain("ACP_AFTER_COMPACT_OWN_SUMMARY");
           expect(client.stderr).toBe("");
         } finally {
           await client?.close();
