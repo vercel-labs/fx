@@ -5,6 +5,8 @@
     ir_size.py --libllvm <libLLVM.dylib> sparse-constants <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> overlay-constants <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> overlay-pointer-constants <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> zero-fill-globals <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> compact-error-names <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> expand-constant-exprs <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> swap-compares <in.bc> <out.bc>
     ir_size.py --libllvm <libLLVM.dylib> widen-constants <in.bc> <out.bc>
