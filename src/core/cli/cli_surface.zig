@@ -3830,8 +3830,18 @@ fn runLoginCommand(alloc: Allocator, cfg: Config, deps: RunDeps, rest: []const [
     return .handled_success;
 }
 
-/// `fx login google`, which starts the command trace first.
+/// `fx login google`, which starts the command trace first. On a terminal it
+/// holds bracketed paste mode from the sign-in's start to the end, as
+/// `fx mod add` does, so a paste during the sign-in has markers and never
+/// answers the retry question; what the sign-in reads from stdin goes
+/// through the same paste tracker, and the end finishes a paste or line it
+/// read part of (vercel-labs/fx/206, FXC-4585).
 fn runGooglePlanLogin(alloc: Allocator, cfg: Config, deps: RunDeps) !RunResult {
+    var decision: decision_line.OneShot = .{};
+    decision.beginSpan();
+    defer decision.endSpan();
+    login_flow.stdin_watch = if (decision.span) .{ .ctx = &decision, .note = noteSignInRead } else null;
+    defer login_flow.stdin_watch = null;
     const email = runGoogleLoginAttempt(alloc, cfg, deps, false) catch |err| switch (err) {
         error.GoogleScopeMissing => blk: {
             try writeStderr(deps, "Google did not grant permission to run Gemini models on your Google AI Ultra plan.\n");
@@ -3839,7 +3849,7 @@ fn runGooglePlanLogin(alloc: Allocator, cfg: Config, deps: RunDeps) !RunResult {
                 try writeStderr(deps, "Run fx login google to try again.\n");
                 return .handled_failure;
             }
-            if (!try promptYesNoConsentRetry(deps)) {
+            if (!try promptYesNoConsentRetry(deps, &decision)) {
                 return .handled_failure;
             }
             break :blk runGoogleLoginAttempt(alloc, cfg, deps, true) catch |retry_err| {
@@ -3932,14 +3942,19 @@ fn handleGoogleLoginError(alloc: Allocator, deps: RunDeps, err: anyerror) !RunRe
     }
 }
 
-fn promptYesNoConsentRetry(deps: RunDeps) !bool {
-    return promptYesNoConsentRetryFromFd(deps, std.posix.STDIN_FILENO);
+/// `login_flow.stdin_watch` for `fx login google`'s span.
+fn noteSignInRead(ctx: *anyopaque, bytes: []const u8) void {
+    const decision: *decision_line.OneShot = @ptrCast(@alignCast(ctx));
+    decision.noteRead(bytes);
 }
 
-fn promptYesNoConsentRetryFromFd(deps: RunDeps, fd: std.posix.fd_t) !bool {
+fn promptYesNoConsentRetry(deps: RunDeps, decision: *decision_line.OneShot) !bool {
+    return promptYesNoConsentRetryFromFd(deps, std.posix.STDIN_FILENO, decision);
+}
+
+fn promptYesNoConsentRetryFromFd(deps: RunDeps, fd: std.posix.fd_t, decision: *decision_line.OneShot) !bool {
     // Only a "y" or "yes" typed after the question shows, outside every
     // paste, signs in again (`decision_line.zig`). Another fd is a test's.
-    var decision: decision_line.OneShot = .{};
     if (fd == std.posix.STDIN_FILENO) decision.begin();
     defer decision.end();
     // A closed stderr pipe ends the command as an output reader gone (exit 141). Only this prompt
@@ -11707,30 +11722,31 @@ test "FXC-2271: handleGoogleLoginError propagates terminal gone errors and prese
 }
 
 test "FXC-2271: promptYesNoConsentRetry propagates OutputReaderGone on write and keeps non-gone failure false" {
+    var one_shot: decision_line.OneShot = .{};
     const alloc = std.testing.allocator;
     var cap = CaptureOutput.init(alloc);
     defer cap.deinit();
 
     var gone_deps = cap.deps();
     gone_deps.write_stderr = writeOutputReaderGone;
-    try std.testing.expectError(error.OutputReaderGone, promptYesNoConsentRetry(gone_deps));
+    try std.testing.expectError(error.OutputReaderGone, promptYesNoConsentRetry(gone_deps, &one_shot));
 
     var other_deps = cap.deps();
     other_deps.write_stderr = writeUnexpected;
-    try std.testing.expectEqual(false, try promptYesNoConsentRetry(other_deps));
+    try std.testing.expectEqual(false, try promptYesNoConsentRetry(other_deps, &one_shot));
 
     if (comptime builtin.target.os.tag != .windows and builtin.link_libc) {
         const closed_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
         _ = std.c.close(closed_pipe[1]);
         defer _ = std.c.close(closed_pipe[0]);
-        try std.testing.expectEqual(false, try promptYesNoConsentRetryFromFd(cap.deps(), closed_pipe[0]));
+        try std.testing.expectEqual(false, try promptYesNoConsentRetryFromFd(cap.deps(), closed_pipe[0], &one_shot));
 
         const yes_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
         defer _ = std.c.close(yes_pipe[0]);
         const write_file: std.Io.File = .{ .handle = yes_pipe[1], .flags = .{ .nonblocking = false } };
         try write_file.writeStreamingAll(io_mod.getIo(), "yes\n");
         _ = std.c.close(yes_pipe[1]);
-        try std.testing.expectEqual(true, try promptYesNoConsentRetryFromFd(cap.deps(), yes_pipe[0]));
+        try std.testing.expectEqual(true, try promptYesNoConsentRetryFromFd(cap.deps(), yes_pipe[0], &one_shot));
     }
 }
 
@@ -11739,20 +11755,22 @@ fn writeBrokenPipe(_: ?*anyopaque, _: []const u8) !void {
 }
 
 test "FXC-2465: promptYesNoConsentRetry propagates BrokenPipe and OutputReaderGone from the stderr write" {
+    var one_shot: decision_line.OneShot = .{};
     const alloc = std.testing.allocator;
     var cap = CaptureOutput.init(alloc);
     defer cap.deinit();
 
     var broken_deps = cap.deps();
     broken_deps.write_stderr = writeBrokenPipe;
-    try std.testing.expectError(error.BrokenPipe, promptYesNoConsentRetry(broken_deps));
+    try std.testing.expectError(error.BrokenPipe, promptYesNoConsentRetry(broken_deps, &one_shot));
 
     var gone_deps = cap.deps();
     gone_deps.write_stderr = writeOutputReaderGone;
-    try std.testing.expectError(error.OutputReaderGone, promptYesNoConsentRetry(gone_deps));
+    try std.testing.expectError(error.OutputReaderGone, promptYesNoConsentRetry(gone_deps, &one_shot));
 }
 
 test "FXC-2465: promptYesNoConsentRetryFromFd returns TerminalHungUp on a closed pty on every platform" {
+    var one_shot: decision_line.OneShot = .{};
     const test_pty = @import("../shared/test_pty.zig");
     if (comptime builtin.target.os.tag == .windows or !builtin.link_libc) return error.SkipZigTest;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
@@ -11762,5 +11780,5 @@ test "FXC-2465: promptYesNoConsentRetryFromFd returns TerminalHungUp on a closed
     const pty = try test_pty.TestPty.open();
     defer _ = std.c.close(pty.slave);
     _ = std.c.close(pty.master);
-    try std.testing.expectError(error.TerminalHungUp, promptYesNoConsentRetryFromFd(cap.deps(), pty.slave));
+    try std.testing.expectError(error.TerminalHungUp, promptYesNoConsentRetryFromFd(cap.deps(), pty.slave, &one_shot));
 }

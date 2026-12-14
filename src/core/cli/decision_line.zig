@@ -35,6 +35,10 @@ const one_shot_tainted_notice = "Input came before the question showed, so this 
 /// rest of the line before it goes on.
 const one_shot_open_line_notice = "Input came before the question showed, so this counts as no. Press Enter to go on.\n";
 
+/// The line fx writes when it must read the rest of a typed line before it
+/// gives the terminal back (`OneShot.settle`).
+const settle_line_notice = "\nWaiting for the end of a line typed before fx exits. Press Enter to go on.\n";
+
 /// The line a decision prompt writes when its drop was tainted.
 pub const tainted_notice = "Input from a paste was still arriving, so this counts as no.\n";
 
@@ -250,6 +254,16 @@ pub const OneShot = struct {
         self.turnPasteModeOn();
     }
 
+    /// Notes bytes another reader in the span took from the terminal, such
+    /// as a sign-in's pasted callback URL: the span's end then finishes a
+    /// paste they opened, or a typed line they read part of (`settle`).
+    pub fn noteRead(self: *OneShot, bytes: []const u8) void {
+        for (bytes) |byte| switch (self.marks.feed(byte)) {
+            .marker, .pasted => {},
+            .typed => self.line_open = byte != '\n' and byte != '\r',
+        };
+    }
+
     fn beginInSpan(self: *OneShot) void {
         const drop = dropWaiting(std.posix.STDIN_FILENO, &self.marks, null, "before a [y/N] prompt in a command's paste mode");
         self.takeDrop(drop);
@@ -366,6 +380,9 @@ pub const OneShot = struct {
         }
         if (!self.line_open) return;
         debug_trace.logf("decision", "a line is still open as a [y/N] prompt ends: read to its end", .{});
+        if (!inputWaits(self.fd)) if (pasteModeTerminal()) |notice_fd| {
+            _ = std.c.write(notice_fd, settle_line_notice.ptr, settle_line_notice.len);
+        };
         const file: std.Io.File = .{ .handle = self.fd, .flags = .{ .nonblocking = false } };
         self.readRestOfLine(file) catch |err| debug_trace.logf("decision", "open line at the end of a prompt not read: {s}", .{@errorName(err)});
     }
@@ -580,6 +597,19 @@ test "a question that ends with a line a drop read part of reads the rest of tha
     question.end();
     try std.testing.expect(!question.line_open);
     try std.testing.expect(!inputWaits(pty.slave));
+}
+
+test "bytes another reader in the span took count for its end: a paste start opens a paste, a typed part opens a line" {
+    var span: OneShot = .{ .span = true };
+    span.noteRead("\x1b[200~echo A\n");
+    try std.testing.expect(span.marks.inside);
+    try std.testing.expect(!span.line_open);
+    span.noteRead("echo PWNED\n\x1b[201~");
+    try std.testing.expect(!span.marks.inside);
+    span.noteRead("ab");
+    try std.testing.expect(span.line_open);
+    span.noteRead("c\n");
+    try std.testing.expect(!span.line_open);
 }
 
 test "a span counts as open from beginSpan to endSpan, also with no terminal" {

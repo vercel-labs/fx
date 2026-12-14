@@ -692,6 +692,9 @@ const StdinManualUrlReader = struct {
             self.closed = true;
             return if (self.len == 0) null else self.buffer[0..self.len];
         }
+        // The command's paste tracker sees every byte read, also those after
+        // the line's end that this read drops.
+        login_flow.noteStdinBytes(chunk[0..read_len]);
         const line_end = std.mem.findScalar(u8, chunk[0..read_len], '\n') orelse read_len;
         if (line_end > self.buffer.len - self.len) return error.GoogleCallbackUrlTooLong;
         @memcpy(self.buffer[self.len..][0..line_end], chunk[0..line_end]);
