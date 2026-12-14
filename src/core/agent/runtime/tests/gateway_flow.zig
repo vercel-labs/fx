@@ -10599,6 +10599,58 @@ test "processQueuedPrompt keeps the paragraph break when a tool with a row follo
     try std.testing.expectEqualStrings("Let me compute.\n\nThe answer is 2.", hooks.finish_assistant_text.?);
 }
 
+test "steering after a reply that follows a provider-run tool keeps the reply's text" {
+    const alloc = std.testing.allocator;
+    const Case = struct { name: []const u8, tool: []const u8 };
+    const cases = [_]Case{
+        .{ .name = "a web search, which has a row", .tool = "exa_search" },
+        .{ .name = "code execution, which has no row", .tool = "code_execution" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        const calls = [_]ToolCall{.{
+            .id = "provider_tool_1",
+            .name = case.tool,
+            .arguments_json = "{}",
+            .provider_result = "{\"result\":\"2\"}",
+            .provenance = .provider_executed,
+        }};
+        const completions = [_]FakeCompletion{
+            .{
+                .chunks = &.{"Let me look that up first."},
+                .streamed_tool_starts = &calls,
+                .streamed_provider_results = &calls,
+                .chunks_after_tool_starts = &.{"\n\nThe answer to the question is 2."},
+                .content = "Let me look that up first.\n\nThe answer to the question is 2.",
+                .tool_calls = &calls,
+                .finish_reason = .stop,
+            },
+            .{ .chunks = &.{"Here is the follow-up answer, 3."}, .content = "Here is the follow-up answer, 3." },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        // The steering came while the first reply streamed, so the turn takes
+        // it as the reply ends and sends the next request in the same turn.
+        const steering = [_][]const u8{"a new model?"};
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        hooks.steering_messages = &steering;
+        hooks.steering_take_at = 2;
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+        const first_reply = "Let me look that up first.\n\nThe answer to the question is 2.";
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        try expectBodyContainsInOrder(&gateway, 1, &.{ "Let me look that up first.", "The answer to the question is 2.", "a new model?" });
+        try std.testing.expectEqualStrings("Here is the follow-up answer, 3.", hooks.finish_assistant_text.?);
+        try std.testing.expectEqual(@as(usize, 1), hooks.history_turns.items.len);
+        const execution = hooks.history_turns.items[0].assistant.execution;
+        try std.testing.expectEqual(@as(usize, 1), execution.steering.len);
+        try std.testing.expectEqualStrings(first_reply, execution.steering[0].assistant_prefix.?);
+    }
+}
+
 test "processQueuedPrompt ends a failed turn with an answer break after its text" {
     const alloc = std.testing.allocator;
     const failed = [_]ToolCall{toolCall("call_read_malformed", "read_file", "{\"path\":\"a\"}")};

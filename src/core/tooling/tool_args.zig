@@ -219,13 +219,8 @@ pub const ArgsDecoder = struct {
     /// advertises, so a misspelled or unknown field never runs as if the
     /// call had left it out. A null asks for nothing and passes.
     pub fn onlyFields(self: *ArgsDecoder, args: std.json.ObjectMap, comptime fields: []const []const u8) Error!void {
-        const field_list = comptime commaList(fields);
-        var entries = args.iterator();
-        while (entries.next()) |entry| {
-            if (entry.value_ptr.* == .null) continue;
-            if (isOneOf(entry.key_ptr.*, fields)) continue;
-            return self.fail("{s} has no field {f}; its fields are {s}", .{ self.tool, std.json.fmt(entry.key_ptr.*, .{}), field_list });
-        }
+        const name = firstUnknownField(args, fields) orelse return;
+        return self.fail("{s} has no field {f}; its fields are {s}", .{ self.tool, std.json.fmt(name, .{}), comptime fieldList(fields) });
     }
 
     fn stringFailure(self: *ArgsDecoder, key: []const u8) Error {
@@ -259,7 +254,20 @@ pub fn isOneOf(name: []const u8, names: []const []const u8) bool {
     return false;
 }
 
-fn commaList(comptime names: []const []const u8) []const u8 {
+/// The first field of `args` outside `fields` that asks for something, or
+/// null when there is none. A null asks for nothing, so it never counts.
+pub fn firstUnknownField(args: std.json.ObjectMap, fields: []const []const u8) ?[]const u8 {
+    var entries = args.iterator();
+    while (entries.next()) |entry| {
+        if (entry.value_ptr.* == .null) continue;
+        if (isOneOf(entry.key_ptr.*, fields)) continue;
+        return entry.key_ptr.*;
+    }
+    return null;
+}
+
+/// `fields` as the text a refusal lists them in, such as "path, count".
+pub fn fieldList(comptime names: []const []const u8) []const u8 {
     var list: []const u8 = "";
     for (names, 0..) |name, index| list = list ++ (if (index == 0) "" else ", ") ++ name;
     return list;

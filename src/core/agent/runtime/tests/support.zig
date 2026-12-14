@@ -913,6 +913,9 @@ pub const FakeAgentRuntimeDeps = struct {
     /// from it and publishes its events and tool lifecycle to it. Its queue,
     /// events, and taken steering use `alloc`.
     steering_worker: ?*worker_runtime.WorkerRuntime = null,
+    /// Whether `steering_worker` read the turn as working on a step's tools as each model request was admitted.
+    tools_phase_at_admit: [4]?bool = @splat(null),
+    admitted_by_worker: usize = 0,
     /// Closes `steering_worker`'s queue for the exit as the first model request is about to leave, as an
     /// exit that begins then does, and keeps its count in `exit_count` and what was still queued in
     /// `exit_queue_left`.
@@ -1309,6 +1312,10 @@ pub const FakeAgentRuntimeDeps = struct {
     fn admitWorkerModelRequest(raw: *anyopaque, turn_id: u64) bool {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         const worker = self.steering_worker.?;
+        if (self.admitted_by_worker < self.tools_phase_at_admit.len) {
+            self.tools_phase_at_admit[self.admitted_by_worker] = worker.tool_phase_step_id != null;
+        }
+        self.admitted_by_worker += 1;
         if (self.exit_closes_queue_before_admit and self.exit_queue_left == null) {
             self.exit_queue_left = worker.queuedPromptCount();
             self.exit_count = worker.closeQueueForExit();
@@ -2845,3 +2852,19 @@ pub fn logIndex(hooks: *const FakeAgentRuntimeDeps, needle: []const u8) ?usize {
 pub fn toolCall(id: []const u8, name: []const u8, args: []const u8) ToolCall {
     return .{ .id = id, .name = name, .arguments_json = args };
 }
+
+/// Sets the turn's cancel flag once, in the first pulse after the host ran
+/// `executions` tool calls, as steering that cancels the turn does once.
+pub const SteerAfterExecutionsPulse = struct {
+    cancel_flag: *std.atomic.Value(bool),
+    hooks: *const FakeAgentRuntimeDeps,
+    executions: usize,
+    fired: bool = false,
+
+    pub fn run(raw: *anyopaque) anyerror!void {
+        const self: *SteerAfterExecutionsPulse = @ptrCast(@alignCast(raw));
+        if (self.fired or self.hooks.executed_names.items.len < self.executions) return;
+        self.fired = true;
+        self.cancel_flag.store(true, .seq_cst);
+    }
+};

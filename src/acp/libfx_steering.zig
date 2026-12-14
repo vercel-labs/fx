@@ -688,6 +688,15 @@ test "libfx steering runtime preserves order and releases drained storage" {
     try std.testing.expectEqual(@as(usize, 0), runtime.queued_bytes);
 }
 
+test "live steering v2 keeps the limits of ACP's steering queue" {
+    // An ACP steer that fits this queue must fit the live steering state too,
+    // so the two hosts refuse the same messages.
+    const live_steering = @import("../core/live_steering/live_steering.zig");
+    try std.testing.expectEqual(max_message_bytes, live_steering.max_message_bytes);
+    try std.testing.expectEqual(max_messages, live_steering.max_inputs);
+    try std.testing.expectEqual(max_queued_bytes, live_steering.max_queued_bytes);
+}
+
 test "libfx steering runtime bounds each message and total queue" {
     const alloc = std.testing.allocator;
     var runtime: Runtime = .{};

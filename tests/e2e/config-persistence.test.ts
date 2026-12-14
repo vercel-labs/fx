@@ -19,6 +19,7 @@ import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
 import { readStatusPanel } from "./info-panel";
+import { waitForCondition } from "./fixtures/shared-helpers";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -1623,6 +1624,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
     "settings persistence remains available when session storage is unavailable",
     async () => {
       const root = mkdtempSync(join(tmpdir(), "fx-config-first-write-"));
+      let gateway: ReturnType<typeof startFakeGateway> | null = null;
       try {
         const home = join(root, "home");
         const workspace = join(root, "workspace");
@@ -1634,31 +1636,41 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         mkdirSync(workspace);
         const workspaceRoot = realpathSync(workspace);
 
+        // A local gateway, so the public catalog and its saved copy come from it and not from the network.
+        gateway = startFakeGateway([]);
         session = await TmuxSession.create({
           cwd: workspaceRoot,
           env: {
             ...NO_AUTH,
             HOME: home,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
           },
           stderrPath,
         });
         await session.waitForText("Run /help", TIMEOUT);
         await session.sendText("/statusline context");
         await session.waitForText("statusline: context:", TIMEOUT);
+        const copies = join(home, ".fx", "model-catalog");
+        const copySaved = await waitForCondition(() => existsSync(copies) && readdirSync(copies).some((name) => name.endsWith(".json")), TIMEOUT);
+        expect(copySaved).toBe(true);
         await session.sendText("/quit");
         await session.waitForSessionEnd(TIMEOUT);
         session = null;
 
-        expect(tree(home)).toEqual([
+        expect(tree(home).map((path) => path.replace(/^\.fx\/model-catalog\/[0-9a-f]{64}\.json$/, ".fx/model-catalog/<sha256>.json"))).toEqual([
           ".fx",
           ".fx/diagnostics",
           ".fx/diagnostics/last-shutdown.json",
           ".fx/history.jsonl",
           ".fx/history.lock",
+          ".fx/model-catalog",
+          ".fx/model-catalog/<sha256>.json",
           ".fx/sessions",
           ".fx/settings.json",
           ".fx/settings.lock",
         ]);
+        expect(statSync(copies).mode & 0o777).toBe(0o700);
+        for (const name of readdirSync(copies)) expect(statSync(join(copies, name)).mode & 0o777).toBe(0o600);
         expect(statSync(join(home, ".fx")).mode & 0o777).toBe(0o700);
         expect(statSync(join(home, ".fx", "diagnostics")).mode & 0o777).toBe(0o700);
         expect(statSync(join(home, ".fx", "diagnostics", "last-shutdown.json")).mode & 0o777).toBe(0o600);
@@ -1668,6 +1680,7 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
         expect(statSync(join(home, ".fx", "settings.lock")).mode & 0o777).toBe(0o600);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
       } finally {
+        gateway?.stop();
         rmSync(root, { recursive: true, force: true });
       }
     },

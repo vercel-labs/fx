@@ -155,7 +155,7 @@ L22 to L27 and L29 are laws of context requests, which the model and the core bo
 
 ### Context requests (core built; the wire takes them later)
 
-A command may ask about its own session: `hello`, `info`, or `status`. The model has them (`ContextRequest` in `spec/McpCall.tla`), and the core takes them (`context_request`, `onContextRequest` in `core.zig`); the wire and `fx session info` and `fx session status` send them in a later change (`finish:F3`).
+A command may ask about its own session: `hello`, `info`, or `status`. The model has them (`ContextRequest` in `spec/McpCall.tla`), and the core takes them (`context_request`, `onContextRequest` in `core.zig`). The wire takes `hello` and `info`, and the bridge answers each at once with the facts its shell gave `register` for the token's command (`answerContext` and `Facts` in `bridge.zig`); `fx session info` sends `info`. `status` and `fx session status` come in a later change (`finish:F3`).
 
 - **Checks**: a request's checks in the same order, closed, token, version, and not load (`ContextRefusal`), since a context request takes no entry. It holds no room, waits for no turn, and never reaches the permission check or a call (L22, L24); one that fails a check gets no answer (L27).
 - **Answer**: one `answer` effect with the op and the session and agent of the token's owner. A registration carries its session, set by `owner_added`, so two sessions in one process, as in ACP, each hear about their own (L23).

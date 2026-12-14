@@ -518,6 +518,7 @@ fn startV2Session(
         server.prepareCredentialForProvider(state, plan.provider) catch |err|
             return state.writer.writeError(alloc, msg.id, server.signInRequiredError(err, plan.provider) orelse return err);
     defer if (staged_credential) |*credential| credential.deinit(alloc);
+    try server.settleStartupCredentialForSessionStart(state, plan.waitsForTeam());
     // The new session replaces the active one, so its prompt ends first and
     // the wait below holds no prompt's `session/cancel` or EOF.
     server.cancelAndReapActivePrompt(state);

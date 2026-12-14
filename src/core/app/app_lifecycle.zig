@@ -270,7 +270,7 @@ fn installAbnormalExitHandlersWithProgress(
 
 /// The exit's last words, which every end of it writes: its own end, a cut,
 /// and a close signal's handler.
-pub const ExitLastWords = struct {
+const ExitLastWords = struct {
     /// The notices no frame showed yet, one a line (`OwedNotices.take`).
     owed_notices: []const u8 = "",
     /// The prompts the exit drops that no session keeps (R3.8).
@@ -868,7 +868,8 @@ pub const LaunchViewportConfig = struct {
 /// Places fx's first row, right before the first frame: where the launch
 /// cursor answer puts it, the row below the shell's text. Only when the
 /// terminal did not answer within `launch_cursor.cursor_reply_deadline_ms`
-/// of the query does fx put it at the footer row, and it traces
+/// of the query, or answered the theme probe's later query first, does fx
+/// put it at the footer row, and it traces
 /// `launch_cursor_unknown` (`tests/tla/flow_ledger/FlowLedger.tla`
 /// `NoInventedRows`). The interactive terminal modes are already on
 /// (`bootstrapInteractiveApp`).

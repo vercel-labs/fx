@@ -96,6 +96,7 @@ test {
     _ = @import("core/profiles/started_with.zig");
     _ = @import("core/rex_rule/plan.zig");
     _ = @import("core/rex_rule/records.zig");
+    _ = @import("core/session/draft_file.zig");
     _ = @import("core/session/session_codec.zig");
     _ = @import("core/session/session_event.zig");
     _ = @import("core/session/session_summary_codec.zig");
@@ -175,4 +176,5 @@ test {
     _ = @import("core/shared/theme_retint.zig");
     _ = @import("core/shared/zstd_decompress.zig");
     _ = @import("core/regex/regex_fuzz.zig");
+    _ = @import("core/model_catalog_cache/model_catalog_cache.zig");
 }

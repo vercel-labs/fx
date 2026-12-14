@@ -681,8 +681,9 @@ Quit ==
     /\ UNCHANGED extra
     /\ UNCHANGED kept
 
-(* Teardown frees the screen once the worker ended: `finalizePersistence` *)
-(* joins the picker's open before `App.deinit` frees the shell.           *)
+(* Teardown frees the screen once the worker ended. The persistence's end *)
+(* hands a running open off (`handed_off`), and `App.deinit` awaits the   *)
+(* handed-off tasks (`awaitHandedOffTasks`) before it frees the shell.    *)
 FreeShell ==
     /\ quitting
     /\ ~shellFreed

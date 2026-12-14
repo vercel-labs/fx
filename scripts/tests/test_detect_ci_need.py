@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import functools
 import json
 import os
 import pathlib
@@ -12,6 +11,7 @@ import unittest
 from unittest import mock
 
 from scripts.tests.git_env import run_git
+from scripts.tests.job_files import files_a_path_names, files_git_would_track, files_job_runs
 from scripts.tests.workflow_text import workflow_jobs
 
 
@@ -19,18 +19,9 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "detect-ci-need.sh"
 GATED_STEP = re.compile(r"needs\.ci-need\.outputs\.([a-z_]+) == 'true'")
 CHECK_OUTPUTS = frozenset({"acp", "libfx", "managed_execution", "mcp", "subagent", "transcript_window"})
-# A path a step or a shell script names: from the repository root, or from the
-# script's folder with ./ or ../. It may be a file, a folder, or a glob.
-PATH_TOKEN = re.compile(r"""(?:^|[\s"'=(])((?:\.\.?/|(?:scripts|sdk|tests)/)[\w./*-]*[\w*])""")
-SCRIPT_BESIDE = re.compile(r"""\$\(dirname\b[^)]*\)/([\w.-]+\.sh)""")
-BUN_RUN = re.compile(r"""\bbun\s+run\s+([\w:-]+)""")
-# Only relative specifiers: a package such as bun:test or node:fs is not a
-# file of this repository.
-RELATIVE_IMPORT = re.compile(r"""(?:\bfrom\s+|\bimport\s*\(\s*|\bimport\s+)["'](\.\.?/[^"']+)["']""")
-# tests/tla/drivers/lib/context.ts loads these from tests/e2e/ by name.
-E2E_MODULE = re.compile(r"""\btargetModule\(\s*["']([^"']+)["']\s*\)""")
-E2E_HELPERS = re.compile(r"""\btargetHelpers\(\s*\)""")
-IMPORT_SUFFIXES = ("", ".ts", ".mjs", ".js")
+# The job that runs the detector. The files it runs decide every check, so a
+# change to any of them starts every check.
+DETECTOR_JOB = "ci-need"
 GUARD_DEADLINE_SECONDS = 60
 AUTHOR = {
     "GIT_AUTHOR_NAME": "Test",
@@ -38,132 +29,21 @@ AUTHOR = {
     "GIT_COMMITTER_NAME": "Test",
     "GIT_COMMITTER_EMAIL": "test@example.com",
 }
-LOADABLE_SUFFIXES = (".ts", ".mjs", ".js", ".sh", ".py")
-
-
-@functools.cache
-def files_git_would_track(root: pathlib.Path) -> frozenset[str]:
-    """Every file of the repository at `root` that git tracks or would track:
-    committed, staged, or new and not ignored by the repository's own
-    .gitignore files. Ignored output, such as node_modules/, .zig-cache/, and
-    zig-out/, is left out; a user's global or per-clone excludes are not
-    read. Read once for each root."""
-    listed = run_git(root, "ls-files", "-z", "--cached", "--others", "--exclude-per-directory=.gitignore")
-    return frozenset(path for path in listed.split("\0") if path)
-
-
-def repository_path(root: pathlib.Path, candidate: pathlib.Path) -> str | None:
-    """`candidate`'s plain path relative to `root`, with no ./ and no //, and
-    "" for `root` itself; None when it is outside `root`."""
-    try:
-        relative = candidate.resolve().relative_to(root.resolve()).as_posix()
-    except ValueError:
-        return None
-    return "" if relative == "." else relative
-
-
-def repository_file(root: pathlib.Path, candidate: pathlib.Path) -> str | None:
-    """`candidate`'s plain path relative to `root` when it is a file of that
-    repository (`files_git_would_track`)."""
-    relative = repository_path(root, candidate)
-    if relative is None or not candidate.is_file():
-        return None
-    return relative if relative in files_git_would_track(root) else None
-
-
-def files_a_path_names(root: pathlib.Path, base: pathlib.Path, token: str) -> set[str]:
-    """The files of the repository at `root` that `token`, read from `base`,
-    names: the file itself, every loadable file under a folder, or the files
-    a glob matches."""
-    target = base / token
-    folder = repository_path(root, target)
-    if folder is None:
-        return set()
-    if "*" in token:
-        matches = [path for path in base.glob(token) if path.is_file()]
-    elif target.is_dir():
-        prefix = f"{folder}/" if folder else ""
-        matches = [root / path for path in files_git_would_track(root)
-                   if path.startswith(prefix) and path.endswith(LOADABLE_SUFFIXES)]
-    else:
-        matches = [target]
-    return {found for path in matches if (found := repository_file(root, path))}
-
-
-def files_shell_text_names(
-    root: pathlib.Path, folder: pathlib.Path, text: str, started: set[tuple[pathlib.Path, str]] | None = None,
-) -> set[str]:
-    """The files that shell `text` run from `folder` names: paths from the
-    repository root or from `folder`, scripts beside it through
-    `$(dirname "$0")`, and the `package.json` scripts it starts with
-    `bun run`. `started` holds the scripts already read, so scripts that
-    start each other are read once."""
-    named: set[str] = set()
-    for token in PATH_TOKEN.findall(text):
-        base = folder if token.startswith(".") else root
-        named |= files_a_path_names(root, base, token)
-    for name in SCRIPT_BESIDE.findall(text):
-        if found := repository_file(root, folder / name):
-            named.add(found)
-    package = folder / "package.json"
-    if package.is_file():
-        scripts = json.loads(package.read_text(encoding="utf-8")).get("scripts", {})
-        started = set() if started is None else started
-        for name in BUN_RUN.findall(text):
-            if name in scripts and (folder, name) not in started:
-                started.add((folder, name))
-                named |= files_shell_text_names(root, folder, scripts[name], started)
-    return named
-
-
-def files_one_file_loads(root: pathlib.Path, path: str) -> set[str]:
-    """The files of the repository at `root` that `path` loads itself: a TS
-    or JS file's relative imports and the tests/e2e/ helpers it loads by name,
-    and what a shell script names (`files_shell_text_names`). Comment lines
-    are left out."""
-    source = root / path
-    lines = [line for line in source.read_text(encoding="utf-8", errors="replace").splitlines()
-             if not line.lstrip().startswith(("#", "//", "*"))]
-    text = "\n".join(lines)
-    loaded: set[str] = set()
-    if path.endswith(IMPORT_SUFFIXES[1:]):
-        for specifier in RELATIVE_IMPORT.findall(text):
-            for suffix in IMPORT_SUFFIXES:
-                found = repository_file(root, source.parent / f"{specifier}{suffix}")
-                if found:
-                    loaded.add(found)
-                    break
-        e2e = root / "tests" / "e2e"
-        names = E2E_MODULE.findall(text) + (["tmux-helpers.ts"] if E2E_HELPERS.search(text) else [])
-        loaded |= {found for name in names if (found := repository_file(root, e2e / name))}
-    if path.endswith(".sh"):
-        loaded |= files_shell_text_names(root, source.parent, text)
-    return loaded
-
-
-def files_and_what_they_load(root: pathlib.Path, named: set[str]) -> set[str]:
-    """`named` and every file they load, and those load, in turn."""
-    found = set(named)
-    waiting = sorted(named)
-    while waiting:
-        for loaded in files_one_file_loads(root, waiting.pop()):
-            if loaded not in found:
-                found.add(loaded)
-                waiting.append(loaded)
-    return found
 
 
 def files_each_gated_job_runs(root: pathlib.Path = REPO_ROOT) -> dict[str, set[str]]:
     """Map each ci-need output to the files of the repository at `root` that
-    the jobs it gates run: the files and folders their steps name, comment
-    lines left out, and every file those load (`files_one_file_loads`)."""
-    named: dict[str, set[str]] = {}
+    the jobs it gates run (`job_files.files_job_runs`), and that the detector's
+    own job runs, for every output."""
+    runs: dict[str, set[str]] = {}
     workflow = (root / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    for body in workflow_jobs(workflow).values():
+    for job, body in workflow_jobs(workflow).items():
         text = "\n".join(line for line in body.splitlines() if not line.lstrip().startswith("#"))
-        for output in set(GATED_STEP.findall(text)):
-            named.setdefault(output, set()).update(files_shell_text_names(root, root, text))
-    return {output: files_and_what_they_load(root, paths) for output, paths in named.items()}
+        outputs = CHECK_OUTPUTS if job == DETECTOR_JOB else set(GATED_STEP.findall(text))
+        files = files_job_runs(root, body) if outputs else set()
+        for output in outputs if files else ():
+            runs.setdefault(output, set()).update(files)
+    return runs
 
 
 class DetectCiNeedTests(unittest.TestCase):
@@ -793,6 +673,7 @@ jobs:
             ".github/workflows/ci.yml",
             "scripts/detect-ci-need.sh",
             "scripts/ci-diff-base.sh",
+            "scripts/clean-git.sh",
             "scripts/download-tla2tools.sh",
             "scripts/download-verified.sh",
         ), libfx=True, mcp=True, transcript_window=True, subagent=True, managed_execution=True, acp=True)
