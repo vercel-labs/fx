@@ -645,6 +645,7 @@ const DecodeUndo = struct {
     blocks_len: usize,
     display: transcript_blocks.CommandOutputDisplayState,
     render: CommandOutputRenderPolicy,
+    notes: ?derived.Notes,
     block: ?SavedBlock,
 
     const SavedBlock = struct {
@@ -670,6 +671,7 @@ const DecodeUndo = struct {
             .blocks_len = notebook.command_output_blocks.items.len,
             .display = notebook.command_output_display,
             .render = shell.command_output_render,
+            .notes = if (comptime hasNotebookField(@TypeOf(shell.*), "derived")) notebook.derived.notes() else null,
             .block = null,
         };
         const index = block_index orelse return undo;
@@ -712,6 +714,7 @@ const DecodeUndo = struct {
         replaceable_line.restore(notebook, self.replaceable);
         notebook.command_output_display = self.display;
         shell.command_output_render = self.render;
+        if (comptime hasNotebookField(@TypeOf(shell.*), "derived")) notebook.derived.restoreNotes(self.notes.?);
     }
 
     fn restoreBlock(block: *CommandOutputBlock, alloc: Allocator, saved: SavedBlock) void {
@@ -769,7 +772,11 @@ fn prepareBlockEntryUpdates(shell: anytype, alloc: Allocator, block_index: usize
     if (projection.entries.items.len == 0) return updates;
 
     const entries = shell.notebook.entries.items;
-    const first = lastEntryIndexWithId(entries, projection.entries.items[0].entry_id) orelse 0;
+    // A pruned range's anchor can sit before the block's first line.
+    var first = lastEntryIndexWithId(entries, projection.entries.items[0].entry_id) orelse 0;
+    for (block.pruned_ranges.items) |range| {
+        first = @min(first, lastEntryIndexWithId(entries, range.anchor_entry_id) orelse 0);
+    }
     var entry_indices: std.AutoHashMapUnmanaged(u32, usize) = .empty;
     defer entry_indices.deinit(alloc);
     for (entries[first..], first..) |entry, index| {
@@ -2277,10 +2284,25 @@ pub fn renderFullDetailCommandOutputRecordInterruptible(
     cols: u16,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) ![]u8 {
+    return renderFullDetailCommandRowsInterruptible(alloc, styles, text, cols, checkpoint, false);
+}
+
+/// `renderFullDetailCommandOutputRecordInterruptible` for the last rows of
+/// a record's line, whose first row goes on from a row with the line's word
+/// on it when `first_row_has_word` is set
+/// (`assistant_wrap.wrapLiteralToolOutputFromRowInterruptible`).
+pub fn renderFullDetailCommandRowsInterruptible(
+    alloc: Allocator,
+    styles: Styles,
+    text: []const u8,
+    cols: u16,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    first_row_has_word: bool,
+) ![]u8 {
     // The record counts as work even when it is empty, which its wrap does
     // not count, so thousands of empty lines still poll (R2.1).
     try build_checkpoint.tick(checkpoint);
-    const wrapped = try assistant_wrap.wrapLiteralToolOutputInterruptible(alloc, text, cols, checkpoint);
+    const wrapped = try assistant_wrap.wrapLiteralToolOutputFromRowInterruptible(alloc, text, cols, checkpoint, first_row_has_word);
     defer alloc.free(wrapped);
 
     var out: std.ArrayList(u8) = .empty;
@@ -2737,6 +2759,7 @@ pub fn trimFinishedCommandOutputBlock(shell: anytype, alloc: Allocator, index: u
             if (entry_indices.get(id)) |entry_idx| {
                 var raw = &shell.notebook.entries.items[entry_idx].raw_bytes;
                 raw.tail_trimmed = true;
+                raw.trimmed_rows +|= 1;
                 if (raw.bytes.len > 0) {
                     alloc.free(raw.bytes);
                     raw.bytes = &.{};

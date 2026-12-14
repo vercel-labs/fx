@@ -32,9 +32,13 @@ NO_PERSONAL_FILES = ("-c", f"core.excludesFile={os.devnull}", "-c", f"core.attri
 def git_command(root: str | os.PathLike[str], *args: str) -> list[str]:
     """The command that runs git with `args` on the repository at `root`,
     with no personal excludes or attributes file. Run it in
-    `clean_git_environment`. `root` is made absolute, so a caller that also
-    starts git in `root` does not name a relative one twice."""
-    return ["git", "-C", os.path.abspath(root), *NO_PERSONAL_FILES, *args]
+    `clean_git_environment`. A relative `root` is made absolute, so a caller
+    that also starts git in `root` does not name it twice. The current
+    folder stays `.`: making it absolute asks the system for it, which
+    fails when it was deleted, while git names that itself."""
+    path = os.fspath(root)
+    folder = path if path == os.curdir else os.path.abspath(path)
+    return ["git", "-C", folder, *NO_PERSONAL_FILES, *args]
 
 
 def command_name(argv: Sequence[str]) -> str:

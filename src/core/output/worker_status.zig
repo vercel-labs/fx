@@ -112,12 +112,12 @@ pub const State = union(enum) {
 
     /// Whether Enter on an empty composer answers the wait shown, which
     /// resends the request. A daily limit or monthly allowance takes no
-    /// resend: only its own picker, a switch, or Esc ends it, as
-    /// `recovery.usesAnswer` says for `.user_continue`.
+    /// resend: only its own picker, a switch, or Esc ends it
+    /// (`recovery.Status.Need.takesContinue`).
     pub fn takesContinue(self: *const State) bool {
         return switch (self.*) {
             .route_recovery => |*status| status.status.kind == .need_user and
-                if (status.status.need) |need| need != .daily_limit else true,
+                if (status.status.need) |need| need.takesContinue() else true,
             .none, .api => false,
         };
     }

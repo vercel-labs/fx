@@ -146,7 +146,7 @@ async function startFx(
     `---\nname: review\ndescription: Review the current change\n---\n${MANAGED_REVIEW_BODY}\n`,
   );
   if (duplicateReview) {
-    const workspaceSkillRoot = join(workspace, "skills", "review-workspace");
+    const workspaceSkillRoot = join(workspace, ".fx", "skills", "review-workspace");
     mkdirSync(workspaceSkillRoot, { recursive: true });
     writeFileSync(
       join(workspaceSkillRoot, "SKILL.md"),
@@ -1631,7 +1631,7 @@ tmuxTest(
     await active.waitForPane(
       (pane) =>
         composerContains(pane, "review") &&
-        !composerContains(pane, "review · workspace skills/"),
+        !composerContains(pane, "review · workspace .fx"),
       TIMEOUT,
     );
     await active.sendLiteralText("history skill");
@@ -1650,7 +1650,7 @@ tmuxTest(
       (pane) =>
         composerContains(pane, "history skill") &&
         composerContains(pane, "review") &&
-        !composerContains(pane, "review · workspace skills/"),
+        !composerContains(pane, "review · workspace .fx"),
       TIMEOUT,
     );
     await active.sendKeys("Enter");

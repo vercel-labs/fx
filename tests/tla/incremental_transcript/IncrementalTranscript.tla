@@ -15,7 +15,10 @@
 \*   memo, floor     design A's derived caches and dirty floor, which live in
 \*                   the notebook beside the content (`derived/derived.zig`:
 \*                   the tool-group projection with the command output
-\*                   overrides, and its floor)
+\*                   overrides, and its floor). A row's override reads only
+\*                   its own entry and detail, so the code keeps the memo's
+\*                   overrides below the floor even when it projects the
+\*                   step again from its first row; `Out` folds both in
 \*   Begin..Commit   one store mutation (`store.zig`): today a shadow copy of
 \*                   the notebook (`cloneMutationState`) that is swapped in,
 \*                   but a command output write applies in place and puts

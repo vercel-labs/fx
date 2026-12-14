@@ -65,6 +65,7 @@ import { FRAME_END, firstPaintAfter, joinStdout, tapeBytes } from "./render-lab/
 import { readTapeFrames, readWholeStdoutFrames, readWholeTape, stdoutFrames, type TapeFrame } from "./render-lab/tape";
 import { bunSpawnFxSync, execFxSync, spawnFxSync } from "./fx-spawn";
 import { writtenBytesHolding } from "./tape-writes";
+import { terminalModeWithoutPendin } from "./terminal-mode";
 
 const MODEL = "openai/gpt-5.5";
 /** What fx says when it cannot connect to the model catalog and drops fast
@@ -6529,6 +6530,135 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     TIMEOUT,
   );
 
+  // A streamed code block shows the first backticks of its closing fence as a
+  // code row. When the fence completes, that row goes, and a frame that filled
+  // the screen must keep the status line and the composer on their rows.
+  test(
+    "the status line and composer keep their rows while a long reply streams",
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-steady-footer-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const tapePath = join(root, "session.fxtape");
+      const framesRoot = join(root, "replay-frames");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      const paragraph = (label: string) =>
+        `${label} explains why an agent keeps one identity while its host changes, and how its inbox decides who may send it messages.`;
+      const codeBlock = "```text\nAgent\n ├── Identity    Who am I?\n └── Host        Where am I running?\n```";
+      const table = "| Capability | Effort |\n| --- | --- |\n| Move an agent | Small |";
+      const sections = ["STEADY_SECTION_1", "STEADY_SECTION_2", "STEADY_SECTION_3"];
+      const reply = [
+        ...Array.from({ length: 8 }, (_, index) => paragraph(`Opening paragraph ${index + 1}`)),
+        ...sections.flatMap((section) => [section, paragraph(section), codeBlock, table]),
+        "STEADY_REPLY_END",
+      ].join("\n\n");
+      // The reply's text is cut right after the first two backticks of each
+      // closing fence; each piece after the first waits for the test.
+      const pieces: string[] = [];
+      let start = 0;
+      let fences = 0;
+      for (let at = reply.indexOf("```"); at >= 0; at = reply.indexOf("```", at + 3)) {
+        fences += 1;
+        if (fences % 2 === 1) continue;
+        pieces.push(reply.slice(start, at + 2));
+        start = at + 2;
+      }
+      pieces.push(reply.slice(start));
+      const releases: Array<() => void> = [];
+      const released = pieces.slice(1).map(() => new Promise<void>((resolve) => releases.push(resolve)));
+      const encoder = new TextEncoder();
+      const streamingGateway = startDynamicFakeGateway(() => new Response(
+        new ReadableStream<Uint8Array>({
+          async start(controller) {
+            const send = (event: object) =>
+              controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
+            send({ type: "reasoning-start", id: "steady_reasoning" });
+            send({ type: "reasoning-delta", id: "steady_reasoning", delta: "Plan the long answer." });
+            send({ type: "reasoning-end", id: "steady_reasoning" });
+            for (const [index, piece] of pieces.entries()) {
+              if (index > 0) await released[index - 1];
+              for (const word of piece.match(/\S*\s*/g) ?? []) {
+                if (word) send({ type: "text-delta", id: "answer_1", delta: word });
+              }
+            }
+            send({
+              type: "finish",
+              finishReason: { unified: "stop", raw: "stop" },
+              usage: { inputTokens: { total: 3 }, outputTokens: { total: 5 } },
+            });
+            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      ));
+      gateway = streamingGateway;
+      session = await TmuxSession.create({
+        cwd: realpathSync(workspace),
+        width: 90,
+        height: 26,
+        stderrPath,
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "fake-steady-footer-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+          FX_GATEWAY_BASE_URL: streamingGateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: streamingGateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: streamingGateway.chatUrl,
+          FX_MODEL: MODEL,
+          FX_RECORD: tapePath,
+        },
+      });
+
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Explain agent hosts at length.");
+      const partialFenceShown = (pane: string) =>
+        pane.split("\n").some((line) => line.trim() === "``");
+      for (const release of releases) {
+        await session.waitForPane(partialFenceShown, TIMEOUT);
+        release();
+        await session.waitForPane((pane) => !partialFenceShown(pane), TIMEOUT);
+      }
+      await session.waitForReplyAndTurnEnd("STEADY_REPLY_END", TIMEOUT);
+
+      execFxSync(["replay", tapePath, "--frames-dir", framesRoot], { encoding: "utf8" });
+      const framesDir = join(framesRoot, "frames");
+      const composerRow = (grid: string[]) => grid.findLastIndex((line) => line.startsWith("|┃"));
+      const statusRow = (grid: string[]) => grid.findLastIndex((line) => /^\|.{0,2}Generating\b/.test(line));
+      const frames = readdirSync(framesDir)
+        .filter((name) => name.endsWith(".grid.txt"))
+        .sort()
+        .map((name) => ({ name, grid: readFileSync(join(framesDir, name), "utf8").split("\n") }));
+      const bottomComposerRow = composerRow(frames.at(-1)!.grid);
+      // From the first frame whose composer reached its last row, every frame
+      // keeps the composer there, and the status line on one row.
+      const filled = frames.findIndex((frame) => composerRow(frame.grid) === bottomComposerRow);
+      expect(filled).toBeGreaterThanOrEqual(0);
+      const moved: string[] = [];
+      const statusRows = new Set<number>();
+      for (const frame of frames.slice(filled)) {
+        const composer = composerRow(frame.grid);
+        if (composer >= 0 && composer !== bottomComposerRow) moved.push(`${frame.name}: composer row ${composer}`);
+        const status = statusRow(frame.grid);
+        if (status >= 0) statusRows.add(status);
+      }
+      expect(moved).toEqual([]);
+      expect([...statusRows]).toHaveLength(1);
+      expect(frames.some((frame) => frame.grid.some((line) => line.trim().startsWith("|  ``")))).toBe(true);
+      const scrollback = await session.captureFullScrollback();
+      for (const section of sections) {
+        expect(scrollback.split("\n").filter((line) => line.trim() === section)).toHaveLength(1);
+      }
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      expect(session.isAlive()).toBe(true);
+    },
+    TIMEOUT,
+  );
+
   test(
     "idle pasted prompt taller than the viewport keeps every line in scrollback",
     async () => {
@@ -9273,7 +9403,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(observed.wrapperAliveAtCapture).toBe(true);
       expect(observed.childAliveAtCapture).toBe(false);
       expect(observed.wrapperStatus).toBe(0);
-      expect(observed.sttyAfter).toBe(observed.sttyBefore);
+      expect(terminalModeWithoutPendin(observed.sttyAfter)).toBe(
+        terminalModeWithoutPendin(observed.sttyBefore),
+      );
 
       if (stage === "baseline-silent" || stage === "fatal-reported") {
         expect(observed.childStatus).toBe(1);

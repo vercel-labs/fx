@@ -599,7 +599,7 @@ fn selectionFlowOffset(
     selection: ViewportSelection,
     cols: u16,
 ) ?usize {
-    if (selection.split_active or selection.start_line > batch.lines.len) return null;
+    if (selection.start_line > batch.lines.len) return null;
     if (selection.start_line == batch.lines.len) return batch.transcript.bytes.len;
     const line = switch (batch.lines[selection.start_line]) {
         .transcript => |value| value,
@@ -1103,6 +1103,23 @@ fn unusedRowsForSelection(
     return remaining;
 }
 
+/// A kept append state: the presentation the flow holds at `flow_offset`. A
+/// projection resume advances from it instead of feeding the flow from 0, but
+/// no row draws it, since the append's start is rarely where a paint starts
+/// (`src/ui/resize_tests.zig` "a heading streamed on a full screen leaves the
+/// plain rows above it without underline").
+const ProjectionSeed = struct {
+    flow_offset: usize,
+    /// Owned by the seed.
+    resume_bytes: []u8 = &.{},
+    cursor_col: u16 = 1,
+    pending_wrap: bool = false,
+
+    fn deinit(self: ProjectionSeed, alloc: Allocator) void {
+        if (self.resume_bytes.len > 0) alloc.free(self.resume_bytes);
+    }
+};
+
 pub const PreparedTranscriptSurfacePaint = struct {
     bytes: []u8 = &.{},
     owns_bytes: bool = true,
@@ -1126,10 +1143,13 @@ pub const PreparedTranscriptSurfacePaint = struct {
     projection_visual_rows: ?u16 = null,
     projection_ends_with_newline: ?bool = null,
     projection_cursor: ?ViewportCursorResult = null,
+    /// The presentation state where the paint starts, which its first row
+    /// draws from; resolved for that start only.
     projection_resume_bytes: []u8 = &.{},
     projection_resume_flow_offset: ?usize = null,
     projection_resume_cursor_col: u16 = 1,
     projection_resume_pending_wrap: bool = false,
+    projection_seed: ?ProjectionSeed = null,
     projection_start_flow_offset: ?usize = null,
     total_lines: usize = 0,
     transcript_ends_with_newline: bool = false,
@@ -1175,6 +1195,7 @@ pub const PreparedTranscriptSurfacePaint = struct {
         if (self.projection_resume_bytes.len > 0) {
             alloc.free(self.projection_resume_bytes);
         }
+        if (self.projection_seed) |seed| seed.deinit(alloc);
     }
 
     fn batch(self: *const PreparedTranscriptSurfacePaint) VisibleTranscriptBatch {
@@ -2040,8 +2061,7 @@ fn prepareTranscriptSurfacePaintInternal(
                         settled_history_reflow))
                 {
                     const committed = stable.selection;
-                    if (!committed.split_active and
-                        committed.start_line < viewport_selection_snapshot.line_count and
+                    if (committed.start_line < viewport_selection_snapshot.line_count and
                         next_offset < stable.visual_offset)
                     {
                         viewport_selection_snapshot.start_line = committed.start_line;
@@ -2909,37 +2929,33 @@ fn replacePreparedProjectionResumeBytesForFlowOffset(
     flow_offset: ?usize,
 ) !void {
     if (flow_offset) |offset| {
-        if (prepared.projection_resume_flow_offset) |base_offset| {
-            if (offset >= base_offset) {
-                if (offset == base_offset) return;
-                var advanced = try prepareResumeDocumentAppend(
-                    alloc,
-                    prepared.bytes,
-                    cols,
-                    base_offset,
-                    offset,
-                    false,
-                    .{
-                        .resume_bytes = prepared.projection_resume_bytes,
-                        .cursor_col = prepared.projection_resume_cursor_col,
-                        .pending_wrap = prepared.projection_resume_pending_wrap,
-                    },
-                    false,
-                );
-                defer advanced.deinit(alloc);
-                if (source_preparation.prefix_oracle) {
-                    try checkResumeEndpointAgainstFull(prepared.bytes, cols, base_offset, offset, &advanced);
-                }
-                if (prepared.projection_resume_bytes.len > 0) {
-                    alloc.free(prepared.projection_resume_bytes);
-                }
-                prepared.projection_resume_bytes = advanced.endpoint_resume_bytes;
-                advanced.endpoint_resume_bytes = &.{};
-                prepared.projection_resume_flow_offset = offset;
-                prepared.projection_resume_cursor_col = advanced.endpoint_cursor_col;
-                prepared.projection_resume_pending_wrap = advanced.endpoint_pending_wrap;
-                return;
+        if (prepared.projection_resume_flow_offset) |resolved_offset| {
+            if (resolved_offset == offset) return;
+        }
+        if (projectionResumeBase(prepared, offset)) |base| {
+            var advanced = try prepareResumeDocumentAppend(
+                alloc,
+                prepared.bytes,
+                cols,
+                base.offset,
+                offset,
+                false,
+                base.boundary,
+                false,
+            );
+            defer advanced.deinit(alloc);
+            if (source_preparation.prefix_oracle) {
+                try checkResumeEndpointAgainstFull(prepared.bytes, cols, base.offset, offset, &advanced);
             }
+            if (prepared.projection_resume_bytes.len > 0) {
+                alloc.free(prepared.projection_resume_bytes);
+            }
+            prepared.projection_resume_bytes = advanced.endpoint_resume_bytes;
+            advanced.endpoint_resume_bytes = &.{};
+            prepared.projection_resume_flow_offset = offset;
+            prepared.projection_resume_cursor_col = advanced.endpoint_cursor_col;
+            prepared.projection_resume_pending_wrap = advanced.endpoint_pending_wrap;
+            return;
         }
     }
 
@@ -2966,6 +2982,34 @@ pub const PresentationBoundary = struct {
     pending_wrap: bool = false,
 };
 
+/// A known presentation state at or before `flow_offset`: the resolved resume
+/// or the seed, whichever is later.
+fn projectionResumeBase(prepared: *const PreparedTranscriptSurfacePaint, flow_offset: usize) ?KnownControlBoundary {
+    var base: ?KnownControlBoundary = null;
+    if (prepared.projection_resume_flow_offset) |resolved_offset| {
+        if (resolved_offset <= flow_offset) base = .{
+            .offset = resolved_offset,
+            .boundary = .{
+                .resume_bytes = prepared.projection_resume_bytes,
+                .cursor_col = prepared.projection_resume_cursor_col,
+                .pending_wrap = prepared.projection_resume_pending_wrap,
+            },
+        };
+    }
+    if (prepared.projection_seed) |seed| {
+        const seed_is_later = if (base) |resolved| seed.flow_offset > resolved.offset else true;
+        if (seed.flow_offset <= flow_offset and seed_is_later) base = .{
+            .offset = seed.flow_offset,
+            .boundary = .{
+                .resume_bytes = seed.resume_bytes,
+                .cursor_col = seed.cursor_col,
+                .pending_wrap = seed.pending_wrap,
+            },
+        };
+    }
+    return base;
+}
+
 pub fn seedPreparedPresentationBoundary(
     alloc: Allocator,
     prepared: *PreparedTranscriptSurfacePaint,
@@ -2973,13 +3017,13 @@ pub fn seedPreparedPresentationBoundary(
     boundary: PresentationBoundary,
 ) !void {
     const owned = try alloc.dupe(u8, boundary.resume_bytes);
-    if (prepared.projection_resume_bytes.len > 0) {
-        alloc.free(prepared.projection_resume_bytes);
-    }
-    prepared.projection_resume_bytes = owned;
-    prepared.projection_resume_flow_offset = flow_offset;
-    prepared.projection_resume_cursor_col = boundary.cursor_col;
-    prepared.projection_resume_pending_wrap = boundary.pending_wrap;
+    if (prepared.projection_seed) |seed| seed.deinit(alloc);
+    prepared.projection_seed = .{
+        .flow_offset = flow_offset,
+        .resume_bytes = owned,
+        .cursor_col = boundary.cursor_col,
+        .pending_wrap = boundary.pending_wrap,
+    };
 }
 
 /// Returns allocator-owned terminal-wire bytes when boundary state or LF is
@@ -3150,6 +3194,35 @@ test "an append resumed from a known boundary equals one from the whole flow" {
         }
     }
     try std.testing.expect(compared > 500);
+}
+
+test "a projection resume advances from the later known state at or before its offset" {
+    const alloc = std.testing.allocator;
+    var prepared = PreparedTranscriptSurfacePaint{
+        .selection = .{ .top_row = 1, .bottom_row = 1, .start_line = 0, .partial_skip_rows = 0, .line_count = 0 },
+    };
+    defer prepared.deinit(alloc);
+    try std.testing.expectEqual(@as(?KnownControlBoundary, null), projectionResumeBase(&prepared, 40));
+
+    prepared.projection_resume_bytes = try alloc.dupe(u8, "\x1b[1m");
+    prepared.projection_resume_flow_offset = 10;
+    prepared.projection_resume_cursor_col = 3;
+    const resolved = projectionResumeBase(&prepared, 40).?;
+    try std.testing.expectEqual(@as(usize, 10), resolved.offset);
+    try std.testing.expectEqualStrings("\x1b[1m", resolved.boundary.resume_bytes);
+    try std.testing.expectEqual(@as(u16, 3), resolved.boundary.cursor_col);
+
+    try seedPreparedPresentationBoundary(alloc, &prepared, 20, .{ .resume_bytes = "\x1b[4m", .pending_wrap = true });
+    const seeded = projectionResumeBase(&prepared, 40).?;
+    try std.testing.expectEqual(@as(usize, 20), seeded.offset);
+    try std.testing.expectEqualStrings("\x1b[4m", seeded.boundary.resume_bytes);
+    try std.testing.expect(seeded.boundary.pending_wrap);
+
+    try std.testing.expectEqual(@as(usize, 10), projectionResumeBase(&prepared, 15).?.offset);
+    try std.testing.expectEqual(@as(?KnownControlBoundary, null), projectionResumeBase(&prepared, 5));
+
+    prepared.projection_resume_flow_offset = 30;
+    try std.testing.expectEqual(@as(usize, 30), projectionResumeBase(&prepared, 40).?.offset);
 }
 
 test "document append preparation emits terminal-ready newlines" {
