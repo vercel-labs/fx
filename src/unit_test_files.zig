@@ -223,6 +223,7 @@ test {
     _ = @import("core/config/env_secrets.zig");
     _ = @import("core/config/env_settings.zig");
     _ = @import("core/config/experiments.zig");
+    _ = @import("core/config/fast_talker.zig");
     _ = @import("core/config/model_capabilities.zig");
     _ = @import("core/config/model_preferences.zig");
     _ = @import("core/config/model_provider.zig");
