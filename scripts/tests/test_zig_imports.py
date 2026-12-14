@@ -884,6 +884,7 @@ RAW_STDERR = {
         ),
         "adds the script's own constant lists and line numbers to parts made with display()",
     ),
+    ("scripts/check_alloc_literals.py", "main"): (("print(problem, file=sys.stderr)",), "prints the problems that check() made with display()"),
     ("scripts/check_test_sleeps.py", "main"): (("print(problem, file=sys.stderr)",), "prints the problems that check() made with display()"),
     ("scripts/check_unused_imports.py", "main"): (
         ("print(f'  {display(item.path)}:{item.line}: {display(item.name)}', file=sys.stderr)",),
@@ -1491,6 +1492,31 @@ class ToolBuildTests(unittest.TestCase):
         with self.assertRaises(zig_facts.FactsError) as raised:
             zig_facts.read(ROOT, ["build.zig"])
         self.assertIn(f"cannot run zig_facts.zig from {tool}: ", str(raised.exception))
+
+
+class PythonAssertTests(unittest.TestCase):
+    """`python3 -O` runs no assert statement, so a check in a script or a
+    test helper that holds a test valid raises on its own (#6241's review).
+    An assert that only narrows a type may stay: under -O the next line
+    fails on the value anyway."""
+
+    def test_no_python_file_under_scripts_checks_with_assert(self) -> None:
+        found = []
+        for path in sorted((ROOT / "scripts").rglob("*.py")):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Assert) and not narrows_a_type(node.test):
+                    found.append(f"{path.relative_to(ROOT)}:{node.lineno}: assert {ast.unparse(node.test)}")
+        self.assertEqual([], found)
+
+
+def narrows_a_type(test: ast.expr) -> bool:
+    """Whether an assert's test is only `isinstance(...)`, `callable(...)`,
+    or `value is not None`, or such tests joined by `and`."""
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        return all(narrows_a_type(value) for value in test.values)
+    if isinstance(test, ast.Call) and isinstance(test.func, ast.Name):
+        return test.func.id in ("isinstance", "callable")
+    return isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.IsNot) and isinstance(test.comparators[0], ast.Constant) and test.comparators[0].value is None
 
 
 if __name__ == "__main__":

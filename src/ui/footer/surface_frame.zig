@@ -1216,9 +1216,10 @@ fn inlineApprovalPanelRowsForRequest(
 ) !u16 {
     // The review screen replaces the inline panel for a command that cannot be
     // laid out at this width, so the footer reserves no picker rows for it.
-    return approval_ui.inlineApprovalPanelRowsForRequest(
+    return approval_ui.inlineApprovalPanelRowsForCommand(
         alloc,
-        request,
+        request.label,
+        request.command,
         width,
         terminal_rows,
     ) catch |err| switch (err) {

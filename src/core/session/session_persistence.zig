@@ -235,6 +235,10 @@ pub const ForkMenu = struct {
     /// had there, while the menu asks whether the fork takes copies of the
     /// ones it can (D97). Null while the prompts show.
     question: ?[]session_adapter.Child = null,
+    /// Once Enter chose the row below the newest prompt: the line where the
+    /// session stood then, so the question's subagents and the fork come
+    /// from that one point while the session grows (D119).
+    pinned: ?u64 = null,
 
     pub fn active(self: *const ForkMenu) bool {
         return self.points.len > 0;
@@ -252,11 +256,24 @@ pub const ForkMenu = struct {
         self.selected = @intCast(std.math.clamp(next, 0, @as(i64, @intCast(self.points.len))));
     }
 
+    /// Whether the row below the newest prompt is selected.
+    pub fn forksAsItStands(self: *const ForkMenu) bool {
+        return self.selected >= self.points.len;
+    }
+
     /// Where Enter forks: before the selected prompt, or the session as it
-    /// stands on the row below the newest prompt.
+    /// stands on the row below the newest prompt, as it stood when Enter
+    /// pinned it.
     pub fn target(self: *const ForkMenu) session_adapter.Session.ForkAt {
-        if (self.selected >= self.points.len) return .now;
-        return .{ .before_turn = self.points[self.selected].turn };
+        if (!self.forksAsItStands()) return .{ .before_turn = self.points[self.selected].turn };
+        return if (self.pinned) |line| .{ .pinned = line } else .now;
+    }
+
+    /// Back to the rows: the question and the point it pinned go.
+    pub fn dropQuestion(self: *ForkMenu, alloc: Allocator) void {
+        if (self.question) |children| session_adapter.freeChildren(alloc, children);
+        self.question = null;
+        self.pinned = null;
     }
 
     pub fn close(self: *ForkMenu, alloc: Allocator) void {

@@ -32,7 +32,6 @@ FRONT_DOORS = {
     "agents": ("src/core/agents", "agents.zig"),
     "child-env": ("src/core/child_env", "child_env.zig"),
     "compactor": ("src/core/compactor", "compactor.zig"),
-    "control-files": ("src/core/control_files", "control_files.zig"),
     "continuation": ("src/core/continuation", "continuation.zig"),
     "hooks": ("src/hooks", "hooks.zig"),
     "image-fit": ("src/core/images/image_fit", "image_fit.zig"),
@@ -4015,22 +4014,31 @@ class PeakHelperTests(unittest.TestCase):
 
     def test_each_failure_holds_under_python_dash_o(self) -> None:
         # Under -O an assert statement is not run, so each check must raise
-        # on its own. Each script exits 0 only when the helper raises.
+        # on its own. Each script exits 0 only when the helper raises, and
+        # prints the message it raised with.
         calls = (
-            "with tempfile.TemporaryDirectory() as folder:\n    t.facts_peak_kilobytes(folder, 'bad', 'const a = ;\\n')",
-            "t.peak_kilobytes([sys.executable, '-c', 'raise SystemExit(3)'])",
+            ("with tempfile.TemporaryDirectory() as folder:\n    t.facts_peak_kilobytes(folder, 'bad', 'const a = ;\\n')", r"^zig_facts gave bad\.zig an error: "),
+            ("t.peak_kilobytes([sys.executable, '-c', 'raise SystemExit(3)'])", r"exited with status 3$"),
+            # A run that writes no record: the stub writes an empty out file.
+            (
+                "t.peak_kilobytes = lambda command: pathlib.Path(command[3]).write_text('')\n"
+                "with tempfile.TemporaryDirectory() as folder:\n    t.facts_peak_kilobytes(folder, 'empty', 'const a = 1;\\n')",
+                r"^zig_facts wrote no fact for empty\.zig$",
+            ),
         )
-        for call in calls:
+        for call, message in calls:
             script = (
-                "import sys, tempfile\n"
+                "import pathlib, sys, tempfile\n"
                 "from scripts.tests import test_check_boundaries as t\n"
-                "try:\n" + "".join(f"    {line}\n" for line in call.splitlines()) + "except AssertionError:\n"
+                "try:\n" + "".join(f"    {line}\n" for line in call.splitlines()) + "except AssertionError as error:\n"
+                "    print(error)\n"
                 "    sys.exit(0)\n"
                 "sys.exit(1)\n"
             )
             with self.subTest(call=call):
                 result = subprocess.run([sys.executable, "-O", "-B", "-c", script], cwd=ROOT, capture_output=True, text=True, timeout=600)
                 self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+                self.assertRegex(result.stdout.strip(), message)
 
 
 class RulePathAsWrittenGapTests(unittest.TestCase):

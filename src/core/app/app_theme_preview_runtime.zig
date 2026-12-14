@@ -1,6 +1,7 @@
 //! The `/theme` list's live preview. While the list shows a theme other than
-//! the one in use, every frame shows the whole screen in that theme's colors
-//! (`frame_recolor`), and nothing else changes: the active theme, the
+//! the one in use, every band a frame paints takes that theme's colors by the
+//! retint a theme switch uses (`frame_surface.FrameSurface.shown_theme`), and
+//! nothing else changes: the active theme, the
 //! transcript, the scrollback, and `settings.json` stay as they are, so no
 //! other chat and no other fx sees it. Enter on a row is the real choice,
 //! which runs `/theme <name>`; Esc, or an edit that hides the list, shows
@@ -18,7 +19,6 @@ const render_engine = @import("../../ui/render_engine.zig");
 const user_message_card = @import("../../ui/assistant/user_message_card.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 
-const frame_recolor = render_engine.frame_recolor;
 const ScreenColors = render_engine.terminal_diff.ScreenColors;
 
 /// The longest theme name the preview keeps; a longer one is never a
@@ -39,15 +39,25 @@ pub const State = struct {
 };
 
 const Shown = struct {
-    recolor: frame_recolor.Recolor,
+    /// The escape map from the theme in use to the shown theme, and the fill
+    /// behind a sent message, which no slot holds. Its escapes borrow the two
+    /// themes and the fill buffers here, so a `Shown` stays where it was built.
+    map_buf: [theme_retint.max_tokens + 1]theme_retint.Token = undefined,
+    map_len: usize = 0,
+    fill_from_buf: [user_message_card.fill_style_bytes]u8 = undefined,
+    fill_to_buf: [user_message_card.fill_style_bytes]u8 = undefined,
     colors: ScreenColors,
-    /// The themes the recolor maps between, so a change of either, as when
-    /// another surface chose a theme, builds it again.
+    /// The themes the map is between, so a change of either, as when another
+    /// surface chose a theme, builds it again.
     from_key: u64,
     to_key: u64,
     /// A frame scrolled rows off the screen while it showed this theme, so
     /// the scrollback holds rows in its colors.
     scrolled_into_history: bool = false,
+
+    fn map(self: *const Shown) []const theme_retint.Token {
+        return self.map_buf[0..self.map_len];
+    }
 };
 
 const Resolved = struct {
@@ -79,11 +89,16 @@ pub fn Runtime(comptime App: type) type {
         /// moves it, as `/model` starts on the model in use, and makes the
         /// screen show the highlighted theme. Runs before each frame.
         pub fn sync(app: *App, agent: *AppAgent) void {
-            const list = Completion.themeList(app, agent);
+            // A screen of its own, such as the full transcript, draws in the
+            // theme in use (`screenTheme` gives it none), so nothing is
+            // previewed under it.
+            const list = if (alternateScreenDraws(app)) null else Completion.themeList(app, agent);
             if (list) |open| {
-                if (!open.moved and open.query.len == 0) {
-                    if (open.rowOf(themes.markedValue())) |row| Completion.highlightSlashCompletion(app, agent, row);
-                }
+                // The footer draws the row the keys act on, scrolled into view.
+                if (!open.moved) Completion.highlightSlashCompletion(app, agent, open.index);
+            } else {
+                // A theme file may change before the list opens again.
+                app.theme_preview.resolved.deinit();
             }
             const wanted = if (list) |open| open.highlighted() else null;
             show(app, wanted) catch |err| {
@@ -93,10 +108,15 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        fn alternateScreenDraws(app: *const App) bool {
+            if (comptime !@hasField(App, "terminal")) return false;
+            return app.terminal.alternate_screen_owner != .none;
+        }
+
         /// The theme the next frame shows in place of the one in use.
         pub fn screenTheme(app: *const App) ?render_engine.frame_builder.ScreenTheme {
             const shown = if (app.theme_preview.shown) |*shown| shown else return null;
-            return .{ .recolor = &shown.recolor, .colors = shown.colors };
+            return .{ .map = shown.map(), .colors = shown.colors };
         }
 
         /// Records that a frame that showed the preview scrolled rows off
@@ -120,21 +140,27 @@ pub fn Runtime(comptime App: type) type {
                 scrolled_into_history = shown.scrolled_into_history and shown.from_key == from_key;
             }
 
-            var fill_from_buf: [user_message_card.fill_style_bytes]u8 = undefined;
-            var fill_to_buf: [user_message_card.fill_style_bytes]u8 = undefined;
-            const to_background = if (to.background) |rgb| ui_render.TerminalRgb{ .r = rgb.r, .g = rgb.g, .b = rgb.b } else ui_render.activeTerminalBackground();
-            const fill: theme_retint.Token = .{
-                .from = user_message_card.activeFillStyle(&fill_from_buf),
-                .to = user_message_card.fillStyleFor(to, to_background, ui_render.truecolorIsEnabled(), &fill_to_buf),
-            };
-            const recolor = try frame_recolor.Recolor.between(app.alloc, from, to, if (fill.from.len > 0) fill else null);
             app.theme_preview.shown = .{
-                .recolor = recolor,
                 .colors = .of(to),
                 .from_key = from_key,
                 .to_key = to_key,
                 .scrolled_into_history = scrolled_into_history,
             };
+            const shown = &app.theme_preview.shown.?;
+            var slot_buf: [theme_retint.max_tokens]theme_retint.Token = undefined;
+            for (theme_retint.tokens(from, to, &slot_buf)) |token| {
+                shown.map_buf[shown.map_len] = token;
+                shown.map_len += 1;
+            }
+            const to_background = if (to.background) |rgb| ui_render.TerminalRgb{ .r = rgb.r, .g = rgb.g, .b = rgb.b } else ui_render.activeTerminalBackground();
+            const fill: theme_retint.Token = .{
+                .from = user_message_card.activeFillStyle(&shown.fill_from_buf),
+                .to = user_message_card.fillStyleFor(to, to_background, ui_render.truecolorIsEnabled(), &shown.fill_to_buf),
+            };
+            if (fill.from.len > 0 and !std.mem.eql(u8, fill.from, fill.to)) {
+                shown.map_buf[shown.map_len] = fill;
+                shown.map_len += 1;
+            }
             // The agent's programs get the mode of the background shown
             // (`tests/tla/theme/TerminalColors.tla` OneMode).
             shared_theme.noteShownBackground(shownBackgroundLight(to));

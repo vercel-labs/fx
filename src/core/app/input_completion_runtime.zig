@@ -18,6 +18,7 @@ const model_capabilities = @import("../config/model_capabilities.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
+const themes = @import("../themes/themes.zig");
 const app_monitor_runtime = @import("app_monitor_runtime.zig");
 const session_codec = @import("../session/session_codec.zig");
 const session_commands = @import("../session/session_commands.zig");
@@ -201,8 +202,33 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         fn navigateSlashCompletion(app: *App, agent: *AppAgent, delta: i32, count: usize) !void {
             const rows = try slashCompletionVisibleRows(app, agent, count);
-            list_window.advanceSelectionWithin(&app.input_runtime.picker.draft.slash_completion_index, &app.input_runtime.picker.draft.slash_completion_window_start, count, delta, rows);
-            app.input_runtime.picker.draft.slash_completion_moved = true;
+            const draft = &app.input_runtime.picker.draft;
+            // The arrows move on from the row the list shows, which the
+            // `/theme` list starts on before any frame drew it.
+            draft.slash_completion_index = slashCompletionIndex(app, agent);
+            list_window.advanceSelectionWithin(&draft.slash_completion_index, &draft.slash_completion_window_start, count, delta, rows);
+            draft.slash_completion_moved = true;
+        }
+
+        /// The row the slash list highlights, which Tab, Enter, the arrows,
+        /// and the `/theme` preview all act on: the row the arrows moved to,
+        /// or, until they move, the theme in use in an unfiltered `/theme`
+        /// list, as `/model` starts on the model in use. A theme in use with
+        /// no row, a name whose file does not load or a `light` or `dark`
+        /// pin, shows fx's own colors, so the list starts on `fx`. It needs
+        /// no frame, so keys that arrive before one act on the same row.
+        pub fn slashCompletionIndex(app: *App, agent: *AppAgent) usize {
+            const draft = &app.input_runtime.picker.draft;
+            const count = visibleSlashCompletionCount(app, agent);
+            if (count == 0) return draft.slash_completion_index;
+            if (!draft.slash_completion_moved) {
+                if (themeListRows(app, count)) |list| {
+                    if (list.query.len == 0) {
+                        if (list.rowOf(themes.markedValue()) orelse list.rowOf("fx")) |row| return row;
+                    }
+                }
+            }
+            return draft.slash_completion_index % count;
         }
 
         /// The `/theme` list the composer shows: its rows, the one it
@@ -211,9 +237,9 @@ pub fn CompletionRuntime(comptime App: type) type {
             registry: command_specs.SlashRegistry,
             prefix: []const u8,
             count: usize,
-            index: usize,
+            index: usize = 0,
             /// The arrows moved the highlight since the text last changed.
-            moved: bool,
+            moved: bool = false,
             query: []const u8,
 
             /// The theme the highlighted row names. Borrows the registry.
@@ -239,18 +265,19 @@ pub fn CompletionRuntime(comptime App: type) type {
         pub fn themeList(app: *App, agent: *AppAgent) ?ThemeList {
             const count = visibleSlashCompletionCount(app, agent);
             if (count == 0) return null;
+            var list = themeListRows(app, count) orelse return null;
+            list.index = slashCompletionIndex(app, agent);
+            list.moved = app.input_runtime.picker.draft.slash_completion_moved;
+            return list;
+        }
+
+        /// The `/theme` list's rows, when the composer shows one of `count`
+        /// rows, without its highlight.
+        fn themeListRows(app: *App, count: usize) ?ThemeList {
             const registry = app.slashRegistry();
             const prefix = command_specs.slashCompletionPrefix(registry, app.input_runtime.edit_state.input.items) orelse return null;
             const query = command_specs.themeArgCompletionPrefix(prefix) orelse return null;
-            const draft = &app.input_runtime.picker.draft;
-            return .{
-                .registry = registry,
-                .prefix = prefix,
-                .count = count,
-                .index = draft.slash_completion_index % count,
-                .moved = draft.slash_completion_moved,
-                .query = query,
-            };
+            return .{ .registry = registry, .prefix = prefix, .count = count, .query = query };
         }
 
         /// Highlights slash list row `row` and scrolls the list to show it,

@@ -19,7 +19,6 @@ if (!supportsJspi()) {
   process.exit(2);
 }
 
-const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const pacedWords = Array.from({ length: 400 }, (_, index) => `word${index}`).join(" ");
 

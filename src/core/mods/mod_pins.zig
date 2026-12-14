@@ -16,7 +16,6 @@ const io_mod = @import("../shared/io.zig");
 const manifest = @import("manifest.zig");
 const pins = @import("pins.zig");
 const store = @import("store.zig");
-const control_files = @import("../control_files/control_files.zig");
 
 const off_suffix = ".off";
 
@@ -116,9 +115,6 @@ pub const ModPins = struct {
             ));
         }
 
-        // Every consumer of enabled mods (MCP servers, profiles, skills, providers, themes) lists them here, so a mod
-        // the control-file guard holds is left out for all of them. The guard tells the person.
-        control_files.checkBeforeLoad();
         for (listing.mods) |entry| {
             if (entry.problem) |problem| {
                 // Disabled broken mods are not loaded and stay silent unless ambiguous.
@@ -127,10 +123,6 @@ pub const ModPins = struct {
                 continue;
             }
             if (!entry.on) continue;
-            if (!control_files.mayLoadMod(entry.name)) {
-                debug_trace.logf("mods", "mod not pinned name={s} reason=control_file_held", .{entry.name});
-                continue;
-            }
 
             switch (try pins.pin(alloc, resolved_root, entry.name, ops.pin_ops)) {
                 .pinned => |p| {

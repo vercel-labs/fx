@@ -36,7 +36,6 @@ const server = @import("server.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
 const mcp_contract = @import("../core/mcp/mcp_contract.zig");
 const sessions = @import("sessions.zig");
-const startup_state = @import("../core/config/startup_state.zig");
 const client_instructions = @import("client_instructions.zig");
 const agent_runtime = @import("../core/agent/agent_runtime.zig");
 const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
@@ -52,7 +51,6 @@ const permission_auto_classifier = @import("../core/permissions/auto_classifier.
 const auto_classifier_context = @import("../core/permissions/auto_classifier_context.zig");
 const permissions = @import("../core/permissions/permissions.zig");
 const permission_request = @import("../core/permissions/permission_request.zig");
-const control_files = @import("../core/control_files/control_files.zig");
 const permission_prompter = @import("../core/permissions/permission_prompter.zig");
 const mcp_call_capability = @import("../core/tool_bridge/tool_bridge.zig").capability;
 const mcp_call_bridge = @import("../core/tool_bridge/tool_bridge.zig").bridge;
@@ -2116,7 +2114,7 @@ pub fn handlePrompt(
     captured_permission_mode: PermissionMode,
     usage_total: *types.Usage,
 ) !TerminalOutcome {
-    return handlePromptWithInputId(state, alloc, msg, captured_mode, captured_permission_mode, usage_total, null, null);
+    return handlePromptWithInputId(state, alloc, msg, captured_mode, captured_permission_mode, usage_total, null, null, null);
 }
 
 /// A prompt that runs one of fx's own commands instead of a turn. ACP
@@ -2452,6 +2450,7 @@ fn handleRename(
     captured_mode: []const u8,
     captured_permission_mode: PermissionMode,
     prompt_text: []const u8,
+    launch_sign_in_failure: ?anyerror,
 ) !TerminalOutcome {
     if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
     var ctx = AcpContext{
@@ -2472,7 +2471,7 @@ fn handleRename(
     var generated: ?[]u8 = null;
     defer if (generated) |title| alloc.free(title);
     const raw_title = if (std.mem.trim(u8, after_name, " \t\r\n").len > 0) after_name else named: {
-        switch (try titleFromRecentMessages(state, alloc, session)) {
+        switch (try titleFromRecentMessages(state, alloc, session, launch_sign_in_failure)) {
             .title => |title| generated = title,
             .cancelled => return .{ .stop_reason = .cancelled },
             .kept => |kept| {
@@ -2584,18 +2583,15 @@ fn titleFromRecentMessages(
     state: *server.ServerState,
     alloc: Allocator,
     session: *server.ActiveSessionState,
+    launch_sign_in_failure: ?anyerror,
 ) !RecentTitle {
     const excerpt = try session_title_generation.recentMessagesExcerpt(alloc, session.session_rt.agent.history.items) orelse
         return .{ .kept = .{ .why = session_title_generation.nothing_to_name_text } };
     defer alloc.free(excerpt);
     // A provider with no title model needs no sign-in to say so.
     if (!providerNamesTitles(state, session)) return .{ .kept = .{ .why = session_title_generation.no_title_model_text } };
-    // A turn fails on a sign-in it cannot read; a bare `/rename` keeps the
-    // title and names the error.
-    const signed_in = server.selectCredentialForProvider(state, session.provider) catch |err| switch (err) {
-        error.OutOfMemory, error.Cancelled => return err,
-        else => return .{ .kept = .{ .why = session_title_generation.needs_sign_in_text, .detail = @errorName(err) } },
-    };
+    if (launch_sign_in_failure) |err| return titleWithoutSignIn(err);
+    const signed_in = server.selectCredentialForProvider(state, session.provider) catch |err| return titleWithoutSignIn(err);
     if (!signed_in) return .{ .kept = .{ .why = session_title_generation.needs_sign_in_text } };
     const call = switch (acpTitleCall(state, session)) {
         .ready => |ready| ready,
@@ -2696,6 +2692,9 @@ pub fn handlePromptWithInputId(
     usage_total: *types.Usage,
     v2_input_id: ?u64,
     preclassified: ?Preclassified,
+    /// Why the launch credential read gave a bare `/rename` no sign-in, if
+    /// it did (`server.preparePrompt`). The prompt reads no sign-in again.
+    launch_sign_in_failure: ?anyerror,
 ) !TerminalOutcome {
     const session = if (state.active_session) |*active| active else return .{
         .rpc_error = no_active_session_rpc_error,
@@ -2808,7 +2807,7 @@ pub fn handlePromptWithInputId(
             scope.unused_v2_input_id = null;
             return switch (command) {
                 .compact => handleManualCompact(state, alloc, msg, session, captured_mode, captured_permission_mode, &prompt_input, usage_total),
-                .rename, .rename_from_messages => handleRename(state, alloc, session, captured_mode, captured_permission_mode, prompt_text),
+                .rename, .rename_from_messages => handleRename(state, alloc, session, captured_mode, captured_permission_mode, prompt_text, launch_sign_in_failure),
             };
         },
     }
@@ -3242,6 +3241,26 @@ const AcpTitleCall = union(enum) {
     },
     unavailable: []const u8,
 };
+
+/// What a bare `/rename` does when reading its sign-in failed with `err`: a
+/// turn fails on such a sign-in, but `/rename` keeps the title and names the
+/// error. A cancelled read is the person's cancel, not a failure
+/// (`auth_runtime.prepareCredential`), so the prompt ends cancelled.
+fn titleWithoutSignIn(err: anyerror) error{OutOfMemory}!RecentTitle {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Cancelled => .cancelled,
+        error.StartupCredentialMissing, error.ProviderCredentialUnavailable => .{ .kept = .{ .why = session_title_generation.needs_sign_in_text } },
+        else => .{ .kept = .{ .why = session_title_generation.needs_sign_in_text, .detail = @errorName(err) } },
+    };
+}
+
+/// Whether a bare `/rename` sends a title request at all, and so needs the
+/// sign-in: a session with no message, or a provider with no title model,
+/// keeps its title without one.
+pub fn renameAsksModel(state: *server.ServerState, session: *const server.ActiveSessionState) bool {
+    return session.session_rt.agent.history.items.len > 0 and providerNamesTitles(state, session);
+}
 
 /// Whether the session's provider has a model that writes titles, and a
 /// route to send it on.
@@ -4074,9 +4093,6 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .push_system_notice = pushSystemNotice,
         .push_turn_failure_notice = pushTurnFailureNotice,
         .push_hook_notice = pushHookNotice,
-        .ask_control_file = askControlFile,
-        .load_reapplied_settings = loadReappliedSettings,
-        .reapply_control_files = reapplyControlFiles,
         .push_context_notice = pushContextNotice,
         // The same path: once per session, as a notice where the client shows them.
         .push_session_notice = pushSessionNotice,
@@ -4660,45 +4676,6 @@ fn subagentCardAgent(call_id: []const u8) ?[]const u8 {
     return rest[0..end];
 }
 
-/// Asks the editor's person through `session/request_permission`: allowing keeps a control file's change, rejecting
-/// puts it back. Before `initialize` no one can answer, so the guard keeps holding the change.
-fn loadReappliedSettings(raw_ctx: *anyopaque) ?agent_runtime.ReappliedSettings {
-    if (comptime host_target.is_wasm) return null;
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const now = startup_state.loadReappliedSettings(std.heap.c_allocator, ctx.state.cfg.home_override, ctx.state.workspace_root) catch |err| {
-        debug_trace.logf("control_files", "settings not read again err={s}: the session keeps what it applied", .{@errorName(err)});
-        return null;
-    };
-    return .{ .permission_mode = now.permission_mode, .experimental_hooks = now.experimental_hooks };
-}
-
-/// The session's MCP host takes the config the guard accepts now, in place. The mode, the rules and the hooks are
-/// applied by the agent loop (`control_files.Applied`).
-fn reapplyControlFiles(raw_ctx: *anyopaque, reapply: control_files.AppliedSet, _: control_files.AppliedSet) void {
-    if (comptime host_target.is_wasm) return;
-    if (!reapply.contains(.mcp_servers)) return;
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const session_host = ctx.mcpHost() orelse return;
-    sessions.reloadForControlFiles(ctx.state, std.heap.c_allocator, session_host);
-}
-
-fn askControlFile(raw_ctx: *anyopaque, alloc: Allocator, question: control_files.Question) !bool {
-    if (comptime host_target.is_wasm) return error.NoPersonAnswers;
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    if (!ctx.state.initialized) return error.NoPersonAnswers;
-    const call_id = try alloc.print("control-file-{d}", .{question.id});
-    var response = try requestAcpPermission(
-        raw_ctx,
-        alloc,
-        .{ .label = question.label, .explanation = question.detail, .amendment_allowed = false, .confirmation_only = true, .choice_words = if (question.uncertain) .keep_or_not_now else .keep_or_put_back },
-        .{ .id = call_id, .name = control_files.question_tool_name, .arguments_json = "{}" },
-        null,
-        null,
-    );
-    defer response.deinit();
-    return !response.decision.isDenied();
-}
-
 fn requestAcpPermission(
     raw_ctx: *anyopaque,
     alloc: Allocator,
@@ -4884,21 +4861,11 @@ fn askAcpPermission(
         try params.writer.writeAll("}}]");
     }
     try params.writer.writeAll("},\"options\":[");
-    switch (request.choice_words) {
-        .confirm_or_cancel => {
-            try writePermissionOption(&params.writer, "allow_once", "Allow once", "allow_once");
-            try params.writer.writeByte(',');
-            try writePermissionOption(&params.writer, "allow_always", "Allow for this session", "allow_always");
-            try params.writer.writeByte(',');
-            try writePermissionOption(&params.writer, "reject_once", "Reject", "reject_once");
-        },
-        // A changed control file: the same kinds, named as the terminal names them.
-        .keep_or_put_back, .keep_or_not_now => {
-            try writePermissionOption(&params.writer, "allow_once", "Keep this change", "allow_once");
-            try params.writer.writeByte(',');
-            try writePermissionOption(&params.writer, "reject_once", if (request.choice_words == .keep_or_put_back) "Put back" else "Not now", "reject_once");
-        },
-    }
+    try writePermissionOption(&params.writer, "allow_once", "Allow once", "allow_once");
+    try params.writer.writeByte(',');
+    try writePermissionOption(&params.writer, "allow_always", "Allow for this session", "allow_always");
+    try params.writer.writeByte(',');
+    try writePermissionOption(&params.writer, "reject_once", "Reject", "reject_once");
     try params.writer.writeAll("]}");
 
     try ctx.state.writer.writeRequest(
@@ -12210,6 +12177,16 @@ test "ACP isManualCompactParams matches only bare text /compact on native non-jo
 
     state.cfg.minimal_kernel = true;
     try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, bare));
+}
+
+test "a bare /rename ends cancelled on a cancelled sign-in read, and keeps the title on any other failure" {
+    try std.testing.expectEqual(RecentTitle.cancelled, try titleWithoutSignIn(error.Cancelled));
+    try std.testing.expectError(error.OutOfMemory, titleWithoutSignIn(error.OutOfMemory));
+    const missing = try titleWithoutSignIn(error.StartupCredentialMissing);
+    try std.testing.expectEqualStrings(session_title_generation.needs_sign_in_text, missing.kept.why);
+    try std.testing.expectEqualStrings("", missing.kept.detail);
+    const unreadable = try titleWithoutSignIn(error.CredentialStorageUnavailable);
+    try std.testing.expectEqualStrings("CredentialStorageUnavailable", unreadable.kept.detail);
 }
 
 test "FXC-2262: grantsForAdmission matches inline session-grant merge for null and non-null live_authority" {

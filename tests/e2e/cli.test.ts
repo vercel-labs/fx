@@ -121,6 +121,14 @@ const MODERN_MCP_FIXTURE = join(
 const KEYCHAIN_SERVICE = "FX_AI_GATEWAY_API_KEY";
 
 /** Resolves true once `path` exists, and fails with what is there when it does not appear within `waitForFileState`'s limit. */
+/// Turns on `experimental.child_cooperation` in the profile at `home`, which
+/// gives each command FX_SESSION_ID, FX_AGENT, FX_PARENT_SESSION_ID, and FX_BIN
+/// and offers `fx session current`.
+function enableChildCooperation(home: string): void {
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { child_cooperation: true } }));
+}
+
 async function fileAppears(path: string): Promise<boolean> {
   await waitForFileState(path, (state) => state !== null, { describe: "the file" });
   return true;
@@ -559,24 +567,34 @@ With --prompt-permissions, JSON and quiet requests may prompt on stderr only whe
   );
 
   test(
-    "fx session help documents inspect resume and recover",
+    "fx session help documents inspect resume and recover, and current only with experimental.child_cooperation on",
     async () => {
-      for (const args of [
-        ["session", "--help"],
-        ["session", "resume", "--help"],
-      ]) {
-        const r = await runFx(args);
-        expect(r.code).toBe(0);
-        expect(r.stderr).toBe("");
-        expect(r.stdout).toContain("Inspect, resume, fork, or recover saved sessions");
-        expect(r.stdout).toContain("session <last|current|id|id/agent>|--id <id> [--tail <1-1000>]");
-        expect(r.stdout).toContain("Inspect the session of the fx agent that runs this command");
-        expect(r.stdout).toContain("session resume [last|<id>|<folder>]");
-        expect(r.stdout).toContain("session fork <last|id>|--id <id>");
-        expect(r.stdout).toContain("session recover <id>|--id <id>");
-        // Sessions convert on open; there is nothing to migrate by hand.
-        expect(r.stdout).not.toContain("migrate");
-        expect(r.stdout).not.toContain("--allow-large");
+      const home = realpathSync(createIsolatedTestHome());
+      try {
+        for (const experiment of [false, true]) {
+          if (experiment) enableChildCooperation(home);
+          for (const args of [
+            ["session", "--help"],
+            ["session", "resume", "--help"],
+          ]) {
+            const r = await runFx(args, { env: { HOME: home } });
+            expect(r.code).toBe(0);
+            expect(r.stderr).toBe("");
+            expect(r.stdout).toContain("Inspect, resume, fork, or recover saved sessions");
+            expect(r.stdout).toContain("session <last|id|id/agent>|--id <id> [--tail <1-1000>]");
+            expect(r.stdout).toContain("session resume [last|<id>|<folder>]");
+            expect(r.stdout).toContain("session fork <last|id>|--id <id>");
+            expect(r.stdout).toContain("session recover <id>|--id <id>");
+            // Sessions convert on open; there is nothing to migrate by hand.
+            expect(r.stdout).not.toContain("migrate");
+            expect(r.stdout).not.toContain("--allow-large");
+            // Only the current row names the subcommand and its variables.
+            expect({ experiment, row: /^\s+current\s+Inspect the session of the fx agent that runs this command, from FX_SESSION_ID and FX_AGENT$/m.test(r.stdout) }).toEqual({ experiment, row: experiment });
+            expect({ experiment, named: r.stdout.includes("FX_SESSION_ID") }).toEqual({ experiment, named: experiment });
+          }
+        }
+      } finally {
+        cleanupIsolatedTestHome(home);
       }
     },
     TIMEOUT,
@@ -11688,6 +11706,7 @@ describe("cli: ask input validation", () => {
   test("a subagent's commands name the chat and the subagent, main's name only the chat, and both name the outer chat", async () => {
     for (const options of [{ profile: "clean" }, { profile: "user" }, { tty: true }]) {
       const home = realpathSync(createIsolatedTestHome());
+      enableChildCooperation(home);
       // Prints `IDS=<FX_SESSION_ID>/<FX_AGENT>/<FX_PARENT_SESSION_ID>`, with `unset` for each one the command lacks.
       const report = {
         action: "run",
@@ -11753,6 +11772,7 @@ describe("cli: ask input validation", () => {
     ];
     for (const { name, inherited } of cases) {
       const home = realpathSync(createIsolatedTestHome());
+      enableChildCooperation(home);
       const gateway = startFakeGateway([
         fakeGatewayToolCall("parent_ids", "shell", {
           request: { action: "run", command: "printf 'PARENT=%s' \"${FX_PARENT_SESSION_ID-unset}\"", profile: "clean" },
@@ -11791,6 +11811,7 @@ describe("cli: ask input validation", () => {
     expect(version.length).toBeGreaterThan(0);
     for (const options of [{ profile: "clean" }, { profile: "user" }, { tty: true }]) {
       const home = realpathSync(createIsolatedTestHome());
+      enableChildCooperation(home);
       const report = join(home, "fx-bin-report");
       const gateway = startFakeGateway([
         fakeGatewayToolCall("fx_bin", "shell", {
@@ -11829,6 +11850,60 @@ describe("cli: ask input validation", () => {
         gateway.stop();
         cleanupIsolatedTestHome(home);
       }
+    }
+  }, 180_000);
+
+  test("with experimental.child_cooperation off, a command learns no chat, agent, outer chat, or fx path, not even inherited ones, and fx session current reads an id", async () => {
+    for (const options of [{ profile: "clean" }, { profile: "user" }, { tty: true }]) {
+      const home = realpathSync(createIsolatedTestHome());
+      const report = join(home, "dark-report");
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("dark_ids", "shell", {
+          request: {
+            action: "run",
+            command: `printf 'IDS=%s/%s/%s/%s AGENT_MARK=%s' "\${FX_SESSION_ID-unset}" "\${FX_AGENT-unset}" "\${FX_PARENT_SESSION_ID-unset}" "\${FX_BIN-unset}" "\${AI_AGENT-unset}" > '${report}'`,
+            ...options,
+          },
+        }),
+        fakeGatewayFinalText("DARK_IDS_DONE\n"),
+      ]);
+      try {
+        const env = {
+          HOME: home,
+          FX_HOME: join(home, ".fx"),
+          AI_GATEWAY_API_KEY: "dark-ids-fake-gateway-key",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_PERMISSION_MODE: "full-access",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
+          // An outer fx with the experiment on gave this fx its values; none passes through.
+          FX_SESSION_ID: "outer-session",
+          FX_AGENT: "outer-agent",
+          FX_PARENT_SESSION_ID: "outer-parent",
+          FX_BIN: "/outer/fx",
+        };
+        const result = await runFx(["ask", "--json", "Report the ids."], { cwd: home, env, timeoutMs: 60_000 });
+        expect({ options, code: result.code, stderr: result.stderr }).toMatchObject({ options, code: 0 });
+        // The marker that says fx's agent started the command stays.
+        expect({ options, output: readFileSync(report, "utf8") }).toEqual({ options, output: "IDS=unset/unset/unset/unset AGENT_MARK=fx" });
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    }
+
+    // `current` is no keyword, so fx reads it as a session id that names no session.
+    const home = realpathSync(createIsolatedTestHome());
+    try {
+      const current = await runFx(["session", "current", "--json"], { cwd: home, env: { HOME: home } });
+      expect(current.code).toBe(1);
+      expect(JSON.parse(current.stdout)).toEqual({ kind: "session", error: "record not found", code: "SessionNotFound" });
+    } finally {
+      cleanupIsolatedTestHome(home);
     }
   }, 180_000);
 });
@@ -13313,17 +13388,7 @@ describe("cli: ask success", () => {
         }
         expect(gateway.requests).toHaveLength(toolLoop ? 2 : 1);
         expect(gateway.classifierRequests).toHaveLength(0);
-        if (toolLoop) {
-          // A run that takes an agent step keeps the guard's record and its run marker from that step on, so a change
-          // an escaped writer makes after a crash is never taken at the next start. That is all it keeps: no session,
-          // no settings. A clean exit removes the marker.
-          const kept = snapshotTree(home).map((entry) => entry.split("|")[0]!).filter((path) => path !== "");
-          expect(kept.filter((path) => path !== ".fx" && path !== ".fx/control-files" && !path.startsWith(".fx/control-files/"))).toEqual([]);
-          expect(kept).toContain(".fx/control-files/accepted.json");
-          expect(readdirSync(join(home, ".fx", "control-files", "runs"))).toEqual([]);
-        } else {
-          expect(existsSync(join(home, ".fx"))).toBe(false);
-        }
+        expect(existsSync(join(home, ".fx"))).toBe(false);
       } finally {
         gateway.stop();
         rmSync(root, { recursive: true, force: true });

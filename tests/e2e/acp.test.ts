@@ -2226,10 +2226,6 @@ test.each(["local", "remote"])("configured provider ACP loading %s stages creden
   });
   (fixture.settings.providers.local as any).auth = { type: "bearer", env: "FX_TEST_LOCAL_TOKEN" };
   fixture.settings.providers.remote.base_url = target.settings.providers.local.base_url;
-  // A chat saved on a connection whose token the ACP process lacks: fx keeps settings.json as the person accepted it
-  // while ACP runs, so the credential that fails comes from the environment, not from an edit during the prompt.
-  (fixture.settings.providers as any).broken = { ...fixture.settings.providers.local, auth: { type: "bearer", env: "MISSING_PROVIDER_SLOT" } };
-  (fixture.settings.models as any).broken = "local-model";
   fixture.save();
   const env = { ...fixture.env, FX_TEST_LOCAL_TOKEN: "alpha-token" };
   let client: AcpClient | undefined;
@@ -2238,9 +2234,6 @@ test.each(["local", "remote"])("configured provider ACP loading %s stages creden
     const saved = await runFx(["ask", "--json", "--provider", targetProvider, "saved target"], { cwd: fixture.workspace, env });
     if (saved.code !== 0) throw new Error(saved.stdout + saved.stderr);
     const targetId = JSON.parse(saved.stdout).session_id;
-    const brokenSaved = await runFx(["ask", "--json", "--provider", "broken", "saved broken"], { cwd: fixture.workspace, env: { ...env, MISSING_PROVIDER_SLOT: "broken-token" } });
-    if (brokenSaved.code !== 0) throw new Error(brokenSaved.stdout + brokenSaved.stderr);
-    const brokenId = JSON.parse(brokenSaved.stdout).session_id;
     fixture.requests.length = 0;
     target.requests.length = 0;
     client = await AcpClient.create({ cwd: fixture.workspace, env });
@@ -2249,9 +2242,15 @@ test.each(["local", "remote"])("configured provider ACP loading %s stages creden
     if (active.error) throw new Error(JSON.stringify(active));
     client.send({ jsonrpc: "2.0", id: 900, method: "session/prompt", params: { prompt: [{ type: "text", text: "hold this" }] } });
     await waitForCondition("active configured stream", () => client!.rawLines.some(line => line.includes("alpha pending")), 5000);
-    const rejected = await client.request("session/load", { sessionId: brokenId, cwd: fixture.workspace, mcpServers: [] }, 901) as any;
+    const definition = (fixture.settings.providers as any)[targetProvider];
+    const originalAuth = definition.auth;
+    definition.auth = { type: "bearer", env: "MISSING_PROVIDER_SLOT" };
+    fixture.save();
+    const rejected = await client.request("session/load", { sessionId: targetId, cwd: fixture.workspace, mcpServers: [] }, 901) as any;
     expect(rejected.error).toBeDefined();
     expect(client.rawLines.some(line => JSON.parse(line).id === 900)).toBe(false);
+    definition.auth = originalAuth;
+    fixture.save();
     const loaded = await client.request("session/load", { sessionId: targetId, cwd: fixture.workspace, mcpServers: [] }, 902) as any;
     if (loaded.error) throw new Error(JSON.stringify(loaded));
     const messages = client.rawLines.map(line => JSON.parse(line));
@@ -2613,6 +2612,8 @@ test("an ACP chat's commands get the chat's id in FX_SESSION_ID, no FX_AGENT, an
       action: "run",
       command: "printf 'IDS=%s/%s/%s' \"${FX_SESSION_ID-unset}\" \"${FX_AGENT-unset}\" \"${FX_PARENT_SESSION_ID-unset}\"",
     } }, "call_ids"));
+  Object.assign(fixture.settings, { experimental: { child_cooperation: true } });
+  fixture.save();
   let client: AcpClient | undefined;
   try {
     // The outer fx's values: its chat reaches the command only as
@@ -5622,10 +5623,7 @@ describe("acp: model-independent", () => {
         const sessionId = saved.result.sessionId as string;
         sendPrompt(client, 3, "Save this chat.");
         expect((await readResponse(client, 3)).result.stopReason).toBe("end_turn");
-        // A clean exit: fx takes a change made between two runs only after one, as a kill may leave an agent's
-        // process behind.
-        client.endStdin();
-        expect(await client.waitForExit()).toBe(0);
+        await client.close();
         client = undefined;
 
         // fx now starts on AI Gateway, whose catalog is held, and the client
@@ -13112,9 +13110,6 @@ describe("acp: model-independent", () => {
           const prompt = await runPrompt(client, "Run b_c and c.", TIMEOUT);
           expect(prompt.promptResult.result.stopReason).toBe("end_turn");
           expect(client.stderr).toBe("");
-          // A clean exit, so the next start takes the settings written between the two runs.
-          client.endStdin();
-          expect(await client.waitForExit()).toBe(0);
           return prompt;
         } finally {
           await client?.close();
@@ -13704,9 +13699,7 @@ describe("acp: model-independent", () => {
         await client.readLine();
         expect(existsSync(pidPath)).toBe(false);
         expect(existsSync(wirePath)).toBe(false);
-        // A clean exit, so the next start takes the trust given between the two runs.
-        client.endStdin();
-        expect(await client.waitForExit()).toBe(0);
+        await client.close();
         client = null;
 
         const trusted = await runFx(

@@ -1302,10 +1302,9 @@ pub fn Handlers(comptime App: type) type {
             app.shell.render_requests.request(.footer);
         }
 
-        /// Whether this app runs hooks: the `experimental.hooks` setting that `fx hook list` reads, as the
-        /// control-file guard last switched it.
+        /// Whether this app runs hooks: the `experimental.hooks` setting that `fx hook list` reads.
         fn hooksEnabled(app: *App) bool {
-            if (app.user_hooks) |*hooks_runtime| return hooks_runtime.on();
+            if (app.user_hooks) |*hooks_runtime| return hooks_runtime.enabled;
             return false;
         }
 

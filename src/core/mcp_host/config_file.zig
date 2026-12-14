@@ -10,7 +10,6 @@ const io_mod = @import("../shared/io.zig");
 const project_config = @import("../mcp/project_config.zig");
 const workspace_config = @import("../mcp/workspace_config.zig");
 const json_depth = @import("../shared/json_depth.zig");
-const control_files = @import("../control_files/control_files.zig");
 
 const Allocator = std.mem.Allocator;
 const json = std.json;
@@ -209,13 +208,11 @@ pub fn lockProfile(profile_path: []const u8) !io_mod.TimedAdvisoryLock {
     return io_mod.acquireTimedAdvisoryLock(&dir, "mcp.lock", profile_lock_deadline_ms);
 }
 
-/// Replaces the profile file durably, readable only by its owner. The caller holds `lockProfile`. Only the person's
-/// `fx mcp` and `/mcp` steps write it, so the new file is the accepted one.
+/// Replaces the profile file durably, readable only by its owner.
 pub fn replaceProfile(alloc: Allocator, profile_path: []const u8, text: []const u8) !void {
     var dir = try profileDir(profile_path);
     defer dir.close();
     try io_mod.durableReplaceVerified(alloc, &dir, std.Io.Dir.path.basename(profile_path), text);
-    control_files.accept(.mcp, .{ .file = text });
 }
 
 fn profileDir(profile_path: []const u8) !io_mod.VerifiedDir {

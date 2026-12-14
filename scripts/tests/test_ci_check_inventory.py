@@ -25,7 +25,8 @@ def cut_step(text: str, name: str) -> tuple[str, str]:
     line = f"      - name: {name}\n"
     start = step_index(text, line)
     end = start + len(line) + len(workflow_step(text, line))
-    assert step_start(text[end:], line) == -1, name
+    if step_start(text[end:], line) != -1:
+        raise AssertionError(f"two {name} steps")
     return text[:start] + text[end:], text[start:end]
 
 
@@ -41,7 +42,8 @@ def insert_step(text: str, job: str, step: str) -> str:
 def replace_once(text: str, old: str, new: str) -> str:
     """`text` with its one `old` replaced, so a plant whose pattern ci.yml
     no longer has fails instead of planting nothing."""
-    assert text.count(old) == 1, f"{text.count(old)} matches for {old!r}"
+    if text.count(old) != 1:
+        raise AssertionError(f"{text.count(old)} matches for {old!r}")
     return text.replace(old, new, 1)
 
 
@@ -49,7 +51,8 @@ def add_step_line(text: str, name: str, line: str) -> str:
     """`text` with `line` added to the step named `name`, after its name."""
     name_line = f"      - name: {name}\n"
     body_start = step_index(text, name_line) + len(name_line)
-    assert step_start(text[body_start:], name_line) == -1, f"two {name} steps"
+    if step_start(text[body_start:], name_line) != -1:
+        raise AssertionError(f"two {name} steps")
     return text[:body_start] + line + text[body_start:]
 
 
@@ -106,7 +109,7 @@ class PlantedBugTests(unittest.TestCase):
         self.assert_caught(broken, "checks: Check CLI shape changed its job_if")
 
     def test_a_job_dropped_from_build_and_test_is_caught(self) -> None:
-        broken = replace_once(replace_once(workflow(), " checks-models,", ""), "length == 24 and", "length == 23 and")
+        broken = replace_once(replace_once(workflow(), " checks-models,", ""), "length == 23 and", "length == 22 and")
         self.assert_caught(broken, "checks-models: Walk the compaction row's number along its model changed its required_by")
 
     def test_a_weakened_command_is_caught(self) -> None:
