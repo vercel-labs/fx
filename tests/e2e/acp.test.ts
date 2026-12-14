@@ -20917,7 +20917,7 @@ describe("acp: model-independent", () => {
     "ACP delivers complete explicit skill and required reference content",
     async () => {
       const root = createIsolatedRoot("fx-acp-explicit-skill-");
-      const skillDirectory = join(root.workspace, "skills", "acp-explicit");
+      const skillDirectory = join(root.workspace, ".agents", "skills", "acp-explicit");
       const skillBody = "ACP_EXPLICIT_SKILL_BODY\n" +
         "Required ACP instruction.\n".repeat(1200) + "ACP_EXPLICIT_SKILL_TAIL";
       const referenceBody = "ACP_REFERENCE_BODY\n" +
@@ -20985,14 +20985,14 @@ describe("acp: model-independent", () => {
       const distractorDescription =
         "Synthetic unrelated metadata repeated to consume the bounded catalog while remaining harmless. ".repeat(4);
       for (const name of ["aaa-one", "aaa-two", "aaa-three"]) {
-        const directory = join(root.workspace, "skills", name);
+        const directory = join(root.workspace, ".agents", "skills", name);
         mkdirSync(directory, { recursive: true });
         writeFileSync(
           join(directory, "SKILL.md"),
           `---\nname: ${name}\ndescription: ${distractorDescription}\n---\n\nDISTRACTOR_BODY\n`,
         );
       }
-      const targetDirectory = join(root.workspace, "skills", "system-design-method");
+      const targetDirectory = join(root.workspace, ".agents", "skills", "system-design-method");
       mkdirSync(targetDirectory, { recursive: true });
       writeFileSync(
         join(targetDirectory, "SKILL.md"),
@@ -21049,7 +21049,7 @@ describe("acp: model-independent", () => {
     "ACP rejects an explicitly invoked skill deleted after session startup",
     async () => {
       const root = createIsolatedRoot("fx-acp-stale-explicit-skill-");
-      const skillDirectory = join(root.workspace, "skills", "acp-stale");
+      const skillDirectory = join(root.workspace, ".agents", "skills", "acp-stale");
       const skillBody = "ACP_STALE_SKILL_BODY_MUST_NOT_LEAK";
       mkdirSync(skillDirectory, { recursive: true });
       writeFileSync(
@@ -21097,9 +21097,10 @@ describe("acp: model-independent", () => {
     async () => {
       const root = createIsolatedRoot("fx-acp-skill-diagnostics-");
       const tracePath = join(root.root, "trace.log");
-      const validDirectory = join(root.workspace, "skills", "acp-valid-skill");
+      const validDirectory = join(root.workspace, ".agents", "skills", "acp-valid-skill");
       const malformedDirectory = join(
         root.workspace,
+        ".agents",
         "skills",
         "acp-malformed-neighbor",
       );

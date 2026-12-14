@@ -10029,7 +10029,7 @@ test "CLI surface uses the supplied command catalog for parsing usage and help" 
 
 test "workflow config does not carry placeholder gateway tools" {
     const skill_roots = [_]skill_contract.RootSpec{
-        .{ .source = .workspace_shared, .path = "skills" },
+        .{ .source = .workspace_fx, .path = "skills" },
     };
     var chat_url_probe = ChatUrlProbe{};
     var surface_cfg = testConfig();

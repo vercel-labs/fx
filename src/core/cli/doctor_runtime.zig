@@ -12,6 +12,7 @@ const self_exe = @import("../shared/self_exe.zig");
 const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const settings_keys = @import("../config/settings_keys.zig");
+const env_secrets = @import("../config/env_secrets.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const error_words = @import("../shared/error_words.zig");
@@ -55,6 +56,7 @@ pub const CheckName = enum {
     config,
     env,
     hooks,
+    env_secrets,
     startup,
     profiles,
     auth,
@@ -73,7 +75,7 @@ pub const CheckName = enum {
     pub fn area(name: CheckName) Area {
         return switch (name) {
             .workspace, .install => .install,
-            .config, .env, .hooks, .startup, .profiles => .config,
+            .config, .env, .hooks, .env_secrets, .startup, .profiles => .config,
             .auth, .provider, .model => .auth,
             .mcp_config, .mcp => .mcp,
             .state, .session, .sessions => .sessions,
@@ -242,6 +244,7 @@ pub fn collect(
     }
     if (areas.contains(.auth)) try appendAuthCheck(&checks, alloc, snapshot.auth, snapshot.provider, if (detailed.settings.providers) |*providers| providers else null);
     if (areas.contains(.config)) try appendHooksCheck(&checks, alloc, detailed.settings.experimental_hooks orelse false, snapshot.workspace_root, options.summarize_hooks);
+    if (areas.contains(.config) and experiments.on(.remove_env_secrets)) try appendEnvSecretsCheck(&checks, alloc, detailed.settings.env_allow orelse &.{});
     const selection = config_runtime.selectProviderModel(
         default_model,
         &detailed.settings,
@@ -1118,6 +1121,47 @@ fn appendCheckOwned(checks: *std.ArrayList(Check), alloc: Allocator, name: Check
         .detail = detail,
         .owned_detail = detail,
     });
+}
+
+/// What `remove_env_secrets` takes from the agent's commands, by name only.
+fn appendEnvSecretsCheck(checks: *std.ArrayList(Check), alloc: Allocator, allowed: []const []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var environment = try io_mod.cloneEnvironMap(arena);
+    const report = try env_secrets.report(arena, true, allowed, &environment);
+    try appendCheckOwned(checks, alloc, .env_secrets, .ok, try envSecretsDetail(alloc, report));
+}
+
+/// The check's text: the names the agent's commands lose and the names
+/// `env_allow` keeps. Never a value. The caller owns it.
+fn envSecretsDetail(alloc: Allocator, report: env_secrets.Report) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.print("the agent's commands lose {d} variable{s} whose names look secret", .{ report.removed.len, if (report.removed.len == 1) "" else "s" });
+    try writeNames(w, "removed", report.removed);
+    try writeNames(w, "kept by env_allow", report.kept_by_you);
+    return out.toOwnedSlice();
+}
+
+fn writeNames(w: *std.Io.Writer, label: []const u8, names: []const []const u8) !void {
+    if (names.len == 0) return;
+    try w.print("; {s}: ", .{label});
+    for (names, 0..) |name, index| {
+        if (index > 0) try w.writeAll(", ");
+        try w.writeAll(name);
+    }
+}
+
+test "the env secrets check names what the agent's commands lose and keep, and no value" {
+    const alloc = std.testing.allocator;
+    const detail = try envSecretsDetail(alloc, .{ .on = true, .removed = &.{ "NPM_TOKEN", "OPENAI_API_KEY" }, .kept_by_you = &.{"GH_TOKEN"} });
+    defer alloc.free(detail);
+    try std.testing.expectEqualStrings("the agent's commands lose 2 variables whose names look secret; removed: NPM_TOKEN, OPENAI_API_KEY; kept by env_allow: GH_TOKEN", detail);
+    const none = try envSecretsDetail(alloc, .{ .on = true });
+    defer alloc.free(none);
+    try std.testing.expectEqualStrings("the agent's commands lose 0 variables whose names look secret", none);
 }
 
 const hook_list_hint = "Run fx hook list for details.";
