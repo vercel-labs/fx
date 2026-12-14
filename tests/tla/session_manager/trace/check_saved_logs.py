@@ -42,7 +42,7 @@ TURN_KINDS = {
     "closed": "closed",
 }
 CHILD_KINDS = {"child_spawned", "child_finished"}
-OUTSIDE = {"snapshot"} | CHILD_KINDS
+OUTSIDE = {"snapshot", "input_accepted", "input_delivered", "input_withdrawn"} | CHILD_KINDS
 
 
 class Unreadable(Exception):

@@ -254,6 +254,7 @@ pub const Slot = struct {
 
 /// Copies every string of `destination` into `alloc`, which must be an arena.
 fn copyInto(alloc: std.mem.Allocator, destination: Destination) std.mem.Allocator.Error!Destination {
+    // check_alloc_literals: `setDestination` passes the slot's new arena, and `currentDestination` its caller's arena.
     return .{
         .team_id = try alloc.dupe(u8, destination.team_id),
         .team_slug = try alloc.dupe(u8, destination.team_slug),

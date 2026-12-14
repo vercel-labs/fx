@@ -12,10 +12,11 @@
 #
 # GoogleSignInCancel.tla: a Ctrl+C during a Google sign-in while another fx
 # holds google-auth.lock. sign-in-design (the save passes the runtime's gate
-# under the lock, the runtime's mutex is free while the save waits, and the
-# lock wait ends at a cancel) holds every rule and Settles. sign-in-today (fx
-# before the gate) fails CancelStaysCancel, and each sign-in-mutant-* config
-# fails the rule named below.
+# under the lock, the runtime's mutex is free while the save waits, the lock
+# wait ends at the attempt's cancel, and a cancel after the gate is too late)
+# holds every rule and Settles. sign-in-today (main's attempt runtime before
+# the gate: the save runs under the mutex) fails InputNeverWaitsOnStore, and
+# each sign-in-mutant-* config fails the rule named below.
 #
 # GoogleAccountRefresh.tla: fx processes that refresh the Google account they
 # hold while others sign in other accounts. account-design (the account check
@@ -48,7 +49,7 @@ GeminiDpopRefresh mutant-signout-unlocked SignOutSticks
 GeminiDpopRefresh simulate-ideal simulate $sim
 GeminiDpopRefresh simulate-nonideal simulate $sim
 GoogleSignInCancel sign-in-design -
-GoogleSignInCancel sign-in-today CancelStaysCancel
+GoogleSignInCancel sign-in-today InputNeverWaitsOnStore
 GoogleSignInCancel sign-in-mutant-mutex-held-across-wait InputNeverWaitsOnStore
 GoogleSignInCancel sign-in-mutant-lock-wait-ignores-cancel CancelStopsLockWait
 GoogleSignInCancel sign-in-mutant-check-before-lock RevokeWhatIsDropped

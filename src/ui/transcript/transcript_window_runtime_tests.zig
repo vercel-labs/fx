@@ -2056,6 +2056,104 @@ test "full transcript page stays bounded over many trimmed command blocks" {
     try std.testing.expect(segment_bytes <= 581_000);
 }
 
+test "Ctrl+O pages weigh a compacted trimmed command by the rows it stands for" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io_mod.getIo(), "session", std.Io.File.Permissions.fromMode(0o700));
+    var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{ .iterate = true, .follow_symlinks = false });
+    defer session_dir.close(io_mod.getIo());
+    const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
+    defer alloc.free(session_path);
+    var capability = try session_child_store.SessionChildCapability.initForTesting(alloc, session_dir, session_path, .writable, .{});
+    defer capability.deinit();
+
+    var runtime = testRuntime(alloc);
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    const styles: runtime_mod.Styles = .{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(alloc);
+    for (1..701) |line| {
+        var buffer: [32]u8 = undefined;
+        try output.appendSlice(alloc, try std.mem.print(&buffer, "LONG_{d:03}\n", .{line}));
+    }
+    var capture_arena = std.heap.ArenaAllocator.init(alloc);
+    defer capture_arena.deinit();
+    var capture = try command_replay_store.Capture.create(capture_arena.allocator(), 8, &capability);
+    capture.appendAccepted(capture_arena.allocator(), .stdout, output.items);
+    const replay = capture.retain(capture_arena.allocator()) orelse return error.TestExpectedReplay;
+    const descriptor = switch (replay) {
+        .available => |value| value,
+        .unavailable => return error.TestExpectedAvailableReplay,
+    };
+    // Best-effort artifact cleanup; `tmp.cleanup()` removes the directory.
+    defer capability.delete(.command_artifacts, descriptor.handle) catch {};
+
+    const commands = 12;
+    for (0..commands) |step| {
+        var call_buffer: [16]u8 = undefined;
+        const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = try std.mem.print(&call_buffer, "cmd-{d}", .{step}) };
+        _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = id,
+            .reconciles_provisional_call_id = null,
+            .tool_name = "shell",
+            .activity_kind = .command,
+            .arguments_json = "{\"action\":\"run\",\"command\":\"seq 700\"}",
+        } });
+        try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, styles, id, .stdout, output.items, true);
+        _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+            .id = id,
+            .outcome = .{ .kind = .completed, .summary = "Ran seq 700" },
+            .result_memory = .{ .command_output_replay = replay },
+        } });
+        try runtime.flushCommandOutputSummaryForLifecycle(alloc, &metrics, styles, id, true);
+    }
+    // A few rows stand for each command's 695 trimmed rows.
+    try std.testing.expect(runtime.notebook.entries.items.len < commands * 16);
+
+    var source = try runtime.snapshotFullTranscriptPage(.{
+        .content_revision = runtime.notebook.full_transcript_content_revision,
+        .cols = 90,
+        .anchor = .tail,
+    }, &capability, null);
+    defer source.deinit(std.heap.c_allocator);
+    // The tail page holds the last command, not every command its few rows would fit.
+    try std.testing.expect(source.command_blocks.items.len >= 1);
+    try std.testing.expect(source.command_blocks.items.len <= 2);
+
+    var projection = try full_transcript_screen.buildProjection(
+        std.heap.c_allocator,
+        source.entries.items,
+        source.details.items,
+        source.command_blocks.items,
+        source.styles,
+        90,
+        null,
+    );
+    defer projection.deinit(std.heap.c_allocator);
+    const measurement = try full_transcript_screen.measureProjectionInterruptible(std.heap.c_allocator, &projection, &capability, 90, null);
+    const rendered = try full_transcript_screen.renderProjectionViewportSourceInterruptible(
+        std.heap.c_allocator,
+        &projection,
+        &capability,
+        90,
+        @intCast(measurement.total_rows),
+        0,
+        null,
+    );
+    defer std.heap.c_allocator.free(rendered);
+    try std.testing.expect(std.mem.find(u8, rendered, "LONG_001") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, "LONG_700") != null);
+}
+
 test "trimmed command block preserves tail_trimmed across atomic flush and Ctrl+O shows all 7 lines" {
     try checkTrimmedReplay(7);
 }
@@ -2140,6 +2238,16 @@ fn checkTrimmedReplay(line_count: usize) !void {
     try std.testing.expect(runtime.notebook.command_output_blocks.items[0].tail_trimmed);
 
     if (line_count > 256) try std.testing.expect(runtime.notebook.entries.items.len < line_count);
+    // The trimmed rows compact into one that stands for all of them.
+    var placeholders: usize = 0;
+    var trimmed_rows: usize = 0;
+    for (runtime.notebook.entries.items) |entry| {
+        if (entry != .raw_bytes or entry.raw_bytes.class != .command_output or !entry.raw_bytes.tail_trimmed) continue;
+        placeholders += 1;
+        trimmed_rows += entry.raw_bytes.trimmed_rows;
+    }
+    try std.testing.expectEqual(@as(usize, @intFromBool(line_count > command_output_runtime.compact_output_row_limit)), placeholders);
+    try std.testing.expectEqual(line_count -| command_output_runtime.compact_output_row_limit, trimmed_rows);
     var source = try runtime.snapshotFullTranscriptPage(.{
         .content_revision = runtime.notebook.full_transcript_content_revision,
         .cols = 90,

@@ -802,7 +802,7 @@ async function openPickerOnAllFolders(fixture: Awaited<ReturnType<typeof setupTw
     cwd: fixture.other,
     env: fixture.env,
     stderrPath: fixture.stderrPath,
-    width: 200,
+    width: folderQuestionPaneWidth(fixture.first),
     height: 30,
   });
   await active.waitForPane((pane) => stripAnsi(pane).includes("enter resume"), TIMEOUT);
@@ -812,6 +812,14 @@ async function openPickerOnAllFolders(fixture: Awaited<ReturnType<typeof setupTw
 }
 
 const folderQuestion = (folder: string) => `This session works in ${folder}. Restart fx there?`;
+
+/// A pane wide enough for the whole folder question about `folder`. The
+/// picker cuts that row to the pane less its two-column indent, and a long
+/// temp folder, or one of wide characters, makes it wider than 200 columns,
+/// so the width counts terminal columns, not UTF-16 code units.
+function folderQuestionPaneWidth(folder: string): number {
+  return Math.max(200, Bun.stringWidth(folderQuestion(folder)) + 8);
+}
 
 /// Whether `line` shows in the pane's text, also where fx wrapped it onto
 /// more rows: the folder lines wrap where the paths are long, as macOS's temp
@@ -995,7 +1003,7 @@ test.skipIf(!tmuxAvailable())(
         cwd: fixture.other,
         env: fixture.env,
         stderrPath: fixture.stderrPath,
-        width: 200,
+        width: folderQuestionPaneWidth(fixture.first),
         height: 30,
       });
       await active.waitForPane((pane) => hasEmptyComposer(stripAnsi(pane)) && stripAnsi(pane).includes("full access"), TIMEOUT);
@@ -1247,7 +1255,7 @@ async function launchResumeInOther(fixture: TwoFolders, prompt?: string): Promis
     cwd: fixture.other,
     env: fixture.env,
     stderrPath: fixture.stderrPath,
-    width: 200,
+    width: folderQuestionPaneWidth(fixture.first),
     height: 30,
   });
 }
@@ -1685,7 +1693,7 @@ test.skipIf(!tmuxAvailable())(
         cwd: fixture.other,
         env: fixture.env,
         stderrPath: fixture.stderrPath,
-        width: 200,
+        width: folderQuestionPaneWidth(fixture.first),
         height: 30,
       });
       await active.waitForPane((pane) => stripAnsi(pane).includes("enter resume"), TIMEOUT);
@@ -1776,7 +1784,7 @@ async function launchWithEarlyKeys(fixture: TwoFolders, keys: string, options: {
     cwd: fixture.other,
     env: fixture.env,
     stderrPath: fixture.stderrPath,
-    width: 200,
+    width: folderQuestionPaneWidth(fixture.first),
     height: 30,
     startupWaitMs: 0,
   });
@@ -1999,6 +2007,55 @@ for (const [keys, composerLines, sent] of [
   );
 }
 
+// Terminal replies that came before fx set raw mode wait in the cooked tty
+// with the text typed then, such as a color-scheme report a terminal sends
+// on its own. fx sends each of its own queries after raw mode turns on, so it
+// drops every escape sequence there whole (`src/ui/terminal/cooked_typeahead.zig`),
+// and the composer holds only the typed text.
+const EARLY_REPLIES = [
+  "\x1b[?997;1n", // color-scheme report
+  "\x1b[?62;22;52c", // primary device attributes
+  "\x1b[>1;10;0c", // secondary device attributes
+  "\x1b]11;rgb:0000/0000/0000\x1b\\", // OSC 11 background
+  "\x1b[?2026;2$y", // DECRPM
+  "\x1b[?5522;0$y", // clipboard mode report
+  "\x1b[?31u", // kitty keyboard flags
+  "\x1b[?12;40;1R", // DEC cursor position report
+].join("");
+
+test.skipIf(!tmuxAvailable())(
+  "terminal replies typed in the cooked tty before fx sets raw mode never reach the composer, and only the typed text waits there (vercel-labs/fx/153)",
+  async () => {
+    const fixture = await setupTwoFolders();
+    const tracePath = join(fixture.root, "trace.log");
+    const requestsBefore = fixture.gateway.requests.length;
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      active = await launchWithEarlyKeys({ ...fixture, env: { ...fixture.env, FX_TRACE_LOG: tracePath } }, `${EARLY_REPLIES}hi\r`);
+      // The pane also shows the cooked tty's echo of the bytes, from before
+      // fx started; the composer holds only the typed text.
+      await active.waitForPane((pane) => {
+        const text = stripAnsi(pane);
+        return text.includes(HELD_TEXT_NOTICE) && lastComposerLine(text) === "┃ hi";
+      }, TIMEOUT);
+      await waitForTrace(tracePath, "event=typeahead_sequences_dropped count=8");
+      expect(fixture.gateway.requests).toHaveLength(requestsBefore);
+      await active.sendKeys("Enter");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("FOLDER_STARTED"), TIMEOUT);
+      expect(lastUserText(fixture)).toBe("hi");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
 test.skipIf(!tmuxAvailable())(
   "a folder restart after an update replaced the running fx on disk starts the installed fx in the session's folder (D112)",
   async () => {
@@ -2016,7 +2073,7 @@ test.skipIf(!tmuxAvailable())(
         cwd: fixture.other,
         env: fixture.env,
         stderrPath: fixture.stderrPath,
-        width: 200,
+        width: folderQuestionPaneWidth(fixture.first),
         height: 30,
       });
       await active.waitForPane((pane) => stripAnsi(pane).includes("enter resume"), TIMEOUT);
@@ -2086,9 +2143,7 @@ test.skipIf(!tmuxAvailable())(
         cwd: fixture.other,
         env: fixture.env,
         stderrPath: fixture.stderrPath,
-        // The picker cuts its folder question to one row, so the row holds
-        // the whole question however long the temp folder is.
-        width: Math.max(200, folderQuestion(fixture.first).length + 8),
+        width: folderQuestionPaneWidth(fixture.first),
         height: 30,
         remainOnExit: true,
       });
@@ -2144,6 +2199,72 @@ test.skipIf(!tmuxAvailable())(
       fixture.gateway.stop();
       if (passed) rmSync(fixture.root, { recursive: true, force: true });
       else console.error(`retained resume-folder artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "closing an instance whose abandoned open still finalizes hands the open off, and fx exits cleanly once it ends",
+  async () => {
+    const fixture = setup();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      writeFileSync(fixture.release, "");
+      const finalizeHeld = join(fixture.root, "finalize-held");
+      const finalizeRelease = join(fixture.root, "finalize-release");
+      Object.assign(fixture.env, {
+        FX_TEST_SESSION_FINALIZE_HELD: finalizeHeld,
+        FX_TEST_SESSION_FINALIZE_RELEASE: finalizeRelease,
+        FX_TRACE_SCOPES: "session,input_loop",
+      });
+      // TmuxSession runs fx with the strict input-loop guard: a wait on the
+      // input loop that the guard does not list ends fx.
+      active = await TmuxSession.create({
+        cmd: `"${FX_BIN}" --instances 2`,
+        cwd: fixture.workspace,
+        env: fixture.env,
+        stderrPath: fixture.stderrPath,
+        width: 100,
+        height: 30,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("/resume");
+      await active.waitForPane((pane) => pane.includes(NEWER) && pane.includes(OLDER), TIMEOUT);
+      await active.sendKeys("Enter");
+      await waitForPath(`${finalizeHeld}.1`, TIMEOUT, 10);
+      // Esc gives the open up while its worker finalizes, which does not stop midway.
+      await active.sendKeys("Escape");
+      await waitForTrace(fixture.tracePath, "event=picker_open_cancelled reason=escape stage=finalize");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("enter resume") && !stripAnsi(pane).includes(OPENING), TIMEOUT);
+      await active.sendKeys("Escape");
+      await active.waitForPane((pane) => !stripAnsi(pane).includes("enter resume"), TIMEOUT);
+
+      // The close of the first instance hands the running open off with its store, without waiting for it.
+      await active.sendText("/close");
+      await waitForTrace(fixture.tracePath, "event=task_handed_off");
+      await active.waitForPane((pane) => hasEmptyComposer(pane), TIMEOUT);
+      // The composer is back while the open's finalize is still held.
+      expect(existsSync(finalizeRelease)).toBe(false);
+
+      // Once the open ended, the loop frees it.
+      writeFileSync(finalizeRelease, "");
+      await waitForTrace(fixture.tracePath, "event=handed_off_task_freed");
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      const trace = readFileSync(fixture.tracePath, "utf8");
+      expect(trace).not.toContain("blocking work on input loop");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-open artifacts at ${fixture.root}`);
     }
   },
   TIMEOUT * 3,

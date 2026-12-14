@@ -119,7 +119,8 @@ jobs:
             if [ "${count:-0}" -gt 0 ]; then
               echo "| Reports | Race |"
               echo "|---|---|"
-              grep 'SUMMARY: ThreadSanitizer' tsan.log \
+              # A report that the step's limit cut off has no SUMMARY line.
+              (grep 'SUMMARY: ThreadSanitizer' tsan.log || true) \
                 | sed -E 's/^.*SUMMARY: ThreadSanitizer: //; s/ \([^)]*\)//' \
                 | sort | uniq -c | sort -rn \
                 | awk '{ n = $1; $1 = ""; sub(/^ /, ""); printf "| %s | `%s` |\n", n, $0 }'
