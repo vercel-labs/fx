@@ -1023,7 +1023,7 @@ fn appendStaticContext(raw: *anyopaque, arena: Allocator, messages: *std.ArrayLi
 
 /// The names of the MCP servers in the child's captured view, for its
 /// toolbox menu. `alloc` owns the slice and each name.
-fn viewServerNames(alloc: Allocator, maybe_view: ?*const mcp_access.View) ![]const []const u8 {
+pub fn viewServerNames(alloc: Allocator, maybe_view: ?*const mcp_access.View) ![]const []const u8 {
     const view = maybe_view orelse return &.{};
     const names = try alloc.alloc([]const u8, view.servers.len);
     var initialized: usize = 0;
