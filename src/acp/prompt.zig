@@ -1864,32 +1864,42 @@ const AcpElicitationResponderContext = struct {
 /// only its text. Returns the original slice when no escape byte is present;
 /// callers free the result only when it differs from the input.
 pub fn stripAnsiAlloc(alloc: Allocator, text: []const u8) ![]const u8 {
-    return (try stripAnsiPrefixAlloc(alloc, text, std.math.maxInt(usize))).text;
+    return (try stripAnsiWith(alloc, text, .{ .bracket = .at_opener })).text;
 }
 
 /// What `stripAnsiPrefixAlloc` keeps of a text, and whether it left text out.
 pub const StrippedPrefix = struct { text: []const u8, cut: bool };
 
-/// `stripAnsiAlloc`, kept to the first `max_bytes` bytes of the text it shows,
-/// cut before a character that would pass them. The escapes come out before
-/// the cut, so the cut never splits one, and a link the cut leaves open closes
-/// with its target, so text that fx puts after the result, such as a cut
-/// marker, is never read as part of an escape or a link. `cut` is true when
-/// shown text was left out; escapes left out are not counted. Returns a prefix
+/// `stripAnsiAlloc`, kept to its first `max_bytes` bytes, the Markdown of its
+/// links included, and cut before a character that would pass them. The
+/// escapes come out before the cut, so the cut never splits one, and a link
+/// the cut leaves open closes with its target, so text that fx puts after the
+/// result, such as a cut marker, is never read as part of an escape or a
+/// link. A link shows nothing until its first character, so a cut there
+/// leaves no empty `[]`. A link whose Markdown would not fit in the bytes
+/// left, with an address that can be longer than all of them, shows only its
+/// text: a preview shows what was printed. `cut` is true when shown text was
+/// left out; escapes and addresses left out are not counted. Returns a prefix
 /// of `text` when it holds no escape byte; callers free the result only when
 /// it does not start where `text` does.
 pub fn stripAnsiPrefixAlloc(alloc: Allocator, text: []const u8, max_bytes: usize) !StrippedPrefix {
+    return stripAnsiWith(alloc, text, .{ .bracket = .at_text, .max_bytes = max_bytes });
+}
+
+fn stripAnsiWith(alloc: Allocator, text: []const u8, options: StripOptions) !StrippedPrefix {
     if (std.mem.findScalar(u8, text, 0x1b) == null) {
-        const prefix = text_utils.utf8PrefixByBytes(text, max_bytes);
+        const prefix = text_utils.utf8PrefixByBytes(text, options.max_bytes);
         return .{ .text = prefix, .cut = prefix.len < text.len };
     }
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var link: ?OpenLink = null;
-    const cut = try stripAnsiInto(alloc, &out, text, &link, .{ .bracket = .at_opener, .max_bytes = max_bytes });
-    // A link left open by a chunk boundary or the cut still closes with its
-    // target so the emitted Markdown stays balanced.
-    if (link) |open| try appendMarkdownLinkClose(alloc, &out, open.uri);
+    const cut = try stripAnsiInto(alloc, &out, text, &link, options);
+    // A link left open by the end of the text or the cut still closes with
+    // its target so the emitted Markdown stays balanced.
+    if (link) |open| {
+        if (open.shown) try appendMarkdownLinkClose(alloc, &out, open.uri);
+    }
     return .{ .text = try out.toOwnedSlice(alloc), .cut = cut };
 }
 
@@ -1899,6 +1909,9 @@ const OpenLink = struct {
     uri: []const u8,
     /// Whether the output holds the link's `[`.
     shown: bool,
+    /// Whether the link shows only its text, because its Markdown did not
+    /// fit in the bytes left.
+    plain: bool = false,
 };
 
 /// How `stripAnsiInto` shows a text.
@@ -1906,19 +1919,22 @@ const StripOptions = struct {
     /// Where a link's `[` goes: at its opener, or before its first
     /// character, so that a link with no text shows nothing.
     bracket: enum { at_opener, at_text },
-    /// The most bytes of text to show, cut before a character that would
-    /// pass them.
+    /// The most bytes to write, the Markdown of links included, cut before
+    /// a character that would pass them.
     max_bytes: usize = std.math.maxInt(usize),
 };
 
 /// Appends `text` to `out` without its escapes, with each link as Markdown,
 /// starting inside the link that `link` holds open. Leaves in `link` the link
-/// that the text leaves open, with no close in `out`. Returns true when it
-/// left shown text out at `options.max_bytes`.
+/// that the text leaves open, with no close in `out`; what it appends and
+/// that close together stay within `options.max_bytes`. A link whose
+/// Markdown would not fit shows only its text. Returns true when it left
+/// shown text out at `options.max_bytes`.
 fn stripAnsiInto(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, link: *?OpenLink, options: StripOptions) !bool {
-    var kept: usize = 0;
+    const start = out.items.len;
     var index: usize = 0;
     while (index < text.len) {
+        const left = options.max_bytes -| (out.items.len - start);
         if (text[index] == 0x1b) {
             const end = display_width.ansiSequenceEnd(text, index);
             // An OSC 8 is read as the terminal reads it (`link_rows`): one
@@ -1926,8 +1942,8 @@ fn stripAnsiInto(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, li
             if (link_rows.linkAddress(text[index..end])) |address| {
                 if (address.len > 0) {
                     if (link.* == null and text_utils.isLinkAddressText(address)) {
-                        if (options.bracket == .at_opener) try out.append(alloc, '[');
-                        link.* = .{ .uri = address, .shown = options.bracket == .at_opener };
+                        link.* = .{ .uri = address, .shown = false };
+                        if (options.bracket == .at_opener) try openLinkMarkdown(alloc, out, &link.*.?, left, 0);
                     }
                 } else if (link.*) |open| {
                     if (open.shown) try appendMarkdownLinkClose(alloc, out, open.uri);
@@ -1940,17 +1956,32 @@ fn stripAnsiInto(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, li
             // cut falls between two characters.
             const byte = text[index];
             const units: usize = if (byte & 0xc0 == 0x80) 1 else std.unicode.utf8ByteSequenceLength(byte) catch 1;
-            if (units > options.max_bytes - kept) return true;
             if (link.*) |*open| {
-                if (!open.shown) try out.append(alloc, '[');
-                open.shown = true;
+                if (!open.shown and !open.plain) try openLinkMarkdown(alloc, out, open, left, units);
             }
+            const close_len = if (link.*) |open| (if (open.shown) markdownLinkCloseLen(open.uri) else 0) else 0;
+            if (units > options.max_bytes -| (out.items.len - start) -| close_len) return true;
             try out.append(alloc, byte);
-            kept += 1;
             index += 1;
         }
     }
     return false;
+}
+
+/// Writes the `[` of `open` when it, the next `units` bytes of text, and the
+/// link's close fit in the `left` bytes; else the link shows only its text.
+fn openLinkMarkdown(alloc: Allocator, out: *std.ArrayList(u8), open: *OpenLink, left: usize, units: usize) !void {
+    if (1 + units + markdownLinkCloseLen(open.uri) > left) {
+        debug_trace.logf("acp", "showed a link's text without its address, which did not fit: address_bytes={d} bytes_left={d}", .{ open.uri.len, left });
+        open.plain = true;
+        return;
+    }
+    try out.append(alloc, '[');
+    open.shown = true;
+}
+
+fn markdownLinkCloseLen(uri: []const u8) usize {
+    return "](".len + uri.len + ")".len;
 }
 
 /// Strips the escapes of text that comes in chunks, such as one stream of a
@@ -9148,8 +9179,11 @@ test "stripAnsiPrefixAlloc cuts the text it shows, not its escapes, between two 
         .{ .text = "a\x1b[1m\u{e9}", .max = 2, .shown = "a", .cut = true },
         // Escapes alone after the limit leave no text out.
         .{ .text = "ab\x1b[0m", .max = 2, .shown = "ab", .cut = false },
-        // A link the cut leaves open closes with its target.
-        .{ .text = "\x1b]8;;https://a.example\x07link text\x1b]8;;\x07", .max = 4, .shown = "[link](https://a.example)", .cut = true },
+        // A link the cut leaves open closes with its target, and its
+        // Markdown counts toward the limit.
+        .{ .text = "\x1b]8;;https://a.example\x07link text\x1b]8;;\x07", .max = 25, .shown = "[link](https://a.example)", .cut = true },
+        .{ .text = "ab\x1b]8;;https://a.example\x07link text\x1b]8;;\x07", .max = 25, .shown = "ab[li](https://a.example)", .cut = true },
+        .{ .text = "\x1b]8;;https://a.example\x07ab\x1b]8;;\x07cd", .max = 24, .shown = "[ab](https://a.example)c", .cut = true },
         // With no escape, a prefix of the text, cut between two characters.
         .{ .text = "a\u{e9}", .max = 2, .shown = "a", .cut = true },
         .{ .text = "abc", .max = 3, .shown = "abc", .cut = false },
@@ -9159,6 +9193,38 @@ test "stripAnsiPrefixAlloc cuts the text it shows, not its escapes, between two 
         defer if (result.text.ptr != case.text.ptr) alloc.free(result.text);
         try std.testing.expectEqualStrings(case.shown, result.text);
         try std.testing.expectEqual(case.cut, result.cut);
+        try std.testing.expect(result.text.len <= case.max);
+    }
+}
+
+// From #6212's review (FXC-4474): a link that opened at the cut left an empty
+// `[](address)`, and a link's address made the preview longer than its limit
+// by the address's length.
+test "stripAnsiPrefixAlloc shows a link only when its text and address fit" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, max: usize, shown: []const u8, cut: bool };
+    for ([_]Case{
+        // A link that opens at the cut shows nothing.
+        .{ .text = "abcd\x1b]8;;https://a.example\x07link\x1b]8;;\x07", .max = 4, .shown = "abcd", .cut = true },
+        // A link with no text shows nothing.
+        .{ .text = "a\x1b]8;;https://a.example\x07\x1b]8;;\x07b", .max = 10, .shown = "ab", .cut = false },
+        // A link whose Markdown would pass the limit shows only its text.
+        .{ .text = "ab\x1b]8;;https://a.example\x07link text\x1b]8;;\x07", .max = 23, .shown = "ablink text", .cut = false },
+        .{ .text = "\x1b]8;;https://a.example/" ++ text_utils.repeat("x", 300) ++ "\x07docs\x1b]8;;\x07 ready", .max = 200, .shown = "docs ready", .cut = false },
+        // The link after it can still show as a link.
+        .{
+            .text = "\x1b]8;;https://a.example/" ++ text_utils.repeat("x", 300) ++ "\x07docs\x1b]8;;\x07 \x1b]8;;https://b.example\x07more\x1b]8;;\x07",
+            .max = 200,
+            .shown = "docs [more](https://b.example)",
+            .cut = false,
+        },
+    }) |case| {
+        errdefer std.debug.print("{f} max={d}\n", .{ std.zig.fmtString(case.text), case.max });
+        const result = try stripAnsiPrefixAlloc(alloc, case.text, case.max);
+        defer alloc.free(result.text);
+        try std.testing.expectEqualStrings(case.shown, result.text);
+        try std.testing.expectEqual(case.cut, result.cut);
+        try std.testing.expect(result.text.len <= case.max);
     }
 }
 
@@ -9339,7 +9405,9 @@ const acp_strip_ansi_buffer_bytes = 1024;
 /// each escape sequence in it (FXC-4316). The text must be every byte that
 /// is no escape, in order, and each link's Markdown: a `[` where a link
 /// whose address fx's Markdown would link opens, and `](address)` where it
-/// closes or the text ends. No escape byte reaches the client.
+/// closes or the text ends. No escape byte reaches the client. Cut to a limit
+/// by `stripAnsiPrefixAlloc`, the text stays within it, the Markdown of its
+/// links included (FXC-4474).
 fn fuzzStripAnsi(_: void, smith: *std.testing.Smith) !void {
     const alloc = std.testing.allocator;
     var buffer: [acp_strip_ansi_buffer_bytes]u8 = undefined;
@@ -9401,6 +9469,13 @@ fn fuzzStripAnsi(_: void, smith: *std.testing.Smith) !void {
         try expected.appendSlice(alloc, "](");
         try expected.appendSlice(alloc, open);
         try expected.append(alloc, ')');
+    }
+
+    for ([_]usize{ 0, 1, 4, 24, 200 }) |max| {
+        const prefix = try stripAnsiPrefixAlloc(alloc, text, max);
+        defer if (prefix.text.ptr != text.ptr) alloc.free(prefix.text);
+        try std.testing.expect(prefix.text.len <= max);
+        try std.testing.expect(std.mem.findScalar(u8, prefix.text, 0x1b) == null);
     }
 
     const stripped = try stripAnsiAlloc(alloc, text);
