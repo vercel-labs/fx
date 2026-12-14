@@ -560,9 +560,28 @@ test "a live switch retints a heading or a link drawn with inline styles as a re
     var boldlink_plainhead = boldlink;
     boldlink_plainhead.name = "boldlink-plainhead";
     boldlink_plainhead.heading_open = plainhead.heading_open;
+    var italiclink = geist;
+    italiclink.name = "italiclink";
+    italiclink.link_style = try std.mem.concat(alloc, u8, &.{ "\x1b[3;", geist.link_style[2..] });
+    var bglink = geist;
+    bglink.name = "bglink";
+    bglink.link_style = try std.mem.concat(alloc, u8, &.{ "\x1b[48;5;236;", geist.link_style[2..] });
+    var boldlink_italichead = boldlink;
+    boldlink_italichead.name = "boldlink-italichead";
+    boldlink_italichead.heading_open = italichead.heading_open;
+    // From #6288's deep review: emphasis inside a link label must not change
+    // the label's escapes with the theme's link style, or a switch leaks styles.
+    const styled_labels = "before [**PR** #536](https://example.com) after_bold [*it* rest](https://example.com) after_it";
 
     const Case = struct { name: []const u8, from: shared_theme.Theme, to: shared_theme.Theme, level: usize, text: []const u8 };
     for ([_]Case{
+        .{ .name = "boldlink->italiclink", .from = boldlink, .to = italiclink, .level = 0, .text = styled_labels },
+        .{ .name = "italiclink->boldlink", .from = italiclink, .to = boldlink, .level = 0, .text = styled_labels },
+        .{ .name = "boldlink->bglink", .from = boldlink, .to = bglink, .level = 0, .text = styled_labels },
+        .{ .name = "boldlink->geist", .from = boldlink, .to = geist, .level = 0, .text = styled_labels },
+        .{ .name = "geist->boldlink", .from = geist, .to = boldlink, .level = 0, .text = styled_labels },
+        .{ .name = "boldlink-italichead->plainhead", .from = boldlink_italichead, .to = plainhead, .level = 2, .text = "Head *em* " ++ styled_labels },
+        .{ .name = "outer-emphasis", .from = boldlink, .to = italiclink, .level = 0, .text = "**a [**b** c](https://example.com) d** e *f [*g* h](https://example.com) i* j" },
         .{ .name = "T5a", .from = geist, .to = boldlink, .level = 0, .text = "before [docs](https://example.com) after_link" },
         .{ .name = "T5b", .from = boldlink_plainhead, .to = plainhead, .level = 2, .text = "Title [docs](https://example.com) heading_tail" },
         .{ .name = "T6a", .from = geist, .to = italichead, .level = 2, .text = "Head ~~strike~~ tail" },
@@ -578,7 +597,7 @@ test "a live switch retints a heading or a link drawn with inline styles as a re
     }
 }
 
-test "a link with a code span in its label closes each span it opens, so a live switch keeps none open after it" {
+test "a link with a code span or emphasis in its label closes each span it opens, so a live switch keeps none open after it" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -587,16 +606,57 @@ test "a link with a code span in its label closes each span it opens, so a live 
     var boldlink = geist;
     boldlink.name = "boldlink";
     boldlink.link_style = try std.mem.concat(alloc, u8, &.{ "\x1b[1;", geist.link_style[2..] });
-    shared_theme.activate(geist);
+    var italiclink = geist;
+    italiclink.name = "italiclink";
+    italiclink.link_style = try std.mem.concat(alloc, u8, &.{ "\x1b[3;", geist.link_style[2..] });
+    var bglink = geist;
+    bglink.name = "bglink";
+    bglink.link_style = try std.mem.concat(alloc, u8, &.{ "\x1b[48;5;236;", geist.link_style[2..] });
+    const styled_labels = "before [**PR** #536](https://example.com) after_bold [*it* rest](https://example.com) after_it";
 
-    var drawn: std.ArrayList(u8) = .empty;
-    var link_id: u32 = 1;
-    try inline_render.writeInline(alloc, "before [`code` docs](https://example.com) after", &drawn, false, null, &link_id, .committed);
-    var buf: [theme_retint.max_tokens]theme_retint.Token = undefined;
-    var retint: theme_retint.Retint = .{};
-    var retinted: std.Io.Writer.Allocating = .init(alloc);
-    _ = try retint.feed(&retinted.writer, drawn.items, theme_retint.tokens(geist, boldlink, &buf));
-    try std.testing.expectEqual(@as(usize, 0), retint.spans.len);
+    const Case = struct { name: []const u8, from: shared_theme.Theme, to: shared_theme.Theme, text: []const u8 };
+    for ([_]Case{
+        .{ .name = "code", .from = geist, .to = boldlink, .text = "before [`code` docs](https://example.com) after" },
+        .{ .name = "boldlink->italiclink", .from = boldlink, .to = italiclink, .text = styled_labels },
+        .{ .name = "italiclink->boldlink", .from = italiclink, .to = boldlink, .text = styled_labels },
+        .{ .name = "boldlink->bglink", .from = boldlink, .to = bglink, .text = styled_labels },
+        .{ .name = "boldlink->geist", .from = boldlink, .to = geist, .text = styled_labels },
+    }) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        shared_theme.activate(case.from);
+        var drawn: std.ArrayList(u8) = .empty;
+        var link_id: u32 = 1;
+        try inline_render.writeInline(alloc, case.text, &drawn, false, null, &link_id, .committed);
+        var buf: [theme_retint.max_tokens]theme_retint.Token = undefined;
+        var retint: theme_retint.Retint = .{};
+        var retinted: std.Io.Writer.Allocating = .init(alloc);
+        _ = try retint.feed(&retinted.writer, drawn.items, theme_retint.tokens(case.from, case.to, &buf));
+        try std.testing.expectEqual(@as(usize, 0), retint.spans.len);
+    }
+}
+
+test "emphasis inside a link label or a heading leaves the theme's bold, italic, and color on after it closes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    defer shared_theme.activate(shared_theme.fx_dark);
+    const geist = try shared_theme.parse(alloc, shared_theme.namedTheme("geist").?.bytes(false), .{ .truecolor = false });
+    var bolditalic = geist;
+    bolditalic.name = "bolditalic";
+    bolditalic.link_style = try std.mem.concat(alloc, u8, &.{ "\x1b[1;3;", geist.link_style[2..] });
+    bolditalic.heading_open = try std.mem.concat(alloc, u8, &.{ "\x1b[3;", geist.heading_open[2..] });
+
+    const Case = struct { level: usize, styled: []const u8, plain: []const u8 };
+    for ([_]Case{
+        .{ .level = 0, .styled = "[**PR** #536](https://example.com) after", .plain = "[PR #536](https://example.com) after" },
+        .{ .level = 0, .styled = "[*it* rest](https://example.com) after", .plain = "[it rest](https://example.com) after" },
+        .{ .level = 2, .styled = "Head *em* rest", .plain = "Head em rest" },
+    }) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.styled});
+        const styled = try renderLineThenDone(alloc, bolditalic, case.level, case.styled);
+        const plain = try renderLineThenDone(alloc, bolditalic, case.level, case.plain);
+        try expectSameCellsOnRows(alloc, plain, styled, 2);
+    }
 }
 
 /// `text` drawn in `theme` as a heading of `level`, or as a paragraph for
