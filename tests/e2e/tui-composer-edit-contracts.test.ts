@@ -8,6 +8,7 @@ import {
   readdirSync,
   realpathSync,
   rmSync,
+  watch,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -56,6 +57,9 @@ let gateway: ReturnType<typeof startFakeGateway> | null = null;
 let fixtureImagePath: string | null = null;
 let ptyFx: ReturnType<typeof Bun.spawn> | null = null;
 let keyCheck: ReturnType<typeof startHeldKeyCheck> | null = null;
+// The trace of a test that holds a key save, and the watchers that wait on it.
+let keySaveTraceDir: string | null = null;
+const traceWatchers: Array<ReturnType<typeof watch>> = [];
 
 afterEach(async () => {
   await session?.kill();
@@ -66,6 +70,9 @@ afterEach(async () => {
   keyCheck?.release();
   keyCheck?.stop();
   keyCheck = null;
+  for (const watcher of traceWatchers.splice(0)) watcher.close();
+  if (keySaveTraceDir) rmSync(keySaveTraceDir, { recursive: true, force: true });
+  keySaveTraceDir = null;
   gateway?.stop();
   gateway = null;
   if (root) rmSync(root, { recursive: true, force: true });
@@ -2485,8 +2492,47 @@ function startHeldKeyCheck(key: string) {
   };
 }
 
+// fx's trace goes to its own folder, made before fx starts, so a test can
+// wait on it from fx's first line.
 function heldKeySaveEnv(): Record<string, string> {
-  return { FX_TEST_GATEWAY_CREDITS_URL: keyCheck!.url, FX_DISABLE_KEYCHAIN: "1" };
+  keySaveTraceDir = realpathSync(mkdtempSync(join(tmpdir(), "fx-key-save-trace-")));
+  writeFileSync(keySaveTracePath(), "");
+  return {
+    FX_TEST_GATEWAY_CREDITS_URL: keyCheck!.url,
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_TRACE_LOG: keySaveTracePath(),
+    FX_TRACE_SCOPES: "input,clipboard",
+  };
+}
+
+function keySaveTracePath(): string {
+  return join(keySaveTraceDir!, "trace.log");
+}
+
+function keySaveTrace(from = 0): string {
+  return readFileSync(keySaveTracePath(), "latin1").slice(from);
+}
+
+// Resolves once fx's trace holds `text` after byte `from`. It wakes on each
+// write to the file, not on a clock; the test's own timeout bounds it.
+function keySaveTraceHolds(text: string, from: number): Promise<void> {
+  return new Promise((resolve) => {
+    const watcher = watch(keySaveTracePath(), () => {
+      if (keySaveTrace(from).includes(text)) done();
+    });
+    traceWatchers.push(watcher);
+    const done = () => {
+      watcher.close();
+      resolve();
+    };
+    if (keySaveTrace(from).includes(text)) done();
+  });
+}
+
+// What fx's trace must never hold, and what the test must find in it.
+function expectKeySaveTrace(from: number, line: string): void {
+  expect(keySaveTrace(from)).toContain(line);
+  expect(keySaveTrace()).not.toContain(COPIED_KEY);
 }
 
 // Types `/provider vercel api-key `, picks a new key, types `SAVE_KEY`, and
@@ -2543,6 +2589,8 @@ test(
     // fx before this fix asked the terminal for the clipboard here.
     expect(ptyOutput.slice(beforeListing)).not.toContain(readRequest);
     expect(visibleText(ptyOutput.slice(beforeListing))).toContain(KEY_FIELD_PASTE_NOTICE);
+    // The save still runs here: only the test lets its key check answer.
+    expectKeySaveTrace(0, "paste event read refused reason=entry_holds_composer");
 
     await endPtyKeySave();
     // The reply a terminal that got the read request sends, after the save.
@@ -2555,6 +2603,7 @@ test(
     expect(screen).toContain("after-marker");
     expect(screen).not.toContain(COPIED_KEY);
     expect(visibleText(ptyOutput)).not.toContain(COPIED_KEY);
+    expect(keySaveTrace()).not.toContain(COPIED_KEY);
     expect(readFileSync(stderrPath!, "utf8")).toBe("");
     expect(ptyFx!.exitCode).toBeNull();
   },
@@ -2568,11 +2617,15 @@ test(
     await startFxOnPty(undefined, { stderrToFile: true, env: heldKeySaveEnv() });
     await startPtyKeySave();
 
+    const traceFrom = keySaveTrace().length;
     writeToFx(`\x1b[200~${COPIED_KEY}`);
     // More of the paste keeps arriving while the save ends, so the paste
     // does not end as stalled (`paste_framing.paste_stall_ms`).
     const keepArriving = setInterval(() => writeToFx("x"), 200);
     try {
+      // The save may end only once fx read the paste's start: a paste that
+      // starts after the save went to the composer, as the person's own.
+      await keySaveTraceHolds("paste begin owner=composer", traceFrom);
       await endPtyKeySave();
     } finally {
       clearInterval(keepArriving);
@@ -2586,6 +2639,10 @@ test(
       "the paste's end",
     );
     expect(visibleText(ptyOutput.slice(beforeEnd))).toContain(KEY_FIELD_PASTE_NOTICE);
+    // The paste kept no byte, and was dropped as one the key entry held.
+    expectKeySaveTrace(traceFrom, "paste end owner=composer bytes=0");
+    expectKeySaveTrace(traceFrom, "composer paste dropped bytes=");
+    expectKeySaveTrace(traceFrom, "reason=entry_holds_composer");
     const screen = await screenAfterMarker();
     expect(screen).not.toContain(COPIED_KEY);
     expect(visibleText(ptyOutput)).not.toContain(COPIED_KEY);
@@ -2620,12 +2677,15 @@ tmuxTest(
     // fx before #6089 ran the clipboard text read for this Ctrl+V.
     expect(fakeClipboardTextReads()).toBe(0);
     expect(refused).toContain(KEY_FIELD_PASTE_NOTICE);
+    // The save still runs here: only the test lets its key check answer.
+    expectKeySaveTrace(0, "ctrl+v clipboard read refused reason=entry_holds_composer");
 
     keyCheck.release();
     const saved = await active.waitForText(SAVED_KEY_NOTICE, TIMEOUT);
     expect(saved).not.toContain(COPIED_KEY);
     expect(await active.captureFullScrollback()).not.toContain(COPIED_KEY);
     expect(fakeClipboardTextReads()).toBe(0);
+    expect(keySaveTrace()).not.toContain(COPIED_KEY);
     expectCleanRuntime(active);
   },
   TIMEOUT,
