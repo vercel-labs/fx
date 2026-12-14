@@ -1014,6 +1014,7 @@ export function startUpgradeServer(
   root: string,
   argvLogPath: string,
   options: {
+    stableVersion?: string;
     revision?: string;
     /** The dev release's build number in dev.json; left out when unset. */
     build?: number;
@@ -1066,14 +1067,15 @@ ${relaunchExports}exec ${shellQuote(FX_BIN)} "$@"
   let devChecks = 0;
   const stableRevision = revision;
   archiveFor(revision);
-  const stableArchiveRoute = `/v9.9.9/fx-${platform}.tar.gz`;
+  const stableVersion = options.stableVersion ?? "9.9.9";
+  const stableArchiveRoute = `/v${stableVersion}/fx-${platform}.tar.gz`;
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     fetch(request) {
       const path = new URL(request.url).pathname;
       const devArchiveRoute = `/dev/${revision}/fx-${platform}.tar.gz`;
-      if (path === "/latest.txt") return new Response("v9.9.9\n");
+      if (path === "/latest.txt") return new Response(`v${stableVersion}\n`);
       if (path === "/dev.json") {
         devChecks += 1;
         return Response.json(build === undefined ? { version: "9.9.9", commit: revision } : { version: "9.9.9", commit: revision, build });
