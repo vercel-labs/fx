@@ -763,11 +763,8 @@ fn expectCutBeforeShape(alloc: Allocator, comptime shape: []const u8) !void {
     const text = "head: ok\n" ++ shape;
     const preview = try previewResult(alloc, text);
     defer preview.deinit(alloc);
-    std.testing.expect(std.mem.find(u8, preview.text, "opaque") == null) catch |err| {
-        std.debug.print("leaked: {s}\n", .{preview.text});
-        return err;
-    };
-    try std.testing.expect(std.mem.startsWith(u8, preview.text, "head: ok\n" ++ secret_cut_marker));
+    try std.testing.expectStringStartsWith(preview.text, "head: ok\n" ++ secret_cut_marker);
+    try std.testing.expect(std.mem.find(u8, preview.text, "opaque") == null);
 
     var arguments: std.Io.Writer.Allocating = .init(alloc);
     defer arguments.deinit();
@@ -776,10 +773,8 @@ fn expectCutBeforeShape(alloc: Allocator, comptime shape: []const u8) !void {
     try arguments.writer.writeByte('}');
     const shown = (try boundArguments(alloc, arguments.written())).?;
     defer alloc.free(shown);
-    std.testing.expect(std.mem.find(u8, shown, "opaque") == null) catch |err| {
-        std.debug.print("leaked: {s}\n", .{shown});
-        return err;
-    };
+    try std.testing.expectStringStartsWith(shown, "{\"content\":\"head: ok\\n" ++ secret_cut_marker);
+    try std.testing.expect(std.mem.find(u8, shown, "opaque") == null);
 }
 
 test "free text reads a key that mixes literal backslashes with JSON escapes, at each nesting level" {
@@ -924,10 +919,7 @@ fn expectNoSecretWordIn(alloc: Allocator, text: []const u8) !void {
         // The fuzz target's fixed buffer ran out: this round checks nothing more.
         error.OutOfMemory => return,
     };
-    std.testing.expect(!holds) catch |err| {
-        std.debug.print("shown: {s}\n", .{shown});
-        return err;
-    };
+    try std.testing.expect(!holds);
 }
 
 /// Every string in `value` holds no secret-named word before its cut, as
