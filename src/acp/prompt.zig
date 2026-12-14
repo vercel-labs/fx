@@ -268,12 +268,22 @@ const CommandOutputTail = struct {
     /// Owned.
     call_id: []u8,
     streams: std.EnumArray(command_output_content.Stream, CommandOutputText) = .initFill(.{}),
+    /// Each stream's escapes, which a chunk can cut off as it can a character.
+    plain: std.EnumArray(command_output_content.Stream, ChunkStripper) = .initFill(.{}),
 
     fn held(self: *const CommandOutputTail) bool {
         for (self.streams.values) |output| {
             if (output.pending_len > 0) return true;
         }
+        for (&self.plain.values) |*plain| {
+            if (plain.holds()) return true;
+        }
         return false;
+    }
+
+    fn deinit(self: *CommandOutputTail, alloc: Allocator) void {
+        for (&self.plain.values) |*plain| plain.end(alloc, "a command's output");
+        alloc.free(self.call_id);
     }
 };
 
@@ -562,6 +572,9 @@ const AcpContext = struct {
     on_pending_wait_ctx: if (std_builtin.is_test) ?*anyopaque else void = if (std_builtin.is_test) null else {},
     message_id: acp_types.MessageIdBuffer = undefined,
     message_kind: ?AgentMessageKind = null,
+    /// The reply's escapes, which a delta can cut off. Only the turn's
+    /// worker sends reply text, so this needs no lock.
+    reply_text: ChunkStripper = .{},
     text_end: AgentTextEnd = .none,
     /// The last agent text with more than line breaks in it was fx's notice,
     /// so the text after it starts a new paragraph.
@@ -640,7 +653,8 @@ const AcpContext = struct {
     /// Frees the turn's tool-call state. It first detaches the turn from its
     /// commands' output, so no output reaches a freed turn, then sends each
     /// call's held character escaped, as a finished call's output would, and
-    /// frees the published cards.
+    /// frees the published cards. It also ends the reply's text, whose held
+    /// escape no delta can finish now.
     fn deinitPublishedToolCalls(self: *AcpContext) void {
         const io = io_mod.getIo();
         // Before any ACP lock: a forwarded call holds its entry's output lock
@@ -658,20 +672,27 @@ const AcpContext = struct {
         defer self.command_output_mutex.unlock(io);
         while (self.command_output_tails.pop()) |popped| {
             var tail = popped;
-            defer self.alloc.free(tail.call_id);
-            for (&tail.streams.values) |*output| {
+            defer tail.deinit(self.alloc);
+            for (&tail.streams.values, &tail.plain.values) |*output, *plain| {
                 if (output.pending_len == 0) continue;
                 const text = output.finish(self.alloc) catch |err| {
                     debug_trace.logf("acp", "held command output dropped at turn end call_id={s} err={s}", .{ tail.call_id, @errorName(err) });
                     continue;
                 };
                 defer self.alloc.free(text);
-                self.sendToolCallOutputText(tail.call_id, text) catch |err| {
+                const shown = plain.strip(self.alloc, text) catch |err| {
+                    debug_trace.logf("acp", "held command output dropped at turn end call_id={s} err={s}", .{ tail.call_id, @errorName(err) });
+                    continue;
+                };
+                defer self.alloc.free(shown);
+                if (shown.len == 0) continue;
+                self.sendToolCallOutputText(tail.call_id, shown) catch |err| {
                     debug_trace.logf("acp", "held command output not sent at turn end call_id={s} err={s}", .{ tail.call_id, @errorName(err) });
                 };
             }
         }
         self.command_output_tails.deinit(self.alloc);
+        self.reply_text.end(self.alloc, "a reply");
     }
 
     fn hasPublishedToolCall(self: *AcpContext, tool_call_id: []const u8) bool {
@@ -1069,14 +1090,17 @@ const AcpContext = struct {
     }
 
     /// Sends one chunk of a command's output as content, holding back a
-    /// character the chunk cuts off. Runs on the command's worker thread.
+    /// character or an escape the chunk cuts off. Runs on the command's
+    /// worker thread.
     /// No status: a yielded `run` can print after its card completed, and a status would reopen it.
     fn sendCommandOutput(self: *AcpContext, call_id: []const u8, stream: command_output_content.Stream, chunk: []const u8) !void {
         const io = io_mod.getIo();
         self.command_output_mutex.lockUncancelable(io);
         defer self.command_output_mutex.unlock(io);
         const held = self.commandOutputTailIndex(call_id);
-        if (held == null and std.unicode.utf8ValidateSlice(chunk)) return self.sendToolCallOutputText(call_id, chunk);
+        if (held == null and std.unicode.utf8ValidateSlice(chunk) and std.mem.findScalar(u8, chunk, 0x1b) == null) {
+            return self.sendToolCallOutputText(call_id, chunk);
+        }
         const index = held orelse index: {
             const owned_id = try self.alloc.dupe(u8, call_id);
             errdefer self.alloc.free(owned_id);
@@ -1086,8 +1110,13 @@ const AcpContext = struct {
         const tail = &self.command_output_tails.items[index];
         const text = try tail.streams.getPtr(stream).append(self.alloc, chunk);
         defer self.alloc.free(text);
-        if (!tail.held()) self.alloc.free(self.command_output_tails.swapRemove(index).call_id);
-        if (text.len > 0) try self.sendToolCallOutputText(call_id, text);
+        const plain = try tail.plain.getPtr(stream).strip(self.alloc, text);
+        defer self.alloc.free(plain);
+        if (!tail.held()) {
+            var done = self.command_output_tails.swapRemove(index);
+            done.deinit(self.alloc);
+        }
+        if (plain.len > 0) try self.sendToolCallOutputText(call_id, plain);
     }
 
     /// Sends what a call's command output held back, escaped, once its
@@ -1101,12 +1130,14 @@ const AcpContext = struct {
         defer self.command_output_mutex.unlock(io);
         const index = self.commandOutputTailIndex(call_id) orelse return;
         var tail = self.command_output_tails.swapRemove(index);
-        defer self.alloc.free(tail.call_id);
-        for (&tail.streams.values) |*output| {
+        defer tail.deinit(self.alloc);
+        for (&tail.streams.values, &tail.plain.values) |*output, *plain| {
             if (output.pending_len == 0) continue;
             const text = try output.finish(self.alloc);
             defer self.alloc.free(text);
-            try self.sendToolCallOutputText(call_id, text);
+            const shown = try plain.strip(self.alloc, text);
+            defer self.alloc.free(shown);
+            if (shown.len > 0) try self.sendToolCallOutputText(call_id, shown);
         }
     }
 
@@ -1854,9 +1885,38 @@ pub fn stripAnsiPrefixAlloc(alloc: Allocator, text: []const u8, max_bytes: usize
     }
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
-    var open_link_uri: ?[]const u8 = null;
+    var link: ?OpenLink = null;
+    const cut = try stripAnsiInto(alloc, &out, text, &link, .{ .bracket = .at_opener, .max_bytes = max_bytes });
+    // A link left open by a chunk boundary or the cut still closes with its
+    // target so the emitted Markdown stays balanced.
+    if (link) |open| try appendMarkdownLinkClose(alloc, &out, open.uri);
+    return .{ .text = try out.toOwnedSlice(alloc), .cut = cut };
+}
+
+/// A link that text left open, so the text after it is the link's.
+const OpenLink = struct {
+    /// Borrowed.
+    uri: []const u8,
+    /// Whether the output holds the link's `[`.
+    shown: bool,
+};
+
+/// How `stripAnsiInto` shows a text.
+const StripOptions = struct {
+    /// Where a link's `[` goes: at its opener, or before its first
+    /// character, so that a link with no text shows nothing.
+    bracket: enum { at_opener, at_text },
+    /// The most bytes of text to show, cut before a character that would
+    /// pass them.
+    max_bytes: usize = std.math.maxInt(usize),
+};
+
+/// Appends `text` to `out` without its escapes, with each link as Markdown,
+/// starting inside the link that `link` holds open. Leaves in `link` the link
+/// that the text leaves open, with no close in `out`. Returns true when it
+/// left shown text out at `options.max_bytes`.
+fn stripAnsiInto(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, link: *?OpenLink, options: StripOptions) !bool {
     var kept: usize = 0;
-    var cut = false;
     var index: usize = 0;
     while (index < text.len) {
         if (text[index] == 0x1b) {
@@ -1865,13 +1925,13 @@ pub fn stripAnsiPrefixAlloc(alloc: Allocator, text: []const u8, max_bytes: usize
             // that never ends or has no second `;` links nothing.
             if (link_rows.linkAddress(text[index..end])) |address| {
                 if (address.len > 0) {
-                    if (open_link_uri == null and text_utils.isLinkAddressText(address)) {
-                        try out.append(alloc, '[');
-                        open_link_uri = address;
+                    if (link.* == null and text_utils.isLinkAddressText(address)) {
+                        if (options.bracket == .at_opener) try out.append(alloc, '[');
+                        link.* = .{ .uri = address, .shown = options.bracket == .at_opener };
                     }
-                } else if (open_link_uri) |uri| {
-                    try appendMarkdownLinkClose(alloc, &out, uri);
-                    open_link_uri = null;
+                } else if (link.*) |open| {
+                    if (open.shown) try appendMarkdownLinkClose(alloc, out, open.uri);
+                    link.* = null;
                 }
             }
             index = end;
@@ -1880,19 +1940,106 @@ pub fn stripAnsiPrefixAlloc(alloc: Allocator, text: []const u8, max_bytes: usize
             // cut falls between two characters.
             const byte = text[index];
             const units: usize = if (byte & 0xc0 == 0x80) 1 else std.unicode.utf8ByteSequenceLength(byte) catch 1;
-            if (units > max_bytes - kept) {
-                cut = true;
-                break;
+            if (units > options.max_bytes - kept) return true;
+            if (link.*) |*open| {
+                if (!open.shown) try out.append(alloc, '[');
+                open.shown = true;
             }
             try out.append(alloc, byte);
             kept += 1;
             index += 1;
         }
     }
-    // A link left open by a chunk boundary or the cut still closes with its
-    // target so the emitted Markdown stays balanced.
-    if (open_link_uri) |uri| try appendMarkdownLinkClose(alloc, &out, uri);
-    return .{ .text = try out.toOwnedSlice(alloc), .cut = cut };
+    return false;
+}
+
+/// Strips the escapes of text that comes in chunks, such as one stream of a
+/// command's output or the deltas of a reply, as `stripAnsiAlloc` strips the
+/// whole text. A chunk can end partway through an escape: its start waits for
+/// the next chunk, so the rest of it never shows as text. A link stays open
+/// from one chunk to the next: each chunk closes it with its target after its
+/// own text, and the next chunk's text opens it again, so each chunk's
+/// Markdown stands alone.
+const ChunkStripper = struct {
+    /// The start of an escape that the last chunk cut off. Owned.
+    held: std.ArrayList(u8) = .empty,
+    /// The address of the link that the last chunk left open. Owned.
+    link: ?[]u8 = null,
+
+    /// The most bytes of an unfinished escape that wait for the next chunk.
+    /// Longer ones are dropped, and the bytes after them show as text, as
+    /// they did before any escape waited; a link's escape is much shorter.
+    const max_held_bytes = 4096;
+
+    /// The text to send for `chunk`, after what the chunk before held.
+    /// Caller owns the result.
+    fn strip(self: *ChunkStripper, alloc: Allocator, chunk: []const u8) ![]u8 {
+        const held_len = self.held.items.len;
+        if (held_len > 0) try self.held.appendSlice(alloc, chunk);
+        errdefer self.held.shrinkRetainingCapacity(held_len);
+        const raw = if (held_len > 0) self.held.items else chunk;
+        const cut = unfinishedEscapeStart(raw);
+
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(alloc);
+        var link: ?OpenLink = if (self.link) |uri| .{ .uri = uri, .shown = false } else null;
+        _ = try stripAnsiInto(alloc, &out, raw[0..cut], &link, .{ .bracket = .at_text });
+        if (link) |open| {
+            if (open.shown) try appendMarkdownLinkClose(alloc, &out, open.uri);
+        }
+        const text = try out.toOwnedSlice(alloc);
+        errdefer alloc.free(text);
+        // The link still open is the one the chunk before left, or one that
+        // this chunk opened, whose address is in bytes that go away.
+        const same_link = if (link) |open| self.link != null and open.uri.ptr == self.link.?.ptr else false;
+        const new_link: ?[]u8 = if (link) |open| (if (same_link) null else try alloc.dupe(u8, open.uri)) else null;
+        errdefer if (new_link) |uri| alloc.free(uri);
+
+        var rest = raw[cut..];
+        if (rest.len > max_held_bytes) {
+            debug_trace.logf("acp", "dropped an unfinished escape longer than fx holds: bytes={d}", .{rest.len});
+            rest = rest[rest.len..];
+        }
+        if (held_len > 0) {
+            @memmove(self.held.items[0..rest.len], rest);
+            self.held.shrinkRetainingCapacity(rest.len);
+        } else {
+            try self.held.appendSlice(alloc, rest);
+        }
+
+        if (!same_link) {
+            if (self.link) |old| alloc.free(old);
+            self.link = new_link;
+        }
+        return text;
+    }
+
+    /// Whether the stream's next chunk depends on what this one left.
+    fn holds(self: *const ChunkStripper) bool {
+        return self.held.items.len > 0 or self.link != null;
+    }
+
+    /// Ends the stream, `what`: drops an escape that its last chunk cut off,
+    /// which no byte can finish now and which would show nothing, and
+    /// forgets the open link.
+    fn end(self: *ChunkStripper, alloc: Allocator, what: []const u8) void {
+        if (self.held.items.len > 0) debug_trace.logf("acp", "dropped an unfinished escape at the end of {s}: bytes={d}", .{ what, self.held.items.len });
+        self.held.clearAndFree(alloc);
+        if (self.link) |uri| alloc.free(uri);
+        self.link = null;
+    }
+};
+
+/// Where the escape that `bytes` cuts off starts, or `bytes.len` when every
+/// escape in it is whole.
+fn unfinishedEscapeStart(bytes: []const u8) usize {
+    var index: usize = 0;
+    while (std.mem.findScalarPos(u8, bytes, index, 0x1b)) |start| {
+        const end = display_width.ansiSequenceEnd(bytes, start);
+        if (end == bytes.len and !display_width.ansiSequenceComplete(bytes, start, end)) return start;
+        index = end;
+    }
+    return bytes.len;
 }
 
 fn appendMarkdownLinkClose(alloc: Allocator, out: *std.ArrayList(u8), uri: []const u8) !void {
@@ -1967,12 +2114,22 @@ pub fn handlePrompt(
     captured_permission_mode: PermissionMode,
     usage_total: *types.Usage,
 ) !TerminalOutcome {
-    return handlePromptWithInputId(state, alloc, msg, captured_mode, captured_permission_mode, usage_total, null, null);
+    return handlePromptWithInputId(state, alloc, msg, captured_mode, captured_permission_mode, usage_total, null, null, null);
 }
 
 /// A prompt that runs one of fx's own commands instead of a turn. ACP
 /// clients list them from `output_contracts.StatusSnapshot.native_acp_commands`.
-pub const PromptCommand = enum { compact, rename };
+/// `/rename <title>` asks no model; `/rename` alone asks the title model for
+/// a title from the newest messages, so only it needs the sign-in.
+pub const PromptCommand = enum {
+    compact,
+    rename,
+    rename_from_messages,
+
+    pub fn renames(self: PromptCommand) bool {
+        return self == .rename or self == .rename_from_messages;
+    }
+};
 
 /// What the server found a prompt to be before its worker started.
 pub const Preclassified = union(enum) {
@@ -2028,7 +2185,7 @@ pub fn promptCommand(
     const found = command orelse return null;
     return switch (found) {
         .compact => if (state.cfg.minimalKernel() or session.sink.keeps(.checkpoints)) null else found,
-        .rename => if (session.sink.keeps(.title)) found else null,
+        .rename, .rename_from_messages => if (session.sink.keeps(.title)) found else null,
     };
 }
 
@@ -2047,8 +2204,9 @@ pub fn commandOfText(trimmed: []const u8) ?PromptCommand {
     if (std.mem.eql(u8, trimmed, "/compact")) return .compact;
     if (!std.mem.startsWith(u8, trimmed, rename_command)) return null;
     const after = trimmed[rename_command.len..];
-    if (after.len == 0 or after[0] == ' ' or after[0] == '\t') return .rename;
-    return null;
+    if (after.len == 0) return .rename_from_messages;
+    if (after[0] != ' ' and after[0] != '\t') return null;
+    return if (std.mem.trim(u8, after, " \t\r\n").len == 0) .rename_from_messages else .rename;
 }
 
 /// Whether the prompt carries `_meta.fx.rerun`. It is a list of call ids on
@@ -2292,6 +2450,7 @@ fn handleRename(
     captured_mode: []const u8,
     captured_permission_mode: PermissionMode,
     prompt_text: []const u8,
+    launch_sign_in_failure: ?anyerror,
 ) !TerminalOutcome {
     if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
     var ctx = AcpContext{
@@ -2312,7 +2471,7 @@ fn handleRename(
     var generated: ?[]u8 = null;
     defer if (generated) |title| alloc.free(title);
     const raw_title = if (std.mem.trim(u8, after_name, " \t\r\n").len > 0) after_name else named: {
-        switch (try titleFromRecentMessages(state, alloc, session)) {
+        switch (try titleFromRecentMessages(state, alloc, session, launch_sign_in_failure)) {
             .title => |title| generated = title,
             .cancelled => return .{ .stop_reason = .cancelled },
             .kept => |kept| {
@@ -2424,14 +2583,15 @@ fn titleFromRecentMessages(
     state: *server.ServerState,
     alloc: Allocator,
     session: *server.ActiveSessionState,
+    launch_sign_in_failure: ?anyerror,
 ) !RecentTitle {
     const excerpt = try session_title_generation.recentMessagesExcerpt(alloc, session.session_rt.agent.history.items) orelse
         return .{ .kept = .{ .why = session_title_generation.nothing_to_name_text } };
     defer alloc.free(excerpt);
-    const signed_in = server.selectCredentialForProvider(state, session.provider) catch |err| signed_in: {
-        if (server.signInRequiredError(err, session.provider) == null) return err;
-        break :signed_in false;
-    };
+    // A provider with no title model needs no sign-in to say so.
+    if (!providerNamesTitles(state, session)) return .{ .kept = .{ .why = session_title_generation.no_title_model_text } };
+    if (launch_sign_in_failure) |err| return titleWithoutSignIn(err);
+    const signed_in = server.selectCredentialForProvider(state, session.provider) catch |err| return titleWithoutSignIn(err);
     if (!signed_in) return .{ .kept = .{ .why = session_title_generation.needs_sign_in_text } };
     const call = switch (acpTitleCall(state, session)) {
         .ready => |ready| ready,
@@ -2532,6 +2692,9 @@ pub fn handlePromptWithInputId(
     usage_total: *types.Usage,
     v2_input_id: ?u64,
     preclassified: ?Preclassified,
+    /// Why the launch credential read gave a bare `/rename` no sign-in, if
+    /// it did (`server.preparePrompt`). The prompt reads no sign-in again.
+    launch_sign_in_failure: ?anyerror,
 ) !TerminalOutcome {
     const session = if (state.active_session) |*active| active else return .{
         .rpc_error = no_active_session_rpc_error,
@@ -2548,10 +2711,10 @@ pub fn handlePromptWithInputId(
     // `/rename` sends no turn, so the turn's sign-in and Ultrafast checks do
     // not hold it up: a typed title needs no model, and a bare one checks
     // the sign-in for its own title request (`titleFromRecentMessages`).
-    const renames = classified == .command and classified.command == .rename;
+    const renames = classified == .command and classified.command.renames();
     if (!renames) {
         const selected = server.selectCredentialForProvider(state, session.provider) catch |err|
-            return .{ .rpc_error = server.signInRequiredError(err, session.provider) orelse return err };
+            return turnSignInFailure(err, session.provider);
         if (!selected) return .{ .rpc_error = server.missingSignInError(session.provider) };
         if (!ultrafastPromptAllowed(state, session)) {
             return .{ .rpc_error = .{
@@ -2644,7 +2807,7 @@ pub fn handlePromptWithInputId(
             scope.unused_v2_input_id = null;
             return switch (command) {
                 .compact => handleManualCompact(state, alloc, msg, session, captured_mode, captured_permission_mode, &prompt_input, usage_total),
-                .rename => handleRename(state, alloc, session, captured_mode, captured_permission_mode, prompt_text),
+                .rename, .rename_from_messages => handleRename(state, alloc, session, captured_mode, captured_permission_mode, prompt_text, launch_sign_in_failure),
             };
         },
     }
@@ -3078,6 +3241,59 @@ const AcpTitleCall = union(enum) {
     },
     unavailable: []const u8,
 };
+
+/// What a bare `/rename` does when reading its sign-in failed with `err`: a
+/// turn fails on such a sign-in, but `/rename` keeps the title and names the
+/// error. A cancelled read is the person's cancel, not a failure
+/// (`auth_runtime.prepareCredential`), so the prompt ends cancelled.
+fn titleWithoutSignIn(err: anyerror) error{OutOfMemory}!RecentTitle {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Cancelled => .cancelled,
+        error.StartupCredentialMissing, error.ProviderCredentialUnavailable => .{ .kept = .{ .why = session_title_generation.needs_sign_in_text } },
+        else => .{ .kept = .{ .why = session_title_generation.needs_sign_in_text, .detail = @errorName(err) } },
+    };
+}
+
+/// Whether a bare `/rename` sends a title request at all, and so needs the
+/// sign-in: a session with no message, or a provider with no title model,
+/// keeps its title without one.
+pub fn renameAsksModel(state: *server.ServerState, session: *const server.ActiveSessionState) bool {
+    return session_title_generation.hasRecentMessages(session.session_rt.agent.history.items) and providerNamesTitles(state, session);
+}
+
+/// Whether a prompt sends any model request, and so waits for what one
+/// needs, such as the Token Pass answer: a turn and `/compact` do,
+/// `/rename <title>` never does, and a bare `/rename` only when it has a
+/// sign-in and something to name.
+pub fn promptAsksModel(
+    state: *server.ServerState,
+    session: *const server.ActiveSessionState,
+    command: ?PromptCommand,
+    launch_sign_in_failure: ?anyerror,
+) bool {
+    return switch (command orelse return true) {
+        .compact => true,
+        .rename => false,
+        .rename_from_messages => launch_sign_in_failure == null and renameAsksModel(state, session),
+    };
+}
+
+/// A turn's answer when reading its sign-in failed with `err`: a cancelled
+/// read is the person's cancel, not a failure (`auth_runtime.prepareCredential`),
+/// so the turn ends cancelled; a missing sign-in is the client's error; any
+/// other error is the caller's.
+fn turnSignInFailure(err: anyerror, provider: model_provider.ProviderId) !TerminalOutcome {
+    if (err == error.Cancelled) return .{ .stop_reason = .cancelled };
+    return .{ .rpc_error = server.signInRequiredError(err, provider) orelse return err };
+}
+
+/// Whether the session's provider has a model that writes titles, and a
+/// route to send it on.
+fn providerNamesTitles(state: *server.ServerState, session: *const server.ActiveSessionState) bool {
+    const bundle = state.cfg.provider_set.select(session.provider);
+    return bundle.title_model != null and bundle.agent_stream != null;
+}
 
 fn acpTitleCall(state: *server.ServerState, session: *const server.ActiveSessionState) AcpTitleCall {
     const no_model: AcpTitleCall = .{ .unavailable = session_title_generation.no_title_model_text };
@@ -5733,9 +5949,10 @@ fn pushRouteRecoveryStatus(
 
 fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const text, const message_id = switch (emission) {
+    const source, const message_id = switch (emission) {
         .assistant_started => {
             ctx.message_kind = null;
+            ctx.reply_text.end(ctx.alloc, "a reply");
             return;
         },
         .assistant_source => |text| .{ text, ctx.assistantMessageId() },
@@ -5748,6 +5965,14 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
         // it starts a new one (`tests/tla/acp/AcpNotices.tla` AssistantSplit).
         .assistant_restarted, .operational, .turn_failure, .saved_reply => |text| .{ text, ctx.operationalMessageId() },
     };
+    // A reply comes in deltas, which can cut an escape or a link in two, so
+    // it loses its escapes across them; fx's own text comes whole.
+    const reply_plain: ?[]u8 = if (emission == .assistant_source) ctx.reply_text.strip(ctx.alloc, source) catch |err| {
+        debug_trace.logf("acp", "dropped {s} text for ACP: bytes={d}: {s}", .{ @tagName(emission), source.len, @errorName(err) });
+        return;
+    } else null;
+    defer if (reply_plain) |plain| ctx.alloc.free(plain);
+    const text = reply_plain orelse source;
     if (text.len == 0) return;
     // fx's own text about the turn is a notice for a client that shows them,
     // and a paragraph of its own for one that does not. Why a turn failed and
@@ -7698,6 +7923,64 @@ test "ACP command output from a worker thread keeps its own lock beside the turn
     try std.testing.expectEqualStrings("\\xe2\\x82", main_text);
 }
 
+// From FXC-4433: each chunk lost its escapes alone, so an escape cut off by
+// a chunk showed its end as text, and a link cut off lost its address.
+test "ACP command progress holds an escape split per stream and keeps a split link a link" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: ProgressCapture = .{ .alloc = alloc };
+    defer capture.out.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, ProgressCapture.write);
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    defer ctx.deinitPublishedToolCalls();
+
+    const call: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "call_colors" };
+    try onCommandOutputChunk(&ctx, call, .stdout, "a\x1b[3");
+    try onCommandOutputChunk(&ctx, call, .stderr, "\x1b]8;;https://b.example\x07x");
+    try onCommandOutputChunk(&ctx, call, .stdout, "1mred\x1b]8;;https://a.example\x1b");
+    try onCommandOutputChunk(&ctx, call, .stderr, "y\x1b]8;;\x07");
+    try onCommandOutputChunk(&ctx, call, .stdout, "\\li");
+    try onCommandOutputChunk(&ctx, call, .stdout, "nk\x1b]8;;\x1b\\ end");
+    // Nothing is held once each escape and link ended.
+    try std.testing.expectEqual(@as(usize, 0), ctx.command_output_tails.items.len);
+    // An escape that the output ends inside shows nothing.
+    try onCommandOutputChunk(&ctx, call, .stdout, ".\x1b[3");
+    try std.testing.expectEqual(@as(usize, 1), ctx.command_output_tails.items.len);
+    try pushCommandOutputComplete(&ctx, call);
+    try ctx.sendToolCallCompletedWithCommandResult(call.call_id, "completed", null);
+    try std.testing.expectEqual(@as(usize, 0), ctx.command_output_tails.items.len);
+
+    const text = try capture.progressText(call.call_id);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("a[x](https://b.example)red[y](https://b.example)[li](https://a.example)[nk](https://a.example) end.", text);
+}
+
+test "an ACP reply holds an escape split across deltas until the next reply starts" {
+    const alloc = std.testing.allocator;
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var capture: AgentTextCapture = .{};
+    defer capture.text.deinit(alloc);
+    state.writer = jsonrpc.Writer.initCallback(&capture, AgentTextCapture.write);
+    var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+    defer ctx.deinitPublishedToolCalls();
+
+    try pushText(@ptrCast(&ctx), .assistant_started);
+    for ([_][]const u8{ "the \x1b[3", "1mred\x1b[0m \x1b]8;;https://a.example\x07li", "nk\x1b]8;;\x07 done" }) |delta| {
+        try pushText(@ptrCast(&ctx), .{ .assistant_source = delta });
+    }
+    try std.testing.expectEqualStrings("the red [li](https://a.example)[nk](https://a.example) done", capture.text.items);
+
+    // A new reply starts with no escape or link of the last one.
+    capture.text.clearRetainingCapacity();
+    try pushText(@ptrCast(&ctx), .{ .assistant_source = " \x1b]8;;https://a.example\x07a\x1b]8;;http" });
+    try pushText(@ptrCast(&ctx), .assistant_started);
+    try pushText(@ptrCast(&ctx), .{ .assistant_source = "s://b.example\x07b" });
+    try std.testing.expectEqualStrings(" [a](https://a.example)s://b.example\x07b", capture.text.items);
+    try std.testing.expectEqual(@as(usize, 0), capture.empty_chunks);
+}
+
 /// Records the frames the JSON-RPC writer sends, for the hook notice test.
 const HookNoticeCapture = struct {
     bytes: std.ArrayList(u8) = .empty,
@@ -8821,6 +9104,141 @@ test "stripAnsiAlloc keeps only the text of a link whose address could hide part
     const inside = try stripAnsiAlloc(alloc, "\x1b]8;;https://a.example\x07a\x1b]8;;b\x01\x07b\x1b]8;;\x07");
     defer alloc.free(inside);
     try std.testing.expectEqualStrings("[ab](https://a.example)", inside);
+}
+
+/// A piece of a sample text for the `ChunkStripper` tests: an escape, or
+/// text, inside the link with the address `link` when it has one.
+const StripPiece = struct { bytes: []const u8, escape: bool = false, link: ?[]const u8 = null };
+
+/// What `ChunkStripper` shows for the chunk at `from..to` of the text that
+/// `pieces` make: the chunk's text, with each run of it in one link as that
+/// link's Markdown. Caller owns the result.
+fn expectedChunkText(alloc: Allocator, pieces: []const StripPiece, from: usize, to: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var open: ?[]const u8 = null;
+    var offset: usize = 0;
+    for (pieces) |piece| {
+        defer offset += piece.bytes.len;
+        const start = @max(offset, from);
+        const stop = @min(offset + piece.bytes.len, to);
+        if (piece.escape or start >= stop) continue;
+        const same = if (open) |uri| piece.link != null and std.mem.eql(u8, uri, piece.link.?) else piece.link == null;
+        if (!same) {
+            if (open) |uri| try appendMarkdownLinkClose(alloc, &out, uri);
+            if (piece.link != null) try out.append(alloc, '[');
+            open = piece.link;
+        }
+        try out.appendSlice(alloc, piece.bytes[start - offset .. stop - offset]);
+    }
+    if (open) |uri| try appendMarkdownLinkClose(alloc, &out, uri);
+    return out.toOwnedSlice(alloc);
+}
+
+// From FXC-4433: command output and reply deltas lost their escapes one chunk
+// at a time, so an escape that a chunk cut off showed its end ("31m") as text,
+// and a link that a chunk cut off lost its address after the cut.
+test "ChunkStripper shows text cut at any two bytes as the whole text shows each part" {
+    const alloc = std.testing.allocator;
+    const a = "https://a.example";
+    const b = "https://b.example";
+    const samples = [_][]const StripPiece{
+        &.{ .{ .bytes = "a" }, .{ .bytes = "\x1b[31m", .escape = true }, .{ .bytes = "red" }, .{ .bytes = "\x1b[0m", .escape = true }, .{ .bytes = " b" } },
+        &.{
+            .{ .bytes = "x " },
+            .{ .bytes = "\x1b]8;id=1;" ++ a ++ "\x1b\\", .escape = true },
+            .{ .bytes = "li", .link = a },
+            .{ .bytes = "\x1b[1m", .escape = true },
+            .{ .bytes = "nk", .link = a },
+            .{ .bytes = "\x1b]8;;\x1b\\", .escape = true },
+            .{ .bytes = " y" },
+        },
+        &.{
+            .{ .bytes = "\x1b]8;;" ++ b ++ "\x07", .escape = true },
+            .{ .bytes = "docs", .link = b },
+            .{ .bytes = "\x1b]8;;\x07", .escape = true },
+            .{ .bytes = "\x1b(B", .escape = true },
+            .{ .bytes = "end" },
+            // An escape is only its ESC before a character's first byte.
+            .{ .bytes = "\x1b", .escape = true },
+            .{ .bytes = "\u{e9}" },
+        },
+    };
+    for (samples) |pieces| {
+        var whole: std.ArrayList(u8) = .empty;
+        defer whole.deinit(alloc);
+        for (pieces) |piece| try whole.appendSlice(alloc, piece.bytes);
+        const text = whole.items;
+        for (0..text.len + 1) |first| for (first..text.len + 1) |second| {
+            errdefer std.debug.print("{f} cut at {d} and {d}\n", .{ std.zig.fmtString(text), first, second });
+            var stripper: ChunkStripper = .{};
+            defer stripper.end(alloc, "a test");
+            for ([_][2]usize{ .{ 0, first }, .{ first, second }, .{ second, text.len } }) |range| {
+                const shown = try stripper.strip(alloc, text[range[0]..range[1]]);
+                defer alloc.free(shown);
+                const expected = try expectedChunkText(alloc, pieces, range[0], range[1]);
+                defer alloc.free(expected);
+                try std.testing.expectEqualStrings(expected, shown);
+            }
+            try std.testing.expect(!stripper.holds());
+        };
+    }
+}
+
+test "ChunkStripper drops an unfinished escape longer than it holds" {
+    const alloc = std.testing.allocator;
+    var stripper: ChunkStripper = .{};
+    defer stripper.end(alloc, "a test");
+    const long = try alloc.alloc(u8, ChunkStripper.max_held_bytes + 1);
+    defer alloc.free(long);
+    @memcpy(long[0..4], "\x1b]0;");
+    @memset(long[4..], 'x');
+
+    // An escape of the most bytes it holds waits for its end.
+    const held = try stripper.strip(alloc, long[0..ChunkStripper.max_held_bytes]);
+    defer alloc.free(held);
+    try std.testing.expectEqualStrings("", held);
+    try std.testing.expect(stripper.holds());
+    const ended = try stripper.strip(alloc, "\x07after");
+    defer alloc.free(ended);
+    try std.testing.expectEqualStrings("after", ended);
+
+    // One byte more, and it is dropped: the bytes after it show as text.
+    const dropped = try stripper.strip(alloc, long);
+    defer alloc.free(dropped);
+    try std.testing.expectEqualStrings("", dropped);
+    try std.testing.expect(!stripper.holds());
+    const after = try stripper.strip(alloc, "title\x07after");
+    defer alloc.free(after);
+    try std.testing.expectEqualStrings("title\x07after", after);
+}
+
+test "ChunkStripper forgets a held escape and an open link when its stream ends" {
+    const alloc = std.testing.allocator;
+    var stripper: ChunkStripper = .{};
+    defer stripper.end(alloc, "a test");
+    const first = try stripper.strip(alloc, "\x1b]8;;https://a.example\x07a\x1b[3");
+    defer alloc.free(first);
+    try std.testing.expectEqualStrings("[a](https://a.example)", first);
+    try std.testing.expect(stripper.holds());
+    stripper.end(alloc, "a test");
+    try std.testing.expect(!stripper.holds());
+    const next = try stripper.strip(alloc, "1mb");
+    defer alloc.free(next);
+    try std.testing.expectEqualStrings("1mb", next);
+}
+
+fn stripChunksUntilAllocationFails(alloc: Allocator) !void {
+    var stripper: ChunkStripper = .{};
+    defer stripper.end(alloc, "a test");
+    for ([_][]const u8{ "a\x1b]8;;https://a.example\x1b", "\\li", "nk\x1b]8;;\x07 \x1b[3", "1m\x1b]8;;https://b.example\x07z" }) |chunk| {
+        const shown = try stripper.strip(alloc, chunk);
+        alloc.free(shown);
+    }
+}
+
+test "ChunkStripper frees what it took when an allocation fails" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, stripChunksUntilAllocationFails, .{});
 }
 
 /// The most bytes of an input that `fuzzStripAnsi` reads. A saved input past
@@ -11725,6 +12143,67 @@ test "ACP /compact failure text is the terminal app's for the same failure" {
     for (cases) |case| try std.testing.expectEqualStrings(case.text, manualCompactFailureMessage(case.err));
 }
 
+test "only a prompt that sends a model request asks for one" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var state: server.ServerState = .{
+        .alloc = alloc,
+        .cfg = .{
+            .default_model = "m",
+            .default_agent_step_limit = 1,
+            .gateway_retry_count = 0,
+            .gateway_chat_url = "",
+            .gateway_models_path = "",
+            .gateway_provider = test_builtin_gateway.provider,
+            .provider_set = provider_set.gateway_only(test_builtin_gateway.provider_bundle),
+            .secret_store = host.unavailable_secret_store,
+            .prompt_policy = .{ .system_prompt = "" },
+            .ignored_list_entries = &.{},
+            .max_list_entries = 0,
+            .max_read_file_bytes = 0,
+            .max_read_file_lines = 0,
+            .max_read_file_line_len = 0,
+            .max_command_output_bytes = 0,
+            .max_tool_result_bytes = 1024,
+            .max_history_turns = 10,
+            .context_registry = undefined,
+            .mode_registry = undefined,
+        },
+        .writer = undefined,
+    };
+    var session: server.ActiveSessionState = .{
+        .session_id = @constCast("s1"),
+        .model = @constCast("test/model"),
+        .api_key = @constCast(""),
+        .mode = "ask",
+        .workspace_root = @constCast("/Users/example/work"),
+        .agent_step_limit = 1,
+        .turn_settings = .{ .max_tool_result_bytes = 1024 },
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = session_runtime.SessionRuntime.init(10),
+        .cancel_flag = .init(false),
+        .pending_prompt_id = null,
+    };
+    try std.testing.expect(promptAsksModel(&state, &session, null, null));
+    try std.testing.expect(promptAsksModel(&state, &session, .compact, null));
+    try std.testing.expect(!promptAsksModel(&state, &session, .rename, null));
+    // A bare `/rename` in a chat with nothing to name sends nothing.
+    try std.testing.expect(!promptAsksModel(&state, &session, .rename_from_messages, null));
+    try session.session_rt.appendHistoryEntry(std.testing.allocator, .{ .assistant = .{
+        .user = .{ .text = @constCast("fix the resize test") },
+        .assistant = @constCast("done"),
+    } });
+    defer session.session_rt.deinit(std.testing.allocator);
+    // Nor with no sign-in, or with no title model.
+    try std.testing.expect(!promptAsksModel(&state, &session, .rename_from_messages, error.StartupCredentialMissing));
+    state.cfg.provider_set.gateway.title_model = null;
+    try std.testing.expect(!promptAsksModel(&state, &session, .rename_from_messages, null));
+    state.cfg.provider_set.gateway.title_model = "test/title";
+    state.cfg.provider_set.gateway.agent_stream = .{ .stream_fn = undefined };
+    try std.testing.expect(promptAsksModel(&state, &session, .rename_from_messages, null));
+}
+
 test "ACP isManualCompactParams matches only bare text /compact on native non-journaled sessions" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -11785,6 +12264,24 @@ test "ACP isManualCompactParams matches only bare text /compact on native non-jo
 
     state.cfg.minimal_kernel = true;
     try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, bare));
+}
+
+test "a turn ends cancelled on a cancelled sign-in read, and fails on a missing one" {
+    const cancelled = try turnSignInFailure(error.Cancelled, .gateway);
+    try std.testing.expectEqual(acp_types.StopReason.cancelled, cancelled.stop_reason);
+    const missing = try turnSignInFailure(error.StartupCredentialMissing, .gateway);
+    try std.testing.expect(missing == .rpc_error);
+    try std.testing.expectError(error.OutOfMemory, turnSignInFailure(error.OutOfMemory, .gateway));
+}
+
+test "a bare /rename ends cancelled on a cancelled sign-in read, and keeps the title on any other failure" {
+    try std.testing.expectEqual(RecentTitle.cancelled, try titleWithoutSignIn(error.Cancelled));
+    try std.testing.expectError(error.OutOfMemory, titleWithoutSignIn(error.OutOfMemory));
+    const missing = try titleWithoutSignIn(error.StartupCredentialMissing);
+    try std.testing.expectEqualStrings(session_title_generation.needs_sign_in_text, missing.kept.why);
+    try std.testing.expectEqualStrings("", missing.kept.detail);
+    const unreadable = try titleWithoutSignIn(error.CredentialStorageUnavailable);
+    try std.testing.expectEqualStrings("CredentialStorageUnavailable", unreadable.kept.detail);
 }
 
 test "FXC-2262: grantsForAdmission matches inline session-grant merge for null and non-null live_authority" {

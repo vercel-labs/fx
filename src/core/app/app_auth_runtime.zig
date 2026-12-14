@@ -2586,16 +2586,27 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             if (comptime agents.hasAgentField(App, "session_persistence")) agent.session_persistence.personChose(app.alloc, .pair);
             if (comptime provider_runtime.supported(App) and @hasField(App, "screen_owner")) {
-                if (agent != &app.main_agent) return provider_runtime.replaceSelectionFor(app, agent, target, model);
-            }
-            if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoveryEnd")) {
-                if (requestWaitsForAnswer(app, agent)) {
-                    debug_trace.logf("provider", "switched while a request waits; the request ends and its prompt goes back to the composer target={t}", .{target});
-                    agent.worker.requestRecoveryEnd();
+                if (agent != &app.main_agent) {
+                    try provider_runtime.replaceSelectionFor(app, agent, target, model);
+                    endWaitForSwitch(app, agent, target);
+                    return;
                 }
             }
             var owned = try app.alloc.dupe(u8, model);
             app.provider_selection.adoptOwned(target, &owned);
+            endWaitForSwitch(app, agent, target);
+        }
+
+        /// Ends `agent`'s request that waits for the person's answer, once the
+        /// switch stored its new provider, so the prompt goes back to the
+        /// composer. Every conversation that `requestWaitsForAnswer` lets
+        /// switch ends its wait the same way, a second instance's or a fork's
+        /// too.
+        fn endWaitForSwitch(app: *App, agent: *AppAgent, target: model_provider.ProviderId) void {
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "requestRecoveryEnd")) return;
+            if (!requestWaitsForAnswer(app, agent)) return;
+            debug_trace.logf("provider", "switched while a request waits; the request ends and its prompt goes back to the composer target={t}", .{target});
+            agent.worker.requestRecoveryEnd();
         }
 
         fn finishProviderSwitch(app: *App, agent: *AppAgent, task: *auth_runtime.ProviderPreparation) !bool {
@@ -4269,26 +4280,30 @@ const ProviderSwitchFakeApp = struct {
     }
 };
 
-test "a provider switch ends the main conversation's wait for an answer, and no other" {
+test "a provider switch ends the wait for an answer of every conversation but a subagent" {
     const alloc = std.testing.allocator;
-    const Case = struct { waits: bool, continue_given: bool, subagent: bool, ends: bool };
+    const Target = enum { main, instance, subagent };
+    const Case = struct { waits: bool, continue_given: bool, target: Target, ends: bool };
     const cases = [_]Case{
-        .{ .waits = true, .continue_given = false, .subagent = false, .ends = true },
+        .{ .waits = true, .continue_given = false, .target = .main, .ends = true },
+        // A second instance or a fork's waits and ends as the first's does.
+        .{ .waits = true, .continue_given = false, .target = .instance, .ends = true },
         // Nothing waits, or Enter already sent it again, before the status
         // row shows it: no wait to end.
-        .{ .waits = false, .continue_given = false, .subagent = false, .ends = false },
-        .{ .waits = true, .continue_given = true, .subagent = false, .ends = false },
+        .{ .waits = false, .continue_given = false, .target = .main, .ends = false },
+        .{ .waits = true, .continue_given = true, .target = .main, .ends = false },
+        .{ .waits = false, .continue_given = false, .target = .instance, .ends = false },
         // A subagent's wait continues on its own pick (`ViewWaits.tla` ModelChosen).
-        .{ .waits = true, .continue_given = false, .subagent = true, .ends = false },
+        .{ .waits = true, .continue_given = false, .target = .subagent, .ends = false },
     };
     for (cases) |case| {
         var app = ProviderSwitchFakeApp.init(alloc);
         defer app.deinit();
         try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
         app.waits_for_answer = case.waits;
-        const target = if (case.subagent) &app.child_agent else &app.main_agent;
-        if (case.subagent) {
-            target.role = .subagent;
+        const target = if (case.target == .main) &app.main_agent else &app.child_agent;
+        if (case.target != .main) {
+            target.role = if (case.target == .subagent) .subagent else .instance;
             target.session_persistence.session_preferences = .{
                 .provider = .gateway,
                 .model = try alloc.dupe(u8, "openai/gpt-5"),
@@ -4306,6 +4321,33 @@ test "a provider switch ends the main conversation's wait for an answer, and no 
         try Runtime(ProviderSwitchFakeApp).adoptProviderSwitch(&app, target, .codex, "codex-mini");
 
         try std.testing.expectEqual(case.ends, target.worker.recovery_end_requested.load(.seq_cst));
+    }
+}
+
+test "a provider switch that cannot store its provider leaves the wait for an answer" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |second_instance| {
+        var app = ProviderSwitchFakeApp.init(alloc);
+        defer app.deinit();
+        try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
+        app.waits_for_answer = true;
+        const target = if (second_instance) &app.child_agent else &app.main_agent;
+        if (second_instance) {
+            target.role = .instance;
+            target.session_persistence.session_preferences = .{
+                .provider = .gateway,
+                .model = try alloc.dupe(u8, "openai/gpt-5"),
+                .effort = .auto,
+                .fast_mode = false,
+            };
+        }
+        // The store runs out of memory: the request keeps waiting on the
+        // provider it has, and the person can try again or press Esc.
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+        app.alloc = failing.allocator();
+        try std.testing.expectError(error.OutOfMemory, Runtime(ProviderSwitchFakeApp).adoptProviderSwitch(&app, target, .codex, "codex-mini"));
+        app.alloc = alloc;
+        try std.testing.expect(!target.worker.recovery_end_requested.load(.seq_cst));
     }
 }
 

@@ -1724,17 +1724,19 @@ fn drawnTable(arena: Allocator, table: assistant_presentation.TablePayload) !ass
 }
 
 /// Appends `cell` as the table draws it. The layout gives a control no cell,
-/// but a tab, a carriage return, or a line break moves the terminal's cursor,
-/// so the rest of the row would not stand where the layout put it. A tab
-/// draws as a space, and every other control, and an escape that is not a
-/// style or a link, as the escape the markdown parser writes for a model's
-/// control (R4.6). So a cell draws the same whatever built it.
+/// but a tab or a carriage return moves the terminal's cursor, so the rest of
+/// the row would not stand where the layout put it. A tab draws as a space,
+/// and every other control, and an escape that is not a style or a link, as
+/// the escape the markdown parser writes for a model's control (R4.6). A line
+/// break stays: it is the cell's own (`table_cell_line_break`), and the
+/// layouts start a new line of the cell there. So a cell draws the same
+/// whatever built it.
 fn appendDrawnCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8) !void {
     var start: usize = 0;
     var index: usize = 0;
     while (index < cell.len) {
         const kept_escape_end = if (cell[index] == 0x1b) styleEscapeEnd(cell, index) else null;
-        if (cell[index] != '\t' and kept_escape_end == null) {
+        if (cell[index] != '\t' and cell[index] != line_break and kept_escape_end == null) {
             index += 1;
             continue;
         }
@@ -1743,7 +1745,7 @@ fn appendDrawnCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8) 
             try out.appendSlice(alloc, cell[index..end]);
             index = end;
         } else {
-            try out.append(alloc, ' ');
+            try out.append(alloc, if (cell[index] == line_break) line_break else ' ');
             index += 1;
         }
         start = index;
@@ -1781,6 +1783,8 @@ test "a table cell keeps an OSC 8 only when it opens or closes a link" {
         try std.testing.expectEqual(@as(?usize, sequence.len), styleEscapeEnd(sequence, 0));
     }
 }
+
+const line_break = assistant_presentation.table_cell_line_break;
 
 /// `text_utils.min_secret_cell_piece_bytes` is checked against it.
 pub const table_min_column_width = table_layout.min_column_cells;
@@ -2287,14 +2291,37 @@ const TableCellLine = struct {
     close_style: bool = false,
 };
 
-/// Splits a rendered cell into lines no wider than `width`, breaking at
-/// spaces where possible, then after a path mark, and inside a word only when
-/// no mark fits. Callers
+/// Splits a rendered cell into lines no wider than `width`: a new line at
+/// each of the cell's line breaks, then breaking at spaces where possible,
+/// then after a path mark, and inside a word only when no mark fits. Callers
 /// choose widths no narrower than the cell's widest display unit.
 fn wrapTableCell(alloc: Allocator, cell: []const u8, width: usize, lines: *std.ArrayList(TableCellLine)) !void {
     lines.clearRetainingCapacity();
     var style: assistant_pacer.SgrState = .{};
     var hyperlink: ?[]const u8 = null;
+    var cell_lines = std.mem.splitScalar(u8, cell, line_break);
+    while (cell_lines.next()) |cell_line| {
+        const first = lines.items.len;
+        const rest = try wrapTableCellLine(alloc, cell_line, width, lines, &style, &hyperlink);
+        if (lines.items.len == first) {
+            try lines.append(alloc, .{ .text = "", .width = 0, .style = style, .hyperlink = hyperlink, .close_style = style.isActive() });
+        }
+        // Styles the line closes or opens after its last character carry to the next line.
+        _ = trackTableCellEscapes(rest, &style, &hyperlink);
+    }
+}
+
+/// Wraps one line of a cell into `lines`, carrying the styles and link open
+/// from earlier lines in `style` and `hyperlink`. Returns what is left after
+/// the last character: only escapes.
+fn wrapTableCellLine(
+    alloc: Allocator,
+    cell: []const u8,
+    width: usize,
+    lines: *std.ArrayList(TableCellLine),
+    style: *assistant_pacer.SgrState,
+    hyperlink: *?[]const u8,
+) ![]const u8 {
     var remaining = cell;
     while (firstCodeGlyph(remaining)) |glyph| {
         var text = tableCellCut(remaining, width);
@@ -2303,8 +2330,8 @@ fn wrapTableCell(alloc: Allocator, cell: []const u8, width: usize, lines: *std.A
             // Skipping from the space itself always consumes input, even when
             // zero-width units precede it.
             if (remaining[glyph.start] == ' ') {
-                _ = trackTableCellEscapes(remaining[0..glyph.start], &style, &hyperlink);
-                const next = skipTableCellBreak(remaining[glyph.start..], &style, &hyperlink);
+                _ = trackTableCellEscapes(remaining[0..glyph.start], style, hyperlink);
+                const next = skipTableCellBreak(remaining[glyph.start..], style, hyperlink);
                 std.debug.assert(next.len < remaining.len);
                 remaining = next;
                 continue;
@@ -2315,15 +2342,15 @@ fn wrapTableCell(alloc: Allocator, cell: []const u8, width: usize, lines: *std.A
         var line: TableCellLine = .{
             .text = text,
             .width = display_width.visibleWidthIgnoringAnsi(text),
-            .style = style,
-            .hyperlink = hyperlink,
+            .style = style.*,
+            .hyperlink = hyperlink.*,
         };
-        const styled = trackTableCellEscapes(text, &style, &hyperlink);
+        const styled = trackTableCellEscapes(text, style, hyperlink);
         line.close_style = styled or style.isActive();
         try lines.append(alloc, line);
-        remaining = skipTableCellBreak(remaining[text.len..], &style, &hyperlink);
+        remaining = skipTableCellBreak(remaining[text.len..], style, hyperlink);
     }
-    if (lines.items.len == 0) try lines.append(alloc, .{ .text = "", .width = 0 });
+    return remaining;
 }
 
 fn hasTableCellText(text: []const u8) bool {
@@ -2533,7 +2560,8 @@ fn appendCardField(
     const label_width = display_width.visibleWidthIgnoringAnsi(label);
     const value_width = display_width.visibleWidthIgnoringAnsi(value);
     const separator = ": ";
-    if (label_width + separator.len + value_width <= width) inline_field: {
+    const one_line_label = std.mem.findScalar(u8, label, line_break) == null;
+    if (one_line_label and label_width + separator.len + value_width <= width) inline_field: {
         try wrapTableCell(alloc, value, @max(value_width, 1), lines);
         if (lines.items.len != 1) break :inline_field;
         // The label is one line of its cell, as in the wrapped field below,
@@ -2611,7 +2639,9 @@ fn appendCutLine(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, wi
     // The sequences right before the first character that does not fit are
     // for the text the cut leaves out, so they stay out: an opener there would
     // only open a link or a style for the closes below.
-    const prefix = display_width.cutPrefixIgnoringAnsi(text, width);
+    // A line this narrow shows only the start of a field, so a cell's later lines stay out.
+    const first_line = text[0 .. std.mem.findScalar(u8, text, line_break) orelse text.len];
+    const prefix = display_width.cutPrefixIgnoringAnsi(first_line, width);
     var style: assistant_pacer.SgrState = .{};
     const styled = trackTableCellEscapes(prefix, &style, null);
     // The line leaves out each close that closes nothing and each opener
@@ -9528,6 +9558,74 @@ test "renderTableForTranscript reasserts bold after an inline strong header span
         out,
         "\x1b[1mprefix \x1b[1mstrong\x1b[22m\x1b[1m suffix\x1b[22m",
     ) != null);
+}
+
+fn withoutEscapesForTest(alloc: Allocator, text: []const u8) ![]u8 {
+    var plain: std.ArrayList(u8) = .empty;
+    errdefer plain.deinit(alloc);
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] == 0x1b) {
+            index = @max(display_width.ansiSequenceEnd(text, index), index + 1);
+            continue;
+        }
+        try plain.append(alloc, text[index]);
+        index += 1;
+    }
+    return plain.toOwnedSlice(alloc);
+}
+
+// GFM rows hold no newline, so models break a cell's line with `<br>`, and
+// GitHub draws it as a line break (rauchg's report from google/gemini-4-neon).
+test "renderTableForTranscript breaks a cell's line at <br> and keeps it in code" {
+    const alloc = std.testing.allocator;
+    var table = try assistant_presentation.parseTablePayload(
+        alloc,
+        "| Variant | Cell |\n" ++
+            "|---|---|\n" ++
+            "| plain | all ABIs.<br>Running now |\n" ++
+            "| self | one<br/>two |\n" ++
+            "| spaced | three<br />four |\n" ++
+            "| upper | five<BR>six |\n" ++
+            "| code | `a<br>b` |\n",
+    );
+    defer table.deinit(alloc);
+
+    const out = try renderTableForTranscript(alloc, table, 80);
+    defer alloc.free(out);
+    const plain = try withoutEscapesForTest(alloc, out);
+    defer alloc.free(plain);
+    for ([_][]const u8{
+        "│ plain   │ all ABIs.   │\n│         │ Running now │\n",
+        "│ self    │ one         │\n│         │ two         │\n",
+        "│ spaced  │ three       │\n│         │ four        │\n",
+        "│ upper   │ five        │\n│         │ six         │\n",
+        "│ code    │ a<br>b      │\n",
+    }) |rows| {
+        std.testing.expect(std.mem.find(u8, plain, rows) != null) catch |err| {
+            std.debug.print("missing rows:\n{s}\nin:\n{s}\n", .{ rows, plain });
+            return err;
+        };
+    }
+}
+
+test "renderTableForTranscript gives a card's label and value a line each side of a <br>" {
+    const alloc = std.testing.allocator;
+    var table = try assistant_presentation.parseTablePayload(
+        alloc,
+        "| Name<br>alias | Notes |\n" ++
+            "|---|---|\n" ++
+            "| api | **one<br>two** |\n",
+    );
+    defer table.deinit(alloc);
+
+    const out = try renderTableForTranscript(alloc, table, 10);
+    defer alloc.free(out);
+    const plain = try withoutEscapesForTest(alloc, out);
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings("Name\nalias\n  api\nNotes\n  one\n  two\n", plain);
+    // The bold opens again on the value's second line.
+    try std.testing.expect(std.mem.find(u8, out, "  \x1b[1mtwo") != null);
 }
 
 fn expectGridLines(out: []const u8, cols: u16) !usize {

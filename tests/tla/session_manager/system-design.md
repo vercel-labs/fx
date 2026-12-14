@@ -3109,13 +3109,23 @@ prompt back in the input box):
   are not whole, so the row does not fork: `/fork` does not open, and when
   a turn starts while the menu is open, such as one a subagent's report
   opens, Enter on the row says `/fork is available once the current turn
-  finishes` and the menu stays. `Fork.tla` already lets a fork end at any
-  line where no turn is open, and `trace/ForkLog.tla` AtBoundary checks a
-  kept fork's copied lines. **Why:** the last reply is part of what the
-  person forks, and a fork that ends at a turn's end loses what was set
-  after it. **Alternative:** a fork after the newest turn's end, which
-  loses the lines after it; or a fork of the finished part while a turn
-  runs, which loses what the person sees that turn write.
+  finishes` and the menu stays. A subagent question the row asked closes
+  then too, so it holds no key and covers no sign-in picker, and Enter
+  asks again once the turn ends. `.now` moves as the session grows, so
+  Enter on the row pins it: the manager names the line `.now` ends at
+  (`forkPointLine`), and the question's subagents, the preferences, and
+  the copied lines all read that line, `ForkPoint.line`, which is a fork
+  point only while it is a line where no turn is open. A subagent that
+  finishes while the question waits is then copied as it stood at the pin,
+  with the outcome its registration says. `Fork.tla` already lets a fork
+  end at any line where no turn is open, and `trace/ForkLog.tla`
+  AtBoundary checks a kept fork's copied lines. **Why:** the last reply is
+  part of what the person forks, and a fork that ends at a turn's end loses
+  what was set after it. **Alternative:** a fork after the newest turn's
+  end, which loses the lines after it; a fork of the finished part while a
+  turn runs, which loses what the person sees that turn write; or reading
+  `.now` again for each step, which let a subagent's copy and its
+  registration disagree when it finished in between.
 
 ## Design Risks And Failure Behavior
 

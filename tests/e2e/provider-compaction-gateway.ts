@@ -159,6 +159,11 @@ function updateRefusal(model: string): Response {
 }
 
 /** How the provider answers a compaction request. `hold` never answers. */
+/** The 400 a provider returns for a request longer than its context window. */
+function contextOverflow(): Response {
+  return Response.json({ error: { type: "invalid_request_error", code: "context_length_exceeded", message: "The request exceeds the context window." } }, { status: 400 });
+}
+
 export type CompactionReply =
   | { kind: "block" }
   | { kind: "status"; status: number }
@@ -170,6 +175,8 @@ export type CompactionReply =
   /** The 400 the AI Gateway returns when a fallback that takes no effort
    * update messages answers in place of the model's own provider. */
   | { kind: "refuses_updates" }
+  /** The provider refuses the compaction request as longer than its context window. */
+  | { kind: "overflow" }
   | { kind: "hold" };
 
 export type Observed = {
@@ -267,6 +274,8 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
           return new Response(JSON.stringify({ error: { type: "overloaded_error", message: "Overloaded" } }), { status: answer.status, headers: { "content-type": "application/json" } });
         case "refuses_updates":
           return updateRefusal(model);
+        case "overflow":
+          return contextOverflow();
         case "no_block":
           return fakeGatewaySse([{ type: "text-delta", id: "t", delta: "I cannot summarize this." }, { type: "finish", finishReason: { unified: "stop", raw: "end_turn" }, usage: usage(raw) }]);
         case "answer":
@@ -307,9 +316,7 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
     }
     if (answer.kind === "refuses_updates") return updateRefusal(model);
     if (answer.kind === "refused") return reject("The request was refused.");
-    if (answer.kind === "overflow") {
-      return Response.json({ error: { type: "invalid_request_error", code: "context_length_exceeded", message: "The request exceeds the context window." } }, { status: 400 });
-    }
+    if (answer.kind === "overflow") return contextOverflow();
     if (answer.kind === "length") {
       return fakeGatewaySse([
         ...signedReasoning(null, `cut${request.index}`, "Still thinking."),
