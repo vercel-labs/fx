@@ -3484,6 +3484,15 @@ pub fn runCommandContext(
             if (val.len > 0) monitor_until = try arena.dupe(u8, val);
         }
     }
+    const placement_destination: []const u8 = if (comptime !host_target.is_wasm) blk: {
+        if (placed.placement == .remote) {
+            if (input.sandbox_policy) |active| {
+                const ws: ?[]const u8 = if (input.workspace_root.len > 0) input.workspace_root else if (cwd.len > 0) cwd else null;
+                break :blk try sandbox_mod.readDestinationForAdmission(arena, active.fxHome(), ws);
+            }
+        }
+        break :blk "";
+    } else "";
     return .{
         .command = command,
         .resolved_cwd = cwd,
@@ -3491,6 +3500,7 @@ pub fn runCommandContext(
         .environment = environment_value,
         .execution_mode = execution_mode,
         .placement = placed.placement,
+        .placement_destination = placement_destination,
         .monitor_kind = monitor_kind,
         .monitor_every = monitor_every,
         .monitor_until = monitor_until,
@@ -3638,7 +3648,18 @@ pub fn placementAsApprovedWithReason(
     const placed = try placeShellCommand(sandbox, arena, workspace_root, command_ctx.command, native, runner);
     var placed_ctx = command_ctx;
     placed_ctx.placement = placed.placement;
+    if (comptime !host_target.is_wasm) {
+        if (placed.placement == .remote) {
+            if (sandbox) |active| {
+                const ws: ?[]const u8 = if (workspace_root.len > 0) workspace_root else if (command_ctx.resolved_cwd.len > 0) command_ctx.resolved_cwd else null;
+                placed_ctx.placement_destination = try sandbox_mod.readDestinationForAdmission(arena, active.fxHome(), ws);
+            }
+        } else {
+            placed_ctx.placement_destination = "";
+        }
+    }
     if (!command_admission.keepsPlacement(approved, placed.placement)) return null;
+    if (placed.placement == .remote and !std.mem.eql(u8, approved.placement_destination, placed_ctx.placement_destination)) return null;
     return .{ .ctx = placed_ctx, .reason = placed.reason };
 }
 

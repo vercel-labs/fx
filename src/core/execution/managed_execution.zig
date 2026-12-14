@@ -2456,6 +2456,9 @@ fn entryCommandContext(
     }
     if (approved.placement == .local) return command_ctx;
     command_ctx.placement = approved.placement;
+    if (approved.placement_destination.len > 0) {
+        command_ctx.placement_destination = try owned.dupe(u8, approved.placement_destination);
+    }
     return command_ctx;
 }
 

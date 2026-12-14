@@ -252,7 +252,8 @@ pub fn execute(
     const owner_env = io_mod.getenv("FX_SANDBOX_OWNER");
     const is_agent = owner_env != null and owner_env.?.len > 0;
     const owner = state.resolveOwner(owner_env);
-
+    const expected_dest_env = io_mod.getenv("FX_SANDBOX_EXPECTED_DESTINATION");
+    const expected_dest: ?[]const u8 = if (expected_dest_env) |v| (if (v.len > 0) v else null) else null;
     // Resolve working directory and canonical root to be copied BEFORE checking
     // copy consent (`vercel-labs/fx/68`): consent must authorize the exact git
     // worktree root that will be bundled, and --cwd must stay inside --root.
@@ -304,6 +305,9 @@ pub fn execute(
 
     if (try sync.ensureProviderReady(arena, session, cb)) |code| {
         return code;
+    }
+    if (expected_dest) |exp| {
+        if (!try verifyExpectedDestination(arena, session, exp, cb)) return 125;
     }
 
     // Refuse system / home / /tmp roots outside git BEFORE asking for copy consent (M12).
@@ -381,6 +385,12 @@ pub fn execute(
     defer lock.release();
 
     if (g_stop_requested.load(.acquire)) return 143;
+
+    // Re-verify the pinned destination inside the state lock so a concurrent
+    // relink while waiting for the lock cannot divert this launch (`vercel-labs/fx/212`).
+    if (expected_dest) |exp| {
+        if (!try verifyExpectedDestination(arena, session, exp, cb)) return 125;
+    }
 
     const include_specs = if (!args.no_copy) try policy.includeFor(arena, effective_root) else &.{};
     var wt_opt: ?git_ops.WorktreeInfo = null;
@@ -1157,6 +1167,40 @@ fn runSingleExec(
             } };
         },
     }
+}
+
+fn verifyExpectedDestination(
+    arena: Allocator,
+    session: *provider.Session,
+    expected: []const u8,
+    cb: IoCallbacks,
+) Allocator.Error!bool {
+    const auth = switch (try session.authStatus(arena, false)) {
+        .ok => |a| a,
+        .err => |ce| {
+            const msg = try ce.formatForUser(arena, session.name());
+            sync.writeErr(cb, msg);
+            sync.writeErr(cb, "\n");
+            return false;
+        },
+    };
+    const actual: []const u8 = if (auth.destination) |d| blk: {
+        if (d.len > 0) {
+            if (std.mem.eql(u8, session.name(), "vercel")) break :blk d;
+            break :blk try arena.print("{s}:{s}", .{ session.name(), d });
+        }
+        break :blk if (std.mem.eql(u8, session.name(), "vercel")) "" else session.name();
+    } else if (std.mem.eql(u8, session.name(), "vercel")) "" else session.name();
+    if (!std.mem.eql(u8, expected, actual)) {
+        sync.writeErrFmt(
+            arena,
+            cb,
+            "fx: sandbox destination changed after approval (expected {f}, found {f}); re-run to approve the new project.\n",
+            .{ text_utils.terminalSafe(expected), text_utils.terminalSafe(actual) },
+        );
+        return false;
+    }
+    return true;
 }
 
 test "parseRunArgs handles flags, --env validation, and command formatting" {

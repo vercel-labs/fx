@@ -298,10 +298,23 @@ fn appendPrelude(arena: Allocator, argv: *std.ArrayList([]const u8), ready: Read
 /// `appendPrelude` for fx's own capture reads, which never fetch: a
 /// repository whose config names a promisor remote cannot make them start a
 /// transport. git before 2.45 ignores `GIT_NO_LAZY_FETCH` (`blockLazyFetch`),
-/// and `protocol.allow=never` makes any fetch fail before it starts one.
+/// and repo-specific `protocol.<scheme>.allow=always` overrides fallback
+/// `protocol.allow=never`, so every built-in scheme is denied explicitly too
+/// (`vercel-labs/fx/213`).
 fn appendCapturePrelude(arena: Allocator, argv: *std.ArrayList([]const u8), ready: Ready) Allocator.Error!void {
     try appendPrelude(arena, argv, ready);
-    try argv.appendSlice(arena, &.{ "-c", "protocol.allow=never" });
+    try argv.appendSlice(arena, &.{
+        "-c", "protocol.allow=never",
+        "-c", "protocol.file.allow=never",
+        "-c", "protocol.http.allow=never",
+        "-c", "protocol.https.allow=never",
+        "-c", "protocol.ssh.allow=never",
+        "-c", "protocol.git.allow=never",
+        "-c", "protocol.ext.allow=never",
+        "-c", "protocol.fd.allow=never",
+        "-c", "protocol.ftp.allow=never",
+        "-c", "protocol.ftps.allow=never",
+    });
 }
 
 /// Turns off lazy fetch in `base`, for fx's own capture reads and store
