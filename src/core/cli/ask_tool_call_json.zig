@@ -161,11 +161,17 @@ pub fn maskFreeText(alloc: Allocator, text: []const u8) Allocator.Error![]u8 {
 /// each choice of the two encodings, each decoded or not, and the earliest
 /// line wins. A line ends at `\n`, `\r`, or the `\n` and `\r` escapes a
 /// JSON string writes for them, so a command's JSON result cuts at its own
-/// lines. Four linear passes, no lookahead past an escape.
+/// lines. At most four linear passes, no lookahead past an escape.
 fn secretLineStart(text: []const u8) ?usize {
+    // A reading that decodes an encoding differs only where the text holds
+    // that encoding's first byte, so text without one skips those readings.
+    const has_json_escape = std.mem.findScalar(u8, text, '\\') != null;
+    const has_url_escape = std.mem.findScalar(u8, text, '%') != null;
     var earliest: ?usize = null;
     for ([_]bool{ false, true }) |json| {
+        if (json and !has_json_escape) continue;
         for ([_]bool{ false, true }) |url| {
+            if (url and !has_url_escape) continue;
             const start = secretLineStartRead(text, .{ .json = json, .url = url }) orelse continue;
             earliest = @min(start, earliest orelse start);
         }
