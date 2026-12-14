@@ -8,7 +8,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { join } from "node:path";
 import { contentText } from "./conditional-guidance-oracle";
 import { SMALL_RESULT, SMALL_TOOL } from "./mcp-rules-paths";
-import { fakeGatewayFinalText, fakeGatewayToolCall, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { fakeGatewayFinalText, fakeGatewayToolCall, startDynamicFakeGateway, startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
 
 const MODEL = "openai/gpt-5";
 const FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
@@ -53,7 +53,15 @@ function turn(n: number, final: string, got: Record<string, string>): Responder[
   ];
 }
 
-async function launch(mode: "full-access" | "auto", settings: Record<string, unknown>, responders: Responder[]): Promise<void> {
+/** What a launch adds: a second server, `other`, that runs the same fixture, and a subagent profile, `limited`. */
+interface LaunchExtras { otherServer?: boolean; childProfile?: Record<string, unknown> }
+
+async function launch(
+  mode: "full-access" | "auto",
+  settings: Record<string, unknown>,
+  responders: Responder[] | ((body: string) => Response | Promise<Response>),
+  extras: LaunchExtras = {},
+): Promise<void> {
   // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
   root = realpathSync(mkdtempSync(join("/tmp", "fx-tui-mcp-rules-")));
   const home = join(root, "home");
@@ -62,11 +70,14 @@ async function launch(mode: "full-access" | "auto", settings: Record<string, unk
   mkdirSync(workspace, { recursive: true });
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(settings));
   // The TUI can show forms, so it declares elicitation to every server.
-  writeFileSync(
-    join(home, ".fx", "mcp.json"),
-    JSON.stringify({ mcp: { fixture: { type: "local", command: [process.execPath, FIXTURE], enabled: true, environment: { FX_MCP_EXPECT_ELICITATION: "both" } } } }),
-  );
-  const active = startFakeGateway(responders, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+  const server = { type: "local", command: [process.execPath, FIXTURE], enabled: true, environment: { FX_MCP_EXPECT_ELICITATION: "both" } };
+  writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcp: { fixture: server, ...(extras.otherServer ? { other: server } : {}) } }));
+  if (extras.childProfile) {
+    mkdirSync(join(home, ".fx", "agents", "limited"), { recursive: true });
+    writeFileSync(join(home, ".fx", "agents", "limited", "profile.json"), JSON.stringify(extras.childProfile));
+  }
+  const options = { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] };
+  const active = typeof responders === "function" ? startDynamicFakeGateway(responders, options) : startFakeGateway(responders, options);
   gateway = active;
   tui = await TmuxSession.create({
     isolated: true,
@@ -137,10 +148,10 @@ function firstPromptJson(): string {
   return JSON.stringify((JSON.parse(gateway!.requests[0]!.body) as { prompt: unknown }).prompt);
 }
 
-/** Waits until /mcp shows the fixture's list held, then closes it, so the next prompt's menu can name the tool. */
-async function waitForFixtureList(): Promise<void> {
+/** Waits until /mcp shows the list of each of `servers` held, then closes it, so the next prompt's menu can name their tools. */
+async function waitForFixtureList(servers = 1): Promise<void> {
   await tui!.sendText("/mcp");
-  await tui!.waitForText("ready · 1 tool", STEP);
+  await tui!.waitForPane((pane) => pane.split("ready · 1 tool").length - 1 >= servers, STEP);
   await tui!.sendKeys("Escape");
   // Typed before the menu closes, the prompt's first key would follow Escape
   // as Alt plus that key.
@@ -167,6 +178,39 @@ test.skipIf(!tmuxAvailable())("in the TUI the menu leaves out a tool a deny rule
   const prompt = firstPromptJson();
   expect(prompt).toContain("- fixture\\n");
   expect(prompt).not.toContain("- fixture (1 tool)");
+}, 120_000);
+
+// A subagent works under its own admission, not main's mode (RULES.md R4.3):
+// its menu names only the servers its profile gives it, and its own mode's
+// deny rule hides a tool there though main, in full access, reads no rule.
+test.skipIf(!tmuxAvailable())("in the TUI a subagent's menu names only its profile's servers and leaves out a tool its own mode's deny rule hides, while main runs in full access", async () => {
+  let showChild: (prompt: string) => void = () => {};
+  const childPrompt = new Promise<string>((resolve) => { showChild = resolve; });
+  const promptJson = (body: string) => JSON.stringify((JSON.parse(body) as { prompt: unknown }).prompt);
+  await launch(
+    "full-access",
+    { permission: { [SMALL_TOOL]: "deny" } },
+    (body) => {
+      if (body.includes("Subagent report (untrusted agent output")) return fakeGatewayFinalText("PARENT_DONE");
+      if (body.includes('"toolCallId":"start_child"')) return fakeGatewayFinalText("PARENT_SENT");
+      if (body.includes("CHILD_TASK")) {
+        showChild(promptJson(body));
+        return fakeGatewayFinalText("CHILD_DONE");
+      }
+      return fakeGatewayToolCall("start_child", "subagent", { request: { action: "message", agent: "worker", profile: "limited", message: "CHILD_TASK" } });
+    },
+    { otherServer: true, childProfile: { description: "Uses the fixture server in auto", mcp_servers: ["fixture"], permission_mode: "auto" } },
+  );
+  await waitForFixtureList(2);
+  await tui!.sendText("Start the worker.");
+  await tui!.waitForText("PARENT_SENT", 45_000);
+  const child = await Promise.race([childPrompt, Bun.sleep(STEP).then(() => "the subagent sent no request")]);
+  // Main's own menu, in full access, names both servers and the tool.
+  expect(firstPromptJson()).toContain("- fixture (1 tool): echo\\n");
+  expect(firstPromptJson()).toContain("- other (1 tool): echo\\n");
+  expect(child).toContain("- fixture\\n");
+  expect(child).not.toContain("- fixture (1 tool)");
+  expect(child).not.toContain("- other");
 }, 120_000);
 
 // A rule saved for the session cannot name an MCP tool: /permissions remember
