@@ -302,14 +302,77 @@ pub fn removeFoldedCommandBlock(shell: anytype, alloc: Allocator, index: usize) 
 }
 
 /// Notes that the block at `index` changes, and with it the entries it shows
-/// (`derived/derived.zig`). A block changes only the overrides of the
-/// entries it shows, never an action (`derived/floors.zig`).
+/// (`derived/derived.zig`). A block's entries go in in the order of their
+/// ids, so its lowest id is the first of them. A block changes only the
+/// overrides of the entries it shows, never an action (`derived/floors.zig`).
 fn noteBlock(shell: anytype, index: usize) void {
     const block = &shell.notebook.command_output_blocks.items[index];
-    if (block.entry_id) |id| derived.noteRowsEntryId(&shell.notebook, id);
-    if (block.live_entry_ids.items.len > 0) derived.noteRowsEntryId(&shell.notebook, block.live_entry_ids.items[0]);
-    if (block.source_entry_ids.items.len > 0) derived.noteRowsEntryId(&shell.notebook, block.source_entry_ids.items[0]);
+    if (ShownEntryIds.lowest(block)) |id| derived.noteRowsEntryId(&shell.notebook, id);
 }
+
+/// Every entry id a block's compact render can show a line on: its first
+/// entry, its live and source entries, its lines' own entries, and its
+/// pruned ranges' anchors (`renderCompactCommandOutputWithProcessPresentation`).
+/// An id may come more than once.
+pub const ShownEntryIds = struct {
+    block: *const CommandOutputBlock,
+    part: Part = .first,
+    index: usize = 0,
+
+    const Part = enum { first, live, source, lines, pruned, done };
+
+    pub fn next(self: *ShownEntryIds) ?u32 {
+        while (self.part != .done) {
+            if (self.index >= self.partLength()) {
+                self.part = @fromBackingInt(@intCast(@backingInt(self.part) + 1));
+                self.index = 0;
+                continue;
+            }
+            const index = self.index;
+            self.index += 1;
+            if (self.idAt(index)) |id| return id;
+        }
+        return null;
+    }
+
+    /// The lowest id the walk yields. Each part but the pruned ranges lists
+    /// its entries in the order they went in, so only its first id counts;
+    /// a trim can prune any line, so every range counts. A write reads it
+    /// for each output chunk, so it does not walk a block's lines.
+    pub fn lowest(block: *const CommandOutputBlock) ?u32 {
+        var ids: ShownEntryIds = .{ .block = block };
+        var found: ?u32 = null;
+        while (ids.next()) |id| {
+            found = @min(found orelse id, id);
+            if (ids.part == .pruned) continue;
+            ids.part = @fromBackingInt(@intCast(@backingInt(ids.part) + 1));
+            ids.index = 0;
+        }
+        return found;
+    }
+
+    fn partLength(self: *const ShownEntryIds) usize {
+        return switch (self.part) {
+            .first => 1,
+            .live => self.block.live_entry_ids.items.len,
+            .source => self.block.source_entry_ids.items.len,
+            .lines => self.block.lines.items.len,
+            .pruned => self.block.pruned_ranges.items.len,
+            .done => 0,
+        };
+    }
+
+    fn idAt(self: *const ShownEntryIds, index: usize) ?u32 {
+        return switch (self.part) {
+            .first => self.block.entry_id,
+            .live => self.block.live_entry_ids.items[index],
+            .source => self.block.source_entry_ids.items[index],
+            .lines => self.block.lines.items[index].entry_id,
+            .pruned => self.block.pruned_ranges.items[index].anchor_entry_id,
+            .done => null,
+        };
+    }
+};
 
 pub fn removeCommandOutputBlock(shell: anytype, alloc: Allocator, index: usize) void {
     noteBlock(shell, index);
@@ -2854,6 +2917,39 @@ fn syncCommandOutputEntry(
     alloc.free(raw.bytes);
     raw.bytes = replacement;
     return true;
+}
+
+test "a block's change notes the first entry it shows, also one only its line or pruned range shows" {
+    const alloc = std.testing.allocator;
+    var shell: struct {
+        notebook: struct {
+            entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+            command_output_blocks: std.ArrayList(CommandOutputBlock) = .empty,
+            derived: derived.Derived = .{},
+        } = .{},
+    } = .{};
+    defer {
+        for (shell.notebook.command_output_blocks.items) |*block| block.deinit(alloc);
+        shell.notebook.command_output_blocks.deinit(alloc);
+        shell.notebook.entries.deinit(alloc);
+        shell.notebook.derived.deinit();
+    }
+    for ([_]u32{ 1, 2, 3, 4 }) |id| {
+        try shell.notebook.entries.append(alloc, .{ .raw_bytes = .{ .id = id, .bytes = @constCast(""), .class = .command_output } });
+    }
+    // Shows entry 2 only on its line, and entry 1 only on a pruned range.
+    try shell.notebook.command_output_blocks.appendNTimes(alloc, .{}, 2);
+    const blocks = shell.notebook.command_output_blocks.items;
+    try blocks[0].lines.append(alloc, .{ .stream = .stdout, .text = &.{}, .entry_id = 2 });
+    try blocks[0].live_entry_ids.append(alloc, 4);
+    try blocks[1].pruned_ranges.append(alloc, .{ .anchor_entry_id = 1, .start_record = 0, .end_record = 1 });
+    try blocks[1].source_entry_ids.append(alloc, 3);
+
+    for ([_]usize{ 1, 0 }, 0..) |first, index| {
+        shell.notebook.derived.settle();
+        noteBlock(&shell, index);
+        try std.testing.expectEqual(first, shell.notebook.derived.floor());
+    }
 }
 
 test "trimFinishedCommandOutputBlock trims all tail entries when line.entry_id is null" {
