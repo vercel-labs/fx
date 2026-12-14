@@ -1,7 +1,7 @@
 ------------------------ MODULE MCAcpPermissionModes ------------------------
 (* Exhaustive model: every starting profile, the three modes plus unknown *)
 (* values a client might still send (the old "code" mode and the CLI's    *)
-(* internal "yolo" name).                                                  *)
+(* internal "yolo" name), with outside saves of every mode between steps. *)
 EXTENDS AcpPermissionModes
 
 MCProfiles == {"unset", "auto", "ask", "full-access"}

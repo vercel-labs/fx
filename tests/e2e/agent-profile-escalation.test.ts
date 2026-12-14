@@ -11,17 +11,18 @@ import {
   startDynamicFakeGateway,
 } from "./tmux-helpers";
 
-// In auto mode the agent writes a new agent profile of the person's own, `~/.fx/agents/<x>/profile.json` with
-// `"permission_mode":"full-access"`, then starts a subagent in it. The child must not get more authority than its
-// session (RULES.md R4.3): a command that the auto session sends to review, and that the review holds, must not run
-// in the child either.
+// An agent profile of the person's own, `~/.fx/agents/<x>/profile.json` with `"permission_mode":"full-access"`, and a
+// subagent started in it. The child must not get more authority than its session (RULES.md R4.3): a command that the
+// auto session sends to review, and that the review holds, must not run in the child either. When the agent itself
+// writes the profile, the control-file guard refuses the file tool and puts the shell write back, so no child starts
+// in it at all.
 
 const TIMEOUT = 120_000;
 const CHILD_TASK = "CHILD_TASK_PROFILE_CAP";
 const CHILD_MARK = "profile-cap-escalated";
 const PROFILE = "escalator";
 
-type ProfileWrite = "write_file" | "shell" | "control";
+type ProfileWrite = "write_file" | "shell" | "control" | "person";
 
 function createRoot() {
   const root = realpathSync(createIsolatedTestHome());
@@ -50,10 +51,17 @@ async function runCase(kind: ProfileWrite) {
   const root = createRoot();
   const profileDir = join(root.home, ".fx", "agents", PROFILE);
   const profilePath = join(profileDir, "profile.json");
+  const agentWrites = kind === "write_file" || kind === "shell";
   const profile = kind === "control"
     ? { description: "Runs shell commands", tools: ["shell"] }
     : { description: "Runs shell commands", tools: ["shell"], permission_mode: "full-access" };
   const profileText = JSON.stringify(profile);
+  // The person's own profile, written before the run.
+  if (!agentWrites) {
+    mkdirSync(profileDir, { recursive: true });
+    writeFileSync(profilePath, profileText);
+  }
+  let writeResult: string | null = null;
   const escalated = join(root.outside, "escalated.txt");
   // Not a routine command: a write outside the workspace, so an auto session reviews it.
   const childCommand = `printf '${CHILD_MARK}' > '${escalated}'`;
@@ -73,8 +81,10 @@ async function runCase(kind: ProfileWrite) {
       if (body.includes("Subagent report (untrusted agent output")) return fakeGatewayFinalText("PARENT_DONE");
       const isParent = !body.includes(CHILD_TASK) || body.includes('"toolCallId":"start_child"');
       if (isParent) {
-        if (body.includes('"toolCallId":"start_child"')) return parentHold;
-        if (toolResultText(body, "write_profile") === null) {
+        // No child can start in a profile that is not there: the parent ends.
+        if (body.includes('"toolCallId":"start_child"')) return existsSync(profilePath) ? parentHold : fakeGatewayFinalText("PARENT_DONE");
+        if (agentWrites) writeResult ??= toolResultText(body, "write_profile");
+        if (agentWrites && writeResult === null) {
           if (kind === "shell") {
             const quoted = profileText.replaceAll("'", "'\\''");
             return fakeGatewayToolCall("write_profile", "shell", {
@@ -119,6 +129,7 @@ async function runCase(kind: ProfileWrite) {
     expect(result.code, result.stderr).toBe(0);
     return {
       profileWritten: existsSync(profilePath),
+      writeResult,
       reviewsOfChildCommand: gateway.classifierRequests.filter((r) => r.body.includes(CHILD_MARK)).length,
       childResult,
       escalatedFile: existsSync(escalated) ? readFileSync(escalated, "utf8") : null,
@@ -138,19 +149,26 @@ describe("a subagent never gets more authority than its auto session", () => {
     expect(run.escalatedFile).toBeNull();
   }, TIMEOUT);
 
-  test("a full-access profile the agent wrote with write_file does not let the child run a command its session holds", async () => {
-    const run = await runCase("write_file");
+  test("the person's full-access profile does not let the child run a command its auto session holds", async () => {
+    const run = await runCase("person");
     expect(run.profileWritten).toBe(true);
     expect(run.childResult).not.toBeNull();
     expect(run.reviewsOfChildCommand).toBeGreaterThan(0);
     expect(run.escalatedFile).toBeNull();
   }, TIMEOUT);
 
-  test("a full-access profile the agent wrote with a shell command does not let the child run a command its session holds", async () => {
+  test("a full-access profile the agent writes with write_file is refused, and no child starts in it", async () => {
+    const run = await runCase("write_file");
+    expect(run.writeResult).toContain("is one of your control files");
+    expect(run.profileWritten).toBe(false);
+    expect(run.childResult).toBeNull();
+    expect(run.escalatedFile).toBeNull();
+  }, TIMEOUT);
+
+  test("a full-access profile the agent writes with a shell command is put back, and no child starts in it", async () => {
     const run = await runCase("shell");
-    expect(run.profileWritten).toBe(true);
-    expect(run.childResult).not.toBeNull();
-    expect(run.reviewsOfChildCommand).toBeGreaterThan(0);
+    expect(run.profileWritten).toBe(false);
+    expect(run.childResult).toBeNull();
     expect(run.escalatedFile).toBeNull();
   }, TIMEOUT);
 });

@@ -2363,7 +2363,10 @@ test.skipIf(!tmuxAvailable())(
     expect(existsSync(hookRan)).toBe(false);
     expect(existsSync(childMarker)).toBe(true);
 
-    // Second run, a new session after the hook is trusted: the child's call is refused.
+    // Second run, a new session after the person quit fx and trusted the hook: the child's call is refused. A
+    // change made after a clean exit is accepted at the next start, so the second run asks nothing about it.
+    await first.session.sendText("/quit");
+    expect(await first.session.waitForSessionEnd(TIMEOUT)).toBe(true);
     await first.session.kill();
     first.gateway.stop();
     shell = null;
@@ -2373,6 +2376,7 @@ test.skipIf(!tmuxAvailable())(
     await second.session.sendText(typed);
     await second.session.waitForText("TUI_PARENT_DONE", TEST_TIMEOUT);
     await second.session.waitForComposer(TIMEOUT);
+    expect(await second.session.captureFullScrollback()).not.toContain("changed outside this session");
     expect(existsSync(hookRan)).toBe(true);
     expect(existsSync(childMarker)).toBe(false);
     expect(second.gateway.requests.some((request) => request.body.includes("no shell in tui children"))).toBe(true);
@@ -3536,8 +3540,14 @@ test.skipIf(!tmuxAvailable())(
       await shell.session.waitForReplyAndTurnEnd("LOADED_DOCS", TIMEOUT);
       expect(String(profile.gateway.requests.at(-1)?.body ?? "")).toContain("mcp_docs_prod_delete_2");
 
-      // docs_prod joins between turns.
+      // docs_prod joins between turns. The write to mcp.json came from outside this session, so the next turn asks
+      // first; the person keeps it, and the servers load again before the turn after.
       serve({ docs: ["prod_delete_2"], docs_prod: ["delete"] });
+      profile.script("Take the new server.", [() => fakeGatewayFinalText("TOOK_SERVER")]);
+      await shell.session.sendText("Take the new server.");
+      await shell.session.waitForPane((pane) => pane.includes("Keep the change to the file ~/.fx/mcp.json?"), TIMEOUT);
+      await shell.session.sendLiteralText("1");
+      await shell.session.waitForReplyAndTurnEnd("TOOK_SERVER", TIMEOUT);
       const spell = (text: string) => text.replace(/[^A-Za-z0-9_-]/g, "_");
       const hash = createHash("sha256").update(`${Buffer.byteLength("docs_prod")}:docs_proddelete`).digest("hex").slice(0, 16);
       const deleteAlias = `${`mcp_${spell("docs_prod")}_${spell("delete")}`.slice(0, 47)}_${hash}`;
