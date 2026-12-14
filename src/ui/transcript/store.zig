@@ -406,7 +406,6 @@ fn removePrunedRangeAnchorEntries(
             continue;
         }
         derived.noteMoved(&self.notebook, entry_index);
-        if (entry_index + 1 == self.notebook.entries.items.len) replaceable_line.end(&self.notebook);
         var removed = self.notebook.entries.orderedRemove(entry_index);
         _ = entry_ids.remove(entry_id);
         removed.deinit(alloc);
@@ -1273,7 +1272,6 @@ fn compactTrimmedOutput(shadow: anytype, alloc: Allocator, anchor: ?u32) bool {
     // Page selection counts source positions before filtering hidden rows.
     // Keep one full page per run so no page can span a previously wider gap.
     const page_size = @import("../../core/output/full_transcript_page.zig").max_source_entries;
-    const tail_id = if (entries.items.len > 0) entries.items[entries.items.len - 1].id() else return false;
     var hidden: usize = 0;
     var kept: usize = 0;
     for (entries.items, 0..) |*entry, index| {
@@ -1292,7 +1290,6 @@ fn compactTrimmedOutput(shadow: anytype, alloc: Allocator, anchor: ?u32) bool {
         kept += 1;
     }
     if (kept == entries.items.len) return false;
-    if (kept == 0 or entries.items[kept - 1].id() != tail_id) replaceable_line.end(&shadow.notebook);
     entries.items.len = kept;
     return true;
 }
