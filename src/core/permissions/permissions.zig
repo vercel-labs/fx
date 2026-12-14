@@ -6,6 +6,7 @@ const command_environment = @import("../execution/command_environment.zig");
 
 const io_mod = @import("../shared/io.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
+const control_file_targets = @import("control_file_targets.zig");
 const pathing = @import("../workspace/pathing.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -494,6 +495,8 @@ pub fn prepareFileMutationTargets(
     if (try insideControlRoot(alloc, bounded.canonical_target_path)) {
         return .{ .target_resolution_failure = .control_dir };
     }
+    // Checked here for the same reason: a control file asks the person in every mode (`tool_admission.zig`).
+    const control_file = try control_file_targets.classify(alloc, bounded.canonical_target_path);
     const component_count = bounded.relative_components.len;
     const traversal_count = component_count - 1;
     const worst_case_item_count = @max(component_count, 2);
@@ -518,13 +521,15 @@ pub fn prepareFileMutationTargets(
     const item_count = assembleFileTargetDrafts(bounded, walk, traversal, &draft_scratch);
     const drafts = draft_scratch[0..item_count];
 
-    return .{ .prepared = try ownedResolvedFileTargets(
+    var prepared = try ownedResolvedFileTargets(
         alloc,
         bounded,
         walk.anchor_identity,
         traversal,
         drafts,
-    ) };
+    );
+    prepared.control_file = control_file;
+    return .{ .prepared = prepared };
 }
 
 pub fn evaluatePreparedFileMutationTargets(
@@ -1177,6 +1182,51 @@ test "the hooks trust file is refused as a file-mutation target, and a file besi
         .prepared => |value| value,
     };
     defer beside.deinit(alloc);
+}
+
+test "fx's control files are marked as file-mutation targets, missing or not, and a plain file is not" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const top = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(top);
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx/agents/reviewer");
+    try tmp.dir.createDirPath(io_mod.getIo(), "repo/.fx");
+    // The home folder is reached through a symlink, so a target must resolve through it to be named.
+    try tmp.dir.symLink(io_mod.getIo(), "home", "home-link", .{ .is_directory = true });
+    const home = try std.Io.Dir.path.join(alloc, &.{ top, "home-link" });
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const Case = struct { path: []const u8, control: file_mutation_contract.ControlFile };
+    const cases = [_]Case{
+        .{ .path = "home/.fx/mcp.json", .control = .person_only },
+        .{ .path = "home/.fx/MCP.json", .control = .person_only },
+        .{ .path = "home/.fx/hooks.json", .control = .person_only },
+        .{ .path = "home/.fx/sandbox/config.json", .control = .person_only },
+        .{ .path = "home/.fx/agents/reviewer/profile.json", .control = .person_only },
+        .{ .path = "home/.fx/agents/new/prompt.md", .control = .person_only },
+        .{ .path = "home/.fx/settings.json", .control = .settings },
+        .{ .path = "repo/.fx/hooks.json", .control = .person_only },
+        .{ .path = "home/.fx/notes.txt", .control = .none },
+        .{ .path = "home/.fx/agents/reviewer/notes.md", .control = .none },
+        .{ .path = "repo/hooks.json", .control = .none },
+    };
+    for (cases) |case| {
+        var prepared = switch (try prepareFileMutationTargets(alloc, top, testWriteMutationInput(case.path))) {
+            .target_resolution_failure => return error.TestUnexpectedResult,
+            .prepared => |value| value,
+        };
+        defer prepared.deinit(alloc);
+        std.testing.expectEqual(case.control, prepared.control_file) catch |err| {
+            std.debug.print("path {s}\n", .{case.path});
+            return err;
+        };
+    }
 }
 
 test "no file tool writes inside the control dir, and a file beside it is written" {

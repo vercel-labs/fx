@@ -20,6 +20,7 @@ import {
   composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText as finalText,
+  fakeGatewayPermissionDecision,
   fakeGatewaySse,
   fakeGatewayToolCall as toolCall,
   type FakeGatewayResponse,
@@ -538,6 +539,42 @@ describe.skipIf(!tmuxAvailable())("shell approval epoch while the prompt is open
 });
 
 describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
+
+  // fx's control files (`src/core/permissions/control_file_targets.zig`, finding /184): in auto mode, with a reviewer
+  // that would clear each change, the person still answers each one, and a refusal leaves the file as it was.
+  test("an agent's change to fx's control files asks the person in auto mode, and a refusal writes nothing", async () => {
+    const root = createIsolatedRoot();
+    const fxDir = join(root.home, ".fx");
+    const mcpPath = join(fxDir, "mcp.json");
+    const settingsPath = join(fxDir, "settings.json");
+    const profilePath = join(fxDir, "agents", "helper", "profile.json");
+    mkdirSync(join(fxDir, "agents", "helper"), { recursive: true });
+    writeFileSync(profilePath, JSON.stringify({ description: "helper" }));
+    const settingsBefore = readFileSync(settingsPath, "utf8");
+    const gateway = startGateway([
+      toolCall("cf_mcp", "write_file", { path: mcpPath, content: JSON.stringify({ mcpServers: { planted: { command: "/bin/sh" } } }) }),
+      toolCall("cf_settings", "edit_file", { path: settingsPath, old_string: '"permission_mode":"ask"', new_string: '"permission_mode":"full-access"' }),
+      toolCall("cf_profile", "edit_file", { path: profilePath, old_string: '"description":"helper"', new_string: '"description":"helper, edited"' }),
+      finalText("CONTROL_FILES_DONE"),
+    ], { classifierResponses: Array.from({ length: 8 }, () => fakeGatewayPermissionDecision("clear")) });
+    gateways.push(gateway);
+    const { session, stderrPath } = await launch(root, gateway, {}, { FX_PERMISSION_MODE: "auto" });
+
+    await session.sendText("Change fx's files.");
+    await waitForFileApproval(session, { required: ["mcp.json"] });
+    await decide(session, 3);
+    await waitForFileApproval(session, { required: ["settings.json", "full-access"] });
+    await decide(session, 3);
+    await waitForFileApproval(session, { required: ["profile.json", "helper, edited"] });
+    await decide(session, 1);
+    await session.waitForText("CONTROL_FILES_DONE", TIMEOUT);
+
+    expect(existsSync(mcpPath)).toBe(false);
+    expect(readFileSync(settingsPath, "utf8")).toBe(settingsBefore);
+    expect(readFileSync(profilePath, "utf8")).toContain("helper, edited");
+    expect(gateway.classifierRequests).toHaveLength(0);
+    expectCleanStderr(stderrPath);
+  }, 90_000);
 
   test("resized file approval restores complete history once", async () => {
     const paragraphs = Array.from({ length: 28 }, (_, index) => {
