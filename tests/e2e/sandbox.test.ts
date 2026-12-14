@@ -3576,4 +3576,130 @@ describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
     const cfgCleared = JSON.parse(readFileSync(cfgPath, "utf8")) as { snapshot?: unknown };
     expect(cfgCleared.snapshot).toBeUndefined();
   }, TIMEOUT);
+
+  test("PR9 regressions (test-review-1 F1-F4): orphan cleanup on config failure, pending_remove retry, ../victim id refusal, missing --root text", () => {
+    const env = createProtocolEnv({ providerMode: "named", providerName: "demo" });
+    const cfgPath = join(env.fxHome, "sandbox", "config.json");
+    const snapsDir = join(env.providerState, "snapshots");
+
+    // F4: missing --root prints plain message without raw Zig error name `FileNotFound`.
+    const missingRoot = spawnFxSync(["sandbox", "snapshot", "save", "--root", join(env.root, "no-such-folder")], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(missingRoot.status).toBe(125);
+    expect(missingRoot.stderr).toContain("does not exist");
+    expect(missingRoot.stderr).not.toContain("FileNotFound");
+
+    // F1: symlinked config.json refuses write AND cleans up the newly created snapshot (0 orphans).
+    expect(
+      spawnFxSync(["sandbox", "run", "--no-copy", "--no-snapshot", "--", "echo s1 > /tmp/s1"], {
+        cwd: env.workspace,
+        env: env.buildProviderEnv(),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      }).status,
+    ).toBe(0);
+    const targetCfg = join(env.root, "symlink-target.json");
+    writeFileSync(targetCfg, readFileSync(cfgPath, "utf8"));
+    rmSync(cfgPath);
+    symlinkSync(targetCfg, cfgPath);
+    const symlinkSave = spawnFxSync(["sandbox", "snapshot", "save"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(symlinkSave.status).toBe(125);
+    const snapsAfterRefuse = existsSync(snapsDir) ? readdirSync(snapsDir) : [];
+    expect(snapsAfterRefuse.length).toBe(0);
+    // Restore regular config.json
+    rmSync(cfgPath);
+    writeFileSync(cfgPath, readFileSync(targetCfg, "utf8"));
+
+    // F2: failed old-base removal during replace records old id in `pending_remove` and cleans it on next save/remove.
+    expect(
+      spawnFxSync(["sandbox", "run", "--no-copy", "--no-snapshot", "--", "echo v1 > /tmp/v"], {
+        cwd: env.workspace,
+        env: env.buildProviderEnv(),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      }).status,
+    ).toBe(0);
+    expect(
+      spawnFxSync(["sandbox", "snapshot", "save"], {
+        cwd: env.workspace,
+        env: env.buildProviderEnv(),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      }).status,
+    ).toBe(0);
+    const snap1 = (JSON.parse(readFileSync(cfgPath, "utf8")) as { snapshot: { id: string } }).snapshot.id;
+
+    expect(
+      spawnFxSync(["sandbox", "run", "--no-copy", "--no-snapshot", "--", "echo v2 > /tmp/v"], {
+        cwd: env.workspace,
+        env: env.buildProviderEnv(),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      }).status,
+    ).toBe(0);
+    writeFileSync(env.providerFaults, JSON.stringify({ snapshot_remove_fail: true }));
+    const replaceWarn = spawnFxSync(["sandbox", "snapshot", "save"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(replaceWarn.status).toBe(0);
+    expect(replaceWarn.stderr).toContain("kept for retry");
+    const cfgPending = JSON.parse(readFileSync(cfgPath, "utf8")) as {
+      snapshot: { id: string; pending_remove?: string[] };
+    };
+    const snap2 = cfgPending.snapshot.id;
+    expect(snap2).not.toBe(snap1);
+    expect(cfgPending.snapshot.pending_remove).toContain(snap1);
+    expect(existsSync(join(snapsDir, snap1, "fs"))).toBe(true);
+
+    // Clear fault and run `snapshot remove`: BOTH snap2 and pending snap1 are removed remotely!
+    writeFileSync(env.providerFaults, JSON.stringify({}));
+    const rmBoth = spawnFxSync(["sandbox", "snapshot", "remove"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(rmBoth.status).toBe(0);
+    expect(existsSync(join(snapsDir, snap1))).toBe(false);
+    expect(existsSync(join(snapsDir, snap2))).toBe(false);
+
+    // F3: path-like snapshot id `../victim` in config.json is refused and NEVER deletes files outside snapshots/.
+    const victimFile = join(env.providerState, "victim");
+    writeFileSync(victimFile, "precious\n");
+    const hostId = readFileSync(join(env.fxHome, "sandbox", "host-id"), "utf8").trim();
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        provider: "demo",
+        copy: "all",
+        snapshot: {
+          id: "../victim",
+          host_id: hostId,
+          provider: "demo",
+          destination: "team_example_1/prj_example_1",
+        },
+      }),
+    );
+    const badIdRm = spawnFxSync(["sandbox", "snapshot", "remove"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(badIdRm.status).toBe(125);
+    expect(badIdRm.stderr).toContain("invalid sandbox config");
+    expect(existsSync(victimFile)).toBe(true);
+  }, TIMEOUT);
 });

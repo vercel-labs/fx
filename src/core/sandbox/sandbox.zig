@@ -7,7 +7,7 @@
 //!   shell tool runs through `fx sandbox run` (single code path, R1.4)
 //! - Process owner identity (`processOwnerId`) for `FX_SANDBOX_OWNER`
 const std = @import("std");
-const self_exe = @import("../shared/self_exe.zig");
+const io_mod = @import("../shared/io.zig");
 const archive_mod = @import("archive.zig");
 const git_ops_mod = @import("git_ops.zig");
 const list_parse_mod = @import("list_parse.zig");
@@ -40,11 +40,24 @@ pub const RemoteLaunchOptions = struct {
     env_names: []const []const u8 = &.{},
 };
 
+pub const RemoteLaunchError = error{
+    FxNotFound,
+    OutOfMemory,
+};
+
 /// Builds the `/bin/sh -c` launch string that runs `command` through
-/// `fx sandbox run`. Uses `self_exe.programPath()` when available, falling back
-/// to `fx` on `PATH` (for libfx Node addon hosts).
-pub fn buildRemoteLaunch(arena: Allocator, opts: RemoteLaunchOptions) Allocator.Error![]u8 {
-    const exe_path = resolveFxExecutable();
+/// `fx sandbox run`. Resolves `fx` to a verified absolute executable outside
+/// `opts.workspace_root` and fails closed with `error.FxNotFound` rather than
+/// falling back to a bare `"fx"` on host `PATH` (`vercel-labs/fx/191`, R4.4).
+pub fn buildRemoteLaunch(arena: Allocator, opts: RemoteLaunchOptions) RemoteLaunchError![]u8 {
+    const forbidden = try provider_resolve_mod.workspaceForbiddenRoots(arena, opts.workspace_root);
+    const exe_path = try provider_resolve_mod.resolveTrustedFxExecutable(
+        arena,
+        null,
+        io_mod.getenv("FX_BIN"),
+        io_mod.getenv("PATH"),
+        forbidden,
+    );
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
     run_mod.writePosixSingleQuoted(w, exe_path) catch return error.OutOfMemory;
@@ -60,17 +73,6 @@ pub fn buildRemoteLaunch(arena: Allocator, opts: RemoteLaunchOptions) Allocator.
     w.writeAll(" -- ") catch return error.OutOfMemory;
     run_mod.writePosixSingleQuoted(w, opts.command) catch return error.OutOfMemory;
     return out.toOwnedSlice();
-}
-
-fn resolveFxExecutable() []const u8 {
-    if (self_exe.programPath()) |path| {
-        // Under libfx Node addon, executablePath resolves to `node`; fall back to `fx` on PATH.
-        const base = std.Io.Dir.path.basename(path);
-        if (!std.mem.eql(u8, base, "node") and !std.mem.eql(u8, base, "bun")) {
-            return path;
-        }
-    }
-    return "fx";
 }
 
 const usage_text =

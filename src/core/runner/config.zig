@@ -54,6 +54,9 @@ pub const BaseSnapshot = struct {
     project_id: ?[]const u8 = null,
     created_ms: ?i64 = null,
     size_bytes: ?u64 = null,
+    /// Previous own snapshot IDs whose `snapshot/remove` failed during a replace,
+    /// retried on the next `snapshot save` or `snapshot remove`.
+    pending_remove: []const []const u8 = &.{},
 
     pub fn belongsTo(
         self: BaseSnapshot,
@@ -114,8 +117,24 @@ const max_path_entries = 50;
 const max_path_bytes = 1024;
 const max_provider_name_len = 63;
 const max_snapshot_field_len = 256;
+pub const max_snapshot_id_len = 128;
+pub const max_pending_remove = 8;
 const known_keys = [_][]const u8{ "grace_ms", "rules", "workspaces", "env", "include", "bring_back", "vcpus", "copy", "provider", "snapshot" };
-const known_snapshot_keys = [_][]const u8{ "id", "host_id", "provider", "destination", "org_id", "project_id", "created_ms", "size_bytes" };
+const known_snapshot_keys = [_][]const u8{ "id", "host_id", "provider", "destination", "org_id", "project_id", "created_ms", "size_bytes", "pending_remove" };
+
+/// Pure validator for provider snapshot IDs. Allows safe identifier tokens
+/// (`[A-Za-z0-9][A-Za-z0-9._:-]{0,127}` with no `..`) so path-like values
+/// such as `../victim` are rejected before reaching any provider RPC.
+pub fn isSafeSnapshotId(s: []const u8) bool {
+    if (s.len == 0 or s.len > max_snapshot_id_len) return false;
+    if (!std.ascii.isAlphanumeric(s[0])) return false;
+    if (std.mem.find(u8, s, "..") != null) return false;
+    for (s) |c| {
+        const ok = std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.' or c == ':';
+        if (!ok) return false;
+    }
+    return true;
+}
 /// Names that `env` refuses, so a config never passes a Vercel token to a run.
 const vercel_token_names = [_][]const u8{ "VERCEL_TOKEN", "VERCEL_AUTH_TOKEN", "VERCEL_OIDC_TOKEN" };
 
@@ -363,7 +382,10 @@ fn parseSnapshot(
             return failDotKey(arena, diagnostic, "snapshot", key, ": unknown key");
         }
     }
-    const id = (try parseSnapshotString(arena, diagnostic, fields, "id", max_snapshot_field_len, true, true)).?;
+    const id = (try parseSnapshotString(arena, diagnostic, fields, "id", max_snapshot_id_len, true, true)).?;
+    if (!isSafeSnapshotId(id)) {
+        return fail(diagnostic, "snapshot.id: must be a safe identifier without path separators or ..");
+    }
     const host_id = (try parseSnapshotString(arena, diagnostic, fields, "host_id", 64, true, true)).?;
     const provider_name = (try parseSnapshotString(arena, diagnostic, fields, "provider", max_path_bytes, true, false)).?;
     const destination = (try parseSnapshotString(arena, diagnostic, fields, "destination", max_snapshot_field_len, false, false)) orelse "";
@@ -382,6 +404,29 @@ fn parseSnapshot(
         else => return fail(diagnostic, "snapshot.size_bytes: must be an integer"),
     } else null;
 
+    var pending_remove: []const []const u8 = &.{};
+    if (fields.get("pending_remove")) |pv| switch (pv) {
+        .null => {},
+        .array => |arr| {
+            if (arr.items.len > max_pending_remove) {
+                return fail(diagnostic, "snapshot.pending_remove: too many entries");
+            }
+            const out = try arena.alloc([]const u8, arr.items.len);
+            for (arr.items, 0..) |item, idx| {
+                const raw = switch (item) {
+                    .string => |s| s,
+                    else => return fail(diagnostic, "snapshot.pending_remove: entries must be strings"),
+                };
+                if (!isSafeSnapshotId(raw)) {
+                    return fail(diagnostic, "snapshot.pending_remove: entry must be a safe snapshot identifier");
+                }
+                out[idx] = try arena.dupe(u8, raw);
+            }
+            pending_remove = out;
+        },
+        else => return fail(diagnostic, "snapshot.pending_remove: must be an array of snapshot IDs"),
+    };
+
     return .{
         .id = id,
         .host_id = host_id,
@@ -391,6 +436,7 @@ fn parseSnapshot(
         .project_id = project_id,
         .created_ms = created_ms,
         .size_bytes = size_bytes,
+        .pending_remove = pending_remove,
     };
 }
 
@@ -1044,4 +1090,7 @@ test "snapshot object parses and belongsTo checks host_id, provider, destination
     try expectRejected("{\"snapshot\":{\"id\":\"snap 1\",\"host_id\":\"h1\",\"provider\":\"vercel\"}}", home_folder, "snapshot.id: must not contain whitespace");
     try expectRejected("{\"snapshot\":{\"id\":\"snap_1\",\"host_id\":\"h1\",\"provider\":\"vercel\",\"size_bytes\":-1}}", home_folder, "snapshot.size_bytes: must be non-negative");
     try expectRejected("{\"snapshot\":{\"id\":\"snap_1\",\"host_id\":\"h1\",\"provider\":\"vercel\",\"extra\":1}}", home_folder, "snapshot.extra: unknown key");
+    try expectRejected("{\"snapshot\":{\"id\":\"../victim\",\"host_id\":\"h1\",\"provider\":\"vercel\"}}", home_folder, "snapshot.id: must be a safe identifier without path separators or ..");
+    try expectRejected("{\"snapshot\":{\"id\":\"snap/sub\",\"host_id\":\"h1\",\"provider\":\"vercel\"}}", home_folder, "snapshot.id: must be a safe identifier without path separators or ..");
+    try expectRejected("{\"snapshot\":{\"id\":\"snap_1\",\"host_id\":\"h1\",\"provider\":\"vercel\",\"pending_remove\":[\"../victim\"]}}", home_folder, "snapshot.pending_remove: entry must be a safe snapshot identifier");
 }

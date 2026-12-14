@@ -214,6 +214,14 @@ fn configWithSnapshot(
                 try sobj.put(arena, "size_bytes", .{ .integer = @intCast(sz) });
             }
         }
+        if (snap.pending_remove.len > 0) {
+            var pend: std.json.Array = .init(arena);
+            try pend.ensureTotalCapacity(snap.pending_remove.len);
+            for (snap.pending_remove) |pid| {
+                try pend.append(.{ .string = pid });
+            }
+            try sobj.put(arena, "pending_remove", .{ .array = pend });
+        }
         try root.object.put(arena, "snapshot", .{ .object = sobj });
     } else {
         _ = root.object.orderedRemove("snapshot");

@@ -3215,7 +3215,7 @@ pub fn shellRunRefusalTexts(
     return switch (try active.ensureCopyConsent(arena, workspace_root, consent_ctx)) {
         .refused => |texts| texts,
         .allowed => blk: {
-            if (try sandbox_mod.checkReadyForAdmission(arena, active.fxHome())) |msg| {
+            if (try sandbox_mod.checkReadyForAdmission(arena, active.fxHome(), workspace_root)) |msg| {
                 break :blk .{ .model = try arena.dupe(u8, msg) };
             }
             break :blk null;
@@ -3368,6 +3368,7 @@ fn explicitTtyShell(
 fn commandStateIdentity(
     arena: Allocator,
     sandbox_pol: ?*const sandbox_policy.Policy,
+    workspace_root: []const u8,
     command: command_admission.CommandContext,
 ) ![]const u8 {
     const identity = switch (command.execution_mode) {
@@ -3382,23 +3383,30 @@ fn commandStateIdentity(
     return command_environment.placementPermissionCommandIdentity(
         arena,
         command.placement,
-        try placementDestination(arena, sandbox_pol, command),
+        try placementDestination(arena, sandbox_pol, workspace_root, command),
         identity,
     );
 }
 
 /// The team and project (`<orgId>/<projectId>`) a placed command's grant names,
-/// read from `~/.fx/sandbox/vercel/.vercel/project.json`. Changing the linked
+/// read from the active provider's `auth/status`. Changing the linked
 /// team or project changes this destination and resets remote "always" grants.
 fn placementDestination(
     arena: Allocator,
     sandbox_pol: ?*const sandbox_policy.Policy,
+    workspace_root: []const u8,
     command: command_admission.CommandContext,
 ) Allocator.Error!command_environment.Destination {
     if (comptime host_target.is_wasm) return .{ .project = "" };
     if (command.placement == .local) return .{ .project = "" };
     const active = sandbox_pol orelse return .{ .project = "" };
-    const dest = try sandbox_mod.readDestinationForAdmission(arena, active.fxHome());
+    const forbidden_root: ?[]const u8 = if (workspace_root.len > 0)
+        workspace_root
+    else if (command.resolved_cwd.len > 0)
+        command.resolved_cwd
+    else
+        null;
+    const dest = try sandbox_mod.readDestinationForAdmission(arena, active.fxHome(), forbidden_root);
     return .{ .project = dest };
 }
 
@@ -3412,7 +3420,7 @@ pub fn permissionStateKeyForCall(
     }
     if (builtin_tools_built and try isRunCommandCall(input, arena, call)) {
         const command = try runCommandContext(input, arena, call);
-        const command_identity = try commandStateIdentity(arena, input.sandbox_policy, command);
+        const command_identity = try commandStateIdentity(arena, input.sandbox_policy, input.workspace_root, command);
         return session_permission_state.commandKeyV2(
             arena,
             command_identity,
@@ -3443,6 +3451,7 @@ pub fn permissionStateKeyForCall(
 fn commandPermissionIdentityForContext(
     arena: Allocator,
     sandbox_pol: ?*const sandbox_policy.Policy,
+    workspace_root: []const u8,
     command: command_admission.CommandContext,
 ) ![]const u8 {
     const identity = switch (command.execution_mode) {
@@ -3463,7 +3472,7 @@ fn commandPermissionIdentityForContext(
     return command_environment.placementPermissionCommandIdentity(
         arena,
         command.placement,
-        try placementDestination(arena, sandbox_pol, command),
+        try placementDestination(arena, sandbox_pol, workspace_root, command),
         identity,
     );
 }
@@ -3888,6 +3897,7 @@ fn commandPermissionTarget(
     const identity = try commandPermissionIdentityForContext(
         arena,
         input.sandbox_policy,
+        input.workspace_root,
         context,
     );
     return arena.print(

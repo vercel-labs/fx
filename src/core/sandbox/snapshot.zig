@@ -20,7 +20,6 @@ const copy_writer = @import("../runner/copy_writer.zig");
 const sandbox_policy = @import("../runner/policy.zig");
 const git_ops = @import("git_ops.zig");
 const wire = @import("protocol_wire.zig");
-const provider = @import("provider.zig");
 const client_mod = @import("provider_client.zig");
 const state = @import("state.zig");
 const sync = @import("sync.zig");
@@ -129,7 +128,11 @@ pub fn executeSave(
 
     const raw_root = root_opt orelse ".";
     const real_cwd = io_mod.realpathAlloc(arena, raw_root) catch |err| {
-        sync.writeErrFmt(arena, cb, "fx: could not resolve folder {f}: {s}\n", .{ text_utils.terminalSafe(raw_root), @errorName(err) });
+        if (err == error.FileNotFound) {
+            sync.writeErrFmt(arena, cb, "fx: folder '{f}' does not exist.\n", .{text_utils.terminalSafe(raw_root)});
+        } else {
+            sync.writeErrFmt(arena, cb, "fx: could not resolve folder '{f}': {s}\n", .{ text_utils.terminalSafe(raw_root), @errorName(err) });
+        }
         return 125;
     };
     const git_top = try git_ops.resolveGitToplevel(arena, real_cwd);
@@ -213,7 +216,9 @@ pub fn executeSave(
     state_dir.dir.deleteFile(io_mod.getIo(), "sent.json") catch {};
 
     // 3. Atomically record the new snapshot in `~/.fx/sandbox/config.json` under `config.lock`.
-    const new_base: runner_config.BaseSnapshot = .{
+    //    If saving config fails (e.g. lock busy or symlink refused), remove the newly created
+    //    snapshot so it is never left orphaned on the provider.
+    var new_base: runner_config.BaseSnapshot = .{
         .id = created.snapshot,
         .host_id = &host_id,
         .provider = provider_spec,
@@ -228,31 +233,69 @@ pub fn executeSave(
     const previous: ?runner_config.BaseSnapshot = switch (swap) {
         .ok => |prev| prev,
         .refused => |msg| {
+            // Best-effort cleanup of the newly created snapshot on config refusal so no orphan remains.
+            _ = session.snapshotRemove(arena, created.snapshot) catch {};
             sync.writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(msg)});
             return 125;
         },
         .lock_busy => {
+            // Best-effort cleanup of the newly created snapshot on config lock timeout so no orphan remains.
+            _ = session.snapshotRemove(arena, created.snapshot) catch {};
             sync.writeErr(cb, "fx: sandbox config is busy; try saving the base snapshot again.\n");
             return 125;
         },
-        .cancelled => return 143,
+        .cancelled => {
+            // Best-effort cleanup of the newly created snapshot on cancellation so no orphan remains.
+            _ = session.snapshotRemove(arena, created.snapshot) catch {};
+            return 143;
+        },
         .io_failed => |msg| {
+            // Best-effort cleanup of the newly created snapshot on I/O failure so no orphan remains.
+            _ = session.snapshotRemove(arena, created.snapshot) catch {};
             sync.writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(msg)});
             return 125;
         },
     };
 
-    // 4. Remove the previous base snapshot ONLY when it belongs to this host,
-    //    provider, and destination/org/project (`SandboxBase.tla` ReplacedOwnBaseRemoved).
+    // 4. Remove the previous base snapshot (and any prior pending removals) ONLY
+    //    when owned by this host, provider, and destination/org/project
+    //    (`SandboxBase.tla` ReplacedOwnBaseRemoved). Any ID whose removal fails
+    //    is kept in `pending_remove` so the next `snapshot save` or `remove` cleans it up.
+    var to_remove: std.ArrayList([]const u8) = .empty;
     if (shouldRemoveOldSnapshot(previous, created.snapshot, &host_id, provider_spec, auth)) |old_id| {
+        try to_remove.append(arena, old_id);
+    }
+    if (previous) |prev| {
+        if (prev.belongsTo(&host_id, provider_spec, auth.destination, auth.org_id, auth.project_id)) {
+            for (prev.pending_remove) |pid| {
+                if (std.mem.eql(u8, pid, created.snapshot)) continue;
+                var dup = false;
+                for (to_remove.items) |existing| {
+                    if (std.mem.eql(u8, existing, pid)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup and to_remove.items.len < runner_config.max_pending_remove) {
+                    try to_remove.append(arena, pid);
+                }
+            }
+        }
+    }
+
+    var still_pending: std.ArrayList([]const u8) = .empty;
+    for (to_remove.items) |old_id| {
         switch (try session.snapshotRemove(arena, old_id)) {
             .ok => {},
             .err => |ce| {
+                if (still_pending.items.len < runner_config.max_pending_remove) {
+                    try still_pending.append(arena, old_id);
+                }
                 const msg = try ce.formatForUser(arena, session.name());
                 sync.writeErrFmt(
                     arena,
                     cb,
-                    "fx: warning: saved new base {f}, but could not remove old base {f}: {f}\n",
+                    "fx: warning: saved new base {f}, but could not remove old base {f} (kept for retry): {f}\n",
                     .{
                         text_utils.terminalSafe(created.snapshot),
                         text_utils.terminalSafe(old_id),
@@ -261,6 +304,10 @@ pub fn executeSave(
                 );
             },
         }
+    }
+    if (still_pending.items.len > 0) {
+        new_base.pending_remove = still_pending.items;
+        _ = copy_writer.setSnapshot(arena, .{ .fx_home = fx_home, .home = home }, new_base, &cancel);
     }
 
     const line = if (created.size_bytes) |sz| blk: {
@@ -352,6 +399,19 @@ pub fn executeRemove(
                         });
                         return if (ce.isProtocolOrCrash()) 255 else 125;
                     },
+                }
+                for (saved.pending_remove) |pid| {
+                    switch (try session.snapshotRemove(arena, pid)) {
+                        .ok => {},
+                        .err => |ce| {
+                            const msg = try ce.formatForUser(arena, session.name());
+                            sync.writeErrFmt(arena, cb, "fx: could not remove pending old base snapshot {f}: {f}\n", .{
+                                text_utils.terminalSafe(pid),
+                                text_utils.terminalSafe(msg),
+                            });
+                            return if (ce.isProtocolOrCrash()) 255 else 125;
+                        },
+                    }
                 }
             }
         }

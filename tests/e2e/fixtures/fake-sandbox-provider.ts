@@ -602,6 +602,10 @@ function runServer(): void {
           return;
         }
         const snapId = String(params.snapshot ?? "");
+        if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(snapId) || snapId.includes("..")) {
+          sendError(id, -32602, "invalid snapshot id");
+          return;
+        }
         if (snapId && existsSync(snapDir(snapId))) {
           rmSync(snapDir(snapId), { recursive: true, force: true });
         }
