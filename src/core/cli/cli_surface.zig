@@ -3948,6 +3948,10 @@ fn promptYesNoConsentRetryFromFd(deps: RunDeps, fd: std.posix.fd_t) !bool {
         if (isTerminalOrOutputGone(err) or err == error.BrokenPipe) return err;
         return false;
     };
+    if (decision.notice()) |line| {
+        writeStderr(deps, "\n") catch |err| if (isTerminalOrOutputGone(err) or err == error.BrokenPipe) return err;
+        writeStderr(deps, line) catch |err| if (isTerminalOrOutputGone(err) or err == error.BrokenPipe) return err;
+    }
     const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
     return decision.readYes(file, &.{ "y", "yes" });
 }

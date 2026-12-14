@@ -27,6 +27,9 @@ const has_terminal = switch (builtin.target.os.tag) {
 /// that never stops cannot hold the prompt.
 const drop_max_bytes = 64 * 1024;
 
+/// The line a `OneShot` prompt writes when input came before it.
+const one_shot_tainted_notice = "Input came before the question showed, so this counts as no.\n";
+
 /// The line a decision prompt writes when its drop was tainted.
 pub const tainted_notice = "Input from a paste was still arriving, so this counts as no.\n";
 
@@ -170,7 +173,9 @@ pub fn pasteModeTerminal() ?std.posix.fd_t {
 /// nothing, so a scripted answer still answers.
 pub const OneShot = struct {
     marks: paste_marks.Tracker = .{},
-    /// Whether the drop before the prompt found a paste.
+    /// Whether any byte waited before the prompt. Paste mode was off then,
+    /// so a paste came with no markers, and any byte may be its start: the
+    /// decision counts as no (vercel-labs/fx/201).
     tainted: bool = false,
     /// Whether this prompt turned paste mode on, and so turns it off.
     owns_paste_mode: bool = false,
@@ -181,12 +186,19 @@ pub const OneShot = struct {
         const fd = std.posix.STDIN_FILENO;
         if (!(std.Io.File.stdin().isTty(io_mod.getIo()) catch false)) return;
         self.on_terminal = true;
-        self.tainted = dropWaiting(fd, &self.marks, null, "before a [y/N] prompt").tainted;
+        const drop = dropWaiting(fd, &self.marks, null, "before a [y/N] prompt");
+        self.tainted = drop.tainted or drop.text_bytes > 0;
         if (ask_presentation.pasteModeHeld()) return;
         const terminal = pasteModeTerminal() orelse return;
         close_signals.install();
         ask_presentation.beginPasteMode(terminal);
         self.owns_paste_mode = true;
+    }
+
+    /// The line to write after the prompt when the decision already counts
+    /// as no, or null.
+    pub fn notice(self: *const OneShot) ?[]const u8 {
+        return if (self.tainted) one_shot_tainted_notice else null;
     }
 
     /// Whether the person typed one of `yes_words`, any case, as the whole
@@ -195,7 +207,7 @@ pub const OneShot = struct {
     /// `error.TerminalHungUp`.
     pub fn readYes(self: *OneShot, file: std.Io.File, yes_words: []const []const u8) anyerror!bool {
         if (self.tainted) {
-            debug_trace.logf("decision", "[y/N] counts as no: input from a paste was still arriving", .{});
+            debug_trace.logf("decision", "[y/N] counts as no: input came before the prompt", .{});
             return false;
         }
         var read_buf: [256]u8 = undefined;

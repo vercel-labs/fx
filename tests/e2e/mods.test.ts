@@ -657,14 +657,21 @@ describe("fx mod add on a live terminal", () => {
     return session.waitForOutput((output) => output.includes("\x1b[?2004h") && session.stderr().includes("Install glm? [y/N]"), 30_000);
   }
 
-  test("a y typed before the install question shows installs nothing", async () => {
+  // Input that waits before the question is no answer: a typed y, or the
+  // start of a paste that began before paste mode was on and so has no
+  // markers, whose late y would otherwise count (vercel-labs/fx#6281
+  // review F1, vercel-labs/fx/201).
+  test.each([
+    ["a y typed before it shows", "y\r"],
+    ["an unmarked paste's start before it shows, then a y after", "nope"],
+  ])("%s installs nothing, and the question says why", async (_what, before) => {
     const f = fixture(() => completion("glm-model", "unused"));
     try {
       const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
       const dir = join(f.home, "live");
       mkdirSync(dir, { recursive: true });
-      // fx starts only once the test made the go file, so the y is in the
-      // terminal's input before fx runs.
+      // fx starts only once the test made the go file, so the bytes are in
+      // the terminal's input before fx runs.
       const go = join(dir, "go");
       const session = await PtySession.launch({
         bin: "/bin/sh",
@@ -674,17 +681,17 @@ describe("fx mod add on a live terminal", () => {
         dir,
       });
       try {
-        // The y waits in the terminal's input before fx asks: the person has
-        // not seen the question (vercel-labs/fx#6281 review F1). The
-        // terminal's echo shows it holds the line.
-        session.write("y\r");
-        expect(await session.waitForOutput((output) => output.includes("y\r\n"), 10_000)).toBe(true);
+        session.write(before);
+        // The terminal's echo shows it holds the bytes.
+        expect(await session.waitForOutput((output) => output.includes(before.replace("\r", "\r\n")), 10_000)).toBe(true);
         writeFileSync(go, "");
         expect(await waitForInstallQuestion(session)).toBe(true);
-        session.write("n\r");
+        // The paste's late y, or the person's, after the question shows.
+        if (before === "nope") session.write("y\r");
         const exit = await session.waitForExit(45_000);
         expect(exit?.code).toBe(1);
         expect(isModLink(f, "glm")).toBe(false);
+        expect(session.stderr()).toContain("Input came before the question showed, so this counts as no.");
       } finally {
         await session.dispose();
       }

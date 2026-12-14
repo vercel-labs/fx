@@ -133,6 +133,7 @@ fn defaultConfirm(_: ?*anyopaque, err_writer: *Writer, verb: PromptVerb, mod_nam
     decision.begin();
     defer decision.end();
     try err_writer.print("\n{s}{f}? [y/N] ", .{ label, text_utils.terminalSafe(mod_name) });
+    if (decision.notice()) |line| try err_writer.print("\n{s}", .{line});
     try err_writer.flush();
 
     return readConfirmAnswer(&decision, std.Io.File.stdin());
