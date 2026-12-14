@@ -663,6 +663,22 @@ jobs:
             (self.root / ".git" / "info" / "exclude").write_text("check.sh\n", encoding="utf-8")
             self.assertEqual({"subagent": expected}, self.guard_in())
 
+    def test_the_tests_own_commits_ignore_personal_excludes(self) -> None:
+        personal = self.root.parent / f"{self.root.name}-home"
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(personal)], check=True))
+        for folder in (personal / "xdg" / "git", personal / ".config" / "git"):
+            folder.mkdir(parents=True)
+            (folder / "ignore").write_text("*.sh\n", encoding="utf-8")
+        for name, variables in (
+            ("XDG_CONFIG_HOME", {"XDG_CONFIG_HOME": str(personal / "xdg")}),
+            ("HOME", {"HOME": str(personal), "XDG_CONFIG_HOME": ""}),
+        ):
+            with self.subTest(name), mock.patch.dict(os.environ, variables):
+                path = f"tests/tla/{name.lower()}/check.sh"
+                self.write(path, "true\n")
+                self.commit(path)
+                self.assertIn(path, self.git("ls-files").splitlines())
+
     def test_a_walk_yields_plain_repository_paths(self) -> None:
         self.write("tests/tla/m/check.sh", "true\n")
         self.write("tests/tla/m/driver.ts", "export {};\n")

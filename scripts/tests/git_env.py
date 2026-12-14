@@ -59,11 +59,17 @@ def clean_git_environment(environ: Mapping[str, str] = os.environ, **variables: 
     return {**clean, "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, **variables}
 
 
+# Git reads these personal files from HOME or XDG_CONFIG_HOME even with no
+# global config: ~/.config/git/ignore hides files from `git add` and
+# `ls-files`, and ~/.config/git/attributes can attach filters to them.
+NO_PERSONAL_FILES = ("-c", f"core.excludesFile={os.devnull}", "-c", f"core.attributesFile={os.devnull}")
+
+
 def run_git(root: pathlib.Path, *args: str, **variables: str) -> str:
     """Run git on the repository at `root` in `clean_git_environment`, with
-    `variables` on top, and return its standard output. Raises
-    CalledProcessError when git fails."""
+    `variables` on top and no personal excludes or attributes file, and
+    return its standard output. Raises CalledProcessError when git fails."""
     return subprocess.run(
-        ["git", "-C", str(root), *args],
+        ["git", "-C", str(root), *NO_PERSONAL_FILES, *args],
         env=clean_git_environment(**variables), check=True, capture_output=True, text=True,
     ).stdout
