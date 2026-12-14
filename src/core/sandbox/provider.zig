@@ -162,6 +162,12 @@ pub const Session = struct {
         defer f.close(zio);
         try f.writeStreamingAll(zio, out.written());
 
+        const settings_sub = try arena.print("{s}/settings.json", .{sub_name});
+        {
+            var sf = try state_dir.dir.createFile(zio, settings_sub, .{ .truncate = true, .permissions = .fromMode(0o600) });
+            defer sf.close(zio);
+            try sf.writeStreamingAll(zio, "{\"experimental\":{\"sandbox_execution\":true}}\n");
+        }
         const abs_fx_home = try io_mod.dirRealpathAlloc(arena, state_dir.dir, sub_name);
         return .{
             .snap = .{ .state_dir = state_dir, .sub_name = sub_name },
