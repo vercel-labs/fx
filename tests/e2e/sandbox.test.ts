@@ -197,7 +197,7 @@ describe("fx sandbox run (PR 3)", () => {
     expect(readCalls(env)).toEqual([]);
   });
 
-  test("A2: unlinked ~/.fx/sandbox/vercel stops before any CLI call and gives link command", () => {
+  test("A2: unlinked ~/.fx/sandbox/vercel stops before any CLI call and gives fx sandbox setup command", () => {
     const env = createSandboxEnv({ linked: false });
     const res = spawnFxSync(["sandbox", "run", "--", "echo hi"], {
       cwd: env.workspace,
@@ -206,8 +206,8 @@ describe("fx sandbox run (PR 3)", () => {
       timeout: TIMEOUT,
     });
     expect(res.status).toBe(125);
-    expect(res.stderr).toContain("vercel link");
-    expect(res.stderr).toContain(".env.local");
+    expect(res.stderr).toContain("fx sandbox setup");
+    expect(res.stderr).not.toContain("vercel link");
     expect(readCalls(env)).toEqual([]);
   });
 
@@ -637,11 +637,8 @@ describe("fx sandbox run (PR 3)", () => {
     });
     expect(res.code).toBe(0);
     const secondReq = JSON.stringify(gw.requests[1]!.body);
-    expect(secondReq).toContain("vercel teams ls");
-    expect(secondReq).toContain("vercel projects ls");
-    expect(secondReq).toContain("fx-sandbox");
-    expect(secondReq).toContain("vercel link");
-    expect(secondReq).toContain(".env.local");
+    expect(secondReq).toContain("fx sandbox setup");
+    expect(secondReq).not.toContain("vercel link");
     expect(readCalls(env)).toEqual([]);
   }, TIMEOUT);
 
@@ -3151,6 +3148,7 @@ describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
     });
     expect(noSetupRes.status).toBe(125);
     expect(noSetupRes.stderr).toContain("Configure nosetup team and project first.");
+  }, TIMEOUT);
 
   test("PR8: fx sandbox provider test vercel passes full conformance suite through fx sandbox provider serve vercel", () => {
     const env = createSandboxEnv();
@@ -3427,5 +3425,82 @@ describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
     });
     expect(wtRes.status).toBe(0);
     expect(wtRes.stdout).toContain("TOP-SECRET-HISTORY-TOKEN");
+  }, TIMEOUT);
+
+  test("PR8: fx sandbox setup creates missing fx-sandbox project on vercel with no TTY, deletes .env.local, and enables run", () => {
+    const env = createSandboxEnv({ linked: false });
+    writeFileSync(env.faultFile, JSON.stringify({ require_existing_project: true }));
+
+    // 1. Step 1 (no TTY): lists Vercel team (`example-team`, single option).
+    const s1 = spawnFxSync(["sandbox", "setup"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(s1.status).toBe(0);
+    expect(s1.stdout).toContain("example-team");
+    expect(s1.stdout).toMatch(/only option/i);
+    expect(s1.stdout).toContain("Next: fx sandbox setup --choice team=example-team");
+
+    // 2. Step 2 (no TTY): lists projects under `example-team` + offers `fx-sandbox` with canCreate=true.
+    const s2 = spawnFxSync(["sandbox", "setup", "--choice", "team=example-team", "--json"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(s2.status).toBe(0);
+    const s2j = JSON.parse(s2.stdout) as {
+      done: boolean;
+      step: string;
+      options: Array<{ id: string; can_create: boolean }>;
+    };
+    expect(s2j.done).toBe(false);
+    expect(s2j.step).toBe("project");
+    expect(s2j.options.some((o) => o.id === "web-app")).toBe(true);
+    const fxOpt = s2j.options.find((o) => o.id === "fx-sandbox");
+    expect(fxOpt?.can_create).toBe(true);
+
+    // 3. Apply (no TTY): creates missing `fx-sandbox` project, links `~/.fx/sandbox/vercel`, and deletes `.env.local`.
+    const apply = spawnFxSync(
+      ["sandbox", "setup", "--choice", "team=example-team", "--choice", "project=fx-sandbox", "--json"],
+      {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        stdio: ["ignore", "pipe", "pipe"],
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      },
+    );
+    expect(apply.status).toBe(0);
+    const aj = JSON.parse(apply.stdout) as {
+      applied: boolean;
+      ready: boolean;
+      destination: string;
+      summary: string;
+    };
+    expect(aj.applied).toBe(true);
+    expect(aj.ready).toBe(true);
+    expect(aj.destination).toContain("prj_fx-sandbox");
+    expect(aj.summary).toContain("example-team/fx-sandbox");
+    expect(existsSync(join(env.fxHome, "sandbox", "vercel", ".vercel", "project.json"))).toBe(true);
+    expect(existsSync(join(env.fxHome, "sandbox", "vercel", ".env.local"))).toBe(false);
+    // Verify `vercel project create` ran when `fx-sandbox` was missing.
+    const calls = readCalls(env);
+    expect(calls.some((c) => c.subcommand === "project:create")).toBe(true);
+
+    // 4. Subsequent remote run succeeds immediately.
+    const okRun = spawnFxSync(["sandbox", "run", "--", "echo vercel-setup-ok"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(okRun.status).toBe(0);
+    expect(okRun.stdout).toContain("vercel-setup-ok");
   }, TIMEOUT);
 });
