@@ -482,6 +482,13 @@ pub fn modelMenuProjection(cache: *const model_cache_runtime.Runtime, query: []c
 
 pub const max_static_status_activity_rows: u16 = 3;
 
+/// The work that runs for the person while the screen shows other things:
+/// hidden subagents that work and the monitors of the agent on screen.
+pub const BackgroundWork = struct {
+    working_subagents: usize = 0,
+    monitors: usize = 0,
+};
+
 pub const RenderContext = struct {
     slash_registry: command_specs.SlashRegistry = .{},
     stream: StreamState,
@@ -535,9 +542,12 @@ pub const RenderContext = struct {
     file_completions_loading: bool = false,
     file_completions_failed: bool = false,
     inline_completion_suffix: []const u8 = "",
-    /// A request waits for the sign-in fx opened for it, so the auth picker
-    /// shows while the turn is active.
+    /// A request waits for the sign-in fx opened for it, or for the person's
+    /// answer, so the auth picker shows while the turn is active.
     auth_picker_during_turn: bool = false,
+    /// A request waits for the person's answer, which a provider switch
+    /// ends, so the provider picker shows while the turn is active.
+    provider_picker_during_turn: bool = false,
     auth_picker: auth_runtime.PickerView = .{
         .active = false,
         .available_sources = .empty,
@@ -579,9 +589,9 @@ pub const RenderContext = struct {
     status_note_warns: bool = false,
     /// A setting change that waits for its hooks, such as "Checking hooks for the permission mode… Esc twice stops it".
     gate_status: []const u8 = "",
-    /// Hidden subagents working, such as "1 subagent working", shown on the
-    /// right after the status above it; it gives way first when the row is short.
-    working_note: []const u8 = "",
+    /// What runs out of sight, such as "1 subagent working · 2 monitors",
+    /// shown on the right after the status above it (`input_presentation.composeHintRow`).
+    background: BackgroundWork = .{},
     /// The activity row while the agent on screen is idle and its own
     /// subagents still work, such as "• waiting on 3 subagents · ↓ to view".
     subagent_wait: []const u8 = "",

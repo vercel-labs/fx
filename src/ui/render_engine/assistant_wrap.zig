@@ -6,6 +6,7 @@ const shared_theme = @import("../../core/shared/theme.zig");
 const ansi = @import("../../core/agent/presentation/ansi.zig");
 const assistant_pacer = @import("../assistant/pacer.zig");
 const link_rows = @import("../../core/shared/link_rows.zig");
+const theme_retint = @import("../../core/shared/theme_retint.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -69,17 +70,45 @@ const WordBreaks = struct {
         sgr: assistant_pacer.SgrState,
         hyperlink: ?[]const u8,
     ) void {
-        const last = if (self.last) |*last| last else return;
-        if (self.drawn_after_last) return;
-        if (!onlyEscapes(out[last.end..marks_start])) {
+        if (self.take(out, marks_start, source_end, sgr, hyperlink)) self.last.?.has_marks = true;
+    }
+
+    /// Extends `last` over the spaces that a tab drew in `out` from
+    /// `tab_start` on, when only escapes lie between: a tab draws no cell of
+    /// the line's own, so a wrap there drops it with the run's spaces, and
+    /// the marks after it too (FXC-4181).
+    fn takeTab(
+        self: *WordBreaks,
+        out: []const u8,
+        tab_start: usize,
+        source_end: usize,
+        sgr: assistant_pacer.SgrState,
+        hyperlink: ?[]const u8,
+    ) void {
+        _ = self.take(out, tab_start, source_end, sgr, hyperlink);
+    }
+
+    /// Extends `last` to the end of `out`, over what `out` holds from
+    /// `start` on, when only escapes lie between. Returns whether it did.
+    fn take(
+        self: *WordBreaks,
+        out: []const u8,
+        start: usize,
+        source_end: usize,
+        sgr: assistant_pacer.SgrState,
+        hyperlink: ?[]const u8,
+    ) bool {
+        const last = if (self.last) |*last| last else return false;
+        if (self.drawn_after_last) return false;
+        if (!onlyEscapes(out[last.end..start])) {
             self.drawn_after_last = true;
-            return;
+            return false;
         }
-        last.has_marks = true;
         last.end = out.len;
         last.source_end = source_end;
         last.next_sgr = sgr;
         last.next_hyperlink = hyperlink;
+        return true;
     }
 };
 
@@ -151,6 +180,10 @@ const AssistantContinuation = union(enum) {
     blockquote: struct {
         indent: usize,
         depth: usize,
+        /// The columns of a list marker after the rails, for a list item in
+        /// a quote: its rows after the first draw the rails and then this
+        /// many spaces, so its text lines up under the item's (FXC-4136).
+        list: usize = 0,
     },
 };
 
@@ -186,11 +219,23 @@ const RowStarts = struct {
 threadlocal var test_wrap_steps: usize = 0;
 /// How many steps `zeroWidthLineStartEnd`'s loop has taken in tests.
 threadlocal var test_line_start_steps: usize = 0;
+/// How many tab spans `RowTabs.add` has started in tests.
+threadlocal var test_tab_spans: usize = 0;
+/// How many digits `footnotePrefix` has read in tests.
+threadlocal var test_footnote_digit_steps: usize = 0;
 
 /// Tests turn this off to wrap a run of tabs past a row's end one tab at a
 /// time, as the wrap and the scan of a line's leading blanks did before they
-/// stepped over the run (FXC-4034, FXC-4178), so a test can compare the two.
+/// stepped over the run (FXC-4034, FXC-4178), and to step over a dropped run
+/// of blanks and a rest of a line's blanks one at a time (FXC-4277), so a
+/// test can compare the two.
 threadlocal var test_skip_tab_runs: bool = true;
+
+/// The widest row the wrap draws. The wrap keeps the column after a row's
+/// last cell in a u16, so a row of 65535 columns would put it past u16, as
+/// fx's grids also allow for (`src/core/terminal/contracts.zig`
+/// `max_grid_side`); a wider request draws rows 65534 wide (FXC-4289).
+const max_wrap_cols: u16 = std.math.maxInt(u16) - 1;
 
 /// With a `row_limit`, the wrap stops once it has started the row after the
 /// limit, so the output holds at least `row_limit` line breaks and its first
@@ -199,7 +244,7 @@ threadlocal var test_skip_tab_runs: bool = true;
 fn wrapAssistantTextWithBaseGutter(
     alloc: Allocator,
     text: []const u8,
-    cols: u16,
+    requested_cols: u16,
     base_gutter: u16,
     too_wide: TooWide,
     literal: Literal,
@@ -209,6 +254,7 @@ fn wrapAssistantTextWithBaseGutter(
     last_line: LastLine,
     row_limit: ?usize,
 ) ![]u8 {
+    const cols = @min(requested_cols, max_wrap_cols);
     const literal_command = literal != .prose;
     // Held words are cut from the output, which a source map does not follow.
     std.debug.assert(last_line == .closed or source_map == null);
@@ -264,8 +310,10 @@ fn wrapAssistantTextWithBaseGutter(
     var zero_width_run_bytes: usize = 0;
     // The escapes among the dropped blanks still go out.
     var drop_blank: BlankDrop = .{};
-    // Where the text of a line whose marker wraps starts (`ProseLineStart`).
+    // Where the text of a line whose marker wraps starts, and where the
+    // line's marker ends (`ProseLineStart`).
     var marker_text_start: ?usize = null;
+    var line_marker_end: usize = 0;
     // Whether only escapes came before `i` on its line. MarkdownProcessor
     // writes a footnote or definition marker only at a line's start, so the
     // same bytes after a tab, a space, a mark, or a control byte of the
@@ -274,10 +322,11 @@ fn wrapAssistantTextWithBaseGutter(
     var at_line_marker = true;
     var rest_scans: RestOfLineScans = .{};
     if (!literal_command) {
-        const line = proseLineStart(text, 0, col, cols, content_cols, too_wide);
+        const line = try proseLineStart(text, 0, col, cols, content_cols, too_wide, checkpoint);
         continuation = line.continuation;
         drop_blank = line.drop;
         marker_text_start = line.text_start;
+        line_marker_end = line.marker_end;
     }
     var i: usize = 0;
     while (i < text.len) {
@@ -363,27 +412,39 @@ fn wrapAssistantTextWithBaseGutter(
             at_line_marker = true;
             zero_width_run_bytes = 0;
             if (!literal_command) {
-                const line = proseLineStart(text, i, col, cols, content_cols, too_wide);
+                const line = try proseLineStart(text, i, col, cols, content_cols, too_wide, checkpoint);
                 continuation = line.continuation;
                 drop_blank = line.drop;
                 marker_text_start = line.text_start;
+                line_marker_end = line.marker_end;
             }
             continue;
         }
         if (ch == '\t') {
             if (drop_blank.holds(i)) {
-                i += 1;
+                i = try droppedBlanksEnd(text, i, drop_blank, source_map == null, rest_scans, checkpoint);
                 continue;
             }
             try startRowText(alloc, &out, base_gutter, sgr, literal, hyperlink, &row_has_content, &link_due);
+            const tab_start = out.items.len;
             // A tab past the last column draws no cell, so it opens no link.
             const next_col = display_width.nextTabStopColumn(col, cols);
-            if (next_col > col) try openDueLink(alloc, &out, &link_due, hyperlink);
-            try row_tabs.add(alloc, row_starts.count, out.items.len, next_col -| col, i, 1);
+            const draws_cell = next_col > col;
+            if (draws_cell) try openDueLink(alloc, &out, &link_due, hyperlink);
+            const unopened_link = if (link_due) hyperlink else null;
+            // Only a reflow at a break before the tab on its row moves it
+            // (`RowTabs.after`), so a tab with no break before it keeps no
+            // span (FXC-4327).
+            const notes_tab = word_breaks.last != null;
+            if (notes_tab) try row_tabs.add(alloc, row_starts.count, out.items.len, next_col -| col, i, 1, unopened_link);
             try out.appendNTimes(alloc, ' ', next_col -| col);
             col = @max(col, next_col);
             i += 1;
-            zero_width_run_bytes = 0;
+            if (!literal_command) word_breaks.takeTab(out.items, tab_start, i, sgr, if (link_due) null else hyperlink);
+            // A tab that draws no cell, at the row's last column, leaves a run
+            // of zero-width characters going, so the run's row bound holds
+            // across it (FXC-4327).
+            if (draws_cell) zero_width_run_bytes = 0;
             open_after_space = true;
             // At the row's last column each tab after this one writes
             // nothing, changes nothing, and starts no row, so the wrap steps
@@ -394,7 +455,7 @@ fn wrapAssistantTextWithBaseGutter(
             if (source_map == null and col >= cols and (!builtin.is_test or test_skip_tab_runs)) {
                 const run_end = std.mem.findNonePos(u8, text, i, "\t") orelse text.len;
                 try build_checkpoint.consume(checkpoint, run_end - i);
-                try row_tabs.add(alloc, row_starts.count, out.items.len, 0, i, run_end - i);
+                if (notes_tab) try row_tabs.add(alloc, row_starts.count, out.items.len, 0, i, run_end - i, unopened_link);
                 i = run_end;
             }
             continue;
@@ -407,7 +468,10 @@ fn wrapAssistantTextWithBaseGutter(
 
         const unit = display_width.displayUnitAt(text, i);
         if (drop_blank.holds(i) and (ch == ' ' or unit.cell_width == 0)) {
-            i += @max(unit.byte_len, 1);
+            i = if (ch == ' ')
+                try droppedBlanksEnd(text, i, drop_blank, source_map == null, rest_scans, checkpoint)
+            else
+                i + @max(unit.byte_len, 1);
             continue;
         }
         const w_usize = unit.cell_width;
@@ -430,8 +494,12 @@ fn wrapAssistantTextWithBaseGutter(
                     literal,
                 );
                 link_due = hyperlink != null;
+                // The row goes on with the line, so a space on it after the
+                // line's word is still a break: a word that does not fit
+                // after a run of tabs and marks wraps whole, as it does when
+                // the run stays on one row. The breaks before are the last
+                // row's (FXC-4327).
                 word_breaks = .{};
-                has_word_on_row = false;
                 row_has_content = true;
                 zero_width_run_bytes = 0;
                 try row_starts.add(alloc, i);
@@ -467,7 +535,7 @@ fn wrapAssistantTextWithBaseGutter(
             const orphan_wrap: ?OrphanWrap = if (word_breaks.last == null or in_open_line)
                 null
             else
-                try orphanWrapAtSpace(alloc, &out, word_breaks.last.?, row_tabs.after(row_starts.count, word_breaks.last.?.end), text, i + unit.byte_len, w, continuation, cols, base_gutter, literal, source_map);
+                try orphanWrapAtSpace(alloc, &out, word_breaks.last.?, row_tabs.after(row_starts.count, word_breaks.last.?.source_end), text, i + unit.byte_len, w, continuation, cols, base_gutter, literal, source_map);
             if (orphan_wrap) |wrap| {
                 col = wrap.col;
                 // The row opens the link before its next cell when the moved
@@ -480,12 +548,13 @@ fn wrapAssistantTextWithBaseGutter(
                 row_has_content = true;
                 // A wrap that keeps no space starts its row at the next word,
                 // as the plain wrap below does for prose: it drops the space
-                // that did not fit, the run's last, since a word follows it.
+                // that did not fit, the run's last space, since a word follows
+                // it.
                 if (!wrap.keeps_space) {
                     i += unit.byte_len;
-                    // The zero-width characters after the dropped space join
-                    // it, so they go with it (FXC-3993).
-                    drop_blank = .{ .from = i, .until = zeroWidthRunEndPastEscapes(text, i) };
+                    // The tabs and zero-width characters between the dropped
+                    // space and the word go with it (FXC-3993, FXC-4181).
+                    drop_blank = .{ .from = i, .until = tabAndMarkRunEnd(text, i) };
                     try row_starts.add(alloc, drop_blank.until);
                     continue;
                 }
@@ -517,6 +586,10 @@ fn wrapAssistantTextWithBaseGutter(
                     try build_checkpoint.consume(checkpoint, rest_scans.uncountedLen(i, run_end));
                     i = run_end;
                 }
+                // Prose's next row starts at the word after the run, so it
+                // draws its indent only when that word's first cell fits after
+                // it, as a reflow there measures the row (FXC-4259).
+                const first_width: u16 = if (literal_command) w else if (firstVisibleWidth(text[i..])) |width| too_wide.width(content_cols, width) else w;
                 // The next row opens the link before its first cell, which
                 // can be past a close or another link.
                 col = try openAssistantContinuationRow(
@@ -527,7 +600,7 @@ fn wrapAssistantTextWithBaseGutter(
                     continuation,
                     cols,
                     base_gutter,
-                    w,
+                    first_width,
                     literal,
                 );
                 link_due = hyperlink != null;
@@ -546,10 +619,10 @@ fn wrapAssistantTextWithBaseGutter(
                 if (word_breaks.previous) |previous| {
                     if (previous.has_preceding_word and
                         !in_open_line and
-                        isFinalWordOnLine(text, i) and
-                        try wordBreakFits(alloc, out.items, previous.end, row_tabs.after(row_starts.count, previous.end), 0, text, i, continuation, cols, base_gutter))
+                        isFinalWordOnLine(text, i))
                     {
-                        break_to_use = previous;
+                        const moved = try movedText(alloc, out.items, previous.end, row_tabs.after(row_starts.count, previous.source_end), continuation, cols, base_gutter, w);
+                        if (moved != null and wordBreakFits(moved.?, 0, text, i, cols)) break_to_use = previous;
                     }
                 }
 
@@ -557,12 +630,13 @@ fn wrapAssistantTextWithBaseGutter(
                     alloc,
                     &out,
                     break_to_use,
-                    row_tabs.after(row_starts.count, break_to_use.end),
+                    row_tabs.after(row_starts.count, break_to_use.source_end),
                     continuation,
                     cols,
                     base_gutter,
                     w,
                     literal,
+                    .keep,
                     source_map,
                 )) |reflowed| {
                     col = reflowed.col;
@@ -615,7 +689,8 @@ fn wrapAssistantTextWithBaseGutter(
             try out.appendSlice(alloc, text[i .. i + unit.byte_len]);
         }
         col += w;
-        if (ch == ' ' and has_word_on_row and !isContinuationMarkerSeparator(col - 1, continuation, base_gutter)) {
+        // A space in the line's marker is the marker's, so no break.
+        if (ch == ' ' and has_word_on_row and i >= line_marker_end) {
             word_breaks.record(out.items, .{
                 .start = if (opens_link) link_start else space_start,
                 .end = out.items.len,
@@ -1030,6 +1105,23 @@ fn appendAssistantContinuation(
     return openAssistantContinuationRow(alloc, out, sgr, opens, continuation, cols, base_gutter, next_width, literal);
 }
 
+/// Whether a continuation row draws `prefix`, the marker's indent or the
+/// line's prose indent, before a first cell `first_width` wide: only when
+/// the row has room for both. A row too narrow for them draws the gutter
+/// alone, and its text starts right after it.
+fn drawsContinuationPrefix(prefix: AssistantContinuation, cols: u16, base_gutter: u16, first_width: usize) bool {
+    const total_indent = @as(usize, base_gutter) + continuationWidth(prefix);
+    return total_indent < cols and first_width <= @as(usize, cols) - total_indent;
+}
+
+/// The columns before the text of a continuation row whose first cell is
+/// `first_width` wide (`drawsContinuationPrefix`). The reflows measure the
+/// row that `openAssistantContinuationRow` draws with it (FXC-4259).
+fn continuationRowIndent(continuation: ?AssistantContinuation, cols: u16, base_gutter: u16, first_width: usize) usize {
+    if (continuation) |prefix| if (drawsContinuationPrefix(prefix, cols, base_gutter, first_width)) return @as(usize, base_gutter) + continuationWidth(prefix);
+    return base_gutter;
+}
+
 /// `appendAssistantContinuation` after the row's styles are closed: the line
 /// break, the gutter and marker indent, and the reopened styles.
 fn openAssistantContinuationRow(
@@ -1054,9 +1146,8 @@ fn openAssistantContinuationRow(
     var col: u16 = base_gutter + 1;
     if (continuation) |prefix| {
         const indent = continuationWidth(prefix);
-        const width: usize = cols;
         const total_indent = @as(usize, base_gutter) + indent;
-        if (total_indent < width and @as(usize, next_width) <= width - total_indent) {
+        if (drawsContinuationPrefix(prefix, cols, base_gutter, next_width)) {
             switch (prefix) {
                 .list_indent, .prose_indent => try out.appendNTimes(alloc, ' ', indent),
                 .blockquote => |blockquote| {
@@ -1064,6 +1155,7 @@ fn openAssistantContinuationRow(
                     for (0..blockquote.depth) |_| {
                         try ansi.writeMarked(alloc, out, shared_theme.current().quote_open, ansi.vertical_rule_prefix, .dim);
                     }
+                    try out.appendNTimes(alloc, ' ', blockquote.list);
                 },
             }
             col = @intCast(total_indent + 1);
@@ -1079,14 +1171,16 @@ fn openAssistantContinuationRow(
 }
 
 /// Where the rest of a prose space run that a wrap drops ends, from `start`:
-/// after its last space. Escapes between its spaces, such as a code span's or
-/// a link's end or the pacer's reassertion, draw nothing there, so they only
-/// update `sgr` and `hyperlink`, which the next row opens with. Escapes after
-/// the last space stay for the word.
+/// after its last space or tab. A tab draws no cell of the line's own, so it
+/// goes with the spaces, as it does at the line's start (FXC-4024, FXC-4181).
+/// Escapes between its blanks, such as a code span's or a link's end or the
+/// pacer's reassertion, draw nothing there, so they only update `sgr` and
+/// `hyperlink`, which the next row opens with. Escapes after the last blank
+/// stay for the word.
 ///
 /// Zero-width characters in the run, such as a zero-width space or a
 /// combining mark, go with it too. Such a character marks the character
-/// before it, a space of the run, and tmux draws it on that space, which the
+/// before it, a blank of the run, and tmux draws it on that blank, which the
 /// wrap drops, so the next row does not start with it (FXC-3828).
 fn skipWrappedSpaceRun(text: []const u8, start: usize, sgr: *assistant_pacer.SgrState, hyperlink: *?[]const u8) usize {
     var run_end = start;
@@ -1094,10 +1188,10 @@ fn skipWrappedSpaceRun(text: []const u8, start: usize, sgr: *assistant_pacer.Sgr
     var run_hyperlink = hyperlink.*;
     var i = start;
     while (i < text.len) {
-        if (text[i] == ' ') {
+        if (text[i] == ' ' or text[i] == '\t') {
             // The styles are large, so they are copied once for each run of
-            // spaces, not once for each space (FXC-3887).
-            while (i < text.len and text[i] == ' ') i += 1;
+            // blanks, not once for each blank (FXC-3887).
+            while (i < text.len and (text[i] == ' ' or text[i] == '\t')) i += 1;
             run_end = i;
             sgr.* = run_sgr;
             hyperlink.* = run_hyperlink;
@@ -1190,12 +1284,19 @@ fn noCellStep(text: []const u8, start: usize) ?NoCellStep {
     return if (end > start) .{ .start = start, .end = end, .marks = true } else null;
 }
 
-/// The end of the zero-width characters at `start`, and of the escapes among
-/// them; `start` when none come there.
-fn zeroWidthRunEndPastEscapes(text: []const u8, start: usize) usize {
+/// The end of the tabs and zero-width characters at `start`, and of the
+/// escapes among them; `start` when none come there. A tab draws no cell of
+/// the line's own, so a wrap that drops the space before it drops it with
+/// the marks (FXC-4181).
+fn tabAndMarkRunEnd(text: []const u8, start: usize) usize {
     var end = start;
     var i = start;
     while (i < text.len) {
+        if (text[i] == '\t') {
+            i += 1;
+            end = i;
+            continue;
+        }
         const step = noCellStep(text, i) orelse break;
         i = step.end;
         if (step.marks) end = i;
@@ -1223,7 +1324,8 @@ fn scanRestOfLine(text: []const u8, start: usize) RestOfLineScan {
     while (i < text.len and text[i] != '\n' and text[i] != '\r') {
         if (builtin.is_test) test_rest_of_line_steps += 1;
         if (text[i] == ' ' or text[i] == '\t') {
-            i += 1;
+            // A run of blanks goes in one step (FXC-4277).
+            i = if (!builtin.is_test or test_skip_tab_runs) std.mem.findNonePos(u8, text, i, " \t") orelse text.len else i + 1;
             continue;
         }
         const step = noCellStep(text, i) orelse return .{ .end = i, .no_cell = false, .marks = marks };
@@ -1272,27 +1374,80 @@ const BlankDrop = struct {
     }
 };
 
+/// Where the wrap goes on after the dropped space or tab at `start`. A
+/// dropped blank draws nothing, so a wrap with no source map, which would
+/// record each one, steps over the run of spaces and tabs that `drop` holds
+/// at once. The run's bytes still count as work, past the first, which the
+/// loop's tick took (R2.1, FXC-4277).
+fn droppedBlanksEnd(
+    text: []const u8,
+    start: usize,
+    drop: BlankDrop,
+    no_source_map: bool,
+    rest_scans: RestOfLineScans,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !usize {
+    if (!no_source_map or (builtin.is_test and !test_skip_tab_runs)) return start + 1;
+    const end = @max(@min(std.mem.findNonePos(u8, text, start, " \t") orelse text.len, drop.until), start + 1);
+    try build_checkpoint.consume(checkpoint, rest_scans.uncountedLen(start + 1, end));
+    return end;
+}
+
 /// How the prose line at `line_start` lays out: the indent of its rows after
 /// the first, and the blanks at its text's start that make no row. A marker
 /// wider than the row wraps, so its text starts at a column that only the
 /// wrap reaches: then `text_start` is where that text starts, and the wrap
 /// finds its blanks there (FXC-4053). A footnote or definition marker that
 /// does not fit is left out instead (`leftOutMarker`), and the loop finds
-/// them again where it ends.
-const ProseLineStart = struct { continuation: ?AssistantContinuation, drop: BlankDrop, text_start: ?usize = null };
+/// them again where it ends. `marker_end` is where the marker ends: every
+/// space before it, such as a quote rail's before a list marker, is the
+/// marker's, so no wrap breaks there (FXC-4136).
+const ProseLineStart = struct { continuation: ?AssistantContinuation, drop: BlankDrop, text_start: ?usize = null, marker_end: usize };
 
-fn proseLineStart(text: []const u8, line_start: usize, col: u16, cols: u16, content_cols: u16, too_wide: TooWide) ProseLineStart {
+/// The scans of the line's marker or prose indent, and of the blanks after
+/// it, count as work, each once it ends, so a key pressed while they read a
+/// long marker or run of blanks stops the wrap before the next scan reads it
+/// again (R2.1, FXC-4277).
+fn proseLineStart(
+    text: []const u8,
+    line_start: usize,
+    col: u16,
+    cols: u16,
+    content_cols: u16,
+    too_wide: TooWide,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !ProseLineStart {
     const continuation = assistantContinuation(text, line_start);
     const line_text = lineTextStart(text, line_start, continuation);
-    if (@as(usize, col) + line_text.width > @as(usize, cols) + 1 and leftOutMarker(text, line_start) == null) {
-        return .{ .continuation = continuation, .drop = .{}, .text_start = line_text.index };
+    const prefix_len = if (continuation) |prefix| switch (prefix) {
+        .prose_indent => |width| width,
+        else => line_text.index - line_start,
+    } else 0;
+    try build_checkpoint.consume(checkpoint, prefix_len);
+    if (@as(usize, col) + line_text.width > @as(usize, cols) + 1) {
+        const marker = leftOutMarker(text, line_start) orelse
+            return .{ .continuation = continuation, .drop = .{}, .text_start = line_text.index, .marker_end = line_text.index };
+        try build_checkpoint.consume(checkpoint, marker.end - line_start);
     }
     const drop = lineStartBlankDrop(text, line_text, col, cols, content_cols, too_wide);
+    try build_checkpoint.consume(checkpoint, drop.until - drop.from);
     // The drop takes the spaces that a prose indent counts, so the line's
     // text starts its first row, and the rows after it take no indent
-    // either (FXC-3993).
-    const drops_indent = drop.until > drop.from and continuation != null and continuation.? == .prose_indent;
-    return .{ .continuation = if (drops_indent) null else continuation, .drop = drop };
+    // either (FXC-3993). A drop of only the marks before those spaces
+    // leaves them, and the indent with them, as the text without the marks
+    // keeps it (FXC-4129).
+    const drops_indent = continuation != null and continuation.? == .prose_indent and dropTakesSpace(text, drop);
+    return .{ .continuation = if (drops_indent) null else continuation, .drop = drop, .marker_end = line_text.index };
+}
+
+/// Whether `drop` holds a space of `text`, outside its escapes.
+fn dropTakesSpace(text: []const u8, drop: BlankDrop) bool {
+    var i = drop.from;
+    while (i < drop.until) {
+        if (text[i] == ' ') return true;
+        i = if (text[i] == 0x1b) @max(display_width.ansiSequenceEnd(text, i), i + 1) else i + 1;
+    }
+    return false;
 }
 
 /// The blanks that start a line's text, after its marker (`lineTextStart`),
@@ -1387,8 +1542,10 @@ fn cutRowEnd(out: *std.ArrayList(u8), end: usize, source_map: ?*RetentionSourceM
 /// The spaces that a run of tabs on the row being written drew in the wrap's
 /// output: `count` tabs one after another from `start`, `len` spaces in all,
 /// from the source bytes `source_start` to `source_end`. A tab at the row's
-/// last column draws none.
-const TabSpan = struct { start: usize, len: usize, count: usize, source_start: usize, source_end: usize };
+/// last column draws none, so it opens no link that is only due: `link` is
+/// that link, which the run's spaces take when it draws them again on
+/// another row (FXC-4288).
+const TabSpan = struct { start: usize, len: usize, count: usize, source_start: usize, source_end: usize, link: ?[]const u8 = null };
 
 /// The tab runs of the row being written. A tab's spaces depend on its
 /// column, so a reflow that moves them to the next row draws them again
@@ -1403,29 +1560,42 @@ const RowTabs = struct {
     }
 
     /// Notes `count` tabs from the source byte `source` on row `row`, which
-    /// drew `len` spaces from `start`.
-    fn add(self: *RowTabs, alloc: Allocator, row: usize, start: usize, len: usize, source: usize, count: usize) !void {
+    /// drew `len` spaces from `start` and left `link` due (`TabSpan.link`).
+    /// Tabs that follow the last span in the output and in the source join
+    /// it. An escape between them that writes nothing, such as a link's
+    /// close with no link open, keeps them apart, so that a span's source
+    /// bytes are only its tabs (FXC-4289).
+    fn add(self: *RowTabs, alloc: Allocator, row: usize, start: usize, len: usize, source: usize, count: usize, link: ?[]const u8) !void {
         if (row != self.row) {
             self.spans.clearRetainingCapacity();
             self.row = row;
         }
         if (self.spans.items.len > 0) {
             const last = &self.spans.items[self.spans.items.len - 1];
-            if (last.start + last.len == start) {
+            if (last.start + last.len == start and last.source_end == source and sameLink(last.link, link)) {
                 last.len += len;
                 last.count += count;
                 last.source_end = source + count;
                 return;
             }
         }
-        try self.spans.append(alloc, .{ .start = start, .len = len, .count = count, .source_start = source, .source_end = source + count });
+        if (builtin.is_test) test_tab_spans += 1;
+        try self.spans.append(alloc, .{ .start = start, .len = len, .count = count, .source_start = source, .source_end = source + count, .link = link });
     }
 
-    /// The tab runs on row `row` from `from` on in the output.
-    fn after(self: RowTabs, row: usize, from: usize) []const TabSpan {
+    fn sameLink(a: ?[]const u8, b: ?[]const u8) bool {
+        if (a == null or b == null) return a == null and b == null;
+        return a.?.ptr == b.?.ptr and a.?.len == b.?.len;
+    }
+
+    /// The tab runs on row `row` from the source byte `source` on, such as
+    /// the ones after a break's `source_end`. A tab that the break took goes
+    /// with it, also one that drew no space, which starts where the break
+    /// ends in the output (FXC-4181).
+    fn after(self: RowTabs, row: usize, source: usize) []const TabSpan {
         if (row != self.row) return &.{};
         var index = self.spans.items.len;
-        while (index > 0 and self.spans.items[index - 1].start >= from) index -= 1;
+        while (index > 0 and self.spans.items[index - 1].source_start >= source) index -= 1;
         return self.spans.items[index..];
     }
 };
@@ -1434,8 +1604,12 @@ const RowTabs = struct {
 /// `col` of its new row: each byte as it is, but each run in `tabs` with the
 /// spaces that its tabs take from their new column. A run before `from`,
 /// among the escapes and marks that lead the text, drew no space, and it
-/// draws at `from`. Appends the text to `dest` and each run's new length to
-/// `lens` when they are given, and returns the column after the text.
+/// draws at `from`. A run that left a link due (`TabSpan.link`) and now
+/// draws spaces opens that link before them and closes it after, as on a
+/// row that the text starts, where the tab opens the link and the text
+/// after it goes on with the links it sets (FXC-4288). Appends the text to
+/// `dest`, and the bytes that each run now writes to `lens`, when they are
+/// given, and returns the column after the text.
 fn redrawMovedText(
     alloc: Allocator,
     dest: ?*std.ArrayList(u8),
@@ -1456,8 +1630,14 @@ fn redrawMovedText(
             // Past the row's last column the rest of the run draws nothing.
             var steps: usize = 0;
             while (steps < tab.count and at < cols) : (steps += 1) at = display_width.nextTabStopColumn(@intCast(at), cols);
-            if (dest) |bytes| try bytes.appendNTimes(alloc, ' ', at - tab_col);
-            if (lens) |new_lens| new_lens[tab_index] = at - tab_col;
+            const spaces = at - tab_col;
+            const link = if (spaces > 0) tab.link else null;
+            if (dest) |bytes| {
+                if (link) |opener| try bytes.appendSlice(alloc, opener);
+                try bytes.appendNTimes(alloc, ' ', spaces);
+                if (link != null) try bytes.appendSlice(alloc, link_rows.link_close);
+            }
+            if (lens) |new_lens| new_lens[tab_index] = spaces + if (link) |opener| opener.len + link_rows.link_close.len else 0;
             index = @max(index, tab.start + tab.len);
         }
         if (index >= out.len) return at;
@@ -1478,6 +1658,14 @@ fn redrawMovedText(
 /// word, and whether the word leaves a link open there.
 const Reflow = struct { col: u16, link_open: bool };
 
+/// Whether a reflow keeps the zero-width characters among the bytes before
+/// the moved text's first cell. The orphan rule's wrap that moves no word
+/// and keeps no space drops them: the row starts past the dropped space
+/// after them, and they drew on the break's spaces, which the wrap drops,
+/// as tmux joins a mark after a control byte to the space before it
+/// (FXC-4289).
+const LeadMarks = enum { keep, drop };
+
 /// Moves the text after `word_break` to a new row, with the tab runs in
 /// `tabs`, the moved text's, drawn again from their new column (FXC-4143).
 fn reflowAtWordBreak(
@@ -1490,21 +1678,26 @@ fn reflowAtWordBreak(
     base_gutter: u16,
     next_width: u16,
     literal: Literal,
+    lead_marks: LeadMarks,
     source_map: ?*RetentionSourceMap,
 ) !?Reflow {
     const suffix = out.items[word_break.end..];
     const first_width = firstVisibleWidth(suffix) orelse next_width;
-    const local_indent = if (continuation) |prefix| continuationWidth(prefix) else 0;
-    const indent = @as(usize, base_gutter) + local_indent;
+    const indent = continuationRowIndent(continuation, cols, base_gutter, first_width);
     if (indent >= cols) return null;
     const suffix_width = try redrawMovedText(alloc, null, null, out.items, word_break.end, tabs, @intCast(indent + 1), cols) - (indent + 1);
     if (suffix_width + next_width > @as(usize, cols) - indent) return null;
 
     // The moved word takes the link back only when its first cell is in it,
     // and then a close before that cell closes nothing, so it is left out.
-    const lead_len = link_rows.rowFirstCell(suffix, 0, suffix.len);
+    // A tab run that drew no space at the row's end draws spaces from the
+    // new row's first column when the row has a column after it, so they
+    // are the first cells, and the escapes and marks after the run stay
+    // after them, as on a row that the text starts (FXC-4288).
+    const lead_end = if (tabs.len > 0 and indent + 1 < cols) @min(suffix.len, tabs[0].start -| word_break.end) else suffix.len;
+    const lead_len = link_rows.rowFirstCell(suffix, 0, lead_end);
     const lead = suffix[0..lead_len];
-    const takes = if (word_break.next_hyperlink) |opener| link_rows.rowTakesLinkBack(opener, lead, lead_len < suffix.len) else false;
+    const takes = if (word_break.next_hyperlink) |opener| link_rows.rowTakesLinkBack(opener, lead, suffix_width > 0) else false;
     var held: ?[]const u8 = if (takes) word_break.next_hyperlink else null;
 
     var replacement: std.ArrayList(u8) = .empty;
@@ -1522,7 +1715,10 @@ fn reflowAtWordBreak(
         literal,
     );
     const lead_start = replacement.items.len;
-    try link_rows.appendWithoutLoneLinkCloses(alloc, &replacement, lead, &held);
+    var lead_without_marks: std.ArrayList(u8) = .empty;
+    defer lead_without_marks.deinit(alloc);
+    if (lead_marks == .drop) try appendWithoutMarks(alloc, &lead_without_marks, lead);
+    try link_rows.appendWithoutLoneLinkCloses(alloc, &replacement, if (lead_marks == .drop) lead_without_marks.items else lead, &held);
     const lead_kept = replacement.items.len - lead_start == lead_len;
     link_rows.updateLink(suffix[lead_len..], &held);
     const link_open = held != null;
@@ -1531,51 +1727,79 @@ fn reflowAtWordBreak(
     const lens = try alloc.alloc(usize, tabs.len);
     defer alloc.free(lens);
     const end_col = try redrawMovedText(alloc, &replacement, lens, out.items, replaced_end, tabs, col, cols);
-    if (source_map) |map| {
-        // A point among the moved bytes keeps its place among them: after
-        // each tab run, by its source byte, it moves by the change in that
-        // run's spaces, and a tab's own point goes to the run's new spaces. A
-        // tab that drew no space shares its place with the next byte, so the
-        // source byte tells which side of the new spaces a point goes to.
-        var added: usize = 0;
-        var removed: usize = 0;
-        for (tabs, lens) |tab, len| {
-            added += len;
-            removed += tab.len;
-        }
-        var tab_index = tabs.len;
-        var index = map.points.items.len;
-        while (index > 0) {
-            index -= 1;
-            const point = &map.points.items[index];
-            if (point.rendered <= word_break.start) break;
-            if (point.rendered >= replaced_end) {
-                while (tab_index > 0 and tabs[tab_index - 1].source_start > point.source) {
-                    tab_index -= 1;
-                    added -= lens[tab_index];
-                    removed -= tabs[tab_index].len;
-                }
-                // Each form stays above zero only in its own case: a point in
-                // a run can sit before old spaces that the run's new ones do
-                // not make up for.
-                const in_run = tab_index > 0 and point.source < tabs[tab_index - 1].source_end;
-                const moved = if (in_run) moved: {
-                    const tab = tabs[tab_index - 1];
-                    const len = lens[tab_index - 1];
-                    break :moved (tab.start -| replaced_end) + (added - len) - (removed - tab.len) + @min(point.rendered -| tab.start, len);
-                } else point.rendered - replaced_end + added - removed;
-                point.rendered = word_break.start + rest_start + moved;
-            } else if (point.rendered >= word_break.end) {
-                // A point in the word's lead moves with it, to where its kept
-                // bytes start when a close is left out.
-                point.rendered = word_break.start + lead_start + if (lead_kept) point.rendered - word_break.end else 0;
-            } else {
-                point.rendered = word_break.start;
-            }
-        }
-    }
+    if (source_map) |map| remapMovedSourceMap(map, word_break, tabs, lens, replaced_end, .{ .lead_start = lead_start, .lead_kept = lead_kept, .rest_start = rest_start });
     try out.replaceRange(alloc, word_break.start, out.items.len - word_break.start, replacement.items);
     return .{ .col = @intCast(end_col), .link_open = link_open };
+}
+
+/// Appends `bytes` without their zero-width characters: their escapes,
+/// control bytes, and cells stay.
+fn appendWithoutMarks(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8) !void {
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const step = noCellStep(bytes, i) orelse {
+            const len = @max(display_width.displayUnitAt(bytes, i).byte_len, 1);
+            try out.appendSlice(alloc, bytes[i .. i + len]);
+            i += len;
+            continue;
+        };
+        if (!step.marks) try out.appendSlice(alloc, bytes[step.start..step.end]);
+        i = step.end;
+    }
+}
+
+/// Where a reflow's replacement for the bytes from its break's start puts
+/// the moved word's lead and the rest of the moved text, from the
+/// replacement's start, and whether the lead kept all its bytes.
+const MovedPlaces = struct { lead_start: usize, lead_kept: bool, rest_start: usize };
+
+/// Moves the points of `map` that a reflow at `word_break` replaced, from
+/// the break's start to the output's end. The bytes from `replaced_end` on
+/// are the moved text, whose tab runs `tabs` now draw `lens` spaces.
+fn remapMovedSourceMap(map: *RetentionSourceMap, word_break: WordBreak, tabs: []const TabSpan, lens: []const usize, replaced_end: usize, places: MovedPlaces) void {
+    // A point among the moved bytes keeps its place among them: after each
+    // tab run, by its source byte, it moves by the change in that run's
+    // spaces, and a tab's own point goes to the run's new spaces. A tab that
+    // drew no space shares its place with the next byte, so the source byte
+    // tells which side of the new spaces a point goes to.
+    var added: usize = 0;
+    var removed: usize = 0;
+    for (tabs, lens) |tab, len| {
+        added += len;
+        removed += tab.len;
+    }
+    var tab_index = tabs.len;
+    var index = map.points.items.len;
+    while (index > 0) {
+        index -= 1;
+        const point = &map.points.items[index];
+        if (point.rendered <= word_break.start) break;
+        if (point.rendered < word_break.end) {
+            point.rendered = word_break.start;
+            continue;
+        }
+        if (point.rendered < replaced_end) {
+            // A point in the word's lead moves with it, to where its kept
+            // bytes start when a close is left out.
+            point.rendered = word_break.start + places.lead_start + if (places.lead_kept) point.rendered - word_break.end else 0;
+            continue;
+        }
+        while (tab_index > 0 and tabs[tab_index - 1].source_start > point.source) {
+            tab_index -= 1;
+            added -= lens[tab_index];
+            removed -= tabs[tab_index].len;
+        }
+        // Each form stays above zero only in its own case: a point in a run
+        // can sit before old spaces that the run's new ones do not make up
+        // for.
+        const in_run = tab_index > 0 and point.source < tabs[tab_index - 1].source_end;
+        const moved = if (in_run) moved: {
+            const tab = tabs[tab_index - 1];
+            const len = lens[tab_index - 1];
+            break :moved (tab.start -| replaced_end) + (added - len) - (removed - tab.len) + @min(point.rendered -| tab.start, len);
+        } else point.rendered - replaced_end + added - removed;
+        point.rendered = word_break.start + places.rest_start + moved;
+    }
 }
 
 fn firstVisibleWidth(text: []const u8) ?u16 {
@@ -1612,15 +1836,6 @@ fn infeasibleMarkerEnd(text: []const u8, start: usize, base_gutter: u16, cols: u
     return marker.end;
 }
 
-fn isContinuationMarkerSeparator(
-    col_before_space: u16,
-    continuation: ?AssistantContinuation,
-    base_gutter: u16,
-) bool {
-    const prefix = continuation orelse return false;
-    return col_before_space == base_gutter + continuationWidth(prefix);
-}
-
 /// How the orphan rule wrapped at a space that did not fit.
 const OrphanWrap = struct {
     /// The column where the new row goes on.
@@ -1654,40 +1869,87 @@ fn orphanWrapAtSpace(
     literal: Literal,
     source_map: ?*RetentionSourceMap,
 ) !?OrphanWrap {
-    const moved = out.items[word_break.end..];
-    const moves_word = display_width.visibleWidthIgnoringAnsi(moved) > 0;
-    const keeps_space = moves_word or literal != .prose;
-    if (remainingWordWidth(text, next_word_start) == 0 or
-        !isFinalWordOnLine(text, next_word_start) or
-        !try wordBreakFits(alloc, out.items, word_break.end, tabs, if (keeps_space) space_width else 0, text, next_word_start, continuation, cols, base_gutter))
-    {
-        return null;
-    }
-    const next_width = firstVisibleWidth(text[next_word_start..]) orelse space_width;
-    const reflow = try reflowAtWordBreak(alloc, out, word_break, tabs, continuation, cols, base_gutter, next_width, literal, source_map) orelse return null;
+    if (remainingWordWidth(text, next_word_start) == 0 or !isFinalWordOnLine(text, next_word_start)) return null;
+    const moves_word = display_width.visibleWidthIgnoringAnsi(out.items[word_break.end..]) > 0;
+    // A wrap that keeps no space drops the tabs and marks before the word
+    // with the space (`tabAndMarkRunEnd`, as the caller's drop does), so
+    // the word starts after them and they take no column (FXC-4323). In
+    // prose, a wrap that moves no word and no tab keeps no space, and the
+    // word's first cell is then the new row's first, so the row's indent
+    // and the word's fit are measured on it, not on the tab before it
+    // (FXC-4364).
+    const word_after_drop = tabAndMarkRunEnd(text, next_word_start);
+    const drops_space = !moves_word and tabs.len == 0 and literal == .prose;
+    const next_width = firstVisibleWidth(text[if (drops_space) word_after_drop else next_word_start..]) orelse space_width;
+    const moved = try movedText(alloc, out.items, word_break.end, tabs, continuation, cols, base_gutter, next_width) orelse return null;
+    // A tab that drew no space at the row's end draws spaces on the new
+    // row, so the row keeps the space after it, as a row that the tab
+    // starts does, though no word moves (FXC-4288).
+    const keeps_space = moves_word or moved.end > moved.start or literal != .prose;
+    const word_start = if (keeps_space) next_word_start else word_after_drop;
+    if (!wordBreakFits(moved, if (keeps_space) space_width else 0, text, word_start, cols)) return null;
+    const reflow = try reflowAtWordBreak(alloc, out, word_break, tabs, continuation, cols, base_gutter, next_width, literal, if (keeps_space) .keep else .drop, source_map) orelse return null;
     return .{ .col = reflow.col, .moves_word = moves_word, .keeps_space = keeps_space, .source_end = word_break.source_end, .link_open = reflow.link_open };
 }
 
-/// Whether `out[from..]`, the text that a reflow moves, with its tab runs
-/// `tabs` drawn again from their new column, then `gap` columns, then the
-/// word at `word_start` fit on one continuation row.
-fn wordBreakFits(
+/// Where `out[from..]`, the text that a reflow moves, starts and ends on a
+/// continuation row, with its tab runs `tabs` drawn again from their new
+/// column (FXC-4143): the row's first column for text, after the indent that
+/// the row draws before its first cell (`continuationRowIndent`, FXC-4259),
+/// and the column after the moved text. `next_width` is the width of the
+/// cell after the moved text, the row's first when the moved text draws
+/// none, as the reflow takes it. Null when the row has no column for text.
+const MovedText = struct { start: usize, end: usize };
+
+fn movedText(
     alloc: Allocator,
     out: []const u8,
     from: usize,
     tabs: []const TabSpan,
-    gap: usize,
-    text: []const u8,
-    word_start: usize,
     continuation: ?AssistantContinuation,
     cols: u16,
     base_gutter: u16,
-) !bool {
-    const indent = @as(usize, base_gutter) + if (continuation) |prefix| continuationWidth(prefix) else 0;
-    if (indent >= cols) return false;
-    const available = @as(usize, cols) - indent;
-    const moved_width = try redrawMovedText(alloc, null, null, out, from, tabs, @intCast(indent + 1), cols) - (indent + 1);
-    return moved_width + gap + remainingWordWidth(text, word_start) <= available;
+    next_width: usize,
+) !?MovedText {
+    const first_width: usize = if (firstVisibleWidth(out[from..])) |width| width else next_width;
+    const indent = continuationRowIndent(continuation, cols, base_gutter, first_width);
+    if (indent >= cols) return null;
+    return .{ .start = indent + 1, .end = try redrawMovedText(alloc, null, null, out, from, tabs, @intCast(indent + 1), cols) };
+}
+
+/// Whether `gap` columns and then the word at `word_start` fit after `moved`
+/// on its row of `cols` columns. The word goes from the column where it
+/// lands, so a tab in it takes the columns that the row draws for it
+/// (`wordEndColumn`, FXC-4272).
+fn wordBreakFits(moved: MovedText, gap: usize, text: []const u8, word_start: usize, cols: u16) bool {
+    return wordEndColumn(text, word_start, moved.end + gap, cols) <= @as(usize, cols) + 1;
+}
+
+/// The column after the word at `start` in `text` when it is drawn from
+/// column `col`. A tab in the word goes to the next tab stop, as the wrap
+/// draws it, so it can take more than one column, and none past the row's
+/// last column (FXC-4272).
+fn wordEndColumn(text: []const u8, start: usize, col: usize, cols: u16) usize {
+    var at = col;
+    var i = start;
+    while (i < text.len) {
+        if (text[i] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(text, i);
+            if (end <= i) break;
+            i = end;
+            continue;
+        }
+        if (text[i] == ' ' or text[i] == '\r' or text[i] == '\n') break;
+        if (text[i] == '\t') {
+            if (at < cols) at = display_width.nextTabStopColumn(@intCast(at), cols);
+            i += 1;
+            continue;
+        }
+        const unit = display_width.displayUnitAt(text, i);
+        at += unit.cell_width;
+        i += unit.byte_len;
+    }
+    return at;
 }
 
 fn remainingWordWidth(text: []const u8, start: usize) usize {
@@ -1719,12 +1981,23 @@ fn isFinalWordOnLine(text: []const u8, start: usize) bool {
             continue;
         }
         if (text[i] == '\r' or text[i] == '\n') return true;
-        if (text[i] == ' ') {
+        // The tabs and zero-width characters among the spaces after the word
+        // start no word, as the wrap's scan of a line's end reads them
+        // (`scanRestOfLine`), so a line that ends with them ends with the
+        // word, as it does with them trimmed. A tab or a mark right after
+        // the word is no break, so it stays in the word (FXC-4272,
+        // FXC-4282).
+        if (text[i] == ' ' or (passed_current_word and text[i] == '\t')) {
             passed_current_word = true;
             i += 1;
             continue;
         }
-        if (passed_current_word) return false;
+        if (passed_current_word) {
+            const marks_end = display_width.nonAsciiMarksEnd(text, i);
+            if (marks_end == i) return false;
+            i = marks_end;
+            continue;
+        }
         const rune = display_width.decodeNextRune(text, i);
         i += rune.len;
     }
@@ -1734,14 +2007,15 @@ fn isFinalWordOnLine(text: []const u8, start: usize) bool {
 fn continuationWidth(continuation: AssistantContinuation) usize {
     return switch (continuation) {
         .list_indent, .prose_indent => |indent| indent,
-        .blockquote => |blockquote| blockquote.indent + 2 * blockquote.depth,
+        .blockquote => |blockquote| blockquote.indent + 2 * blockquote.depth + blockquote.list,
     };
 }
 
 /// Recognizes MarkdownProcessor's list, definition, and blockquote prefixes, including
 /// pacer-inserted dim reassertions between visible marker characters.
 fn assistantContinuation(text: []const u8, line_start: usize) ?AssistantContinuation {
-    if (listContinuationIndentWidth(text, line_start)) |indent| {
+    var list_restores: MarkerRestores = .init(text, line_start);
+    if (listContinuationIndentWidth(&list_restores, line_start)) |indent| {
         return .{ .list_indent = indent };
     }
     if (definitionPrefixEnd(text, line_start) != null) {
@@ -1758,11 +2032,14 @@ fn assistantContinuation(text: []const u8, line_start: usize) ?AssistantContinua
     while (i < text.len and text[i] == ' ') : (i += 1) {}
     const indent = i - line_start;
     var depth: usize = 0;
-    while (blockquoteMarkerEnd(text, i)) |end| {
+    var restores: MarkerRestores = .init(text, line_start);
+    while (blockquoteMarkerEnd(&restores, i)) |end| {
         depth += 1;
         i = end;
     }
-    if (depth > 0) return .{ .blockquote = .{ .indent = indent, .depth = depth } };
+    // A list item in a quote has its marker after the rails, and the marker
+    // is part of the line's prefix, as it is outside a quote (FXC-4136).
+    if (depth > 0) return .{ .blockquote = .{ .indent = indent, .depth = depth, .list = listContinuationIndentWidth(&restores, i) orelse 0 } };
     return if (proseIndent(text, line_start)) |width| .{ .prose_indent = width } else null;
 }
 
@@ -1822,7 +2099,17 @@ fn proseIndent(text: []const u8, line_start: usize) ?usize {
                 i = sequence_end;
             },
             0...8, 9...13, 14...26, 28...31, 127 => return null,
-            else => return if (width > 0) width else null,
+            else => {
+                // A zero-width mark draws no cell, so it ends no indent: the
+                // byte after it decides, as it does without the mark
+                // (FXC-4129).
+                const marks_end = display_width.nonAsciiMarksEnd(text, i);
+                if (marks_end > i) {
+                    i = marks_end;
+                    continue;
+                }
+                return if (width > 0) width else null;
+            },
         }
     }
     return null;
@@ -1860,6 +2147,7 @@ fn footnotePrefix(text: []const u8, start: usize) ?MarkerPrefix {
 
     var digits: usize = 0;
     while (i < text.len and text[i] >= '0' and text[i] <= '9') {
+        if (builtin.is_test) test_footnote_digit_steps += 1;
         digits += 1;
         i += 1;
         i = skipPacerDimReassertions(text, i);
@@ -1912,42 +2200,40 @@ fn dimCloseEnd(text: []const u8, start: usize) ?usize {
     return null;
 }
 
-fn blockquoteMarkerEnd(text: []const u8, start: usize) ?usize {
-    const themed = shared_theme.current().quote_open;
+fn blockquoteMarkerEnd(restores: *MarkerRestores, start: usize) ?usize {
+    const text = restores.text;
     const vertical_rule = "\xe2\x94\x82";
 
-    var i = markerOpenEnd(text, start, themed) orelse return null;
-    i = skipPacerMarkerReassertions(text, i);
+    const open = markerOpenEnd(text, start, shared_theme.current().quote_open) orelse return null;
+    var i = restores.skip(open.end);
     if (!std.mem.startsWith(u8, text[i..], vertical_rule)) return null;
     i += vertical_rule.len;
-    i = skipPacerMarkerReassertions(text, i);
+    i = restores.skip(i);
     if (i >= text.len or text[i] != ' ') return null;
     i += 1;
-    i = skipPacerMarkerReassertions(text, i);
-    return markerCloseEnd(text, i, themed);
+    return markerCloseEnd(restores, i, open.close);
 }
 
 /// Recognizes MarkdownProcessor's list prefix and pacer reassertions.
-fn listContinuationIndentWidth(text: []const u8, line_start: usize) ?usize {
-    const themed = shared_theme.current().list_marker_open;
+fn listContinuationIndentWidth(restores: *MarkerRestores, start: usize) ?usize {
+    const text = restores.text;
     const bullet = "\xe2\x80\xa2";
 
-    var i = line_start;
+    var i = start;
     while (i < text.len and text[i] == ' ') : (i += 1) {}
-    const indent = i - line_start;
-    if (taskMarkerWidth(text, i)) |task_width| return indent + task_width;
-    i = markerOpenEnd(text, i, themed) orelse return null;
-    i = skipPacerMarkerReassertions(text, i);
+    const indent = i - start;
+    if (taskMarkerWidth(restores, i)) |task_width| return indent + task_width;
+    const open = markerOpenEnd(text, i, shared_theme.current().list_marker_open) orelse return null;
+    i = restores.skip(open.end);
 
-    if (dimTaskMarkerWidth(text, i)) |task_width| return indent + task_width;
+    if (dimTaskMarkerWidth(restores, i)) |task_width| return indent + task_width;
 
     if (std.mem.startsWith(u8, text[i..], bullet)) {
         i += bullet.len;
-        i = skipPacerMarkerReassertions(text, i);
+        i = restores.skip(i);
         if (i >= text.len or text[i] != ' ') return null;
         i += 1;
-        i = skipPacerMarkerReassertions(text, i);
-        _ = markerCloseEnd(text, i, themed) orelse return null;
+        _ = markerCloseEnd(restores, i, open.close) orelse return null;
         return indent + 2;
     }
 
@@ -1955,41 +2241,44 @@ fn listContinuationIndentWidth(text: []const u8, line_start: usize) ?usize {
     while (i < text.len and text[i] >= '0' and text[i] <= '9') {
         i += 1;
         marker_width += 1;
-        i = skipPacerMarkerReassertions(text, i);
+        i = restores.skip(i);
     }
     if (marker_width == 0 or i >= text.len or (text[i] != '.' and text[i] != ')')) return null;
     i += 1;
     marker_width += 1;
-    i = skipPacerMarkerReassertions(text, i);
-    i = markerCloseEnd(text, i, themed) orelse return null;
+    i = markerCloseEnd(restores, i, open.close) orelse return null;
     if (i >= text.len or text[i] != ' ') return null;
     i += 1;
 
-    if (taskMarkerWidth(text, i)) |task_width| return indent + marker_width + 1 + task_width;
+    if (taskMarkerWidth(restores, i)) |task_width| return indent + marker_width + 1 + task_width;
 
     return indent + marker_width + 1;
 }
 
-fn dimTaskMarkerWidth(text: []const u8, start: usize) ?usize {
+fn dimTaskMarkerWidth(restores: *MarkerRestores, start: usize) ?usize {
+    const text = restores.text;
     const dim_close = "\x1b[22m";
     const pending = "\xe2\x98\x90";
 
-    var i = skipPacerDimReassertions(text, start);
+    var i = restores.skip(start);
     if (!std.mem.startsWith(u8, text[i..], pending)) return null;
     i += pending.len;
-    i = skipPacerDimReassertions(text, i);
 
+    // The box's separator comes before its close, and a box with none ends
+    // its line (`block_render.zig` `writeTaskListMarker`), so a space after
+    // the pacer's restores is the separator.
     var width: usize = 1;
-    if (i < text.len and text[i] == ' ') {
-        i += 1;
+    const after_box = restores.skip(i);
+    if (after_box < text.len and text[after_box] == ' ') {
+        i = after_box + 1;
         width += 1;
-        i = skipPacerDimReassertions(text, i);
     }
-    if (!std.mem.startsWith(u8, text[i..], dim_close)) return null;
+    _ = markerCloseEnd(restores, i, dim_close) orelse return null;
     return width;
 }
 
-fn taskMarkerWidth(text: []const u8, start: usize) ?usize {
+fn taskMarkerWidth(restores: *MarkerRestores, start: usize) ?usize {
+    const text = restores.text;
     const dim_open = "\x1b[2m";
     // Recognize both builtin variants plus whatever the active theme set, so
     // completed markers keep measuring correctly under custom themes.
@@ -1998,7 +2287,7 @@ fn taskMarkerWidth(text: []const u8, start: usize) ?usize {
     const completed = "\xe2\x9c\x93";
 
     if (std.mem.startsWith(u8, text[start..], dim_open)) {
-        return dimTaskMarkerWidth(text, start + dim_open.len);
+        return dimTaskMarkerWidth(restores, start + dim_open.len);
     }
 
     var i = start;
@@ -2026,54 +2315,177 @@ fn skipPacerDimReassertions(text: []const u8, start: usize) usize {
     return i;
 }
 
-/// The end of a list or quote marker's open at `start`: dim, as the builtin
-/// themes draw it, or `themed`, the theme's color for the marker
-/// (`block_render.zig` `writeListLine` and `writeBlockquoteLine`).
-fn markerOpenEnd(text: []const u8, start: usize, themed: []const u8) ?usize {
+/// A list or quote marker's open, and the close that ends it.
+const MarkerOpen = struct { end: usize, close: []const u8 };
+
+/// The list or quote marker's open at `start`: dim, as the builtin themes
+/// draw it, or `themed`, the theme's color for the marker, which closes
+/// with every SGR it needs (`shared_theme.closingFor`), as
+/// `block_render.zig` `writeListLine` and `writeBlockquoteLine` write it.
+fn markerOpenEnd(text: []const u8, start: usize, themed: []const u8) ?MarkerOpen {
     const dim_open = "\x1b[2m";
-    if (std.mem.startsWith(u8, text[start..], dim_open)) return start + dim_open.len;
-    if (themed.len != 0 and std.mem.startsWith(u8, text[start..], themed)) return start + themed.len;
+    if (std.mem.startsWith(u8, text[start..], dim_open)) return .{ .end = start + dim_open.len, .close = "\x1b[22m" };
+    if (themed.len != 0 and std.mem.startsWith(u8, text[start..], themed)) return .{ .end = start + themed.len, .close = shared_theme.closingFor(themed) };
     return null;
 }
 
-/// The end of the close that matches `markerOpenEnd`'s open.
-fn markerCloseEnd(text: []const u8, start: usize, themed: []const u8) ?usize {
-    const dim_close = "\x1b[22m";
-    if (std.mem.startsWith(u8, text[start..], dim_close)) return start + dim_close.len;
-    if (themed.len == 0) return null;
-    const close = shared_theme.closingFor(themed);
-    if (std.mem.startsWith(u8, text[start..], close)) return start + close.len;
-    return null;
-}
-
-/// Skips the pacer's restores inside a marker: a reset, then the opens it
-/// writes back (`pacer.zig` `SgrState.writeOpens`), which for a themed marker
-/// are its color and attributes rather than dim.
-fn skipPacerMarkerReassertions(text: []const u8, start: usize) usize {
-    const reset = "\x1b[0m";
-    var i = start;
-    while (std.mem.startsWith(u8, text[i..], reset)) {
-        i += reset.len;
-        while (sgrOpenEnd(text, i)) |end| i = end;
+/// The end of `close`, the close of a marker's open (`markerOpenEnd`), at
+/// `start`. The pacer's restores can come before it and, since a theme's
+/// close can be several SGRs, between them (FXC-4335). An unread restore
+/// runs on into the close (`MarkerRestores.skip`), which is then the run's
+/// last close (`pacerMarkerCloseStart`).
+fn markerCloseEnd(restores: *MarkerRestores, start: usize, close: []const u8) ?usize {
+    const text = restores.text;
+    var i = restores.skipExact(start);
+    if (std.mem.startsWith(u8, text[i..], MarkerRestores.reset)) {
+        i = pacerMarkerCloseStart(text, i, close);
+        return if (std.mem.startsWith(u8, text[i..], close)) i + close.len else null;
     }
+    var rest = close;
+    while (sgrEnd(rest, 0)) |escape_len| {
+        if (!std.mem.startsWith(u8, text[i..], rest[0..escape_len])) return null;
+        i += escape_len;
+        rest = rest[escape_len..];
+        if (rest.len == 0) return i;
+        i = restores.skipExact(i);
+    }
+    return null;
+}
+
+/// Reads the pacer's restores in the markers at a line's start. A tick
+/// that ends inside a marker makes the next one start with a reset and
+/// every SGR the shown text drew since its last reset (`pacer.zig`
+/// `RestoreLog`), which for a themed marker are its color and attributes
+/// rather than dim. The log forgets a line that ends with no style on, as
+/// MarkdownProcessor's lines do, so a restore in a marker is exactly a
+/// reset and the SGRs of the marker's line before it, from the line's
+/// last reset. A restore that is not, as one after a log that passed its
+/// limit, is unread: its run of SGRs after the reset is skipped
+/// (`skipUnreadRestore`) (FXC-4307, FXC-4335).
+const MarkerRestores = struct {
+    const reset = "\x1b[0m";
+
+    text: []const u8,
+    line_start: usize,
+    /// Where the SGRs the pacer's log holds start: the line's start or
+    /// its last reset before `read`.
+    log_start: usize,
+    /// How far the line was read for `log_start`.
+    read: usize,
+
+    fn init(text: []const u8, line_start: usize) MarkerRestores {
+        return .{ .text = text, .line_start = line_start, .log_start = line_start, .read = line_start };
+    }
+
+    /// Skips the pacer's restores at `start`, exact or unread.
+    fn skip(self: *MarkerRestores, start: usize) usize {
+        var i = start;
+        while (true) {
+            i = self.skipExact(i);
+            if (!std.mem.startsWith(u8, self.text[i..], reset)) return i;
+            i = skipUnreadRestore(self.text, i);
+        }
+    }
+
+    /// Skips the pacer's exact restores at `start`.
+    fn skipExact(self: *MarkerRestores, start: usize) usize {
+        var i = start;
+        while (self.exactEnd(i)) |end| i = end;
+        return i;
+    }
+
+    /// The end of the restore at `at` when it is exactly a reset and the
+    /// SGRs the pacer's log holds there; null otherwise. A log that held
+    /// nothing writes no restore, and one past its limit collapses to its
+    /// state (`RestoreLog.collapse`), which the wrap leaves unread.
+    fn exactEnd(self: *MarkerRestores, at: usize) ?usize {
+        if (!std.mem.startsWith(u8, self.text[at..], reset)) return null;
+        self.readTo(at);
+        const before = self.text[0..at];
+        var end = at + reset.len;
+        var logged: usize = 0;
+        var index = self.log_start;
+        while (nextSgr(before, index)) |sgr| : (index = sgr.end) {
+            const escape = before[sgr.start..sgr.end];
+            logged += escape.len;
+            if (logged > assistant_pacer.max_restore_bytes) return null;
+            if (!std.mem.startsWith(u8, self.text[end..], escape)) return null;
+            end += escape.len;
+        }
+        return if (logged == 0) null else end;
+    }
+
+    /// Moves `log_start` to where the pacer's log begins at `at`: after the
+    /// line's last reset before it, or at that reset when it sets a style
+    /// too, as `RestoreLog.noteEscape` keeps it.
+    fn readTo(self: *MarkerRestores, at: usize) void {
+        if (at < self.read) {
+            self.log_start = self.line_start;
+            self.read = self.line_start;
+        }
+        var index = self.read;
+        while (nextSgr(self.text[0..at], index)) |sgr| : (index = sgr.end) {
+            switch (theme_retint.resetOf(self.text[sgr.start..sgr.end])) {
+                .none => {},
+                .reset_only => self.log_start = sgr.end,
+                .reset_then_sets => self.log_start = sgr.start,
+            }
+        }
+        self.read = at;
+    }
+};
+
+/// Skips one restore the wrap cannot read exactly: its reset and the SGRs
+/// after it up to the next reset or a character. A marker's close after it
+/// is in that run (`pacerMarkerCloseStart`).
+fn skipUnreadRestore(text: []const u8, start: usize) usize {
+    var i = start + MarkerRestores.reset.len;
+    while (!std.mem.startsWith(u8, text[i..], MarkerRestores.reset)) i = sgrEnd(text, i) orelse break;
     return i;
 }
 
-/// The end of an SGR at `start` that turns a style or a color on, never one
-/// that turns it off, so a marker's close is never skipped.
-fn sgrOpenEnd(text: []const u8, start: usize) ?usize {
+/// Where a list or quote marker's close starts when an unread restore
+/// comes before it at `start`. The restore ends with the reply's last SGRs
+/// before the tick ended, and the marker's writer puts only the next
+/// marker's open between the close and a character (`block_render.zig`
+/// `writeListLine`, `writeTaskListMarker`), so the close is the run's last
+/// `close`, read whole, since a theme's close can be several SGRs.
+/// `start` when no restore comes there.
+fn pacerMarkerCloseStart(text: []const u8, start: usize, close: []const u8) usize {
+    var run_end = start;
+    while (std.mem.startsWith(u8, text[run_end..], MarkerRestores.reset)) run_end = skipUnreadRestore(text, run_end);
+    var close_start: ?usize = null;
+    var i = start;
+    while (i < run_end) {
+        if (std.mem.startsWith(u8, text[i..], close)) {
+            close_start = i;
+            i += close.len;
+            continue;
+        }
+        i = @max(display_width.ansiSequenceEnd(text, i), i + 1);
+    }
+    return close_start orelse run_end;
+}
+
+const SgrSpan = struct { start: usize, end: usize };
+
+/// The first SGR in `text` at or after `index`.
+fn nextSgr(text: []const u8, index: usize) ?SgrSpan {
+    var i = index;
+    while (std.mem.findScalarPos(u8, text, i, 0x1b)) |escape| {
+        if (sgrEnd(text, escape)) |end| return .{ .start = escape, .end = end };
+        i = @max(display_width.ansiSequenceEnd(text, escape), escape + 1);
+    }
+    return null;
+}
+
+/// The end of an SGR at `start`, one that turns styles on or off.
+fn sgrEnd(text: []const u8, start: usize) ?usize {
     if (!std.mem.startsWith(u8, text[start..], "\x1b[")) return null;
     var i = start + 2;
-    while (i < text.len and (std.ascii.isDigit(text[i]) or text[i] == ';')) : (i += 1) {}
+    while (i < text.len and (std.ascii.isDigit(text[i]) or text[i] == ';' or text[i] == ':')) : (i += 1) {}
     if (i >= text.len or text[i] != 'm') return null;
-    const body = text[start + 2 .. i];
-    const first = body[0 .. std.mem.findScalar(u8, body, ';') orelse body.len];
-    const param = std.fmt.parseInt(u8, first, 10) catch return null;
-    const opens = switch (param) {
-        1, 2, 3, 4, 9, 38, 48, 30...37, 90...97 => true,
-        else => false,
-    };
-    return if (opens) i + 1 else null;
+    return i + 1;
 }
 
 test "wrapAssistantText preserves explicit paragraph indentation" {
@@ -2102,6 +2514,100 @@ test "paragraph indentation ignores blank incomplete and non-prose prefixes" {
     }
     try std.testing.expectEqual(@as(?usize, 3), proseIndent("\x1b[2m \x1b[0m  text", 0));
     try std.testing.expectEqual(@as(?usize, 2), proseIndent(" \x1b]8;;https://example.com\x07 text", 0));
+}
+
+// FXC-4129: the prose indent read a zero-width mark as the line's first cell,
+// so a mark among a line's leading blanks gave the line another indent than
+// the same blanks without it: a tab after spaces and a mark kept the spaces'
+// indent, and marks before spaces ended it. A drop of only the marks before
+// the spaces also took the indent. The continuation rows and the tab stops
+// moved, and the mark could add a row (#5953's deep review).
+test "a mark among a line's leading blanks does not change its prose indent" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, cols: u16, indent: ?usize };
+    for ([_]Case{
+        .{ .text = "  \u{301}\tab cd ef gh", .cols = 6, .indent = null },
+        .{ .text = "\u{301} ab cd\tef gh", .cols = 10, .indent = 1 },
+        .{ .text = "  \u{301} ab cd\tef gh", .cols = 10, .indent = 3 },
+        .{ .text = "  \x1b[31m\u{302}\x1b[39m a\u{6f22}x", .cols = 6, .indent = 3 },
+        .{ .text = "\u{301}\u{302} ab cd ef gh", .cols = 7, .indent = 1 },
+        // A space inside a link's opener is no blank of the line: the drop
+        // of the marks and the opener between them leaves the indent
+        // (FXC-4306).
+        .{ .text = "\u{301}\x1b]8;id=a b;https://a.example\x1b\\\u{302}  ab cd ef gh\x1b]8;;\x1b\\", .cols = 8, .indent = 2 },
+    }) |case| {
+        errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.cols });
+        try std.testing.expectEqual(case.indent, proseIndent(case.text, 0));
+        const markless = try std.mem.replaceOwned(u8, alloc, case.text, "\u{301}", "");
+        defer alloc.free(markless);
+        const plain = try std.mem.replaceOwned(u8, alloc, markless, "\u{302}", "");
+        defer alloc.free(plain);
+        const want = try wrapTranscriptAssistantTextInterruptible(alloc, plain, case.cols, null);
+        defer alloc.free(want);
+        const wrapped = try wrapTranscriptAssistantTextInterruptible(alloc, case.text, case.cols, null);
+        defer alloc.free(wrapped);
+        // The rows are the rows of the text without the marks, with the
+        // marks that stay on a space of the line's own.
+        const drawn = try std.mem.replaceOwned(u8, alloc, wrapped, "\u{301}", "");
+        defer alloc.free(drawn);
+        const drawn_plain = try std.mem.replaceOwned(u8, alloc, drawn, "\u{302}", "");
+        defer alloc.free(drawn_plain);
+        try std.testing.expectEqualStrings(want, drawn_plain);
+    }
+}
+
+// FXC-4259, from the prose_wrap fuzz target: a line whose leading blanks
+// give it a prose indent too wide for the row draws its rows after the first
+// with no indent, but the reflows measured those rows with the indent, found
+// no column for text, and moved no word. So the rows broke words where they
+// ran out of columns, where the same text with a mark among its blanks,
+// which then take no indent, broke at its spaces.
+test "a line whose prose indent does not fit moves its words as a row with no indent does" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, want: []const u8 };
+    const blank_row = "        ";
+    for ([_]Case{
+        // The reflow at a break.
+        .{ .text = "       \u{6f22}x def klm nop", .want = blank_row ++ "\n  \u{6f22}x\n  def\n  klm\n  nop" },
+        // The orphan rule's checks, at a space and in a word.
+        .{ .text = "       aa bbb c", .want = blank_row ++ "\n  aa\n  bbb c" },
+        .{ .text = "       a b c dd", .want = blank_row ++ "\n  a b\n  c dd" },
+    }) |case| {
+        errdefer std.debug.print("text {f}\n", .{std.zig.fmtString(case.text)});
+        const out = try wrapTranscriptAssistantTextInterruptible(alloc, case.text, 8, null);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(case.want, out);
+    }
+    // With a mark among the blanks, they make no row and take no indent, and
+    // the rows break the same way.
+    const marked = try wrapTranscriptAssistantTextInterruptible(alloc, "      \u{301} \u{6f22}x def klm nop", 8, null);
+    defer alloc.free(marked);
+    try std.testing.expectEqualStrings("  \u{6f22}x\n  def\n  klm\n  nop", marked);
+}
+
+// FXC-4259: the row after a space that wraps starts at the word after the
+// space's run, but the wrap opened it for a cell as wide as the space. At 5
+// columns a list or quote marker leaves one column after its indent, so the
+// row drew the indent, the wide character did not fit after it, and the row
+// kept only the indent. The orphan rule's reflow at that space measures the
+// row by the character, so the closed line drew it right after the gutter,
+// and the open line, which has no orphan rule, drew one row more.
+test "a row that a wrapped space opens draws its indent only when its word's first cell fits after it" {
+    const alloc = std.testing.allocator;
+    const bullet = "\x1b[2m\u{2022} \x1b[22m";
+    const rail = "\x1b[2m\u{2502} \x1b[22m";
+    const Case = struct { text: []const u8, want: []const u8 };
+    for ([_]Case{
+        .{ .text = bullet ++ "  \u{65e5} b", .want = "  " ++ bullet ++ " \n  \u{65e5}\n    b" },
+        .{ .text = bullet ++ "  \u{302}\u{65e5}", .want = "  " ++ bullet ++ "\n  \u{65e5}" },
+        .{ .text = rail ++ "  \u{65e5}", .want = "  " ++ rail ++ "\n  \u{65e5}" },
+    }) |case| {
+        errdefer std.debug.print("text {f}\n", .{std.zig.fmtString(case.text)});
+        const closed = try wrapTranscriptAssistantTextInterruptible(alloc, case.text, 5, null);
+        defer alloc.free(closed);
+        try std.testing.expectEqualStrings(case.want, closed);
+        try expectOpenDrawsClosedRows(alloc, case.text, 5, closed);
+    }
 }
 
 // From #5268's gate (FXC-3646): a row with one column for text draws a
@@ -2341,6 +2847,32 @@ test "wrapAssistantText repeats paced nested blockquote rules" {
     );
 }
 
+// FXC-4136: a list item in a quote has its marker after the rails. The wrap
+// read only the rails as the line's marker, so it broke between the bullet
+// and the item's text, and the rows after the first started under the
+// rail, not under the item's text.
+test "wrapAssistantText keeps a list item's marker in a quote on its first row and its rows under its text" {
+    const alloc = std.testing.allocator;
+    const rail = "\x1b[2m\xe2\x94\x82 \x1b[22m";
+    const bullet = "\x1b[2m\xe2\x80\xa2 \x1b[22m";
+    const Case = struct { text: []const u8, cols: u16, want: []const u8 };
+    for ([_]Case{
+        .{ .text = rail ++ bullet ++ "alpha beta gamma", .cols = 14, .want = rail ++ bullet ++ "alpha\n" ++ rail ++ "  beta gamma" },
+        .{ .text = rail ++ bullet ++ "alphabetagamma", .cols = 7, .want = rail ++ bullet ++ "alp\n" ++ rail ++ "  hab\n" ++ rail ++ "  eta\n" ++ rail ++ "  gam\n" ++ rail ++ "  ma" },
+        // Each line finds its own marker, so the space inside a later
+        // line's marker is no break either, and the marker is no word
+        // before `alpha`.
+        .{ .text = "a\n\x1b[2m12.\x1b[22m \x1b[2m\xe2\x98\x90 \x1b[22malpha beta gamma", .cols = 20, .want = "a\n\x1b[2m12.\x1b[22m \x1b[2m\xe2\x98\x90 \x1b[22malpha beta\n      gamma" },
+        // A nested list's item in a quote: its indent is the marker's too.
+        .{ .text = rail ++ "  " ++ bullet ++ "alpha beta gamma", .cols = 16, .want = rail ++ "  " ++ bullet ++ "alpha\n" ++ rail ++ "    beta gamma" },
+    }) |case| {
+        errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.cols });
+        const out = try wrapAssistantText(alloc, case.text, case.cols);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(case.want, out);
+    }
+}
+
 test "wrapAssistantText preserves bold SGR across wrap boundary" {
     const alloc = std.testing.allocator;
     const input = "\x1b[1mabcdef\x1b[22m";
@@ -2522,6 +3054,33 @@ test "wrapAssistantText recognizes paced list and quote markers in a theme's col
     const blockquote = try wrapAssistantText(alloc, rail ++ "abcdefghij", 7);
     defer alloc.free(blockquote);
     try std.testing.expectEqualStrings(rail ++ "abcde\n\x1b[38;2;240;240;240m\xe2\x94\x82 \x1b[39mfghij", blockquote);
+}
+
+test "wrapAssistantText finds a theme's close of several SGRs after a restore it cannot read" {
+    // From #6084's deep review (FXC-4335): the wrap took the `ESC[22m` in
+    // a bold and italic close for the whole close, and missed the space
+    // after an ordered marker and the bullet after a rail.
+    const alloc = std.testing.allocator;
+    var theme = shared_theme.fx_dark;
+    theme.list_marker_open = "\x1b[1;3;38;5;2m";
+    theme.quote_open = "\x1b[1;3;38;5;4;48;5;0m";
+    shared_theme.activate(theme);
+    defer shared_theme.activate(shared_theme.fx_dark);
+
+    // A collapsed log restores the state, not the line's own SGRs.
+    const list_restore = "\x1b[0m\x1b[1m\x1b[3m\x1b[38;5;2m";
+    const list_close = "\x1b[39m\x1b[22m\x1b[23m";
+    const ordered_marker = "\x1b[1;3;38;5;2m1" ++ list_restore ++ "2." ++ list_restore ++ list_close;
+    const ordered = try wrapAssistantText(alloc, ordered_marker ++ " abcdefgh", 10);
+    defer alloc.free(ordered);
+    try std.testing.expectEqualStrings(ordered_marker ++ " abcdef\n    gh", ordered);
+
+    const quote_restore = "\x1b[0m\x1b[1m\x1b[3m\x1b[38;5;4m\x1b[48;5;0m";
+    const rail = "\x1b[1;3;38;5;4;48;5;0m\xe2\x94\x82 " ++ quote_restore ++ "\x1b[39m\x1b[49m\x1b[22m\x1b[23m";
+    const bullet = "\x1b[1;3;38;5;2m\xe2\x80\xa2 " ++ list_close;
+    const quoted = try wrapAssistantText(alloc, rail ++ bullet ++ "abcdefgh", 9);
+    defer alloc.free(quoted);
+    try std.testing.expectEqualStrings(rail ++ bullet ++ "abcde\n\x1b[1;3;38;5;4;48;5;0m\xe2\x94\x82 \x1b[39m\x1b[49m\x1b[22m\x1b[23m  fgh", quoted);
 }
 
 test "wrapAssistantText indents paren-style ordered list continuations" {
@@ -2710,10 +3269,13 @@ test "wrapAssistantText indents pending and completed task list continuations" {
         pending,
     );
 
+    // The space inside the marker is the marker's, so no break, and the
+    // marker is no word before `alpha` that would let `beta` move down with
+    // `gamma`, as for a bullet (FXC-4136).
     const ordered = try wrapAssistantText(alloc, "\x1b[2m12.\x1b[22m \x1b[2m\xe2\x98\x90 \x1b[22malpha beta gamma", 20);
     defer alloc.free(ordered);
     try std.testing.expectEqualStrings(
-        "\x1b[2m12.\x1b[22m \x1b[2m\xe2\x98\x90 \x1b[22malpha\n      beta gamma",
+        "\x1b[2m12.\x1b[22m \x1b[2m\xe2\x98\x90 \x1b[22malpha beta\n      gamma",
         ordered,
     );
 
@@ -3294,6 +3856,120 @@ test "a prose wrap and a line's leading blanks step over a run of tabs past the 
     };
 }
 
+// From #5938's review (FXC-4277): a prose wrap with no source map stepped one
+// byte at a time over the blanks that a line's start drops, here tabs before
+// a mark, spaces after one, and tabs after a bullet.
+test "a prose wrap steps over a run of blanks that a line's start drops at once" {
+    const alloc = std.testing.allocator;
+    const Wrap = enum { plain, transcript };
+    const Run = struct { lead: []const u8, blank: u8, tail: []const u8 };
+    const runs = [_]Run{
+        .{ .lead = "", .blank = '\t', .tail = "\u{301}xyz" },
+        .{ .lead = "\u{301}", .blank = ' ', .tail = "xyz" },
+        .{ .lead = "\x1b[2m\xe2\x80\xa2 \x1b[22m", .blank = '\t', .tail = "\u{301}x\nabc" },
+    };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (std.enums.values(Wrap)) |wrap| for (runs) |run| for ([_]u16{ 10, 20, 80 }) |cols| {
+        var steps: [2]usize = undefined;
+        for ([_]usize{ 100, 100_000 }, 0..) |blank_count, index| {
+            text.clearRetainingCapacity();
+            try text.appendSlice(alloc, run.lead);
+            try text.appendNTimes(alloc, run.blank, blank_count);
+            try text.appendSlice(alloc, run.tail);
+            const before = test_wrap_steps;
+            switch (wrap) {
+                .plain => alloc.free(try wrapAssistantText(alloc, text.items, cols)),
+                .transcript => alloc.free(try wrapTranscriptAssistantTextInterruptible(alloc, text.items, cols, null)),
+            }
+            steps[index] = test_wrap_steps - before;
+        }
+        errdefer std.debug.print("{t} at {d} columns, run {f}: {d} steps for 100 blanks, {d} for 100000\n", .{ wrap, cols, std.zig.fmtString(run.lead), steps[0], steps[1] });
+        try std.testing.expectEqual(steps[0], steps[1]);
+    };
+}
+
+// From #5938's review (FXC-4277): the scan of a line's rest after a space that
+// wraps stepped one byte at a time over the blanks after it.
+test "the scan of a line's rest after a wrapping space steps over a run of blanks at once" {
+    const alloc = std.testing.allocator;
+    const tails = [_][]const u8{ "", "x", "\u{301}", "\t\u{301}x", "\nabc" };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (tails) |tail| for ([_]u16{ 10, 20, 80 }) |cols| {
+        var steps: [2]usize = undefined;
+        for ([_]usize{ 100, 100_000 }, 0..) |blank_count, index| {
+            // The row's text ends at its last column, so the first space wraps.
+            text.clearRetainingCapacity();
+            try text.appendNTimes(alloc, 'a', cols - gutterWidth(cols));
+            try text.appendNTimes(alloc, ' ', blank_count);
+            try text.appendSlice(alloc, tail);
+            const before = test_rest_of_line_steps;
+            alloc.free(try wrapTranscriptAssistantTextInterruptible(alloc, text.items, cols, null));
+            steps[index] = test_rest_of_line_steps - before;
+        }
+        errdefer std.debug.print("at {d} columns, tail {f}: {d} steps for 100 blanks, {d} for 100000\n", .{ cols, std.zig.fmtString(tail), steps[0], steps[1] });
+        try std.testing.expect(steps[0] > 0);
+        try std.testing.expectEqual(steps[0], steps[1]);
+    };
+}
+
+// From #5949's review (FXC-4277): the scans of a line's start read a long
+// footnote marker three times, and a long run of blanks twice, before the
+// wrap counted any of it as work, so a key pressed then waited for each
+// scan. Each scan now counts once it ends.
+test "a pending key stops a prose wrap after one scan of a long marker or run of blanks at a line's start" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        fn pending(context: *anyopaque) bool {
+            _ = context;
+            return true;
+        }
+    };
+    // More than the checkpoint's work between two polls.
+    const run_len = 3 * 4096;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    var context: u8 = 0;
+
+    // A footnote marker too wide for the row, which the wrap leaves out.
+    try text.appendSlice(alloc, "\x1b[2m[");
+    try text.appendNTimes(alloc, '1', run_len);
+    try text.appendSlice(alloc, "] \x1b[22mnote");
+    var checkpoint = build_checkpoint.BuildCheckpoint.init(&context, Probe.pending);
+    const digits_before = test_footnote_digit_steps;
+    try std.testing.expectError(error.InputPending, wrapTranscriptAssistantTextInterruptible(alloc, text.items, 20, &checkpoint));
+    try std.testing.expectEqual(@as(usize, run_len), test_footnote_digit_steps - digits_before);
+
+    // A mark and a run of spaces, the line's prose indent, which the line's
+    // start then drops.
+    text.clearRetainingCapacity();
+    try text.appendSlice(alloc, "\u{301}");
+    try text.appendNTimes(alloc, ' ', run_len);
+    try text.appendSlice(alloc, "word");
+    checkpoint = build_checkpoint.BuildCheckpoint.init(&context, Probe.pending);
+    const blanks_before = test_line_start_steps;
+    try std.testing.expectError(error.InputPending, wrapTranscriptAssistantTextInterruptible(alloc, text.items, 20, &checkpoint));
+    try std.testing.expectEqual(@as(usize, 0), test_line_start_steps - blanks_before);
+
+    // The loop's step over a dropped run counts the run's bytes too.
+    text.clearRetainingCapacity();
+    try text.appendNTimes(alloc, '\t', run_len);
+    checkpoint = build_checkpoint.BuildCheckpoint.init(&context, Probe.pending);
+    try std.testing.expectError(error.InputPending, droppedBlanksEnd(text.items, 0, .{ .from = 0, .until = run_len }, true, .{}, &checkpoint));
+
+    // Tabs and a mark that start a line, which its start drops, count as
+    // the work of the line's start, so the wrap stops before its loop takes
+    // a step (FXC-4306).
+    text.clearRetainingCapacity();
+    try text.appendNTimes(alloc, '\t', run_len);
+    try text.appendSlice(alloc, "\u{301}xyz");
+    checkpoint = build_checkpoint.BuildCheckpoint.init(&context, Probe.pending);
+    const steps_before = test_wrap_steps;
+    try std.testing.expectError(error.InputPending, wrapTranscriptAssistantTextInterruptible(alloc, text.items, 20, &checkpoint));
+    try std.testing.expectEqual(@as(usize, 0), test_wrap_steps - steps_before);
+}
+
 /// Fails unless each prose wrap of `text` at `cols` columns that has no
 /// source map gives the same bytes, and the same finished prefix, with the
 /// tab-run skip as one tab at a time, and so does the scan of the blanks that
@@ -3459,6 +4135,69 @@ test "wrapLiteralCommandOutput preserves and rows a pathological zero width run"
     try std.testing.expect(std.mem.count(u8, out, "\n") > 1);
 }
 
+// From gate2's check of #6053 (FXC-4327): a tab at a row's last column draws
+// no cell, but it ended the run of zero-width characters, so a row of tabs
+// and zero-width characters never reached the run's row bound and grew with
+// the text, and each tab kept a span that no reflow could use, since no
+// break came before it.
+test "a wrap bounds a row of tabs and zero-width characters and keeps no span for its tabs" {
+    const alloc = std.testing.allocator;
+    const Shape = struct { bytes: []const u8, mark: []const u8 };
+    const shapes = [_]Shape{
+        .{ .bytes = "\t\u{200b}", .mark = "\u{200b}" },
+        .{ .bytes = "\t\u{301}", .mark = "\u{301}" },
+        .{ .bytes = "\t\t\t\u{fe0f}", .mark = "\u{fe0f}" },
+        .{ .bytes = "\t\u{200d}\t", .mark = "\u{200d}" },
+    };
+    const count = 1000;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for (shapes) |shape| for ([_]u16{ 10, 80 }) |cols| {
+        text.clearRetainingCapacity();
+        try text.append(alloc, 'a');
+        for (0..count) |_| try text.appendSlice(alloc, shape.bytes);
+        errdefer std.debug.print("{d} of {f} at {d} columns\n", .{ count, std.zig.fmtString(shape.bytes), cols });
+        const spans = test_tab_spans;
+        const literal = try wrapLiteralCommandOutput(alloc, text.items, cols);
+        defer alloc.free(literal);
+        try std.testing.expectEqual(@as(usize, count), std.mem.count(u8, literal, shape.mark));
+        // Each run of zero-width characters between the cells a row draws,
+        // its letter and its tabs' spaces, ends its row at the bound.
+        var rows = std.mem.splitScalar(u8, literal, '\n');
+        while (rows.next()) |row| {
+            var runs = std.mem.tokenizeAny(u8, row, " a");
+            while (runs.next()) |run| {
+                errdefer std.debug.print("run of {d} bytes\n", .{run.len});
+                try std.testing.expect(std.mem.count(u8, run, shape.mark) * shape.mark.len <= literal_command_zero_width_row_byte_limit);
+            }
+        }
+        const prose = try wrapAssistantText(alloc, text.items, cols);
+        defer alloc.free(prose);
+        try std.testing.expectEqual(spans, test_tab_spans);
+    };
+}
+
+// From #6138's ship gate (FXC-4327): since a tab that draws no cell keeps a
+// run of zero-width characters going, the run's row bound can start a row
+// inside a run of tabs and marks. That row took no word from the line, so
+// the space before the next word was no break, and a word that did not fit
+// after the run's tabs was cut in two.
+test "a row that the zero-width bound starts keeps the space before the next word a break" {
+    const alloc = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for ([_][]const u8{ "\t\u{200b}", "\u{200b}" }) |unit| for ([_]bool{ true, false }) |tool| for ([_]u16{ 40, 80, 100 }) |cols| {
+        text.clearRetainingCapacity();
+        try text.append(alloc, 'a');
+        for (0..600) |_| try text.appendSlice(alloc, unit);
+        try text.appendSlice(alloc, " TAILMARK\n");
+        const out = if (tool) try wrapLiteralToolOutput(alloc, text.items, cols) else try wrapLiteralCommandOutput(alloc, text.items, cols);
+        defer alloc.free(out);
+        errdefer std.debug.print("{f} at {d} columns ({s}):\n{f}\n", .{ std.zig.fmtString(unit), cols, if (tool) "tool" else "command", std.zig.fmtString(out) });
+        try std.testing.expect(std.mem.find(u8, out, "TAILMARK") != null);
+    };
+}
+
 test "a link opening a guttered row keeps its theme color" {
     const alloc = std.testing.allocator;
     const link_style = shared_theme.current().link_style;
@@ -3571,16 +4310,102 @@ test "the orphan rule moves a word down only when it fits with the space before 
     const exact_word_command = try wrapLiteralCommandOutput(alloc, "y   r    b   abcdefghijk", 14);
     defer alloc.free(exact_word_command);
     try std.testing.expectEqualStrings("\u{2502} y   r    b\n\u{2502}  abcdefghijk", exact_word_command);
-    // The fit counts a tab inside the last word as no column, but the row
-    // draws it to its tab stop, so the word does not fit after the kept space
-    // after all. A row that starts with a kept space has no word before it,
-    // so the space is no break, and the word wraps on with no empty row.
+    // A tab inside the last word draws to its tab stop, so the fit counts it
+    // that way, and the word does not fit after the kept space: it wraps as
+    // the word as wide as the row does, with no empty row (FXC-4272).
     const tab_word = try wrapLiteralToolOutput(alloc, "y   r    b   a\tbcdefghijk", 16);
     defer alloc.free(tab_word);
-    try std.testing.expectEqualStrings("    y   r    b\n     a  bcdefghi\n    jk", tab_word);
+    try std.testing.expectEqualStrings("    y   r    b  \n    a   bcdefghi\n    jk", tab_word);
     const tab_word_command = try wrapLiteralCommandOutput(alloc, "y   r    b   a\tbcdefghijk", 14);
     defer alloc.free(tab_word_command);
-    try std.testing.expectEqualStrings("\u{2502} y   r    b\n\u{2502}  a    bcdefg\n\u{2502} hijk", tab_word_command);
+    try std.testing.expectEqualStrings("\u{2502} y   r    b  \n\u{2502} a     bcdefg\n\u{2502} hijk", tab_word_command);
+}
+
+// FXC-4272, FXC-4282: the orphan rule read a tab or a mark after the spaces
+// that follow a line's last word as one more word, so a line that ends with
+// them moved no word where the same line without them moved one. Its fit
+// check gave a tab before or in the last word no column, so it moved a word
+// down that the tab still kept from fitting, and the last word took a row
+// alone after all, one row more.
+test "the orphan rule reads the tabs and marks around a line's last word as the row draws them" {
+    const alloc = std.testing.allocator;
+    const Case = struct { text: []const u8, cols: u16, want: []const u8 };
+    for ([_]Case{
+        // Blanks after the last word end the line with it, as without them.
+        .{ .text = "aaaa bbbb cccc dddd \t", .cols = 14, .want = "aaaa bbbb\ncccc dddd    " },
+        .{ .text = "aaaa bbbb cccc dddd \t \t", .cols = 14, .want = "aaaa bbbb\ncccc dddd     " },
+        .{ .text = "aaaa bbbb cccc dddd\t \t", .cols = 14, .want = "aaaa bbbb\ncccc dddd     " },
+        // A mark after the space draws on it and starts no word either, also
+        // in a link. A word after the mark does.
+        .{ .text = "aaaa bbbb cccc dddd \u{301}", .cols = 14, .want = "aaaa bbbb\ncccc dddd \u{301}" },
+        .{ .text = "aaaa bbbb cccc dddd \x1b]8;;https://a.example\x1b\\\u{301}\x1b]8;;\x1b\\", .cols = 14, .want = "aaaa bbbb\ncccc dddd \u{301}" },
+        .{ .text = "aaaa bbbb cccc dddd \u{301}e", .cols = 14, .want = "aaaa bbbb cccc\ndddd \u{301}e" },
+        // The tab before the last word goes to the next tab stop, so
+        // `bbbbbbbbbbb \tcc` needs 18 columns and the last word stays alone.
+        // The wrap at the space takes the tab after it too (FXC-4181); a
+        // control byte between them keeps the tab on the next row.
+        .{ .text = "aaaa bbbbbbbbbbb \tcc", .cols = 16, .want = "aaaa bbbbbbbbbbb\ncc" },
+        .{ .text = "aaaa bbbbbbbbbbb \x07\tcc", .cols = 16, .want = "aaaa bbbbbbbbbbb\n\x07        cc" },
+        // `bbb \tcc` needs 10, so the word moves down.
+        .{ .text = "aaaaaaaaaaaa bbb \tcc", .cols = 16, .want = "aaaaaaaaaaaa\nbbb     cc" },
+        // A tab in the last word counts the same way.
+        .{ .text = "aaaa bbbbbbb c\tdd", .cols = 12, .want = "aaaa bbbbbbb\nc       dd" },
+    }) |case| {
+        errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.cols });
+        const out = try wrapAssistantText(alloc, case.text, case.cols);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(case.want, out);
+    }
+    // The prose wrap fuzz text, in the transcript's gutter, takes the same
+    // two rows with or without the blanks at its end.
+    for ([_][]const u8{ "ghij \tghij \tghijghij \tghij", "ghij \tghij \tghijghij \tghij \t" }) |text| {
+        errdefer std.debug.print("text {f}\n", .{std.zig.fmtString(text)});
+        const out = try wrapTranscriptAssistantTextInterruptible(alloc, text, 24, null);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("  ghij  ghij\n  ghijghij      ghij", std.mem.trimEnd(u8, out, " "));
+    }
+}
+
+// From #6065's deep review (FXC-4323): when the orphan rule's wrap keeps no
+// space, it drops the tabs and marks before the last word with the space, so
+// they take no column on the new row. Its fit check still gave each tab up
+// to 8 columns, so a word that fits without them did not fit with them, the
+// rule gave up, and the plain wrap left the row's last space on it, with the
+// background or the link that the space was in.
+test "the orphan rule fits the last word without the tabs and marks that its wrap drops" {
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://a.example\x1b\\";
+    const close = link_rows.link_close;
+    const Case = struct { text: []const u8, cols: u16, gutter: bool, want: []const u8 };
+    for ([_]Case{
+        .{ .text = "a  \tcc", .cols = 4, .gutter = true, .want = "  a\n  cc" },
+        .{ .text = "a  \t\u{301}cc", .cols = 4, .gutter = true, .want = "  a\n  cc" },
+        .{ .text = "\x1b[41ma  \tcc\x1b[0m", .cols = 4, .gutter = true, .want = "  \x1b[41ma\x1b[0m\n  \x1b[41mcc\x1b[0m" },
+        .{ .text = link ++ "a  \t" ++ close ++ "cc", .cols = 4, .gutter = true, .want = "  " ++ link ++ "a" ++ close ++ "\n  cc" },
+        .{ .text = "aaaa bbbb  \tccc", .cols = 10, .gutter = false, .want = "aaaa bbbb\nccc" },
+        // A tab after a style or a mark among the dropped tabs goes too.
+        .{ .text = "a  \t\x1b[1m\tcc\x1b[22m", .cols = 4, .gutter = true, .want = "  a\n  \x1b[1mcc\x1b[22m" },
+        .{ .text = "a  \t\u{301}\tcc", .cols = 4, .gutter = true, .want = "  a\n  cc" },
+        // From #6103's deep review (FXC-4364): a wide letter after the
+        // dropped tab, under an indent that leaves it one column. The
+        // row's first cell was read at the tab, as one column wide, so the
+        // indent seemed to fit, the letter did not, and the rule gave up.
+        .{ .text = "     \u{4e16} aa  \t\u{4e16}", .cols = 6, .gutter = false, .want = "     \n\u{4e16} aa\n\u{4e16}" },
+        .{ .text = "\x1b[41m     \u{4e16} aa  \t\u{4e16}\x1b[0m", .cols = 6, .gutter = false, .want = "\x1b[41m     \x1b[0m\n\x1b[41m\u{4e16} aa\x1b[0m\n\x1b[41m\u{4e16}\x1b[0m" },
+        .{ .text = "     \u{4e16} aa  \t\u{4e16}", .cols = 8, .gutter = true, .want = "       \n  \u{4e16} aa\n  \u{4e16}" },
+        .{ .text = "\x1b[2m100.\x1b[22m \u{4e16} aa  \t\u{4e16}", .cols = 6, .gutter = false, .want = "\x1b[2m100.\x1b[22m \n\u{4e16} aa\n\u{4e16}" },
+        .{ .text = "   \x1b[2m\u{2022} \x1b[22m\u{4e16} aa  \t\u{4e16}", .cols = 6, .gutter = false, .want = "   \x1b[2m\u{2022} \x1b[22m\n\u{4e16} aa\n\u{4e16}" },
+        .{ .text = "  \x1b[2m\u{2502} \x1b[22m\x1b[2m\u{2502} \x1b[22m\u{4e16} aaa  \t\u{4e16}", .cols = 7, .gutter = false, .want = "  \x1b[2m\u{2502} \x1b[22m\x1b[2m\u{2502} \x1b[22m\n\u{4e16} aaa\n\u{4e16}" },
+    }) |case| {
+        errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.cols });
+        const out = if (case.gutter)
+            try wrapTranscriptAssistantTextInterruptible(alloc, case.text, case.cols, null)
+        else
+            try wrapAssistantText(alloc, case.text, case.cols);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings(case.want, out);
+        try expectRetentionMapFindsLetters(alloc, case.text, case.cols);
+    }
 }
 
 // FXC-4143: a reflow moved the text after the row's last space down as it
@@ -3656,6 +4481,221 @@ test "a word that a reflow moves down draws its tab from its new column" {
     const open = try wrapTranscriptAssistantTextWithFinalityInterruptible(alloc, "aaaaa bbbbbb\tcc dd", 14, null, .open);
     defer alloc.free(open.bytes);
     try std.testing.expect(std.mem.find(u8, open.bytes, "bbbbbbc") == null);
+}
+
+// From #5964's deep review (FXC-4288): a tab at a row's last column draws no
+// space, and a reflow that moved it down drew it again but read it as no
+// cell. The orphan rule moved no word, so it dropped the space after the tab
+// and started the row's source past the tab; the bytes after the tab, such
+// as a style, a link's close, or a mark, went before its new spaces; and a
+// link that was due at the tab, or that the row above left open, did not
+// take the spaces. The review's texts are prose at 12 columns. Since #6024
+// (FXC-4181), a tab right after a break's spaces goes with the break, so in
+// the review's own prose no tab moves any more; a control byte between the
+// space and the tab keeps the tab off the break, and tool output keeps
+// every tab.
+test "a row that a reflow moves a tab to draws what its text draws when it starts a row" {
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://a.example\x1b\\";
+    const close = link_rows.link_close;
+    const texts = [_][]const u8{
+        "aaaaaaaaaaa \t cc",
+        "aaaaaaaaaaa \t cccc",
+        "aaaaaaaaaaa \t\x1b[41mcc\x1b[49m",
+        link ++ "aaaaaaaaaaa \tcc" ++ close,
+        link ++ "aaaaaaaaaaa \t" ++ close ++ "cc",
+        link ++ "aaaaaaaaaaa \t\x1b[1mcc\x1b[22m" ++ close,
+        "aaaaaaaaaaa " ++ link ++ "\tcc" ++ close,
+        "aaaaaaaaaaa \t\x07\u{301}cc",
+        // A link that opens between two such tabs takes only the second's
+        // spaces.
+        "aaaaaaaaaaa \t" ++ link ++ "\tc" ++ close,
+        // A control byte between the space and the tab keeps the tab off
+        // the break.
+        "aaaaaaaaaaa \x07\t cc",
+        "aaaaaaaaaaa \x07\t\x1b[41mcc\x1b[49m",
+        link ++ "aaaaaaaaaaa \x07\tcc" ++ close,
+        "aaaaaaaaaaa \x07" ++ link ++ "\tcc" ++ close,
+    };
+    for (texts) |text| {
+        try expectRowsDrawAsTheirText(alloc, text, 12, 0, .prose);
+        // The transcript's gutter moves the tab stops, and tool output
+        // draws its tabs the same way after its own indent.
+        try expectRowsDrawAsTheirText(alloc, text, 14, 2, .prose);
+        try expectRowsDrawAsTheirText(alloc, text, 16, full_detail_indent, .plain);
+    }
+    // The row keeps the space after the tab's 8 spaces, and when the last
+    // word does not fit after it, the rule moves nothing: the plain wrap
+    // leaves the row's break as it is and starts the next row at the word.
+    const kept = try wrapAssistantText(alloc, "aaaaaaaaaaa \x07\t cc", 12);
+    defer alloc.free(kept);
+    try std.testing.expectEqualStrings("aaaaaaaaaaa\n\x07         cc", kept);
+    const too_wide = try wrapAssistantText(alloc, "aaaaaaaaaaa \x07\t cccc", 12);
+    defer alloc.free(too_wide);
+    try std.testing.expectEqualStrings("aaaaaaaaaaa \x07\ncccc", too_wide);
+}
+
+// From #5964's deep review (FXC-4289): the texts of the test above, each one
+// shape at a time, crossed: each byte that can follow a tab that drew no
+// space, with and without a control byte that keeps the tab off the break,
+// in a link and outside one, before a last word that fits after the moved
+// tab and one that does not. A mark after a control byte there kept off the
+// break too, and the orphan rule's wrap, which moved no word, took it to
+// the next row, before the word that row starts at.
+test "a row that a reflow moves a tab to draws its text in every shape of the bytes after the tab" {
+    const alloc = std.testing.allocator;
+    const link = "\x1b]8;;https://a.example\x1b\\";
+    const close = link_rows.link_close;
+    const separators = [_][]const u8{ " \t", " \x07\t", " " };
+    const afters = [_][]const u8{ "", "\x1b[1m", "\x1b[41m", "\u{301}", "\x07", "\x07\u{301}", "\x1b[1m\u{301}", link, close, link ++ "\x1b[1m", close ++ "\u{301}", "\x07\x1b[1m\u{301}", "\u{301}\x07\u{301}" };
+    const words = [_][]const u8{ "cc", "cccc", "c d", " cc", "\u{301}cc" };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    for ([_]bool{ false, true }) |in_link| for (separators) |separator| for (afters) |after| for (words) |word| {
+        text.clearRetainingCapacity();
+        if (in_link) try text.appendSlice(alloc, link);
+        try text.appendSlice(alloc, "aaaaaaaaaaa");
+        try text.appendSlice(alloc, separator);
+        try text.appendSlice(alloc, after);
+        try text.appendSlice(alloc, word);
+        if (in_link) try text.appendSlice(alloc, close);
+        try expectRowsDrawAsTheirText(alloc, text.items, 12, 0, .prose);
+        try expectRowsDrawAsTheirText(alloc, text.items, 14, 2, .prose);
+        try expectRowsDrawAsTheirText(alloc, text.items, 16, full_detail_indent, .plain);
+        try expectRetentionMapFindsLetters(alloc, text.items, 14);
+    };
+}
+
+// From #5964's deep review (FXC-4289): tabs that follow each other in the
+// output joined one span also across an escape that writes nothing, so the
+// span's source range held the escape, and a reflow placed the escape's
+// point and the second tab's by the first tab's old spaces.
+test "row tabs join a span only when they follow it in the output and in the source" {
+    const alloc = std.testing.allocator;
+    var tabs: RowTabs = .{};
+    defer tabs.deinit(alloc);
+    // Two tabs at 4 and 5 in the source, with 3 and 8 spaces.
+    try tabs.add(alloc, 0, 10, 3, 4, 1, null);
+    try tabs.add(alloc, 0, 13, 8, 5, 1, null);
+    try std.testing.expectEqual(@as(usize, 1), tabs.spans.items.len);
+    try std.testing.expectEqual(@as(usize, 2), tabs.spans.items[0].count);
+    try std.testing.expectEqual(@as(usize, 6), tabs.spans.items[0].source_end);
+    // A link's close with no link open, 7 bytes from 6, writes nothing.
+    try tabs.add(alloc, 0, 21, 8, 13, 1, null);
+    try std.testing.expectEqual(@as(usize, 2), tabs.spans.items.len);
+    try std.testing.expectEqual(@as(usize, 6), tabs.spans.items[0].source_end);
+    try std.testing.expectEqual(@as(usize, 13), tabs.spans.items[1].source_start);
+    try std.testing.expectEqual(@as(usize, 14), tabs.spans.items[1].source_end);
+}
+
+// FXC-4289: at 65535 columns the column after a character on the row's last
+// column is 65536, past u16, and the wrap overflowed.
+test "a wrap at 65535 columns draws its rows at most 65534 wide" {
+    const alloc = std.testing.allocator;
+    const text = try alloc.alloc(u8, 70_000);
+    defer alloc.free(text);
+    @memset(text, 'a');
+    for ([_]u16{ 65534, 65535 }) |cols| for ([_]bool{ false, true }) |transcript| {
+        const out = if (transcript)
+            try wrapTranscriptAssistantTextInterruptible(alloc, text, cols, null)
+        else
+            try wrapAssistantText(alloc, text, cols);
+        defer alloc.free(out);
+        var rows = std.mem.splitScalar(u8, out, '\n');
+        var count: usize = 0;
+        while (rows.next()) |row| : (count += 1) {
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row) <= 65534);
+        }
+        try std.testing.expectEqual(@as(usize, 2), count);
+    };
+}
+
+/// Fails unless each row of `text` wrapped at `cols` after `gutter` columns,
+/// after the first row, draws what the text from the row's first source byte
+/// draws as its first row, after the styles and the link that the text
+/// before that byte leaves on: the same cells, each in the same styles and
+/// link (`drawnCells`).
+fn expectRowsDrawAsTheirText(alloc: Allocator, text: []const u8, cols: u16, gutter: u16, literal: Literal) !void {
+    var map: RetentionSourceMap = .{};
+    defer map.deinit(alloc);
+    const wrapped = try wrapAssistantTextWithBaseGutter(alloc, text, cols, gutter, .question_mark, literal, null, null, &map, .closed, null);
+    defer alloc.free(wrapped);
+    errdefer std.debug.print("text {f} at {d} columns ({t}) wraps to {f}\n", .{ std.zig.fmtString(text), cols, literal, std.zig.fmtString(wrapped) });
+    // The map's rows start with the first row's, at the text's start.
+    try std.testing.expectEqual(@as(usize, 0), map.rows.items[0]);
+    var rows = std.mem.splitScalar(u8, wrapped, '\n');
+    _ = rows.next();
+    for (map.rows.items[1..]) |start| {
+        const row = rows.next() orelse return error.TestUnexpectedResult;
+        var style: assistant_pacer.SgrState = .{};
+        var index: usize = 0;
+        while (std.mem.findScalarPos(u8, text[0..start], index, 0x1b)) |escape| {
+            const end = @max(display_width.ansiSequenceEnd(text[0..start], escape), escape + 1);
+            style.apply(text[escape..end]);
+            index = end;
+        }
+        var carried_link: ?[]const u8 = null;
+        link_rows.updateLink(text[0..start], &carried_link);
+        var alone: std.ArrayList(u8) = .empty;
+        defer alone.deinit(alloc);
+        var opens: [assistant_pacer.SgrState.max_opens_bytes]u8 = undefined;
+        try alone.appendSlice(alloc, opens[0..style.writeOpens(&opens)]);
+        if (carried_link) |opener| try alone.appendSlice(alloc, opener);
+        try alone.appendSlice(alloc, text[start..]);
+        const alone_wrapped = try wrapAssistantTextWithBaseGutter(alloc, alone.items, cols, gutter, .question_mark, literal, null, null, null, .closed, null);
+        defer alloc.free(alone_wrapped);
+        const first_row = alone_wrapped[0 .. std.mem.findScalar(u8, alone_wrapped, '\n') orelse alone_wrapped.len];
+        const want = try drawnCells(alloc, first_row);
+        defer alloc.free(want);
+        const got = try drawnCells(alloc, row);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(want, got);
+    }
+    try std.testing.expect(rows.next() == null);
+}
+
+/// `row` as it draws: each cell, and each mark, after the styles and the
+/// link it draws in, which are written again only where they change. Rows
+/// whose escapes or control bytes differ but draw the same cells the same
+/// way give the same text. The caller owns it.
+fn drawnCells(alloc: Allocator, row: []const u8) ![]u8 {
+    const max_opens_bytes = assistant_pacer.SgrState.max_opens_bytes;
+    var drawn: std.ArrayList(u8) = .empty;
+    errdefer drawn.deinit(alloc);
+    var style: assistant_pacer.SgrState = .{};
+    var link: ?[]const u8 = null;
+    var drawn_opens: [max_opens_bytes]u8 = undefined;
+    var drawn_opens_len: usize = 0;
+    var drawn_link: ?[]const u8 = null;
+    var index: usize = 0;
+    while (index < row.len) {
+        if (row[index] == 0x1b) {
+            const end = @max(display_width.ansiSequenceEnd(row, index), index + 1);
+            style.apply(row[index..end]);
+            link_rows.updateLink(row[index..end], &link);
+            index = end;
+            continue;
+        }
+        if (row[index] < 0x20) {
+            index += 1;
+            continue;
+        }
+        var opens: [max_opens_bytes]u8 = undefined;
+        const opens_len = style.writeOpens(&opens);
+        const link_changed = if (link) |open| drawn_link == null or !std.mem.eql(u8, open, drawn_link.?) else drawn_link != null;
+        if (link_changed or !std.mem.eql(u8, opens[0..opens_len], drawn_opens[0..drawn_opens_len])) {
+            try drawn.appendSlice(alloc, "\x1b[0m");
+            try drawn.appendSlice(alloc, opens[0..opens_len]);
+            try drawn.appendSlice(alloc, link orelse link_rows.link_close);
+            @memcpy(drawn_opens[0..opens_len], opens[0..opens_len]);
+            drawn_opens_len = opens_len;
+            drawn_link = link;
+        }
+        const unit_len = @max(display_width.displayUnitAt(row, index).byte_len, 1);
+        try drawn.appendSlice(alloc, row[index .. index + unit_len]);
+        index += unit_len;
+    }
+    return drawn.toOwnedSlice(alloc);
 }
 
 /// Fails unless the retention map of `text` at `cols` keeps its points in
@@ -4216,14 +5256,6 @@ const ProseWrapTexts = struct {
         defer held.deinit(alloc);
         var held_escapes: std.ArrayList(u8) = .empty;
         defer held_escapes.deinit(alloc);
-        // What the line holds before its first cell or tab: nothing yet,
-        // spaces, marks, or spaces and then marks. The prose indent reads a
-        // mark as the line's first cell (FXC-4129), so a blank after the
-        // marks gives the line an indent other than the one that the same
-        // blank without the marks gives: a tab after spaces and marks does
-        // not end the indent, and a space after marks does not grow it.
-        // Until that is fixed, the texts leave out such a blank.
-        var lead: enum { start, spaces, marks, spaces_and_mark, done } = .start;
         // Whether the line drew a character yet, and a space after one,
         // where the wrap can break. An open line ends a word at a tab where
         // the orphan rule does not (FXC-4144), so the open line's rule
@@ -4231,47 +5263,24 @@ const ProseWrapTexts = struct {
         // until that is fixed. A marker's own space is no break.
         var line_draws = false;
         var line_breaks = false;
-        // The blanks right before the next piece: spaces, or spaces and then
-        // a tab. A mark after them draws on the tab's blank cells when a
-        // wrap drops the spaces (FXC-4181), so the texts leave that mark out
-        // until it is fixed.
-        var blank_run: enum { none, spaces, spaces_then_tab } = .none;
         for (choices) |choice| {
             const piece = prose_wrap_pieces[choice % prose_wrap_pieces.len];
             switch (piece.kind) {
                 .cells => {
-                    lead = .done;
                     line_draws = true;
-                    blank_run = .none;
                 },
                 .blank => if (piece.bytes[0] == '\t') {
-                    if (lead == .spaces_and_mark) continue;
-                    lead = .done;
                     if (line_breaks) self.last_line_tab_after_break = true;
-                    if (blank_run != .none) blank_run = .spaces_then_tab;
                 } else {
-                    if (lead == .marks or lead == .spaces_and_mark) continue;
-                    if (lead == .start) lead = .spaces;
                     if (line_draws) line_breaks = true;
-                    blank_run = .spaces;
                 },
-                .mark => {
-                    if (blank_run == .spaces_then_tab) continue;
-                    lead = switch (lead) {
-                        .start => .marks,
-                        .spaces => .spaces_and_mark,
-                        else => lead,
-                    };
-                },
-                .escape => {},
+                .mark, .escape => {},
                 .line_break => {
                     const marker = piece.bytes[1..];
                     const marker_draws = std.mem.trim(u8, marker, " ").len > 0;
-                    lead = if (marker.len == 0) .start else if (marker_draws) .done else .spaces;
                     line_draws = marker_draws;
                     line_breaks = false;
                     self.last_line_tab_after_break = false;
-                    blank_run = if (marker.len > 0 and !marker_draws) .spaces else .none;
                 },
             }
             try self.text.appendSlice(alloc, piece.bytes);
@@ -4472,6 +5481,34 @@ test "the prose wrap keeps its rules on fuzzed texts of words, blanks, marks, st
             // text without marks dropped its indent there and took fewer
             // rows (FXC-4129).
             "\x08\x44\xf1\xf1\x68\xe0\xf7\x61\xc1\x08\x05\x68\xe0\xf7\x61\xc1\x08\x05\x4a\x58\x26\x4f\x57\x56\x28\x50\x1a\xc9\x37\x44\x67\x58\xd9\x9b\x0d\xd5\x7e\xd9\x48\x21\x9a\x84\xc6\x4f\x13\xc0\x44\xce\x98\xf3\xc8\x4c\xe4\xbd\xfa\x3f\x45\xb9\xfb\xde",
+            // At 8 columns a quote line's text is spaces, a tab that draws
+            // no space, a mark, and a word that does not fit. The reflow at
+            // the spaces took the mark but not the tab before it, so the text
+            // with marks and the text without them broke the row in other
+            // places (FXC-4181).
+            "\x07\xb7\x86\xe3\x92\x09\x25\xba\x0a\xb5\xa0\x49\xb5\x32\xb8\xd8\x89\xee\xe0\x61\x67\x19\x43\xf2\xb9\xf7\x04\x97\x82\x14\x5e\x12\x61\xb1\xb2\x28\xed\x7b\x36\x91",
+            // At 24 columns a line ends with a space and a tab after its last
+            // word. The orphan rule read that tab as one more word, so it
+            // moved no word where the text without them moved one
+            // (FXC-4272).
+            "\x17\x03\x09\xf3\x03\x09\xf3\x77\x03\x09\xf3\x03\x09\xf3",
+            // At 21 columns the text without marks moved a word down with the
+            // line's last word, a tab and `\u{6f22}x`, which then did not fit
+            // after all. The text read a mark after the last space as one
+            // more word and moved none, so it took one row fewer (FXC-4282).
+            "\xec\xcb\x94\xf1\x00\x63\xec\xcb\x94\xf1\xd6\x40\x7d\x83\xad\x93",
+            // At 8 columns a line starts with blanks that give it a prose
+            // indent too wide for the row, so its rows after the first draw
+            // none, but the reflows measured them with it and moved no word.
+            // The text with marks among the blanks takes no indent, so the
+            // two broke their rows in other places (FXC-4259).
+            "\xf7\x0a\x27\x2d\x27\x66\x43\x40\x43\x8a\x47\xb0\xda\x04\xd5\x40\x43\x8a\x47\xb0\xda\x04\x15\xb0\xda\x04\x15\x84\x40\x2e\x40\x43\x8a\x47\xb0\xda\x04\xd5\x40\x43\x8a\x47\xb0\xda\x04\x15\x84\x40\x2e\xb8\x12\x95\x31\x3d\x93\x15\x81\x42\x95\xf7\x0a",
+            // At 5 columns a list item's text is two spaces, a mark, and a
+            // wide character. Once the orphan rule measured the row by that
+            // character, the closed line drew it right after the gutter, but
+            // the open line's wrap at the second space still drew the item's
+            // indent first and then moved the character on (FXC-4259).
+            "\x04\x15\x0a\x00\x05\x08\x06\x6b\xa9\xb8\xd8\xd0",
         }) ++ @import("fuzz_corpus").prose_wrap.*),
     });
 }
@@ -4545,6 +5582,55 @@ test "a wrap at a break drops the zero-width characters after its spaces with th
     defer alloc.free(wrapped);
     try std.testing.expectEqualStrings("  x a\n  bc", wrapped);
     try expectNoMarkOnRowBlanks(wrapped, 8);
+}
+
+// From #5749's deep review (FXC-4181): a wrap at a break dropped its spaces
+// but stopped at a tab after them, so the next row started with the tab, and
+// a mark after it drew on the tab's blank cells or on the gutter, or took a
+// row of its own. A tab draws no cell of the line's own, so each wrap drops
+// it with the spaces and the marks after it, as the line's start does
+// (FXC-4024).
+test "a wrap at a break drops the tabs after its spaces and the marks after them" {
+    for ([_]MarksCase{
+        // The wrap at a space that does not fit.
+        .{ .text = "a \t\u{301}b", .cols = 3, .want = "  a\n  b" },
+        .{ .text = "a \t\t\u{301}b", .cols = 3, .want = "  a\n  b" },
+        .{ .text = "a \t \u{301}b", .cols = 3, .want = "  a\n  b" },
+        .{ .text = "a \t\x1b[1m\u{301}b\x1b[22m", .cols = 3, .want = "  a\n  \x1b[1mb\x1b[22m" },
+        // The orphan rule's wrap that keeps no space.
+        .{ .text = "a  \t\u{301}c", .cols = 4, .want = "  a\n  c" },
+        // The reflow at a break when the word after the tab does not fit.
+        .{ .text = "ab \t\u{301}cd", .cols = 7, .want = "  ab\n  cd" },
+        .{ .text = "ab \t\u{301}cd", .cols = 9, .want = "  ab\n  cd" },
+        .{ .text = "aaaa \t\u{301}bbbb", .cols = 10, .want = "  aaaa\n  bbbb" },
+        // A tab at the row's last column draws no space, and still goes
+        // with the break: the reflow does not draw it again (FXC-4143).
+        .{ .text = "aaaaaa \tbb", .cols = 10, .want = "  aaaaaa\n  bb" },
+        .{ .text = "aaaaaa \t\u{301}bb", .cols = 10, .want = "  aaaaaa\n  bb" },
+        // A tab with no mark after it goes too, so the row starts at the word.
+        .{ .text = "a  \tc", .cols = 4, .want = "  a\n  c" },
+    }) |case| {
+        errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.cols });
+        try expectMarksCase(case);
+    }
+    // While the line is open its last words wait, so only the closed rows.
+    const alloc = std.testing.allocator;
+    const wrapped = try wrapTranscriptAssistantTextInterruptible(alloc, "x a \t\u{200b}bc", 8, null);
+    defer alloc.free(wrapped);
+    try std.testing.expectEqualStrings("  x a\n  bc", wrapped);
+    try expectNoMarkOnRowBlanks(wrapped, 8);
+    // Each wrap's next row starts at the word's first byte.
+    const Start = struct { text: []const u8, cols: u16, word: usize };
+    for ([_]Start{
+        .{ .text = "a \t\u{301}b", .cols = 3, .word = 5 },
+        .{ .text = "a  \t\u{301}c", .cols = 4, .word = 6 },
+        .{ .text = "ab \t\u{301}cd", .cols = 7, .word = 6 },
+    }) |start| {
+        errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(start.text), start.cols });
+        var map = try retentionSourceMap(alloc, start.text, start.cols);
+        defer map.deinit(alloc);
+        try std.testing.expectEqualSlices(usize, &.{ 0, start.word }, map.rows.items);
+    }
 }
 
 // From #5572's deep review (FXC-3993, B3): the blanks that start a line
@@ -4887,8 +5973,10 @@ fn expectDrawsText(wrapped: []const u8, want: []const u8) !void {
 // the row held no cell yet: after the tab and mark that the line's start
 // drops, or after a tab, a space, or a mark of the line's own. A marker too
 // wide for the row then went with its text, so `\t\u{301}` before fx's dim
-// footnote prefix drew nothing at 2 to 4 columns.
-test "a footnote prefix after a line's own blanks and marks keeps its text" {
+// footnote prefix drew nothing at 2 to 4 columns. #5901's review
+// (FXC-4293) added the definition prefix, a control byte, text in the plain
+// wrap, and a carriage return.
+test "a footnote or definition prefix after a line's own blanks, marks, or text keeps its text" {
     const alloc = std.testing.allocator;
     const Case = struct { text: []const u8, cols: u16, plain: []const u8, prose: []const u8 };
     for ([_]Case{
@@ -4906,6 +5994,18 @@ test "a footnote prefix after a line's own blanks and marks keeps its text" {
         // A line has one marker: after the wrap leaves one out, the same
         // bytes again are the line's text.
         .{ .text = "\x1b[2m[1] \x1b[22m\x1b[2m[2] \x1b[22m", .cols = 4, .plain = "\x1b[2m[2] \x1b[22m", .prose = "  \x1b[2m[2\x1b[0m\n  \x1b[2m] \x1b[22m" },
+        // A definition's prefix after a tab, after text, or after a prefix
+        // that the wrap left out is the line's text too. Its spaces draw, or
+        // go with a break, and the words on each side of it stay apart.
+        .{ .text = "\t\x1b[2m  \x1b[22mbc", .cols = 2, .plain = " \x1b[2m \x1b[0m\n\x1b[2m\x1b[22mbc", .prose = " \x1b[2m \x1b[0m\n \x1b[2m\x1b[22mb\n c" },
+        .{ .text = "a\x1b[2m  \x1b[22mbc", .cols = 2, .plain = "a\x1b[2m\x1b[0m\n\x1b[2m\x1b[22mbc", .prose = " a\x1b[2m\x1b[0m\n \x1b[2m\x1b[22mb\n c" },
+        .{ .text = "\x1b[2m  \x1b[22m\x1b[2m  \x1b[22mbc", .cols = 4, .plain = "\x1b[2m  \x1b[22m\x1b[2m  \x1b[22m\n  bc", .prose = "  \x1b[2m  \x1b[22m\n  bc" },
+        // A control byte of the line's own is not an escape, so a prefix
+        // after it is text.
+        .{ .text = "\x07\x1b[2m[1] \x1b[22mbc", .cols = 4, .plain = "\x07\x1b[2m[1]\x1b[0m\n\x1b[2m\x1b[22mbc", .prose = "  \x1b[2m[1\x1b[0m\n  \x1b[2m]\x1b[0m\n  \x1b[2m\x1b[22mbc" },
+        // A carriage return starts a line, as a line feed does, so a marker
+        // after it that does not fit still goes.
+        .{ .text = "a\r\x1b[2m[1] \x1b[22mbc", .cols = 4, .plain = "a\rbc", .prose = "  a\r  bc" },
     }) |case| {
         errdefer std.debug.print("text {f} at {d} columns\n", .{ std.zig.fmtString(case.text), case.cols });
         const plain = try wrapAssistantText(alloc, case.text, case.cols);
@@ -4927,6 +6027,10 @@ test "a footnote prefix after a line's own blanks and marks keeps its text" {
         .{ .text = "\u{301}   \x1b[2m[1] \x1b[22m", .want = "[1]" },
         .{ .text = "\t\x1b[2m[1] \x1b[22m", .want = "[1]" },
         .{ .text = "   \x1b[2m[1] \x1b[22m", .want = "[1]" },
+        // The plain wrap starts no row with a gutter, so its row counts no
+        // cell after visible text, and only the line's start tells the
+        // prefix after the text from a marker.
+        .{ .text = "a\x1b[2m[1] \x1b[22m", .want = "a[1]" },
     }) |case| {
         var cols: u16 = 1;
         while (cols <= 12) : (cols += 1) {

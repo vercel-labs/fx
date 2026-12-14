@@ -5,6 +5,7 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const profiles = @import("../profiles/profiles.zig");
 const themes = @import("../themes/themes.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
+const credentials = @import("../auth/credentials.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const self_exe = @import("../shared/self_exe.zig");
@@ -138,7 +139,8 @@ const CollectOptions = struct {
     /// The areas whose checks run. The header's fields load either way.
     areas: Selection = .full,
     /// fx's tools, so a rule or a profile that names none of them gets a
-    /// warning; null warns only of a name fx no longer uses.
+    /// warning; null leaves out only the warnings that need that list: a name
+    /// that is none of fx's tools.
     tools: ?tool_dispatch.Registry = null,
     /// The configured MCP servers' names, for the advice of a rule warning
     /// (`control_names.Known`).
@@ -284,7 +286,6 @@ fn appendPermissionRuleChecks(checks: *std.ArrayList(Check), alloc: Allocator, r
 /// longer uses, or no tool of fx (`control_names.writeProfileWarning`), for
 /// every profile `fx --profile` and a subagent could start.
 fn appendProfileToolChecks(checks: *std.ArrayList(Check), alloc: Allocator, workspace_root: []const u8, tools: ?tool_dispatch.Registry) !void {
-    const known = tools orelse tool_dispatch.Registry{ .tools = &.{} };
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -293,11 +294,9 @@ fn appendProfileToolChecks(checks: *std.ArrayList(Check), alloc: Allocator, work
     for (entries) |entry| {
         const listed = entry.tools orelse continue;
         for (listed) |name| {
-            // With no list of fx's tools, only a retired name is found.
-            if (tools == null and !control_names.isRetired(if (name.len > 1 and name[0] == '!') name[1..] else name)) continue;
             var text: std.Io.Writer.Allocating = .init(alloc);
             errdefer text.deinit();
-            const warned = control_names.writeProfileWarning(&text.writer, entry.name, name, known) catch return error.OutOfMemory;
+            const warned = control_names.writeProfileWarning(&text.writer, entry.name, name, tools) catch return error.OutOfMemory;
             if (!warned) {
                 text.deinit();
                 continue;
@@ -482,7 +481,7 @@ pub fn loginCommand(provider: model_provider.ProviderId) []const u8 {
         .gateway => "fx login",
         .codex => "fx login codex",
         .grok => "fx login grok",
-        .google => "set GEMINI_API_KEY",
+        .google => credentials.google_login_options,
         .configured => profile_paths.displayText("check the connection's auth in ~/.fx/settings.json or its mod"),
     };
 }
@@ -936,6 +935,7 @@ fn appendSkillDiagnosticCheck(checks: *std.ArrayList(Check), alloc: Allocator, d
         .candidate => switch (diagnostic.cause) {
             .invalid_metadata => .{ "was skipped: its SKILL.md frontmatter is invalid", "use one safe name and a short description in its frontmatter" },
             .linked_candidate_unavailable => .{ "was skipped: its link does not lead to a readable folder", "repair or remove the link" },
+            .link_not_followed => .{ "was skipped: it is a link, and fx follows no links in this folder", "move the skill folder here, or link it from ~/.agents/skills instead" },
             .unreadable => .{ "was skipped: SKILL.md cannot be read", "fix the file type or permissions of SKILL.md" },
             .oversized => .{ "was skipped: its frontmatter is too large", "shorten its name and description" },
         },
@@ -1895,7 +1895,7 @@ fn checkEverySkillDiagnostic(alloc: Allocator) !void {
     defer releaseChecks(alloc, &checks);
     var count: usize = 0;
     for ([_]skill_runtime.SkillDiagnosticScope{ .root, .candidate }) |scope| {
-        const causes = [_]skill_runtime.SkillDiagnosticCause{ .{ .invalid_metadata = .missing_name }, .linked_candidate_unavailable, .unreadable, .oversized };
+        const causes = [_]skill_runtime.SkillDiagnosticCause{ .{ .invalid_metadata = .missing_name }, .linked_candidate_unavailable, .link_not_followed, .unreadable, .oversized };
         for (causes) |cause| {
             // A mod's skill names its mod, so the place is a second allocation before the detail.
             const places = [_]struct { []const u8, skill_runtime.SkillSource }{
@@ -1910,8 +1910,9 @@ fn checkEverySkillDiagnostic(alloc: Allocator) !void {
     }
     try std.testing.expectEqual(count, checks.items.len);
     try std.testing.expectEqualStrings("fix access to that folder", checks.items[0].fix.?);
-    try std.testing.expectEqualStrings("use one safe name and a short description in its frontmatter", checks.items[8].fix.?);
-    try std.testing.expectEqualStrings("shorten its name and description", checks.items[14].fix.?);
+    try std.testing.expectEqualStrings("use one safe name and a short description in its frontmatter", checks.items[10].fix.?);
+    try std.testing.expectEqualStrings("move the skill folder here, or link it from ~/.agents/skills instead", checks.items[14].fix.?);
+    try std.testing.expectEqualStrings("shorten its name and description", checks.items[18].fix.?);
     try std.testing.expectEqualStrings("mod glm: /h/.fx/mods/.store/glm-0123456789abcdef/skills/bad could not be read, so some skills may be missing", checks.items[1].detail);
 }
 

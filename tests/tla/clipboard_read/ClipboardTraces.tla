@@ -15,21 +15,26 @@ ImageTrace == <<
 >>
 
 \* A hung osascript stops at the deadline, and the next Ctrl+V reads again;
-\* with no image it pastes the clipboard text.
+\* with no image the loop goes on with the text read, and pastes the text.
 TimeoutTrace == <<
     [name |-> "Press", key |-> "ctrlv"], [name |-> "Paste", seen |-> "none"],
     [name |-> "TimeOut"], [name |-> "Collect", seen |-> "timed_out"],
     [name |-> "Press", key |-> "ctrlv"], [name |-> "Paste", seen |-> "none"],
-    [name |-> "ChildExits", result |-> "no_image"], [name |-> "Collect", seen |-> "text"]
+    [name |-> "ChildExits", result |-> "no_image"], [name |-> "Collect", seen |-> "none"],
+    [name |-> "TextStart"], [name |-> "ChildExits", result |-> "no_image"],
+    [name |-> "Collect", seen |-> "text"]
 >>
 
 \* /paste says it is reading and, with no image, shows the notice; Ctrl+V
-\* starts silently and, with no image, pastes the text.
+\* starts silently and, with no image, goes on with the text read and
+\* pastes the text.
 NoImageTrace == <<
     [name |-> "Press", key |-> "paste"], [name |-> "Paste", seen |-> "reading"],
     [name |-> "ChildExits", result |-> "no_image"], [name |-> "Collect", seen |-> "no_image"],
     [name |-> "Press", key |-> "ctrlv"], [name |-> "Paste", seen |-> "none"],
-    [name |-> "ChildExits", result |-> "no_image"], [name |-> "Collect", seen |-> "text"]
+    [name |-> "ChildExits", result |-> "no_image"], [name |-> "Collect", seen |-> "none"],
+    [name |-> "TextStart"], [name |-> "ChildExits", result |-> "no_image"],
+    [name |-> "Collect", seen |-> "text"]
 >>
 
 \* A /paste that pastes clipboard text is not the design.

@@ -263,6 +263,11 @@ class Run {
       if (expect === "text") return count(await this.screen(), key) > count(this.beforePaste, key);
       return count(this.notes(), key) > count(this.notesBeforePaste, key);
     }, WAIT_MS);
+    if (expect === "text") {
+      // With no image, the loop goes on with the text read in a new task,
+      // whose stub pbpaste answers at once: the screen shows only the text.
+      this.steps.push({ name: "Collect", seen: "none" }, { name: "TextStart" }, { name: "ChildExits", result: "no_image" });
+    }
     this.steps.push({ name: "Collect", seen: seen ? expect : "none" });
     if (!seen) this.broken = true;
   }

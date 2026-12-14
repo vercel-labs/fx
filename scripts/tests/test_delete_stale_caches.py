@@ -25,7 +25,7 @@ import unittest
 from unittest import mock
 
 from scripts import delete_stale_caches as stale
-from scripts.tests.workflow_text import WORKFLOWS, has_line, top_level_block, workflow_job, workflow_jobs
+from scripts.tests.workflow_text import WORKFLOWS, has_line, run_script, top_level_block, workflow_job, workflow_jobs, workflow_step
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 BINARY_SIZE = WORKFLOWS / "binary-size.yml"
@@ -35,6 +35,14 @@ PREFIX = "binary-size-base-v1-x86_64-linux-zig-"
 KEEP = f"-{HEAD}"
 JOB = "prune-base-cache"
 TARGETS = ["x86_64-linux", "aarch64-linux", "x86_64-macos", "aarch64-macos"]
+PRUNE_STEP = "      - name: Delete entries no job read for 12 hours\n"
+
+
+def prune_script(job: str) -> str:
+    """The script of the job's prune step: its own `run: |` block, read from
+    the whole line at the step's key indent. A step that lost its `run:`
+    raises instead of reading a deeper copy of the line or the next step."""
+    return run_script(workflow_step(job, PRUNE_STEP), "        ").strip() + "\n"
 
 
 def key(target: str, commit: str) -> str:
@@ -437,17 +445,23 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('--keep-suffix="-$HEAD_SHA"', self.job)
         self.assertTrue(has_line(self.job, "HEAD_SHA: ${{ github.sha }}", indent="      "))
 
+    def test_a_prune_step_that_no_longer_runs_its_script_is_found(self) -> None:
+        # The step's `run:` became another key, whose block holds a deeper
+        # copy of the line above the same script.
+        broken = self.job.replace(
+            PRUNE_STEP + "        run: |\n",
+            PRUNE_STEP + "        with:\n          script: |\n            run: |\n",
+            1,
+        )
+        self.assertNotEqual(self.job, broken)
+        with self.assertRaisesRegex(ValueError, "no step line"):
+            prune_script(broken)
+
     def test_a_failed_target_does_not_stop_the_others(self) -> None:
         # The step's own script, run as GitHub runs it (bash -e, pipefail),
         # with a python3 that fails for the first target and a fake gh that
         # lists one stale entry of each target.
-        start = self.job.index("        run: |\n", self.job.index("- name: Delete entries no job read for 12 hours")) + len("        run: |\n")
-        lines = []
-        for line in self.job[start:].splitlines():
-            if not line.startswith("          ") and line.strip():
-                break
-            lines.append(line[10:])
-        script = "\n".join(lines).strip() + "\n"
+        script = prune_script(self.job)
         with tempfile.TemporaryDirectory() as tmp:
             folder = pathlib.Path(tmp)
             fake = folder / "bin"

@@ -157,6 +157,8 @@ function createRuntime(options) {
   const streams = new Map();
   const httpRequests = new Set();
   const steering = [];
+  // A journal takes an input id once per turn (journal.zig input_accepted).
+  const steeringIds = new Set();
   let steeringBytes = 0;
   let steeringOpen = false;
   // A steer that cannot join the running turn waits to run next.
@@ -475,6 +477,7 @@ function createRuntime(options) {
 
   function clearSteering() {
     steering.length = 0;
+    steeringIds.clear();
     steeringBytes = 0;
     steeringHandoff = false;
     if (yieldRequested && options.traceWasi) console.error("fx host cleared a yield request as a prompt opened");
@@ -498,6 +501,10 @@ function createRuntime(options) {
     }
     if (steering.length >= maxSteeringMessages || value.length > maxSteeringQueueBytes - steeringBytes) {
       throw new Error("steering queue is full");
+    }
+    if (id) {
+      if (steeringIds.has(id)) throw new Error("Invalid or repeated input id");
+      steeringIds.add(id);
     }
     steering.push({ id, value });
     steeringBytes += value.length;

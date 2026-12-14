@@ -1283,6 +1283,34 @@ pub fn Runtime(comptime App: type) type {
             return child.hasUnapplied(&child.screen.pacer, .live);
         }
 
+        /// The address of the hidden agent whose drain this loop pass
+        /// guarantees (`app_worker_runtime.DrainPass`): a different one of
+        /// those with queued events each pass, or null when none has any.
+        pub fn guaranteedDrainKey(app: *App, pass_number: u64) ?usize {
+            const main_waits = mainHidden(app) and app.main_agent.worker.hasPendingEvents();
+            var waiting: usize = @intFromBool(main_waits);
+            for (app.child_agents.items) |child| {
+                if (child != app.agent_on_screen and child.agent.worker.hasPendingEvents()) waiting += 1;
+            }
+            var pick = app_worker_runtime.guaranteedDrainIndex(waiting, pass_number) orelse return null;
+            if (main_waits) {
+                if (pick == 0) return @intFromPtr(&app.main_agent);
+                pick -= 1;
+            }
+            for (app.child_agents.items) |child| {
+                if (child == app.agent_on_screen or !child.agent.worker.hasPendingEvents()) continue;
+                if (pick == 0) return @intFromPtr(&child.agent);
+                pick -= 1;
+            }
+            // Only this loop takes events, so the second scan meets every
+            // agent the first one counted and returns above.
+            return null;
+        }
+
+        fn mainHidden(app: *App) bool {
+            return firstOpen(app) and app.agent_on_screen != null;
+        }
+
         /// Handles the work of every hidden agent that has any, each in its
         /// own context, so it keeps working while another is on screen:
         /// main while a subagent is on screen, and every subagent but the one
@@ -1631,11 +1659,12 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// The view's name for `agent`: a subagent's own, else the id it was
-        /// started with. Empty for an agent the app does not host.
-        pub fn agentNameOf(app: *App, agent: *const AppAgent) []const u8 {
-            const child = hostedOf(app, agent) orelse return "";
-            return child.displayName();
+        /// The view's name for `agent`, as the agent list and the waiting
+        /// note give it (`noteName`): a subagent's own, an instance's place,
+        /// "fx 2", or "main". `main_agent`, which the app does not host, is
+        /// the first instance. May use `buf`.
+        pub fn agentNameOf(app: *App, agent: *const AppAgent, buf: []u8) []const u8 {
+            return noteName(app, hostedOf(app, agent), buf);
         }
 
         /// Whether `child` waits on something only the person can continue,
@@ -1694,6 +1723,9 @@ pub fn Runtime(comptime App: type) type {
         /// lent over it, and the view keeps its wait as it does a card.
         fn modelPickerOpenFor(app: *App, child: *const ChildAgent) bool {
             if (comptime !@hasField(App, "model_choice_target")) return false;
+            // An instance's own worker opens its picker too, but no view
+            // lends an instance's items, so its waits stay its own (`viewShows`).
+            if (child.agent.role != .subagent) return false;
             if (app.model_choice_target != &child.agent) return false;
             return modelPickerHolds(app);
         }
@@ -1813,6 +1845,18 @@ pub fn Runtime(comptime App: type) type {
             }
             const slot = hiddenSlotOf(app, agent) orelse return false;
             return slot.transcript.notebook.worker_status.waitsForSignIn();
+        }
+
+        /// Whether `agent`'s own status row waits for the person's answer to
+        /// a failure other than an expired sign-in, read as
+        /// `agentWaitsForSignIn` reads it.
+        pub fn agentWaitsForAnswer(app: *App, agent: *AppAgent) bool {
+            if (agent == agents.screenAgentOf(app)) {
+                if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
+                return app.shell.worker_status_state().waitsForAnswer();
+            }
+            const slot = hiddenSlotOf(app, agent) orelse return false;
+            return slot.transcript.notebook.worker_status.waitsForAnswer();
         }
 
         /// `agent`'s fast mode: the app's for the agent in context, else the
@@ -2571,18 +2615,16 @@ pub fn Runtime(comptime App: type) type {
             return changed;
         }
 
-        /// The footer note for hidden subagents that work, such as "1
-        /// subagent working", so the agent on screen shows that work goes on
-        /// elsewhere; empty when none does. One that waits for the user is
-        /// in the waiting note, or on screen, instead.
-        pub fn workingNote(app: *App, buf: []u8) []const u8 {
+        /// How many hidden subagents work, which the footer counts so the
+        /// agent on screen shows that work goes on elsewhere. One that waits
+        /// for the user is in the waiting note, or on screen, instead.
+        pub fn workingCount(app: *App) usize {
             var count: usize = 0;
             for (app.child_agents.items) |child| {
                 if (child.agent.role != .subagent or child == app.agent_on_screen) continue;
                 if (stateOf(app, child) == .working) count += 1;
             }
-            if (count == 0) return "";
-            return std.mem.print(buf, "{d} subagent{s} working", .{ count, if (count == 1) "" else "s" }) catch "";
+            return count;
         }
 
         /// How many of the agent on screen's own subagents have a turn going
@@ -3290,19 +3332,7 @@ pub fn Runtime(comptime App: type) type {
             if (inBranch(set, app.approval_lender)) _ = returnApproval(app);
             if (inBranch(set, app.question_lender)) _ = returnQuestion(app);
             if (inBranch(set, app.wait_card_lender)) _ = returnWaitCard(app);
-            // A view's picker for one of these agents must not keep pointing at
-            // it after `dropSet` frees it (`tests/tla/subagent/ViewWaits.tla`
-            // ActionReachesOwner).
-            if (comptime @hasField(App, "model_choice_target")) {
-                if (app.model_choice_target) |target| {
-                    for (set) |entry| {
-                        if (target != &entry.agent) continue;
-                        app.model_choice_target = null;
-                        if (comptime @hasField(App, "input_runtime")) _ = app_commands.Handlers(App).giveBackModelPickerDraftOf(app, .agent_choice);
-                        break;
-                    }
-                }
-            }
+            for (set) |entry| letGoOfModelPickerFor(app, &entry.agent);
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 if (first_host) |host| host.closeTree();
                 for (set) |entry| if (entry.agent.session_persistence.subagent_host) |host| host.closeTree();
@@ -3322,6 +3352,17 @@ pub fn Runtime(comptime App: type) type {
                     if (hostOf(app, entry)) |host| endUserWork(app.alloc, host, run, .cancelled, "");
                 }
             }
+        }
+
+        /// A picker opened for `agent`, a view's or its worker's, must not
+        /// keep pointing at it once its close frees it: it lets go and gives
+        /// back the draft it set aside (`tests/tla/subagent/ViewWaits.tla`
+        /// ActionReachesOwner).
+        fn letGoOfModelPickerFor(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "model_choice_target")) return;
+            if (app.model_choice_target != agent) return;
+            app.model_choice_target = null;
+            if (comptime @hasField(App, "input_runtime")) _ = app_commands.Handlers(App).giveBackModelPickerDraftOf(app, .agent_choice);
         }
 
         /// Drops every agent in `set`, stopped by `stopSet`, each after the subagents it started, and returns the
@@ -3496,7 +3537,7 @@ pub fn Runtime(comptime App: type) type {
         /// turn waits for a sign-in, and keeps that sign-in open: it is the
         /// profile's, the person goes on with it on the fork's screen, and its
         /// completion continues the turn in its own session
-        /// (`forkBeforeSelectedPrompt` in `app_session_runtime.zig`).
+        /// (`forkAtSelection` in `app_session_runtime.zig`).
         pub fn showKeepingSignIn(app: *App, target: *ChildAgent) !void {
             return showWith(app, target, .keep);
         }
@@ -3522,6 +3563,8 @@ pub fn Runtime(comptime App: type) type {
             // leaving; its notice goes on that agent's screen, still shown.
             // Only here: shutdown's own `attach` drops nothing.
             if (comptime @hasDecl(App, "dropHeldModelQueryForScreenChange")) app.dropHeldModelQueryForScreenChange();
+            // So is a provider switch still preparing (R2.1).
+            if (comptime @hasDecl(App, "dropProviderPreparationForScreenChange")) app.dropProviderPreparationForScreenChange(if (from) |child| &child.agent else &app.main_agent);
             attach(app, target);
             if (target) |child| {
                 // Attach the child's own saved session before rebuilding its
@@ -3790,9 +3833,14 @@ pub fn Runtime(comptime App: type) type {
 
         /// Whether `agent`'s request waits for the person right now, which is
         /// when a view's picker choice continues it (`tests/tla/subagent/
-        /// ViewWaits.tla` ActionReachesOwner).
+        /// ViewWaits.tla` ActionReachesOwner). Only a subagent's: a resend
+        /// takes the model a view chose only for a subagent's request
+        /// (`orchestrator.applyContinuedSelection`). An instance's wait is
+        /// its own, as the first instance's is, so a pick for it is its next
+        /// turn's model and never sends the waiting request again.
         pub fn agentRequestWaitsForUser(app: *App, agent: *AppAgent) bool {
             const child = hostedOf(app, agent) orelse return false;
+            if (child.agent.role != .subagent) return false;
             return requestWaitsForUser(app, child);
         }
 
@@ -4499,6 +4547,7 @@ pub fn Runtime(comptime App: type) type {
             var dropped = try closeTree(app, &child.agent, child, nextInstanceAfter(app, child), child.id);
             // Only once the close can no longer fail and leave it open.
             dropResumeHandoffOnClose(&child.agent, child.id);
+            letGoOfModelPickerFor(app, &child.agent);
             dropped.add(dropHosted(app, child));
             app_session_runtime.Runtime(App).noteDroppedPrompts(app, dropped);
         }
@@ -4513,6 +4562,7 @@ pub fn Runtime(comptime App: type) type {
             const first = &app.main_agent;
             var dropped = try closeTree(app, first, null, next, "first");
             dropResumeHandoffOnClose(first, "first");
+            letGoOfModelPickerFor(app, first);
             dropInterruptedTurnHintOnClose(first);
             // The close resets the first instance, so a launch prompt it still
             // held goes now, before that reset loses it (R3.8, R3.9).

@@ -54,7 +54,7 @@ pub fn planAfterRead(arena: Allocator, held: Held, current_stamp: u64, text: []c
 /// One hunk with the lines between the common first and last lines of `old`
 /// and `new`: `@@ line N @@`, then each removed line with `-` and each added
 /// line with `+`, each ending in a newline. Allocated in `arena`.
-pub fn lineDiff(arena: Allocator, old: []const u8, new: []const u8) Allocator.Error![]const u8 {
+fn lineDiff(arena: Allocator, old: []const u8, new: []const u8) Allocator.Error![]const u8 {
     const old_lines = try splitLines(arena, old);
     const new_lines = try splitLines(arena, new);
     var head: usize = 0;

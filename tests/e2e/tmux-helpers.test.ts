@@ -75,6 +75,27 @@ import { directTmuxCalls } from "./tmux-call-scan";
 import { waitForCondition } from "./fixtures/shared-helpers";
 
 const tmuxTest = test.skipIf(!tmuxAvailable());
+
+/// Kills each of `sessions`, then the test's own tmux server `socketName`,
+/// and then throws the first kill's error, if one threw: a failing kill skips
+/// no later session's kill and leaves no server behind (R3.9, FXC-4338,
+/// FXC-4389). A server that is gone already fails kill-server, which leaves
+/// nothing to stop. A caller puts the rest of its cleanup in a finally around
+/// this call, so it runs too.
+async function stopSessionsAndServer(socketName: string, ...sessions: (TmuxSession | null | undefined)[]): Promise<void> {
+  let failure: { error: unknown } | undefined;
+  for (const session of sessions) {
+    try {
+      await session?.kill();
+    } catch (error) {
+      failure ??= { error };
+    }
+  }
+  try {
+    tmux(["kill-server"], { stdio: "pipe", server: socketName });
+  } catch {}
+  if (failure) throw failure.error;
+}
 const TMUX_DEFAULT_TEST_SWITCHES = new Set<string>([
   "FX_TEST_SKIP_ONBOARDING",
   "FX_TEST_INPUT_LOOP_NETWORK_GUARD",
@@ -136,17 +157,77 @@ test("a pane's status reads tmux's answer, and a tmux error that is not a gone s
 
 tmuxTest("a session that ended while its server still runs reads as dead with its exit status", async () => {
   const socketName = `fx-pane-gone-${process.pid}-${Date.now().toString(36)}`;
-  const keeper = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
-  const ended = await TmuxSession.create({ cmd: "sh -c 'exit 3'", startupWaitMs: 0, socketName });
+  // Both are made inside the try, so a failed second create still stops the server.
+  let keeper: TmuxSession | undefined;
+  let ended: TmuxSession | undefined;
   try {
+    keeper = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    ended = await TmuxSession.create({ cmd: "sh -c 'exit 3'", startupWaitMs: 0, socketName });
     expect(await ended.waitForSessionEnd()).toBe(true);
     expect(keeper.isAlive()).toBe(true);
     expect(ended.paneStatus()).toEqual({ dead: true, status: 3 });
   } finally {
-    await ended.kill();
-    await keeper.kill();
+    await stopSessionsAndServer(socketName, ended, keeper);
+  }
+});
+
+// FXC-4389: a kill that throws skips no later kill, the server still goes,
+// and the caller gets the first kill's own error.
+tmuxTest("stopSessionsAndServer tries every kill, stops the server, and throws the first kill's error", async () => {
+  const serverGone = (socketName: string) => {
     try {
-      tmux(["kill-server"], { stdio: "pipe", server: socketName });
+      tmux(["list-sessions"], { stdio: "pipe", server: socketName });
+      return false;
+    } catch {
+      return true;
+    }
+  };
+  const failingKill = (session: TmuxSession, error: Error) => {
+    session.kill = async () => {
+      throw error;
+    };
+  };
+  // The real kill, for a session whose kill the test made fail.
+  const realKill = (session: TmuxSession) => TmuxSession.prototype.kill.call(session);
+
+  const lone = `fx-stop-lone-${process.pid}-${Date.now().toString(36)}`;
+  const only = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName: lone });
+  const onlyError = new Error("ONLY_KILL_ERROR");
+  try {
+    failingKill(only, onlyError);
+    expect(await stopSessionsAndServer(lone, only).then(() => null, (error: unknown) => error)).toBe(onlyError);
+    expect(serverGone(lone)).toBe(true);
+  } finally {
+    await realKill(only);
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: lone });
+    } catch {}
+  }
+
+  const pair = `fx-stop-pair-${process.pid}-${Date.now().toString(36)}`;
+  let first: TmuxSession | undefined;
+  let second: TmuxSession | undefined;
+  let third: TmuxSession | undefined;
+  try {
+    first = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName: pair });
+    second = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName: pair });
+    third = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName: pair });
+    const firstError = new Error("FIRST_KILL_ERROR");
+    failingKill(first, firstError);
+    failingKill(third, new Error("THIRD_KILL_ERROR"));
+    const secondScript = second["launchScriptPath"];
+    expect(existsSync(secondScript)).toBe(true);
+    expect(await stopSessionsAndServer(pair, first, second, third).then(() => null, (error: unknown) => error)).toBe(firstError);
+    expect(existsSync(secondScript)).toBe(false);
+    expect(serverGone(pair)).toBe(true);
+
+    // Nothing to stop: no session, and a server that is already gone.
+    await stopSessionsAndServer(pair, null, undefined);
+    expect(serverGone(pair)).toBe(true);
+  } finally {
+    for (const session of [first, second, third]) if (session) await realKill(session);
+    try {
+      tmux(["kill-server"], { stdio: "pipe", server: pair });
     } catch {}
   }
 });
@@ -155,10 +236,12 @@ tmuxTest("a session that ended while its server still runs reads as dead with it
 // forgets one that ended by itself, as a session a test quits does.
 tmuxTest("killLiveTmuxSessions kills a session that still runs and removes the launch scripts of both", async () => {
   const socketName = `fx-run-end-${process.pid}-${Date.now().toString(36)}`;
-  const running = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
-  const ended = await TmuxSession.create({ cmd: "sh -c 'exit 3'", startupWaitMs: 0, socketName });
-  const launchScripts = [running["launchScriptPath"], ended["launchScriptPath"]];
+  let running: TmuxSession | undefined;
+  let ended: TmuxSession | undefined;
   try {
+    running = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    ended = await TmuxSession.create({ cmd: "sh -c 'exit 3'", startupWaitMs: 0, socketName });
+    const launchScripts = [running["launchScriptPath"], ended["launchScriptPath"]];
     expect(await ended.waitForSessionEnd()).toBe(true);
     expect(running.isAlive()).toBe(true);
     expect(launchScripts.every((path) => existsSync(path))).toBe(true);
@@ -176,11 +259,28 @@ tmuxTest("killLiveTmuxSessions kills a session that still runs and removes the l
     expect(running.isAlive()).toBe(false);
     expect(launchScripts.filter((path) => existsSync(path))).toEqual([]);
   } finally {
-    await running.kill();
-    await ended.kill();
-    try {
-      tmux(["kill-server"], { stdio: "pipe", server: socketName });
-    } catch {}
+    await stopSessionsAndServer(socketName, running, ended);
+  }
+});
+
+// A kill() that throws must not stop the end-of-run hook: it still ends that
+// session by name, and every later one, and the server exits with its last
+// session (FXC-4349).
+tmuxTest("killLiveTmuxSessions ends every session and its server when one kill throws", async () => {
+  const socketName = `fx-run-end-throw-${process.pid}-${Date.now().toString(36)}`;
+  const failing = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+  const later = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+  try {
+    failing.kill = async () => {
+      throw new Error("planted kill failure");
+    };
+    const stopped = await killLiveTmuxSessions().then(() => null, (error: unknown) => error);
+    expect(failing.isAlive()).toBe(false);
+    expect(later.isAlive()).toBe(false);
+    expect(() => tmux(["list-sessions"], { stdio: "pipe", server: socketName })).toThrow();
+    expect(String((stopped as AggregateError).errors)).toContain("planted kill failure");
+  } finally {
+    await stopSessionsAndServer(socketName, later);
   }
 });
 
@@ -210,10 +310,7 @@ tmuxTest("killLiveTmuxSessions still kills a running session when only list-sess
     expect(running.isAlive()).toBe(false);
   } finally {
     running["run"] = run;
-    await running.kill();
-    try {
-      tmux(["kill-server"], { stdio: "pipe", server: socketName });
-    } catch {}
+    await stopSessionsAndServer(socketName, running);
   }
 });
 
@@ -268,10 +365,7 @@ tmuxTest("killLiveTmuxSessions still kills a running session when list-sessions 
       expect(running.isAlive()).toBe(false);
     } finally {
       running["run"] = run;
-      await running.kill();
-      try {
-        tmux(["kill-server"], { stdio: "pipe", server: socketName });
-      } catch {}
+      await stopSessionsAndServer(socketName, running);
     }
   }
 });
@@ -334,8 +428,11 @@ tmuxTest("a wait on a live session or a kept dead pane adds no ended-session not
       expect(cursorMessage).not.toContain("has ended");
     }
   } finally {
-    await kept.kill();
-    await live.kill();
+    try {
+      await kept.kill();
+    } finally {
+      await live.kill();
+    }
   }
 });
 
@@ -357,8 +454,11 @@ tmuxTest("waitForCursor's timeout names an ended session, and a live session's r
     };
     expect(await live.waitForCursor(() => false, 200).then(() => null, (err: unknown) => err)).toBe(readError);
   } finally {
-    await live.kill();
-    await ended.kill();
+    try {
+      await live.kill();
+    } finally {
+      await ended.kill();
+    }
   }
 });
 
@@ -540,28 +640,30 @@ tmuxTest("the launched process PID skips a shell that runs the pane command as a
     const paneChild = parseSingleChildPid(execFileSync("pgrep", ["-P", String(panePid)], { encoding: "utf8", timeout: 10_000 }), panePid);
     expect(paneChild).not.toBe(pid);
   } finally {
-    await session.kill();
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await session.kill();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });
 
 tmuxTest("reading the remain-on-exit format throws when tmux has no such pane or no server", async () => {
   const socketName = `fx-roe-format-${process.pid}-${Date.now().toString(36)}`;
-  const first = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
-  const second = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+  let first: TmuxSession | undefined;
+  let second: TmuxSession | undefined;
   try {
-    expect(first.remainOnExitFormat().length).toBeGreaterThan(0);
+    first = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    second = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    const [one, two] = [first, second];
+    expect(one.remainOnExitFormat().length).toBeGreaterThan(0);
     // The server still runs, and tmux exits 0 for a target it cannot find.
-    await first.kill();
-    expect(() => first.remainOnExitFormat()).toThrow(`tmux found no pane ${first.name}:0.0`);
-    await second.kill();
-    expect(() => second.remainOnExitFormat()).toThrow(/no server running|error connecting/);
+    await one.kill();
+    expect(() => one.remainOnExitFormat()).toThrow(`tmux found no pane ${one.name}:0.0`);
+    await two.kill();
+    expect(() => two.remainOnExitFormat()).toThrow(/no server running|error connecting/);
   } finally {
-    await second.kill();
-    await first.kill();
-    try {
-      tmux(["kill-server"], { stdio: "pipe", server: socketName });
-    } catch {}
+    await stopSessionsAndServer(socketName, second, first);
   }
 });
 
@@ -818,18 +920,15 @@ tmuxTest("tmux launch scrubs stale overrides without storing explicit credential
     expect(sessionEnvironment).not.toContain("AI_GATEWAY_API_KEY=");
     expect(sessionEnvironment).not.toContain(explicitCredential);
   } finally {
-    await session?.kill();
     try {
-      tmux(["kill-server"], {
-        stdio: "pipe",
-        server: socketName,
-      });
-    } catch {}
-    for (const [key, value] of originalValues) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
+      await stopSessionsAndServer(socketName, session);
+    } finally {
+      for (const [key, value] of originalValues) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      rmSync(root, { recursive: true, force: true });
     }
-    rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -849,13 +948,13 @@ tmuxTest("a tmux server that TmuxSession starts holds FX_SOUND=0 when the tests 
     const global = execFileSync("tmux", ["-L", socketName, "show-environment", "-g", "FX_SOUND"], { encoding: "utf8" });
     expect(global.trim()).toBe("FX_SOUND=0");
   } finally {
-    await session?.kill();
     try {
-      execFileSync("tmux", ["-L", socketName, "kill-server"], { stdio: "pipe" });
-    } catch {}
-    for (const [key, value] of Object.entries(original)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
+      await stopSessionsAndServer(socketName, session);
+    } finally {
+      for (const [key, value] of Object.entries(original)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
     }
   }
 });
@@ -898,52 +997,99 @@ const UNIT_ONLY_FX_ENV_KEYS = new Set<string>([
   "FX_SECRET_SCAN_KEYCHAIN_SECOND",
 ]);
 
-// From #5696's deep review (FXC-4043): FX_SYNC_UPDATES and about 20 other
-// names fx reads were not on the list, so a developer's FX_SYNC_UPDATES=0
-// failed a test that looks for a synchronized update, and FX_TRACE_STDERR
-// would fail every test that expects an empty stderr.
-test("every FX_ name fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS, except the few the harness passes on purpose", () => {
-  const src = join(REPO_ROOT, "src");
-  const reads = new Set<string>();
-  // A read names its variable in a call to a function such as `getenv`,
-  // `getenvAbsolutePath`, `envOverrideText`, or `rawEnvValue`, or in a
-  // constant such as `strict_env` that such a call takes.
+/// A constant that holds the name of an FX_ variable, and where a reader can
+/// take it: by its own name in its file, or after a `.` anywhere when it is
+/// pub.
+type FxNameConstant = { file: string; name: string; isPub: boolean; fxName: string; bare: RegExp; qualified: RegExp };
+
+function fxNameConstant(file: string, name: string, isPub: boolean, fxName: string): FxNameConstant {
+  return { file, name, isPub, fxName, bare: new RegExp(`(?<![\\w.])${name}\\b`), qualified: new RegExp(`\\.${name}\\b`) };
+}
+
+/// Each line of `text` that holds `needle`, once.
+function linesHolding(text: string, needle: string): string[] {
+  const lines: string[] = [];
+  for (let at = text.indexOf(needle); at >= 0; ) {
+    const start = text.lastIndexOf("\n", at) + 1;
+    const newline = text.indexOf("\n", at);
+    const end = newline < 0 ? text.length : newline;
+    lines.push(text.slice(start, end));
+    at = text.indexOf(needle, end);
+  }
+  return lines;
+}
+
+/// Every FX_ name that the .zig files under `src` read from the environment.
+///
+/// A read names its variable in a call to a function such as `getenv`,
+/// `getenvAbsolutePath`, `envOverrideText`, or `loadOptionalEnv`, or in a
+/// constant such as `strict_env` that such a call takes. It can also take
+/// its name from any other constant, such as child_env's `session_id_name`
+/// in `getenv(child_env.session_id_name)` (FXC-4099), or from a constant
+/// that names such a constant, such as tool_bridge's
+/// `pub const socket_env = child_env.bridge_socket_name;` (FXC-4262).
+function fxEnvReads(src: string): Set<string> {
   const call = /\b\w*env\w*\([^)\n]*?"(FX_[A-Z0-9_]+)"/gi;
   const constant = /\b(?:const|var)\s+\w*env\w*\s*(?::\s*\[\]const u8\s*)?=\s*"(FX_[A-Z0-9_]+)"/gi;
-  // A read can also take its name from any other constant, such as
-  // child_env's `session_id_name` in `getenv(child_env.session_id_name)`
-  // (FXC-4099). Such a constant counts where a call such as `getenv` takes
-  // it: by its own name in its file, or after a `.` anywhere when it is pub.
   const named = /\b(pub\s+)?const\s+(\w+)\s*(?::\s*\[\]const u8\s*)?=\s*"(FX_[A-Z0-9_]+)"\s*;/g;
   const callArguments = /\b\w*env\w*\(([^)\n]*)/gi;
-  const constants: { file: string; name: string; isPub: boolean; bare: RegExp; qualified: RegExp; fxName: string }[] = [];
+  const reads = new Set<string>();
+  const constants: FxNameConstant[] = [];
+  // Each file is read and decoded once, in the order of the paths, so that a
+  // test can give the same files in another order by their names alone. The
+  // rounds below search every file for the pub names, so each is decoded.
   const texts = new Map<string, string>();
-  for (const file of readdirSync(src, { recursive: true, encoding: "utf8" })) {
-    if (!file.endsWith(".zig")) continue;
-    const text = readFileSync(join(src, file), "utf8");
-    if (text.includes("env")) texts.set(file, text);
+  for (const file of readdirSync(src, { recursive: true, encoding: "utf8" }).sort()) {
+    if (file.endsWith(".zig")) texts.set(file, readFileSync(join(src, file), "utf8"));
+  }
+  // Each read and each name constant is on one line that names an FX_
+  // variable, and most files name none.
+  for (const [file, text] of texts) {
     if (!text.includes('"FX_')) continue;
-    // Each read is on one line, so only the lines that name an FX_ variable
-    // are matched, which keeps the scan fast on a loaded runner.
-    for (const line of text.split("\n")) {
-      if (!line.includes('"FX_')) continue;
+    for (const line of linesHolding(text, '"FX_')) {
       for (const match of line.matchAll(call)) reads.add(match[1]!);
       for (const match of line.matchAll(constant)) reads.add(match[1]!);
-      for (const match of line.matchAll(named)) {
-        const name = match[2]!;
-        constants.push({
-          file,
-          name,
-          isPub: match[1] !== undefined,
-          bare: new RegExp(`(?<![\\w.])${name}\\b`),
-          qualified: new RegExp(`\\.${name}\\b`),
-          fxName: match[3]!,
-        });
-      }
+      for (const match of line.matchAll(named)) constants.push(fxNameConstant(file, match[2]!, match[1] !== undefined, match[3]!));
     }
   }
+  // Any file can take a pub constant after a `.`, or name it in a constant
+  // of its own. Two modules can give one pub name different FX_ names, and
+  // a constant made of that name takes each of them, so each round searches
+  // every file for the pairs of a pub name and an FX_ name that it has not
+  // searched yet, and a constant made of the name takes the pair's FX_ name.
+  // A new pub pair goes to the next round, so the result is the same in any
+  // order of the files and the rounds (FXC-4291).
+  const taken = new Map<string, Set<string>>();
+  const searched = new Set<string>();
+  const queue = (round: Map<string, Set<string>>, name: string, fxName: string) => {
+    const pair = `${name} ${fxName}`;
+    if (searched.has(pair)) return;
+    searched.add(pair);
+    if (!round.has(name)) round.set(name, new Set());
+    round.get(name)!.add(fxName);
+  };
+  let round = new Map<string, Set<string>>();
+  for (const c of constants) if (c.isPub) queue(round, c.name, c.fxName);
+  while (round.size > 0) {
+    const next = new Map<string, Set<string>>();
+    const names = [...round.keys()];
+    const qualified = new RegExp(`\\.(${names.join("|")})\\b`, "g");
+    for (const [file, text] of texts) {
+      const found = new Set([...text.matchAll(qualified)].map((match) => match[1]!));
+      if (found.size === 0) continue;
+      if (!taken.has(file)) taken.set(file, new Set());
+      for (const name of found) {
+        taken.get(file)!.add(name);
+        takeAliases(constants, file, text, name, round.get(name)!, (alias, fxName) => queue(next, alias, fxName));
+      }
+    }
+    round = next;
+  }
+  // A reader's name holds env in any case, such as `getenv` or
+  // `loadOptionalEnv`, and callArguments ignores case, so no file is left
+  // out for the case of its letters (FXC-4262).
   for (const [file, text] of texts) {
-    const here = constants.filter((c) => c.file === file || (c.isPub && text.includes(`.${c.name}`)));
+    const here = constants.filter((c) => c.file === file || (c.isPub && taken.get(file)?.has(c.name)));
     if (here.length === 0) continue;
     for (const line of text.split("\n")) {
       if (!here.some((c) => line.includes(c.name))) continue;
@@ -954,6 +1100,42 @@ test("every FX_ name fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS,
       }
     }
   }
+  return reads;
+}
+
+/// Adds to `constants` each constant of `file` made of the pub name `name`,
+/// such as `pub const socket_env = child_env.bridge_socket_name;`, with each
+/// FX_ name in `fxNames`, and hands each new pub one to `queuePub` for the
+/// next round. A constant it has already covers a new one, but a pub one is
+/// new beside one that is not, since only a pub one reaches other files.
+function takeAliases(
+  constants: FxNameConstant[],
+  file: string,
+  text: string,
+  name: string,
+  fxNames: Set<string>,
+  queuePub: (alias: string, fxName: string) => void,
+) {
+  const alias = /\b(pub\s+)?const\s+(\w+)\s*(?::\s*\[\]const u8\s*)?=\s*(?:\w+\.)+(\w+)\s*;/g;
+  for (const line of linesHolding(text, `.${name}`)) {
+    for (const match of line.matchAll(alias)) {
+      if (match[3] !== name) continue;
+      const isPub = match[1] !== undefined;
+      for (const fxName of fxNames) {
+        if (constants.some((c) => c.file === file && c.name === match[2] && c.fxName === fxName && (c.isPub || !isPub))) continue;
+        constants.push(fxNameConstant(file, match[2]!, isPub, fxName));
+        if (isPub) queuePub(match[2]!, fxName);
+      }
+    }
+  }
+}
+
+// From #5696's deep review (FXC-4043): FX_SYNC_UPDATES and about 20 other
+// names fx reads were not on the list, so a developer's FX_SYNC_UPDATES=0
+// failed a test that looks for a synchronized update, and FX_TRACE_STDERR
+// would fail every test that expects an empty stderr.
+test("every FX_ name fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS, except the few the harness passes on purpose", () => {
+  const reads = fxEnvReads(join(REPO_ROOT, "src"));
   // A read by `getenv`, by another reader with the name after its first
   // argument, through a constant whose name says env, and through child_env's
   // name constants.
@@ -970,6 +1152,104 @@ test("every FX_ name fx reads from the environment is in DEFAULT_UNSET_ENV_KEYS,
   // It reads every file under src/, which on a loaded runner can pass Bun's
   // 5 s default.
 }, 30_000);
+
+// From #5934's review (FXC-4262): the scan skipped a file whose only reader
+// is camelCase, and did not follow a constant that names a constant, such as
+// tool_bridge's `pub const socket_env = child_env.bridge_socket_name;`.
+test("the FX_ read scan counts a camelCase reader and a constant that names a name constant", () => {
+  const src = mkdtempSync(join(tmpdir(), "fx-env-read-scan-"));
+  try {
+    const files: Record<string, string[]> = {
+      // The only reader is camelCase, and no line says "env".
+      "camel.zig": ['const camel_key = "FX_PLANTED_CAMEL";', "fn read() void {", "    _ = loadOptionalEnv(camel_key);", "}"],
+      "child.zig": [
+        'pub const planted_name = "FX_PLANTED_ALIAS";',
+        'pub const planted_chain = "FX_PLANTED_CHAIN";',
+        'pub const planted_local = "FX_PLANTED_LOCAL";',
+        'pub const planted_unread = "FX_PLANTED_UNREAD";',
+        'pub const planted_scoped = "FX_PLANTED_SCOPED";',
+      ],
+      "wire.zig": [
+        'const child = @import("child.zig");',
+        "pub const socket_env = child.planted_name;",
+        "pub const chain_one: []const u8 = child.planted_chain;",
+        "pub const unread_env = child.planted_unread;",
+      ],
+      // A constant that names a constant that names one.
+      "nested/chain.zig": ['const wire = @import("../wire.zig");', "pub const chain_two = wire.chain_one;"],
+      "reader.zig": [
+        'const wire = @import("wire.zig");',
+        'const chain = @import("nested/chain.zig");',
+        'const scoped = @import("scoped.zig");',
+        "fn read() void {",
+        "    _ = io_mod.getenv(wire.socket_env);",
+        "    _ = io_mod.getenv(chain.chain_two);",
+        "    _ = io_mod.getenv(scoped.Public.scoped_name);",
+        "}",
+      ],
+      // A constant that is not pub, then a pub one of the same name in another
+      // struct: the first does not cover the second, which another file reads.
+      "scoped.zig": [
+        'const child = @import("child.zig");',
+        "const Private = struct {",
+        "    const scoped_name = child.planted_scoped;",
+        "};",
+        "pub const Public = struct {",
+        "    pub const scoped_name = child.planted_scoped;",
+        "};",
+      ],
+      // A constant of the file's own that names one, read by its own name.
+      "local.zig": ['const child = @import("child.zig");', "const local = child.planted_local;", "fn read() void {", "    _ = std.posix.getenv(local);", "}"],
+    };
+    mkdirSync(join(src, "nested"));
+    for (const [name, lines] of Object.entries(files)) writeFileSync(join(src, name), lines.join("\n") + "\n");
+    // FX_PLANTED_UNREAD has a constant that names it, but no reader takes it.
+    expect([...fxEnvReads(src)].sort()).toEqual(["FX_PLANTED_ALIAS", "FX_PLANTED_CAMEL", "FX_PLANTED_CHAIN", "FX_PLANTED_LOCAL", "FX_PLANTED_SCOPED"]);
+  } finally {
+    rmSync(src, { recursive: true, force: true });
+  }
+});
+
+// From #6027's review (FXC-4291): the scan searched each pub name once, so a
+// name that two modules share, such as `override_env` in runner/vercel's
+// transport.zig and vercel.zig, lost the FX_ name that a later round, or a
+// later file in the same round, gave it.
+test("the FX_ read scan gives a constant every FX_ name of the shared name it is made of, whatever order the files come in", () => {
+  // The review's case: d.zig's `shared_key` gets FX_TWO only in a later
+  // round, after `shared_key` was searched for a.zig's FX_ONE.
+  const laterRound: [string, string[]][] = [
+    ["a.zig", ['pub const shared_key = "FX_ONE";']],
+    ["b.zig", ['pub const raw_key = "FX_TWO";']],
+    ["c.zig", ['const b = @import("b.zig");', "pub const z = b.raw_key;"]],
+    ["d.zig", ['const c = @import("c.zig");', "pub const shared_key = c.z;"]],
+    ["e.zig", ['const d = @import("d.zig");', "const local_alias = d.shared_key;", "fn read() void {", "    _ = io_mod.getenv(local_alias);", "}"]],
+  ];
+  // d.zig's `shared_key` gets FX_TWO in the round that searches a.zig's, so
+  // e.zig took it only when it came after d.zig.
+  const sameRound: [string, string[]][] = [
+    ["a.zig", ['pub const shared_key = "FX_ONE";']],
+    ["b.zig", ['pub const raw_key = "FX_TWO";']],
+    ["d.zig", ['const b = @import("b.zig");', "pub const shared_key = b.raw_key;"]],
+    ["e.zig", ['const d = @import("d.zig");', "const local_alias = d.shared_key;", "fn read() void {", "    _ = io_mod.getenv(local_alias);", "}"]],
+  ];
+  for (const [name, files] of [["later round", laterRound], ["same round", sameRound]] as const) {
+    // The scan reads the files in the order of their names, so the same
+    // contents under the names in reverse come in the other order.
+    const names = files.map(([file]) => file);
+    for (const order of ["forward", "reverse"] as const) {
+      const src = mkdtempSync(join(tmpdir(), "fx-env-read-order-"));
+      try {
+        files.forEach(([, lines], index) => {
+          const file = order === "forward" ? names[index]! : names[names.length - 1 - index]!;
+          writeFileSync(join(src, file), lines.join("\n") + "\n");
+        });
+        expect({ name, order, reads: [...fxEnvReads(src)].sort() }).toEqual({ name, order, reads: ["FX_ONE", "FX_TWO"] });
+      } finally {
+        rmSync(src, { recursive: true, force: true });
+      }
+    }
+  }
+});
 
 test("every runtime FX_TEST_* switch fx reads is in DEFAULT_UNSET_ENV_KEYS", () => {
   const src = join(REPO_ROOT, "src");
@@ -1078,12 +1358,12 @@ tmuxFxTest("test holds in the tmux server's environment never reach fx", async (
     expect({ replied, captureHeld: existsSync(captureHeld) }).toEqual({ replied: true, captureHeld: false });
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   } finally {
-    await session?.kill();
-    gateway.stop();
     try {
-      tmux(["kill-server"], { stdio: "pipe", server: socketName });
-    } catch {}
-    rmSync(root, { recursive: true, force: true });
+      await stopSessionsAndServer(socketName, session);
+    } finally {
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 }, HELD_ENV_TEST_TIMEOUT_MS);
 
@@ -1129,13 +1409,13 @@ tmuxFxTest("a shell's FX_SYNC_UPDATES never turns off a test fx's synchronized u
     // A process the harness spawns itself drops it too.
     expect(fxChildEnv({}).FX_SYNC_UPDATES).toBeUndefined();
   } finally {
-    await session?.kill();
     try {
-      tmux(["kill-server"], { stdio: "pipe", server: socketName });
-    } catch {}
-    if (original === undefined) delete process.env.FX_SYNC_UPDATES;
-    else process.env.FX_SYNC_UPDATES = original;
-    rmSync(root, { recursive: true, force: true });
+      await stopSessionsAndServer(socketName, session);
+    } finally {
+      if (original === undefined) delete process.env.FX_SYNC_UPDATES;
+      else process.env.FX_SYNC_UPDATES = original;
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 });
 
@@ -1193,17 +1473,13 @@ tmuxTest("pane environment does not poison a shared tmux server", async () => {
       FX_RECORD: null,
     });
   } finally {
-    await second?.kill();
-    await first?.kill();
     try {
-      tmux(["kill-server"], {
-        stdio: "pipe",
-        server: socketName,
-      });
-    } catch {}
-    if (originalRecord === undefined) delete process.env.FX_RECORD;
-    else process.env.FX_RECORD = originalRecord;
-    rmSync(root, { recursive: true, force: true });
+      await stopSessionsAndServer(socketName, second, first);
+    } finally {
+      if (originalRecord === undefined) delete process.env.FX_RECORD;
+      else process.env.FX_RECORD = originalRecord;
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 });
 
@@ -1263,8 +1539,11 @@ tmuxTest("waitForReplyAndTurnEnd waits for the turn's end, not only the reply's 
     expect(settledPane).toContain("REPLY_TEXT_DONE");
     expect(settledPane).not.toContain("Generating (");
   } finally {
-    await session?.kill();
-    rmSync(root, { recursive: true, force: true });
+    try {
+      await session?.kill();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 });
 
@@ -1291,14 +1570,7 @@ tmuxTest("minimum history lines survive a fresh tmux server restart", async () =
     });
     expect(session.historyLimit()).toBe(100_000);
   } finally {
-    await session?.kill();
-    await first?.kill();
-    try {
-      tmux(["kill-server"], {
-        stdio: "pipe",
-        server: socketName,
-      });
-    } catch {}
+    await stopSessionsAndServer(socketName, session, first);
   }
 });
 
@@ -1335,13 +1607,14 @@ tmuxTest("a tmux server the harness starts ignores the developer's tmux config",
     tmux(["-f", "/dev/null", "new-session", "-d", "-s", "reference", "sleep 30"], { server: referenceSocket });
     expect(serverState(socketName, session.name)).toEqual(serverState(referenceSocket, "reference"));
   } finally {
-    await session?.kill();
-    for (const socket of [socketName, referenceSocket]) {
+    try {
+      await stopSessionsAndServer(socketName, session);
+    } finally {
       try {
-        tmux(["kill-server"], { stdio: "pipe", server: socket });
+        tmux(["kill-server"], { stdio: "pipe", server: referenceSocket });
       } catch {}
+      rmSync(home, { recursive: true, force: true });
     }
-    rmSync(home, { recursive: true, force: true });
   }
 });
 
@@ -1374,21 +1647,28 @@ tmuxTest("tmux launch drops an inherited FX_HOME unless the test passes one", as
 
   try {
     process.env.FX_HOME = join(root, "developer-profile");
+    // TmuxSession starts a server through fxChildEnv, which drops FX_HOME,
+    // so the test starts its server first, from this shell's environment, as
+    // a developer's long-lived server holds it. Then only the pane's own
+    // `-u FX_HOME` keeps it from the pane (FXC-4280).
+    tmux(
+      [...TMUX_NO_CONFIG, "new-session", "-d", "-s", "fx-home-seed", "sleep 60"],
+      { server: socketName, env: { ...process.env }, stdio: "pipe" },
+    );
+    expect(tmux(["show-environment", "-g", "FX_HOME"], { server: socketName, stdio: "pipe" }).toString().trim())
+      .toBe(`FX_HOME=${process.env.FX_HOME}`);
     expect(await paneFxHome("inherited", {})).toBeNull();
 
     const explicit = join(root, "test-profile");
     expect(await paneFxHome("explicit", { FX_HOME: explicit })).toBe(explicit);
   } finally {
-    for (const session of sessions) await session.kill();
     try {
-      tmux(["kill-server"], {
-        stdio: "pipe",
-        server: socketName,
-      });
-    } catch {}
-    if (previous === undefined) delete process.env.FX_HOME;
-    else process.env.FX_HOME = previous;
-    rmSync(root, { recursive: true, force: true });
+      await stopSessionsAndServer(socketName, ...sessions);
+    } finally {
+      if (previous === undefined) delete process.env.FX_HOME;
+      else process.env.FX_HOME = previous;
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 });
 
@@ -2033,8 +2313,11 @@ test.skipIf(!tmuxAvailable())(
       expect(turnSettled(settledPane)).toBe(true);
       expect(calls).toBe(4);
     } finally {
-      await tui?.kill();
-      f.close();
+      try {
+        await tui?.kill();
+      } finally {
+        f.close();
+      }
     }
   },
   60_000,
@@ -2213,8 +2496,11 @@ test.skipIf(!tmuxAvailable())(
         results.push({ name: c.name, liveSettled, doneSettled: turnSettled(await tui.capturePane()) });
       } finally {
         released = true;
-        await tui?.kill();
-        f.close();
+        try {
+          await tui?.kill();
+        } finally {
+          f.close();
+        }
       }
     }
     expect(results).toEqual(cases.map((c) => ({ name: c.name, liveSettled: false, doneSettled: true })));
@@ -2275,11 +2561,11 @@ tmuxTest("TmuxSession.create launches its default cmd exactly as shellQuote(FX_B
       readFileSync(join(tmpdir(), `${explicit.name}.launch.sh`), "utf8"),
     );
   } finally {
-    for (const session of sessions) await session.kill();
     try {
-      tmux(["kill-server"], { stdio: "pipe", server: socketName });
-    } catch {}
-    rmSync(home, { recursive: true, force: true });
+      await stopSessionsAndServer(socketName, ...sessions);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
   }
 });
 
@@ -2529,8 +2815,11 @@ tmuxTest("a TmuxSession pane's environment has no fxChildEnv mark as a variable"
     expect(lines).toContain(`HOME=${root}`);
     expect(lines).toContain("FX_SOUND=0");
   } finally {
-    await session?.kill();
-    rmSync(root, { recursive: true, force: true });
+    try {
+      await session?.kill();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 }, 20_000);
 
@@ -2642,6 +2931,7 @@ tmuxTest("TmuxSession.create launches with a 124-variable workflow_dispatch envi
       `}));\nawait Bun.sleep(5_000);\n`,
   );
 
+  const socketName = `fx-large-env-${process.pid}-${Date.now().toString(36)}`;
   let session: TmuxSession | undefined;
   let launchScriptPath = "";
   let exitStatusPath = "";
@@ -2651,11 +2941,21 @@ tmuxTest("TmuxSession.create launches with a 124-variable workflow_dispatch envi
     const previousGrepRelease = process.env.FX_TEST_GREP_RELEASE;
     process.env.FX_TEST_GREP_RELEASE = "stale-hold-value";
     try {
+      // TmuxSession starts a server through fxChildEnv, which drops the name,
+      // so the test starts its server first, from this shell's environment,
+      // as a runner's long-lived server holds it. Then only the pane's own
+      // `-u FX_TEST_GREP_RELEASE` keeps it from the pane (FXC-4280).
+      tmux(
+        [...TMUX_NO_CONFIG, "new-session", "-d", "-s", "fx-large-env-seed", "sleep 60"],
+        { server: socketName, env: { ...process.env }, stdio: "pipe" },
+      );
+      expect(tmux(["show-environment", "-g", "FX_TEST_GREP_RELEASE"], { server: socketName, stdio: "pipe" }).toString().trim())
+        .toBe("FX_TEST_GREP_RELEASE=stale-hold-value");
       session = await TmuxSession.create({
         cmd: `${shellQuote(process.execPath)} ${shellQuote(probePath)}`,
         cwd: root,
         stderrPath,
-        isolated: true,
+        socketName,
         startupWaitMs: 100,
         // The test's own names: TmuxSession refuses fxChildEnv's output.
         env: {
@@ -2688,10 +2988,17 @@ tmuxTest("TmuxSession.create launches with a 124-variable workflow_dispatch envi
     });
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   } finally {
-    await session?.kill();
-    if (launchScriptPath) expect(existsSync(launchScriptPath)).toBe(false);
-    if (exitStatusPath) expect(existsSync(exitStatusPath)).toBe(false);
-    rmSync(root, { recursive: true, force: true });
+    // The seed session keeps the server up for 60 s, so it goes also when
+    // the kill fails, and the folder goes also then.
+    // The file checks come after the stop, so a kill that throws shows its
+    // own error, not a script file it had no chance to remove.
+    try {
+      await stopSessionsAndServer(socketName, session);
+      if (launchScriptPath) expect(existsSync(launchScriptPath)).toBe(false);
+      if (exitStatusPath) expect(existsSync(exitStatusPath)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 });
 
@@ -3192,8 +3499,8 @@ tmuxTest("a TmuxSession never reaches the tmux server that TMUX names", async ()
     else process.env.TMUX = savedTmux;
     if (savedPane === undefined) delete process.env.TMUX_PANE;
     else process.env.TMUX_PANE = savedPane;
-    await session?.kill();
-    tmuxStatus(["kill-server"], { server: standIn, stdio: "pipe" });
+    // The session is on the test's shared server; the stand-in goes after it.
+    await stopSessionsAndServer(standIn, session);
   }
 });
 

@@ -6,6 +6,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const display_width = @import("../shared/display_width.zig");
+const link_rows = @import("../shared/link_rows.zig");
 const contracts = @import("contracts.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
@@ -3850,14 +3851,6 @@ pub fn writeRawStyles(out: *std.Io.Writer, styles: RawStyles, bytes: []const u8,
     return marked orelse written;
 }
 
-/// Writes `bytes` with the color parameters of each SGR sequence left out.
-/// Raw transcript bytes reach the terminal without passing a grid when a frame
-/// appends or replays the document, so with `colors_enabled` off they go
-/// through here and carry no color either.
-pub fn writeWithoutColors(out: *std.Io.Writer, bytes: []const u8) !void {
-    _ = try writeRawStyles(out, .no_colors, bytes, bytes.len);
-}
-
 const RawStyleSequence = struct {
     kind: enum { sgr, hyperlink },
     /// One past the sequence's last byte.
@@ -3865,20 +3858,22 @@ const RawStyleSequence = struct {
 };
 
 /// The SGR or OSC 8 sequence that starts at `start`, or null when the bytes
-/// there are neither or the sequence does not end in `bytes`.
+/// there are neither or the sequence does not end in `bytes`. An OSC 8 that
+/// the terminal reads as no link, with no second `;`, is no hyperlink here
+/// either, so it passes as any other sequence does (`link_rows.linkAddress`,
+/// R1.8).
 fn rawStyleSequence(bytes: []const u8, start: usize) ?RawStyleSequence {
     if (sgrParamsEnd(bytes, start)) |params_end| return .{ .kind = .sgr, .end = params_end + 1 };
-    if (!std.mem.startsWith(u8, bytes[start..], "\x1b]8;")) return null;
-    var index = start + 4;
+    if (!std.mem.startsWith(u8, bytes[start..], link_rows.osc8_prefix)) return null;
+    var index = start + link_rows.osc8_prefix.len;
     while (index < bytes.len) : (index += 1) {
-        switch (bytes[index]) {
-            0x07 => return .{ .kind = .hyperlink, .end = index + 1 },
-            0x1b => {
-                if (index + 1 < bytes.len and bytes[index + 1] == '\\') return .{ .kind = .hyperlink, .end = index + 2 };
-                return null;
-            },
-            else => {},
-        }
+        const end = switch (bytes[index]) {
+            0x07 => index + 1,
+            0x1b => if (index + 1 < bytes.len and bytes[index + 1] == '\\') index + 2 else return null,
+            else => continue,
+        };
+        if (link_rows.linkAddress(bytes[start..end]) == null) return null;
+        return .{ .kind = .hyperlink, .end = end };
     }
     return null;
 }
@@ -3961,8 +3956,31 @@ test "with colors off, raw bytes keep their text and emphasis and lose every col
     for (cases) |case| {
         var out: std.Io.Writer.Allocating = .init(testing.allocator);
         defer out.deinit();
-        try writeWithoutColors(&out.writer, case.in);
+        _ = try writeRawStyles(&out.writer, .no_colors, case.in, case.in.len);
         try testing.expectEqualStrings(case.out, out.written());
+    }
+}
+
+// From #6048's review (FXC-4316): an OSC 8 with no second `;` links
+// nothing on the terminal, but the neutral writer dropped it as a link.
+test "with styles off, an OSC 8 that the terminal reads as no link passes as any other sequence" {
+    const cases = [_]struct { in: []const u8, none: []const u8 }{
+        .{ .in = "a\x1b]8;id=1\x07b", .none = "a\x1b]8;id=1\x07b" },
+        .{ .in = "a\x1b]8;id=1\x1b\\b", .none = "a\x1b]8;id=1\x1b\\b" },
+        .{ .in = "a\x1b]8;\x07b", .none = "a\x1b]8;\x07b" },
+        .{ .in = "a\x1b]8;;https://a.example\x07b\x1b]8;;\x07c", .none = "abc" },
+        .{ .in = "a\x1b]8;id=1;https://a.example/b;c\x1b\\b\x1b]8;;\x1b\\c", .none = "abc" },
+    };
+    for (cases) |case| {
+        for ([_]RawStyles{ .none, .no_colors }) |styles| {
+            errdefer std.debug.print("{t} {f}\n", .{ styles, std.zig.fmtString(case.in) });
+            var out: std.Io.Writer.Allocating = .init(testing.allocator);
+            defer out.deinit();
+            const written = try writeRawStyles(&out.writer, styles, case.in, case.in.len);
+            const want = if (styles == .none) case.none else case.in;
+            try testing.expectEqualStrings(want, out.written());
+            try testing.expectEqual(want.len, written);
+        }
     }
 }
 

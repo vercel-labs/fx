@@ -22,7 +22,7 @@ import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { endPending, untilStopped } from "./fixtures/held-replies";
-import { waitForCondition } from "./fixtures/shared-helpers";
+import { waitForCondition, waitForFileState, waitForPath } from "./fixtures/shared-helpers";
 import { spawnFx } from "./fx-spawn";
 import { LineQueue } from "./line-queue";
 import { commandReplays, onlySessionId, parseCompleteJsonlLines, savedSessionIds, savedText, storeRoot } from "./saved-sessions";
@@ -477,25 +477,18 @@ print("TTY_SESSION_STDOUT_END", flush=True)
 }
 
 async function waitForTerminalFixture(path: string): Promise<TerminalFixtureState> {
-  const deadline = Date.now() + TIMEOUT;
-  while (Date.now() < deadline) {
-    if (existsSync(path)) {
-      try {
-        return JSON.parse(readFileSync(path, "utf8")) as TerminalFixtureState;
-      } catch {}
+  const whole = (state: string | null): boolean => {
+    if (state === null) return false;
+    try {
+      JSON.parse(state);
+      return true;
+    } catch {
+      // A write the fixture has not finished.
+      return false;
     }
-    await Bun.sleep(20);
-  }
-  throw new Error(`Timed out waiting for terminal fixture state at ${path}`);
-}
-
-async function waitForPath(path: string): Promise<void> {
-  const deadline = Date.now() + TIMEOUT;
-  while (Date.now() < deadline) {
-    if (existsSync(path)) return;
-    await Bun.sleep(20);
-  }
-  throw new Error(`Timed out waiting for path at ${path}`);
+  };
+  const state = await waitForFileState(path, whole, { timeoutMs: TIMEOUT, pollMs: 20, describe: "the terminal fixture's state" });
+  return JSON.parse(state!) as TerminalFixtureState;
 }
 
 async function waitForGatewayRequestCount(
@@ -3060,7 +3053,7 @@ describe("effect-aware command permissions", () => {
       await activeSession.sendText(rootPrompt);
       // The command is held open by the gate file, so the turn cannot end here.
       // Its row names its programs, not the token in its text.
-      await waitForPath(printed);
+      await waitForPath(printed, TIMEOUT, 20);
       await activeSession.waitForText("● Running echo", 120_000);
 
       await activeSession.sendText("/trace");
@@ -4502,8 +4495,13 @@ describe("effect-aware command permissions", () => {
           "event=assistant_completion turn_id=2 step_id=4",
         ]);
         await activeSession.sendText("/quit");
-        await waitForPath(outerReturnPath);
-        expect(readFileSync(outerReturnPath, "utf8")).toBe("0");
+        // The shell creates the file before printf writes the status in it,
+        // so wait for the text, not only for the file (FXC-4318).
+        const outerReturn = await waitForFileState(outerReturnPath, (state) => (state ?? "") !== "", {
+          timeoutMs: TIMEOUT,
+          describe: "the outer shell's exit status",
+        });
+        expect(outerReturn).toBe("0");
         expect(readFileSync(stderrPath, "utf8")).toBe("");
         await activeSession.sendText("exit");
         expect(await activeSession.waitForSessionEnd(TIMEOUT)).toBe(true);

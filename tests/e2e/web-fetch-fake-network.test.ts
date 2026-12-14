@@ -10,8 +10,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
-import { shownFileState, waitForCondition } from "./fixtures/shared-helpers";
+import { join } from "node:path";
+import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
 import { fxChildEnv, runFx } from "../evals/eval-helpers";
 import { LineQueue } from "./line-queue";
 import { savedText } from "./saved-sessions";
@@ -735,7 +735,7 @@ describe("web_fetch Gateway fixture", () => {
         proc.kill("SIGKILL");
       };
       try {
-        await waitForMarkerFile(boundary.ready, 5_000);
+        await waitForPath(boundary.ready, 5_000);
         watchdog.addEventListener("abort", onWatchdog, { once: true });
         proc.kill("SIGINT");
         const exitCode = await proc.exited;
@@ -777,7 +777,7 @@ describe("web_fetch Gateway fixture", () => {
           method: "session/prompt",
           params: { prompt: [{ type: "text", text: "Fetch docs." }] },
         });
-        await waitForMarkerFile(boundary.ready, 5_000);
+        await waitForPath(boundary.ready, 5_000);
 
         client.send({ jsonrpc: "2.0", id: 11, method: "session/cancel", params: {} });
         let promptResp: any = null;
@@ -824,7 +824,7 @@ describe("web_fetch Gateway fixture", () => {
           method: "session/prompt",
           params: { prompt: [{ type: "text", text: "Fetch docs." }] },
         });
-        await waitForMarkerFile(boundary.ready, 5_000);
+        await waitForPath(boundary.ready, 5_000);
 
         client.endStdin();
         expect(await client.waitForExit(1_000)).toBe(0);
@@ -856,14 +856,6 @@ function createDnsBoundary(root: string) {
 
 function releaseDnsBoundary(boundary: ReturnType<typeof createDnsBoundary>) {
   if (!existsSync(boundary.release)) writeFileSync(boundary.release, "release\n");
-}
-
-// Polls for the file rather than watch its folder: Bun can report a file's
-// creation and no event for a write right after it.
-async function waitForMarkerFile(path: string, timeoutMs = 5_000): Promise<void> {
-  if (!(await waitForCondition(() => existsSync(path), timeoutMs))) {
-    throw new Error(`Timed out after ${timeoutMs} ms waiting for ${path}; its folder holds:\n${shownFileState(dirname(path))}`);
-  }
 }
 
 describe("the ACP test client's reader", () => {

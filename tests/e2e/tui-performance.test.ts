@@ -16,7 +16,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { MAX_TAPE_FRAME_BYTES, readTapeFrames, readWholeStdoutFrames, readWholeTape, type TapeFrame } from "./render-lab/tape";
-import { tapeHoldsText, writtenBytes } from "./tape-writes";
+import { tapeHoldsText, writtenBytes, writtenBytesHolding } from "./tape-writes";
 import { tapeBytes } from "./render-lab/joined-stdout";
 import {
   composerContains,
@@ -1402,6 +1402,40 @@ describe("tape helpers", () => {
         expect((outcome as Error).message).toContain("invalid tape magic");
       }
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  // fx records a write after the terminal takes it, so a test that read the
+  // tape once right after the screen showed a state could miss the write that
+  // drew it (FXC-4296).
+  test("writtenBytesHolding waits for a write fx records late, and names what never came", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    try {
+      const tapePath = join(dir, "late.fxtape");
+      writeFileSync(tapePath, Buffer.concat([tapeHeader(), tapeFrameBytes(1, 3, "screen ")]));
+      // One read misses the write, as the old checks did. It ends before the
+      // write is scheduled, so a slow read cannot see it.
+      expect((await writtenBytes(tapePath, 1_000)).includes("LATE_WRITE")).toBe(false);
+      timers.push(setTimeout(() => appendFileSync(tapePath, tapeFrameBytes(1, 4, "LATE_WRITE")), 300));
+      const held = await writtenBytesHolding(tapePath, "the late write", (bytes) => bytes.includes("LATE_WRITE"), 5_000);
+      expect(held.toString()).toBe("screen LATE_WRITE");
+
+      // A tape fx has not created yet holds nothing until it appears.
+      const created = join(dir, "created.fxtape");
+      timers.push(setTimeout(() => writeFileSync(created, Buffer.concat([tapeHeader(), tapeFrameBytes(1, 3, "first")])), 300));
+      expect((await writtenBytesHolding(created, "the first write", (bytes) => bytes.length > 0, 5_000)).toString()).toBe("first");
+
+      const outcome = await settledWithin(
+        "writtenBytesHolding of a write that never comes",
+        writtenBytesHolding(tapePath, "the missing write", (bytes) => bytes.includes("NEVER"), 200),
+        5_000,
+      );
+      expect(outcome).toBeInstanceOf(Error);
+      expect((outcome as Error).message).toBe(`the tape ${tapePath} did not hold the missing write within 200 ms`);
+    } finally {
+      for (const timer of timers) clearTimeout(timer);
       rmSync(dir, { recursive: true, force: true });
     }
   });
