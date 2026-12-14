@@ -305,10 +305,8 @@ pub fn removeFoldedCommandBlock(shell: anytype, alloc: Allocator, index: usize) 
 /// (`derived/derived.zig`). A block's entries go in in the order of their
 /// ids, so its lowest id is the first of them.
 fn noteBlock(shell: anytype, index: usize) void {
-    var ids: ShownEntryIds = .{ .block = &shell.notebook.command_output_blocks.items[index] };
-    var lowest: ?u32 = null;
-    while (ids.next()) |id| lowest = @min(lowest orelse id, id);
-    if (lowest) |id| derived.noteEntryId(&shell.notebook, id);
+    const block = &shell.notebook.command_output_blocks.items[index];
+    if (ShownEntryIds.lowest(block)) |id| derived.noteEntryId(&shell.notebook, id);
 }
 
 /// Every entry id a block's compact render can show a line on: its first
@@ -334,6 +332,22 @@ pub const ShownEntryIds = struct {
             if (self.idAt(index)) |id| return id;
         }
         return null;
+    }
+
+    /// The lowest id the walk yields. Each part but the pruned ranges lists
+    /// its entries in the order they went in, so only its first id counts;
+    /// a trim can prune any line, so every range counts. A write reads it
+    /// for each output chunk, so it does not walk a block's lines.
+    pub fn lowest(block: *const CommandOutputBlock) ?u32 {
+        var ids: ShownEntryIds = .{ .block = block };
+        var found: ?u32 = null;
+        while (ids.next()) |id| {
+            found = @min(found orelse id, id);
+            if (ids.part == .pruned) continue;
+            ids.part = @fromBackingInt(@intCast(@backingInt(ids.part) + 1));
+            ids.index = 0;
+        }
+        return found;
     }
 
     fn partLength(self: *const ShownEntryIds) usize {
