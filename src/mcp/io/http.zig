@@ -233,6 +233,7 @@ pub const Client = struct {
         errdefer freeSlot(slot);
         const a = slot.arena.allocator();
         const all = try a.alloc(std.http.Header, headers.len + c.options.headers.len);
+        // check_alloc_literals: `a` is `slot.arena.allocator()`, the slot's `std.heap.ArenaAllocator`.
         for (headers, 0..) |h, i| all[i] = .{ .name = try a.dupe(u8, h.name), .value = try a.dupe(u8, h.value) };
         @memcpy(all[headers.len..], c.options.headers);
         slot.headers = all;
@@ -250,6 +251,7 @@ pub const Client = struct {
         const a = slot.arena.allocator();
         const uri = try parseUrl(try a.dupe(u8, url));
         const all = try a.alloc(std.http.Header, headers.len);
+        // check_alloc_literals: `a` is `slot.arena.allocator()`, the slot's `std.heap.ArenaAllocator`.
         for (headers, all) |h, *o| o.* = .{ .name = try a.dupe(u8, h.name), .value = try a.dupe(u8, h.value) };
         slot.headers = all;
         slot.body = if (body) |b| try a.dupe(u8, b) else null;

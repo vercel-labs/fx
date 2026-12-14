@@ -6,12 +6,14 @@ import io
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
+from scripts import zig_text
 from scripts.pgso import pipeline
 from scripts.pgso.model import PgsoError, sha256_file
 from scripts.pgso.pipeline import (
@@ -20,6 +22,28 @@ from scripts.pgso.pipeline import (
     apply_profile,
 )
 from scripts.pgso.toolchain import Toolchain
+
+
+def _zig_function_exists(symbol: str) -> bool:
+    """Whether `symbol`, such as `ui.full_transcript_screen.CommandByteReader.peekRun`,
+    names a function in a Zig file under `src/`: the longest dotted prefix that
+    is a file, then the containers in it, then the function.
+    """
+    src = pathlib.Path(__file__).resolve().parents[3] / "src"
+    parts = symbol.split(".")
+    for end in range(len(parts) - 1, 0, -1):
+        path = src.joinpath(*parts[:end]).with_suffix(".zig")
+        if path.is_file():
+            text = zig_text.read(path)
+            *containers, fn = parts[end:]
+            for name in containers:
+                start = re.search(rf"^( *)(?:pub )?const {re.escape(name)} = struct \{{$", text, re.M)
+                if start is None:
+                    return False
+                close = text.find(f"\n{start.group(1)}}};", start.end())
+                text = text[start.end() : close if close != -1 else len(text)]
+            return re.search(rf"^ *(?:pub )?fn {re.escape(fn)}\(", text, re.M) is not None
+    return False
 
 
 def _find_llvm_tools() -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path] | None:
@@ -2802,7 +2826,7 @@ elif cmd == "inspect":
         resume_fns = [
             "ui.transcript.full_transcript_worker.Task.run",
             "ui.full_transcript_screen.appendStoredResultContent",
-            "ui.full_transcript_screen.CommandByteReader.next",
+            "ui.full_transcript_screen.CommandByteReader.peekRun",
             "core.session.command_replay_store.Reader.peekRun",
             "ui.render_engine.assistant_wrap.wrapAssistantTextWithBaseGutter",
             "core.shared.text_utils.IncrementalTerminalSafeEncoder.append",
@@ -2813,7 +2837,7 @@ elif cmd == "inspect":
             "callees": {
                 "hot_fn": [],
                 "ui.full_transcript_screen.appendStoredResultContent": [
-                    "ui.full_transcript_screen.CommandByteReader.next",
+                    "ui.full_transcript_screen.CommandByteReader.peekRun",
                     "small_resume_helper",
                     "large_cold_helper",
                 ],
@@ -2827,6 +2851,9 @@ elif cmd == "inspect":
                 "cold_other": 80,
             },
         }
+        named = {*resume_fns, *prep_info["callees"]["ui.full_transcript_screen.appendStoredResultContent"]}
+        missing = sorted(fn for fn in named if "." in fn and not _zig_function_exists(fn))
+        self.assertEqual(missing, [], "the fixture names functions that src/ no longer has")
         k_roots, cold_mark = mod.initial_cold_mark(
             {"hot_fn"},
             set(),

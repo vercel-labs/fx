@@ -20,6 +20,7 @@
   "tui-slash-extra.test.ts",
   "tui-terminal-tool.test.ts",
   "tui-tool-story.test.ts",
+  "tui-wait-wakeups.test.ts",
   "vision-route-fake-gateway.test.ts",
   "yolo-permission-mode.test.ts"
 ]
