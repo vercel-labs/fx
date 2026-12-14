@@ -8038,17 +8038,11 @@ test "size rejections retry with fewer images only while images remain" {
     try std.testing.expect(loweredRequestByteLimit(33_829_735) < 33_829_735);
 }
 
-// Keep job.prompt unchanged for history, hooks, language detection and permission review.
-fn modelPromptText(arena: Allocator, origin: runtime_config.TurnOrigin, job: QueuedPrompt) Allocator.Error![]const u8 {
-    if (!job.agent_settings.respond_style_short or origin != .root or job.author != .user or
-        job.mail != .none or job.prompt.len == 0) return job.prompt;
-    return std.mem.concat(arena, u8, &.{ job.prompt, "\n\nrespond simply" });
+fn isHumanPrompt(job: QueuedPrompt) bool {
+    return job.author == .user and job.mail == .none and !job.delivery.isContinuation() and !isResumedRequest(job);
 }
 
-test "short response style projects only the current human prompt" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+test "short response style distinguishes the current human prompt from reports and resume notes" {
     var job: QueuedPrompt = .{
         .author = .user,
         .prompt = @constCast("Résumé"),
@@ -8059,16 +8053,15 @@ test "short response style projects only the current human prompt" {
         .history = &.{},
         .grants = &.{},
     };
-    try std.testing.expectEqualStrings("Résumé", try modelPromptText(arena, .root, job));
-    job.agent_settings.respond_style_short = true;
-    try std.testing.expectEqualStrings("Résumé\n\nrespond simply", try modelPromptText(arena, .root, job));
-    try std.testing.expectEqualStrings("Résumé", job.prompt);
-    try std.testing.expectEqualStrings("Résumé", try modelPromptText(arena, .subagent, job));
+    try std.testing.expect(isHumanPrompt(job));
     job.author = .child;
-    try std.testing.expectEqualStrings("Résumé", try modelPromptText(arena, .root, job));
+    try std.testing.expect(!isHumanPrompt(job));
     job.author = .user;
-    job.prompt = @constCast("");
-    try std.testing.expectEqualStrings("", try modelPromptText(arena, .root, job));
+    job.resumed.request = .{};
+    try std.testing.expect(!isHumanPrompt(job));
+    job.resumed.request = null;
+    job.delivery = .continuation;
+    try std.testing.expect(!isHumanPrompt(job));
 }
 
 /// fx never asks a model to extend an assistant message, and models without
@@ -10075,7 +10068,8 @@ fn processQueuedPromptInner(
         else if (resumed_request)
             session_runtime.resumedRequestNote(resumed_history)
         else
-            try modelPromptText(arena, config.origin, job),
+            job.prompt,
+        .human_prompt = isHumanPrompt(job),
         .images = job.images,
         .effort_update = finalization.effort_update,
     };
@@ -12559,7 +12553,11 @@ fn processQueuedPromptLoop(
             const image_projection = try runtime_gateway_step.projectToolImageMessages(overlay_arena, materialized_messages, image_choice.tool_images, job.agent_settings.max_tool_result_bytes);
             // Saved turns keep steering without its envelope; the model gets it
             // back as the live update it saw when the turn took it.
-            const steering_messages = try runtime_execution_memory.rewrapRestoredSteering(overlay_arena, image_projection.messages);
+            const steering_messages = try runtime_execution_memory.projectUserMessages(
+                overlay_arena,
+                image_projection.messages,
+                config.origin == .root and job.agent_settings.respond_style_short,
+            );
             // After the steering rewrap, which recognizes a parent's steering
             // by how its text starts.
             const located_messages = try image_attachments.noteAttachmentLocations(overlay_arena, steering_messages);

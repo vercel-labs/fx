@@ -3054,14 +3054,28 @@ fn appendHistoryRangeChatMessages(
         switch (turn) {
             .compacted_summary => |entry| kept = try appendCompactedSummaryChatMessage(alloc, messages, entry.summary),
             .assistant => |entry| {
-                try messages.append(alloc, .{ .role = .user, .content = resume_note orelse entry.user.text, .images = entry.user.images, .context_origin = .user_turn, .effort_update = entry.execution.effort_update });
+                try messages.append(alloc, .{
+                    .role = .user,
+                    .content = resume_note orelse entry.user.text,
+                    .human_prompt = resume_note == null and entry.user.author == .user,
+                    .images = entry.user.images,
+                    .context_origin = .user_turn,
+                    .effort_update = entry.execution.effort_update,
+                });
                 try appendExecutionMemoryChatMessages(alloc, messages, entry.execution);
                 if (entry.assistant.len > 0 or entry.provider_replay != null) {
                     try messages.append(alloc, .{ .role = .assistant, .content = entry.assistant, .provider_replay = entry.provider_replay });
                 }
             },
             .interrupted => |entry| {
-                try messages.append(alloc, .{ .role = .user, .content = resume_note orelse entry.user.text, .images = entry.user.images, .context_origin = .user_turn, .effort_update = entry.execution.effort_update });
+                try messages.append(alloc, .{
+                    .role = .user,
+                    .content = resume_note orelse entry.user.text,
+                    .human_prompt = resume_note == null and entry.user.author == .user,
+                    .images = entry.user.images,
+                    .context_origin = .user_turn,
+                    .effort_update = entry.execution.effort_update,
+                });
                 try appendExecutionMemoryChatMessages(alloc, messages, entry.execution);
                 if (entry.tool_call) |tool_call| {
                     const assistant_content = try formatInterruptedAssistantToolContent(alloc, entry);

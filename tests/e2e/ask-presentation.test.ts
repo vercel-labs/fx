@@ -129,7 +129,7 @@ function gatewayEnv(
   };
 }
 
-test("short response style changes only the current model request, not the saved prompt", async () => {
+test("short response style keeps earlier prompts stable without changing saved text", async () => {
   const { home, workspace } = createRoot();
   mkdirSync(join(home, ".fx"));
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
@@ -140,6 +140,7 @@ test("short response style changes only the current model request, not the saved
     fakeGatewayFinalText("Second answer."),
     fakeGatewayFinalText("Third answer."),
     fakeGatewayFinalText("Fourth answer."),
+    fakeGatewayFinalText("Fifth answer."),
   ]);
   gateways.push(gateway);
   const options = { cwd: workspace, env: gatewayEnv(home, gateway) };
@@ -155,12 +156,13 @@ test("short response style changes only the current model request, not the saved
   const saved = await runFx(["session", first.session_id, "--json"], options);
   expect(saved.code).toBe(0);
   expect(JSON.parse(saved.stdout).history[0].user.text).toBe(prompt);
+  await ask("--resume", first.session_id, "--config", `${key}=true`, "Follow up");
   await ask("--resume", first.session_id, "Next question");
   const set = await runFx(["config", "set", key, "true"], options);
   expect(set.code, set.stderr).toBe(0);
   await ask("--no-save", "Summarize");
   await ask("--no-save", "--config", `${key}=false`, "Compare");
-  expect(gateway.requests).toHaveLength(5);
+  expect(gateway.requests).toHaveLength(6);
   const prompts = gateway.requests.map(({ body }) => JSON.parse(body).prompt);
   const base = readFileSync(join(import.meta.dir, "../../src/builtins/system_prompt.md"), "utf8");
   for (const messages of prompts) expect(messages[0].content).toBe(base);
@@ -169,7 +171,8 @@ test("short response style changes only the current model request, not the saved
   expect(users).toEqual([
     [`${prompt}\n\nrespond simply`],
     [`${prompt}\n\nrespond simply`],
-    [prompt, "Next question"],
+    [`${prompt}\n\nrespond simply`, "Follow up\n\nrespond simply"],
+    [prompt, "Follow up", "Next question"],
     ["Summarize\n\nrespond simply"],
     ["Compare"],
   ]);
