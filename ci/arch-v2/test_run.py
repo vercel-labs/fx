@@ -66,6 +66,10 @@ class PrTextTests(unittest.TestCase):
     def test_full_text_passes(self) -> None:
         self.assertEqual(("move", []), pr_rules.text_problems(GOOD_BODY))
 
+    def test_text_with_crlf_line_ends_passes(self) -> None:
+        # GitHub keeps a PR text edited in the browser with CRLF line ends.
+        self.assertEqual(("move", []), pr_rules.text_problems(GOOD_BODY.replace("\n", "\r\n")))
+
     def test_planted_text_with_no_ticket_line_fails(self) -> None:
         _, problems = pr_rules.text_problems(GOOD_BODY.replace("Ticket: FXC-1\n", ""))
         self.assertEqual(["the PR text has no `Ticket: FXC-<n>` line"], problems)

@@ -37,6 +37,7 @@ class FileChange:
 
 def text_problems(body: str) -> tuple[str | None, list[str]]:
     """The kind the PR text names, and what is missing from it."""
+    body = body.replace("\r\n", "\n").replace("\r", "\n")
     problems = []
     if TICKET_LINE.search(body) is None:
         problems.append("the PR text has no `Ticket: FXC-<n>` line")
