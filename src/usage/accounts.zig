@@ -213,11 +213,11 @@ const Service = usage.Service;
 /// report fx cannot read.
 const FakeProviders = struct {
     mutex: std.Io.Mutex = .init,
-    now_ms: i64 = 20737 * std.time.ms_per_day + 3 * std.time.ms_per_hour,
+    now_ms: std.atomic.Value(i64) = .init(20737 * std.time.ms_per_day + 3 * std.time.ms_per_hour),
     requests: std.EnumArray(Service, usize) = .initFill(0),
     held: std.EnumArray(Service, std.atomic.Value(bool)) = .initFill(.init(false)),
     entered: std.EnumArray(Service, std.atomic.Value(bool)) = .initFill(.init(false)),
-    unreadable: std.EnumArray(Service, bool) = .initFill(false),
+    unreadable: std.EnumArray(Service, std.atomic.Value(bool)) = .initFill(.init(false)),
 
     const gateway_body = "{\"results\":[{\"model\":\"anthropic/claude-opus-5.5\",\"request_count\":10,\"input_tokens\":5,\"total_cost\":2.5}]}";
     const codex_body = "{\"plan_type\":\"plus\",\"rate_limit\":{\"allowed\":true,\"limit_reached\":false,\"primary_window\":{\"used_percent\":18,\"limit_window_seconds\":18000,\"reset_after_seconds\":7200,\"reset_at\":null},\"secondary_window\":{\"used_percent\":37,\"limit_window_seconds\":604800,\"reset_after_seconds\":345600,\"reset_at\":null}},\"credits\":{\"has_credits\":false,\"unlimited\":false,\"balance\":null}}";
@@ -231,7 +231,19 @@ const FakeProviders = struct {
 
     fn now(ctx: ?*anyopaque) i64 {
         const self: *FakeProviders = @ptrCast(@alignCast(ctx.?));
-        return self.now_ms;
+        return self.nowMs();
+    }
+
+    fn nowMs(self: *const FakeProviders) i64 {
+        return self.now_ms.load(.acquire);
+    }
+
+    fn advance(self: *FakeProviders, ms: i64) void {
+        _ = self.now_ms.fetchAdd(ms, .acq_rel);
+    }
+
+    fn setUnreadable(self: *FakeProviders, service: Service, unreadable: bool) void {
+        self.unreadable.getPtr(service).store(unreadable, .release);
     }
 
     fn testIo(_: ?*anyopaque) std.Io {
@@ -251,7 +263,7 @@ const FakeProviders = struct {
             std.atomic.spinLoopHint();
         }
         if (cancel.load(.acquire)) return error.Cancelled;
-        if (self.unreadable.get(request.service)) return .{ .status = 200, .body = try alloc.dupe(u8, "<html>") };
+        if (self.unreadable.getPtr(request.service).load(.acquire)) return .{ .status = 200, .body = try alloc.dupe(u8, "<html>") };
         const body = switch (request.service) {
             .gateway => gateway_body,
             .vercel_api => "{\"users\":[]}",
@@ -340,7 +352,7 @@ test "nothing is read or fetched before the first open, and the timer waits whil
     const after_open = providers.count(.grok);
     try testing.expect(after_open > 0);
     accounts.close();
-    providers.now_ms += usage.policy.timer_ms;
+    providers.advance(usage.policy.timer_ms);
     accounts.tick();
     accounts.waitForFetchesUnless(&never_stop);
     try testing.expectEqual(after_open, providers.count(.grok));
@@ -363,13 +375,13 @@ test "each account's 15-minute timer fires on its own while open, and a stalled 
     accounts.waitForFetchesUnless(&never_stop);
     try testing.expectEqual(@as(usize, 1), providers.count(.google));
 
-    providers.now_ms += usage.policy.timer_ms - 1;
+    providers.advance(usage.policy.timer_ms - 1);
     accounts.tick();
     accounts.waitForFetchesUnless(&never_stop);
     try testing.expectEqual(@as(usize, 1), providers.count(.google));
 
     providers.hold(.grok);
-    providers.now_ms += 1;
+    providers.advance(1);
     accounts.tick();
     providers.waitEntered(.grok);
     waitFor(&accounts, .google);
@@ -377,7 +389,7 @@ test "each account's 15-minute timer fires on its own while open, and a stalled 
     try testing.expectEqual(@as(usize, 3), providers.count(.grok));
 
     // Grok's next timer waits for its stalled fetch; Google's does not.
-    providers.now_ms += usage.policy.timer_ms;
+    providers.advance(usage.policy.timer_ms);
     accounts.tick();
     waitFor(&accounts, .google);
     try testing.expectEqual(@as(usize, 3), providers.count(.google));
@@ -410,7 +422,7 @@ test "one open reads Gateway, Codex, Grok and Google and lists 32 configured con
     for (std.enums.values(Provider), overview.rows[0..4]) |provider, row| {
         try testing.expectEqual(Account{ .built_in = provider }, row.account);
         try testing.expect(row.status == .ready);
-        try testing.expectEqual(@as(?i64, providers.now_ms), row.fetched_at_ms);
+        try testing.expectEqual(@as(?i64, providers.nowMs()), row.fetched_at_ms);
     }
     try testing.expectApproxEqAbs(@as(f64, 2.5), overview.rows[0].report.?.of(.today).totals.total_cost, 1e-9);
     try testing.expect(overview.rows[1].report.?.codex_usage != null);
@@ -459,7 +471,7 @@ test "a stalled Grok report leaves the other three usable, and Ctrl+R never over
     try testing.expectEqual(@as(usize, 1), providers.count(.grok));
 
     // The stalled request ends with a report fx cannot read: only Grok fails.
-    providers.unreadable.set(.grok, true);
+    providers.setUnreadable(.grok, true);
     providers.release(.grok);
     waitFor(&accounts, .grok);
     {
@@ -472,14 +484,14 @@ test "a stalled Grok report leaves the other three usable, and Ctrl+R never over
 
     // A later good report, then a failing one: the row keeps the good
     // report's age.
-    providers.unreadable.set(.grok, false);
-    const good_at = providers.now_ms;
+    providers.setUnreadable(.grok, false);
+    const good_at = providers.nowMs();
     accounts.refresh();
-    waitFor(&accounts, .grok);
-    providers.now_ms += 10 * std.time.ms_per_min;
-    providers.unreadable.set(.grok, true);
+    accounts.waitForFetchesUnless(&never_stop);
+    providers.advance(10 * std.time.ms_per_min);
+    providers.setUnreadable(.grok, true);
     accounts.refresh();
-    waitFor(&accounts, .grok);
+    accounts.waitForFetchesUnless(&never_stop);
     var overview = try accounts.snapshot(testing.allocator);
     defer overview.deinit();
     try testing.expectEqual(Status{ .failed = .bad_response }, rowOf(&overview, .grok).?.status);
@@ -504,8 +516,8 @@ test "a switched sign-in shows only its own reports, and the old one's late repl
     providers.hold(.grok);
     try accounts.open(first);
     providers.waitEntered(.grok);
-    const first_at = providers.now_ms;
-    providers.now_ms += 5 * std.time.ms_per_min;
+    const first_at = providers.nowMs();
+    providers.advance(5 * std.time.ms_per_min);
     try accounts.open(second);
     providers.release(.grok);
     waitFor(&accounts, .grok);
@@ -518,7 +530,7 @@ test "a switched sign-in shows only its own reports, and the old one's late repl
     // The new sign-in's first fetch was owed while the old one ran.
     accounts.tick();
     waitFor(&accounts, .grok);
-    const second_at = providers.now_ms;
+    const second_at = providers.nowMs();
     {
         var overview = try accounts.snapshot(testing.allocator);
         defer overview.deinit();
@@ -580,7 +592,7 @@ test "two processes share each sign-in's cache and never another's" {
     var first_providers: FakeProviders = .{};
     var first = Accounts.init(testing.allocator, first_providers.host(home));
     defer first.deinit();
-    var second_providers: FakeProviders = .{ .now_ms = first_providers.now_ms + std.time.ms_per_min };
+    var second_providers: FakeProviders = .{ .now_ms = .init(first_providers.nowMs() + std.time.ms_per_min) };
     var second = Accounts.init(testing.allocator, second_providers.host(home));
     defer second.deinit();
 
@@ -601,11 +613,11 @@ test "two processes share each sign-in's cache and never another's" {
     second_providers.release(.grok);
     second.waitForFetchesUnless(&never_stop);
     second_providers.hold(.grok);
-    second_providers.now_ms += 5 * std.time.ms_per_min;
+    second_providers.advance(5 * std.time.ms_per_min);
     try second.open(grok_one);
     var overview = try second.snapshot(testing.allocator);
     defer overview.deinit();
-    try testing.expectEqual(@as(?i64, first_providers.now_ms), rowOf(&overview, .grok).?.fetched_at_ms);
+    try testing.expectEqual(@as(?i64, first_providers.nowMs()), rowOf(&overview, .grok).?.fetched_at_ms);
     second_providers.release(.grok);
 }
 
