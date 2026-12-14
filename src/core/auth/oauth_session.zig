@@ -255,8 +255,8 @@ fn requireWritableLoginStore() error{CredentialStorageUnavailable}!void {
         return error.CredentialStorageUnavailable;
     }) orelse return;
     defer store.close();
-    try requireWritableInStore(&store.fx_dir, login_index_lock_name);
-    try requireWritableInStore(&store.fx_dir, login_index_file_name);
+    try requireWritableInStore(&store.fx_dir, login_index_lock_name, "index_lock");
+    try requireWritableInStore(&store.fx_dir, login_index_file_name, "index");
     // The index and the entry are bounded, and so is what reading them takes.
     var index_scratch: [login_store.max_index_read_bytes]u8 = undefined;
     var index_fixed = std.heap.FixedBufferAllocator.init(&index_scratch);
@@ -268,7 +268,7 @@ fn requireWritableLoginStore() error{CredentialStorageUnavailable}!void {
     defer index.deinit(index_fixed.allocator());
     const last = index.last orelse return;
     const entry_name = StoreName.of(last, json_suffix);
-    try requireWritableInStore(&store.logins_dir, entry_name.slice());
+    try requireWritableInStore(&store.logins_dir, entry_name.slice(), "entry");
     var entry_scratch: [login_store.max_entry_bytes * 2]u8 = undefined;
     var entry_fixed = std.heap.FixedBufferAllocator.init(&entry_scratch);
     var entry = (store.readEntry(entry_fixed.allocator(), last) catch |err| {
@@ -278,16 +278,17 @@ fn requireWritableLoginStore() error{CredentialStorageUnavailable}!void {
     defer entry.deinit(entry_fixed.allocator());
     if (!login_store.validKey(entry.credential)) return;
     const lock_name = StoreName.of(entry.credential, lock_suffix);
-    try requireWritableInStore(&store.credentials_dir, lock_name.slice());
+    try requireWritableInStore(&store.credentials_dir, lock_name.slice(), "credential_lock");
     if (store.backend == .profile_file) {
         const credential_name = StoreName.of(entry.credential, json_suffix);
-        try requireWritableInStore(&store.credentials_dir, credential_name.slice());
+        try requireWritableInStore(&store.credentials_dir, credential_name.slice(), "credential");
     }
 }
 
-fn requireWritableInStore(dir: *io_mod.VerifiedDir, name: []const u8) error{CredentialStorageUnavailable}!void {
+/// `what` names the kind of file, never its name, which holds a login key.
+fn requireWritableInStore(dir: *io_mod.VerifiedDir, name: []const u8, what: []const u8) error{CredentialStorageUnavailable}!void {
     _ = session_presence.requireWritableInDir(dir.dir, name) catch |err| {
-        debug_trace.logf("auth", "sign-in refused reason=login_store_file name={s}", .{name});
+        debug_trace.logf("auth", "sign-in refused reason=login_store_file file={s}", .{what});
         return err;
     };
 }
