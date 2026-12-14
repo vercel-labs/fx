@@ -285,7 +285,8 @@ pub const DraftSaver = struct {
     /// Serves `folder` from now on, after the write that runs for the old
     /// one, and starts its open task: the lock when `exclusive`, then the
     /// draft it holds. Nothing is written until that task is done.
-    /// `folder` is copied.
+    /// `folder` is copied. On an error the saver serves no folder, so the
+    /// caller's next look binds again (`bindsAnother`).
     pub fn bind(self: *DraftSaver, key: u64, folder: []const u8, exclusive: bool, max_bytes: usize, now_ms: i64) !void {
         const owned = try alloc.dupe(u8, folder);
         errdefer alloc.free(owned);
@@ -297,7 +298,11 @@ pub const DraftSaver = struct {
             self.open_pending = exclusive;
             return;
         }
-        try self.startTask(if (exclusive) .open_exclusive else .open, owned, "", max_bytes, now_ms);
+        self.startTask(if (exclusive) .open_exclusive else .open, owned, "", max_bytes, now_ms) catch |err| {
+            // The errdefer frees `owned`: the saver must not name it.
+            self.folder = null;
+            return err;
+        };
     }
 
     /// The draft read back for the box, once. Caller owns it.
@@ -417,6 +422,10 @@ pub const DraftSaver = struct {
     }
 
     fn startTask(self: *DraftSaver, op: Task.Op, folder: []const u8, text: []const u8, max_bytes: usize, now_ms: i64) !void {
+        if (comptime builtin.is_test) if (fail_next_start_for_test) {
+            fail_next_start_for_test = false;
+            return error.TestStartFailed;
+        };
         const task = try alloc.create(Task);
         errdefer alloc.destroy(task);
         const owned_folder = try alloc.dupe(u8, folder);
@@ -535,6 +544,10 @@ test "the loop wakes when the box has been still long enough, and a failed write
     saver.note("draft 2", 6_000);
     try std.testing.expectEqual(@as(?i32, quiet_ms), saver.wakeMs(6_000));
 }
+
+/// Test-only: the next `startTask` fails before it allocates, as an
+/// allocation or `io.concurrent` can.
+var fail_next_start_for_test = false;
 
 /// Test-only: holds the next draft task at its start until the test lets it
 /// go, or until 10 s passed, so a test that fails does not hang.
@@ -764,4 +777,75 @@ pub fn heldTaskInsideForTest() bool {
 pub fn letHeldTaskGoForTest() void {
     if (comptime !builtin.is_test) @compileError("letHeldTaskGoForTest is test-only");
     DraftHold.letGo();
+}
+
+test "a retired write keeps the folder's lock until it ended, so another window cannot take the folder meanwhile" {
+    var folders: TestFolders = undefined;
+    try folders.init();
+    defer folders.deinit();
+    const folder = try folders.path("workspace");
+    defer std.testing.allocator.free(folder);
+    const next_folder = try folders.path("session");
+    defer std.testing.allocator.free(next_folder);
+
+    var saver: DraftSaver = .{};
+    defer saver.deinit();
+    defer DraftHold.letGo();
+    // A new session's draft, in the workspace's folder, which one window at a time keeps.
+    try saver.bind(1, folder, true, 1024, 0);
+    if (saver.task) |task| saver.finish(task);
+    try std.testing.expect(saver.ready);
+    saver.note("typed text", 1_000);
+    DraftHold.arm();
+    saver.poll(folder, "typed text", 1024, 1_000 + quiet_ms);
+    DraftHold.waitInside();
+    // The session's first save moves its draft to the session's own folder.
+    try saver.bind(2, next_folder, false, 1024, 2_000);
+    try std.testing.expect(saver.retired != null);
+
+    // Another window that starts a new session in this workspace cannot
+    // take the folder while the retired write still lands in it.
+    var other: DraftSaver = .{};
+    defer other.deinit();
+    try other.bind(1, folder, true, 1024, 0);
+    if (other.task) |task| {
+        task.awaitEnded();
+        try std.testing.expectEqual(@as(?anyerror, error.LockBusy), task.failure);
+        other.finish(task);
+    }
+    try std.testing.expect(!other.ready);
+
+    // Once the write ended and the loop freed it, the folder is free.
+    DraftHold.letGo();
+    try pollUntilIdle(&saver, next_folder, "", 2_000);
+    try other.bind(1, folder, true, 1024, 3_000);
+    if (other.task) |task| other.finish(task);
+    try std.testing.expect(other.ready);
+}
+
+test "a bind whose open cannot start leaves the saver serving no folder, and the next bind starts over" {
+    var folders: TestFolders = undefined;
+    try folders.init();
+    defer folders.deinit();
+    const folder = try folders.path("session");
+    defer std.testing.allocator.free(folder);
+    const next_folder = try folders.path("next");
+    defer std.testing.allocator.free(next_folder);
+
+    var saver: DraftSaver = .{};
+    defer saver.deinit();
+    try saver.bind(1, folder, false, 1024, 0);
+    if (saver.task) |task| saver.finish(task);
+
+    fail_next_start_for_test = true;
+    defer fail_next_start_for_test = false;
+    try std.testing.expectError(error.TestStartFailed, saver.bind(2, next_folder, false, 1024, 1_000));
+    try std.testing.expect(saver.folder == null);
+    try std.testing.expect(saver.bindsAnother(2));
+
+    // The loop's next look binds again; nothing names the freed copy.
+    try saver.bind(2, next_folder, false, 1024, 2_000);
+    if (saver.task) |task| saver.finish(task);
+    try std.testing.expect(saver.ready);
+    try std.testing.expectEqualStrings(next_folder, saver.folder.?);
 }
