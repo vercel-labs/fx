@@ -1951,7 +1951,7 @@ fn placeRunStart(
                     },
                     .allowed => {},
                 }
-                if (try sandbox_mod.checkReadyForAdmission(arena, policy_ptr.fxHome())) |msg| {
+                if (try sandbox_mod.checkReadyForAdmission(arena, policy_ptr.fxHome(), ctx.workspace_root)) |msg| {
                     tool_admission.traceRefusal("sandbox_unlinked", msg);
                     return .{ .refused = .{ .failure = try ctx.allocator.dupe(u8, msg) } };
                 }

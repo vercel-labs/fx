@@ -112,6 +112,17 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
+        /// Whether a monitor runs on any open instance. Main loop only.
+        pub fn anyRunning(app: *App) bool {
+            if (Agents.firstOpen(app) and app.main_agent.monitors.count() > 0) return true;
+            if (comptime @hasField(App, "child_agents")) {
+                for (app.child_agents.items) |child| {
+                    if (child.agent.role == .instance and child.agent.monitors.count() > 0) return true;
+                }
+            }
+            return false;
+        }
+
         /// Saves records when monitors changed, and posts restart notes and
         /// due events for every open top-level TUI instance. Runs on the main
         /// loop each pass.
@@ -705,7 +716,8 @@ pub fn Runtime(comptime App: type) type {
                                 // either `/permissions remember deny monitor ...` or
                                 // `/permissions remember deny shell ...` stops the schedule.
                                 const sandbox_pol = if (comptime @hasField(App, "sandbox_policy")) app.sandbox_policy else null;
-                                if (tool_admission.commandStateKeyForContext(key_arena, sandbox_pol, scheduled_ctx) catch null) |resolved| {
+                                const monitor_ws = if (comptime @hasField(App, "workspace_root")) app.workspace_root else fp.resolved_cwd;
+                                if (tool_admission.commandStateKeyForContext(key_arena, sandbox_pol, monitor_ws, scheduled_ctx) catch null) |resolved| {
                                     if (session_permission_state.decide(state, resolved) == .deny) {
                                         return "permission rule now denies this monitor";
                                     }
@@ -713,7 +725,7 @@ pub fn Runtime(comptime App: type) type {
                                 var base_ctx = scheduled_ctx;
                                 base_ctx.monitor_kind = .none;
                                 base_ctx.monitor_every = null;
-                                if (tool_admission.commandStateKeyForContext(key_arena, sandbox_pol, base_ctx) catch null) |resolved| {
+                                if (tool_admission.commandStateKeyForContext(key_arena, sandbox_pol, monitor_ws, base_ctx) catch null) |resolved| {
                                     if (session_permission_state.decide(state, resolved) == .deny) {
                                         return "permission rule now denies this monitor";
                                     }

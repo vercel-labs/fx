@@ -368,7 +368,7 @@ fn observeAuthFile(alloc: Allocator, fx_dir: *std.Io.Dir) !FileObservation {
     }
 
     var wiping: secret.Wiping = .init(alloc);
-    const bytes = io_mod.readFileToEnd(wiping.allocator(), &file, max_auth_file_bytes) catch |err| switch (err) {
+    const bytes = io_mod.readFileToEnd(wiping.allocator(), &file, max_auth_file_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
             debug_trace.logf("auth", "session load failed source=file step=read err={t}", .{err});
@@ -804,7 +804,7 @@ fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) !?Session {
     }
 
     var wiping: secret.Wiping = .init(alloc);
-    const bytes = io_mod.readFileToEnd(wiping.allocator(), &current.file, max_auth_file_bytes) catch |err| return session_presence.storageError(auth_file_name, err);
+    const bytes = io_mod.readFileToEnd(wiping.allocator(), &current.file, max_auth_file_bytes + 1) catch |err| return session_presence.storageError(auth_file_name, err);
     defer secret.zeroAndFree(alloc, bytes);
     return try parseStoredSession(alloc, bytes);
 }
@@ -2182,4 +2182,22 @@ test "a saved auth session that fails midway gives back no block that still hold
         break;
     }
     try std.testing.expect(fail_index > 1);
+}
+
+test "an OAuth auth file of exactly max_auth_file_bytes loads, as its presence says" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const full = try alloc.alloc(u8, max_auth_file_bytes);
+    defer alloc.free(full);
+    @memcpy(full[0..test_session_json.len], test_session_json);
+    @memset(full[test_session_json.len..], ' ');
+    try writeTestAuthFile(tmp.dir, full);
+
+    var loaded = (try loadFromDir(alloc, &tmp.dir)).?;
+    defer loaded.deinit(alloc);
+    try std.testing.expectEqualStrings("access", loaded.access_token);
+    var observed = try observeAuthFile(alloc, &tmp.dir);
+    var session = observed.takeSession() orelse return error.TestUnexpectedResult;
+    session.deinit(alloc);
 }
