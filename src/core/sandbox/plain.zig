@@ -20,6 +20,17 @@ const Allocator = std.mem.Allocator;
 pub const plain_limit_bytes: u64 = 200 * 1024 * 1024;
 pub const max_plain_files: usize = 50_000;
 pub const max_plain_dirs: usize = 50_000;
+/// Cumulative `.gitignore` metadata caps for plain-folder scans (`vercel-labs/fx/221`),
+/// enforced before rule parsing even when `.gitignore` files are excluded from copying.
+pub const max_plain_ignore_bytes: u64 = 4 * 1024 * 1024;
+pub const max_plain_ignore_patterns: usize = 64 * 1024;
+pub const max_plain_ignore_files: usize = 1024;
+
+pub const IgnoreBudget = struct {
+    max_bytes: u64 = max_plain_ignore_bytes,
+    max_patterns: usize = max_plain_ignore_patterns,
+    max_files: usize = max_plain_ignore_files,
+};
 const max_sent_json_bytes: usize = 16 * 1024 * 1024;
 const max_cache_json_bytes: usize = 16 * 1024 * 1024;
 const racy_clean_window_ns: i64 = 2 * std.time.ns_per_s;
@@ -666,9 +677,14 @@ fn hasExplicitIncludeUnder(include_specs: []const []const u8, dir_rel: []const u
 }
 
 const ScanState = struct {
+    gpa: Allocator,
     arena: Allocator,
     zio: std.Io,
     include_specs: []const []const u8 = &.{},
+    ignore_budget: IgnoreBudget = .{},
+    ignore_files_seen: usize = 0,
+    ignore_bytes_seen: u64 = 0,
+    ignore_patterns_seen: usize = 0,
     files: std.ArrayList(FileEntry) = .empty,
     dirs: std.ArrayList([]const u8) = .empty,
     total_bytes: u64 = 0,
@@ -688,22 +704,72 @@ const ScanState = struct {
         parent_excluded: bool,
     ) !WalkOutcome {
         // Apply the shared indexer's `.gitignore` semantics (bounded, no-follow,
-        // root + nested rules). Fail closed if a `.gitignore` is unreadable,
-        // oversized, or a symlink so ignored secrets can never leak (`vercel-labs/fx/186`).
+        // root + nested rules). Parse each directory's rules into a directory-local
+        // arena so sibling directories' rule storage is freed on return, and enforce
+        // cumulative byte/file/pattern caps even when `.gitignore` is excluded from
+        // copying (`vercel-labs/fx/186`, `vercel-labs/fx/221`).
+        var dir_ignore_arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer dir_ignore_arena.deinit();
+        const dir_alloc = dir_ignore_arena.allocator();
+
         var lists = parent_lists;
         if (!parent_excluded) {
-            switch (try indexer.loadDirectoryIgnore(self.arena, dir, rel_prefix)) {
-                .list => |list| {
-                    const extended = try self.arena.alloc(*const indexer.IgnorePatternList, lists.len + 1);
-                    @memcpy(extended[0..lists.len], lists);
-                    extended[lists.len] = list;
-                    lists = extended;
-                },
-                .absent => {},
-                .unavailable => |reason| {
-                    self.scan_error = try self.arena.print("cannot read .gitignore ({s})", .{reason});
+            const has_gitignore = blk: {
+                const st = dir.statFile(self.zio, ".gitignore", .{ .follow_symlinks = false }) catch |err| switch (err) {
+                    error.FileNotFound => break :blk false,
+                    else => {
+                        self.scan_error = try self.arena.print("cannot read .gitignore ({s})", .{@errorName(err)});
+                        return error.ScanFailed;
+                    },
+                };
+                if (st.kind != .file) {
+                    self.scan_error = "cannot read .gitignore (not a regular file)";
                     return error.ScanFailed;
-                },
+                }
+                if (self.ignore_files_seen >= self.ignore_budget.max_files) {
+                    self.scan_error = try self.arena.print(
+                        ".gitignore file count exceeds plain-folder limit ({d})",
+                        .{self.ignore_budget.max_files},
+                    );
+                    return error.ScanFailed;
+                }
+                if (st.size > self.ignore_budget.max_bytes or
+                    self.ignore_bytes_seen > self.ignore_budget.max_bytes - st.size)
+                {
+                    self.scan_error = try self.arena.print(
+                        ".gitignore metadata exceeds plain-folder byte limit ({d} bytes)",
+                        .{self.ignore_budget.max_bytes},
+                    );
+                    return error.ScanFailed;
+                }
+                self.ignore_files_seen += 1;
+                self.ignore_bytes_seen += st.size;
+                break :blk true;
+            };
+            if (has_gitignore) {
+                switch (try indexer.loadDirectoryIgnore(dir_alloc, dir, rel_prefix)) {
+                    .list => |list| {
+                        if (list.patterns.len > self.ignore_budget.max_patterns or
+                            self.ignore_patterns_seen > self.ignore_budget.max_patterns - list.patterns.len)
+                        {
+                            self.scan_error = try self.arena.print(
+                                ".gitignore rules exceed plain-folder pattern limit ({d})",
+                                .{self.ignore_budget.max_patterns},
+                            );
+                            return error.ScanFailed;
+                        }
+                        self.ignore_patterns_seen += list.patterns.len;
+                        const extended = try dir_alloc.alloc(*const indexer.IgnorePatternList, lists.len + 1);
+                        @memcpy(extended[0..lists.len], lists);
+                        extended[lists.len] = list;
+                        lists = extended;
+                    },
+                    .absent => {},
+                    .unavailable => |reason| {
+                        self.scan_error = try self.arena.print("cannot read .gitignore ({s})", .{reason});
+                        return error.ScanFailed;
+                    },
+                }
             }
         }
 
@@ -851,6 +917,18 @@ pub fn inspectPlainDir(
     include_specs: []const []const u8,
     state_dir_opt: ?*io_mod.VerifiedDir,
 ) Allocator.Error!InspectPlainResult {
+    return inspectPlainDirWithBudget(alloc, arena, real_root, home, include_specs, state_dir_opt, .{});
+}
+
+fn inspectPlainDirWithBudget(
+    alloc: Allocator,
+    arena: Allocator,
+    real_root: []const u8,
+    home: []const u8,
+    include_specs: []const []const u8,
+    state_dir_opt: ?*io_mod.VerifiedDir,
+    ignore_budget: IgnoreBudget,
+) Allocator.Error!InspectPlainResult {
     if (isRefusedRootResolved(arena, real_root, home, io_mod.getenv("TMPDIR"))) {
         return .refused_root;
     }
@@ -862,9 +940,11 @@ pub fn inspectPlainDir(
     defer root_dir.close(zio);
 
     var scan = ScanState{
+        .gpa = alloc,
         .arena = arena,
         .zio = zio,
         .include_specs = include_specs,
+        .ignore_budget = ignore_budget,
     };
 
     if (state_dir_opt) |sdir| {
@@ -1291,6 +1371,90 @@ test "inspectPlainDir applies root and nested .gitignore, honors trusted include
     const sym_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "symproj");
     const sym_res = try inspectPlainDir(std.testing.allocator, arena, sym_root, "/Users/example", &.{}, null);
     try std.testing.expect(sym_res == .scan_failed);
+}
+
+test "inspectPlainDir caps cumulative .gitignore bytes, patterns, and files even when .gitignore is ignored (fx/221)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const zio = io_mod.getIo();
+
+    // Root excludes `.gitignore` itself so the metadata is skipped from copying,
+    // while sibling subdirs each hold valid repetitive rules.
+    try tmp.dir.createDirPath(zio, "proj/a");
+    try tmp.dir.createDirPath(zio, "proj/b");
+    try tmp.dir.createDirPath(zio, "proj/c");
+    try tmp.dir.writeFile(zio, .{ .sub_path = "proj/.gitignore", .data = ".gitignore\n" });
+    try tmp.dir.writeFile(zio, .{ .sub_path = "proj/a/.gitignore", .data = "x1\nx2\nx3\nx4\nx5\n" });
+    try tmp.dir.writeFile(zio, .{ .sub_path = "proj/b/.gitignore", .data = "y1\ny2\ny3\ny4\ny5\n" });
+    try tmp.dir.writeFile(zio, .{ .sub_path = "proj/c/.gitignore", .data = "z1\nz2\nz3\nz4\nz5\n" });
+    try tmp.dir.writeFile(zio, .{ .sub_path = "proj/a/keep.txt", .data = "ok\n" });
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "proj");
+
+    // 1. Within budget: succeeds, omits ignored `.gitignore` files, and releases sibling arenas cleanly.
+    const ok_res = try inspectPlainDirWithBudget(
+        std.testing.allocator,
+        arena,
+        root,
+        "/Users/example",
+        &.{},
+        null,
+        .{ .max_bytes = 256, .max_patterns = 32, .max_files = 8 },
+    );
+    switch (ok_res) {
+        .ok => |snap| {
+            try std.testing.expectEqual(@as(usize, 1), snap.files.len);
+            try std.testing.expectEqualStrings("a/keep.txt", snap.files[0].path);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 2. Exceeding cumulative byte budget fails closed with a plain message.
+    const byte_res = try inspectPlainDirWithBudget(
+        std.testing.allocator,
+        arena,
+        root,
+        "/Users/example",
+        &.{},
+        null,
+        .{ .max_bytes = 30, .max_patterns = 64, .max_files = 8 },
+    );
+    switch (byte_res) {
+        .scan_failed => |msg| try std.testing.expect(std.mem.find(u8, msg, "byte limit") != null),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 3. Exceeding cumulative pattern budget fails closed even when under byte budget.
+    const pat_res = try inspectPlainDirWithBudget(
+        std.testing.allocator,
+        arena,
+        root,
+        "/Users/example",
+        &.{},
+        null,
+        .{ .max_bytes = 4096, .max_patterns = 10, .max_files = 8 },
+    );
+    switch (pat_res) {
+        .scan_failed => |msg| try std.testing.expect(std.mem.find(u8, msg, "pattern limit") != null),
+        else => return error.TestUnexpectedResult,
+    }
+
+    // 4. Exceeding cumulative file-count budget fails closed.
+    const file_res = try inspectPlainDirWithBudget(
+        std.testing.allocator,
+        arena,
+        root,
+        "/Users/example",
+        &.{},
+        null,
+        .{ .max_bytes = 4096, .max_patterns = 64, .max_files = 2 },
+    );
+    switch (file_res) {
+        .scan_failed => |msg| try std.testing.expect(std.mem.find(u8, msg, "file count") != null),
+        else => return error.TestUnexpectedResult,
+    }
 }
 
 fn fuzzSandboxPlainManifest(_: void, smith: *std.testing.Smith) !void {

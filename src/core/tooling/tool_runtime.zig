@@ -2998,6 +2998,7 @@ fn toolRunCommand(
                         .expected_destination = if (command_ctx.placement_destination.len > 0) command_ctx.placement_destination else null,
                     }),
                     .termination_grace_ms = @intCast(policy_ptr.graceMs()),
+                    .expected_destination = command_ctx.placement_destination,
                 };
             } else {
                 return error.RemoteRunnerUnavailable;
