@@ -385,29 +385,26 @@ json_quote() {
   case "$s" in
     ""|*[!A-Za-z0-9_./:@+=,\ -]*)
       printf '%s' "$s" | LC_ALL=C awk '
-      function escape_str(str,    out, n, i, start, c, code) {
+      function escape_str(str,    out, m, c, code) {
         out = ""
-        n = length(str)
-        start = 1
-        for (i = 1; i <= n; i++) {
-          c = substr(str, i, 1)
-          if (c == "\"" || c == "\\" || index(ctrl, c) > 0) {
-            if (i > start) out = out substr(str, start, i - start)
-            if (c == "\"") out = out "\\\""
-            else if (c == "\\") out = out "\\\\"
-            else if (c == "\n") out = out "\\n"
-            else if (c == "\r") out = out "\\r"
-            else if (c == "\t") out = out "\\t"
-            else if (c == "\b") out = out "\\b"
-            else if (c == "\f") out = out "\\f"
-            else {
-              code = index(ctrl, c)
-              out = out sprintf("\\u%04x", code)
-            }
-            start = i + 1
+        while (length(str) > 0) {
+          m = match(str, /["\\\001-\037]/)
+          if (m == 0) return out str
+          if (m > 1) out = out substr(str, 1, m - 1)
+          c = substr(str, m, 1)
+          if (c == "\"") out = out "\\\""
+          else if (c == "\\") out = out "\\\\"
+          else if (c == "\n") out = out "\\n"
+          else if (c == "\r") out = out "\\r"
+          else if (c == "\t") out = out "\\t"
+          else if (c == "\b") out = out "\\b"
+          else if (c == "\f") out = out "\\f"
+          else {
+            code = index(ctrl, c)
+            out = out sprintf("\\u%04x", code)
           }
+          str = substr(str, m + 1)
         }
-        if (start <= n) out = out substr(str, start)
         return out
       }
       BEGIN {
@@ -471,29 +468,26 @@ emit_output_line() {
   # Slow / large-line path: read chunk from stdin in awk (avoids Linux 128 KiB MAX_ARG_STRLEN)
   # and emit <= 3500-byte JSON frames (< 4096 B PIPE_BUF so each frame is atomic on POSIX pipes).
   printf '%s' "$chunk" | LC_ALL=C awk '
-  function escape_chunk(str,    out, n, i, start, c, code) {
+  function escape_chunk(str,    out, m, c, code) {
     out = ""
-    n = length(str)
-    start = 1
-    for (i = 1; i <= n; i++) {
-      c = substr(str, i, 1)
-      if (c == "\"" || c == "\\" || index(ctrl, c) > 0) {
-        if (i > start) out = out substr(str, start, i - start)
-        if (c == "\"") out = out "\\\""
-        else if (c == "\\") out = out "\\\\"
-        else if (c == "\n") out = out "\\n"
-        else if (c == "\r") out = out "\\r"
-        else if (c == "\t") out = out "\\t"
-        else if (c == "\b") out = out "\\b"
-        else if (c == "\f") out = out "\\f"
-        else {
-          code = index(ctrl, c)
-          out = out sprintf("\\u%04x", code)
-        }
-        start = i + 1
+    while (length(str) > 0) {
+      m = match(str, /["\\\001-\037]/)
+      if (m == 0) return out str
+      if (m > 1) out = out substr(str, 1, m - 1)
+      c = substr(str, m, 1)
+      if (c == "\"") out = out "\\\""
+      else if (c == "\\") out = out "\\\\"
+      else if (c == "\n") out = out "\\n"
+      else if (c == "\r") out = out "\\r"
+      else if (c == "\t") out = out "\\t"
+      else if (c == "\b") out = out "\\b"
+      else if (c == "\f") out = out "\\f"
+      else {
+        code = index(ctrl, c)
+        out = out sprintf("\\u%04x", code)
       }
+      str = substr(str, m + 1)
     }
-    if (start <= n) out = out substr(str, start)
     return out
   }
   BEGIN {
@@ -582,59 +576,57 @@ parse_request_to_file() {
     if (cp < 65536) return sprintf("%c%c%c", 224 + int(cp / 4096), 128 + (int(cp / 64) % 64), 128 + (cp % 64))
     return sprintf("%c%c%c%c", 240 + int(cp / 262144), 128 + (int(cp / 4096) % 64), 128 + (int(cp / 64) % 64), 128 + (cp % 64))
   }
-  function parse_string(    res, run_start, c, cp, cp2) {
+  function parse_string(    res, tail, m, c, cp, cp2) {
     if (substr(s, pos, 1) != "\"") { fail(-32700, "expected string"); return "" }
     pos++
     res = ""
-    run_start = pos
     while (pos <= slen) {
-      c = substr(s, pos, 1)
-      if (c == "\"") {
-        if (pos > run_start) res = res substr(s, run_start, pos - run_start)
-        pos++
-        return res
+      tail = substr(s, pos)
+      m = match(tail, /["\\\001-\037]/)
+      if (m == 0) {
+        fail(-32700, "unterminated string")
+        return ""
       }
-      if (index(ctrl, c) > 0) {
+      if (m > 1) {
+        res = res substr(tail, 1, m - 1)
+      }
+      c = substr(tail, m, 1)
+      pos += m
+      if (c == "\"") return res
+      if (c != "\\") {
         fail(-32700, "unescaped control character in string")
         return ""
       }
-      if (c == "\\") {
-        if (pos > run_start) res = res substr(s, run_start, pos - run_start)
-        pos++
-        if (pos > slen) { fail(-32700, "unterminated escape"); return "" }
-        c = substr(s, pos, 1)
-        pos++
-        if (c == "\"") res = res "\""
-        else if (c == "\\") res = res "\\"
-        else if (c == "/") res = res "/"
-        else if (c == "b") res = res "\b"
-        else if (c == "f") res = res "\f"
-        else if (c == "n") res = res "\n"
-        else if (c == "r") res = res "\r"
-        else if (c == "t") res = res "\t"
-        else if (c == "u") {
-          cp = hex4(pos)
-          if (cp < 0) { fail(-32700, "invalid unicode escape"); return "" }
-          pos += 4
-          if (cp == 0) { fail(-32602, "NUL byte not supported in shell string"); return "" }
-          if (cp >= 55296 && cp <= 56319) {
-            if (substr(s, pos, 2) != "\\u") { fail(-32700, "lone high surrogate"); return "" }
-            cp2 = hex4(pos + 2)
-            if (cp2 < 56320 || cp2 > 57343) { fail(-32700, "invalid low surrogate"); return "" }
-            pos += 6
-            cp = 65536 + (cp - 55296) * 1024 + (cp2 - 56320)
-          } else if (cp >= 56320 && cp <= 57343) {
-            fail(-32700, "lone low surrogate")
-            return ""
-          }
-          res = res utf8_encode(cp)
-        } else {
-          fail(-32700, "bad escape")
+      if (pos > slen) { fail(-32700, "unterminated escape"); return "" }
+      c = substr(s, pos, 1)
+      pos++
+      if (c == "\"") res = res "\""
+      else if (c == "\\") res = res "\\"
+      else if (c == "/") res = res "/"
+      else if (c == "b") res = res "\b"
+      else if (c == "f") res = res "\f"
+      else if (c == "n") res = res "\n"
+      else if (c == "r") res = res "\r"
+      else if (c == "t") res = res "\t"
+      else if (c == "u") {
+        cp = hex4(pos)
+        if (cp < 0) { fail(-32700, "invalid unicode escape"); return "" }
+        pos += 4
+        if (cp == 0) { fail(-32602, "NUL byte not supported in shell string"); return "" }
+        if (cp >= 55296 && cp <= 56319) {
+          if (substr(s, pos, 2) != "\\u") { fail(-32700, "lone high surrogate"); return "" }
+          cp2 = hex4(pos + 2)
+          if (cp2 < 56320 || cp2 > 57343) { fail(-32700, "invalid low surrogate"); return "" }
+          pos += 6
+          cp = 65536 + (cp - 55296) * 1024 + (cp2 - 56320)
+        } else if (cp >= 56320 && cp <= 57343) {
+          fail(-32700, "lone low surrogate")
           return ""
         }
-        run_start = pos
+        res = res utf8_encode(cp)
       } else {
-        pos++
+        fail(-32700, "bad escape")
+        return ""
       }
     }
     fail(-32700, "unterminated string")
@@ -773,7 +765,12 @@ parse_request_to_file() {
     ARGC = 1
     s = ""
   }
-  NR == 1 { s = $0 }
+  NR == 1 {
+    s = $0
+    if (length(s) > 0 && substr(s, length(s), 1) == "\r") {
+      s = substr(s, 1, length(s) - 1)
+    }
+  }
   END {
     slen = length(s)
     pos = 1
@@ -1080,8 +1077,12 @@ handle_remove() {
 # Main JSON-RPC 2.0 request loop (stdin -> dispatch -> stdout).
 req_seq=0
 while IFS= read -r line; do
-  line="${line%"$CR"}"
   [ -n "$line" ] || continue
+  [ "$line" = "$CR" ] && continue
+  if [ "${#line}" -gt 1048576 ]; then
+    send_error null -32600 "frame too large"
+    continue
+  fi
   req_seq=$((req_seq + 1))
   req_file="$TMP_ROOT/req.${req_seq}.sh"
   if ! parse_request_to_file "$req_file" "$line"; then
