@@ -240,8 +240,9 @@ const WaitFacts = struct {
 
 /// Pure: whether the reader waits for more than input. A launch credential
 /// read the reader has not taken needs it whether or not a follow-up waits.
-/// While a turn runs only its thread reads the resolver, so the reader waits
-/// for the turn's end (`wakeReader`).
+/// While a turn runs only its thread changes the resolver, so the reader
+/// waits for the turn's end (`wakeReader`); a reply it sends meanwhile reads
+/// it under `lockAdoption`.
 fn waitPlan(facts: WaitFacts) WaitPlan {
     if (!facts.wake_open) return .read_input;
     switch (facts.startup_read) {

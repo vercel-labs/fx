@@ -13,7 +13,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
-import { readTapeFrames, readWholeStdoutFrames, readWholeTape, stdoutFrames } from "./render-lab/tape";
+import { firstFrameCommitEnd, frameIndexAt, joinStdout, sequenceOffsets, TAPE_BYTES_COLUMNS, TAPE_BYTES_ROWS, tapeBytes } from "./render-lab/joined-stdout";
+import { readTapeFrames, readWholeStdoutFrames, readWholeTape, stdoutFrames, type TapeFrame } from "./render-lab/tape";
 import {
   assertPaneContains,
   assertSingleFooter,
@@ -222,15 +223,7 @@ describe("tui: render record/replay", () => {
         );
         expect(output_index).toBeGreaterThan(input_index);
         if (next_input_index >= 0) expect(output_index).toBeLessThan(next_input_index);
-        const payload = frames[output_index]!.payload.toString("binary");
-        const sync_begin = payload.indexOf("\x1b[?2026h");
-        const cursor_hide = payload.indexOf("\x1b[?25l");
-        const sync_end = payload.indexOf("\x1b[?2026l");
-        const cursor_show = payload.indexOf("\x1b[?25h");
-        expect(sync_begin).toBeGreaterThanOrEqual(0);
-        expect(cursor_hide).toBeGreaterThan(sync_begin);
-        expect(sync_end).toBeGreaterThan(cursor_hide);
-        expect(cursor_show).toBeGreaterThan(sync_end);
+        expectCursorShownAfterSyncEnd(stdoutAfterInput(frames, input_index));
       }
 
       const scrollback = await session.captureFullScrollback();
@@ -605,24 +598,47 @@ function assertNoPostFrameScrollSplits(path: string, failures: string[]): void {
   }
 }
 
+const SCREEN_CLEAR = "\x1b[2J\x1b[3J";
+// fx's reset after a resize: the screen clear between an SGR reset and the
+// cursor's move home.
+const TERMINAL_RESET = `\x1b[0m${SCREEN_CLEAR}\x1b[H`;
+const CLEAR_SCROLLBACK = "\x1b[3J";
+
 function assertNoFooterlessCapturedRepaintSplit(path: string, failures: string[]): void {
-  const frames = stdoutFrames(path);
-  for (let i = 0; i + 2 < frames.length; i++) {
-    const clear = frames[i]!.payload.toString("binary");
-    const syncEnd = frames[i + 1]!.payload.toString("binary");
-    const footer = frames[i + 2]!.payload.toString("utf8");
-    if (
-      clear.includes("\x1b[2J\x1b[3J") &&
-      syncEnd === "\x1b[?2026l" &&
-      /┃|\[\d+\/\d+\]\s┃/.test(footer)
-    ) {
-      failures.push(`captured repaint exposed footerless sync split at stdout frames ${frames[i]!.index}-${frames[i + 2]!.index}`);
+  // The writes keep their shape: a write that holds only an end marker, and
+  // the footer in the write after it. The clear is read over the joined
+  // writes, so a clear that two writes split counts for the write that ends
+  // it (FXC-4009).
+  const stdout = joinStdout(readTapeFrames(path));
+  const frames = stdout.frames;
+  for (let i = 1; i + 1 < frames.length; i++) {
+    const syncEnd = frames[i]!.payload.toString("binary");
+    const footer = frames[i + 1]!.payload.toString("utf8");
+    if (syncEnd !== "\x1b[?2026l" || !/┃|\[\d+\/\d+\]\s┃/.test(footer)) continue;
+    const clearAt = stdout.text.lastIndexOf(SCREEN_CLEAR, stdout.starts[i]! - SCREEN_CLEAR.length);
+    if (clearAt >= 0 && clearAt + SCREEN_CLEAR.length > stdout.starts[i - 1]!) {
+      failures.push(`captured repaint exposed footerless sync split at stdout frames ${frames[i - 1]!.index}-${frames[i + 1]!.index}`);
     }
   }
 }
 
 function assertResizeResetFrames(path: string, failures: string[]): void {
   const frames = readTapeFrames(path);
+  // Read over the joined writes, so a frame commit or a reset that two writes
+  // split still counts (FXC-4005, FXC-4009). A reset counts at the write that
+  // ends it.
+  const stdout = joinStdout(frames);
+  const commitEnd = firstFrameCommitEnd(stdout);
+  const resetStarts = sequenceOffsets(stdout, TERMINAL_RESET);
+  const resetClears = new Set(resetStarts.map((start) => start + TERMINAL_RESET.indexOf(CLEAR_SCROLLBACK)));
+  for (const clear of sequenceOffsets(stdout, CLEAR_SCROLLBACK)) {
+    if (!resetClears.has(clear)) {
+      failures.push(`resize reset used an unexpected clear sequence at tape frame ${stdout.frames[frameIndexAt(stdout, clear)]!.index}`);
+    }
+  }
+  const resetEnds = resetStarts.map((start) => start + TERMINAL_RESET.length);
+  let written = 0;
+  let nextReset = 0;
   let seenFrameCommit = false;
   const pendingResizeFrames: number[] = [];
   for (const frame of frames) {
@@ -631,19 +647,14 @@ function assertResizeResetFrames(path: string, failures: string[]): void {
       continue;
     }
     if (frame.kind !== 1) continue;
-
-    const text = frame.payload.toString("binary");
-    const reset = text.includes("\x1b[0m\x1b[2J\x1b[3J\x1b[H");
-    if (text.includes("\x1b[3J") && !reset) {
-      failures.push(`resize reset used an unexpected clear sequence at tape frame ${frame.index}`);
-    }
-    if (reset && pendingResizeFrames.length === 0) {
-      failures.push(`captured terminal reset without a preceding resize at tape frame ${frame.index}`);
-    }
-    if (reset) {
+    written += frame.payload.length;
+    for (; nextReset < resetEnds.length && resetEnds[nextReset]! <= written; nextReset += 1) {
+      if (pendingResizeFrames.length === 0) {
+        failures.push(`captured terminal reset without a preceding resize at tape frame ${frame.index}`);
+      }
       pendingResizeFrames.length = 0;
     }
-    if (text.includes("\x1b[?2026h\x1b[?25l")) seenFrameCommit = true;
+    if (written >= commitEnd) seenFrameCommit = true;
   }
   if (pendingResizeFrames.length > 0) {
     failures.push(
@@ -653,26 +664,229 @@ function assertResizeResetFrames(path: string, failures: string[]): void {
 }
 
 function assertNoPostFrameNestedSync(path: string, failures: string[]): void {
-  const frames = readTapeFrames(path);
-  let seenFrameCommit = false;
+  // Read over the joined writes, so a marker that two writes split counts
+  // once (FXC-4005). The check starts with the write after the one that ends
+  // the first frame commit.
+  const stdout = joinStdout(readTapeFrames(path));
+  const commitEnd = firstFrameCommitEnd(stdout);
   let depth = 0;
-  for (const frame of frames) {
-    if (frame.kind !== 1) continue;
-    const text = frame.payload.toString("binary");
-    const tokens = [...text.matchAll(/\x1b\[\?2026[hl]/g)];
-    for (const token of tokens) {
-      const seq = token[0];
-      if (seq === "\x1b[?2026h") {
-        if (seenFrameCommit && depth > 0) {
-          failures.push(`post-frame nested synchronized update at tape frame ${frame.index}`);
-        }
-        depth += 1;
-      } else if (seq === "\x1b[?2026l") {
-        if (depth > 0) depth -= 1;
+  for (const token of stdout.text.matchAll(/\x1b\[\?2026[hl]/g)) {
+    const at = frameIndexAt(stdout, token.index);
+    if (token[0] === "\x1b[?2026h") {
+      const seenFrameCommit = stdout.starts[at]! >= commitEnd;
+      if (seenFrameCommit && depth > 0) {
+        failures.push(`post-frame nested synchronized update at tape frame ${stdout.frames[at]!.index}`);
       }
-    }
-    if (text.includes("\x1b[?2026h\x1b[?25l")) {
-      seenFrameCommit = true;
+      depth += 1;
+    } else if (depth > 0) {
+      depth -= 1;
     }
   }
 }
+
+/// What fx wrote after the input frame at `inputIndex` and before the next
+/// input frame, joined, so a paint that the terminal took in two writes reads
+/// whole.
+function stdoutAfterInput(frames: TapeFrame[], inputIndex: number): string {
+  const nextInput = frames.findIndex((frame, index) => index > inputIndex && frame.kind === 2);
+  return joinStdout(frames.slice(inputIndex + 1, nextInput >= 0 ? nextInput : undefined)).text;
+}
+
+/// The first frame of `payload` opens a synchronized update, hides the
+/// cursor, ends the update, and shows the cursor again, in that order. The
+/// frame runs from the first `\x1b[?2026h` to the next one, or to the end,
+/// so a later frame cannot complete a broken one, and the rest of a frame
+/// begun before the input, which holds no `\x1b[?2026h`, does not count.
+/// `firstPaintAfter` in `render-lab/joined-stdout.ts` also starts at the
+/// first frame after the input.
+function expectCursorShownAfterSyncEnd(payload: string): void {
+  const begin = payload.indexOf("\x1b[?2026h");
+  expect(begin).toBeGreaterThanOrEqual(0);
+  const next = payload.indexOf("\x1b[?2026h", begin + 1);
+  const frame = payload.slice(begin, next < 0 ? undefined : next);
+  const hide = frame.indexOf("\x1b[?25l");
+  const end = frame.indexOf("\x1b[?2026l");
+  const show = frame.indexOf("\x1b[?25h");
+  expect({ frame, hide: hide > 0, end: end > hide, show: show > end }).toEqual({ frame, hide: true, end: true, show: true });
+}
+
+// FXC-4005: these checks read the 2026 markers in each write on its own, so a
+// marker that the terminal took in two writes went unseen.
+describe("tui: render tape checks over the joined writes", () => {
+  const COMMIT = "\x1b[?2026h\x1b[?25l";
+  const END = "\x1b[?2026l";
+  let dir: string | null = null;
+  afterEach(() => {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+    dir = null;
+  });
+  const tapeOf = (frames: { kind: number; payload: string }[]): string => {
+    dir ??= mkdtempSync(join(tmpdir(), "fx-render-replay-joined-"));
+    const path = join(dir, `tape-${readdirSync(dir).length}.fxtape`);
+    writeFileSync(path, tapeBytes(frames));
+    return path;
+  };
+  // Every way to cut `text` into two stdout writes.
+  const cutsOf = (text: string): { kind: number; payload: string }[][] =>
+    Array.from({ length: text.length - 1 }, (_, at) => [
+      { kind: 1, payload: text.slice(0, at + 1) },
+      { kind: 1, payload: text.slice(at + 1) },
+    ]);
+
+  // FXC-4165: an empty sequence starts at every offset, so the search never
+  // ended.
+  test("sequenceOffsets refuses an empty sequence", () => {
+    const joined = joinStdout(readTapeFrames(tapeOf([{ kind: 1, payload: "ab" }])));
+    expect(() => sequenceOffsets(joined, "")).toThrow(RangeError);
+    expect(sequenceOffsets(joined, "b")).toEqual([1]);
+  });
+
+  // FXC-4135: tapeBytes named a terminal of no columns and no rows, which fx
+  // replay refuses.
+  test("fx replay takes a tapeBytes tape and draws its writes", () => {
+    const tapePath = tapeOf([{ kind: 1, payload: "replayed\r\n" }]);
+    const replay = JSON.parse(execFxSync(["replay", tapePath, "--json"], { encoding: "utf8" }));
+    expect({ cols: replay.cols, rows: replay.rows, frames: replay.frame_count }).toEqual({ cols: TAPE_BYTES_COLUMNS, rows: TAPE_BYTES_ROWS, frames: 1 });
+    const goldenPath = join(dir!, "replayed.golden");
+    execFxSync(["replay", tapePath, "--golden", goldenPath]);
+    expect(readFileSync(goldenPath, "utf8").split("\n")[0]).toBe(`|${"replayed".padEnd(TAPE_BYTES_COLUMNS)}|`);
+  });
+
+  test("the composer cursor check reads a paint that the terminal took in two writes", () => {
+    const paint = `${COMMIT}w${END}\x1b[?25h`;
+    for (const writes of cutsOf(paint)) {
+      const frames = readTapeFrames(tapeOf([{ kind: 2, payload: "w" }, ...writes, { kind: 2, payload: "h" }]));
+      expectCursorShownAfterSyncEnd(stdoutAfterInput(frames, 0));
+    }
+  });
+
+  // FXC-4321: the check found each marker from the first byte, so the end and
+  // cursor show of a frame begun before the input matched before the paint.
+  test("the composer cursor check skips the rest of a frame begun before the input", () => {
+    const paint = `${COMMIT}w${END}\x1b[?25h`;
+    for (const [before, after] of cutsOf(`${COMMIT}old${END}\x1b[?25h`)) {
+      const frames = readTapeFrames(tapeOf([before!, { kind: 2, payload: "w" }, { kind: 1, payload: `${after!.payload}${paint}` }, { kind: 2, payload: "h" }]));
+      expectCursorShownAfterSyncEnd(stdoutAfterInput(frames, 1));
+    }
+  });
+
+  // FXC-4352: the check found each marker after the one before it across all
+  // the writes after the input, so a later frame completed a broken paint.
+  test("the composer cursor check refuses a broken paint, alone, twice, or before a valid frame", () => {
+    const BEGIN = "\x1b[?2026h";
+    const HIDE = "\x1b[?25l";
+    const SHOW = "\x1b[?25h";
+    const valid = `${COMMIT}w${END}${SHOW}`;
+    const refuses = (payload: string): boolean => {
+      try {
+        expectCursorShownAfterSyncEnd(payload);
+        return false;
+      } catch {
+        return true;
+      }
+    };
+    const broken: [string, string][] = [
+      ["noHide", `${BEGIN}w${END}${SHOW}`],
+      ["noEnd", `${COMMIT}w${SHOW}`],
+      ["noShow", `${COMMIT}w${END}`],
+      ["showInside", `${COMMIT}w${SHOW}${END}`],
+      ["showInsideAndAfter", `${COMMIT}w${SHOW}${END}${SHOW}`],
+      ["hideBefore", `${HIDE}${BEGIN}w${END}${SHOW}`],
+      ["endBeforeHide", `${BEGIN}w${END}${HIDE}${SHOW}`],
+    ];
+    for (const [name, paint] of broken) {
+      for (const [shape, payload] of [["alone", paint], ["twice", paint + paint], ["before a valid frame", paint + valid]]) {
+        expect({ name, shape, refused: refuses(payload) }).toEqual({ name, shape, refused: true });
+      }
+    }
+    // No frame begins at all.
+    expect(refuses(`w${END}${SHOW}`)).toBe(true);
+    // Only the first frame after the input is the paint: a broken one after
+    // it is another check's.
+    expect(refuses(valid)).toBe(false);
+    expect(refuses(valid + valid)).toBe(false);
+    expect(refuses(`${valid}${COMMIT}x${SHOW}${END}`)).toBe(false);
+  });
+
+  test("a nested synchronized update after the first frame commit is found wherever a write cut it", () => {
+    // The check starts with the write after the one that ends the first frame
+    // commit, so the first paint and the nested update are cut apart.
+    const first = `${COMMIT}a${END}`;
+    const nested = `${COMMIT}b\x1b[?2026hc${END}${END}`;
+    for (const [where, frames] of [
+      ...cutsOf(nested).map((writes) => [`nested at ${writes[0]!.payload.length}`, [{ kind: 1, payload: first }, ...writes]] as const),
+      ...cutsOf(first).map((writes) => [`first commit at ${writes[0]!.payload.length}`, [...writes, { kind: 1, payload: nested }]] as const),
+    ]) {
+      const failures: string[] = [];
+      assertNoPostFrameNestedSync(tapeOf([...frames]), failures);
+      expect({ where, failures: failures.length }).toEqual({ where, failures: 1 });
+    }
+  });
+
+  test("an end marker that a write cut still ends its update", () => {
+    for (const writes of cutsOf(`${COMMIT}a${END}${COMMIT}b${END}`)) {
+      const failures: string[] = [];
+      assertNoPostFrameNestedSync(tapeOf(writes), failures);
+      expect({ cut: writes[0]!.payload.length, failures }).toEqual({ cut: writes[0]!.payload.length, failures: [] });
+    }
+  });
+
+  test("a resize after a frame commit that two writes split needs a terminal reset", () => {
+    const reset = "\x1b[0m\x1b[2J\x1b[3J\x1b[H";
+    for (const writes of cutsOf(`${COMMIT}a${END}`)) {
+      const missing: string[] = [];
+      assertResizeResetFrames(tapeOf([...writes, { kind: 3, payload: "" }]), missing);
+      expect(missing.some((failure) => failure.includes("did not commit a terminal reset"))).toBe(true);
+      const kept: string[] = [];
+      assertResizeResetFrames(tapeOf([...writes, { kind: 3, payload: "" }, { kind: 1, payload: `${COMMIT}${reset}${END}` }]), kept);
+      expect(kept).toEqual([]);
+    }
+  });
+
+  // FXC-4009: the reset and the CSI 3 J were matched in each write on its
+  // own, so a write that cut one hid it.
+  const FIRST_PAINT = { kind: 1, payload: `${COMMIT}a${END}` };
+  const cutLabel = (writes: { payload: string }[]): number => writes[0]!.payload.length;
+
+  test("a terminal reset that two writes split answers the resize before it", () => {
+    for (const writes of cutsOf(`${COMMIT}${TERMINAL_RESET}rows${END}`)) {
+      const failures: string[] = [];
+      assertResizeResetFrames(tapeOf([FIRST_PAINT, { kind: 3, payload: "" }, ...writes]), failures);
+      expect({ cut: cutLabel(writes), failures }).toEqual({ cut: cutLabel(writes), failures: [] });
+    }
+  });
+
+  test("a terminal reset with no resize before it fails wherever a write cut it", () => {
+    for (const writes of cutsOf(`${COMMIT}${TERMINAL_RESET}rows${END}`)) {
+      const failures: string[] = [];
+      assertResizeResetFrames(tapeOf([FIRST_PAINT, ...writes]), failures);
+      expect({ cut: cutLabel(writes), failures }).toEqual({ cut: cutLabel(writes), failures: [expect.stringContaining("without a preceding resize")] });
+    }
+  });
+
+  test("a CSI 3 J outside a terminal reset fails wherever a write cut it, also beside a reset", () => {
+    for (const text of [`${COMMIT}a${CLEAR_SCROLLBACK}b${END}`, `${COMMIT}${TERMINAL_RESET}a${CLEAR_SCROLLBACK}b${END}`]) {
+      for (const writes of cutsOf(text)) {
+        const failures: string[] = [];
+        assertResizeResetFrames(tapeOf([FIRST_PAINT, { kind: 3, payload: "" }, ...writes]), failures);
+        expect({ cut: cutLabel(writes), unexpected: failures.filter((failure) => failure.includes("unexpected clear sequence")).length })
+          .toEqual({ cut: cutLabel(writes), unexpected: 1 });
+      }
+    }
+  });
+
+  test("a screen clear that two writes split still counts for a footerless repaint", () => {
+    const update = `${COMMIT}rows${SCREEN_CLEAR}more`;
+    const footer = { kind: 1, payload: Buffer.from("┃ > ", "utf8").toString("binary") };
+    const clearAt = update.indexOf(SCREEN_CLEAR);
+    for (let cut = 1; cut < update.length; cut += 1) {
+      const failures: string[] = [];
+      const writes = [{ kind: 1, payload: update.slice(0, cut) }, { kind: 1, payload: update.slice(cut) }];
+      assertNoFooterlessCapturedRepaintSplit(tapeOf([...writes, { kind: 1, payload: END }, footer]), failures);
+      // The write before the lone end marker ends the clear unless the cut
+      // came after the whole clear.
+      const flagged = cut < clearAt + SCREEN_CLEAR.length ? 1 : 0;
+      expect({ cut, failures: failures.length }).toEqual({ cut, failures: flagged });
+    }
+  });
+});

@@ -5,11 +5,19 @@
 (* `initialize` leaves the launch credential to its Keychain read, the     *)
 (* load starts once that read ends (src/acp/server.zig                     *)
 (* adoptStartupCredential), and the read counts as part of the load: a    *)
-(* reply waits for neither, and a prompt waits for both. The client        *)
-(* sends a setup request (`session/new`, `session/load` or               *)
+(* reply waits for neither, and a prompt waits for both. When              *)
+(* `initialize` found no sign-in, the load starts with the first one, in   *)
+(* `authenticate` or in the setup request before its reply                 *)
+(* (src/acp/server.zig adoptFirstSignIn), so it runs at setup, as here.    *)
+(* The client sends a setup request (`session/new`, `session/load` or    *)
 (* `session/resume`), may send a prompt, may cancel it with              *)
 (* `session/cancel`, and may close its input. The load may end with the    *)
-(* catalog, fail, or never end.                                           *)
+(* catalog, fail, or never end. While the prompt runs, the client may also *)
+(* change the session's mode (`session/set_config_option`), whose reply    *)
+(* the reader writes from the catalog, and a turn whose catalog the reader *)
+(* never took loads it on its own thread and adopts it. The reply reads    *)
+(* the catalog under the lock the adoption takes                           *)
+(* (`CapabilityResolver.lockAdoption`).                                    *)
 (*                                                                         *)
 (* Designs:                                                                *)
 (*   "current" - fx before `catalog_update`, and fx today for a client     *)
@@ -65,6 +73,12 @@
 (*                           at about the same time (fx before it): the    *)
 (*                           wait checked the cancel flag only while the   *)
 (*                           load ran.                                     *)
+(*   "unlocked-mode-reply" - the mode reply reads the catalog without the  *)
+(*                           adoption lock (fx #5871), so it can read while *)
+(*                           the turn's thread replaces it.                *)
+(*   "eager-load-read"     - the reader reads the load on every wait, also  *)
+(*                           while a turn runs, whose thread can take and   *)
+(*                           free it (fx before it).                       *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
 
@@ -74,6 +88,7 @@ CONSTANTS Design,   \* "current" | "update"
                     \* | "cancel-ignored" | "no-wake-after-turn"
                     \* | "turn-after-wait-ended" | "cancel-after-load-missed"
                     \* | "lost-wake" | "no-quiet-wake" | "busy-reads-input"
+                    \* | "unlocked-mode-reply" | "eager-load-read"
 
 VARIABLES pipe,      \* lines the client sent that fx has not read
           sentKinds, \* the kinds of every line the client sent, in order
@@ -93,11 +108,16 @@ VARIABLES pipe,      \* lines the client sent that fx has not read
                      \* "input" | "both" (input and the wake pipe): the
                      \* wait the reader chose after its take
                      \* (`catalog_update.waitForInputOrLoad`)
-          wake       \* a byte waits in the wake pipe
+          wake,      \* a byte waits in the wake pipe
+          readLoadDuringTurn, \* the reader read the load while a turn ran
+          adoptLock,     \* "free" | "reader" | "turn": who holds the
+                         \* resolver's adoption lock
+          readingReply,  \* the reader reads the catalog for a mode reply
+          turnAdopting   \* the turn's thread replaces the catalog
 
-vars == <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy, waitsFor, wake>>
+vars == <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy, waitsFor, wake, readLoadDuringTurn, adoptLock, readingReply, turnAdopting>>
 
-Kinds == {"setup", "prompt", "cancel", "eof"}
+Kinds == {"setup", "prompt", "cancel", "eof", "mode"}
 Options == {"none", "current", "full"}
 
 \* What the reply or update lists: the catalog once fx holds it, else the
@@ -118,6 +138,10 @@ TypeOK ==
     /\ subagentsBusy \in BOOLEAN
     /\ waitsFor \in {"none", "input", "both"}
     /\ wake \in BOOLEAN
+    /\ readLoadDuringTurn \in BOOLEAN
+    /\ adoptLock \in {"free", "reader", "turn"}
+    /\ readingReply \in BOOLEAN
+    /\ turnAdopting \in BOOLEAN
 
 Init ==
     /\ pipe = <<>>
@@ -133,11 +157,15 @@ Init ==
     /\ subagentsBusy \in BOOLEAN
     /\ waitsFor = "none"
     /\ wake = FALSE
+    /\ readLoadDuringTurn = FALSE
+    /\ adoptLock = "free"
+    /\ readingReply = FALSE
+    /\ turnAdopting = FALSE
 
 Sent(k) == \E i \in 1..Len(sentKinds) : sentKinds[i] = k
 TurnRuns == prompt \in {"running", "running_after_wait_ended"}
-\* The reader is not inside a prompt's wait for the load.
-ReaderFree == rphase = "reading" /\ prompt /= "waiting"
+\* The reader is not inside a prompt's wait for the load or a mode reply.
+ReaderFree == rphase = "reading" /\ prompt /= "waiting" /\ ~readingReply
 \* The reader reads a line only from a wait; each line brings it back to the
 \* top of its loop.
 ReaderReads == ReaderFree /\ waitsFor \in {"input", "both"}
@@ -158,10 +186,11 @@ Send(k) ==
     /\ IF k = "setup" THEN sentKinds = <<>>
        ELSE IF k = "prompt" THEN Sent("setup") /\ ~Sent("prompt")
        ELSE IF k = "cancel" THEN Sent("prompt") /\ ~Sent("cancel")
+       ELSE IF k = "mode" THEN Sent("prompt") /\ ~Sent("mode")
        ELSE Sent("setup")
     /\ pipe' = Append(pipe, k)
     /\ sentKinds' = Append(sentKinds, k)
-    /\ UNCHANGED <<load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy, waitsFor, wake>>
+    /\ UNCHANGED <<load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy, waitsFor, wake, readLoadDuringTurn, adoptLock, readingReply, turnAdopting>>
 
 LoadEnds(result) ==
     /\ load = "running"
@@ -170,14 +199,14 @@ LoadEnds(result) ==
        THEN Write("update", "full")
        ELSE UNCHANGED <<log, shown>>
     /\ wake' = (wake \/ Mutant /= "no-wake")
-    /\ UNCHANGED <<pipe, sentKinds, held, followUp, prompt, rphase, tookDuringPrompt, subagentsBusy, waitsFor>>
+    /\ UNCHANGED <<pipe, sentKinds, held, followUp, prompt, rphase, tookDuringPrompt, subagentsBusy, waitsFor, readLoadDuringTurn, adoptLock, readingReply, turnAdopting>>
 
 \* A prompt's turn hands work to a subagent, which can go on after the turn.
 SubagentsStart ==
     /\ TurnRuns
     /\ ~subagentsBusy
     /\ subagentsBusy' = TRUE
-    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, waitsFor, wake>>
+    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, waitsFor, wake, readLoadDuringTurn, adoptLock, readingReply, turnAdopting>>
 
 \* The last subagent's work completes, fails or is stopped
 \* (`tool_host.Runtime.quiet_wake`).
@@ -185,7 +214,7 @@ SubagentsQuiet ==
     /\ subagentsBusy
     /\ subagentsBusy' = FALSE
     /\ wake' = (wake \/ Mutant /= "no-quiet-wake")
-    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, waitsFor>>
+    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, waitsFor, readLoadDuringTurn, adoptLock, readingReply, turnAdopting>>
 
 -----------------------------------------------------------------------------
 (* The reader's thread. *)
@@ -216,7 +245,7 @@ HandleSetup ==
             /\ Write("reply", OptionsOf(held'))
             /\ followUp' = (load = "running" \/ Mutant = "unchanged")
     /\ waitsFor' = "none"
-    /\ UNCHANGED <<sentKinds, load, prompt, rphase, tookDuringPrompt, subagentsBusy, wake>>
+    /\ UNCHANGED <<sentKinds, load, prompt, rphase, tookDuringPrompt, subagentsBusy, wake, readLoadDuringTurn, adoptLock, readingReply, turnAdopting>>
 
 \* At the top of its loop the reader takes the load a follow-up waits for
 \* once it ended, while no turn runs and no subagent works (`sendLanded`).
@@ -230,31 +259,38 @@ HandleLanded ==
     /\ ~subagentsBusy
     /\ TakeLoad
     /\ followUp' = FALSE
-    /\ UNCHANGED <<pipe, sentKinds, load, prompt, rphase, subagentsBusy, waitsFor, wake>>
+    /\ UNCHANGED <<pipe, sentKinds, load, prompt, rphase, subagentsBusy, waitsFor, wake, readLoadDuringTurn, adoptLock, readingReply, turnAdopting>>
 
 \* Then it chooses its wait (`catalog_update.waitPlan`). While a follow-up
 \* waits for a load it has not taken, ended or not, it waits for the wake
 \* pipe too: the load, the turn's end and the subagents' quiet each write it
 \* after their change. A load it can take now sends it round the loop at
-\* once, and empties the pipe. Mutants:
+\* once, and empties the pipe. It reads the load only with a follow-up and
+\* no turn (`catalog_update.readsLoad`): a turn's thread can take the load
+\* and free it (`TurnAdoptBegin`). Mutants:
 \*   "lost-wake"        - chooses from whether the load still runs, which
 \*                        can have ended since its take (fx before it).
 \*   "busy-reads-input" - waits for input only when the ended load waits
 \*                        for working subagents (fx before it).
+\*   "eager-load-read"  - reads the load on every wait, also while a turn
+\*                        runs (fx before it).
 ChooseWait ==
     /\ ReaderFree
     /\ waitsFor = "none"
-    /\ LET takeNow == followUp /\ load /= "running" /\ ~TurnRuns /\ ~subagentsBusy
+    /\ LET readsLoad == Mutant = "eager-load-read" \/ (followUp /\ ~TurnRuns)
+           takeNow == followUp /\ ~TurnRuns /\ load /= "running" /\ ~subagentsBusy
            choice ==
                CASE Design = "current" \/ ~followUp -> "input"
-                 [] TurnRuns \/ load = "running" -> "both"
+                 [] TurnRuns -> "both"
+                 [] load = "running" -> "both"
                  [] Mutant = "lost-wake" -> "input"
                  [] subagentsBusy -> IF Mutant = "busy-reads-input" THEN "input" ELSE "both"
                  [] OTHER -> "none"
        IN /\ ~(takeNow /\ choice = "none" /\ ~wake)
           /\ waitsFor' = choice
           /\ wake' = IF choice = "none" THEN FALSE ELSE wake
-    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy>>
+          /\ readLoadDuringTurn' = (readLoadDuringTurn \/ (Design = "update" /\ readsLoad /\ TurnRuns))
+    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy, adoptLock, readingReply, turnAdopting>>
 
 \* A byte in the pipe ends a wait for both; the reader empties the pipe and
 \* goes back to the top of its loop.
@@ -264,7 +300,7 @@ Wake ==
     /\ wake
     /\ wake' = FALSE
     /\ waitsFor' = "none"
-    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy>>
+    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy, readLoadDuringTurn, adoptLock, readingReply, turnAdopting>>
 
 \* `beforePrompt`: a prompt sent while a follow-up waits takes the load
 \* first. While the load runs, the reader waits in the prompt (`waiting`),
@@ -286,7 +322,7 @@ HandlePrompt ==
        ELSE /\ prompt' = "running"
             /\ UNCHANGED <<held, log, shown, followUp, tookDuringPrompt>>
     /\ waitsFor' = "none"
-    /\ UNCHANGED <<sentKinds, load, rphase, subagentsBusy, wake>>
+    /\ UNCHANGED <<sentKinds, load, rphase, subagentsBusy, wake, readLoadDuringTurn, adoptLock, readingReply, turnAdopting>>
 
 \* The prompt's wait ends: the load ended, or the watch read the prompt's
 \* `session/cancel` or EOF. A cancel or EOF the watch read ends the prompt
@@ -309,7 +345,7 @@ PromptWaitEnds ==
             /\ followUp' = FALSE
             /\ prompt' = "running"
     /\ waitsFor' = "none"
-    /\ UNCHANGED <<pipe, sentKinds, load, rphase, subagentsBusy, wake>>
+    /\ UNCHANGED <<pipe, sentKinds, load, rphase, subagentsBusy, wake, readLoadDuringTurn, adoptLock, readingReply, turnAdopting>>
 
 \* The reader reads the `session/cancel`; a running turn ends cancelled.
 ReadCancel ==
@@ -318,15 +354,16 @@ ReadCancel ==
     /\ pipe' = Tail(pipe)
     /\ prompt' = IF TurnRuns THEN "done" ELSE prompt
     /\ waitsFor' = "none"
-    /\ UNCHANGED <<sentKinds, load, held, followUp, rphase, log, shown, tookDuringPrompt, subagentsBusy, wake>>
+    /\ UNCHANGED <<sentKinds, load, held, followUp, rphase, log, shown, tookDuringPrompt, subagentsBusy, wake, readLoadDuringTurn, adoptLock, readingReply, turnAdopting>>
 
 \* The prompt's own thread; its end writes the wake pipe (`wakeReader`),
 \* but with "no-wake-after-turn".
 PromptEnds ==
     /\ TurnRuns
+    /\ ~turnAdopting
     /\ prompt' = "done"
     /\ wake' = (wake \/ Mutant /= "no-wake-after-turn")
-    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, rphase, log, shown, tookDuringPrompt, subagentsBusy, waitsFor>>
+    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, rphase, log, shown, tookDuringPrompt, subagentsBusy, waitsFor, readLoadDuringTurn, adoptLock, readingReply, turnAdopting>>
 
 \* The reader reads EOF, and fx ends.
 ReadEof ==
@@ -335,7 +372,47 @@ ReadEof ==
     /\ pipe' = Tail(pipe)
     /\ rphase' = "exited"
     /\ waitsFor' = "none"
-    /\ UNCHANGED <<sentKinds, load, held, followUp, prompt, log, shown, tookDuringPrompt, subagentsBusy, wake>>
+    /\ UNCHANGED <<sentKinds, load, held, followUp, prompt, log, shown, tookDuringPrompt, subagentsBusy, wake, readLoadDuringTurn, adoptLock, readingReply, turnAdopting>>
+
+\* A mode change (`handleSetConfigOption`). Its reply lists the catalog, read
+\* under the adoption lock; while a turn runs, this is the one request the
+\* reader answers (`isModeConfigChange`). The read ends in a later step, so
+\* the turn's thread can act in between. Like every line, the reader reads
+\* it from a wait, and goes back to the top of its loop after it.
+ModeReplyBegin ==
+    /\ ReaderReads
+    /\ pipe /= <<>> /\ Head(pipe) = "mode"
+    /\ Mutant = "unlocked-mode-reply" \/ adoptLock = "free"
+    /\ pipe' = Tail(pipe)
+    /\ readingReply' = TRUE
+    /\ adoptLock' = IF Mutant = "unlocked-mode-reply" THEN adoptLock ELSE "reader"
+    /\ waitsFor' = "none"
+    /\ UNCHANGED <<sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy, wake, readLoadDuringTurn, turnAdopting>>
+
+ModeReplyEnd ==
+    /\ readingReply
+    /\ readingReply' = FALSE
+    /\ adoptLock' = IF adoptLock = "reader" THEN "free" ELSE adoptLock
+    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy, waitsFor, wake, readLoadDuringTurn, turnAdopting>>
+
+\* A turn whose catalog the reader never took, such as one that started
+\* while subagents worked, loads it on its own thread and adopts it under
+\* the lock (`CapabilityResolver.adopt`).
+TurnAdoptBegin ==
+    /\ TurnRuns
+    /\ held = "none" /\ load /= "running"
+    /\ ~turnAdopting
+    /\ adoptLock = "free"
+    /\ turnAdopting' = TRUE
+    /\ adoptLock' = "turn"
+    /\ UNCHANGED <<pipe, sentKinds, load, held, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy, waitsFor, wake, readLoadDuringTurn, readingReply>>
+
+TurnAdoptEnd ==
+    /\ turnAdopting
+    /\ held' = load
+    /\ turnAdopting' = FALSE
+    /\ adoptLock' = "free"
+    /\ UNCHANGED <<pipe, sentKinds, load, followUp, prompt, rphase, log, shown, tookDuringPrompt, subagentsBusy, waitsFor, wake, readLoadDuringTurn, readingReply>>
 
 Done ==
     /\ rphase = "exited"
@@ -356,6 +433,10 @@ Next ==
     \/ PromptEnds
     \/ ReadCancel
     \/ ReadEof
+    \/ ModeReplyBegin
+    \/ ModeReplyEnd
+    \/ TurnAdoptBegin
+    \/ TurnAdoptEnd
     \/ Done
 
 \* fx's threads are fair, and so is a subagent's work, which ends; the
@@ -372,6 +453,9 @@ FairSpec ==
     /\ WF_vars(ReadCancel)
     /\ WF_vars(ReadEof)
     /\ WF_vars(SubagentsQuiet)
+    /\ WF_vars(ModeReplyBegin)
+    /\ WF_vars(ModeReplyEnd)
+    /\ WF_vars(TurnAdoptEnd)
 
 -----------------------------------------------------------------------------
 (* Invariants & Properties *)
@@ -392,6 +476,13 @@ NoUpdateOnFailure ==
 
 \* The reader never changes the catalog a running turn reads.
 CatalogStillDuringPrompt == ~tookDuringPrompt
+
+\* A mode reply never reads the catalog while the turn's thread replaces it.
+ReplyNeverReadsAdoption == ~(readingReply /\ turnAdopting)
+
+\* The reader never reads the load while a turn runs, whose thread can take
+\* it and free it.
+NoLoadReadDuringTurn == ~readLoadDuringTurn
 
 \* The setup reply goes out though the load never ends.
 ReplyNeverWaits == Sent("setup") ~> (\E i \in 1..Len(log) : log[i].kind = "reply")

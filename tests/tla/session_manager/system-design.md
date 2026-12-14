@@ -470,6 +470,22 @@ reused as ideas; no v1 code is shared.
 - **Versioning:** `v` is on every line, and only the manager writes it.
   Readers accept every version up to their own, skip unknown kinds, and open
   newer versions read-only.
+  - A session's lines keep `v` 1 until the host raises it
+    (`Session.raiseVersion`), before the first line an older reader would
+    get wrong. Version 2 is the first `compacted` line that leaves a turn in
+    progress without its text, which the compactor's part records hold
+    (`OpenTurn.last_part`, `tests/tla/compaction/OpenTurnParts.tla`).
+  - A raise lasts: a resume writes with the highest `v` of the tail it
+    checked and of the newest `compacted` line, and a fork with the highest
+    `v` it copied, since an open checks only the last lines. So an older fx
+    refuses to resume a raised session (`UnsupportedVersion`).
+  - An older fx can still fork a raised session: it copies the lines and
+    adds its own as `v` 1. When its own lines fill the tail, as with an input
+    waiting at the fork point, it opens the fork writable, and a compaction
+    there saves the turn in progress from the line's text, which a new-form
+    line holds as a fixed marker: the saved record says it is partial and
+    that the session log holds the whole turn. A newer fx that opens the
+    fork writes `v` 2 again, from the newest `compacted` line.
 - **Migration (D8, D16):** on every start with v2 as the default, during the
   one-release window, an fx background task converts every v1 session with
   at least one turn that isn't in v2 yet. It runs after startup and never on
@@ -655,7 +671,7 @@ The figures are medians from 2026-09-27 on a Mac (APFS, SSD).
 | Child with a log but no finish | `child_finished{outcome: interrupted}` |
 | Orphan blob, `.tmp` or `.trash` entry | Harmless; removed by rebuild |
 | A blob the log names is missing, or its bytes fail their hash | The session is damaged, as for a bad line: resume refuses (`InvalidSessionFormat` in fx), `verify` counts it, and `recover` forks up to the last turn before the first line that names it (D39) |
-| Stale index | `list` self-heals entries whose folder is missing; rebuild fixes the rest |
+| Stale index | `list` and `resolve` recover missing entries from published folders and check stale entries against their logs (D107) |
 
 - **Stickiness:** "ask after an unclean exit" is carried by the last
   interrupted turn's `reason: crash` until the user starts a new turn.
@@ -962,7 +978,9 @@ Settled on 2026-09-28:
   read "FileTooBig" on one run and "Io" on another; the fault grid later
   found a new session in a read-only folder reading "Io". **Alternative:** keep `Io` and have every fx host
   remember the first error itself. No TLA+ change: the specs model a
-  session going down, not the name of the error.
+  session going down, not the name of the error. D117 lets one more line
+  through a session that a full disk failed cleanly: the open turn's
+  cancel mark.
 - **D41 Decision:** a host switching sessions may open the next session
   before it closes the current one. ACP creates or loads the next session
   first and closes the current one only once the next is ready, so a
@@ -1695,10 +1713,30 @@ rewriting a cached prompt prefix):
     and p6-note-openai.cfg).
   - **Delivered rules:** a turn counts each file a saved note delivered as
     delivered while its stamp still matches, so a tool call that reaches it
-    again does not deliver it again. The next delivery of a changed file
-    says it replaces the earlier copy. A deleted file's rules stay in the
-    conversation until compaction. fx no longer rebuilds rules from earlier
+    again does not deliver it again. fx no longer rebuilds rules from earlier
     tool calls into the instructions.
+  - **Changed rules** (revised 2026-12-13): the instructions keep the
+    project rules the conversation first sent in its process, so an edited
+    rule file never rewrites the cached prefix. Each turn starts by checking
+    every rule file the model holds a copy of: the session-start files, a
+    session-start file that appeared since, and each file a saved note
+    delivered (`src/core/agent/runtime/orchestrator.zig` queueRuleUpdates).
+    A changed file goes in a note on the turn's own message: its changed
+    lines when they are shorter than half the file, or else the whole file,
+    which says it replaces the earlier copy
+    (`src/core/rule_updates/rule_updates.zig`). A deleted file gets a note
+    that its rules no longer apply. The note saves each file with its
+    stamp, so the gate does not deliver the file again. The copies live in
+    memory only: a resume, `/resume`, and a compaction gather the
+    instructions again, and a file that a saved note covers and that
+    changed since goes whole, so no older note contradicts the
+    instructions (`tests/tla/prompt_context/PromptCache.tla` "edit",
+    p6-mutant-edit-in-instructions.cfg). fx checks a folder's path and the
+    outside-read policy before it stats a file, so nothing about a file it
+    may not read reaches the model; a file it cannot stat keeps its copy, and
+    only a missing or empty file counts as deleted. A file the total limit
+    left out of the instructions holds no copy, and updates that do not fit
+    in `project_instructions_total_bytes` wait for a later turn.
   - **Older fx:** an fx from before D93 does not know the type and leaves
     the item out (D17), so it reads the turn without the note.
   - **libfx and ACP saved state:** the execution JSON in
@@ -2521,7 +2559,13 @@ not drop the cached prompt):
     the common case costs no re-read. Nothing else writes between them but
     a turn's first message when it comes after the start (D110), so a long
     turn still writes two or three entries, not one per line.
-  - **Read:** `list` and `resolve` stat each live root's log, one stat per
+  - **Read:** A crash can leave a published folder without its first index
+    entry. `list` and `resolve` check the folder names against the index,
+    including its tombstones. For a missing entry they read the log and use
+    its summary even if the index still cannot take a write. Only the creating
+    host and time are known for `-c` in this case. A v1 conversion does not
+    count as work by the host that converted it (D104).
+    For indexed sessions, `list` and `resolve` stat each live root's log, one stat per
     entry, and re-read the log of the entries whose stamp differs. The
     re-read is the same backward scan a resume does, and the entry is
     written again from it with the host times the index alone holds
@@ -2934,6 +2978,154 @@ not drop the cached prompt):
   from line 1 and kept them all in memory. **Alternative:** fold the owed
   reports into the snapshot, which needs the host's report rules in the
   manager and a new record an older fx reads as damage.
+- **D116 Decision:** a fork takes the saved permission rules its source
+  has when it forks, allows and denies, not the ones it had at the fork
+  point. `/permissions remember` and `/permissions revoke` save the whole
+  rule set as one `permissions` setting, at any time, so a fork that
+  copied lines 2..S (D5) kept only what was saved by the end of turn S: a
+  deny saved later was missing, and an allow revoked later came back.
+  - **Write:** when the source saved its rules after S, the fork's first
+    batch ends, after the copies' registrations (D97), with one more
+    `permissions` line holding the source's newest value, read from the
+    source's lines after S up to the first damaged line. The source is
+    not written. Every fork goes through the manager's fork: `/fork` in
+    the app, `fx session fork`, and `fx session recover`.
+  - **Ids:** each rule keeps its id and the value keeps its next id, as
+    the rules saved before S always did. The fork has its own setting, so
+    a revoke by id changes only the session it runs in, and its later
+    rules get ids after the copied ones.
+  - **Session approvals:** `always` answers live only in the process
+    that gave them and are not saved rules, so a fork does not take them.
+  - **Model:** `Fork.tla` `ForkTakesNewestRules`, checked by
+    `Fork.mutants.cfg`.
+
+  **Why:** the person saved a rule for this conversation's work, and a
+  fork goes on with that work, so a deny must hold there as in the
+  source. **Alternative:** new ids in the fork, which keep nothing apart
+  that the fork's own setting does not already, and change the ids of the
+  rules before S; or copy the source's rules in each host that forks,
+  which every new fork path would have to repeat.
+
+- **D117 Decision:** a session log keeps blocks held past its end, so the
+  open turn's cancel mark (D108) lands on a full disk
+  (`tests/tla/turn_cancel/design/SPACE.md`).
+  - **Reserve:** before each append the log makes sure the file holds the
+    blocks for the batch and 4 KiB past it (`log.reserve_bytes`), asking a
+    64 KiB step at a time: `fallocate` with `FALLOC_FL_KEEP_SIZE` on Linux.
+    The file's length stays where the lines end, so no reader, an older fx
+    included, sees the held blocks. A file system that has no such call, or
+    refuses it for any reason but space, gets no reserve, and its log writes
+    as before.
+  - **Refusal:** when the disk cannot hold the blocks, the log refuses the
+    batch before it touches the file, with the `NoSpaceLeft` cause (D29).
+    The session is then failed as D40 says, with one exception: the log is
+    whole, so the open turn's cancel mark alone still lands, once, in the
+    reserve, and is synced. A write that tore, a failed sync, and a failed
+    cut leave the log's end unknown, and the session takes no mark after
+    them. A snapshot the disk has no room for touches nothing, so it is
+    skipped and reported, and the session goes on (D114).
+  - **The mark:** a lone `turn_cancelling` batch may use the reserve
+    whenever the disk refuses more, while the session is live too. Then
+    every later batch needs new blocks.
+  - **macOS:** off until APFS proves that a write into `F_PREALLOCATE`
+    blocks and its sync land on a full disk. One switch turns it on,
+    `apfs_reserve_proven` in `storage.zig`. Until then a macOS log keeps
+    no reserve, and a cancel on a full disk keeps saying "Cancelling…".
+
+  **Why:** a disk that refused every new block after a turn's first write
+  lost the turn's cancel: the mark was refused, the session was failed, and
+  a crash resumed the turn (`tests/tla/turn_cancel/TurnCancel.tla`
+  `FullDiskCancelKept`, config `full-today`). **Alternative:** a cancel slot
+  file beside the log, which is a second record of the truth that every
+  reader must know (SPACE.md, option B).
+
+- **D118 Decision:** a question that a stop left open is asked again when
+  its turn goes on (FXC-3594). A question is an `ask_user_question` call,
+  direct or through `toolbox`, whose result was not recorded when fx
+  stopped, so a resume answers it as one that may have partly run (D28).
+  Asking has no effect outside fx, so asking again is safe (RULES.md R3.3).
+  - **When:** a continued turn asks each such call of its newest step
+    before its first model request, on every host that continues a stopped
+    turn: the terminal's resume (`fx -c`, `fx -r`, the picker, after a
+    kill, a crash, or a closed window) and ACP's `continueRecovery`. A
+    control dir answer that waits for the call (the Mac app) answers it
+    first, and then nothing is asked.
+  - **What:** the same call, under the id and arguments the model gave it,
+    goes through the host's own question path, so it gets the answer a live
+    call gets: the terminal's box with the same questions and options in
+    the same order, laid out for the terminal's size now; on ACP and libfx,
+    which ask no one, the answer that no question can be shown. Drafts are
+    not saved, so the box starts empty.
+  - **Once:** no model request goes out before the answer. The answer takes
+    the place of the may-have-partly-run result, and the save before the
+    first request holds it, so a later stop keeps it and asks nothing. A
+    stop while the question shows again leaves the call open, and the next
+    resume asks again.
+  - **Count:** before each question shows again, the continuation writes
+    the turn as it stands, so its count of abrupt deaths reaches the log
+    first, and with it every answer the step already holds: a control dir
+    answer to another question of the step, which is acked and deleted once
+    the turn is queued, and the answer to a question of the step that
+    showed again before this one. A question that kills fx each time it shows still
+    meets the crash-loop guard (`tests/tla/recovery/Resume.tla` `Rerun`),
+    and a turn at the guard asks nothing. The continuation writes the whole
+    turn (the copy format), since its answer replaces the one the stopped
+    turn holds; the save after the answer writes a fresh copy of it, which
+    keeps its count.
+  - **Same call:** a question that `toolbox` ran is asked as the question
+    itself, as the live loop runs it, and its answer comes back under the
+    `toolbox` call. The answer gets a live answer's size limit and stored
+    body (`max_tool_result_bytes`), and so does a control dir answer that
+    waited for the call.
+  - **Cancel:** Esc on the question cancels the turn, as it does live: the
+    turn ends cancelled, and the next launch does not resume it. A turn
+    cancelled before its question shows asks nothing and writes nothing.
+  - **Subagents:** a subagent's question goes to its parent as a message,
+    which is not safe to send twice, so a subagent's open call keeps the
+    may-have-partly-run result. When the parent asks the person for it,
+    that question is the parent's own and is asked again.
+  - **Host tools:** only a call that runs fx's own question tool is asked
+    again. A libfx host's own tool with that name may have effects outside
+    fx, so it keeps its host's rule for running again (`onAmbiguous`).
+
+  **Why:** the box closed with the window, and the resumed turn told the
+  model the question may have partly run, so the turn went on without the
+  person's answer. **Alternative:** show the box from the app before the
+  turn is queued, which needs a second question path beside the worker's.
+
+Settled for forking a chat as it stands (2026-12-11, after a person could
+fork only before a prompt, which took the last reply away and put the
+prompt back in the input box):
+- **D119 Decision (amends D58):** `/fork`'s menu has one more row, `Fork
+  at this exact point`, below the newest prompt, without a number, and the
+  menu opens on it. It forks the session as it stands: the manager's fork
+  point `.now` ends at the source's last line, before any damage, where no
+  turn is open. So the fork holds every turn with its reply and tool
+  results, and every line after the last turn, such as a `/model` change,
+  a `/rename`, or a compaction, and it takes the preferences the source has
+  now. A close line is never that end, since it is the source's and the
+  fork writes its own. The input box keeps what it holds: nothing goes back
+  into it. The rows above work as D58 says. While a turn runs, its lines
+  are not whole, so the row does not fork: `/fork` does not open, and when
+  a turn starts while the menu is open, such as one a subagent's report
+  opens, Enter on the row says `/fork is available once the current turn
+  finishes` and the menu stays. A subagent question the row asked closes
+  then too, so it holds no key and covers no sign-in picker, and Enter
+  asks again once the turn ends. `.now` moves as the session grows, so
+  Enter on the row pins it: the manager names the line `.now` ends at
+  (`forkPointLine`), and the question's subagents, the preferences, and
+  the copied lines all read that line, `ForkPoint.line`, which is a fork
+  point only while it is a line where no turn is open. A subagent that
+  finishes while the question waits is then copied as it stood at the pin,
+  with the outcome its registration says. `Fork.tla` already lets a fork
+  end at any line where no turn is open, and `trace/ForkLog.tla`
+  AtBoundary checks a kept fork's copied lines. **Why:** the last reply is
+  part of what the person forks, and a fork that ends at a turn's end loses
+  what was set after it. **Alternative:** a fork after the newest turn's
+  end, which loses the lines after it; a fork of the finished part while a
+  turn runs, which loses what the person sees that turn write; or reading
+  `.now` again for each step, which let a subagent's copy and its
+  registration disagree when it finished in between.
 
 ## Design Risks And Failure Behavior
 

@@ -1495,6 +1495,9 @@ pub const prefix_oracle = builtin.is_test;
 /// entries they read, so a test can bound what a write makes it rebuild.
 pub var projection_builds_for_test: usize = 0;
 pub var projection_entries_built_for_test: usize = 0;
+/// In test builds, the command blocks the memo's preparations rendered for
+/// their overrides.
+pub var override_blocks_rendered_for_test: usize = 0;
 
 /// Whether every projection a preparation takes from the notebook's memo is
 /// also built in full and compared: in every test build, where a mismatch
@@ -1795,7 +1798,7 @@ fn takeProjectionFromMemo(
         .kept_focus = if (covered > 0) memo.focus else null,
     }) orelse return .{ .kept = memo };
     // A tool group projects as one, so the build starts at the group's first row.
-    const start = tool_group_projection.incrementalRebuildStart(entries, self.notebook.tool_details.items, from) orelse from;
+    const start = try tool_group_projection.incrementalRebuildStart(alloc, entries, self.notebook.tool_details.items, from, checkpoint) orelse from;
 
     if (builtin.is_test) {
         projection_builds_for_test += 1;
@@ -1813,22 +1816,45 @@ fn takeProjectionFromMemo(
         checkpoint,
     );
     defer suffix.deinit(alloc);
-    var overrides = try commandOutputOverridesFrom(self, alloc, start, checkpoint);
+    // A command block's override reads only its own block and detail, so the
+    // memo's overrides before the first entry a write changed still hold.
+    const overrides_start = reusableOverridesEnd(memo, entries, start, @min(@min(source.floor(), self.notebook.derived.floor()), covered));
+    applyOverrides(&suffix, start, memo.overrides.items, overrides_start);
+    var overrides = try commandOutputOverridesFrom(self, alloc, overrides_start, checkpoint);
     defer derived.freeOverrides(alloc, &overrides);
-    for (overrides.items) |override| {
-        const action = &suffix.entry_actions.items[override.index - start];
-        if (action.* != .keep) continue;
-        action.* = .{ .override = .{ .kind = override.kind, .bytes = override.bytes } };
-    }
+    applyOverrides(&suffix, start, overrides.items, entries.len);
 
     if (shadow) {
         var taken: TakenProjection = .{ .own = try memo.borrowBefore(alloc, start, &suffix) };
         std.mem.swap(std.ArrayList(derived.Override), &taken.own_overrides, &overrides);
         return taken;
     }
-    try self.notebook.derived.memo.replaceFrom(alloc, key, start, entries, &suffix, &overrides, focus);
+    try self.notebook.derived.memo.replaceFrom(alloc, key, start, overrides_start, entries, &suffix, &overrides, focus);
     self.notebook.derived.settle();
     return .{ .kept = &self.notebook.derived.memo };
+}
+
+/// Where the memo's overrides stop holding for this build from `start`: at
+/// `unchanged_end`, the first entry a write may have changed, or earlier at
+/// an override whose entry is no longer the one it was built for.
+fn reusableOverridesEnd(memo: *const derived.Memo, entries: []const transcript_blocks.TranscriptEntry, start: usize, unchanged_end: usize) usize {
+    var end = @max(start, @min(unchanged_end, entries.len));
+    for (memo.overrides.items) |override| {
+        if (override.index < start or override.index >= end) continue;
+        if (override.index >= memo.ids.items.len or memo.ids.items[override.index] != entries[override.index].id()) end = override.index;
+    }
+    return end;
+}
+
+/// Points the suffix's kept actions at the overrides from its first entry,
+/// `start`, up to `end`, in their order: the first override of an entry wins.
+fn applyOverrides(suffix: *tool_group_projection.Projection, start: usize, overrides: []const derived.Override, end: usize) void {
+    for (overrides) |override| {
+        if (override.index < start or override.index >= end) continue;
+        const action = &suffix.entry_actions.items[override.index - start];
+        if (action.* != .keep) continue;
+        action.* = .{ .override = .{ .kind = override.kind, .bytes = override.bytes } };
+    }
 }
 
 fn entryIndex(entries: []const transcript_blocks.TranscriptEntry, entry_id: ?u32) ?usize {
@@ -1917,8 +1943,11 @@ fn commandOutputOverridesFrom(
 
     for (blocks) |block| {
         try build_checkpoint.tick(checkpoint);
+        // Every entry from `start` on has an id at least `lowest_id`.
+        if (blockHighestEntryId(block) < lowest_id) continue;
         if (!blockShowsAny(block, &index_of)) continue;
         try build_checkpoint.poll(checkpoint);
+        if (builtin.is_test) override_blocks_rendered_for_test += 1;
         var projection = try command_output_runtime.renderCompactCommandOutputWithProcessPresentation(
             alloc,
             block,
@@ -1937,6 +1966,14 @@ fn commandOutputOverridesFrom(
         }
     }
     return overrides;
+}
+
+fn blockHighestEntryId(block: command_output_runtime.CommandOutputBlock) u32 {
+    var highest: u32 = block.entry_id orelse 0;
+    for ([_][]const u32{ block.live_entry_ids.items, block.source_entry_ids.items }) |ids| {
+        for (ids) |id| highest = @max(highest, id);
+    }
+    return highest;
 }
 
 /// Whether `block` shows a line on any entry of `index_of`.

@@ -15,9 +15,15 @@
 \*   memo, floor     design A's derived caches and dirty floor, which live in
 \*                   the notebook beside the content (`derived/derived.zig`:
 \*                   the tool-group projection with the command output
-\*                   overrides, and its floor)
+\*                   overrides, and its floor). A row's override reads only
+\*                   its own entry and detail, so the code keeps the memo's
+\*                   overrides below the floor even when it projects the
+\*                   step again from its first row; `Out` folds both in
 \*   Begin..Commit   one store mutation (`store.zig`): today a shadow copy of
-\*                   the notebook (`cloneMutationState`) that is swapped in
+\*                   the notebook (`cloneMutationState`) that is swapped in,
+\*                   but a command output write applies in place and puts
+\*                   back what it changed when an allocation fails
+\*                   (`command_output_runtime.zig`), as design a's does
 \*   work            what the last event cost: rows rebuilt (projected,
 \*                   formatted, rendered), rows scanned (hashed or compared),
 \*                   and rows copied
@@ -31,9 +37,10 @@
 \*              reserve, then apply in place.
 \*   "ashadow"  design a's floor and memo with today's shadow copies and
 \*              today's frozen prefix key, which still hashes every row: the
-\*              code now. A shadow notes into its own floor and reads its
-\*              source's memo without writing it; its commit hands over its
-\*              notes. A write that changes nothing notes nothing.
+\*              code now, but for command output writes, which apply in
+\*              place as design a's do. A shadow notes into its own floor and
+\*              reads its source's memo without writing it; its commit hands
+\*              over its notes. A write that changes nothing notes nothing.
 \*   "b"        each preparation keys every row by its content and reuses a
 \*              row whose key did not change. Mutations reserve, then apply
 \*              in place.
@@ -300,7 +307,10 @@ PrepareA(s, n, c, e) ==
         sizeOk == m.valid /\ Len(m.outs) <= Len(n)
         widthOk == m.cols = c \/ Mutant = "memo-ignores-width"
         f == IF sizeOk /\ widthOk THEN Min(floor[s], Len(m.outs) + 1) ELSE 1
-        start == IF f > Len(n) THEN Len(n) + 1 ELSE GroupStart(n, f)
+        \* Model text between calls can put the cache boundary inside their
+        \* group. Reusing the header before that cut leaves its old members.
+        start == IF f > Len(n) THEN Len(n) + 1
+                 ELSE IF Mutant = "split-group" THEN f ELSE GroupStart(n, f)
         new == [i \in 1..Len(n) |-> IF i < start THEN m.outs[i] ELSE Out(n, i, c, e)]
     IN /\ screen' = new
        /\ memo' = [memo EXCEPT ![MemoSlot(s)] = [outs |-> new, keys |-> <<>>, cols |-> c, valid |-> TRUE]]

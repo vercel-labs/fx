@@ -1152,24 +1152,40 @@ test "every saved input of the zstd_decompress fuzz target starts with the lengt
 
 fn fuzzZstdDecompress(_: void, smith: *std.testing.Smith) anyerror!void {
     const fuzz_win: usize = 64 * 1024;
+    // The buffers come from the heap, not from `threadlocal` arrays: glibc
+    // takes a binary's static TLS from the stack of every thread it starts,
+    // so 1.7 MiB of it left no room for a thread with a small stack, such as
+    // the 1 MiB one of command_policy.zig's deep-nest test, in any test
+    // binary that holds this test. Only the pointer is thread-local: each
+    // thread that fuzzes maps its block once and reuses it for every input,
+    // as fast as the arrays were. The block is never freed: this is test
+    // code, and it holds one block for each thread that runs this target.
     const Scratch = struct {
-        threadlocal var input_buf: [fuzz_input_max]u8 = undefined;
-        threadlocal var compact_buf: [fuzz_win + 3 * block_size_max]u8 = undefined;
-        threadlocal var std_buf: [fuzz_win + std.compress.zstd.block_size_max]u8 = undefined;
-        threadlocal var out_c_buf: [512 * 1024]u8 = undefined;
-        threadlocal var out_s_buf: [512 * 1024]u8 = undefined;
+        input_buf: [fuzz_input_max]u8,
+        compact_buf: [fuzz_win + 3 * block_size_max]u8,
+        std_buf: [fuzz_win + std.compress.zstd.block_size_max]u8,
+        out_c_buf: [512 * 1024]u8,
+        out_s_buf: [512 * 1024]u8,
+    };
+    const Held = struct {
+        threadlocal var block: ?*Scratch = null;
+    };
+    const scratch = Held.block orelse blk: {
+        const fresh = try std.heap.page_allocator.create(Scratch);
+        Held.block = fresh;
+        break :blk fresh;
     };
 
-    const input = Scratch.input_buf[0..@intCast(smith.slice(&Scratch.input_buf))];
+    const input = scratch.input_buf[0..@intCast(smith.slice(&scratch.input_buf))];
 
     var in_s: Reader = .fixed(input);
-    var dec_s = std.compress.zstd.Decompress.init(&in_s, &Scratch.std_buf, .{ .window_len = fuzz_win });
-    var out_s: Writer = .fixed(&Scratch.out_s_buf);
+    var dec_s = std.compress.zstd.Decompress.init(&in_s, &scratch.std_buf, .{ .window_len = fuzz_win });
+    var out_s: Writer = .fixed(&scratch.out_s_buf);
     const res_s = dec_s.reader.streamRemaining(&out_s);
 
     var in_c: Reader = .fixed(input);
-    var dec_c = Decompress.init(&in_c, &Scratch.compact_buf, .{ .window_len = fuzz_win, .verify_checksum = false });
-    var out_c: Writer = .fixed(&Scratch.out_c_buf);
+    var dec_c = Decompress.init(&in_c, &scratch.compact_buf, .{ .window_len = fuzz_win, .verify_checksum = false });
+    var out_c: Writer = .fixed(&scratch.out_c_buf);
     const res_c = dec_c.reader.streamRemaining(&out_c);
 
     if (res_s) |_| {

@@ -221,7 +221,8 @@ test "provider set selects each provider's complete route" {
 }
 
 test "the gateway HTTP pool goes only to the gateway chat stream" {
-    var pool = http_pool.HttpPool.init(std.testing.allocator);
+    var pool: http_pool.HttpPool = undefined;
+    pool.init(std.testing.allocator);
     defer _ = pool.deinit();
     var codex_tag: u8 = 0;
     var providers = gateway_only(.{ .agent_stream = stream_provider.unavailable_provider });

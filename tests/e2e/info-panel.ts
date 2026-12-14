@@ -38,7 +38,7 @@ export const STATUS_PANEL_LABELS = [
   "Build",
 ] as const;
 
-/// Every label the `/permissions` panel can show.
+/// Every label the `/permissions` panel shows for any profile.
 export const PERMISSIONS_PANEL_LABELS = [
   "Mode",
   "Configured rules",
@@ -49,12 +49,16 @@ export const PERMISSIONS_PANEL_LABELS = [
   "Revoke",
 ] as const;
 
+/// A row the `/permissions` panel adds after the configured rules for each
+/// rule that names an MCP tool by a name that may cover no tool now.
+export const PERMISSIONS_WARNING_LABEL = "Warning";
+
 /// Each panel's title, the command that opens it, and its labels. A label
 /// that is the start of another, such as `Session` and `Session grants`, is
 /// matched by the two spaces at least that separate it from its value.
 const PANELS = {
   Status: { command: "/status", labels: STATUS_PANEL_LABELS },
-  Permissions: { command: "/permissions", labels: PERMISSIONS_PANEL_LABELS },
+  Permissions: { command: "/permissions", labels: [...PERMISSIONS_PANEL_LABELS, PERMISSIONS_WARNING_LABEL] },
 } as const;
 
 export type PanelTitle = keyof typeof PANELS;

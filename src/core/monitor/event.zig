@@ -126,6 +126,7 @@ pub fn endedText(alloc: Allocator, how: Ended) Allocator.Error![]u8 {
     return switch (how) {
         .until => alloc.dupe(u8, "monitor ended: until matched"),
         .event_limit => fmt_rt.allocPrint(alloc, "monitor ended: reached {d} events", .{max_events}),
+        .policy_denied => |reason| fmt_rt.allocPrint(alloc, "monitor ended: {s}", .{reason}),
         .exit_code => |code| fmt_rt.allocPrint(alloc, "monitor ended: the command exited with code {d}", .{code}),
         .signal => |number| fmt_rt.allocPrint(alloc, "monitor ended: the command was killed by signal {d}", .{number}),
         .unknown => alloc.dupe(u8, "monitor ended: the command is no longer running"),
@@ -135,10 +136,38 @@ pub fn endedText(alloc: Allocator, how: Ended) Allocator.Error![]u8 {
 pub const Ended = union(enum) {
     until,
     event_limit,
+    policy_denied: []const u8,
     exit_code: i64,
     signal: u32,
     unknown,
 };
+
+/// Formats the message body for one completed scheduled command run.
+/// Caller owns the returned slice.
+pub fn scheduledRunBody(alloc: Allocator, composed_text: []const u8, exit_code: i64) Allocator.Error![]u8 {
+    if (exit_code == 0) {
+        if (composed_text.len > 0) return alloc.dupe(u8, composed_text);
+        return alloc.dupe(u8, "Command exited with code 0 (no output).");
+    }
+    if (composed_text.len == 0) {
+        return fmt_rt.allocPrint(alloc, "Command exited with code {d}.", .{exit_code});
+    }
+    return fmt_rt.allocPrint(alloc, "Command exited with code {d}:\n{s}", .{ exit_code, composed_text });
+}
+
+/// Formats the message body for a scheduled command run that exceeded its
+/// run timeout. Caller owns the returned slice.
+pub fn timeoutBody(alloc: Allocator, partial_text: []const u8, timeout_ms: usize) Allocator.Error![]u8 {
+    var dur_buf: [32]u8 = undefined;
+    const dur = if (timeout_ms >= 1000 and timeout_ms % 1000 == 0)
+        std.mem.print(&dur_buf, "{d}s", .{timeout_ms / 1000}) catch unreachable
+    else
+        std.mem.print(&dur_buf, "{d}ms", .{timeout_ms}) catch unreachable;
+    if (partial_text.len == 0) {
+        return fmt_rt.allocPrint(alloc, "Scheduled run timed out after {s} and was stopped.", .{dur});
+    }
+    return fmt_rt.allocPrint(alloc, "Scheduled run timed out after {s} and was stopped.\n{s}", .{ dur, partial_text });
+}
 
 /// The message the agent receives: a frame of its own (`agent_frame`), drawn
 /// like a subagent's message, with `"source":"monitor"` naming what it is
@@ -285,4 +314,19 @@ test "endedText formats until, event limit, and command end reasons" {
 test "equal text hashes equal and different text differs" {
     try std.testing.expectEqual(textHash("a"), textHash("a"));
     try std.testing.expect(textHash("a") != textHash("b"));
+}
+
+test "timeoutBody names the effective timeout and keeps 60s for the default" {
+    const alloc = std.testing.allocator;
+    const def = try timeoutBody(alloc, "", 60_000);
+    defer alloc.free(def);
+    try std.testing.expectEqualStrings("Scheduled run timed out after 60s and was stopped.", def);
+
+    const ms = try timeoutBody(alloc, "", 400);
+    defer alloc.free(ms);
+    try std.testing.expectEqualStrings("Scheduled run timed out after 400ms and was stopped.", ms);
+
+    const sec_partial = try timeoutBody(alloc, "line 1", 2_000);
+    defer alloc.free(sec_partial);
+    try std.testing.expectEqualStrings("Scheduled run timed out after 2s and was stopped.\nline 1", sec_partial);
 }

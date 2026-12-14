@@ -71,7 +71,7 @@ export function catalogMenuItemCount(grid: string[], title: string): number | nu
 /**
  * Whether the catalog menu titled `title` shows: a row is the title, or starts
  * with it and a space. The same words inside another row, such as the status
- * line's `MCP: connecting 2`, are not the menu.
+ * line's `2 MCP need attention · /mcp`, are not the menu.
  */
 export function catalogMenuShown(pane: string, title: string): boolean {
   return catalogMenuItemCount(pane.split("\n"), title) !== null;
