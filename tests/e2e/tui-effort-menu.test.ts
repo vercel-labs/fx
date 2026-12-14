@@ -17,6 +17,8 @@ import {
   composerContains,
   fakeGatewayFinalText,
   heldFakeGatewayFinalText,
+  isComposerLine,
+  isEmptyComposerLine,
   lastComposerLine,
   startDynamicFakeGateway,
   TmuxSession,
@@ -376,6 +378,46 @@ test.skipIf(!tmuxAvailable())("/effort <level> applies the level directly, and t
   expect(menuViews(current, "direct")).toEqual([]);
 }, TIMEOUT);
 
+const LOADING_MODELS = /Loading models/;
+const TURN_ROW_WITH_SECONDS = /^[• ] ?Working \([1-9]\d*s\)\s*$/m;
+
+/// Waits until a turn that waits for the catalog has shown its row for a
+/// second. The row is the turn's own Working row, which counts from the
+/// turn's start, and never a row of the catalog's own.
+async function waitForTurnRowWhileCatalogLoads(session: TmuxSession): Promise<void> {
+  const pane = await session.waitForPane((pane) => LOADING_MODELS.test(pane) || TURN_ROW_WITH_SECONDS.test(pane), 10_000);
+  expect(pane).not.toMatch(LOADING_MODELS);
+}
+
+/// Reads every frame of the tape from the send of `prompt` until its
+/// request goes out, which shows its token counts, a notice, or the answer:
+/// none says Loading models, the row above the composer is the turn's
+/// Working row in each, and the composer never moves, so the row neither
+/// empties nor jumps while the turn waits for the catalog.
+function expectOneTurnRowWhileWaiting(current: Shell, prompt: string, label: string): void {
+  const grids = replayGrids(FX_BIN, current.tape, join(current.root, `${label}.frames`));
+  const composerOf = (grid: string[]) => grid.findLastIndex((row) => isComposerLine(row));
+  const sent = (grid: string[]) => {
+    const composer = composerOf(grid);
+    return composer > 1 && isEmptyComposerLine(grid[composer]!) && grid.slice(0, composer).some((row) => row.includes(prompt));
+  };
+  const requestShows = (grid: string[]) =>
+    grid.some((row) => row.includes("↑") || row.includes("ANSWER") || row.includes("is not available for model"));
+  const frames = [...grids.entries()].sort((a, b) => a[0] - b[0]).map(([, grid]) => grid);
+  const first = frames.findIndex(sent);
+  expect(first).toBeGreaterThanOrEqual(0);
+  const end = frames.findIndex((grid, at) => at > first && requestShows(grid));
+  const waiting = frames.slice(first, end < 0 ? frames.length : end);
+  const composerRows = new Set<number>();
+  for (const grid of waiting) {
+    expect(grid.join("\n")).not.toMatch(LOADING_MODELS);
+    const composer = composerOf(grid);
+    composerRows.add(composer);
+    expect(grid[composer - 2]!.trimEnd()).toMatch(/^[• ] ?Working(?: \(\d+s\))?$/);
+  }
+  expect([...composerRows]).toHaveLength(1);
+}
+
 const threeLevels = () => [{ ...catalog[0]!, reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }] }, catalog[1]!];
 const unlistedNotice = `Reasoning effort "xhigh" is not available for model "${MODEL}" (available: low, medium, high). fx uses the model's default effort instead.`;
 const requestEffort = (current: Shell, prompt: string) =>
@@ -450,8 +492,8 @@ test.skipIf(!tmuxAvailable())("a launch --effort waits for a catalog that is sti
   // The turn waits for the catalog, so no request has gone out.
   await session.waitForPane(() => existsSync(current.trace) && readFileSync(current.trace, "utf8").includes("launch effort catalog wait begin"), 10_000);
   expect(requestEffort(current, "first question")).toEqual([]);
-  // The turn's row says what it waits for.
-  await session.waitForPane((pane) => /^\s*\u2022? ?Loading models \(\d+s\)/m.test(pane), 10_000);
+  await waitForTurnRowWhileCatalogLoads(session);
+  expect(requestEffort(current, "first question")).toEqual([]);
   release();
   await session.waitForReplyAndTurnEnd("ANSWER", 10_000);
   await session.waitForText(unlistedNotice, 5_000);
@@ -459,6 +501,36 @@ test.skipIf(!tmuxAvailable())("a launch --effort waits for a catalog that is sti
   expect(readFileSync(current.trace, "utf8")).toMatch(/launch effort catalog wait outcome=ready waited_ms=\d+/);
   expect(readFileSync(current.stderrPath, "utf8")).toBe("");
   await quit(current);
+  expectOneTurnRowWhileWaiting(current, "first question", "launch-effort-wait");
+}, TIMEOUT);
+
+// The first request waits a moment for a catalog that is still loading
+// (`resolveForRequest` in src/core/app/model_cache_runtime.zig). The turn
+// keeps its Working row through that wait, and the prompt goes out once.
+test.skipIf(!tmuxAvailable())("a first prompt that waits for a catalog still loading keeps the turn's Working row and is sent once", async () => {
+  let release: () => void = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  let asked = false;
+  const current = await launch({
+    width: 120,
+    awaitCatalog: false,
+    traceScopes: "input,gateway,catalog",
+    models: async () => {
+      asked = true;
+      await held;
+      return catalog;
+    },
+  });
+  const { session } = current;
+  await session.waitForPane(() => asked, 10_000);
+  await session.sendText("first question");
+  await waitForTurnRowWhileCatalogLoads(session);
+  release();
+  await session.waitForReplyAndTurnEnd("ANSWER", 10_000);
+  expect(requestEffort(current, "first question")).toHaveLength(1);
+  expect(readFileSync(current.stderrPath, "utf8")).toBe("");
+  await quit(current);
+  expectOneTurnRowWhileWaiting(current, "first question", "first-prompt-wait");
 }, TIMEOUT);
 
 test.skipIf(!tmuxAvailable())("a launch --effort stands when the catalog cannot be read", async () => {
