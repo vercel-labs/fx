@@ -2066,8 +2066,15 @@ export class TmuxSession {
     if (this.killed) return;
     this.killed = true;
     try {
-      this.run(["kill-session", "-t", this.name], { stdio: "pipe" });
-    } catch {}
+      this.run(["kill-session", "-t", this.name], TMUX_STOP_CALL_OPTIONS);
+    } catch (err) {
+      // A kill-session that hung did not end the session, so the caller
+      // ends it by name (`killLiveTmuxSessions`). Any other failure is a
+      // session that already ended.
+      if (tmuxCallTimedOut(err)) {
+        throw new Error(`tmux kill-session for ${this.name} did not end within ${TMUX_STOP_CALL_LIMIT_MS} ms`, { cause: err });
+      }
+    }
 
     const deadline = Date.now() + 1_000;
     let missingServerChecks = 0;
@@ -2076,7 +2083,7 @@ export class TmuxSession {
         execFileSync(
           "tmux",
           this.tmuxArgs(["list-sessions", "-F", "#{session_name}"]),
-          { stdio: "pipe" },
+          TMUX_STOP_CALL_OPTIONS,
         );
         break;
       } catch {
@@ -2113,7 +2120,7 @@ export class TmuxSession {
   endAfterFailedKill(): void {
     liveSessions.delete(this);
     try {
-      this.run(["kill-session", "-t", this.name], { stdio: "pipe" });
+      this.run(["kill-session", "-t", this.name], TMUX_STOP_CALL_OPTIONS);
     } catch {}
     // Its launch script goes too, as kill() removes it (FXC-4446).
     rmSync(this.launchScriptPath, { force: true });
@@ -2124,7 +2131,7 @@ export class TmuxSession {
   /// which say nothing about them: a server that runs no session exits.
   private listedSessionNames(): ReadonlySet<string> | null {
     try {
-      const listed = this.run(["list-sessions", "-F", "#{session_name}"], { stdio: "pipe", encoding: "utf8" });
+      const listed = this.run(["list-sessions", "-F", "#{session_name}"], { ...TMUX_STOP_CALL_OPTIONS, encoding: "utf8" });
       if (listed.trim() === "") return null;
       return new Set(listed.split("\n").filter((name) => name !== ""));
     } catch (err) {
@@ -2186,8 +2193,22 @@ export async function killLiveTmuxSessions(): Promise<void> {
 
 /// How long the end-of-run hook waits for one session's kill, which takes
 /// about a second at most, before it ends the session by name and goes on, so
-/// a kill that never returns stops no later one (FXC-4446).
+/// a kill that never returns stops no later one (FXC-4446). The timer bounds
+/// only the kill's waits: each of its tmux calls is synchronous and blocks the
+/// test process, so each has its own limit, `TMUX_STOP_CALL_LIMIT_MS`.
 const RUN_END_KILL_LIMIT_MS = 2_000;
+
+/// The longest one tmux call that stops a session may take. These calls are
+/// synchronous, so a tmux that hangs would block the whole test process and
+/// every timer in it; past this, tmux is killed and the call throws
+/// (FXC-4446).
+const TMUX_STOP_CALL_LIMIT_MS = 2_000;
+const TMUX_STOP_CALL_OPTIONS = { stdio: "pipe", timeout: TMUX_STOP_CALL_LIMIT_MS, killSignal: "SIGKILL" } as const;
+
+/// Whether a synchronous tmux call failed because it ran past its timeout.
+function tmuxCallTimedOut(err: unknown): boolean {
+  return (err as { code?: unknown } | null)?.code === "ETIMEDOUT";
+}
 
 async function withinRunEndKillLimit(kill: Promise<void>, name: string): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;

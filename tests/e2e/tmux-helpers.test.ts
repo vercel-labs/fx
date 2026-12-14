@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawnSync, type ExecFileSyncOptions } from "node:child_process";
 import {
   existsSync,
   mkdtempSync,
@@ -312,6 +312,44 @@ tmuxTest("killLiveTmuxSessions goes on past a kill that never returns", async ()
     await stopSessionsAndServer(socketName, hanging, later);
   }
 }, 20_000);
+
+// A real kill is a run of synchronous tmux calls, which block the test process
+// and every timer in it, so the limit above cannot stop one that hangs. Each
+// call has a time limit of its own: a kill-session that blocks throws past it,
+// and the hook ends the session by name and goes on (FXC-4446). The blocking
+// process gets the call's own options, as tmux would.
+tmuxTest("killLiveTmuxSessions goes on past a tmux kill-session that blocks", async () => {
+  const socketName = `fx-run-end-block-${process.pid}-${Date.now().toString(36)}`;
+  let blocking: TmuxSession | undefined;
+  let later: TmuxSession | undefined;
+  let realRun: TmuxSession["run"] | undefined;
+  try {
+    blocking = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    later = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });
+    const run = blocking["run"].bind(blocking);
+    realRun = run;
+    let blocked = false;
+    blocking["run"] = ((args: string[], options: ExecFileSyncOptions) => {
+      if (args[0] === "kill-session" && !blocked) {
+        blocked = true;
+        return execFileSync("sleep", ["8"], { ...options, stdio: "pipe" });
+      }
+      return run(args, options);
+    }) as typeof run;
+    const started = Date.now();
+    const stopped = await killLiveTmuxSessions().then(() => "resolved" as const, (error: unknown) => error);
+    const elapsed = Date.now() - started;
+    expect(blocked).toBe(true);
+    expect(stopped).toBeInstanceOf(AggregateError);
+    expect(String((stopped as AggregateError).errors)).toContain("did not end within");
+    expect(elapsed).toBeLessThan(6_000);
+    expect(blocking.isAlive()).toBe(false);
+    expect(later.isAlive()).toBe(false);
+  } finally {
+    if (blocking && realRun) blocking["run"] = realRun;
+    await stopSessionsAndServer(socketName, blocking, later);
+  }
+}, 30_000);
 
 // A tmux error from list-sessions other than "no server" says nothing about the
 // server's sessions, so the end-of-run hook closes each one as kill() does.
