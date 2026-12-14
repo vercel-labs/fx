@@ -8172,6 +8172,9 @@ pub fn Runtime(comptime App: type) type {
             };
             agent.session_persistence.v2_children = children;
             bindToolboxBehind(app, agent.session_persistence.subagent_host.?);
+            // The person answers every agent's prompts in the terminal, so a
+            // child's change that only a person may allow can reach them.
+            agent.session_persistence.subagent_host.?.managed.person_at_root = true;
             // Its children report to this agent, through the main loop.
             if (comptime @hasDecl(App, "postSubagentReport")) {
                 const host = agent.session_persistence.subagent_host.?;
