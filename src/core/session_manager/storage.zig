@@ -1037,6 +1037,34 @@ test "a folder rename never replaces a non-empty folder" {
     try s.rename(root, "staged", root, "fresh");
 }
 
+test "interleaved listings of a reopened directory each see every entry once" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const s: Storage = .{ .io = testing.io };
+    const root = testRoot(&tmp);
+    // Force both iterators to refill their buffers from the directory.
+    const count = 128;
+    for (0..count) |i| {
+        var buf: [8]u8 = undefined;
+        s.closeFile(try s.createFile(root, try std.mem.print(&buf, "{d}", .{i})));
+    }
+    const first = try s.reopenDir(root);
+    defer s.closeDir(first);
+    const second = try s.reopenDir(root);
+    defer s.closeDir(second);
+    var readers = [_]Listing{ s.list(first), s.list(second) };
+    var seen: [2][count]bool = @splat(@splat(false));
+    for (0..count) |_| {
+        for (&readers, &seen) |*reader, *names| {
+            const entry = try reader.next() orelse return error.MissingEntry;
+            const n = try std.fmt.parseInt(usize, entry.name, 10);
+            try testing.expect(n < count and !names[n]);
+            names[n] = true;
+        }
+    }
+    for (&readers) |*reader| try testing.expect(try reader.next() == null);
+}
+
 test "listing names every entry" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
