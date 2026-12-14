@@ -28,8 +28,10 @@ def run_bisect(commits: list[str], verdict, width: int) -> tuple[nightly_bisect.
         outcome = nightly_bisect.plan(commits, results, width)
         if outcome.status != "probe":
             return outcome, rounds, probes
-        assert outcome.probes and len(outcome.probes) <= width, outcome
-        assert not set(outcome.probes) & set(results), "a commit is probed twice"
+        if not outcome.probes or len(outcome.probes) > width:
+            raise AssertionError(outcome)
+        if set(outcome.probes) & set(results):
+            raise AssertionError("a commit is probed twice")
         rounds += 1
         probes += len(outcome.probes)
         for sha in outcome.probes:
