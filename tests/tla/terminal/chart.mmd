@@ -2,6 +2,9 @@ stateDiagram-v2
     [*] --> TerminalRunning: A tool starts a terminal
 
     TerminalRunning --> ExitStarted: You quit fx
+    ExitStarted --> ExitStarted: The shell starts a child in its own group
+    ExitStarted --> EndedFirst: The terminal ends by itself and leaves its child
+    EndedFirst --> SessionEmpty: fx ends every process of the launcher's session with no collect in between, then collects the entry
     ExitStarted --> TreeNoted: fx writes down the terminal's processes
     TreeNoted --> TreeNoted: The shell starts a child in its own group
     TreeNoted --> TreeNoted: A noted process in a session of its own starts a child
@@ -16,6 +19,7 @@ stateDiagram-v2
     ShellHungUp --> ChildHoldsPty: Planted no_relist, fx kills the noted processes without listing them again
     ShellHungUp --> ChildHoldsPty: Planted early_reap, fx collected the launcher's entry too soon, so nothing names the session
     ChildHoldsPty --> FxGoneHeld: fx exits after the wait
+    EndedFirst --> FxGoneHeld: Planted skip_ended, fx ends only the terminals it hung up
     ShellHungUp --> LauncherWaits: Planted launcher_wait, the launcher waits for a release that cannot come
     LauncherWaits --> FxGoneHeld: fx exits after the wait
 
@@ -36,6 +40,8 @@ stateDiagram-v2
         BeginExit, ExitRecord, ExitHangup, ExitKill, ExitSweep, FinishExit. record_once
         adds ForkLate after ExitRecord, no_relist adds ForkAway after
         ExitRecord, and early_reap adds ReapLauncher after ExitHangup.
+        skip_ended takes 6: Start, OpenBegin, BeginExit, ForkLate,
+        EndNatural, FinishExit.
     end note
 
     note right of StrangerSwept
@@ -53,6 +59,5 @@ stateDiagram-v2
         far as the listings found it; a host daemon that keeps terminals past a clean exit
         (daemon_survives, which breaks OrphansOnlyAfterCrash); a start that
         has not returned (list_in_flight, end_at_return); reconcile and resume
-        (profile_wide_recover, reattach); a terminal that ends by itself; and a
-        second fx process.
+        (profile_wide_recover, reattach); and a second fx process.
     end note

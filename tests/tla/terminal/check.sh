@@ -67,4 +67,5 @@ TerminalLifecycle TerminalLifecycle-no_relist NoHolderAfterCleanExit -deadlock
 TerminalLifecycle TerminalLifecycle-launcher_wait NoHolderAfterCleanExit -deadlock
 TerminalLifecycle TerminalLifecycle-early_reap NoHolderAfterCleanExit -deadlock
 TerminalLifecycle TerminalLifecycle-reap_in_sweep NoStrangerSwept -deadlock
+TerminalLifecycle TerminalLifecycle-skip_ended NoHolderAfterCleanExit -deadlock
 EOF

@@ -736,7 +736,8 @@ const SupportedRegistry = struct {
     /// Ends every terminal this process owns, without a prompt. Each live
     /// process group is hung up and given at most `exit_grace_ms` in total,
     /// then killed along with what is left in the terminal's session, and its
-    /// record is marked lost so a resumed session shows it as ended. Backend
+    /// record is marked lost so a resumed session shows it as ended. What a
+    /// terminal that already ended left in its session is killed too. Backend
     /// threads are joined within `exit_join_ms`.
     ///
     /// Returns whether every backend finished, which `deinit` requires.
@@ -769,15 +770,19 @@ const SupportedRegistry = struct {
             {
                 io_mod.sleep(wait_poll_ns);
             }
-            for (pinned) |maybe_session| {
-                const session = maybe_session orelse continue;
-                session.killForExit();
-            }
             debug_trace.logf(
                 "terminal",
                 "ended {d} terminal(s) for process exit",
                 .{hung_up},
             );
+        }
+        // A terminal that ended before the close can still have left a
+        // process in its session, which its kept launcher names, so every
+        // terminal gets the last step, hung up or not
+        // (`tests/tla/terminal/TerminalLifecycle.tla` ExitKill).
+        for (pinned) |maybe_session| {
+            const session = maybe_session orelse continue;
+            session.killForExit();
         }
         const join_deadline = io_mod.milliTimestamp() + exit_join_ms;
         var finished = true;
@@ -1964,45 +1969,91 @@ const Session = struct {
         const prepared = readControlFile(control) catch
             return error.LauncherNotPrepared;
         if (prepared.kind != .prepared) return error.LauncherNotPrepared;
+        // The launcher starts the shell only once it is released, so the
+        // setup waits in the terminal's input. Only this start holds the
+        // terminal now: once the backend runs, it can close it at any time.
+        if (request.command == null) try writeAllFd(pty.master, source_command, true);
 
-        self.master_fd = pty.master;
+        self.publishLaunched(.{
+            .master_fd = pty.master,
+            .launcher = child,
+            .launcher_slot = spawned.slot,
+            .control_file = control,
+        });
         master_open = false;
-        self.publishLauncher(child, spawned.slot);
         child_owned = false;
-        self.control_file = control;
         control_open = false;
+        try self.startBackend();
+        if (builtin.is_test) if (test_after_backend_start) |hook| hook(child.id.?, &self.backend_done);
+        input_open = false;
+        try self.releaseLauncher(input);
+        self.child_released = true;
+    }
+
+    /// What a start hands to the session once its launcher is prepared.
+    const Launched = struct {
+        master_fd: std.posix.fd_t,
+        launcher: std.process.Child,
+        launcher_slot: ?process_group.Slot,
+        control_file: std.Io.File,
+    };
+
+    /// Stores what the start hands over, under the locks the backend clears
+    /// the terminal's files by. The session is listed before it launches, so
+    /// an exit close that raced the start can read the entry already
+    /// (`holdsUncollectedLauncher`), which it does under `mutex`.
+    fn publishLaunched(self: *Session, launched: Launched) void {
+        const zio = io_mod.getIo();
+        self.write_mutex.lockUncancelable(zio);
+        defer self.write_mutex.unlock(zio);
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        self.master_fd = launched.master_fd;
+        self.control_file = launched.control_file;
+        self.launcher = launched.launcher;
+        self.launcher_slot = launched.launcher_slot;
+    }
+
+    /// Starts the terminal's backend threads: the output thread, and the
+    /// control thread under `backend_join_mutex`, so an exit close that joins
+    /// the backend (`finalizeBackend`) finds it started only with the thread
+    /// it must join.
+    fn startBackend(self: *Session) !void {
+        const zio = io_mod.getIo();
         self.output_active.store(true, .release);
         self.output_thread = std.Thread.spawn(.{}, outputMain, .{self}) catch |err| {
             self.output_active.store(false, .release);
             return err;
         };
-        self.backend_started = true;
-        self.control_thread = std.Thread.spawn(.{}, controlMain, .{self}) catch |err| {
-            self.backend_started = false;
-            closeFd(self.master_fd.?);
+        errdefer {
+            self.write_mutex.lockUncancelable(zio);
+            self.mutex.lockUncancelable(zio);
+            const master_fd = self.master_fd;
             self.master_fd = null;
+            self.mutex.unlock(zio);
+            self.write_mutex.unlock(zio);
+            if (master_fd) |fd| closeFd(fd);
             self.output_thread.?.join();
             self.output_thread = null;
-            return err;
-        };
-        if (request.command == null) {
-            try writeAllFd(self.master_fd.?, source_command, true);
         }
-        self.liveness_file = input;
-        input_open = false;
-        try input.writeStreamingAll(io_mod.getIo(), &.{1});
-        self.child_released = true;
+        self.backend_join_mutex.lockUncancelable(zio);
+        defer self.backend_join_mutex.unlock(zio);
+        self.control_thread = try std.Thread.spawn(.{}, controlMain, .{self});
+        self.backend_started = true;
     }
 
-    /// Stores the started launcher's entry. The session is listed before it
-    /// launches, so an exit close that raced the start can read the entry
-    /// already (`holdsUncollectedLauncher`), which it does under `mutex`.
-    fn publishLauncher(self: *Session, child: std.process.Child, slot: ?process_group.Slot) void {
+    /// Hands the launcher's input to the session as its liveness pipe and
+    /// releases the launcher through it. Both happen under `write_mutex`, so
+    /// no close of the pipe (`closeLiveness`) comes between them. When the
+    /// write fails, the session still holds the pipe and closes it.
+    fn releaseLauncher(self: *Session, input: std.Io.File) !void {
         const zio = io_mod.getIo();
+        self.write_mutex.lockUncancelable(zio);
+        defer self.write_mutex.unlock(zio);
         self.mutex.lockUncancelable(zio);
-        defer self.mutex.unlock(zio);
-        self.launcher = child;
-        self.launcher_slot = slot;
+        self.liveness_file = input;
+        self.mutex.unlock(zio);
+        try input.writeStreamingAll(zio, &.{1});
     }
 
     /// Keeps the launcher's identity while it still waits for its
@@ -2368,8 +2419,9 @@ const Session = struct {
     /// soon as the session leader exits, even while a late child holds the
     /// PTY, so nothing keeps the host from collecting the launcher at once.
     /// The entry is collected by `reapLauncher`, when `settleEndedLauncher`
-    /// finds the session empty, or the terminal is closed or freed, or the exit
-    /// path has ended what is left in it (`tests/tla/terminal/TerminalLifecycle.tla`
+    /// finds the session empty, here or when the terminal is closed, or the
+    /// terminal is freed, or the exit path has ended what is left in it
+    /// (`tests/tla/terminal/TerminalLifecycle.tla`
     /// `LauncherHeldWhileSessionHasMembers`).
     fn awaitLauncherEnd(self: *Session) void {
         const pid = (self.launcher orelse return).id orelse return;
@@ -2446,6 +2498,18 @@ const Session = struct {
             return;
         }
         self.reapLauncher();
+    }
+
+    /// A close collects an ended launcher only as `settleEndedLauncher`
+    /// decides: one kept for what is left in its session stays until the exit
+    /// close ends that (`tests/tla/terminal/TerminalLifecycle.tla`
+    /// ReapLauncher, LauncherHeldWhileSessionHasMembers).
+    fn settleLauncherOnClose(self: *Session) void {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        const ended = self.launcher_ended and self.launcher != null;
+        self.mutex.unlock(zio);
+        if (ended) self.settleEndedLauncher();
     }
 
     /// The only place that collects an ended launcher: it does nothing before
@@ -4102,7 +4166,7 @@ fn closeAction(
     session.mutex.unlock(zio);
     session.sendEndNoticeIfEnded();
     session.finalizeBackend();
-    session.reapLauncher();
+    session.settleLauncherOnClose();
     try session.durable.finish_close(io_mod.milliTimestamp());
     if (force_signal_attempted and forceCloseSignalIncomplete(force_tree_complete)) {
         return contracts.OwnedResult.init(
@@ -4559,6 +4623,15 @@ pub var test_gap: if (builtin.is_test) ?*const fn (point: GapPoint, session_id: 
 fn reachedGap(point: GapPoint, session_id: []const u8) void {
     if (builtin.is_test) if (test_gap) |hook| hook(point, session_id);
 }
+
+/// Test builds only: a test sets it to run code once a start has started the
+/// terminal's backend threads and before it releases the launcher, such as to
+/// end the launcher and wait for `backend_done`, so that the backend has
+/// closed the terminal's files by the time the start goes on.
+pub var test_after_backend_start: if (builtin.is_test) ?*const fn (
+    launcher_pid: std.posix.pid_t,
+    backend_done: *std.Io.Event,
+) void else void = if (builtin.is_test) null else {};
 
 /// Test builds only: a test sets it to run code once the exit close has
 /// recorded a terminal's process tree and before it hangs the terminal up, so
@@ -6791,8 +6864,14 @@ const LauncherEntryReader = struct {
     var reads: std.atomic.Value(usize) = .init(0);
 
     fn run(session: *Session, pid: std.posix.pid_t) void {
+        const zio = io_mod.getIo();
         while (!stop.load(.monotonic)) {
             _ = session.holdsUncollectedLauncher(pid);
+            // As the output thread and a resize read the terminal's files.
+            session.mutex.lockUncancelable(zio);
+            std.mem.doNotOptimizeAway(session.master_fd);
+            std.mem.doNotOptimizeAway(session.control_file);
+            session.mutex.unlock(zio);
             _ = reads.fetchAdd(1, .monotonic);
         }
     }
@@ -6805,7 +6884,7 @@ const LauncherEntryReader = struct {
     }
 };
 
-test "a start stores the launcher's entry under the lock an exit close reads it by" {
+test "a start stores the launcher's entry and the terminal's files under the lock their readers take" {
     if (!isSupported()) return error.SkipZigTest;
     if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -6838,16 +6917,153 @@ test "a start stores the launcher's entry under the lock an exit close reads it 
     var entry = child;
     entry.stdin = null;
     defer session.launcher = null;
+    const master = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{});
+    defer master.close(io);
+    const control = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{});
+    defer control.close(io);
+    defer {
+        session.master_fd = null;
+        session.control_file = null;
+    }
 
     LauncherEntryReader.stop.store(false, .monotonic);
     LauncherEntryReader.reads.store(0, .monotonic);
     const reader = try std.Thread.spawn(.{}, LauncherEntryReader.run, .{ &session, child.id.? });
     LauncherEntryReader.waitForReads(1);
-    session.publishLauncher(entry, null);
+    session.publishLaunched(.{
+        .master_fd = master.handle,
+        .launcher = entry,
+        .launcher_slot = null,
+        .control_file = control,
+    });
     LauncherEntryReader.waitForReads(LauncherEntryReader.reads.load(.monotonic) + 100);
     LauncherEntryReader.stop.store(true, .monotonic);
     reader.join();
     try std.testing.expect(session.holdsUncollectedLauncher(child.id.?));
+}
+
+/// An exit close that joins the terminal's backend over and over, as
+/// `closeAllForExit` does with `finalizeBackendBefore`, until the test stops it.
+const BackendJoiner = struct {
+    var stop: std.atomic.Value(bool) = .init(false);
+    var joins: std.atomic.Value(usize) = .init(0);
+
+    fn run(session: *Session) void {
+        while (!stop.load(.monotonic)) {
+            _ = session.finalizeBackendBefore(io_mod.milliTimestamp() + 1_000);
+            _ = joins.fetchAdd(1, .monotonic);
+        }
+    }
+
+    fn waitForJoins(count: usize) void {
+        while (joins.load(.monotonic) < count) {
+            // A yield that fails only makes the next look come sooner.
+            std.Thread.yield() catch {};
+        }
+    }
+};
+
+test "a start starts its backend under the lock an exit close joins it by" {
+    if (!isSupported()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    const id = try alloc.dupe(u8, "terminal-backend-start");
+    var session = try Session.init(
+        alloc,
+        .{ .context = null, .update_fn = ignoreWorkUpdate },
+        &fixture.profile,
+        "test-host",
+        id,
+        .{
+            .cwd = "/workspace",
+            .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+        },
+        testPersistence("/workspace"),
+    );
+    defer session.deinitUnlaunched();
+
+    BackendJoiner.stop.store(false, .monotonic);
+    BackendJoiner.joins.store(0, .monotonic);
+    const joiner = try std.Thread.spawn(.{}, BackendJoiner.run, .{&session});
+    BackendJoiner.waitForJoins(1);
+    // With no terminal and no control file, both backend threads end at once.
+    try session.startBackend();
+    session.backend_done.waitUncancelable(io_mod.getIo());
+    BackendJoiner.waitForJoins(BackendJoiner.joins.load(.monotonic) + 100);
+    BackendJoiner.stop.store(true, .monotonic);
+    joiner.join();
+    // The control thread was joined, by the exit close or here, and only once.
+    session.finalizeBackend();
+    try std.testing.expect(session.control_thread == null);
+    try std.testing.expect(!session.backend_started);
+    // The control thread joins the output thread only after it read the
+    // control file, which this session does not have.
+    session.output_thread.?.join();
+    session.output_thread = null;
+}
+
+/// An exit close that closes the liveness pipe over and over, as
+/// `killForExit` does through `markLost`, until the test stops it.
+const LivenessCloser = struct {
+    var stop: std.atomic.Value(bool) = .init(false);
+    var closes: std.atomic.Value(usize) = .init(0);
+
+    fn run(session: *Session) void {
+        while (!stop.load(.monotonic)) {
+            session.closeLiveness();
+            _ = closes.fetchAdd(1, .monotonic);
+        }
+    }
+
+    fn waitForCloses(count: usize) void {
+        while (closes.load(.monotonic) < count) {
+            // A yield that fails only makes the next look come sooner.
+            std.Thread.yield() catch {};
+        }
+    }
+};
+
+test "a start releases its launcher before an exit close can close the liveness pipe" {
+    if (!isSupported()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try TestDurableFixture.init(alloc);
+    defer fixture.deinit();
+    const id = try alloc.dupe(u8, "terminal-liveness-release");
+    var session = try Session.init(
+        alloc,
+        .{ .context = null, .update_fn = ignoreWorkUpdate },
+        &fixture.profile,
+        "test-host",
+        id,
+        .{
+            .cwd = "/workspace",
+            .shell = .{ .executable = .{ .path = "/bin/zsh" } },
+        },
+        testPersistence("/workspace"),
+    );
+    defer session.deinitUnlaunched();
+
+    const ends = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const launcher_input: std.Io.File = .{ .handle = ends[0], .flags = .{ .nonblocking = false } };
+    defer launcher_input.close(io_mod.getIo());
+    const input: std.Io.File = .{ .handle = ends[1], .flags = .{ .nonblocking = false } };
+
+    LivenessCloser.stop.store(false, .monotonic);
+    LivenessCloser.closes.store(0, .monotonic);
+    const closer = try std.Thread.spawn(.{}, LivenessCloser.run, .{&session});
+    LivenessCloser.waitForCloses(1);
+    try session.releaseLauncher(input);
+    LivenessCloser.waitForCloses(LivenessCloser.closes.load(.monotonic) + 100);
+    LivenessCloser.stop.store(true, .monotonic);
+    closer.join();
+    try std.testing.expect(session.liveness_file == null);
+
+    // The launcher got its release byte, and then the end of its input.
+    var received: [2]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.read(ends[0], &received));
+    try std.testing.expectEqual(@as(u8, 1), received[0]);
+    try std.testing.expectEqual(@as(usize, 0), try std.posix.read(ends[0], &received));
 }
 
 /// The control thread's collect of the launcher, which the exit close's hook
@@ -6945,7 +7161,7 @@ test "the exit close's sweep of a launcher's session and the launcher's collect 
     // The control thread saw the launcher end. The identity lookup misses it,
     // as macOS's does while a launcher exits, so the close relies on the
     // kernel keeping it.
-    session.publishLauncher(entry, null);
+    session.launcher = entry;
     session.launcher_ended = true;
     session.launcher_target = .{
         .pid = pid,
