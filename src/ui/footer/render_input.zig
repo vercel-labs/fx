@@ -7,6 +7,7 @@ const activity_status = @import("../../core/output/activity_status.zig");
 const wait = @import("../../core/wait/wait.zig");
 const model_cache_runtime = @import("../../core/app/model_cache_runtime.zig");
 const mcp_host_menu_presentation = @import("mcp_host_menu_presentation.zig");
+const monitor_menu_presentation = @import("monitor_menu_presentation.zig");
 const picker_state = @import("../../core/input/picker_state.zig");
 const session_adapter = @import("../../core/session/session_adapter.zig");
 const session_catalog = @import("../../core/session/session_catalog.zig");
@@ -481,6 +482,13 @@ pub fn modelMenuProjection(cache: *const model_cache_runtime.Runtime, query: []c
 
 pub const max_static_status_activity_rows: u16 = 3;
 
+/// The work that runs for the person while the screen shows other things:
+/// hidden subagents that work and the monitors of the agent on screen.
+pub const BackgroundWork = struct {
+    working_subagents: usize = 0,
+    monitors: usize = 0,
+};
+
 pub const RenderContext = struct {
     slash_registry: command_specs.SlashRegistry = .{},
     stream: StreamState,
@@ -534,9 +542,12 @@ pub const RenderContext = struct {
     file_completions_loading: bool = false,
     file_completions_failed: bool = false,
     inline_completion_suffix: []const u8 = "",
-    /// A request waits for the sign-in fx opened for it, so the auth picker
-    /// shows while the turn is active.
+    /// A request waits for the sign-in fx opened for it, or for the person's
+    /// answer, so the auth picker shows while the turn is active.
     auth_picker_during_turn: bool = false,
+    /// A request waits for the person's answer, which a provider switch
+    /// ends, so the provider picker shows while the turn is active.
+    provider_picker_during_turn: bool = false,
     auth_picker: auth_runtime.PickerView = .{
         .active = false,
         .available_sources = .empty,
@@ -546,6 +557,7 @@ pub const RenderContext = struct {
     },
     skills_menu: SkillsMenuProjection = .{},
     mcp_host_menu: mcp_host_menu_presentation.Projection = .{},
+    monitor_menu: monitor_menu_presentation.Projection = .{},
     help_menu: HelpMenuProjection = .{},
     settings_menu: SettingsMenuProjection = .{},
     model_menu: ModelMenuProjection = .{},
@@ -570,11 +582,16 @@ pub const RenderContext = struct {
     hook_status: []const u8 = "",
     /// "Preparing trace…" while a `/trace` job runs, shown with the other statuses.
     trace_status: []const u8 = "",
+    /// A short note that goes away by itself, such as "Copied to clipboard." (`status_note.zig`), shown with the
+    /// other statuses.
+    status_note: []const u8 = "",
+    /// Whether the note says something failed, so it shows in the warning style.
+    status_note_warns: bool = false,
     /// A setting change that waits for its hooks, such as "Checking hooks for the permission mode… Esc twice stops it".
     gate_status: []const u8 = "",
-    /// Hidden subagents working, such as "1 subagent working", shown on the
-    /// right after the status above it; it gives way first when the row is short.
-    working_note: []const u8 = "",
+    /// What runs out of sight, such as "1 subagent working · 2 monitors",
+    /// shown on the right after the status above it (`input_presentation.composeHintRow`).
+    background: BackgroundWork = .{},
     /// The activity row while the agent on screen is idle and its own
     /// subagents still work, such as "• waiting on 3 subagents · ↓ to view".
     subagent_wait: []const u8 = "",
@@ -1071,10 +1088,23 @@ pub fn frameOwnedActivityProjection(
 /// row, so the action at the end of a "needs you" line is never clipped.
 fn fitStatusLabel(thinking: ActivityProjection.TurnThinking, cols: u16) ActivityProjection {
     const short = thinking.short_label orelse return .{ .turn_thinking = thinking };
-    if (cols == 0 or display_width.visibleWidthIgnoringAnsi(thinking.label) <= cols) {
+    // The prefix reads the label only up to its first character past
+    // `cols`, so a long label costs a frame no more than a short one.
+    if (cols == 0 or display_width.prefixByWidthIgnoringAnsi(thinking.label, cols).len == thinking.label.len) {
         return .{ .turn_thinking = thinking };
     }
     return .{ .turn_thinking = .{ .label = short, .tone = thinking.tone } };
+}
+
+// From #5695's deep review (FXC-3984): no test pinned the status at no
+// columns, where the row draws none of either form, so it keeps the full one.
+test "a status keeps its full label at no columns" {
+    const thinking: ActivityProjection.TurnThinking = .{
+        .label = "\u{26a0} Blocked by the content filter \u{b7} press Esc and rephrase",
+        .short_label = "\u{26a0} Blocked \u{b7} Esc",
+        .tone = .danger,
+    };
+    try std.testing.expectEqualStrings(thinking.label, fitStatusLabel(thinking, 0).turn_thinking.label);
 }
 
 test "a status shows its short form only when the row is narrower than its text" {
@@ -1093,6 +1123,25 @@ test "a status shows its short form only when the row is narrower than its text"
     var no_short = thinking;
     no_short.short_label = null;
     try std.testing.expectEqualStrings(thinking.label, fitStatusLabel(no_short, 20).turn_thinking.label);
+}
+
+// From #5559's deep review (FXC-3984): the check measured the whole label on
+// every frame, so a long status took longer to fit than a short one.
+test "a status reads its label only up to the columns of its row" {
+    const alloc = std.testing.allocator;
+    var reads: [2]usize = undefined;
+    for ([_]usize{ 60, 600 }, 0..) |words, index| {
+        var label: std.ArrayList(u8) = .empty;
+        defer label.deinit(alloc);
+        try label.appendSlice(alloc, "\u{26a0} ");
+        for (0..words) |_| try label.appendSlice(alloc, "word ");
+        const thinking: ActivityProjection.TurnThinking = .{ .label = label.items, .short_label = "\u{26a0} short", .tone = .danger };
+        const before = display_width.unitReadsForTest();
+        try std.testing.expectEqualStrings("\u{26a0} short", fitStatusLabel(thinking, 40).turn_thinking.label);
+        reads[index] = display_width.unitReadsForTest() - before;
+    }
+    errdefer std.debug.print("{d} reads for 60 words, {d} for 600\n", .{ reads[0], reads[1] });
+    try std.testing.expectEqual(reads[0], reads[1]);
 }
 
 /// How the activity row's bullet shows in this frame: on the clock of what
@@ -1743,6 +1792,7 @@ test "current frame-owned activity leaves the focused tool in the transcript" {
 }
 
 test "minimal connected tool label clips with an ellipsis" {
+    const shared_theme = @import("../../core/shared/theme.zig");
     const alloc = std.testing.allocator;
     const projection: ActivityProjection = .{ .tool_slot = .{
         .entry_id = 123,
@@ -1756,7 +1806,7 @@ test "minimal connected tool label clips with an ellipsis" {
     defer label.deinit(alloc);
     try appendActivityToolLabel(alloc, &label, projection, 24);
 
-    try std.testing.expect(std.mem.startsWith(u8, label.items, "\x1b[38;5;245m└ Running"));
+    try std.testing.expect(std.mem.startsWith(u8, label.items, shared_theme.fx_dark.statusline_style ++ "└ Running"));
     try std.testing.expect(std.mem.find(u8, label.items, "\x1b[1m") == null);
     try std.testing.expect(std.mem.find(u8, label.items, "…") != null);
     try std.testing.expect(std.mem.findScalar(u8, label.items, '\n') == null);

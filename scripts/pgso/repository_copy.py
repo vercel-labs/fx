@@ -31,6 +31,7 @@ import tempfile
 from collections.abc import Iterator, Mapping, Sequence
 
 from scripts import child_process
+from scripts.clean_git import clean_git_environment, git_command
 from scripts.pgso.model import PgsoError, checked_is_dir, checked_is_file, copy_file, path_error, remove_file, resolved
 from scripts.pgso.runner import display_text, emit_progress
 from scripts.zig_imports import display
@@ -57,7 +58,7 @@ def _reason(stderr: bytes) -> str:
 
 def _head(repo_root: pathlib.Path) -> str:
     try:
-        result = child_process.run(("git", "rev-parse", "--verify", "HEAD^{commit}"), timeout_s=GIT_TIMEOUT_S, cwd=repo_root)
+        result = child_process.run(git_command(repo_root, "rev-parse", "--verify", "HEAD^{commit}"), timeout_s=GIT_TIMEOUT_S, cwd=repo_root, env=clean_git_environment())
     except (OSError, subprocess.TimeoutExpired) as error:
         raise PgsoError(f"could not read the repository's HEAD: {error}") from error
     if result.returncode != 0:
@@ -71,8 +72,8 @@ def require_committed(repo_root: pathlib.Path) -> None:
     `--no-optional-locks` keeps git from writing its index."""
     try:
         result = child_process.run(
-            ("git", "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=no"),
-            timeout_s=GIT_TIMEOUT_S, cwd=repo_root,
+            git_command(repo_root, "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=no"),
+            timeout_s=GIT_TIMEOUT_S, cwd=repo_root, env=clean_git_environment(),
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise PgsoError(f"could not read the repository's status: {error}") from error
@@ -106,7 +107,7 @@ def _extract(repo_root: pathlib.Path, commit: str, folder: pathlib.Path) -> None
     with contextlib.ExitStack() as owned:
         try:
             archive = owned.enter_context(
-                child_process.started(("git", "archive", "--format=tar", commit), cwd=repo_root, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                child_process.started(git_command(repo_root, "archive", "--format=tar", commit), cwd=repo_root, env=clean_git_environment(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             )
         except OSError as error:
             raise PgsoError(f"could not start git archive: {error}") from error

@@ -123,6 +123,20 @@
 #   stuck-gate           a commit leaves the gate's count as it was          GateNeverStuck
 #   drop-unacknowledged  a finish the loop drops unsaved (a cancel, a            GateNeverStuck
 #                        session switch) leaves the count as it was
+#   compact-first        a compaction is saved before an earlier finish's commit  CommitBeforeCompaction
+#
+# main-mail-cooperative.cfg is the browser terminal, whose turn saves its
+# compaction on its own stack: it holds the save until no finish waits, and
+# must pass. publish-at-once, the browser terminal before that hold, saves at
+# once and must break CommitBeforeCompaction. main-mail-cooperative-pacer.cfg
+# adds paced text that holds a finish's commit while the save waits, with the
+# host's steps fair: the pulse reveals it, so the liveness rule PacerAdvances
+# must hold. pulse-no-tick, a pulse that reveals no paced text, must break it.
+# The browser terminal also runs the commit gate, and saves each piece of a
+# running turn on its stack behind every waiting finish, as its compaction:
+#
+#   cooperative-no-gate  the next turn starts without the gate             CommitBeforeNextTurn
+#   piece-at-once        a turn's piece is saved with a finish waiting     PieceAfterCommit
 #
 # tests/tla/drivers/subagent/main-mail.test.ts checks runs of the built fx
 # against it (MainMailTrace.tla) where turns commit as they finish, as in
@@ -165,7 +179,7 @@
 # the run (waitForCompletion in app_agents_runtime.zig), the person's Esc, the
 # worker's take and end (cancelRunningTurn and stopTurn in
 # src/core/agent/worker_runtime.zig), the loop's commit, the session's cancel
-# marker and log turn (Session.watchCancelSynced), the screen's "Cancelled"
+# marker and log turn (Session.turnBegins and TurnMarks), the screen's "Cancelled"
 # (finishCancelNotice in app_worker_runtime.zig), and a crash.
 # turn-stop.cfg is the design and must pass, and turn-stop-simulate.cfg walks
 # it at random. Each turn-stop-current-*.cfg is fx before a fix of #5089's
@@ -187,10 +201,6 @@
 #   mutation-unlabeled-mark  fx in #4922: one synced flag, so a later turn's
 #                            mark settles an earlier turn whose end failed
 #                            to save                                         ShownCancelKept
-#   mutation-supersede-earlier-host  the first fix of current-stale-label: a
-#                            later host turn supersedes the open log turn
-#                            even when its writes match, so a crashed
-#                            turn's continuation is dropped                  MatchingTurnContinues
 #
 # No trace driver runs fx along it: the tests that name it in
 # managed_owner.zig, tool_host.zig, worker_runtime.zig and
@@ -314,6 +324,13 @@ MainMail main-mail-commit -
 MainMail main-mail-mutation-no-gate CommitBeforeNextTurn
 MainMail main-mail-mutation-stuck-gate GateNeverStuck
 MainMail main-mail-mutation-drop-unacknowledged GateNeverStuck
+MainMail main-mail-mutation-compact-first CommitBeforeCompaction
+MainMail main-mail-cooperative -
+MainMail main-mail-mutation-publish-at-once CommitBeforeCompaction
+MainMail main-mail-cooperative-pacer -
+MainMail main-mail-mutation-pulse-no-tick temporal
+MainMail main-mail-mutation-cooperative-no-gate CommitBeforeNextTurn
+MainMail main-mail-mutation-piece-at-once PieceAfterCommit
 MainMail main-mail-handoff -
 MainMail main-mail-mutation-nudge-blind NoNudgeWithMail
 MainMail main-mail-mutation-unbounded-wait WaitBounded
@@ -335,7 +352,6 @@ TurnStop turn-stop-current-stale-label SyncedMarkNamesItsTurn
 TurnStop turn-stop-mutation-counted StopOnlyItsTurn
 TurnStop turn-stop-mutation-counted-skips StopReachesItsTurn
 TurnStop turn-stop-mutation-unlabeled-mark ShownCancelKept
-TurnStop turn-stop-mutation-supersede-earlier-host MatchingTurnContinues
 WaitNudge wait-nudge -
 WaitNudge wait-nudge-today deadlock
 WaitNudge wait-nudge-mutation-check-first deadlock

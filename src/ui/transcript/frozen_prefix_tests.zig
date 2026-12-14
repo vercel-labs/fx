@@ -412,6 +412,42 @@ test "a new tool row rebuilds only the running step" {
     try std.testing.expect(builds.entriesRead() <= builds.count() * runningStepLength(&runtime));
 }
 
+test "a streamed tool group across assistant text still projects as one group" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    for ([_][]const u8{ "before.txt", "after.txt" }, 0..) |path, i| {
+        if (i == 1) {
+            _ = try runtime.appendSemanticNotice(alloc, .{ .topic = "model call", .tone = .neutral, .body = "model", .visibility = .full_only });
+            _ = try runtime.streamAssistantChunk(alloc, &metrics, "Checking the next file.\n");
+            try prepare(alloc, &runtime);
+        }
+        const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = path };
+        const args = try alloc.print("{{\"path\":\"{s}\"}}", .{path});
+        defer alloc.free(args);
+        _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = id,
+            .presentation_group_id = group,
+            .reconciles_provisional_call_id = null,
+            .tool_name = "read_file",
+            .activity_kind = .read,
+            .arguments_json = args,
+        } });
+        const label = try alloc.print("Read {s}", .{path});
+        defer alloc.free(label);
+        _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+            .id = id,
+            .outcome = .{ .kind = .completed, .summary = label },
+        } });
+    }
+    const text = try preparedText(alloc, &runtime);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "Read before.txt, after.txt") != null);
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
 test "a write that changes nothing does not move the floor" {
     const alloc = std.testing.allocator;
     var runtime = testRuntime();
@@ -660,6 +696,34 @@ fn commandRun(alloc: Allocator, runtime: *TranscriptRuntime, metrics: *types.Met
         .id = id,
         .outcome = .{ .kind = .completed, .summary = "Ran make" },
     } });
+}
+
+test "output into the running command renders its own block, not the finished ones in its tool run" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    const prompt = try alloc.dupe(u8, "Run the jobs");
+    defer alloc.free(prompt);
+    _ = try runtime.writeUserPromptCard(alloc, &metrics, .{ .text = prompt }, false, &.{});
+    var name: [16]u8 = undefined;
+    for (0..20) |index| try commandRun(alloc, &runtime, &metrics, try std.mem.print(&name, "call-{d}", .{index}), "one\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+    const running = types.ToolLifecycleId{ .turn_id = 1, .call_id = "running" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = running,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+    } });
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, running, .stdout, "one\ntwo\nthree\nfour\nfive\nsix\nseven\n", true);
+    try prepare(alloc, &runtime);
+
+    const rendered = source_preparation.override_blocks_rendered_for_test;
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, running, .stdout, "eight\n", true);
+    try prepare(alloc, &runtime);
+    try std.testing.expectEqual(@as(usize, 1), source_preparation.override_blocks_rendered_for_test - rendered);
+    _ = try expectSameAsFull(alloc, &runtime);
 }
 
 fn editStarted(alloc: Allocator, runtime: *TranscriptRuntime, call_id: []const u8) !void {

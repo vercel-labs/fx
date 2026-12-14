@@ -157,6 +157,8 @@ function createRuntime(options) {
   const streams = new Map();
   const httpRequests = new Set();
   const steering = [];
+  // A journal takes an input id once per turn (journal.zig input_accepted).
+  const steeringIds = new Set();
   let steeringBytes = 0;
   let steeringOpen = false;
   // A steer that cannot join the running turn waits to run next.
@@ -190,6 +192,7 @@ function createRuntime(options) {
   const markExited = (code) => {
     if (exitCode !== null) return;
     exitCode = code;
+    closeSteering();
     // A host's console.warn may throw here; that must not keep `exited` from settling with `code`.
     try { warnStderr(stderrDecoder.decode()); } catch {}
     exitedResolve(code);
@@ -474,18 +477,19 @@ function createRuntime(options) {
 
   function clearSteering() {
     steering.length = 0;
+    steeringIds.clear();
     steeringBytes = 0;
     steeringHandoff = false;
-    if (yieldRequested && options.traceWasi) console.error("fx host cleared a yield request as a prompt opened or closed");
+    if (yieldRequested && options.traceWasi) console.error("fx host cleared a yield request as a prompt opened");
     yieldRequested = false;
   }
 
-  // The running turn takes no more steering: a later steer is refused, and the
-  // core's next pulse reads steering as closed and cancels the turn
+  // The running turn takes no more steering: a later steer is refused, a queued
+  // one waits for the engine to hand it back, and the core's next pulse reads
+  // steering as closed and cancels the turn
   // (`sdk/tests/test-wasm-abort-effects.mjs`, `sdk/tests/test-core-steering-close.mjs`).
   function closeSteering() {
     steeringOpen = false;
-    clearSteering();
   }
 
   function queueSteering(text, id = "") {
@@ -497,6 +501,10 @@ function createRuntime(options) {
     }
     if (steering.length >= maxSteeringMessages || value.length > maxSteeringQueueBytes - steeringBytes) {
       throw new Error("steering queue is full");
+    }
+    if (id) {
+      if (steeringIds.has(id)) throw new Error("Invalid or repeated input id");
+      steeringIds.add(id);
     }
     steering.push({ id, value });
     steeringBytes += value.length;
@@ -513,6 +521,7 @@ function createRuntime(options) {
 
   // Each message is its input id, a newline, then the text.
   function steeringTake(outputPtr, outputCap) {
+    if (!steeringOpen) return 0;
     const entry = steering[0];
     if (!entry) return 0;
     const output = checkedBytes(outputPtr, outputCap);
@@ -1045,7 +1054,11 @@ function createRuntime(options) {
     discardAttachments() { inboundAttachments.clear(); },
     wake() { stdin.wake(); },
     closeStdin() { closeSteering(); stdin.close(); },
-    openSteering() { clearSteering(); steeringOpen = true; },
+    openSteering() {
+      if (aborted || stdin.closed || exitCode !== null) return;
+      clearSteering();
+      steeringOpen = true;
+    },
     steer: queueSteering,
     withdrawSteering,
     // Ends the running turn at its next safe point; false when none runs.
@@ -1064,11 +1077,13 @@ function createRuntime(options) {
     abortHostEffects,
     abort(error) {
       aborted = true;
-      closeSteering();
-      outputError = error;
+      if (outputError === undefined) outputError = error;
       coreOutput?.close();
-      abortHostEffects();
+      // An abort listener in a host effect then finds no turn to steer, hand
+      // off, or yield (`sdk/tests/test-wasm-abort-effects.mjs`).
+      closeSteering();
       stdin.close();
+      abortHostEffects();
       markExited(130);
     },
     markExited,

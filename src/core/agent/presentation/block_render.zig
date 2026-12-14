@@ -9,6 +9,7 @@ const payload = @import("payload.zig");
 const inline_render = @import("inline_render.zig");
 const theme_retint = @import("../../shared/theme_retint.zig");
 const terminal_engine = @import("../../terminal/engine.zig");
+const link_rows = @import("../../shared/link_rows.zig");
 
 pub fn writeHeading(
     alloc: Allocator,
@@ -186,15 +187,6 @@ pub fn writeTaskListMarker(alloc: Allocator, out: *std.ArrayList(u8), task: bp.P
     try out.appendSlice(alloc, ansi.dim_close);
 }
 
-// Width excludes ANSI escape bytes so table dividers stay aligned.
-const RenderedCell = struct {
-    bytes: std.ArrayList(u8),
-    width: usize,
-};
-
-const RenderedRow = std.ArrayList(RenderedCell);
-const RenderedTable = std.ArrayList(RenderedRow);
-
 /// The rows of a held table that are still open: rows from `first` on render with `mode`.
 pub const OpenRows = struct {
     first: ?usize = null,
@@ -210,82 +202,15 @@ pub fn renderTable(
     link_id: *u32,
     open: OpenRows,
 ) !void {
-    var table: RenderedTable = .empty;
-    defer deinitRenderedTable(alloc, &table);
-
-    try parseAndRenderRows(alloc, buf, &table, footnotes, link_id, open);
-
-    const col_count = maxRowLen(table.items);
-    if (table.items.len == 0 or col_count == 0) return;
-
-    const widths = try alloc.alloc(usize, col_count);
-    defer alloc.free(widths);
-    computeColumnWidths(table.items, widths);
-
-    const alignments = try alloc.alloc(payload.TableColumnAlign, col_count);
-    defer alloc.free(alignments);
-    parseColumnAlignments(alloc, buf, alignments);
-
-    for (table.items, 0..) |row, row_idx| {
-        const is_header = row_idx == 0;
-        try writeTableRow(alloc, row.items, widths, alignments, is_header, out);
-        if (is_header) try writeTableSeparator(alloc, widths, out);
-    }
-}
-
-fn parseAndRenderRows(
-    alloc: Allocator,
-    buf: []const u8,
-    table: *RenderedTable,
-    footnotes: ?*const payload.FootnoteSink,
-    link_id: *u32,
-    open: OpenRows,
-) !void {
-    var line_idx: usize = 0;
-    var start: usize = 0;
-    while (start < buf.len) {
-        const end = std.mem.findScalarPos(u8, buf, start, '\n') orelse buf.len;
-        defer {
-            line_idx += 1;
-            start = end + 1;
-        }
-        if (line_idx == 1) continue;
-
-        var raw: std.ArrayList([]const u8) = .empty;
-        defer raw.deinit(alloc);
-        try splitCells(buf[start..end], alloc, &raw);
-
-        const row_mode = rowMode(open, line_idx);
-        var row = try renderRowCells(alloc, raw.items, footnotes, link_id, row_mode);
-        errdefer deinitRenderedRow(alloc, &row);
-        try table.append(alloc, row);
-    }
+    var table = try parseTablePayloadWithFootnotes(alloc, buf, footnotes, link_id, open);
+    defer table.deinit(alloc);
+    try renderTablePayload(alloc, table, out);
 }
 
 fn rowMode(open: OpenRows, line_idx: usize) inline_render.Mode {
     if (comptime !inline_render.builds_previews) return .committed;
     const first = open.first orelse return .committed;
     return if (line_idx >= first) open.mode else .committed;
-}
-
-fn renderRowCells(
-    alloc: Allocator,
-    raw_cells: []const []const u8,
-    footnotes: ?*const payload.FootnoteSink,
-    link_id: *u32,
-    mode: inline_render.Mode,
-) !RenderedRow {
-    var row: RenderedRow = .empty;
-    errdefer deinitRenderedRow(alloc, &row);
-
-    for (raw_cells) |raw_cell| {
-        var bytes: std.ArrayList(u8) = .empty;
-        errdefer bytes.deinit(alloc);
-        try inline_render.writeInline(alloc, raw_cell, &bytes, false, footnotes, link_id, mode);
-        const width = display_width.visibleWidthIgnoringAnsi(bytes.items);
-        try row.append(alloc, .{ .bytes = bytes, .width = width });
-    }
-    return row;
 }
 
 fn splitCells(line: []const u8, alloc: Allocator, cells: *std.ArrayList([]const u8)) !void {
@@ -309,59 +234,27 @@ fn splitCells(line: []const u8, alloc: Allocator, cells: *std.ArrayList([]const 
     }
 }
 
-fn computeColumnWidths(rows: []const RenderedRow, widths: []usize) void {
-    @memset(widths, 0);
-    for (rows) |row| {
-        for (row.items, 0..) |cell, col| {
-            if (cell.width > widths[col]) widths[col] = cell.width;
-        }
+/// Writes one cell's text as the link-row rule draws it (`link_rows`): no
+/// lone link close and no link opener after its last character, and a link
+/// it opens closed before the padding and the column rule, so neither takes
+/// the link. A cell that a caller built itself can hold any of these.
+fn writeTableCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8, is_header: bool) !void {
+    if (std.mem.find(u8, cell, link_rows.osc8_prefix) == null) {
+        return if (is_header) writeTableHeaderCell(alloc, out, cell) else out.appendSlice(alloc, cell);
     }
-}
-
-fn maxRowLen(rows: []const RenderedRow) usize {
-    var max: usize = 0;
-    for (rows) |row| {
-        if (row.items.len > max) max = row.items.len;
+    var held: ?[]const u8 = null;
+    if (!is_header) {
+        // A body cell is written in place; only the header needs the cell's
+        // text whole, to wrap it in bold.
+        try link_rows.appendRowText(alloc, out, cell, &held);
+        if (held != null) try out.appendSlice(alloc, link_rows.link_close);
+        return;
     }
-    return max;
-}
-
-// ANSI escape bytes do not contribute to table column width.
-fn writeTableRow(
-    alloc: Allocator,
-    cells: []const RenderedCell,
-    widths: []const usize,
-    alignments: []const payload.TableColumnAlign,
-    is_header: bool,
-    out: *std.ArrayList(u8),
-) !void {
-    for (widths, 0..) |col_width, col| {
-        if (col > 0) try ansi.writeMarked(alloc, out, shared_theme.current().rule_open, ansi.table_column_sep, .plain);
-
-        const col_align: payload.TableColumnAlign = if (is_header) .left else alignments[col];
-
-        if (col < cells.len) {
-            const cell = cells[col];
-            const pad = col_width -| cell.width;
-            const left_pad: usize = switch (col_align) {
-                .left => 0,
-                .right => pad,
-                .center => pad / 2,
-            };
-            const right_pad: usize = pad - left_pad;
-
-            try out.appendNTimes(alloc, ' ', left_pad);
-            if (is_header) {
-                try writeTableHeaderCell(alloc, out, cell.bytes.items);
-            } else {
-                try out.appendSlice(alloc, cell.bytes.items);
-            }
-            try out.appendNTimes(alloc, ' ', right_pad);
-        } else {
-            try out.appendNTimes(alloc, ' ', col_width);
-        }
-    }
-    try out.append(alloc, '\n');
+    var shown: std.ArrayList(u8) = .empty;
+    defer shown.deinit(alloc);
+    try link_rows.appendRowText(alloc, &shown, cell, &held);
+    if (held != null) try shown.appendSlice(alloc, link_rows.link_close);
+    try writeTableHeaderCell(alloc, out, shown.items);
 }
 
 pub fn writeTableHeaderCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8) !void {
@@ -425,11 +318,15 @@ fn computeTablePayloadWidths(rows: []const payload.TableRow, widths: []usize) vo
     @memset(widths, 0);
     for (rows) |row| {
         for (row.cells, 0..) |cell, col| {
-            widths[col] = @max(widths[col], display_width.visibleWidthIgnoringAnsi(cell));
+            var lines = std.mem.splitScalar(u8, cell, payload.table_cell_line_break);
+            while (lines.next()) |line| widths[col] = @max(widths[col], display_width.visibleWidthIgnoringAnsi(line));
         }
     }
 }
 
+/// Writes a row as many lines as its tallest cell has. Each line of a cell
+/// stands on its own: the inline renderer closes a style before a line break
+/// and opens it again after (`writeTableCellInline`).
 fn writeTablePayloadRow(
     alloc: Allocator,
     cells: []const []u8,
@@ -438,30 +335,34 @@ fn writeTablePayloadRow(
     is_header: bool,
     out: *std.ArrayList(u8),
 ) !void {
-    for (widths, 0..) |col_width, col| {
-        if (col > 0) try ansi.writeMarked(alloc, out, shared_theme.current().rule_open, ansi.table_column_sep, .plain);
-
-        const col_align: payload.TableColumnAlign = if (is_header) .left else alignments[col];
-        if (col < cells.len) {
-            const cell = cells[col];
-            const pad = col_width -| display_width.visibleWidthIgnoringAnsi(cell);
+    const lines = try alloc.alloc(std.mem.SplitIterator(u8, .scalar), widths.len);
+    defer alloc.free(lines);
+    var height: usize = 1;
+    for (lines, 0..) |*cell_lines, col| {
+        const cell = if (col < cells.len) cells[col] else "";
+        cell_lines.* = std.mem.splitScalar(u8, cell, payload.table_cell_line_break);
+        height = @max(height, std.mem.count(u8, cell, &.{payload.table_cell_line_break}) + 1);
+    }
+    for (0..height) |_| {
+        for (widths, lines, 0..) |col_width, *cell_lines, col| {
+            if (col > 0) try ansi.writeMarked(alloc, out, shared_theme.current().rule_open, ansi.table_column_sep, .plain);
+            const line = cell_lines.next() orelse {
+                try out.appendNTimes(alloc, ' ', col_width);
+                continue;
+            };
+            const col_align: payload.TableColumnAlign = if (is_header) .left else alignments[col];
+            const pad = col_width -| display_width.visibleWidthIgnoringAnsi(line);
             const left_pad: usize = switch (col_align) {
                 .left => 0,
                 .right => pad,
                 .center => pad / 2,
             };
             try out.appendNTimes(alloc, ' ', left_pad);
-            if (is_header) {
-                try writeTableHeaderCell(alloc, out, cell);
-            } else {
-                try out.appendSlice(alloc, cell);
-            }
+            try writeTableCell(alloc, out, line, is_header);
             try out.appendNTimes(alloc, ' ', pad - left_pad);
-        } else {
-            try out.appendNTimes(alloc, ' ', col_width);
         }
+        try out.append(alloc, '\n');
     }
-    try out.append(alloc, '\n');
 }
 
 fn maxTablePayloadRowLen(rows: []const payload.TableRow) usize {
@@ -510,7 +411,7 @@ pub fn parseTablePayloadWithFootnotes(
         for (raw.items) |raw_cell| {
             var rendered: std.ArrayList(u8) = .empty;
             errdefer rendered.deinit(alloc);
-            try inline_render.writeInline(alloc, raw_cell, &rendered, false, footnotes, link_id, rowMode(open, line_idx));
+            try inline_render.writeTableCellInline(alloc, raw_cell, &rendered, footnotes, link_id, rowMode(open, line_idx));
             rendered_cells.appendAssumeCapacity(try rendered.toOwnedSlice(alloc));
         }
 
@@ -534,16 +435,6 @@ pub fn parseTablePayloadWithFootnotes(
         .alignments = alignments,
         .column_count = column_count,
     };
-}
-
-fn deinitRenderedTable(alloc: Allocator, table: *RenderedTable) void {
-    for (table.items) |*row| deinitRenderedRow(alloc, row);
-    table.deinit(alloc);
-}
-
-fn deinitRenderedRow(alloc: Allocator, row: *RenderedRow) void {
-    for (row.items) |*cell| cell.bytes.deinit(alloc);
-    row.deinit(alloc);
 }
 
 pub fn writeFootnoteDefinitionMarker(alloc: Allocator, out: *std.ArrayList(u8), number: usize) !void {
@@ -669,9 +560,28 @@ test "a live switch retints a heading or a link drawn with inline styles as a re
     var boldlink_plainhead = boldlink;
     boldlink_plainhead.name = "boldlink-plainhead";
     boldlink_plainhead.heading_open = plainhead.heading_open;
+    var italiclink = geist;
+    italiclink.name = "italiclink";
+    italiclink.link_style = try std.mem.concat(alloc, u8, &.{ "\x1b[3;", geist.link_style[2..] });
+    var bglink = geist;
+    bglink.name = "bglink";
+    bglink.link_style = try std.mem.concat(alloc, u8, &.{ "\x1b[48;5;236;", geist.link_style[2..] });
+    var boldlink_italichead = boldlink;
+    boldlink_italichead.name = "boldlink-italichead";
+    boldlink_italichead.heading_open = italichead.heading_open;
+    // From #6288's deep review: emphasis inside a link label must not change
+    // the label's escapes with the theme's link style, or a switch leaks styles.
+    const styled_labels = "before [**PR** #536](https://example.com) after_bold [*it* rest](https://example.com) after_it";
 
     const Case = struct { name: []const u8, from: shared_theme.Theme, to: shared_theme.Theme, level: usize, text: []const u8 };
     for ([_]Case{
+        .{ .name = "boldlink->italiclink", .from = boldlink, .to = italiclink, .level = 0, .text = styled_labels },
+        .{ .name = "italiclink->boldlink", .from = italiclink, .to = boldlink, .level = 0, .text = styled_labels },
+        .{ .name = "boldlink->bglink", .from = boldlink, .to = bglink, .level = 0, .text = styled_labels },
+        .{ .name = "boldlink->geist", .from = boldlink, .to = geist, .level = 0, .text = styled_labels },
+        .{ .name = "geist->boldlink", .from = geist, .to = boldlink, .level = 0, .text = styled_labels },
+        .{ .name = "boldlink-italichead->plainhead", .from = boldlink_italichead, .to = plainhead, .level = 2, .text = "Head *em* " ++ styled_labels },
+        .{ .name = "outer-emphasis", .from = boldlink, .to = italiclink, .level = 0, .text = "**a [**b** c](https://example.com) d** e *f [*g* h](https://example.com) i* j" },
         .{ .name = "T5a", .from = geist, .to = boldlink, .level = 0, .text = "before [docs](https://example.com) after_link" },
         .{ .name = "T5b", .from = boldlink_plainhead, .to = plainhead, .level = 2, .text = "Title [docs](https://example.com) heading_tail" },
         .{ .name = "T6a", .from = geist, .to = italichead, .level = 2, .text = "Head ~~strike~~ tail" },
@@ -685,6 +595,159 @@ test "a live switch retints a heading or a link drawn with inline styles as a re
         const direct = try renderLineThenDone(alloc, case.to, case.level, case.text);
         try expectSameCellsOnRows(alloc, direct, retinted, 2);
     }
+}
+
+test "a link with a code span or emphasis in its label closes each span it opens, so a live switch keeps none open after it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    defer shared_theme.activate(shared_theme.fx_dark);
+    const geist = try shared_theme.parse(alloc, shared_theme.namedTheme("geist").?.bytes(false), .{ .truecolor = false });
+    var boldlink = geist;
+    boldlink.name = "boldlink";
+    boldlink.link_style = try std.mem.concat(alloc, u8, &.{ "\x1b[1;", geist.link_style[2..] });
+    var italiclink = geist;
+    italiclink.name = "italiclink";
+    italiclink.link_style = try std.mem.concat(alloc, u8, &.{ "\x1b[3;", geist.link_style[2..] });
+    var bglink = geist;
+    bglink.name = "bglink";
+    bglink.link_style = try std.mem.concat(alloc, u8, &.{ "\x1b[48;5;236;", geist.link_style[2..] });
+    const styled_labels = "before [**PR** #536](https://example.com) after_bold [*it* rest](https://example.com) after_it";
+
+    const Case = struct { name: []const u8, from: shared_theme.Theme, to: shared_theme.Theme, text: []const u8 };
+    for ([_]Case{
+        .{ .name = "code", .from = geist, .to = boldlink, .text = "before [`code` docs](https://example.com) after" },
+        .{ .name = "boldlink->italiclink", .from = boldlink, .to = italiclink, .text = styled_labels },
+        .{ .name = "italiclink->boldlink", .from = italiclink, .to = boldlink, .text = styled_labels },
+        .{ .name = "boldlink->bglink", .from = boldlink, .to = bglink, .text = styled_labels },
+        .{ .name = "boldlink->geist", .from = boldlink, .to = geist, .text = styled_labels },
+        .{ .name = "outer-emphasis", .from = boldlink, .to = italiclink, .text = "**a [**b** c](https://example.com) d** e *f [*g* h](https://example.com) i* j" },
+        .{ .name = "nested-emphasis", .from = boldlink, .to = italiclink, .text = "[*a **b** c*](https://example.com) d [**e *f* g**](https://example.com) h" },
+    }) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.name});
+        shared_theme.activate(case.from);
+        var drawn: std.ArrayList(u8) = .empty;
+        var link_id: u32 = 1;
+        try inline_render.writeInline(alloc, case.text, &drawn, false, null, &link_id, .committed);
+        var buf: [theme_retint.max_tokens]theme_retint.Token = undefined;
+        var retint: theme_retint.Retint = .{};
+        var retinted: std.Io.Writer.Allocating = .init(alloc);
+        _ = try retint.feed(&retinted.writer, drawn.items, theme_retint.tokens(case.from, case.to, &buf));
+        try std.testing.expectEqual(@as(usize, 0), retint.spans.len);
+    }
+}
+
+test "emphasis inside a link label or a heading leaves the theme's bold, italic, and color on after it closes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    defer shared_theme.activate(shared_theme.fx_dark);
+    const geist = try shared_theme.parse(alloc, shared_theme.namedTheme("geist").?.bytes(false), .{ .truecolor = false });
+    var bolditalic = geist;
+    bolditalic.name = "bolditalic";
+    bolditalic.link_style = try std.mem.concat(alloc, u8, &.{ "\x1b[1;3;", geist.link_style[2..] });
+    bolditalic.heading_open = try std.mem.concat(alloc, u8, &.{ "\x1b[3;", geist.heading_open[2..] });
+
+    const Case = struct { level: usize, styled: []const u8, plain: []const u8 };
+    for ([_]Case{
+        .{ .level = 0, .styled = "[**PR** #536](https://example.com) after", .plain = "[PR #536](https://example.com) after" },
+        .{ .level = 0, .styled = "[*it* rest](https://example.com) after", .plain = "[it rest](https://example.com) after" },
+        .{ .level = 2, .styled = "Head *em* rest", .plain = "Head em rest" },
+    }) |case| {
+        errdefer std.debug.print("case {s}\n", .{case.styled});
+        const styled = try renderLineThenDone(alloc, bolditalic, case.level, case.styled);
+        const plain = try renderLineThenDone(alloc, bolditalic, case.level, case.plain);
+        try expectSameCellsOnRows(alloc, plain, styled, 2);
+    }
+}
+
+test "a link label or heading keeps the theme's bold or italic after a span closes inside another span" {
+    // From #6323's deep review: a close inside an open span skipped the
+    // link style or heading color, so the theme's bold or italic dropped.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    defer shared_theme.activate(shared_theme.fx_dark);
+    const geist = try shared_theme.parse(alloc, shared_theme.namedTheme("geist").?.bytes(false), .{ .truecolor = false });
+    var boldlink = geist;
+    boldlink.link_style = try std.mem.concat(alloc, u8, &.{ "\x1b[1;", geist.link_style[2..] });
+    var italiclink = geist;
+    italiclink.link_style = try std.mem.concat(alloc, u8, &.{ "\x1b[3;", geist.link_style[2..] });
+    var italichead = geist;
+    italichead.heading_open = try std.mem.concat(alloc, u8, &.{ "\x1b[3;", geist.heading_open[2..] });
+
+    const Want = struct { word: []const u8, bold: bool, italic: bool, strike: bool };
+    const Case = struct { theme: shared_theme.Theme, level: usize, text: []const u8, want: []const Want };
+    for ([_]Case{
+        .{ .theme = boldlink, .level = 0, .text = "[*aa **bb** cc*](https://example.com) dd", .want = &.{
+            .{ .word = "cc", .bold = true, .italic = true, .strike = false },
+            .{ .word = "dd", .bold = false, .italic = false, .strike = false },
+        } },
+        .{ .theme = boldlink, .level = 0, .text = "[~~aa **bb** cc~~](https://example.com) dd", .want = &.{
+            .{ .word = "cc", .bold = true, .italic = false, .strike = true },
+            .{ .word = "dd", .bold = false, .italic = false, .strike = false },
+        } },
+        .{ .theme = italiclink, .level = 0, .text = "[**aa *bb* cc**](https://example.com) dd", .want = &.{
+            .{ .word = "cc", .bold = true, .italic = true, .strike = false },
+            .{ .word = "dd", .bold = false, .italic = false, .strike = false },
+        } },
+        .{ .theme = italiclink, .level = 0, .text = "[~~aa *bb* cc~~](https://example.com) dd", .want = &.{
+            .{ .word = "cc", .bold = false, .italic = true, .strike = true },
+        } },
+        .{ .theme = geist, .level = 0, .text = "**aa [**bb** cc](https://example.com) dd** ee", .want = &.{
+            .{ .word = "cc", .bold = true, .italic = false, .strike = false },
+            .{ .word = "dd", .bold = true, .italic = false, .strike = false },
+            .{ .word = "ee", .bold = false, .italic = false, .strike = false },
+        } },
+        .{ .theme = italichead, .level = 2, .text = "Head **aa *bb* cc** rest", .want = &.{
+            .{ .word = "cc", .bold = true, .italic = true, .strike = false },
+            .{ .word = "rest", .bold = true, .italic = true, .strike = false },
+        } },
+        .{ .theme = italichead, .level = 2, .text = "Head ~~aa *bb* cc~~ rest", .want = &.{
+            .{ .word = "cc", .bold = true, .italic = true, .strike = true },
+            .{ .word = "rest", .bold = true, .italic = true, .strike = false },
+        } },
+    }) |case| {
+        const drawn = try renderLineThenDone(alloc, case.theme, case.level, case.text);
+        for (case.want) |want| {
+            errdefer std.debug.print("case {s}, word {s}\n", .{ case.text, want.word });
+            const flags = try flagsOfWord(alloc, drawn, want.word);
+            try std.testing.expectEqual(want.bold, flags.bold);
+            try std.testing.expectEqual(want.italic, flags.italic);
+            try std.testing.expectEqual(want.strike, flags.strike);
+        }
+    }
+}
+
+test "a style a heading or an image description hides draws no link style or heading color again" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    defer shared_theme.activate(shared_theme.fx_dark);
+    const geist = try shared_theme.parse(alloc, shared_theme.namedTheme("geist").?.bytes(false), .{ .truecolor = false });
+    var italichead = geist;
+    italichead.heading_open = try std.mem.concat(alloc, u8, &.{ "\x1b[3;", geist.heading_open[2..] });
+
+    const heading = try renderLineThenDone(alloc, italichead, 2, "Head **bold** tail");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, heading, italichead.heading_open));
+    const image = try renderLineThenDone(alloc, geist, 0, "![**alt** text](https://example.com/a.png)");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, image, geist.link_style));
+}
+
+/// The style of the first cell of `word` on the first row `rendered` draws. Test helper.
+fn flagsOfWord(alloc: Allocator, rendered: []const u8, word: []const u8) !terminal_engine.StyleFlags {
+    const cols: u16 = 200;
+    var grid = try terminal_engine.Grid.init(alloc, cols, 2);
+    defer grid.deinit();
+    try grid.feed(rendered);
+    var col: u16 = 1;
+    next_col: while (col + word.len <= cols) : (col += 1) {
+        for (word, 0..) |byte, offset| {
+            if (grid.cellAt(1, col + @as(u16, @intCast(offset))).?.codepoint != byte) continue :next_col;
+        }
+        return grid.cellAt(1, col).?.style.flags;
+    }
+    return error.WordNotDrawn;
 }
 
 /// `text` drawn in `theme` as a heading of `level`, or as a paragraph for
@@ -723,4 +786,110 @@ fn expectSameCellsOnRows(alloc: Allocator, want: []const u8, got: []const u8, ro
             try std.testing.expect(expected.style.eql(actual.style));
         }
     }
+}
+
+test "a table row draws a cell's <br> as a new line of the cell, with its style on both lines" {
+    const alloc = std.testing.allocator;
+    var link_id: u32 = 1;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try renderTable(alloc, "| a | b |\n|---|--:|\n| x<br>yy | **p<br>q** |\n| `c<br>d` | z |\n", &out, null, &link_id, .{});
+
+    var plain: std.ArrayList(u8) = .empty;
+    defer plain.deinit(alloc);
+    var index: usize = 0;
+    while (index < out.items.len) {
+        if (out.items[index] == 0x1b) {
+            index = @max(display_width.ansiSequenceEnd(out.items, index), index + 1);
+            continue;
+        }
+        try plain.append(alloc, out.items[index]);
+        index += 1;
+    }
+    try std.testing.expectEqualStrings(
+        "a      │ b\n───────┼──\nx      │ p\nyy     │ q\nc<br>d │ z\n",
+        plain.items,
+    );
+    // The bold closes before the rule on the cell's first line and opens again on its second.
+    var lines = std.mem.splitScalar(u8, out.items, '\n');
+    _ = lines.next();
+    _ = lines.next();
+    try std.testing.expect(std.mem.endsWith(u8, lines.next().?, ansi.bold_open ++ "p" ++ ansi.bold_close));
+    try std.testing.expect(std.mem.endsWith(u8, lines.next().?, ansi.bold_open ++ "q" ++ ansi.bold_close));
+}
+
+// From #6272's security review: each line of a cell wrote again every style
+// before it, so a reply of many spans and breaks drew hundreds of megabytes.
+test "a table cell of many styled spans and line breaks draws in bytes linear in its source" {
+    const alloc = std.testing.allocator;
+    const spans = 2000;
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(alloc);
+    try source.appendSlice(alloc, "| a | b |\n|---|---|\n| x | ");
+    for (0..spans) |_| try source.appendSlice(alloc, "**c**`d`<br>");
+    try source.appendSlice(alloc, "e |\n");
+    var link_id: u32 = 1;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try renderTable(alloc, source.items, &out, null, &link_id, .{});
+    try std.testing.expectEqual(@as(usize, spans + 3), std.mem.count(u8, out.items, "\n"));
+    try std.testing.expect(out.items.len < 64 * source.items.len);
+}
+
+test "a table payload cell closes the link it opens and drops a lone close and an opener after its text" {
+    // From #5567's review: a caller that builds a table payload itself can
+    // leave a link open into the padding and the column rule.
+    const alloc = std.testing.allocator;
+    var header = [_][]u8{ @constCast("H1"), @constCast("H2") };
+    var first = [_][]u8{ @constCast("\x1b]8;;https://a.example\x1b\\x"), @constCast("\x1b]8;;\x1b\\y") };
+    var second = [_][]u8{ @constCast("z\x1b]8;;https://b.example\x1b\\"), @constCast("\x1b]8;;https://c.example\x1b\\head") };
+    var rows = [_]payload.TableRow{ .{ .cells = &header }, .{ .cells = &first }, .{ .cells = &second } };
+    var alignments = [_]payload.TableColumnAlign{ .left, .left };
+    const table: payload.TablePayload = .{ .rows = &rows, .alignments = &alignments, .column_count = 2 };
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try renderTablePayload(alloc, table, &out);
+    try link_rows.expectRowsLinkTheirOwnText(out.items);
+    try std.testing.expect(std.mem.find(u8, out.items, "https://b.example") == null);
+    var lines = std.mem.splitScalar(u8, out.items, '\n');
+    while (lines.next()) |line| {
+        // No row ends with a link open, and a link closes before the rule.
+        var link: ?[]const u8 = null;
+        var offset: usize = 0;
+        while (std.mem.findPos(u8, line, offset, link_rows.osc8_prefix)) |start| {
+            const end = display_width.ansiSequenceEnd(line, start);
+            link_rows.updateLink(line[start..end], &link);
+            offset = end;
+            if (std.mem.findPos(u8, line, end, ansi.table_column_sep)) |rule| {
+                if (link != null) try std.testing.expect(std.mem.findPos(u8, line, end, link_rows.link_close).? < rule);
+            }
+        }
+        try std.testing.expect(link == null);
+    }
+}
+
+test "a table payload's header and aligned body cells keep each link on its own text in the grid" {
+    // From #5677's review: a header cell with an open link, BEL and id=
+    // openers, centered and right-aligned padding, and an opener followed
+    // only by a zero-width character. In the grid, `a` and `b` carry their
+    // links, and no padding space, `o`, or column rule carries one.
+    const alloc = std.testing.allocator;
+    // The centered header is two cells wider than its body cell, so that
+    // cell takes a space on each side (FXC-4187).
+    var header = [_][]u8{ @constCast(link_rows.test_link_a ++ "aaa"), @constCast("oo") };
+    var first = [_][]u8{ @constCast("\x1b]8;;https://a.example\x07a"), @constCast("\x1b]8;id=x;https://b.example\x1b\\b") };
+    var second = [_][]u8{ @constCast("o"), @constCast(link_rows.test_link_b ++ "\u{200b}") };
+    var rows = [_]payload.TableRow{ .{ .cells = &header }, .{ .cells = &first }, .{ .cells = &second } };
+    var alignments = [_]payload.TableColumnAlign{ .center, .right };
+    const table: payload.TablePayload = .{ .rows = &rows, .alignments = &alignments, .column_count = 2 };
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try renderTablePayload(alloc, table, &out);
+    try link_rows.expectRowsLinkTheirOwnText(out.items);
+    try link_rows.expectCellsLinkedAsTheirText(alloc, out.items, 20, .{});
+    // The opener before only a zero-width character opens no link.
+    try std.testing.expect(std.mem.find(u8, out.items, "https://b.example\x1b\\\u{200b}") == null);
+    // The centered and right-aligned cells take their padding outside the link.
+    try std.testing.expect(std.mem.find(u8, out.items, " \x1b]8;;https://a.example\x07a" ++ link_rows.link_close ++ " ") != null);
+    try std.testing.expect(std.mem.find(u8, out.items, " \x1b]8;id=x;https://b.example\x1b\\b") != null);
 }

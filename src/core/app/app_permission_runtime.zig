@@ -12,6 +12,7 @@ const render_request = @import("../../ui/render_request.zig");
 const session_commands = @import("../session/session_commands.zig");
 const types = @import("../shared/types.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
+const status_note = @import("../output/status_note.zig");
 
 pub const State = struct {
     authority_mutex: std.Io.Mutex = .init,
@@ -148,8 +149,8 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// `agent`'s permission mode: an instance's own, or a subagent's as
-        /// its tool calls resolve it: the one chosen on its screen, else
-        /// its profile's, else its parent's current one. A subagent whose
+        /// its tool calls resolve it: the one chosen on its screen, else the
+        /// stricter of its profile's and its parent's current one. A subagent whose
         /// run can't resolve it shows the mode the run was admitted with,
         /// and one with no run its root instance's. Never call it for a
         /// subagent while holding the authority lock, which resolving a
@@ -216,11 +217,7 @@ pub fn Runtime(comptime App: type) type {
             const live = grantsLocked(app, agent);
             const merged = try arena.alloc(types.PermissionGrant, own.len + live.len);
             @memcpy(merged[0..own.len], own);
-            for (live, merged[own.len..]) |grant, *slot| slot.* = .{
-                .tool_name = try arena.dupe(u8, grant.tool_name),
-                .target_path = try arena.dupe(u8, grant.target_path),
-                .shell_epoch = grant.shell_epoch,
-            };
+            for (live, merged[own.len..]) |grant, *slot| slot.* = try types.dupePermissionGrant(arena, grant);
             return merged;
         }
 
@@ -326,6 +323,19 @@ pub fn Runtime(comptime App: type) type {
             unlockAuthority(app);
             updateYoloWarningForMode(app);
             syncQueuedPermissionSnapshot(app, agent);
+        }
+
+        /// A fork that opens in an instance of its own takes `source`'s mode
+        /// and whether the person chose it, as an in-place fork keeps its
+        /// agent's (`forkAtSelection` in `app_session_runtime.zig`),
+        /// never the launch's. Runs before the fork's worker starts.
+        pub fn carryForkMode(app: *App, source: *AppAgent, fork: *AppAgent) void {
+            if (comptime !per_instance) return;
+            lockAuthority(app);
+            defer unlockAuthority(app);
+            const owner = permissionOwner(app, source);
+            fork.permission_mode = owner.permission_mode;
+            if (comptime agents.hasAgentField(App, "permission_mode_chosen")) fork.permission_mode_chosen = owner.permission_mode_chosen;
         }
 
         /// Whether the person chose `agent`'s instance mode in this run
@@ -492,7 +502,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// The notice a typed `/permissions <mode>` prints once the mode is set.
         pub fn writeModeNotice(app: *App, mode: types.PermissionMode) !void {
-            try app.writeDomainNotice(.{
+            try status_note.showNamedOn(app, .{
                 .topic = "permissions",
                 .tone = if (mode == .yolo) .warning else .neutral,
                 .body = switch (mode) {
@@ -500,12 +510,12 @@ pub fn Runtime(comptime App: type) type {
                     .auto => "mode set to auto",
                     .yolo => "mode set to full access",
                 },
-            }, true);
+            });
         }
 
         /// The notice a typed `/permissions reset` prints once the reset is made.
         pub fn writeResetNotice(app: *App) !void {
-            try app.writeDomainNotice(.{ .topic = "permissions", .tone = .neutral, .body = "permissions reset to ask, session grants cleared" }, true);
+            try status_note.showNamedOn(app, .{ .topic = "permissions", .tone = .neutral, .body = "permissions reset to ask, session grants cleared" });
         }
 
         /// A notice about a gated change (a permission mode or a model) that waits, was refused, or was dropped. A notice

@@ -72,12 +72,16 @@ pub const FrameInvalidationReason = enum {
     shadow_feed_failure,
     diagnostic_wipe,
     reserved_gap_clear,
+    /// The screen shows another theme's colors, as when the `/theme` list
+    /// previews one: every row is drawn again, never kept, and a diff writes
+    /// only the cells whose colors changed.
+    screen_recolor,
 };
 
 pub fn frameInvalidationSeverity(reason: FrameInvalidationReason) u8 {
     return switch (reason) {
         .reserved_gap_clear => 0,
-        .external_clear, .toggle_command_output => 1,
+        .external_clear, .toggle_command_output, .screen_recolor => 1,
         .owned_band_change => 2,
         .viewport_reanchor => 2,
         .terminal_scroll => 3,
@@ -453,7 +457,7 @@ pub fn validateInvalidationRange(plan: PaintPlan, range: FrameInvalidationRange)
     if (range.bottom > plan.layout.rows) return error.InvalidInvalidationRange;
     switch (range.reason) {
         .diagnostic_wipe, .reserved_gap_clear, .terminal_scroll, .viewport_reanchor => return,
-        .resize, .owned_band_change, .external_clear, .toggle_command_output, .partial_write, .shadow_feed_failure => {},
+        .resize, .owned_band_change, .external_clear, .toggle_command_output, .partial_write, .shadow_feed_failure, .screen_recolor => {},
     }
     if (invalidationIntersectsOwnedBand(plan, range)) return;
     return error.InvalidInvalidationRange;

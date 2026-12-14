@@ -306,12 +306,17 @@ describe("macOS platform E2E list", () => {
 
   test("includes every E2E file that branches on the platform", () => {
     const platformBranch = /\bplatform(\(\))?\s*[!=]==\s*["'](darwin|linux)["']/;
-    const missing = rootTests.filter((name) =>
-      platformBranch.test(readFileSync(join(import.meta.dir, name), "utf8")) &&
-      !(listed as string[]).includes(name)
-    );
+    // A listed file needs no read, and a search of the raw bytes skips a file
+    // that never names platform before any decoding.
+    const missing = rootTests.filter((name) => {
+      if ((listed as string[]).includes(name)) return false;
+      const bytes = readFileSync(join(import.meta.dir, name));
+      return bytes.indexOf("platform") >= 0 && platformBranch.test(bytes.toString("utf8"));
+    });
     expect(missing).toEqual([]);
-  });
+    // It reads every root test file, which on a loaded runner can pass Bun's
+    // 5 s default (FXC-4159).
+  }, 30_000);
 
   test("plans the listed files with their checked-in weights", () => {
     const manifest = [
@@ -926,16 +931,25 @@ describe("TLA+ driver binary", () => {
     let reads = 0;
     const found: string[] = [];
     for (const path of sources) {
-      const source = readFileSync(path, "utf8");
+      // Each pattern names FX_TLA_BIN or FX_BIN: a search of the raw bytes
+      // skips a file, or a pattern, without its word before any decoding.
+      const bytes = readFileSync(path);
+      const namesTlaBin = bytes.indexOf("FX_TLA_BIN") >= 0;
+      const namesBin = bytes.indexOf("FX_BIN") >= 0;
+      if (!namesTlaBin && !namesBin) continue;
+      const source = bytes.toString("utf8");
+      if (namesTlaBin) reads += source.match(/process\.env\.FX_TLA_BIN\b/g)?.length ?? 0;
+      if (!namesBin) continue;
       const uses = path.endsWith(".sh") ? scriptUses : driverUses;
-      reads += source.match(/process\.env\.FX_TLA_BIN\b/g)?.length ?? 0;
       source.split("\n").forEach((line, index) => {
         if (uses.test(line)) found.push(`${relative(repo, path)}:${index + 1}`);
       });
     }
     expect(reads).toBeGreaterThan(0);
     expect(found).toEqual([]);
-  });
+    // It reads every driver and checker under tests/tla, which on a loaded
+    // runner can pass Bun's 5 s default (FXC-4260).
+  }, 30_000);
 });
 
 describe("CI E2E file runner (ci-run-files.sh)", () => {
@@ -1916,8 +1930,18 @@ function directFxStarts(root: string): string[] {
         continue;
       }
       if (!/\.(ts|mjs|js)$/.test(entry.name) || doors.has(name)) continue;
-      const text = readFileSync(path, "utf8");
-      const matches = [...text.matchAll(programStart), ...text.matchAll(binPath)].sort((a, b) => a.index - b.index);
+      // Each pattern names its own word: a search of the raw bytes skips a
+      // file, or a pattern, without it before any decoding. Most of the time
+      // is the patterns' own, so binPath runs only where zig-out is.
+      const bytes = readFileSync(path);
+      const namesBin = bytes.indexOf("FX_BIN") >= 0;
+      const namesZigOut = bytes.indexOf("zig-out") >= 0;
+      if (!namesBin && !namesZigOut) continue;
+      const text = bytes.toString("utf8");
+      const matches = [
+        ...(namesBin ? text.matchAll(programStart) : []),
+        ...(namesZigOut ? text.matchAll(binPath) : []),
+      ].sort((a, b) => a.index - b.index);
       for (const match of matches) {
         const line = text.slice(0, match.index).split("\n").length;
         starts.push(`${name}:${line}: ${match[0].replace(/\s+/g, " ")}`);
@@ -1931,7 +1955,9 @@ function directFxStarts(root: string): string[] {
 describe("fx process door", () => {
   test("no file in tests/e2e starts FX_BIN or a path to zig-out/bin/fx outside fx-spawn.ts", () => {
     expect(directFxStarts(import.meta.dir)).toEqual([]);
-  });
+    // It reads every source file under tests/e2e, which on a loaded runner
+    // can pass Bun's 5 s default (FXC-4159).
+  }, 30_000);
 
   test("the scan sees each form of a direct start, and passes the door and a shell command", () => {
     // Each "@" keeps this file's own text out of the scan; the files get the
@@ -1965,6 +1991,11 @@ describe("fx process door", () => {
         'const fake = join(repo, "zig-out", "bin", "fx");',
         "spawnSync(FX_BIN_DIR, []);",
       ]);
+      // A file that names only one of the two words, or neither, so each
+      // branch of the scan's search of the raw bytes runs (FXC-4260).
+      write(join(dir, "only-bin.ts"), ['execFileSync(@FX_BIN, ["--version"]);']);
+      write(join(dir, "only-zig-out.ts"), ['const fx = join(@__dirname, "zig-out/bin/fx");']);
+      write(join(dir, "neither.ts"), ['spawn("sh", ["-c", "exit 0"]);']);
       expect(directFxStarts(dir)).toEqual([
         "a.test.ts:1: spawn(@FX_BIN",
         "a.test.ts:2: nodeSpawn(@FX_BIN",
@@ -1973,6 +2004,8 @@ describe("fx process door", () => {
         "a.test.ts:7: execFileSync( @FX_BIN",
         'a.test.ts:11: resolve(@import.meta.dir, "../../zig-out/bin/fx',
         'a.test.ts:12: join(@REPO_ROOT, "zig-out", "bin", "fx"',
+        "only-bin.ts:1: execFileSync(@FX_BIN",
+        'only-zig-out.ts:1: join(@__dirname, "zig-out/bin/fx',
       ].map((start) => start.replaceAll("@", "")));
     } finally {
       rmSync(dir, { recursive: true, force: true });

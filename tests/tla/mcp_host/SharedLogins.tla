@@ -12,7 +12,8 @@
 \*     save may fail: it keeps using the version, the store keeps the login
 \*     before, and it remembers no saved login as its own, since the one
 \*     saved is not the one it holds (`saveSignedIn`). It remembers the one
-\*     it had or tried before as the one its sign-in replaced (`seen`,
+\*     it had or tried before, or the one an earlier such sign-in replaced,
+\*     as the one its sign-in replaced (`seen`,
 \*     `Flags.replaced`): a refresh takes it as no newer login, and one that
 \*     finds no saved login at all signs out, as when it had its own.
 \*   - Refused: the server stops taking the version a process holds (a newer
@@ -76,9 +77,11 @@ VARIABLES
     replayed, \* a process sent a retired version while a later one was saved
     stale,    \* a refusal left saved an older version the process had refreshed away
     resurrected, \* a refresh saved a login while the user's logout stood
-    leftValid    \* a logout left the saved login valid at a server that revokes
+    leftValid,   \* a logout left the saved login valid at a server that revokes
+    known        \* [Procs -> the saved version p last had, tried, or replaced with a sign-in it
+                 \* couldn't save, 0 for none]: what p could know is gone, apart from `tried` and `seen`
 
-vars == <<store, held, tried, seen, needs, unsaved, next, dead, chain, out, outFor, dropped, erased, retook, replayed, stale, resurrected, leftValid>>
+vars == <<store, held, tried, seen, needs, unsaved, next, dead, chain, out, outFor, dropped, erased, retook, replayed, stale, resurrected, leftValid, known>>
 ghosts == <<erased, retook, replayed, stale, resurrected, leftValid>>
 
 TypeOK ==
@@ -96,6 +99,7 @@ TypeOK ==
     /\ dropped \in BOOLEAN
     /\ erased \in BOOLEAN /\ retook \in BOOLEAN /\ replayed \in BOOLEAN /\ stale \in BOOLEAN
     /\ resurrected \in BOOLEAN /\ leftValid \in BOOLEAN
+    /\ known \in [Procs -> 0..MaxVer]
 
 Init ==
     /\ store = 0
@@ -112,6 +116,7 @@ Init ==
     /\ dropped = FALSE
     /\ erased = FALSE /\ retook = FALSE /\ replayed = FALSE /\ stale = FALSE
     /\ resurrected = FALSE /\ leftValid = FALSE
+    /\ known = [p \in Procs |-> 0]
 
 SignIn(p) ==
     /\ next <= MaxVer
@@ -126,12 +131,14 @@ SignIn(p) ==
           /\ seen' = [seen EXCEPT ![p] = 0]
           /\ unsaved' = [unsaved EXCEPT ![p] = FALSE]
           /\ dropped' = FALSE   \* put clears the record of the login before
+          /\ known' = [known EXCEPT ![p] = next]
        \/ /\ SaveFaults
           \* The save fails: the login saved before is not the one p holds.
           /\ tried' = [tried EXCEPT ![p] = 0]
-          /\ seen' = [seen EXCEPT ![p] = tried[p]]
+          \* A second failed save keeps the one the first replaced.
+          /\ seen' = [seen EXCEPT ![p] = IF tried[p] # 0 THEN tried[p] ELSE seen[p]]
           /\ unsaved' = [unsaved EXCEPT ![p] = TRUE]
-          /\ UNCHANGED <<store, dropped>>
+          /\ UNCHANGED <<store, dropped, known>>
     /\ UNCHANGED <<dead, erased, retook, replayed, stale, resurrected, leftValid>>
 
 \* p's tokens drop and it needs a login; it removes the saved login only if
@@ -151,13 +158,13 @@ Refused(p) ==
     /\ held[p] # 0
     /\ dead' = dead \cup {held[p]}
     /\ Drop(p)
-    /\ UNCHANGED <<tried, seen, next, chain, out, outFor, retook, replayed, resurrected, leftValid>>
+    /\ UNCHANGED <<tried, seen, next, chain, out, outFor, retook, replayed, resurrected, leftValid, known>>
 
 NeedsScope(p) ==
     /\ held[p] # 0
     /\ ~needs[p]
     /\ needs' = [needs EXCEPT ![p] = TRUE]
-    /\ UNCHANGED <<store, held, tried, seen, unsaved, next, dead, chain, out, outFor, dropped>>
+    /\ UNCHANGED <<store, held, tried, seen, unsaved, next, dead, chain, out, outFor, dropped, known>>
     /\ UNCHANGED ghosts
 
 PickUp(p) ==
@@ -169,7 +176,9 @@ PickUp(p) ==
     /\ tried' = [tried EXCEPT ![p] = store]
     /\ needs' = [needs EXCEPT ![p] = FALSE]
     /\ unsaved' = [unsaved EXCEPT ![p] = FALSE]
-    /\ retook' = (retook \/ store = tried[p])
+    \* A version p had, tried, or replaced is no login to take again.
+    /\ retook' = (retook \/ store = tried[p] \/ store = known[p])
+    /\ known' = [known EXCEPT ![p] = store]
     /\ UNCHANGED <<store, seen, next, dead, chain, out, outFor, dropped, erased, replayed, stale, resurrected, leftValid>>
 
 Logout(p) ==
@@ -183,7 +192,8 @@ Logout(p) ==
     /\ out' = (out \/ store # 0)
     \* A process knows the saved login is gone if it had or tried one, or its failed sign-in replaced one;
     \* a logout that removed nothing ends nothing it could tell (`tryRefresh`).
-    /\ outFor' = [q \in Procs |-> outFor[q] \/ (store # 0 /\ (tried[q] # 0 \/ seen[q] # 0))]
+    /\ outFor' = [q \in Procs |-> outFor[q] \/ (store # 0 /\ known[q] # 0)]
+    /\ known' = [known EXCEPT ![p] = 0]
     /\ dropped' = FALSE   \* remove clears the record too
     \* The saved login goes too unless p takes it for its own (`holds`).
     /\ dead' = IF Revocation THEN dead \cup ({held[p]} \ {0}) \cup (IF store # 0 /\ store # tried[p] THEN {store} ELSE {}) ELSE dead
@@ -198,7 +208,8 @@ Take(p) ==
     /\ held' = [held EXCEPT ![p] = store]
     /\ tried' = [tried EXCEPT ![p] = store]
     /\ unsaved' = [unsaved EXCEPT ![p] = FALSE]
-    /\ retook' = (retook \/ store = tried[p])
+    /\ retook' = (retook \/ store = tried[p] \/ store = known[p])
+    /\ known' = [known EXCEPT ![p] = store]
     /\ UNCHANGED <<store, seen, needs, next, dead, chain, out, outFor, dropped, erased, replayed, stale, resurrected, leftValid>>
 
 \* The saved login is a later version of v's chain, so sending v was avoidable.
@@ -222,15 +233,16 @@ Send(p) ==
                \* A login saved that no logout removed is a new saved login, as a sign-in's is.
                /\ out' = (out /\ outFor[p])
                /\ outFor' = IF outFor[p] THEN outFor ELSE [q \in Procs |-> FALSE]
+               /\ known' = [known EXCEPT ![p] = next]
                /\ dropped' = FALSE
             \/ /\ SaveFaults
                /\ unsaved' = [unsaved EXCEPT ![p] = TRUE]
-               /\ UNCHANGED <<store, tried, out, outFor, resurrected, dropped>>
+               /\ UNCHANGED <<store, tried, out, outFor, resurrected, dropped, known>>
          /\ UNCHANGED <<seen, needs, erased, retook, replayed, stale, leftValid>>
     ELSE /\ replayed' = (replayed \/ SavedLater(v))
          /\ dead' = IF RevokeOnReplay THEN dead \cup {w \in Vers : chain[w] = chain[v]} ELSE dead
          /\ Drop(p)
-         /\ UNCHANGED <<tried, seen, next, chain, out, outFor, retook, resurrected, leftValid>>
+         /\ UNCHANGED <<tried, seen, next, chain, out, outFor, retook, resurrected, leftValid, known>>
 
 \* No saved login where p had one: another process logged out of it, or
 \* removed the server.
@@ -245,6 +257,7 @@ SignOutToo(p) ==
     /\ needs' = [needs EXCEPT ![p] = TRUE]
     /\ unsaved' = [unsaved EXCEPT ![p] = FALSE]
     /\ dead' = IF Revocation THEN dead \cup {held[p]} ELSE dead
+    /\ known' = [known EXCEPT ![p] = 0]
     /\ UNCHANGED <<store, next, chain, out, outFor, dropped>>
     /\ UNCHANGED ghosts
 
