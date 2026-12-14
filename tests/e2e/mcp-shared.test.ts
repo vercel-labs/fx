@@ -690,6 +690,9 @@ describe("shared MCP servers", () => {
     for (const pid of [...ownerPids(root.fxHome), ...serverPids(root.wire)]) cleanupPids.add(pid);
     const startsBefore = serverStarts(root.wire).length;
 
+    // B holds none of the server's tool names, so its first /mcp asks the owner for the list and joins it there.
+    // A session that kept them asks nothing until it calls the server.
+    rmSync(join(root.fxHome, "mcp-tools"), { recursive: true, force: true });
     const b = await openMcpList(root, idleGateway());
     await b.waitForText(/fixture +idle · 1 tool · starts on demand/, 15_000);
     expect(serverStarts(root.wire).length).toBe(startsBefore);

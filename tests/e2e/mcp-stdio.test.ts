@@ -424,7 +424,9 @@ function writeFakeUrlOpeners(directory: string, script: string): void {
   }
 }
 
+/// The messages the fixture logged, none before it starts: a launch starts no server, the first prompt does.
 function readWire(path: string): WireEntry[] {
+  if (!existsSync(path)) return [];
   return readFileSync(path, "utf8")
     .trim()
     .split("\n")
@@ -8520,10 +8522,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     const command = `while [ ! -f go ]; do sleep 0.1; done; ${call} > out.txt 2> err.txt; echo $? > call.code${again}`;
     const activeGateway = startFakeGateway([
       fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
-      () => {
-        writeFileSync(join(root.workspace, "go"), "");
-        return fakeGatewayFinalText(finalText);
-      },
+      fakeGatewayFinalText(finalText),
     ], {
       models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
     });
@@ -8542,8 +8541,9 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     await tui.waitForText("Would you like to run the following command?", 20_000);
     await tui.sendKeys("1");
     await tui.waitForPane((screen) => screen.includes(finalText) && turnSettled(screen), 40_000);
-    // The turn has ended, and no shell call follows the command: the box
-    // shows at once all the same, and nothing runs before the answer.
+    // The turn has ended, and no shell call follows the command: once the command calls the tool, the box shows at
+    // once all the same, and nothing runs before the answer.
+    writeFileSync(join(root.workspace, "go"), "");
     const mcpPrompt = "Allow this MCP tool call?";
     const pane = await tui.waitForPane((screen) => screen.includes(mcpPrompt) || fileText(codePath) !== "", 20_000);
     const asked = pane.includes(mcpPrompt);

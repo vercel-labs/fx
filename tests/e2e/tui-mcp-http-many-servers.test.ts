@@ -1,5 +1,5 @@
-// The TUI starts every configured MCP server when it opens. With many HTTP
-// servers connecting at once, a connect that a signal interrupted was
+// The TUI starts every configured MCP server whose tool names it holds none of
+// at the first prompt or /mcp command. With many HTTP servers connecting at once, a connect that a signal interrupted was
 // reported as failed although the kernel finished it: fx panicked with
 // "programmer bug caused syscall error: ISCONN" in Debug builds and dropped
 // the connection in release builds. `src/core/shared/net_connect.zig` owns
@@ -121,13 +121,13 @@ test.skipIf(!tmuxAvailable())(
         },
       });
       const stderr = () => readFileSync(stderrPath, "utf8");
-      // fx starts the servers with its first frame, so a crash can come
-      // before the composer shows.
       await tui.waitForComposer(15_000).catch((err) => {
         throw new Error(`start ${start}: no composer; stderr: ${stderr().slice(0, 400)}`, {
           cause: err,
         });
       });
+      // A launch starts no server; the first /mcp command starts them all at once.
+      await tui.sendText("/mcp list");
 
       // Each server sends its first request once its connect is done.
       const active = silent;
