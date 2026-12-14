@@ -2437,9 +2437,9 @@ pub fn Runtime(comptime App: type) type {
 
             agent.stream.phase = update.phase;
             agent.stream.phase_step_id = update.step_id;
-            // Also when the phase stays: its first update follows the
-            // provider's admission of a request, which ends the turn's wait to
-            // start, so the row shows the turn's word at once.
+            // Also when the phase stays: its first update comes as the turn's
+            // first step begins, which ends the turn's wait to start, so the
+            // row shows the turn's word at once.
             app.shell.render_requests.request(.footer);
         }
     };
