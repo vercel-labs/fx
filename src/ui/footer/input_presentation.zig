@@ -2600,7 +2600,7 @@ test "the whole counts never cut the model line, with effort and context, at any
     defer input.deinit(std.testing.allocator);
     var left_buf: [512]u8 = undefined;
     var right_buf: [256]u8 = undefined;
-    for ([_][]const u8{ "openai/gpt-5.1", "anthropic/claude-opus-5-5" }) |model| {
+    for ([_][]const u8{ "openai/gpt-5.1", "google/gemini-3.8-flash" }) |model| {
         var ctx = testRenderContext(&input);
         ctx.model = model;
         ctx.effort = types.ReasoningEffort.literal("high");
