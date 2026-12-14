@@ -2092,8 +2092,10 @@ describe("mods change a running fx", () => {
 
       // Once the request goes out, the model runs, and with no reasoning from it the row still says Working.
       expect(await waitForCondition(() => chatMessagesSince(f, first).length === 1, TIMEOUT_MS)).toBe(true);
-      const running = await waitForPane(held.session, p => p.includes("Working") && !p.includes("Loading skills"));
-      expect(running).toContain("Working");
+      // The running turn's own row carries its token counts; the starting wait's row, which can still show just
+      // after the request left, has none.
+      const running = await waitForPane(held.session, p => /\(\d+s\) \(↑\d+/.test(p) && !p.includes("Loading skills"));
+      expect(running).toMatch(/Working \(\d+s\) \(↑\d+/);
       expect(running).not.toMatch(/Loading skills|Starting|Thinking/);
       release();
       await held.session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
