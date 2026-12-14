@@ -402,6 +402,7 @@ test {
     _ = @import("core/mcp_host/status_words.zig");
     _ = @import("core/mcp_host/verbs.zig");
     _ = @import("core/mcp_host/wire_tests.zig");
+    _ = @import("core/model_catalog_cache/model_catalog_cache.zig");
     _ = @import("core/modes/mode_registry.zig");
     _ = @import("core/mods/manifest.zig");
     _ = @import("core/mods/mcp_config.zig");
