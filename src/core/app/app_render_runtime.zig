@@ -63,6 +63,7 @@ const transcript_io = @import("../../ui/transcript/io.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const ui_render = @import("../../ui/render.zig");
 const shared_theme = @import("../shared/theme.zig");
+const session_persistence = @import("../session/session_persistence.zig");
 const themes = @import("../themes/themes.zig");
 const assistant_pacer = @import("../../ui/assistant/pacer.zig");
 const user_message_card = @import("../../ui/assistant/user_message_card.zig");
@@ -749,9 +750,16 @@ pub fn Runtime(comptime App: type) type {
         /// into them, a named theme or one a failed switch put back, and the
         /// resume line printed after shutdown reads its dim style, so fx's
         /// own theme for the same mode, whose text is static, takes its
-        /// place first.
+        /// place first. A handed-off finalize that the exit left running
+        /// past its handover still reads the theme, so the themes stay for
+        /// the ending process (`tests/tla/session_picker/SessionOpen.tla`
+        /// ReleaseThemes).
         pub fn releaseAppliedThemes(app: *App) void {
             if (comptime !@hasField(App, "applied_themes")) return;
+            if (session_persistence.handedOffHoldsTheme()) {
+                debug_trace.logf("theme", "event=applied_themes_left reason=handed_off_finalize", .{});
+                return;
+            }
             if (app.applied_themes.holds(shared_theme.current())) {
                 ui_render.initTheme(ui_render.is_light, ui_render.activeTerminalBackground());
                 shared_theme.noteSourceShown(false);
@@ -3555,6 +3563,38 @@ test "freeing the kept themes records that the named theme no longer shows" {
 
     Runtime(FakeApp).releaseAppliedThemes(&app);
     try std.testing.expect(!shared_theme.sourceShown());
+}
+
+// From #6064's deep review: past the exit's handover, a closed agent's
+// finalize still ran and read the named theme while the exit freed it.
+test "the kept themes stay while a handed-off finalize still reads them, and go once it ended" {
+    const alloc = std.testing.allocator;
+    const FakeApp = struct {
+        alloc: std.mem.Allocator,
+        applied_themes: shared_theme.AppliedThemes = .{},
+    };
+    var app: FakeApp = .{ .alloc = alloc };
+    defer app.applied_themes.deinit();
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.initTheme(false, null);
+
+    var theme = shared_theme.builtin(false);
+    theme.dim_style = "\x1b[38;5;66m";
+    const kept = try app.applied_themes.keep(alloc, theme);
+    shared_theme.setSource("geist", .none);
+    ui_render.applyTheme(kept, null);
+
+    var hold: session_persistence.ThemeHoldForTest = .{};
+    hold.begin();
+    defer hold.end();
+    Runtime(FakeApp).releaseAppliedThemes(&app);
+    try std.testing.expect(app.applied_themes.holds(shared_theme.current()));
+    try std.testing.expect(shared_theme.current().dim_style.ptr == kept.dim_style.ptr);
+
+    hold.end();
+    Runtime(FakeApp).releaseAppliedThemes(&app);
+    try std.testing.expect(!app.applied_themes.holds(shared_theme.current()));
+    try std.testing.expect(shared_theme.current().dim_style.ptr == shared_theme.builtin(false).dim_style.ptr);
 }
 
 test "freeing the kept themes after a failed switch put one back leaves fx's own static theme" {
