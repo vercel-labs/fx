@@ -299,10 +299,11 @@ pub fn removeFoldedCommandBlock(shell: anytype, alloc: Allocator, index: usize) 
 
 /// Notes that the block at `index` changes, and with it the entries it shows
 /// (`derived/derived.zig`). A block's entries go in in the order of their
-/// ids, so its lowest id is the first of them.
+/// ids, so its lowest id is the first of them. A block changes only the
+/// overrides of the entries it shows, never an action (`derived/floors.zig`).
 fn noteBlock(shell: anytype, index: usize) void {
     const block = &shell.notebook.command_output_blocks.items[index];
-    if (ShownEntryIds.lowest(block)) |id| derived.noteEntryId(&shell.notebook, id);
+    if (ShownEntryIds.lowest(block)) |id| derived.noteRowsEntryId(&shell.notebook, id);
 }
 
 /// Every entry id a block's compact render can show a line on: its first
@@ -342,6 +343,25 @@ pub const ShownEntryIds = struct {
             if (ids.part == .pruned) continue;
             ids.part = @fromBackingInt(@intCast(@backingInt(ids.part) + 1));
             ids.index = 0;
+        }
+        return found;
+    }
+
+    /// The highest id the walk yields, read as `lowest` reads the lowest:
+    /// the last id of each part but the pruned ranges, and every range. A
+    /// preparation reads it for each block on every frame, so it does not
+    /// walk a block's lines.
+    pub fn highest(block: *const CommandOutputBlock) ?u32 {
+        var ids: ShownEntryIds = .{ .block = block };
+        var found: ?u32 = null;
+        while (ids.part != .done) : (ids.part = @fromBackingInt(@intCast(@backingInt(ids.part) + 1))) {
+            var index = ids.partLength();
+            while (index > 0) {
+                index -= 1;
+                const id = ids.idAt(index) orelse continue;
+                found = @max(found orelse id, id);
+                if (ids.part != .pruned) break;
+            }
         }
         return found;
     }
@@ -870,7 +890,7 @@ fn applyBlockEntryUpdates(shell: anytype, alloc: Allocator, updates: *EntryUpdat
         var raw = &shell.notebook.entries.items[update.index].raw_bytes;
         if (raw.class != .command_output) derived.noteMoved(&shell.notebook, update.index);
         raw.class = .command_output;
-        derived.noteAt(&shell.notebook, update.index);
+        derived.noteRowsAt(&shell.notebook, update.index);
         alloc.free(raw.bytes);
         raw.bytes = update.bytes;
     }
@@ -2907,7 +2927,7 @@ fn syncCommandOutputEntry(
     if (raw.class != .command_output) derived.noteMoved(&shell.notebook, entry_index);
     raw.class = .command_output;
     if (std.mem.eql(u8, raw.bytes, desired)) return false;
-    derived.noteAt(&shell.notebook, entry_index);
+    derived.noteRowsAt(&shell.notebook, entry_index);
     const replacement = try alloc.dupe(u8, desired);
     alloc.free(raw.bytes);
     raw.bytes = replacement;

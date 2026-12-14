@@ -84,6 +84,9 @@ pub const Harness = struct {
     frame_redraw: bool = false,
     footer_surface_opening: bool = false,
     last_frame: TestFrameObservation = .{},
+    /// Footer frames read the transcript through the frame cache, as the
+    /// app's frames do, instead of preparing it again.
+    cached_frame_source: bool = false,
 
     pub fn init(alloc: Allocator, cols: u16, rows: u16, footer_rows: u16) !Harness {
         var tmp = std.testing.tmpDir(.{});
@@ -295,6 +298,8 @@ pub const Harness = struct {
             try self.prepareFullTranscriptSource()
         else if (omitted_entry_id) |entry_id|
             try self.shell.prepareTranscriptSourceOmittingEntry(self.alloc, entry_id)
+        else if (self.cached_frame_source)
+            try self.shell.cachedTranscriptSource(self.alloc)
         else
             try self.shell.prepareTranscriptSource(self.alloc, tracked_entry_id);
         defer source.deinit(self.alloc);
@@ -7906,6 +7911,49 @@ fn driveFooterCloseReset(h: *Harness, drop_states: bool) !FooterCloseBytes {
         .states_before_close = states_before_close,
         .states_after_close = states_after_close,
     };
+}
+
+fn stableCommittedFlow(h: *Harness) ![]const u8 {
+    return switch (h.shell.transcript_commit_state) {
+        .stable => |anchor| anchor.flow,
+        .invalid, .recovering => error.TestTranscriptNotStable,
+    };
+}
+
+test "a frame that changes only the composer keeps the committed flow without copying it" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 100, 20, 4);
+    defer h.deinit();
+    h.cached_frame_source = true;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    try h.shell.writeTranscript(alloc, &h.metrics, "line 01\nline 02\nline 03\nline 04\nline 05\n", true);
+    // The first commit changes the frame cache's key, so the frame after it
+    // prepares the source once more.
+    for (0..2) |_| {
+        h.frame_redraw = true;
+        try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+        try h.flush();
+    }
+    const before_ptr = (try stableCommittedFlow(&h)).ptr;
+    const before = try alloc.dupe(u8, try stableCommittedFlow(&h));
+    defer alloc.free(before);
+
+    try input.edit_state.input.appendSlice(alloc, "a");
+    input.edit_state.cursor = input.edit_state.input.items.len;
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    // A key costs the same whatever the transcript holds: the frame reads
+    // the cached flow and the anchor keeps the very bytes it committed.
+    const after = try stableCommittedFlow(&h);
+    try std.testing.expectEqualStrings(before, after);
+    try std.testing.expectEqual(before_ptr, after.ptr);
 }
 
 test "a footer close reset keeps the presentation states whose bytes are unchanged" {

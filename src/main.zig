@@ -133,6 +133,7 @@ const mcp_access_policy = @import("core/mcp/access_policy.zig");
 const app_mcp_runtime = @import("core/app/app_mcp_runtime.zig");
 const app_hook_job_runtime = @import("core/app/app_hook_job_runtime.zig");
 const app_trace_job_runtime = @import("core/app/app_trace_job_runtime.zig");
+const app_composer_clipboard = @import("core/app/composer_clipboard.zig");
 const app_skills_install_job_runtime = @import("core/app/app_skills_install_job_runtime.zig");
 const status_note = @import("core/output/status_note.zig");
 const app_folder_trust_runtime = @import("core/app/app_folder_trust_runtime.zig");
@@ -871,6 +872,9 @@ const App = struct {
     /// The `/trace` job: git, `ps`, the file write, and the clipboard copy, off the UI thread
     /// (app_trace_job_runtime.zig).
     trace_job: app_trace_job_runtime.State = .{},
+    /// The copy of the composer's selection, for Cmd+C and Cmd+X, off the
+    /// input loop (composer_clipboard.zig).
+    composer_clipboard: app_composer_clipboard.State = .{},
     /// The `/skills install` jobs: their clone and copy run off the terminal's thread
     /// (app_skills_install_job_runtime.zig).
     skills_install_job: app_skills_install_job_runtime.State = .{},
@@ -1647,6 +1651,9 @@ const App = struct {
         // child below, and the close latch holds its write.
         shutdown_trace.begin("trace_job_wait");
         self.trace_job.leaveForExit(handover_ms);
+        // A copy of the composer's selection that ended is freed; one still
+        // running is left, and its child stops with every other below.
+        self.composer_clipboard.leaveForExit(handover_ms);
         // A `/skills install` gets until the handover too, then is left: its
         // clone stops with every other child below, and the close latch holds
         // its copy.
@@ -1815,6 +1822,7 @@ const App = struct {
         self.hook_job.deinit();
         shutdown_trace.begin("trace_job_join");
         self.trace_job.deinit();
+        self.composer_clipboard.deinit();
         shutdown_trace.begin("skills_install_join");
         self.skills_install_job.deinit();
         shutdown_trace.begin("folder_trust_stop");
@@ -2101,8 +2109,9 @@ const App = struct {
     }
 
     /// The poll's timeout. For a sleep longer than the active rate, arms the
-    /// workers' wake, then reads their queues once more, so an event queued
-    /// before the arm is drawn at once and one queued after it wakes the poll
+    /// workers' wake, then reads their queues and permission request marks
+    /// once more, so an event queued or an approval asked before the arm is
+    /// drawn at once and one after it wakes the poll
     /// (`tests/tla/loop_wake/LoopWake.tla` EveryEventDrawn). A shorter poll
     /// arms nothing: its next pass reads the queues anyway. An arm left from
     /// a sleep that a key or the timeout ended gives the next event one byte,
@@ -2110,19 +2119,25 @@ const App = struct {
     fn armedPollTimeout(self: *App, timeout_ms: i32) i32 {
         if (timeout_ms <= loop_timeout.active_ms) return timeout_ms;
         loop_wake.arm(shell_runtime.wakeLoop);
-        if (self.anyAgentHasPendingEvents()) {
+        if (self.anyAgentHasNewWork()) {
             loop_wake.disarm();
             return 0;
         }
         return timeout_ms;
     }
 
-    fn anyAgentHasPendingEvents(self: *App) bool {
-        if (self.main_agent.worker.hasPendingEvents()) return true;
+    /// Whether any agent's worker has an event queued, or registered a
+    /// permission request, which queues none, since the last read. Takes
+    /// every agent's mark, so each request is found once; a mark left from
+    /// passes at the active rate, which drew its request, costs one more pass.
+    fn anyAgentHasNewWork(self: *App) bool {
+        var found = self.main_agent.worker.takePermissionRequestPosted();
+        if (self.main_agent.worker.hasPendingEvents()) found = true;
         for (self.child_agents.items) |child| {
-            if (child.agent.worker.hasPendingEvents()) return true;
+            if (child.agent.worker.takePermissionRequestPosted()) found = true;
+            if (child.agent.worker.hasPendingEvents()) found = true;
         }
-        return false;
+        return found;
     }
 
     fn anyAgentLoopActive(self: *App) bool {
@@ -2165,7 +2180,9 @@ const App = struct {
             file_listing_in_flight or
             model_loading or
             mcp_loading or
-            session_loading;
+            session_loading or
+            // A copy of the composer's selection lands as soon as it ends.
+            self.composer_clipboard.running();
     }
 
     /// Whether any agent's budgeted drain put events back for the loop's next
@@ -3545,9 +3562,9 @@ const App = struct {
         self.model_cache.markHeldModelQueryStale();
     }
 
-    /// Cancels a provider switch still preparing when the screen moves from
-    /// `leaving` to another agent, as the held `/model <name>` below is
-    /// dropped. Never fails.
+    /// Ends a provider switch or team change still preparing when the screen
+    /// moves from `leaving` to another agent, as the held `/model <name>`
+    /// below is dropped. Never fails.
     pub fn dropProviderPreparationForScreenChange(self: *App, leaving: *agents.Agent) void {
         AuthAppRuntime.dropPreparationForScreenChange(self, leaving);
     }
@@ -4588,6 +4605,7 @@ const App = struct {
         try InputSubmitRuntime.collectLaunchPromptFacts(self, max_prompt_history);
         InputAppRuntime.collectFilePickerFacts(self, self.screenAgent());
         if (comptime !host_target.is_wasm) try InputAppRuntime.collectClipboardImageFacts(self);
+        try InputAppRuntime.collectComposerClipboardFacts(self);
 
         try self.collectThemeFacts();
         self.collectBracketedPasteFacts();
@@ -6146,12 +6164,14 @@ test "poll timeout is not 1 ms while only a held restore result waits" {
     // The background task finished and is waiting for handoff (`isActive()` is still true).
     try std.testing.expect(app.main_agent.session_persistence.pending_input_restore.isActive());
     try std.testing.expect(!app.pendingInputRestoreActive());
+    defer loop_wake.disarm();
     try std.testing.expectEqual(@as(i32, 250), App.loopPollTimeoutMs(&app, 8));
 }
 
 test "poll timeout stays active 8 ms while theme monitor buffers an escape byte" {
     var app = App{ .alloc = std.testing.allocator };
     defer app.lifecycle_runtime.deinit();
+    defer loop_wake.disarm();
 
     app.terminal_input_runtime.terminal_theme_monitor.start();
     try std.testing.expectEqual(@as(i32, 250), App.loopPollTimeoutMs(&app, 8));
@@ -6254,6 +6274,52 @@ test "an event queued before the loop arms its sleep is drawn at once, not slept
     var empty = App{ .alloc = alloc };
     defer empty.lifecycle_runtime.deinit();
     try std.testing.expectEqual(@as(i32, 250), empty.armedPollTimeout(250));
+    try std.testing.expectEqual(@as(?*const fn () void, shell_runtime.wakeLoop), loop_wake.armedWake());
+}
+
+/// Asks main's worker for an approval on a thread of its own, and tells the
+/// test once the worker has registered the request.
+const ApprovalAsker = struct {
+    registered: std.Io.Event = .unset,
+
+    fn observe(
+        raw: *anyopaque,
+        _: *worker_runtime.WorkerRuntime,
+        _: permission_request.PermissionRequest,
+    ) error{ OutOfMemory, PermissionRegistrationFailed, PermissionCapacityExceeded }!void {
+        const self: *ApprovalAsker = @ptrCast(@alignCast(raw));
+        self.registered.set(io_mod.getIo());
+    }
+
+    fn ask(self: *ApprovalAsker, worker: *worker_runtime.WorkerRuntime) void {
+        var response = worker.requestPermissionBlockingObserved(
+            std.testing.allocator,
+            .{ .label = "Allow?" },
+            null,
+            .{ .context = self, .observe_fn = observe },
+        ) catch return;
+        response.deinit();
+    }
+};
+
+test "an approval asked before the loop arms its sleep is drawn at once, not slept on" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.lifecycle_runtime.deinit();
+    defer app.main_agent.worker.deinit(alloc);
+    defer loop_wake.disarm();
+    loop_wake.disarm();
+    var asker = ApprovalAsker{};
+    const thread = try std.Thread.spawn(.{}, ApprovalAsker.ask, .{ &asker, &app.main_agent.worker });
+    defer thread.join();
+    defer app.main_agent.worker.requestStop();
+    try std.testing.expect(@import("core/shared/testing_event.zig").setInTime(&asker.registered));
+    // The request queued no event, and the loop drew nothing since: the read
+    // after the arm must find it.
+    try std.testing.expectEqual(@as(i32, 0), app.armedPollTimeout(250));
+    try std.testing.expectEqual(@as(?*const fn () void, null), loop_wake.armedWake());
+    // Found once: the next sleep stays long and armed.
+    try std.testing.expectEqual(@as(i32, 250), app.armedPollTimeout(250));
     try std.testing.expectEqual(@as(?*const fn () void, shell_runtime.wakeLoop), loop_wake.armedWake());
 }
 
@@ -6810,6 +6876,7 @@ test "a /new handoff that is the first frame to keep the terminal's background o
 test "poll timeout stays active 8 ms while session picker loads" {
     var app = App{ .alloc = std.testing.allocator };
     defer app.lifecycle_runtime.deinit();
+    defer loop_wake.disarm();
 
     try std.testing.expectEqual(@as(i32, 250), App.loopPollTimeoutMs(&app, 8));
 
@@ -6829,6 +6896,7 @@ test "poll timeout is idle 250 ms while the picker's folder question waits on th
     const SessionPickerOpen = @import("core/session/session_persistence.zig").SessionPickerOpen;
     var app = App{ .alloc = std.testing.allocator };
     defer app.lifecycle_runtime.deinit();
+    defer loop_wake.disarm();
     const persistence = &app.screenAgent().session_persistence;
     persistence.session_picker.active = true;
     persistence.session_picker.load_state = .ready;
@@ -7204,6 +7272,12 @@ test "app teardown awaits a fork copy that a closed agent left running, so none 
     // An agent's close left its fork copy while the copy still runs.
     var hold: turn_capture.TestHold = .{};
     try hold.begin();
+    // The hold goes before the left copies are awaited, on every path, so a
+    // test that fails early neither hangs nor leaves the hold's watcher.
+    defer {
+        hold.release();
+        turn_capture.finishLeftForkCopies();
+    }
     const copy = try turn_capture.ForkCopy.startEmptyForTest();
     copy.leave();
     try std.testing.expectEqual(@as(usize, 1), turn_capture.leftForkCopiesForTest());
@@ -7220,10 +7294,9 @@ test "app teardown awaits a fork copy that a closed agent left running, so none 
     const traced = shutdownTraceOf(alloc, App.deinit);
     teardown_returned.store(true, .release);
     releaser.await(io);
+    // A teardown that did not await it left the copy, which the deferred end
+    // collects, so the next test starts with nothing of this one.
     const left = turn_capture.leftForkCopiesForTest();
-    // A teardown that did not await it left the copy; collected here, so the
-    // next test starts with nothing of this one.
-    turn_capture.finishLeftForkCopies();
     alloc.free(try traced);
     try std.testing.expectEqual(@as(usize, 0), left);
 }
@@ -8555,7 +8628,7 @@ test {
     _ = @import("core/input/horizontal_navigation.zig");
     _ = @import("core/input/edit_history.zig");
     _ = @import("core/input/vertical_navigation.zig");
-    _ = @import("core/app/input_selection_runtime.zig");
+    _ = @import("core/app/composer_clipboard.zig");
     _ = @import("ui/input/native_clear_probe.zig");
     _ = @import("ui/input/terminal_action_decoder.zig");
     _ = @import("ui/input/visual_layout.zig");
