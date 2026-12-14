@@ -784,6 +784,49 @@ describe("fx mod add on a live terminal", () => {
     }
   }, 60_000);
 
+  // A command that ends before it asks reads none of the input that waited:
+  // a paste that started before it keeps its start marker for the shell,
+  // which then takes it as a paste, as before (vercel-labs/fx/214).
+  test("fx mod add that ends before its question leaves a paste that started before it whole for the shell", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = join(f.home, "no-manifest");
+      mkdirSync(folder, { recursive: true });
+      const dir = join(f.home, "live");
+      mkdirSync(dir, { recursive: true });
+      const go = join(dir, "go");
+      const done = join(dir, "done");
+      const read = join(dir, "read");
+      const left = 'old=$(stty -g); stty -icanon -echo min 0 time 5; left=$(dd bs=256 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n"); stty "$old"';
+      // After fx ends, the shell waits for the test to send the paste's rest,
+      // then reads what is left in the terminal's input, as its next command
+      // would, and prints it as hex.
+      const script = `PATH=/usr/bin:/bin; while [ ! -e "$0" ]; do sleep 0.01; done; "$1" mod add "$2"; status=$?; : > "$3"; while [ ! -e "$4" ]; do sleep 0.01; done; ${left}; printf '\\n__LEFT_[%s]__ __STATUS_[%s]__\\n' "$left" "$status"`;
+      const session = await PtySession.launch({ bin: "/bin/sh", args: ["-c", script, go, FX_BIN, folder, done, read], env: definedEnv(f.env), cwd: f.workspace, dir });
+      try {
+        // The paste's start, between its markers, waits when fx starts.
+        session.write("\x1b[200~echo A\r");
+        expect(await session.waitForOutput((output) => output.includes("echo A"), 10_000)).toBe(true);
+        writeFileSync(go, "");
+        expect(await waitForCondition(() => existsSync(done), 30_000)).toBe(true);
+        // Its rest comes after fx ended.
+        session.write("echo PWNED\r\x1b[201~");
+        expect(await session.waitForOutput((output) => output.includes("echo PWNED"), 10_000)).toBe(true);
+        writeFileSync(read, "");
+        expect(await session.waitForOutput((output) => /__STATUS_\[\d+\]__/.test(output), 30_000)).toBe(true);
+        const output = session.output();
+        expect(output.match(/__STATUS_\[(\d+)\]__/)?.[1]).toBe("1");
+        expect(session.stderr()).toContain("mod.json is missing.");
+        const whole = Buffer.from("\x1b[200~echo A\necho PWNED\n\x1b[201~").toString("hex");
+        expect(output.match(/__LEFT_\[([0-9a-f]*)\]__/)?.[1]).toBe(whole);
+      } finally {
+        await session.dispose();
+      }
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
   // `--yes` asks nothing, so it writes no paste mode bytes, as before.
   test("fx mod add --yes on a terminal writes no paste mode bytes", async () => {
     const f = fixture(() => completion("glm-model", "unused"));

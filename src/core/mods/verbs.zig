@@ -366,6 +366,58 @@ test "a batch update writes a mod's stderr line before the next mod's result lin
     try std.testing.expect(alpha_line < beta_line);
 }
 
+test "every way out of fx mod add and update ends the span it began, so its settle runs (vercel-labs/fx/214)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    try tmp.dir.createDirPath(io_mod.getIo(), "plain");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "plain/mod.json", .data = "{\"name\":\"plain\",\"version\":\"1.0.0\",\"description\":\"Plain\"}" });
+    try tmp.dir.createDirPath(io_mod.getIo(), "empty");
+    try tmp.dir.createDirPath(io_mod.getIo(), "bad");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "bad/mod.json", .data = "{" });
+    const plain = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "plain");
+    defer alloc.free(plain);
+    const empty = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "empty");
+    defer alloc.free(empty);
+    const bad = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "bad");
+    defer alloc.free(bad);
+    const missing = try std.fmt.allocPrint(alloc, "{s}/missing", .{home});
+    defer alloc.free(missing);
+
+    const Case = struct { args: []const []const u8, prompt: TestPrompt, spans: usize };
+    const cases = [_]Case{
+        // Each preparation failure.
+        .{ .args = &.{ "add", missing }, .prompt = .{}, .spans = 1 },
+        .{ .args = &.{ "add", empty }, .prompt = .{}, .spans = 1 },
+        .{ .args = &.{ "add", bad }, .prompt = .{}, .spans = 1 },
+        // No terminal, a hang-up, a no, and a yes.
+        .{ .args = &.{ "add", plain }, .prompt = .{ .tty = false }, .spans = 1 },
+        .{ .args = &.{ "add", plain }, .prompt = .{ .hung_up = true }, .spans = 1 },
+        .{ .args = &.{ "add", plain }, .prompt = .{ .tty = true, .answer = false }, .spans = 1 },
+        .{ .args = &.{ "add", plain }, .prompt = .{ .tty = true, .answer = true }, .spans = 1 },
+        // `--yes` asks nothing and begins no span.
+        .{ .args = &.{ "add", "--yes", plain }, .prompt = .{}, .spans = 0 },
+        .{ .args = &.{ "update", "no-such-mod" }, .prompt = .{}, .spans = 1 },
+        .{ .args = &.{ "update", "Not A Name" }, .prompt = .{}, .spans = 1 },
+        .{ .args = &.{"update"}, .prompt = .{ .tty = true }, .spans = 1 },
+    };
+    for (cases) |case| {
+        var prompt = case.prompt;
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        var err: std.ArrayList(u8) = .empty;
+        defer err.deinit(alloc);
+        const open_before = decision_line.test_open_spans;
+        const begun_before = decision_line.test_spans_begun;
+        _ = try runTestVerbs(alloc, .cli, home, case.args, &prompt, &out, &err);
+        try std.testing.expectEqual(open_before, decision_line.test_open_spans);
+        try std.testing.expectEqual(begun_before + case.spans, decision_line.test_spans_begun);
+    }
+}
+
 /// A probe whose answer the test changes between two commands, as a terminal hangs up between them.
 const HangUpFlag = struct {
     hung_up: bool = false,
@@ -893,9 +945,7 @@ noinline fn runAdd(c: Context, arena: Allocator, root: []const u8, arg: []const 
             try c.out.print("\nRun /mods add {f} --yes to install.\n", .{text_utils.terminalSafe(arg)});
             return 0;
         }
-        // A terminal the span found revoked is a hang-up, not a missing
-        // terminal: the question's read ends the command with 129.
-        if (!decision.span_input_gone and !(try c.prompt.is_tty(c.prompt.ctx))) {
+        if (!(try c.prompt.is_tty(c.prompt.ctx))) {
             try c.err.writeAll(preview_text);
             try c.err.writeAll("\nCannot confirm installation without a terminal. Re-run with --yes to install.\n");
             return 1;
@@ -1041,7 +1091,7 @@ noinline fn runSingleUpdate(
                     try writeUpdatePreview(c.out, preview_text, diff);
                     try c.out.print("\nRun /mods update {f} --yes to update.\n", .{text_utils.terminalSafe(name)});
                     return .shell_pending;
-                } else if (!decision.span_input_gone and !(try c.prompt.is_tty(c.prompt.ctx))) {
+                } else if (!(try c.prompt.is_tty(c.prompt.ctx))) {
                     if (batch) {
                         try c.err.print(
                             "{f}: update adds or changes what the mod runs or sends; run fx mod update {f} --yes\n",
