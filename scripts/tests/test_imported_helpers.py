@@ -222,7 +222,7 @@ class CoveredTests(unittest.TestCase):
             ("a.b", ["a.b"], True),
             ("axb", ["a.b"], False),
             # `**/` matches zero folders too, as in GitHub's filter pattern
-            # cheat sheet (#6250's gate).
+            # cheat sheet.
             ("README.md", ["**/README.md"], True),
             ("a/b/README.md", ["**/README.md"], True),
             ("xREADME.md", ["**/README.md"], False),
