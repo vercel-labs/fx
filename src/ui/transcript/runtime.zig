@@ -159,7 +159,7 @@ const JoinedPageStore = struct {
     archived: []const TranscriptEntry,
     held: []const TranscriptEntry,
 
-    fn len(self: JoinedPageStore) usize {
+    pub fn len(self: JoinedPageStore) usize {
         return self.trimmed + self.archived.len + self.held.len;
     }
 
@@ -180,6 +180,11 @@ const JoinedPageStore = struct {
         return entry == .raw_bytes and
             entry.raw_bytes.class == .command_output and
             entry.raw_bytes.tail_trimmed;
+    }
+
+    fn trimmedRowsCost(entry: TranscriptEntry) usize {
+        if (!isEmptyTrimmedCommandOutput(entry)) return 1;
+        return @max(entry.raw_bytes.trimmed_rows, 1);
     }
 
     fn countsTowardPage(self: JoinedPageStore, index: usize) bool {
@@ -212,9 +217,15 @@ const JoinedPageStore = struct {
         return entry == .raw_bytes and entry.raw_bytes.class == .tool_status;
     }
 
+    /// What the entry adds to a page's render: an empty trimmed row stands
+    /// for the rows compacted into it, which the page draws from the replay.
+    pub fn cost(self: JoinedPageStore, index: usize) usize {
+        return trimmedRowsCost(self.entryAt(index) orelse return 1);
+    }
+
     fn sourceRange(self: JoinedPageStore, request: full_transcript_page.Request) full_transcript_page.SourceRange {
         const total = self.len();
-        var range = full_transcript_page.sourceRange(request, total);
+        var range = full_transcript_page.weightedSourceRange(request, self);
         if (range.start > self.trimmed and range.start < total and self.isEmptyTrimmedAt(range.start)) {
             while (range.start > self.trimmed and self.isEmptyTrimmedAt(range.start - 1)) {
                 range.start -= 1;
@@ -15727,7 +15738,8 @@ pub const TranscriptRuntime = struct {
         if (request.anchor == .archive) {
             // An older cycle's page comes from the cycle's own entries.
             const held = self.archiveFor(request.anchor.archive.back) orelse return error.TranscriptArchiveNotLoaded;
-            const range = full_transcript_page.sourceRange(request, held.runtime.notebook.entries.items.len);
+            const cycle = JoinedPageStore{ .archived = &.{}, .held = held.runtime.notebook.entries.items };
+            const range = full_transcript_page.weightedSourceRange(request, cycle);
             var source = try self.snapshotArchivedRange(held, request, range);
             source.range = range;
             return source;
