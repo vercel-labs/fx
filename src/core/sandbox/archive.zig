@@ -41,8 +41,17 @@ pub const ParsedEntry = struct {
     path: []const u8,
     kind: ExtractedKind,
     executable: bool,
+    /// Sanitized source permission bits (defaults to private `0o600` when absent;
+    /// strips setuid/setgid/sticky and group/other write bits, `vercel-labs/fx/226`).
+    mode: std.posix.mode_t = 0o600,
     data: []const u8,
 };
+
+fn sanitizeTarFileMode(raw_mode: u64) std.posix.mode_t {
+    if (raw_mode == 0) return 0o600;
+    const masked: std.posix.mode_t = @intCast(raw_mode & 0o755);
+    return masked | 0o600;
+}
 
 /// Writes a minimal POSIX ustar `.tar` containing `entries` to `dest_path` (mode 0600).
 /// Entry names must be plain relative names <= 100 bytes.
@@ -228,10 +237,12 @@ pub fn parseTarEntries(
             '0', 0 => {
                 total_file_bytes += size;
                 if (total_file_bytes > max_total_bytes) return error.ArchiveTooLarge;
+                const safe_mode = sanitizeTarFileMode(mode);
                 try entries.append(arena, .{
                     .path = clean_path,
                     .kind = .file,
-                    .executable = (mode & 0o111) != 0,
+                    .executable = (safe_mode & 0o111) != 0,
+                    .mode = safe_mode,
                     .data = data,
                 });
             },
@@ -334,8 +345,7 @@ pub fn extractGzipTarSafe(
                 if (std.Io.Dir.path.dirname(entry.path)) |parent_rel| {
                     try ensureRelativeDirSafe(zio, root_dir, parent_rel);
                 }
-                const mode: std.posix.mode_t = if (entry.executable) 0o755 else 0o644;
-                try writeRelativeFileSafe(zio, root_dir, entry.path, entry.data, mode);
+                try writeRelativeFileSafe(arena, zio, root_dir, entry.path, entry.data, entry.mode, allow_overwrite);
                 file_count += 1;
             },
         }
@@ -407,11 +417,13 @@ fn ensureRelativeDirSafe(zio: std.Io, root_dir: std.Io.Dir, rel_path: []const u8
 }
 
 fn writeRelativeFileSafe(
+    arena: Allocator,
     zio: std.Io,
     root_dir: std.Io.Dir,
     rel_path: []const u8,
     data: []const u8,
-    mode: std.posix.mode_t,
+    requested_mode: std.posix.mode_t,
+    allow_overwrite: bool,
 ) !void {
     var parent_dir = root_dir;
     var owned_parent = false;
@@ -429,10 +441,29 @@ fn writeRelativeFileSafe(
         break :blk std.Io.Dir.path.basename(rel_path);
     } else rel_path;
 
-    // Refuse overwriting a symlink at destination.
+    // Preserve restrictive permissions (`vercel-labs/fx/226`): never broaden an
+    // existing destination's mode, skip rewriting identical files on non-force
+    // pulls, and let `createFile` apply the process umask without an
+    // unconditional `chmod` to world-readable modes.
+    var effective_mode: std.posix.mode_t = requested_mode & 0o755;
+    if (effective_mode == 0) effective_mode = 0o600;
+    effective_mode |= 0o600;
+
     if (parent_dir.statFile(zio, base_name, .{ .follow_symlinks = false })) |st| {
         if (st.kind == .sym_link) return error.UnsafePath;
         if (st.kind == .file) {
+            const existing_mode: std.posix.mode_t = @intCast(st.permissions.toMode() & 0o777);
+            if (!allow_overwrite and st.size == data.len) {
+                var existing = parent_dir.openFile(zio, base_name, .{ .mode = .read_only }) catch null;
+                if (existing) |*ef| {
+                    defer ef.close(zio);
+                    if (io_mod.readFileToEnd(arena, ef, data.len + 1)) |existing_bytes| {
+                        if (std.mem.eql(u8, existing_bytes, data)) return;
+                    } else |_| {}
+                }
+            }
+            // Never broaden an existing file's permissions (e.g. keep 0600 private).
+            effective_mode = (effective_mode & existing_mode) | 0o600;
             // Removing an existing regular file before exclusive recreation; if another error occurs, createFile below reports it.
             parent_dir.deleteFile(zio, base_name) catch {};
         }
@@ -444,12 +475,10 @@ fn writeRelativeFileSafe(
     var file = try parent_dir.createFile(zio, base_name, .{
         .truncate = true,
         .exclusive = true,
-        .permissions = .fromMode(mode),
+        .permissions = .fromMode(effective_mode),
     });
     defer file.close(zio);
     try file.writeStreamingAll(zio, data);
-    // Applying the masked mode after write is best-effort on filesystems that ignore POSIX mode bits.
-    file.setPermissions(zio, .fromMode(mode)) catch {};
 }
 
 fn isZeroBlock(block: []const u8) bool {
@@ -707,4 +736,33 @@ fn fuzzSandboxPullArchive(_: void, smith: *std.testing.Smith) !void {
 
 test "sandbox_pull_archive decodes or rejects pull tarballs safely on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzSandboxPullArchive, .{ .corpus = &@import("fuzz_corpus").sandbox_pull_archive.* });
+}
+
+test "writeRelativeFileSafe preserves private 0600 permissions and never broadens existing files (fx/226)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const zio = io_mod.getIo();
+
+    // 1. Private 0600 tar entry stays 0600 (never broadened to 0644).
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), sanitizeTarFileMode(0o600));
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), sanitizeTarFileMode(0));
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), sanitizeTarFileMode(0o700));
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o755), sanitizeTarFileMode(0o4777));
+
+    try writeRelativeFileSafe(arena, zio, tmp.dir, "secret.env", "TOKEN=1\n", 0o600, false);
+    const st1 = try tmp.dir.statFile(zio, "secret.env", .{ .follow_symlinks = false });
+    try std.testing.expectEqual(@as(u32, 0), @as(u32, @intCast(st1.permissions.toMode())) & 0o077);
+
+    // 2. Re-pulling identical bytes without --force keeps 0600 untouched.
+    try writeRelativeFileSafe(arena, zio, tmp.dir, "secret.env", "TOKEN=1\n", 0o644, false);
+    const st2 = try tmp.dir.statFile(zio, "secret.env", .{ .follow_symlinks = false });
+    try std.testing.expectEqual(@as(u32, 0), @as(u32, @intCast(st2.permissions.toMode())) & 0o077);
+
+    // 3. Even --force overwrite with a 0644 tar entry never broadens existing 0600.
+    try writeRelativeFileSafe(arena, zio, tmp.dir, "secret.env", "TOKEN=2\n", 0o644, true);
+    const st3 = try tmp.dir.statFile(zio, "secret.env", .{ .follow_symlinks = false });
+    try std.testing.expectEqual(@as(u32, 0), @as(u32, @intCast(st3.permissions.toMode())) & 0o077);
 }
