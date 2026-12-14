@@ -2114,8 +2114,8 @@ describe("mods change a running fx", () => {
       await session.waitForText("live reply 2", TIMEOUT_MS);
       await session.waitForComposer(TIMEOUT_MS);
       await session.sendText("/skills list");
-      // "Workspace" is a filter label of the menu, so the menu has drawn before the list is checked.
-      const pane = await waitForPane(session, p => p.includes("Workspace"));
+      // The title shows the "< All >" tab, so the menu has drawn before the list is checked.
+      const pane = await waitForPane(session, p => p.includes("< All >"));
       expect(pane).not.toContain("live-check");
     } finally {
       if (session) await session.kill();
@@ -2365,11 +2365,15 @@ describe("mods change a running fx", () => {
       expect(starting).toMatch(/Working \(\d+s\)/);
       expect(starting).not.toMatch(/Loading skills|Starting|Thinking/);
       expect(chatMessagesSince(f, first).length).toBe(0);
+      // Every check that needs the locks is done; the held reply keeps the model running for the checks below.
+      held.locks.release();
 
       // Once the request goes out, the model runs, and with no reasoning from it the row still says Working.
       expect(await waitForCondition(() => chatMessagesSince(f, first).length === 1, TIMEOUT_MS)).toBe(true);
-      const running = await waitForPane(held.session, p => p.includes("Working") && !p.includes("Loading skills"));
-      expect(running).toContain("Working");
+      // The running turn's own row carries its token counts; the starting wait's row, which can still show just
+      // after the request left, has none.
+      const running = await waitForPane(held.session, p => /\(\d+s\) \(↑\d+/.test(p) && !p.includes("Loading skills"));
+      expect(running).toMatch(/Working \(\d+s\) \(↑\d+/);
       expect(running).not.toMatch(/Loading skills|Starting|Thinking/);
       release();
       await held.session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);

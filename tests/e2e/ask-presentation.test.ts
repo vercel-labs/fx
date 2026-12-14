@@ -36,8 +36,9 @@ import {
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
-import { expectShownFreeText, withoutCallDetails } from "./ask-tool-calls";
+import { SECRET_CUT_MARKER, expectShownFreeText, namesSecret, withoutCallDetails } from "./ask-tool-calls";
 import { PtySession } from "./pty-session";
+import { terminalModeWithoutPendin } from "./terminal-mode";
 
 const TIMEOUT = 30_000;
 const TERMINAL_FIXTURE_SHELL = terminalFixtureShell();
@@ -3934,7 +3935,8 @@ describe("fx ask web_fetch URLs", () => {
         expectShownFreeText(start?.target, call.shown, call.id);
         const end = events.find((event) => event.type === "tool_end" && event.call_id === call.id);
         expect(end, call.id).toBeDefined();
-        if (end.error !== undefined && call.errorNamesUrl !== false) expect(end.error, call.id).toContain(call.shown);
+        // The error is free text too, so one whose URL names a secret word, such as `token=`, is cut.
+        if (end.error !== undefined && call.errorNamesUrl !== false) expect(end.error, call.id).toContain(namesSecret(call.shown) ? SECRET_CUT_MARKER : call.shown);
       }
     }
   }, TIMEOUT * 2);
@@ -4028,6 +4030,8 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
       pid: join(root, "fx.pid"),
       go: join(root, "go"),
       approved: join(root, "approved"),
+      modeBefore: join(root, "stty.before"),
+      modeAfter: join(root, "stty.after"),
     };
     // With `prompt`, the model first asks to run a command that the person
     // must approve at an outside prompt; the command marks the approval.
@@ -4051,8 +4055,8 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
     const wait = `while [ ! -f ${shellQuote(files.go)} ]; do sleep 0.05; done`;
     const leftover = options.readLeftover ? `${LEFTOVER_READ}; ` : "";
     // The terminal's mode, as `stty -g` prints it, before and after fx ask.
-    const modeBefore = options.modeCheck ? "mode_before=$(stty -g); " : "";
-    const modeAfter = options.modeCheck ? `if [ "$(stty -g)" = "$mode_before" ]; then echo __MODE_SAME__; else echo __MODE_CHANGED__; fi; ` : "";
+    const modeBefore = options.modeCheck ? `stty -g > ${shellQuote(files.modeBefore)}; ` : "";
+    const modeAfter = options.modeCheck ? `stty -g > ${shellQuote(files.modeAfter)}; ` : "";
     const script = `${wait}; ${modeBefore}${fx}; code=$?; ${modeAfter}${leftover}echo "$code" > ${shellQuote(files.exit)}; printf '\\n__FX_EXIT_%s__\\n' "$code"`;
     const session = await TmuxSession.create({
       width: 80,
@@ -4241,7 +4245,10 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
     expect(exit?.trim()).toBe("0");
     await ask.session.waitForText("__FX_EXIT_0__", TIMEOUT);
     const scrollback = await ask.session.captureFullScrollback();
-    expect(scrollback).toContain("__MODE_SAME__");
+    const modeBefore = readFileSync(ask.files.modeBefore, "utf8").trim();
+    const modeAfter = readFileSync(ask.files.modeAfter, "utf8").trim();
+    expect(modeBefore).not.toBe("");
+    expect(terminalModeWithoutPendin(modeAfter)).toBe(terminalModeWithoutPendin(modeBefore));
     // No answer was owed, so fx ask held no mode and read nothing at its end.
     expect(ask.trace()).not.toContain("late probe answers");
     const left = LEFTOVER.exec(scrollback)?.[1];
@@ -4668,7 +4675,14 @@ describe("fx ask's late probe answers and pasted text", () => {
   test("a bracketed paste that pauses after its first line approves no later prompt, with no presentation", async () => {
     // No presentation: stdout goes to a file, the prompts stay on the terminal.
     const { root, home, workspace } = createShortRoot();
-    const files = { trace: join(root, "trace.log"), first: join(root, "approved-a"), second: join(root, "approved-b"), out: join(root, "out.txt") };
+    const files = {
+      trace: join(root, "trace.log"),
+      first: join(root, "approved-a"),
+      second: join(root, "approved-b"),
+      out: join(root, "out.txt"),
+      modeBefore: join(root, "stty.before"),
+      modeAfter: join(root, "stty.after"),
+    };
     mkdirSync(join(home, ".fx"), { recursive: true });
     writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ permission_mode: "ask", sandbox: "none" }));
     const gateway = startFakeGateway([
@@ -4683,7 +4697,11 @@ describe("fx ask's late probe answers and pasted text", () => {
       bin: "/bin/sh",
       // The terminal's mode is compared before and after fx: each prompt's
       // drop of waiting input reads with line editing off and puts it back.
-      args: ["-c", `old=$(stty -g); "$0" ask --no-save "do the task" 2>&1 >${shellQuote(files.out)}; [ "$old" = "$(stty -g)" ] && echo __MODE_SAME__ || echo __MODE_CHANGED__`, FX_BIN],
+      args: [
+        "-c",
+        `stty -g > ${shellQuote(files.modeBefore)}; "$0" ask --no-save "do the task" 2>&1 >${shellQuote(files.out)}; code=$?; stty -g > ${shellQuote(files.modeAfter)}; exit "$code"`,
+        FX_BIN,
+      ],
       env: ptyAskEnv(home, gateway, files.trace),
       cwd: workspace,
       dir,
@@ -4702,7 +4720,10 @@ describe("fx ask's late probe answers and pasted text", () => {
     await exitsZero(pty);
     expect(existsSync(files.first)).toBe(false);
     expect(existsSync(files.second)).toBe(false);
-    expect(pty.output()).toContain("__MODE_SAME__");
+    const modeBefore = readFileSync(files.modeBefore, "utf8").trim();
+    const modeAfter = readFileSync(files.modeAfter, "utf8").trim();
+    expect(modeBefore).not.toBe("");
+    expect(terminalModeWithoutPendin(modeAfter)).toBe(terminalModeWithoutPendin(modeBefore));
   }, TIMEOUT * 3);
 
   test("Ctrl+C at an approval prompt after a paste that never ended ends fx ask at once and approves nothing", async () => {

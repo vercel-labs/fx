@@ -10,6 +10,7 @@ const build_options = @import("build_options");
 // libfx's kernel loads no skills; its hosts send skills as instructions and host tools.
 const skills_built = !build_options.libfx_kernel;
 const agent_steps = @import("../../config/agent_steps.zig");
+const config_runtime = @import("../../config/config_runtime.zig");
 const context_limits = @import("../../config/context_limits.zig");
 const model_capabilities = @import("../../config/model_capabilities.zig");
 const model_provider = @import("../../config/model_provider.zig");
@@ -8652,6 +8653,28 @@ fn pushUnsafeNoRetryStatus(
 /// A turn that can never recover hands the user's prompt back to the composer
 /// so nothing typed is lost. Only genuine user turns restore: resumed recovery
 /// jobs and subagent turns keep their own state.
+/// fx's words for why it could not send a request, cut to what the status
+/// line takes, with a mark where it was cut, so a long reason still shows.
+/// Borrows `buf`.
+fn notSentCause(buf: *[runtime_request_recovery.max_cause_text_bytes]u8, words: []const u8) []const u8 {
+    if (words.len <= buf.len) return words;
+    const marker = "...";
+    const prefix = text_utils.utf8PrefixByBytes(words, buf.len - marker.len);
+    @memcpy(buf[0..prefix.len], prefix);
+    @memcpy(buf[prefix.len..][0..marker.len], marker);
+    return buf[0 .. prefix.len + marker.len];
+}
+
+test "a reason too long for the status line is cut at a whole character, with a mark" {
+    var buf: [runtime_request_recovery.max_cause_text_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("invalid gateway url", notSentCause(&buf, "invalid gateway url"));
+    const long = text_utils.repeat("é", 100);
+    const cut = notSentCause(&buf, long);
+    try std.testing.expectEqual(buf.len - 1, cut.len);
+    try std.testing.expect(std.mem.endsWith(u8, cut, "é..."));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(cut));
+}
+
 fn restorePromptAfterTerminalFailure(
     deps: *const AgentRuntimeDeps,
     job: QueuedPrompt,
@@ -8959,6 +8982,7 @@ pub fn processAgentPrompt(
         effective_lifecycle,
     );
     defer finalization.deinit();
+    finalization.noteOpeningPrompt(effective_job);
 
     var observed_error: ?anyerror = null;
     if (deps.observer) |observer| observer.beginTurn(job.prompt, job.resumed.checkpoint != null);
@@ -12068,6 +12092,13 @@ fn processQueuedPromptLoop(
             },
         };
         step_scope.stream_ctx = &stream_ctx;
+        // A step begins only once every tool of the step before it ended, so the turn works on this step from
+        // here, and its model has done nothing yet. Publishing that ends the tools phase the step before left
+        // set, so a steer during this step's compaction and its PreCompact hooks, or anything else that reads
+        // the phase, sees no tools to wait for, while a step's own tools still keep it waiting between its calls
+        // (`tests/e2e/tui-hooks.test.ts` "steering during a PreCompact hook after a step that ran tools stops the
+        // hook and joins the turn").
+        runtime_assistant_stream.publishTurnPhase(&stream_ctx, .working);
 
         if (earlier_run.toRestore()) |checkpoint| {
             earlier_run.restored = true;
@@ -12172,6 +12203,7 @@ fn processQueuedPromptLoop(
         request_recovery.sign_in_closed_flag = config.recovery_sign_in_closed_flag;
         request_recovery.end_flag = config.recovery_end_flag;
         request_recovery.model_pick_flag = config.recovery_model_pick_flag;
+        request_recovery.exit_flag = config.exit_flag;
         request_recovery.retry_budget_ms = config.recovery_retry_budget_ms;
         request_recovery.failure_noted = call_rows.hook();
         if (config.recovery_retry_budget_exhausted) |out| out.* = false;
@@ -12970,6 +13002,14 @@ fn processQueuedPromptLoop(
                 // No write goes before this send, so its record goes now.
                 request_recovery.flushRecord();
             }
+            // Every line the turn wrote, its prompt first, reaches the disk
+            // before the request leaves fx: a hard stop after the model has
+            // the prompt never loses it (`RULES.md` R3.4).
+            if (deps.sync_session_log) |sync| {
+                const sync_started_ns = io_mod.nanoTimestamp();
+                try sync(deps.ctx);
+                debug_trace.eventf("session", "synced_before_send", step_ctx, "sync_us={d}", .{@divTrunc(io_mod.nanoTimestamp() - sync_started_ns, std.time.ns_per_us)});
+            }
             // The write just made keeps the try of a resend of fx's own, so
             // the failed call before it shows now and a death from here on
             // leaves the same row after a resume.
@@ -13170,10 +13210,32 @@ fn processQueuedPromptLoop(
                 // start another tool, so a tool start ends the turn instead.
                 const reconciliation_tool_violation =
                     recovery_strategy == .reconcile_tool and stream_ctx.saw_tool_start;
+                // fx itself failed before the request left: nothing reached
+                // the provider and no tool started, so sending it again
+                // repeats no work. A host that can ask keeps the turn and
+                // waits for the person, saying why, also across a relaunch
+                // (`tests/tla/recovery/Recovery.tla` NotSentAsks).
+                const not_sent = network_failure == null and
+                    !cancel_requested and
+                    gateway_delivery.load() == .definitely_unsent and
+                    !stream_ctx.saw_tool_start and
+                    stream_ctx.raw_text.items.len == 0 and
+                    request_recovery.canAskUser();
+                var not_sent_words: [runtime_request_recovery.max_cause_text_bytes]u8 = undefined;
+                // A custom connection's own words name what to fix, as the
+                // turn's error notice did before.
+                const connection_words = if (not_sent) try config_runtime.configuredProviderMessage(arena, err) else null;
+                const failure_cause_text = if (not_sent)
+                    notSentCause(&cause_text_buf, connection_words orelse failure_diagnostic.humanText(&not_sent_words))
+                else
+                    cause_text;
                 // Network failures wait and resend through the recovery
-                // module. Any other thrown error keeps its terminal path.
+                // module, and so does a send fx could not make. Any other
+                // thrown error keeps its terminal path.
                 const failure_kind: ?runtime_request_recovery.Failure.Kind = if (network_failure) |evidence|
                     if (evidence.cause == .unreadable_reply) .unreadable else runtime_request_recovery.failureKind(failure_cause)
+                else if (not_sent)
+                    .not_sent
                 else
                     null;
                 const retryable = !cancel_requested and
@@ -13224,7 +13286,7 @@ fn processQueuedPromptLoop(
                 var delay_completed = true;
                 var steered_during_wait = false;
                 if (will_auto_retry) {
-                    _ = try request_recovery.failed(.{ .kind = failure_kind.?, .cause_text = cause_text });
+                    _ = try request_recovery.failed(.{ .kind = failure_kind.?, .cause_text = failure_cause_text });
                     if (!request_recovery.budgetExhausted()) {
                         var partial_assistant = stream_ctx.interruption_source_or("");
                         const wait = try step_cancel.waitForResend(&request_recovery, &stream_ctx, &partial_assistant, .{

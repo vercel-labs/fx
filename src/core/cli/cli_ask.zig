@@ -994,6 +994,9 @@ const AskContext = struct {
     /// ends commands.
     command_output_line_open: bool = false,
     command_output_mutex: std.Io.Mutex = .init,
+    /// In the JSON modes, the part of each command's output on stderr not
+    /// shown yet (`writeHeldCommandOutput`). Guarded by `command_output_mutex`.
+    held_command_output: std.ArrayList(HeldCommandOutput) = .empty,
     assistant_output: std.ArrayList(u8) = .empty,
     final_output: std.ArrayList(u8) = .empty,
     final_source: std.ArrayList(u8) = .empty,
@@ -1129,6 +1132,8 @@ const AskContext = struct {
         }
         self.assistant_output.deinit(self.alloc);
         self.final_output.deinit(self.alloc);
+        for (self.held_command_output.items) |*held| held.deinit(self.alloc);
+        self.held_command_output.deinit(self.alloc);
         self.final_source.deinit(self.alloc);
         self.notice_log.deinit(self.alloc);
         for (self.pending_tool_progress.items) |progress| progress.deinit(self.alloc);
@@ -3241,6 +3246,7 @@ fn takeToolCallRecords(ctx: *AskContext, alloc: Allocator) ![]ToolCallRecord {
 fn attachFinalResultsLocked(ctx: *AskContext) void {
     var used = std.bit_set.Dynamic.initEmpty(ctx.alloc, ctx.final_tool_results.items.len) catch {
         // Out of memory: the records go out without `result`, never with the tool's own output.
+        debug_trace.logf("ask", "event=final_results_dropped reason=OutOfMemory results={d}", .{ctx.final_tool_results.items.len});
         clearFinalResultsLocked(ctx);
         return;
     };
@@ -3264,8 +3270,7 @@ fn attachFinalResultsLocked(ctx: *AskContext) void {
         }
         if (!own_shown) if (own) |preview| preview.deinit(ctx.alloc);
     }
-    for (ctx.final_tool_results.items) |final| final.deinit(ctx.alloc);
-    ctx.final_tool_results.clearRetainingCapacity();
+    clearFinalResultsLocked(ctx);
 }
 
 fn clearFinalResultsLocked(ctx: *AskContext) void {
@@ -3341,6 +3346,7 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .commit_context_compaction = .{ .commit = commitContextCompaction },
         .append_turn_piece = if (ctx.v2 != null) SessionCallbacks.turnProgress else null,
         .save_recovery_record = if (ctx.v2 != null) SessionCallbacks.requestRecord else null,
+        .sync_session_log = if (ctx.v2 != null) SessionCallbacks.syncWritten else null,
         .turn_cancel = if (ctx.v2 != null) ctx.turnCancel() else null,
         .session_log_turns = ctx.v2 != null,
         .save_route_recovery_status = if (ctx.v2 != null) SessionCallbacks.routeRecoveryStatus else null,
@@ -3838,7 +3844,14 @@ fn writeBlockedActionGuidance(
     }
     try ctx.writeLine(headline);
     try ctx.writeStderr("fx ask: blocked action: ");
-    try ctx.writeStderr(label);
+    if (ctx.output_mode.capturesJson()) {
+        // The label names the call's command, which is free text.
+        const shown = try ask_tool_call_json.maskFreeText(ctx.alloc, label);
+        defer ctx.alloc.free(shown);
+        try ctx.writeStderr(shown);
+    } else {
+        try ctx.writeStderr(label);
+    }
     try ctx.writeStderr("\n");
     try ctx.writeStderr(hint);
 }
@@ -4501,10 +4514,13 @@ fn questionTextForAskCall(alloc: Allocator, call: ToolCall) !?[]u8 {
     if (question_value != .string) return null;
     const text = std.mem.trim(u8, question_value.string, " \t\r\n");
     if (text.len == 0) return null;
+    // The question is the model's free text, so it is cut as `arguments` is.
+    const shown = try ask_tool_call_json.maskFreeText(alloc, text);
+    defer alloc.free(shown);
     const max_question_text_bytes: usize = 256;
     return try alloc.dupe(
         u8,
-        text_utils.utf8PrefixByBytes(text, max_question_text_bytes),
+        text_utils.utf8PrefixByBytes(shown, max_question_text_bytes),
     );
 }
 
@@ -4676,6 +4692,20 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
 /// end open answer text end no line here. A leading run of them is dropped,
 /// and only one is written when it ends fx's own open line on stderr. A text
 /// ends its own line with at most one, so no blank line follows it either.
+/// `text` on stderr as `writeSeparateStderr` writes it, cut as free text
+/// (`ask_tool_call_json.maskFreeText`); a cut keeps the text's own last line
+/// break.
+fn writeFreeTextStderr(ctx: *AskContext, text: []const u8) !void {
+    const shown = try ask_tool_call_json.maskFreeText(ctx.alloc, text);
+    defer ctx.alloc.free(shown);
+    if (std.mem.endsWith(u8, text, "\n") and !std.mem.endsWith(u8, shown, "\n")) {
+        const ended = try ctx.alloc.print("{s}\n", .{shown});
+        defer ctx.alloc.free(ended);
+        return writeSeparateStderr(ctx, ended);
+    }
+    try writeSeparateStderr(ctx, shown);
+}
+
 fn writeSeparateStderr(ctx: *AskContext, text: []const u8) !void {
     const rest = std.mem.trimStart(u8, text, "\n");
     if (rest.len < text.len and ctx.stderr_line_open.load(.acquire)) try ctx.writeStderr("\n");
@@ -5073,7 +5103,16 @@ fn publishPendingToolProgress(ctx: *AskContext, call_id: []const u8, text: []con
         pending.visible = true;
         return;
     }
-    try ctx.writeStderr(text);
+    if (ctx.output_mode.capturesJson()) {
+        // The progress line names the call's command, such as `Running
+        // <command>`, so the JSON modes, whose stderr scripts and CI logs
+        // keep, cut it as free text.
+        const shown = try ask_tool_call_json.maskFreeText(ctx.alloc, text);
+        defer ctx.alloc.free(shown);
+        try ctx.writeStderr(shown);
+    } else {
+        try ctx.writeStderr(text);
+    }
     try ctx.writeStderr("\n");
     pending.visible = true;
 }
@@ -5270,14 +5309,23 @@ fn pushDiffBlock(raw_ctx: *anyopaque, payload: agent_runtime.DiffEntryPayload) !
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (ctx.presenter) |presenter| return presenter.pushDiffBlock(payload);
     defer diff_mod.freeDiffEntryPayload(std.heap.c_allocator, payload);
+    // A diff shows a file's lines, which are free text.
+    if (ctx.output_mode.capturesJson()) return writeFreeTextStderr(ctx, payload.preview);
     try ctx.writeStderr(payload.preview);
 }
 
-fn pushCommandOutputComplete(raw_ctx: *anyopaque, _: ?types.ToolLifecycleId) !void {
+fn pushCommandOutputComplete(raw_ctx: *anyopaque, id: ?types.ToolLifecycleId) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (ctx.output_mode.isTerminal()) return;
     ctx.command_output_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.command_output_mutex.unlock(io_mod.getIo());
+    if (ctx.output_mode.capturesJson()) {
+        if (heldCommandOutputIndex(ctx, if (id) |value| value.call_id else "")) |index| {
+            var held = ctx.held_command_output.swapRemove(index);
+            defer held.deinit(ctx.alloc);
+            if (!held.cut and held.pending.items.len > 0) try writeHeldCommandOutputLine(ctx, &held, held.pending.items);
+        }
+    }
     if (!ctx.command_output_line_open) return;
     try ctx.writeStderr("\n");
     ctx.command_output_line_open = false;
@@ -5326,13 +5374,81 @@ fn formatToolExecutionError(_: *anyopaque, arena: Allocator, tool_name: []const 
     return tool_result_errors.formatToolExecutionErrorJson(arena, tool_name, err);
 }
 
-fn onCommandOutputChunk(raw_ctx: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, chunk: []const u8) !void {
+fn onCommandOutputChunk(raw_ctx: *anyopaque, id: ?types.ToolLifecycleId, _: command_output_content.Stream, chunk: []const u8) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (ctx.output_mode.isTerminal()) return;
     ctx.command_output_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.command_output_mutex.unlock(io_mod.getIo());
+    if (ctx.output_mode.capturesJson()) return writeHeldCommandOutput(ctx, if (id) |value| value.call_id else "", chunk);
     try ctx.writeStderr(chunk);
     if (chunk.len > 0) ctx.command_output_line_open = chunk[chunk.len - 1] != '\n';
+}
+
+/// One command's output that the JSON modes hold back from stderr: the line
+/// not ended yet, and whether a line named a secret, after which none of the
+/// rest shows.
+const HeldCommandOutput = struct {
+    call_id: []u8,
+    pending: std.ArrayList(u8) = .empty,
+    cut: bool = false,
+
+    fn deinit(self: *HeldCommandOutput, alloc: Allocator) void {
+        alloc.free(self.call_id);
+        self.pending.deinit(alloc);
+    }
+};
+
+/// The longest line the JSON modes hold back; a longer one shows in parts,
+/// each cut as free text.
+const held_command_line_max_bytes = 64 * 1024;
+
+fn heldCommandOutputIndex(ctx: *AskContext, call_id: []const u8) ?usize {
+    for (ctx.held_command_output.items, 0..) |held, index| {
+        if (std.mem.eql(u8, held.call_id, call_id)) return index;
+    }
+    return null;
+}
+
+/// Command output on stderr in the JSON modes, whose stderr scripts and CI
+/// logs keep: a whole line at a time, each cut as free text
+/// (`ask_tool_call_json.maskFreeText`), and nothing of the command after a
+/// line that names a secret, which a marker line replaces. A chunk can end
+/// inside a word, so a line shows only once it ends. Caller holds
+/// `command_output_mutex`.
+fn writeHeldCommandOutput(ctx: *AskContext, call_id: []const u8, chunk: []const u8) !void {
+    const index = heldCommandOutputIndex(ctx, call_id) orelse blk: {
+        const owned_id = try ctx.alloc.dupe(u8, call_id);
+        errdefer ctx.alloc.free(owned_id);
+        try ctx.held_command_output.append(ctx.alloc, .{ .call_id = owned_id });
+        break :blk ctx.held_command_output.items.len - 1;
+    };
+    const held = &ctx.held_command_output.items[index];
+    if (held.cut) return;
+    try held.pending.appendSlice(ctx.alloc, chunk);
+    while (std.mem.findScalar(u8, held.pending.items, '\n')) |line_end| {
+        try writeHeldCommandOutputLine(ctx, held, held.pending.items[0 .. line_end + 1]);
+        if (held.cut) return;
+        held.pending.replaceRangeAssumeCapacity(0, line_end + 1, &.{});
+    }
+    if (held.pending.items.len > held_command_line_max_bytes) {
+        try writeHeldCommandOutputLine(ctx, held, held.pending.items);
+        held.pending.clearRetainingCapacity();
+    }
+}
+
+fn writeHeldCommandOutputLine(ctx: *AskContext, held: *HeldCommandOutput, line: []const u8) !void {
+    if (ask_tool_call_json.holdsSecretWord(line)) {
+        held.cut = true;
+        held.pending.clearRetainingCapacity();
+        if (ctx.command_output_line_open) try ctx.writeStderr("\n");
+        try ctx.writeStderr(ask_tool_call_json.secret_cut_marker ++ "]\n");
+        ctx.command_output_line_open = false;
+        return;
+    }
+    const shown = try ask_tool_call_json.maskFreeText(ctx.alloc, line);
+    defer ctx.alloc.free(shown);
+    try ctx.writeStderr(shown);
+    if (shown.len > 0) ctx.command_output_line_open = shown[shown.len - 1] != '\n';
 }
 
 fn onMcpProgress(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
@@ -6113,8 +6229,11 @@ fn renderToolEndEventJson(alloc: Allocator, event: ToolEndEvent) ![]u8 {
     try out.writer.writeAll(",\"status\":");
     try text_utils.writeJsonCompact(event.status, &out.writer);
     if (event.err_text) |text| {
+        // An error can name the call's command, which is free text.
+        const shown = try ask_tool_call_json.maskFreeText(alloc, text);
+        defer alloc.free(shown);
         try out.writer.writeAll(",\"error\":");
-        try text_utils.writeJsonCompact(text, &out.writer);
+        try text_utils.writeJsonCompact(shown, &out.writer);
     }
     try ask_tool_call_json.writeTimeField(&out.writer, "ended_at", event.times.ended_ms);
     try out.writer.print(",\"duration_ms\":{d}", .{event.times.durationMs()});
@@ -6794,7 +6913,7 @@ fn testProcessQueuedPromptRepeatsSkillDiagnostic(agent: *agent_runtime.Agent, de
     try std.testing.expectEqual(@as(usize, 0), cfg.context_limits.skill_catalog_bytes.effectiveBytes());
     const diagnostics = [_]skill_runtime.SkillDiagnostic{.{
         .path = "/tmp/bad-skill/SKILL.md",
-        .source = .workspace_shared,
+        .source = .workspace_fx,
         .scope = .candidate,
         .cause = .{ .invalid_metadata = .missing_name },
     }};
@@ -7000,7 +7119,7 @@ fn testLoadTruncatedSkillsWithDiagnostic(
         .name = name,
         .description = description,
         .path = path,
-        .source = .workspace_shared,
+        .source = .workspace_fx,
     };
 
     const diagnostics = try alloc.alloc(skill_runtime.SkillDiagnostic, 1);
@@ -7009,7 +7128,7 @@ fn testLoadTruncatedSkillsWithDiagnostic(
     errdefer alloc.free(diagnostic_path);
     diagnostics[0] = .{
         .path = diagnostic_path,
-        .source = .workspace_shared,
+        .source = .workspace_fx,
         .scope = .candidate,
         .cause = .{ .invalid_metadata = .missing_name },
     };
@@ -11683,6 +11802,7 @@ test "fx ask json gives each tool call its call id, masked arguments, times, and
         .call = .{ .id = "call_shell_1", .name = "shell", .arguments_json = "{}" },
         .output = model_output,
         .status = .success,
+        .hook_replaced = false,
     } });
 
     const result = try takePromptRunResult(&ctx, alloc);
@@ -11759,7 +11879,7 @@ test "fx ask json masks a tool's whole output before the runtime's budget can cu
     const own_output = "1\tname: demo\n2\tdeploy_token:\n3\t  opaque-head-part\n4\t  opaque-tail-part\n";
     const budgeted = "1\tname: demo\n[... output cut ...]\n4\t  opaque-tail-part\n";
     try appendToolCallRecord(&ctx, .{ .id = "big", .name = "read_file", .arguments_json = "{\"path\":\"c.yaml\"}" }, "success", .{ .model_output = own_output }, null, null);
-    observer.emit(.{ .tool_result = .{ .call = .{ .id = "big", .name = "read_file", .arguments_json = "{}" }, .output = budgeted, .status = .success } });
+    observer.emit(.{ .tool_result = .{ .call = .{ .id = "big", .name = "read_file", .arguments_json = "{}" }, .output = budgeted, .status = .success, .hook_replaced = false } });
 
     const result = try takePromptRunResult(&ctx, alloc);
     defer result.deinit(alloc);
@@ -14374,6 +14494,7 @@ test "fx ask shows the same start and end times for a tool call in its stream ev
         .call = .{ .id = "denied", .name = "read_file", .arguments_json = "{}" },
         .output = "denied",
         .status = .failure,
+        .hook_replaced = false,
     } });
     try appendToolCallRecord(&ctx, .{ .id = "denied", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" }, "error", .{ .status = .failure, .model_output = "denied" }, .rejected, "rejected");
 

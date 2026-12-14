@@ -931,7 +931,11 @@ const AcpContext = struct {
             else => null,
         };
         defer if (parsed_arguments) |*parsed| parsed.deinit();
-        const raw_input = if (parsed_arguments) |*parsed| parsed.value else null;
+        // Arguments that did not read show none, also when the runtime stood
+        // `{}` in for them, as `fx ask` shows them (`arguments` is null).
+        const raw_input = if (call.argument_integrity != .valid)
+            null
+        else if (parsed_arguments) |*parsed| parsed.value else null;
 
         // A check for another agent's call says whose it is, so main's screen
         // never shows it as main's own.
@@ -4153,6 +4157,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .push_route_recovery_status = pushRouteRecoveryStatus,
         .save_route_recovery_status = SessionCallbacks.routeRecoveryStatus,
         .save_recovery_record = if (session.sink.keeps(.request_records)) SessionCallbacks.requestRecord else null,
+        .sync_session_log = if (session.sink.keeps(.request_records)) SessionCallbacks.syncWritten else null,
         .push_tool_lifecycle = pushToolLifecycle,
         .push_diff_block = pushDiffBlock,
         .push_system_notice = pushSystemNotice,
@@ -6101,6 +6106,7 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
                 .id = started.id.call_id,
                 .name = started.tool_name,
                 .arguments_json = started.arguments_json orelse "{}",
+                .argument_integrity = started.argument_integrity,
                 .resolved_display_target = started.resolved_display_target,
             });
         },
@@ -9549,6 +9555,14 @@ test "ACP pending tool_call updates keep provider ids stable and dedupe" {
         .arguments_json = "{",
         .argument_integrity = .malformed_json,
     });
+    // The runtime's start event carries `{}` in place of arguments that did
+    // not read, which parses; it still shows none.
+    _ = try ctx.sendToolCallPending(alloc, .{
+        .id = "malformed_placeholder_call",
+        .name = "read_file",
+        .arguments_json = "{}",
+        .argument_integrity = .malformed_json,
+    });
     try capture.sync(io_mod.getIo());
 
     var captured_file = try tmp.dir.openFile(io_mod.getIo(), "acp-tool-call.jsonl", .{});
@@ -9571,13 +9585,13 @@ test "ACP pending tool_call updates keep provider ids stable and dedupe" {
             try std.testing.expectEqualStrings("ls", raw_input.get("command").?.string);
             try std.testing.expectEqualStrings("[REDACTED]", raw_input.get("api_key").?.string);
             pending_count += 1;
-        } else if (std.mem.eql(u8, call_id, "malformed_call")) {
+        } else if (std.mem.eql(u8, call_id, "malformed_call") or std.mem.eql(u8, call_id, "malformed_placeholder_call")) {
             try std.testing.expect(update.get("rawInput") == null);
             malformed_count += 1;
         }
     }
     try std.testing.expectEqual(@as(usize, 1), pending_count);
-    try std.testing.expectEqual(@as(usize, 1), malformed_count);
+    try std.testing.expectEqual(@as(usize, 2), malformed_count);
 }
 
 test "FXC-2296: sendToolCallPending allocation sweep returns OutOfMemory and never WriteFailed" {
