@@ -688,6 +688,50 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "confirming /permissions remember on a subagent's screen while its parent's run works plays no attention sound",
+  async () => {
+    const childEnd = heldReply();
+    await withSubagentRun(async (body) => {
+      if (!isMainRequest(body)) {
+        if (body.includes('"child_cmd"')) {
+          await childEnd.promise;
+          return sseText("child_done", "CHILD_DONE");
+        }
+        return sseToolCalls([{ id: "child_cmd", tool: "shell", input: { request: { action: "run", command: "curl -s -m 1 http://127.0.0.1:9/ || true" } } }]);
+      }
+      const latest = latestUserText(body);
+      if (latest.includes("RUN_USER again")) return sseText(`main_again_${body.length}`, "MAIN_AGAIN");
+      if (latest.includes("CHILD_DONE")) return sseText(`main_saw_${body.length}`, "MAIN_SAW_DONE");
+      if (body.includes('"main_deny"')) return sseText(`main_denied_${body.length}`, "MAIN_DENIED");
+      // Main answers its subagent's approval itself.
+      if (latest.includes("I wait for your approval")) {
+        return sseToolCalls([{ id: "main_deny", tool: "subagent", input: { request: { action: "deny", agent: "worker", message: "Not needed." } } }]);
+      }
+      if (!body.includes('"main_sub"')) return sseToolCalls([messageSubagent("main_sub", "worker", "WORK_TASK")]);
+      return sseText(`main_reply_${body.length}`, `MAIN_REPLY_${body.length}`);
+    }, async (session, trace) => {
+      await session.sendText("RUN_USER go");
+      // Main denied the approval and ended its turn; the run it started still works.
+      await session.waitForReplyAndTurnEnd("MAIN_DENIED", TIMEOUT);
+      await showAgent(session, "worker");
+      await session.sendText('/permissions remember allow shell {"request":{"action":"run","command":"echo hi"}}');
+      await session.waitForText("Remember allow for this saved session", TIMEOUT);
+      await session.sendKeys("2");
+      await session.waitForPane((pane) => !pane.includes("Remember allow for this saved session"), TIMEOUT);
+      childEnd.release();
+      await showAgent(session, "main");
+      await session.waitForReplyAndTurnEnd("MAIN_SAW_DONE", TIMEOUT);
+      const final = await endOneMoreTurn(session, trace);
+      expect(traceLines(final, "sound play kind=attention_required")).toEqual([]);
+    }, {
+      permissionMode: "auto",
+      gateway: { classifierResponses: Array.from({ length: 8 }, () => () => reviewerRefuses()) },
+    });
+  },
+  TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
   "a monitor event plays no turn-end sound while any monitor runs, and the last monitor's last event does",
   async () => {
     // Each step of the command waits for a file the test writes, so each
