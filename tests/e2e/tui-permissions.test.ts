@@ -2902,7 +2902,7 @@ describe.skipIf(!tmuxAvailable())("TUI file approval on a large or busy terminal
       // whole, and every row it painted must be on screen.
       await waitForFileApproval(session, { timeoutMs: TIMEOUT });
       // Key 1 is refused while a resize still settles
-      // (`file_approval_confirmation_blocked`), so wait for the last one's
+      // (`approval_answer_blocked`), so wait for the last one's
       // reset to commit.
       await waitForTrace(tracePath, (trace) => {
         const sinceResize = trace.slice(resizedAt);
@@ -3315,3 +3315,59 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT * 3,
 );
+
+// A file approval asked while the pane is below fx's 5-row minimum is never on
+// screen, so no yes key may answer it until a frame shows it (FXC-4491).
+describe.skipIf(!tmuxAvailable())("tui: unseen file approval", () => {
+  for (const key of ["Enter", "1"] as const) {
+    test(`a file approval asked while the pane is too small takes no ${key}, then answers once it shows`, async () => {
+      const root = createIsolatedRoot();
+      const target = join(root.workspace, "unseen.txt");
+      const tracePath = join(root.root, "trace.log");
+      let release!: () => void;
+      let requested!: () => void;
+      const released = new Promise<void>((resolve) => (release = resolve));
+      const wasRequested = new Promise<void>((resolve) => (requested = resolve));
+      const gateway = startFakeGateway([
+        async () => {
+          requested();
+          await released;
+          return toolCall("unseen_write", "write_file", { path: "unseen.txt", content: "written after it showed\n" });
+        },
+        finalText("unseen file approval handled"),
+      ]);
+      const { session } = await launch(root, gateway, {}, {
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "input,permission,resize",
+      });
+      const traceHas = (needle: string) => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes(needle);
+      const waitTrace = async (needle: string) => {
+        const deadline = Date.now() + TIMEOUT;
+        while (!traceHas(needle)) {
+          if (Date.now() > deadline) throw new Error(`timed out waiting for ${needle}`);
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      };
+      await session.sendText("Create the unseen fixture.");
+      await wasRequested;
+      await session.resizeWindow(120, 4, 0);
+      await waitTrace("invalid_dimensions err=TerminalTooSmall");
+      release();
+      await waitTrace("event=permission_requested");
+      expect((await session.capturePaneGrid()).join("\n")).not.toContain(APPLY_QUESTION);
+
+      if (key === "Enter") await session.sendKeys("Enter");
+      else await session.sendLiteralText(key);
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      expect(existsSync(target)).toBe(false);
+      expect(traceHas("event=permission_decision")).toBe(false);
+
+      await session.resizeWindow(120, 40, 0);
+      await waitForFileApproval(session, { required: ["unseen.txt"] });
+      expect(existsSync(target)).toBe(false);
+      await decide(session, 1);
+      await session.waitForText("unseen file approval handled", TIMEOUT);
+      expect(readFileSync(target, "utf8")).toBe("written after it showed\n");
+    }, TIMEOUT * 3);
+  }
+});

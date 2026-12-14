@@ -5462,3 +5462,109 @@ describe("terminal status signals on a direct PTY", () => {
     TIMEOUT * 2,
   );
 });
+
+async function waitForTraceLine(tracePath: string, needle: string, label: string) {
+  const seen = await waitForCondition(
+    () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes(needle),
+    TIMEOUT,
+  );
+  if (!seen) throw new Error(`timed out waiting for ${label}: ${needle}`);
+}
+
+function approvalAnswersIn(tracePath: string): string[] {
+  return readFileSync(tracePath, "utf8")
+    .split("\n")
+    .filter((line) => line.includes("event=permission_decision"));
+}
+
+// A pane below fx's 5-row minimum draws no frame, so an approval asked then is
+// never on screen (FXC-4491). A yes key must wait for the frame that shows it.
+describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
+  for (const key of ["Enter", "1", "2"] as const) {
+    test(`a command approval asked while the pane is too small takes no ${key}, then answers once it shows`, async () => {
+      const held = controlledGatewayResponse(outerCommandCall());
+      const ctx = await launchScenario([held.next, outerText("unseen approval handled")], "input,permission,resize");
+      const marker = join(ctx.root.workspace, "generic-preview-accepted.txt");
+      await ctx.session.sendText("Run the generic approval fixture.");
+      await held.requested;
+      await ctx.session.resizeWindow(120, 4, 0);
+      await waitForTraceLine(ctx.tracePath, "invalid_dimensions err=TerminalTooSmall", "too-small resize");
+      held.release();
+      await waitForTraceLine(ctx.tracePath, "event=permission_requested", "approval asked while too small");
+      expect((await ctx.session.capturePaneGrid()).join("\n")).not.toContain(APPROVAL_PROMPT);
+
+      if (key === "Enter") await ctx.session.sendKeys("Enter");
+      else await ctx.session.sendLiteralText(key);
+      await Bun.sleep(1500);
+      expect(existsSync(marker)).toBe(false);
+      expect(approvalAnswersIn(ctx.tracePath)).toEqual([]);
+
+      await ctx.session.resizeWindow(120, 40, 0);
+      const shown = await ctx.session.waitForText(APPROVAL_PROMPT, TIMEOUT);
+      // The dropped key left the selection on the first choice.
+      expect(shown).toContain("❯ 1. Yes");
+      expect(existsSync(marker)).toBe(false);
+
+      await ctx.session.sendKeys("Enter");
+      await ctx.session.waitForText("unseen approval handled", TIMEOUT);
+      expect(existsSync(marker)).toBe(true);
+      expect(approvalAnswersIn(ctx.tracePath)).toHaveLength(1);
+    }, 90_000);
+  }
+
+  // The person must see what a yes grants: the command's first row and the
+  // whole label of the selected choice, whose words state the grant's scope.
+  test("a command approval whose command is not on screen takes no yes, says why, and still takes No", async () => {
+    const ctx = await openApprovalPrompt("hidden command approval", { FX_TRACE_SCOPES: "input,permission" });
+    const marker = join(ctx.root.workspace, "generic-preview-accepted.txt");
+    await ctx.session.resizeWindow(30, 5, 0);
+    const small = await ctx.session.waitForText("Widen to see the command", TIMEOUT);
+    expect(small).not.toContain("touch");
+    await ctx.session.sendKeys("Enter");
+    await ctx.session.sendLiteralText("1");
+    await Bun.sleep(1500);
+    expect(existsSync(marker)).toBe(false);
+    expect(approvalAnswersIn(ctx.tracePath)).toEqual([]);
+    expect(readFileSync(ctx.tracePath, "utf8")).toContain("approval_answer_blocked");
+
+    await ctx.session.sendLiteralText("3");
+    await waitForTraceLine(ctx.tracePath, "event=permission_decision", "the denial");
+    // The reply is wider than 30 columns, so read it at a size that holds it.
+    await ctx.session.resizeWindow(120, 40, 0);
+    await ctx.session.waitForText("hidden command approval handled", TIMEOUT);
+    expect(existsSync(marker)).toBe(false);
+    const answers = approvalAnswersIn(ctx.tracePath);
+    expect(answers).toHaveLength(1);
+    expect(answers[0]).toContain("decision=deny");
+  }, 60_000);
+
+  test("in a narrow pane a choice whose label is cut takes no Enter, and a whole one does", async () => {
+    const ctx = await openApprovalPrompt("narrow approval", { FX_TRACE_SCOPES: "input,permission" });
+    const marker = join(ctx.root.workspace, "generic-preview-accepted.txt");
+    await ctx.session.resizeWindow(40, 8, 0);
+    await ctx.session.waitForPane((pane) => pane.includes("touch") && pane.includes("❯ 1. Yes"), TIMEOUT);
+    await ctx.session.sendKeys("Down");
+    const second = await ctx.session.waitForText("❯ 2. Yes, and", TIMEOUT);
+    expect(second).not.toContain("this exact command");
+    await ctx.session.sendKeys("Enter");
+    await Bun.sleep(1500);
+    expect(existsSync(marker)).toBe(false);
+    expect(approvalAnswersIn(ctx.tracePath)).toEqual([]);
+
+    await ctx.session.sendKeys("Up");
+    await ctx.session.waitForText("❯ 1. Yes", TIMEOUT);
+    await ctx.session.sendKeys("Enter");
+    await ctx.session.waitForText("narrow approval handled", TIMEOUT);
+    expect(existsSync(marker)).toBe(true);
+    const answers = approvalAnswersIn(ctx.tracePath);
+    expect(answers).toHaveLength(1);
+    expect(answers[0]).toContain("decision=once");
+  }, 60_000);
+
+  test("a command approval at a normal size answers an Enter at once", async () => {
+    const ctx = await openApprovalPrompt("seen approval", { FX_TRACE_SCOPES: "input,permission" });
+    await ctx.session.sendKeys("Enter");
+    await ctx.session.waitForText("seen approval handled", TIMEOUT);
+    expect(existsSync(join(ctx.root.workspace, "generic-preview-accepted.txt"))).toBe(true);
+  }, 60_000);
+});

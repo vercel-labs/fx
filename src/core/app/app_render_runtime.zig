@@ -38,6 +38,7 @@ const event_loop = @import("../../ui/event_loop.zig");
 const surface_frame = @import("../../ui/footer/surface_frame.zig");
 const surface_invalidation = @import("../../ui/footer/surface_invalidation.zig");
 const interaction_state = @import("../../ui/footer/interaction_state.zig");
+const approval_ui = @import("../../ui/footer/approval_ui.zig");
 const approval_prompt = @import("../permissions/approval_prompt.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
 const picker_presentation = @import("../../ui/footer/picker_presentation.zig");
@@ -90,11 +91,42 @@ const FrameAttemptResult = struct {
     yolo_warning_visible: bool = false,
     pending_prompt_presented: bool = false,
     file_picker_receipt: ?input_completion_runtime.FilePickerReceipt = null,
+    /// What this frame showed of an inline approval, recorded once it commits.
+    approval_receipt: ?interaction_state.ApprovalScreenCommit = null,
 
     fn is_committed(self: FrameAttemptResult) bool {
         return self.shadow_state.is_committed();
     }
 };
+
+/// What an inline frame showed of `approval`, or null when the footer could
+/// not hold the whole panel. Inline is chosen only when the panel fits, so a
+/// footer band at its natural height shows the command, or the request, whole.
+fn inlineApprovalReceipt(
+    approval: ?approval_prompt.Projection,
+    layout: types.Layout,
+    footer_shown: bool,
+    footer_band: render_engine.paint_plan.FrameBand,
+    footer_natural_rows: ?u16,
+) ?interaction_state.ApprovalScreenCommit {
+    const shown = approval orelse return null;
+    if (!footer_shown or shown.request.file != null) return null;
+    const natural_rows = footer_natural_rows orelse return null;
+    if (footer_band.isEmpty() or footer_band.bottom < footer_band.top) return null;
+    if (footer_band.bottom - footer_band.top + 1 < natural_rows) return null;
+    const labels_whole = approval_ui.approvalChoiceLabelsWhole(shown, layout.cols);
+    return .{
+        .request_id = shown.request.id,
+        .rows = layout.rows,
+        .cols = layout.cols,
+        .identity_visible = true,
+        .all_decision_controls_visible = labels_whole[0] and labels_whole[1] and labels_whole[2],
+        .changed_or_notice_visible = false,
+        .document_scrollable = false,
+        .choice_index = shown.choice_index,
+        .choice_labels_whole = labels_whole,
+    };
+}
 
 const InlineRenderReconciliation = struct {
     alternate_screen_owns_rendering: bool = false,
@@ -1485,6 +1517,11 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(App, "noteFirstFrameForModelCache")) {
                 if (snapshot.reasons.contains(.first_frame)) App.noteFirstFrameForModelCache(app);
             }
+            if (comptime @hasField(App, "approval_screen")) {
+                if (result.approval_receipt) |receipt| {
+                    app.approval_screen.recordScreenCommit(receipt.request_id, receipt);
+                }
+            }
             if (comptime @hasDecl(App, "notePendingFrameCommitted")) {
                 if (result.pending_prompt_presented) {
                     App.notePendingFrameCommitted(app, agent);
@@ -1760,6 +1797,10 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
             const visible_approval = shownApproval(app, agent);
+            // An approval counts as shown only once this frame commits it.
+            if (comptime @hasField(App, "approval_screen")) {
+                if (visible_approval != null) app.approval_screen.invalidateScreenCommit();
+            }
             {
                 footer_ctx.transcript_depth = presentation_shell.transcriptPresentationDepth();
                 if (presentation_shell.fullTranscriptActive()) {
@@ -2348,6 +2389,16 @@ pub fn Runtime(comptime App: type) type {
                 // The committed pending UI permits adoption even when its preview
                 // would overwrite the flow endpoint. Adoption writes the real card.
                 .pending_prompt_presented = pending_submission_card and (pending_paint_ctx != null or pending_preview_deferred),
+                .approval_receipt = if (result.is_committed())
+                    inlineApprovalReceipt(
+                        visible_approval,
+                        app.shell.layout,
+                        presentation_commits_transcript and !presentation_shell.fullTranscriptActive(),
+                        footer_frame.paint.footer_band,
+                        if (footer_measurement) |*measurement| measurement.frameLayoutMeasurement().natural_rows else null,
+                    )
+                else
+                    null,
                 .file_picker_receipt = if (result.is_committed() and presentation_commits_transcript and
                     footer_measurement != null and footer_measurement.?.show_picker and
                     footer_measurement.?.picker_kind == .file and footer_measurement.?.picker_rows > 0)
@@ -2437,10 +2488,12 @@ pub fn Runtime(comptime App: type) type {
                 .request_id = request.id,
                 .rows = app.shell.layout.rows,
                 .cols = app.shell.layout.cols,
-                .file_identity_visible = screen.file_identity_visible,
+                .identity_visible = screen.file_identity_visible or screen.command_identity_visible,
                 .all_decision_controls_visible = screen.all_decision_controls_visible,
                 .changed_or_notice_visible = screen.changed_or_notice_visible,
                 .document_scrollable = screen.document_scrollable,
+                .choice_index = approval.choice_index,
+                .choice_labels_whole = screen.choice_labels_whole,
             });
             app.shell.ui_observer.observeAlternateScreen(app.alloc, .{
                 .request_id = request.id,
@@ -9008,7 +9061,7 @@ test "core.app_render_runtime file approvals commit the alternate screen for eac
     try std.testing.expect(app.terminal.fileApprovalScreenActive());
     try std.testing.expect(!app.approval_screen.screen_commit.?.document_scrollable);
     try std.testing.expect(app.terminal.alternate_mouse_tracking_active);
-    try std.testing.expect(approval_screen.fileApprovalAffirmativeReady(
+    try std.testing.expect(approval_screen.approvalAffirmativeReady(
         &app.shell,
         app.agent().approval_prompt.projection().?,
         &app.approval_screen,
@@ -9023,7 +9076,7 @@ test "core.app_render_runtime file approvals commit the alternate screen for eac
     try std.testing.expect(resized_len > first_len);
     try std.testing.expectEqual(@as(u16, 80), app.shell.shadow_vt.?.cols);
     try std.testing.expectEqual(@as(u16, 20), app.shell.shadow_vt.?.rows);
-    try std.testing.expect(approval_screen.fileApprovalAffirmativeReady(
+    try std.testing.expect(approval_screen.approvalAffirmativeReady(
         &app.shell,
         app.agent().approval_prompt.projection().?,
         &app.approval_screen,
@@ -9037,7 +9090,7 @@ test "core.app_render_runtime file approvals commit the alternate screen for eac
     ));
     try std.testing.expect(app.agent().approval_prompt.adoptReview(alloc, app.agent().approval_prompt.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
     app.shell.render_requests.request(.modal);
-    try std.testing.expect(!approval_screen.fileApprovalAffirmativeReady(
+    try std.testing.expect(!approval_screen.approvalAffirmativeReady(
         &app.shell,
         app.agent().approval_prompt.projection().?,
         &app.approval_screen,
@@ -9047,7 +9100,7 @@ test "core.app_render_runtime file approvals commit the alternate screen for eac
 
     try std.testing.expect((try file.length(io_mod.getIo())) > resized_len);
     try std.testing.expect(!app.shell.render_requests.hasPending());
-    try std.testing.expect(approval_screen.fileApprovalAffirmativeReady(
+    try std.testing.expect(approval_screen.approvalAffirmativeReady(
         &app.shell,
         app.agent().approval_prompt.projection().?,
         &app.approval_screen,
@@ -9354,7 +9407,7 @@ test "core.app_render_runtime file approval takes over the full transcript alter
     try std.testing.expect(!app.terminal.fullTranscriptScreenActive());
     try std.testing.expect(app.terminal.fileApprovalScreenActive());
     try std.testing.expect(!app.shell.fullTranscriptActive());
-    try std.testing.expect(approval_screen.fileApprovalAffirmativeReady(
+    try std.testing.expect(approval_screen.approvalAffirmativeReady(
         &app.shell,
         app.agent().approval_prompt.projection().?,
         &app.approval_screen,
@@ -10161,10 +10214,12 @@ test "approval screen clear decision rebuilds first request replacements and res
         .request_id = request_a.id,
         .rows = layout.rows,
         .cols = layout.cols,
-        .file_identity_visible = false,
+        .identity_visible = false,
         .all_decision_controls_visible = false,
         .changed_or_notice_visible = false,
         .document_scrollable = false,
+        .choice_index = 0,
+        .choice_labels_whole = @splat(false),
     };
 
     try std.testing.expect(approvalScreenNeedsClear(false, request_a, layout, commit));
@@ -10251,4 +10306,36 @@ test "core.app_render_runtime coordinator physically scrolls preserved shell row
     try std.testing.expect(try coordinatorRowHasText(terminal, 1));
     try std.testing.expect(try coordinatorGridContains(terminal, "WRAPPED_TAIL"));
     try std.testing.expect(try coordinatorGridContains(terminal, "run /login"));
+}
+
+test "an inline approval counts as shown only when its frame held the whole footer" {
+    const alloc = std.testing.allocator;
+    var prompt = approval_prompt.ApprovalPrompt{};
+    defer prompt.deinit(alloc);
+    try std.testing.expect(try prompt.syncRequest(alloc, .{
+        .id = 9,
+        .label = "shell.run touch inline-receipt",
+        .command = "touch inline-receipt",
+    }));
+    const wide: types.Layout = .{ .rows = 24, .cols = 80, .content_bottom = 12, .divider_top_row = 13, .input_row = 14, .divider_bottom_row = 15, .hint_row = 16 };
+    const band: render_engine.paint_plan.FrameBand = .{ .top = 13, .bottom = 24, .owner = .footer };
+
+    const receipt = inlineApprovalReceipt(prompt.projection(), wide, true, band, 12).?;
+    try std.testing.expectEqual(@as(u64, 9), receipt.request_id);
+    try std.testing.expect(receipt.identity_visible);
+    try std.testing.expectEqual([3]bool{ true, true, true }, receipt.choice_labels_whole);
+    try std.testing.expectEqual(@as(u8, 0), receipt.choice_index);
+
+    // A footer band shorter than the footer's own rows cut some of the panel.
+    try std.testing.expect(inlineApprovalReceipt(prompt.projection(), wide, true, band, 13) == null);
+    // A frame the footer was not on, such as the full transcript, showed none of it.
+    try std.testing.expect(inlineApprovalReceipt(prompt.projection(), wide, false, band, 12) == null);
+    try std.testing.expect(inlineApprovalReceipt(null, wide, true, band, 12) == null);
+
+    // A narrow pane cuts the second choice's label, which states its scope.
+    var narrow = wide;
+    narrow.cols = 40;
+    const cut = inlineApprovalReceipt(prompt.projection(), narrow, true, band, 12).?;
+    try std.testing.expectEqual([3]bool{ true, false, true }, cut.choice_labels_whole);
+    try std.testing.expect(!cut.all_decision_controls_visible);
 }

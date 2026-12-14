@@ -838,6 +838,7 @@ test {
     _ = @import("ui/assistant/user_message_card.zig");
     _ = @import("ui/event_loop.zig");
     _ = @import("ui/footer/agents_menu_presentation.zig");
+    _ = @import("ui/footer/approval_readiness.zig");
     _ = @import("ui/footer/approval_ui.zig");
     _ = @import("ui/footer/compact_command_menu_presentation.zig");
     _ = @import("ui/footer/effort_menu_presentation.zig");
