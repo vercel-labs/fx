@@ -42,7 +42,7 @@ test("first frame starts the profile servers, the project server waits unspawned
     const pids = [...started(shell.f, "a"), ...started(shell.f, "b")].map((e) => e.pid);
     const quitMs = await shell.quit();
     await waitFor("every server gone", () => pids.every((pid) => !alive(pid)), 5_000);
-    const { verdict, events } = await finish(shell, { ObsServers: ["a", "b", "p"], ObsProject: ["p"], ObsReachable: ["a", "b", "p"], ObsNeedsAuth: [], ObsMaxReloads: 0, ObsMaxLeases: 1 });
+    const { verdict, events } = await finish(shell, { ObsServers: ["a", "b", "p"], ObsProject: ["p"], ObsReachable: ["a", "b", "p"], ObsNeedsAuth: [], ObsListed: [], ObsMaxReloads: 0, ObsMaxLeases: 1 });
     expect(started(shell.f, "p")).toEqual([]);
     expect(events.filter((e) => e.ev === "sigterm").map((e) => e.name).sort()).toEqual(["a", "b"]);
     // A graceful stop would wait 1.5 s on the closed stdin before SIGTERM.
@@ -68,7 +68,7 @@ test("approve reloads in place: the project server starts and the unchanged serv
     expect(stopped(shell.f, "b")).toEqual([]);
     await shell.quit();
     await Bun.sleep(500);
-    const { verdict } = await finish(shell, { ObsServers: ["a", "b", "p"], ObsProject: ["p"], ObsReachable: ["a", "b", "p"], ObsNeedsAuth: [], ObsMaxReloads: 1, ObsMaxLeases: 1 });
+    const { verdict } = await finish(shell, { ObsServers: ["a", "b", "p"], ObsProject: ["p"], ObsReachable: ["a", "b", "p"], ObsNeedsAuth: [], ObsListed: [], ObsMaxReloads: 1, ObsMaxLeases: 1 });
     expect(verdict.verdict).toBe("ACCEPTED");
   } finally { await shell.stop(); }
 }, 150_000);
@@ -88,7 +88,7 @@ test("reject and remove reload in place: the project server never starts, the re
     expect(await shell.status({ k: "none" })).toEqual({ k: "none", who: "", why: "", r: 0, e: 0 });
     await shell.quit();
     await Bun.sleep(500);
-    const { verdict } = await finish(shell, { ObsServers: ["a", "b", "p"], ObsProject: ["p"], ObsReachable: ["a", "b", "p"], ObsNeedsAuth: [], ObsMaxReloads: 2, ObsMaxLeases: 1 });
+    const { verdict } = await finish(shell, { ObsServers: ["a", "b", "p"], ObsProject: ["p"], ObsReachable: ["a", "b", "p"], ObsNeedsAuth: [], ObsListed: [], ObsMaxReloads: 2, ObsMaxLeases: 1 });
     expect(started(shell.f, "p")).toEqual([]);
     expect(started(shell.f, "b").length).toBe(1);
     expect(started(shell.f, "a").length).toBe(1);
@@ -116,7 +116,7 @@ test("a reload while `/mcp show` waits on a server keeps that server's process, 
     await shell.status({ k: "none" });
     await shell.quit();
     await Bun.sleep(500);
-    const { verdict } = await finish(shell, { ObsServers: ["s", "p"], ObsProject: ["p"], ObsReachable: ["s", "p"], ObsNeedsAuth: [], ObsMaxReloads: 1, ObsMaxLeases: 1 });
+    const { verdict } = await finish(shell, { ObsServers: ["s", "p"], ObsProject: ["p"], ObsReachable: ["s", "p"], ObsNeedsAuth: [], ObsListed: [], ObsMaxReloads: 1, ObsMaxLeases: 1 });
     // One s, never stopped by the reload; p started before s answered.
     expect(started(shell.f, "s").map((e) => e.pid)).toEqual([first!.pid]);
     expect(p!.t).toBeLessThan(answered!.t);
@@ -142,7 +142,7 @@ test("a removed server added back runs one process at a time: the new one starts
     expect(await shell.status({ k: "none" })).toEqual({ k: "none", who: "", why: "", r: 0, e: 0 });
     await shell.quit();
     await Bun.sleep(500);
-    const { verdict } = await finish(shell, { ObsServers: ["a", "s"], ObsProject: [], ObsReachable: ["a", "s"], ObsNeedsAuth: [], ObsMaxReloads: 2, ObsMaxLeases: 1 });
+    const { verdict } = await finish(shell, { ObsServers: ["a", "s"], ObsProject: [], ObsReachable: ["a", "s"], ObsNeedsAuth: [], ObsListed: [], ObsMaxReloads: 2, ObsMaxLeases: 1 });
     // By the servers' own log: the second s started after the first exited, and a never restarted.
     expect(firstExit).toBeDefined();
     expect(runs[1]!.t).toBeGreaterThanOrEqual(firstExit!.t);
@@ -177,7 +177,7 @@ test("a change fx mcp makes outside the session waits for the next check: a remo
     expect(await shell.status({ k: "none" })).toEqual({ k: "none", who: "", why: "", r: 0, e: 0 });
     await shell.quit();
     await Bun.sleep(500);
-    const { verdict } = await finish(shell, { ObsServers: ["a", "s"], ObsProject: [], ObsReachable: ["a", "s"], ObsNeedsAuth: [], ObsMaxReloads: 2, ObsMaxLeases: 1 });
+    const { verdict } = await finish(shell, { ObsServers: ["a", "s"], ObsProject: [], ObsReachable: ["a", "s"], ObsNeedsAuth: [], ObsListed: [], ObsMaxReloads: 2, ObsMaxLeases: 1 });
     expect(started(shell.f, "a").length).toBe(1);
     expect(verdict.verdict).toBe("ACCEPTED");
   } finally { await shell.stop(); }

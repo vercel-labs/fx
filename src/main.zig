@@ -2945,10 +2945,6 @@ const App = struct {
         return mcp_host.sign_in_events.snapshot(alloc);
     }
 
-    pub fn startMcpHostServers(self: *App) void {
-        self.mcp.startHostServers();
-    }
-
     /// Rebuilds what `/mcp` completes, the `/mcp` menu, and the status line
     /// when each is due, and paints the footer when any of them changed.
     pub fn refreshMcpHostViews(self: *App) void {
