@@ -79,6 +79,10 @@
 (*   "eager-load-read"     - the reader reads the load on every wait, also  *)
 (*                           while a turn runs, whose thread can take and   *)
 (*                           free it (fx before it).                       *)
+(*   "taken-load-reads-input" - the reader waits for input only when a     *)
+(*                           turn took the load while the follow-up waits  *)
+(*                           for working subagents (fx before it), so      *)
+(*                           their quiet does not wake it.                 *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
 
@@ -89,6 +93,7 @@ CONSTANTS Design,   \* "current" | "update"
                     \* | "turn-after-wait-ended" | "cancel-after-load-missed"
                     \* | "lost-wake" | "no-quiet-wake" | "busy-reads-input"
                     \* | "unlocked-mode-reply" | "eager-load-read"
+                    \* | "taken-load-reads-input"
 
 VARIABLES pipe,      \* lines the client sent that fx has not read
           sentKinds, \* the kinds of every line the client sent, in order
@@ -274,6 +279,13 @@ HandleLanded ==
 \*                        for working subagents (fx before it).
 \*   "eager-load-read"  - reads the load on every wait, also while a turn
 \*                        runs (fx before it).
+\*   "taken-load-reads-input" - waits for input only when a turn already
+\*                        took the load, though the follow-up still waits
+\*                        for the subagents (fx before it).
+\* The reader sees a load that a turn took as no load at all
+\* (`CapabilityResolver.loadEnded` is false once `loadWithin` took it).
+LoadTaken == load /= "running" /\ held /= "none"
+
 ChooseWait ==
     /\ ReaderFree
     /\ waitsFor = "none"
@@ -284,6 +296,7 @@ ChooseWait ==
                  [] TurnRuns -> "both"
                  [] load = "running" -> "both"
                  [] Mutant = "lost-wake" -> "input"
+                 [] Mutant = "taken-load-reads-input" /\ LoadTaken -> "input"
                  [] subagentsBusy -> IF Mutant = "busy-reads-input" THEN "input" ELSE "both"
                  [] OTHER -> "none"
        IN /\ ~(takeNow /\ choice = "none" /\ ~wake)
@@ -397,7 +410,9 @@ ModeReplyEnd ==
 
 \* A turn whose catalog the reader never took, such as one that started
 \* while subagents worked, loads it on its own thread and adopts it under
-\* the lock (`CapabilityResolver.adopt`).
+\* the lock (`CapabilityResolver.adopt`). Its take leaves the resolver no
+\* load (`LoadTaken`), so a follow-up that waits for working subagents
+\* waits on with no load to take.
 TurnAdoptBegin ==
     /\ TurnRuns
     /\ held = "none" /\ load /= "running"
