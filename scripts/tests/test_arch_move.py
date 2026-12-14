@@ -27,12 +27,59 @@ AUTHOR = {
     "GIT_COMMITTER_EMAIL": "test@example.com",
 }
 REAL_FILES = ("scripts/detect-ci-need.sh", "scripts/detect-session-compat-need.sh", "scripts/clean-git.sh")
-# The small file the real move takes one folder deeper, out of the src/acp/*
-# arm of the CI detector, so every relative import in it changes. Each path
-# is joined here, so a real move of the file, which rewrites every whole path
-# it finds, leaves this list alone and the test says to pick another file.
-REAL_FILE = "workspace_binding.zig"
-REAL_MOVE = ("src/acp/" + REAL_FILE, "src/protocol/acp/" + REAL_FILE)
+# Small detectors in the shape of the real ones: first-match case arms in
+# two blocks, an arm whose patterns span two lines, and clean-git.sh sourced
+# from beside them. The tests use these, not the real files, so a later
+# change to the real detectors never fails the FXC-3911 check.
+FIXTURE_DETECTORS = {
+    "scripts/clean-git.sh": 'clean_git() {\n  local root=$1\n  shift\n  git -C "$root" "$@"\n}\n',
+    "scripts/detect-ci-need.sh": """#!/usr/bin/env bash
+set -euo pipefail
+clean_git_script="${BASH_SOURCE[0]}"
+[[ "$clean_git_script" == /* ]] || clean_git_script="$PWD/$clean_git_script"
+source "${clean_git_script%/*}/clean-git.sh"
+lib=false
+acp=false
+session=false
+while IFS= read -r -d '' path; do
+  case "$path" in
+    sdk/*)
+      lib=true ;;
+    # A comment between arms.
+    src/acp/*)
+      lib=true
+      acp=true ;;
+    src/core/session/* | \\
+      src/core/journal_old.zig)
+      session=true ;;
+  esac
+  case "$path" in
+    tests/helpers.ts)
+      acp=true ;;
+  esac
+done < <(clean_git . diff --name-only --no-renames -z "$1" "$2")
+printf 'lib=%s\\nacp=%s\\nsession=%s\\n' "$lib" "$acp" "$session" >>"$GITHUB_OUTPUT"
+""",
+    "scripts/detect-session-compat-need.sh": """#!/usr/bin/env bash
+set -euo pipefail
+clean_git_script="${BASH_SOURCE[0]}"
+[[ "$clean_git_script" == /* ]] || clean_git_script="$PWD/$clean_git_script"
+source "${clean_git_script%/*}/clean-git.sh"
+needed=false
+while IFS= read -r path; do
+  case "$path" in
+    src/core/session/* | \\
+      build.zig)
+      needed=true
+      ;;
+  esac
+done < <(clean_git . diff --name-only "$1" "$2")
+printf 'needed=%s\\n' "$needed" >>"$GITHUB_OUTPUT"
+""",
+}
+# Where the real move takes its file: a new folder, one level deeper than
+# src/, so the file's relative imports change.
+PROBE_FOLDER = "src/arch_move_probe/inner/"
 
 
 def load_script():
@@ -55,12 +102,11 @@ def git(repo: pathlib.Path, *args: str) -> str:
     return done.stdout
 
 
-def make_repo(folder: pathlib.Path, files: dict[str, str], real: tuple[str, ...] = REAL_FILES) -> pathlib.Path:
-    """A committed repository with `files` and copies of this repository's
-    `real` files."""
+def make_repo(folder: pathlib.Path, files: dict[str, str]) -> pathlib.Path:
+    """A committed repository with the fixture detectors and `files`."""
     repo = folder / "repo"
     repo.mkdir()
-    texts = {path: (REPO_ROOT / path).read_text(encoding="utf-8") for path in real} | files
+    texts = FIXTURE_DETECTORS | files
     for path, text in texts.items():
         (repo / path).parent.mkdir(parents=True, exist_ok=True)
         (repo / path).write_text(text, encoding="utf-8")
@@ -218,7 +264,7 @@ class DetectorTest(unittest.TestCase):
             self.assertIn("; 1 case arm got a new path", out)
             new = read(repo, "scripts/detect-ci-need.sh")
             jobs = detector_jobs("scripts/detect-ci-need.sh", new, read(repo, "scripts/clean-git.sh"), "src/protocol/x.zig")
-            self.assertEqual(jobs, {"libfx", "acp"})
+            self.assertEqual(jobs, {"lib", "acp"})
 
     def test_a_multi_line_arm_and_two_detectors_keep_their_jobs(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -228,10 +274,11 @@ class DetectorTest(unittest.TestCase):
             self.assertIn("; 2 case arms got a new path", out)
             helper = read(repo, "scripts/clean-git.sh")
             compat = read(repo, "scripts/detect-session-compat-need.sh")
-            self.assertIn("scripts/clean-git.sh | scripts/ci-diff-base.sh | src/core/journal/s.zig)", compat)
+            self.assertIn("      build.zig | src/core/journal/s.zig)\n", compat)
             self.assertEqual(detector_jobs("scripts/detect-session-compat-need.sh", compat, helper, "src/core/journal/s.zig"), {"needed"})
             need = read(repo, "scripts/detect-ci-need.sh")
-            self.assertEqual(detector_jobs("scripts/detect-ci-need.sh", need, helper, "src/core/journal/s.zig"), {"subagent"})
+            self.assertIn("      src/core/journal_old.zig | src/core/journal/s.zig)\n", need)
+            self.assertEqual(detector_jobs("scripts/detect-ci-need.sh", need, helper, "src/core/journal/s.zig"), {"session"})
 
     def test_a_folder_move_rewrites_the_glob_and_adds_no_pattern(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -254,18 +301,24 @@ class DetectorTest(unittest.TestCase):
             # The sdk/* arm comes first and starts libfx only.
             status, _, err = move(repo, "src/acp/x.zig -> sdk/x.zig\n")
             self.assertEqual(status, 1)
-            self.assertIn("starts ['acp', 'libfx'] for src/acp/x.zig but ['libfx'] for sdk/x.zig", err)
+            self.assertIn("starts ['acp', 'lib'] for src/acp/x.zig but ['lib'] for sdk/x.zig", err)
             self.assertEqual(git(repo, "status", "--porcelain"), "")
             self.assertTrue((repo / "src/acp/x.zig").exists())
 
     def test_case_arms_reads_each_block(self) -> None:
-        arms = arch_move.case_arms(read(REPO_ROOT, "scripts/detect-ci-need.sh"))
-        self.assertEqual({arm.block for arm in arms}, {0, 1})
-        self.assertIn(("src/acp/*",), [arm.patterns for arm in arms])
-        compat = arch_move.case_arms(read(REPO_ROOT, "scripts/detect-session-compat-need.sh"))
-        self.assertEqual(len(compat), 1)
-        self.assertIn("src/core/session/*", compat[0].patterns)
-        self.assertIn("scripts/ci-diff-base.sh", compat[0].patterns)
+        arms = arch_move.case_arms(FIXTURE_DETECTORS["scripts/detect-ci-need.sh"])
+        self.assertEqual(
+            [(arm.block, arm.patterns) for arm in arms],
+            [(0, ("sdk/*",)), (0, ("src/acp/*",)), (0, ("src/core/session/*", "src/core/journal_old.zig")), (1, ("tests/helpers.ts",))],
+        )
+        compat = arch_move.case_arms(FIXTURE_DETECTORS["scripts/detect-session-compat-need.sh"])
+        self.assertEqual([arm.patterns for arm in compat], [("src/core/session/*", "build.zig")])
+
+    def test_the_real_detectors_stay_readable(self) -> None:
+        # Only that the script can read them: their arms change with CI.
+        for detector in arch_move.DETECTORS:
+            with self.subTest(detector=detector):
+                self.assertTrue(arch_move.case_arms(read(REPO_ROOT, detector)))
 
 
 class WorkflowFilterTest(unittest.TestCase):
@@ -407,17 +460,37 @@ def zig_paths(repo: pathlib.Path) -> set[tuple[str, str]]:
     return found
 
 
+# A file this small or larger stays a rename in git when its imports change.
+REAL_MOVE_MIN_BYTES = 2000
+
+
+def pick_real_move(repo: pathlib.Path, paths: set[tuple[str, str]]) -> tuple[str, str]:
+    """The smallest file in src/ that another file imports and that imports
+    from a parent folder, and its place in PROBE_FOLDER. The test picks it
+    when it runs, so no later change to the tree leaves it stale."""
+    imported = {target for source, target in paths if source != target}
+    found = []
+    for path in sorted(imported):
+        if path.startswith("src/") and path.endswith(".zig") and not path.startswith(PROBE_FOLDER):
+            text = zig_text.read(repo / path)
+            if len(text) >= REAL_MOVE_MIN_BYTES and '@import("../' in text:
+                found.append((len(text), path))
+    if not found:
+        raise AssertionError("no file in src/ imports from a parent folder")
+    old = min(found)[1]
+    return old, PROBE_FOLDER + posixpath.basename(old)
+
+
 class RealMoveTest(unittest.TestCase):
     def test_one_small_file_moves_in_a_clone_of_this_repository(self) -> None:
-        old, new = REAL_MOVE
-        self.assertTrue((REPO_ROOT / old).is_file(), f"{old} is gone: pick another small file with relative imports for REAL_MOVE")
         with tempfile.TemporaryDirectory() as folder:
             repo = pathlib.Path(folder) / "repo"
             head = git(REPO_ROOT, "rev-parse", "HEAD").strip()
             git(REPO_ROOT, "clone", "--quiet", "--shared", "--no-checkout", str(REPO_ROOT), str(repo))
             git(repo, "checkout", "--quiet", "--detach", head)
             before = zig_paths(repo)
-            old_detector = read(repo, "scripts/detect-ci-need.sh")
+            old, new = pick_real_move(repo, before)
+            old_detectors = {detector: read(repo, detector) for detector in arch_move.DETECTORS}
             status, out, err = move(repo, f"{old} -> {new}\n")
             self.assertEqual(status, 0, err)
             self.assertIn("moved 1 file", out)
@@ -428,10 +501,12 @@ class RealMoveTest(unittest.TestCase):
             self.assertEqual(zig_paths(repo), expected)
             # CI starts the same jobs for the moved file.
             helper = read(repo, "scripts/clean-git.sh")
-            self.assertEqual(
-                detector_jobs("scripts/detect-ci-need.sh", read(repo, "scripts/detect-ci-need.sh"), helper, new),
-                detector_jobs("scripts/detect-ci-need.sh", old_detector, helper, old),
-            )
+            for detector, old_text in old_detectors.items():
+                with self.subTest(detector=detector):
+                    self.assertEqual(
+                        detector_jobs(detector, read(repo, detector), helper, new),
+                        detector_jobs(detector, old_text, helper, old),
+                    )
             # No file but the ones kept as written names the old path.
             rewriter = arch_move.PathRewriter({old: new})
             kept = arch_move.frozen_patterns(repo)
