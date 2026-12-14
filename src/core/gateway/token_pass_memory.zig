@@ -107,7 +107,7 @@ fn openOrCreateProfile(home: []const u8) !io_mod.VerifiedDir {
 fn readSaved(alloc: Allocator, fx_dir: std.Io.Dir, place: []const u8) ?[]u8 {
     // A FIFO or device in its place must not stall startup: the store opens
     // only an existing regular file.
-    return store_file.read(alloc, fx_dir, file_name, place, .record, max_file_bytes) catch |err| {
+    return store_file.read(alloc, fx_dir, file_name, place, .record, max_file_bytes + 1) catch |err| {
         debug_trace.logf("token_pass", "saved answers unreadable err={s}", .{@errorName(err)});
         return null;
     };
@@ -289,6 +289,58 @@ test "token pass memory: a malformed file reads as no answer and is replaced" {
 
     try save(alloc, home, id, .has_pass);
     try std.testing.expectEqual(token_pass.Answer.has_pass, load(alloc, home, id).?);
+}
+
+/// Writes a saved-answers file that holds `answer` for `id`, padded with
+/// spaces to `size` bytes.
+fn writePaddedAnswers(alloc: Allocator, home: []const u8, id: []const u8, answer: token_pass.Answer, size: usize) !void {
+    const path = try profile_paths.rootPath(alloc, home, &.{file_name});
+    defer alloc.free(path);
+    const text = try alloc.alloc(u8, size);
+    defer alloc.free(text);
+    const head = try std.mem.print(text, "{{\"teams\":{{\"{s}\":\"{s}\"}}}}", .{ id, @tagName(answer) });
+    @memset(text[head.len..], ' ');
+    try io_mod.writeFileAtomic(alloc, path, text);
+}
+
+test "token pass memory: a file of exactly the size limit loads, and a save keeps its answer" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(alloc, &tmp);
+    defer alloc.free(home);
+    const root = try profile_paths.rootDir(alloc, home);
+    defer alloc.free(root);
+    try std.Io.Dir.cwd().createDirPath(io_mod.getIo(), root);
+
+    var first_buf: [token_pass.identity_len]u8 = undefined;
+    var second_buf: [token_pass.identity_len]u8 = undefined;
+    const first = token_pass.identity(&first_buf, .api_key, "vck_example_first", null);
+    const second = token_pass.identity(&second_buf, .api_key, "vck_example_second", null);
+
+    try writePaddedAnswers(alloc, home, first, .has_pass, max_file_bytes);
+    try std.testing.expectEqual(token_pass.Answer.has_pass, load(alloc, home, first).?);
+
+    try save(alloc, home, second, .no_pass);
+    try std.testing.expectEqual(token_pass.Answer.has_pass, load(alloc, home, first).?);
+    try std.testing.expectEqual(token_pass.Answer.no_pass, load(alloc, home, second).?);
+}
+
+test "token pass memory: a file one byte past the size limit reads as no answer" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(alloc, &tmp);
+    defer alloc.free(home);
+    const root = try profile_paths.rootDir(alloc, home);
+    defer alloc.free(root);
+    try std.Io.Dir.cwd().createDirPath(io_mod.getIo(), root);
+
+    var id_buf: [token_pass.identity_len]u8 = undefined;
+    const id = token_pass.identity(&id_buf, .api_key, "vck_example_key", null);
+
+    try writePaddedAnswers(alloc, home, id, .has_pass, max_file_bytes + 1);
+    try std.testing.expect(load(alloc, home, id) == null);
 }
 
 test "token pass memory: a FIFO in place of the file reads as no answer" {
