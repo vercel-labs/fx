@@ -1160,10 +1160,7 @@ pub fn Runtime(comptime App: type) type {
                 else
                     "",
                 .auth_picker = app.auth.pickerView(),
-                .auth_picker_during_turn = if (comptime @hasDecl(@TypeOf(app.shell), "worker_status_state"))
-                    app.shell.worker_status_state().waitsForSignIn() or provider_picker_during_turn
-                else
-                    false,
+                .auth_picker_during_turn = app_auth_runtime.Runtime(App).signInPickerShowsDuringTurn(app, agent),
                 .provider_picker_during_turn = provider_picker_during_turn,
                 .skills_menu = if (comptime @hasField(App, "skills"))
                     render_input.skillsMenuProjection(&app.skills, app.input_runtime.edit_state.input.items)

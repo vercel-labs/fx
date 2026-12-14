@@ -1850,7 +1850,7 @@ pub fn Runtime(comptime App: type) type {
         /// Whether `agent`'s own status row waits for the person's answer to
         /// a failure other than an expired sign-in, read as
         /// `agentWaitsForSignIn` reads it.
-        pub fn agentWaitsForAnswer(app: *App, agent: *AppAgent) bool {
+        pub fn agentWaitsForAnswer(app: *App, agent: *const AppAgent) bool {
             if (agent == agents.screenAgentOf(app)) {
                 if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
                 return app.shell.worker_status_state().waitsForAnswer();
