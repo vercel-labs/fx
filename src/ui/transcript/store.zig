@@ -406,6 +406,7 @@ fn removePrunedRangeAnchorEntries(
             continue;
         }
         derived.noteMoved(&self.notebook, entry_index);
+        if (entry_index + 1 == self.notebook.entries.items.len) replaceable_line.end(&self.notebook);
         var removed = self.notebook.entries.orderedRemove(entry_index);
         _ = entry_ids.remove(entry_id);
         removed.deinit(alloc);
@@ -1272,6 +1273,7 @@ fn compactTrimmedOutput(shadow: anytype, alloc: Allocator, anchor: ?u32) bool {
     // Page selection counts source positions before filtering hidden rows.
     // Keep one full page per run so no page can span a previously wider gap.
     const page_size = @import("../../core/output/full_transcript_page.zig").max_source_entries;
+    const tail_id = if (entries.items.len > 0) entries.items[entries.items.len - 1].id() else return false;
     var hidden: usize = 0;
     var kept: usize = 0;
     for (entries.items, 0..) |*entry, index| {
@@ -1290,6 +1292,7 @@ fn compactTrimmedOutput(shadow: anytype, alloc: Allocator, anchor: ?u32) bool {
         kept += 1;
     }
     if (kept == entries.items.len) return false;
+    if (kept == 0 or entries.items[kept - 1].id() != tail_id) replaceable_line.end(&shadow.notebook);
     entries.items.len = kept;
     return true;
 }
@@ -3419,6 +3422,22 @@ pub fn settleTranscriptPublication(self: anytype, alloc: Allocator, checkpoint: 
     _ = try rebaseTranscriptRewrite(self, self, alloc, checkpoint);
     requestTranscriptPaint(self);
     return true;
+}
+
+test "a turn's summary after a question's resolution line is a finalized publication entry" {
+    // #6215's deep review: the resolution line's replaceable state stayed on
+    // after the summary, so the summary counted as the replace's own line
+    // and was never a finalized publication entry.
+    const Runtime = @import("runtime.zig").TranscriptRuntime;
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
+    defer runtime.deinit(alloc);
+    var metrics = Metrics{};
+    _ = try runtime.appendReplaceableTranscriptLineClassified(alloc, &metrics, "Answered: yes\n", .question_resolution);
+    const summary_id = try runtime.appendTurnSummaryEntry(alloc, .{ .turn_duration_ms = 1200 });
+    const summary = runtime.notebook.entries.items[runtime.notebook.entries.items.len - 1];
+    try std.testing.expectEqual(summary_id, summary.id());
+    try std.testing.expect(finalizedPublicationEntry(&runtime, &runtime, summary));
 }
 
 fn finalizedPublicationEntry(self: anytype, next: anytype, entry: TranscriptEntry) bool {
