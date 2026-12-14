@@ -51,20 +51,16 @@ fn requestTranscriptPaint(shell: anytype, entry_id: ?u32) void {
     }
 }
 
-fn commandBlockDirtyEntryId(block: CommandOutputBlock) ?u32 {
-    if (block.entry_id) |entry_id| return entry_id;
-    if (block.live_entry_ids.items.len > 0) return block.live_entry_ids.items[0];
-    if (block.source_entry_ids.items.len > 0) return block.source_entry_ids.items[0];
-    for (block.lines.items) |line| {
-        if (line.entry_id) |entry_id| return entry_id;
-    }
-    return null;
+/// The entry that stands for the block: the first one it shows a line on.
+pub fn commandBlockEntryId(block: CommandOutputBlock) ?u32 {
+    var ids: ShownEntryIds = .{ .block = &block };
+    return ids.next();
 }
 
 pub fn openCommandOutputDirtyEntryId(shell: anytype) ?u32 {
     const index = shell.notebook.command_output_display.open_command_block orelse return null;
     if (index >= shell.notebook.command_output_blocks.items.len) return null;
-    return commandBlockDirtyEntryId(shell.notebook.command_output_blocks.items[index]);
+    return commandBlockEntryId(shell.notebook.command_output_blocks.items[index]);
 }
 
 pub fn commandOutputDirtyEntryIdForLifecycle(
@@ -73,7 +69,7 @@ pub fn commandOutputDirtyEntryIdForLifecycle(
 ) ?u32 {
     const index = commandOutputBlockIndexForLifecycle(shell, lifecycle_id) orelse
         return null;
-    return commandBlockDirtyEntryId(shell.notebook.command_output_blocks.items[index]);
+    return commandBlockEntryId(shell.notebook.command_output_blocks.items[index]);
 }
 
 pub const CommandOutputLine = struct {
@@ -616,7 +612,7 @@ fn applyPreparedCommandOutputMutationAt(
                 .overflow_record_visible[commandStreamIndex(stream)] = true;
             requestTranscriptPaint(
                 shell,
-                commandBlockDirtyEntryId(shell.notebook.command_output_blocks.items[block_index]),
+                commandBlockEntryId(shell.notebook.command_output_blocks.items[block_index]),
             );
             break :blk null;
         },
@@ -630,7 +626,7 @@ fn applyPreparedCommandOutputMutationAt(
             block.overflow_record_visible[index] = prepared.open;
             requestTranscriptPaint(
                 shell,
-                commandBlockDirtyEntryId(shell.notebook.command_output_blocks.items[prepared.block_index]),
+                commandBlockEntryId(shell.notebook.command_output_blocks.items[prepared.block_index]),
             );
             break :blk null;
         },
@@ -664,7 +660,7 @@ fn requestDecodedOutputPaint(shell: anytype, first_entry_id: ?u32) void {
     const block_index = shell.notebook.command_output_display.open_command_block.?;
     requestTranscriptPaint(
         shell,
-        first_entry_id orelse commandBlockDirtyEntryId(shell.notebook.command_output_blocks.items[block_index]),
+        first_entry_id orelse commandBlockEntryId(shell.notebook.command_output_blocks.items[block_index]),
     );
 }
 
@@ -708,7 +704,7 @@ const DecodeUndo = struct {
     blocks_len: usize,
     display: transcript_blocks.CommandOutputDisplayState,
     render: CommandOutputRenderPolicy,
-    notes: ?derived.Notes,
+    notes: derived.Notes,
     block: ?SavedBlock,
 
     const SavedBlock = struct {
@@ -734,7 +730,7 @@ const DecodeUndo = struct {
             .blocks_len = notebook.command_output_blocks.items.len,
             .display = notebook.command_output_display,
             .render = shell.command_output_render,
-            .notes = if (comptime hasNotebookField(@TypeOf(shell.*), "derived")) notebook.derived.notes() else null,
+            .notes = derived.savedNotes(notebook),
             .block = null,
         };
         const index = block_index orelse return undo;
@@ -777,7 +773,7 @@ const DecodeUndo = struct {
         replaceable_line.restore(notebook, self.replaceable);
         notebook.command_output_display = self.display;
         shell.command_output_render = self.render;
-        if (comptime hasNotebookField(@TypeOf(shell.*), "derived")) notebook.derived.restoreNotes(self.notes.?);
+        derived.restoreNotes(notebook, self.notes);
     }
 
     fn restoreBlock(block: *CommandOutputBlock, alloc: Allocator, saved: SavedBlock) void {
@@ -977,7 +973,7 @@ fn applyCanonicalCommandOutputBatch(
     }
     requestTranscriptPaint(
         shell,
-        first_entry_id orelse commandBlockDirtyEntryId(block.*),
+        first_entry_id orelse commandBlockEntryId(block.*),
     );
     return first_entry_id;
 }
@@ -2851,7 +2847,7 @@ pub fn trimFinishedCommandOutputBlock(shell: anytype, alloc: Allocator, index: u
         try shell.rebuildTranscriptCacheFromEntries(alloc, "trim finished command output");
     }
     shell.recomputeCursorFromTranscript();
-    requestTranscriptPaint(shell, commandBlockDirtyEntryId(block.*));
+    requestTranscriptPaint(shell, commandBlockEntryId(block.*));
     return true;
 }
 

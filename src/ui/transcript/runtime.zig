@@ -9017,13 +9017,7 @@ pub const TranscriptRuntime = struct {
         const id = lifecycle_id orelse return null;
         for (self.notebook.command_output_blocks.items) |block| {
             if (!command_output_runtime.sameLifecycleId(block.lifecycle_id, id)) continue;
-            if (block.entry_id) |entry_id| return entry_id;
-            if (block.live_entry_ids.items.len > 0) return block.live_entry_ids.items[0];
-            if (block.source_entry_ids.items.len > 0) return block.source_entry_ids.items[0];
-            for (block.lines.items) |line| {
-                if (line.entry_id) |entry_id| return entry_id;
-            }
-            return null;
+            return command_output_runtime.commandBlockEntryId(block);
         }
         return null;
     }
@@ -9102,24 +9096,7 @@ pub const TranscriptRuntime = struct {
         source_entry_id: u32,
     ) ?u32 {
         for (self.notebook.command_output_blocks.items) |block| {
-            var owns_source = block.entry_id == source_entry_id;
-            if (!owns_source) {
-                for (block.source_entry_ids.items) |source_id| {
-                    if (source_id == source_entry_id) {
-                        owns_source = true;
-                        break;
-                    }
-                }
-            }
-            if (!owns_source) {
-                for (block.live_entry_ids.items) |live_entry_id| {
-                    if (live_entry_id == source_entry_id) {
-                        owns_source = true;
-                        break;
-                    }
-                }
-            }
-            if (!owns_source) continue;
+            if (!command_output_runtime.commandBlockOwnsEntry(block, source_entry_id)) continue;
             const lifecycle_id = block.lifecycle_id orelse return null;
             for (self.notebook.tool_details.items) |detail| {
                 if (command_output_runtime.sameLifecycleId(
@@ -16105,6 +16082,9 @@ pub const TranscriptRuntime = struct {
             if (snapshotContainsEntry(entries, entry_id)) return true;
         }
         const page_bounds = bounds orelse return false;
+        for (block.pruned_ranges.items) |range| {
+            if (range.anchor_entry_id >= page_bounds.min and range.anchor_entry_id <= page_bounds.max) return true;
+        }
         return sortedEntryIdsIntersect(block.source_entry_ids.items, page_bounds) or
             sortedEntryIdsIntersect(block.live_entry_ids.items, page_bounds);
     }
@@ -20684,4 +20664,81 @@ test "a decoded command output write updates the anchor of a pruned range before
     try std.testing.expect(runtime.notebook.command_output_blocks.items[0].lines.items.len > 0);
     // The write left every entry as a full sync of every block would.
     try std.testing.expect(!try command_output_runtime.syncCommandOutputBlockEntries(&runtime, alloc));
+}
+
+/// Writes three lines to a command's output and prunes every one, so the
+/// block shows rows only on the anchor of its pruned range. Returns the
+/// anchor's index in the entries.
+fn testPruneEveryCommandOutputLine(runtime: *TranscriptRuntime, alloc: Allocator, lifecycle_id: ?types.ToolLifecycleId) !usize {
+    var metrics: Metrics = .{};
+    if (lifecycle_id) |id| {
+        try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, test_command_output_styles, id, .stdout, "one\ntwo\nthree\n", true);
+    } else {
+        try runtime.writeCommandOutputChunk(alloc, &metrics, test_command_output_styles, .stdout, "one\ntwo\nthree\n", true);
+    }
+    for (0..3) |_| try std.testing.expect(try command_output_runtime.trimRetainedCommandOutputLine(runtime, alloc, 0, 0));
+    _ = try command_output_runtime.syncCommandOutputBlockEntries(runtime, alloc);
+    const block = runtime.notebook.command_output_blocks.items[0];
+    try std.testing.expectEqual(@as(?u32, null), block.entry_id);
+    try std.testing.expectEqual(@as(usize, 0), block.live_entry_ids.items.len + block.source_entry_ids.items.len);
+    try std.testing.expectEqual(@as(usize, 1), block.pruned_ranges.items.len);
+    const anchor = block.pruned_ranges.items[0].anchor_entry_id;
+    for (runtime.notebook.entries.items, 0..) |entry, index| {
+        if (entry.id() == anchor) return index;
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "a write to a command whose lines are all pruned notes the anchor of its pruned range" {
+    // #6369's deep review: the note took the block's own entry and its
+    // lines' entries, and missed its pruned ranges' anchors.
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const anchor_index = try testPruneEveryCommandOutputLine(&runtime, alloc, null);
+    runtime.notebook.derived.settle();
+
+    var metrics: Metrics = .{};
+    try runtime.writeCommandOutputChunk(alloc, &metrics, test_command_output_styles, .stdout, "four\nfive\n", true);
+    try std.testing.expectEqual(@as(usize, 5), runtime.notebook.command_output_blocks.items[0].total_lines);
+    try std.testing.expect(runtime.notebook.derived.floor() <= anchor_index);
+}
+
+test "every lookup of a command's entries counts the anchors of its pruned ranges" {
+    // #6369's deep review: these lookups read the block's own entry and its
+    // lines' entries, and missed its pruned ranges' anchors.
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const id = types.ToolLifecycleId{ .turn_id = 4, .call_id = "command-pruned" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "run_command",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"printf demo\"}",
+    } });
+    const anchor_index = try testPruneEveryCommandOutputLine(&runtime, alloc, id);
+    const anchor = runtime.notebook.entries.items[anchor_index].id();
+    const status_entry_id = runtime.toolActivityRecord(id).?.entry_id;
+
+    try std.testing.expectEqual(anchor, command_output_runtime.openCommandOutputDirtyEntryId(&runtime).?);
+    try std.testing.expectEqual(anchor, command_output_runtime.commandOutputDirtyEntryIdForLifecycle(&runtime, id).?);
+    try std.testing.expectEqual(anchor, runtime.commandOutputEntryIdForLifecycle(id).?);
+    try std.testing.expectEqual(status_entry_id, runtime.detailEntryIdForCommandOutputSource(anchor).?);
+}
+
+test "a Ctrl+O page that holds only a pruned range's anchor takes the command's block" {
+    // #6369's deep review: the page took a block by its own entry and its
+    // lines' entries, and missed its pruned ranges' anchors.
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const anchor_index = try testPruneEveryCommandOutputLine(&runtime, alloc, null);
+    const page = runtime.notebook.entries.items[anchor_index .. anchor_index + 1];
+    try std.testing.expect(TranscriptRuntime.snapshotCommandBlockIntersects(
+        page,
+        TranscriptRuntime.snapshotEntryIdBounds(page),
+        runtime.notebook.command_output_blocks.items[0],
+    ));
 }

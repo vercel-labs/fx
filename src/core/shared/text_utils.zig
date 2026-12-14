@@ -3301,15 +3301,27 @@ pub fn hasSecretToken(text: []const u8) bool {
 
 /// The starts of the keys and tokens `matchesInlineKey` finds, without
 /// `Bearer `, which holds a space. `vck_`, `AIza`, and `xai-` start the keys
-/// of fx's own providers: AI Gateway, Google, and xAI.
-const inline_key_prefixes = [_][]const u8{ "sk-", "sk_live_", "pk_live_", "github_pat_", "xoxb-", "xoxp-", "vck_", "AIza", "xai-" };
+/// of fx's own providers: AI Gateway, Google, and xAI. `vca_` and `ya29.`
+/// start the access tokens of fx's sign-ins with Vercel and Google.
+const inline_key_prefixes = [_][]const u8{ "sk-", "sk_live_", "pk_live_", "github_pat_", "xoxb-", "xoxp-", "vck_", "AIza", "xai-", "vca_", "ya29." };
 const github_token_prefixes = [_][]const u8{ "ghp_", "gho_", "ghu_", "ghs_", "ghr_" };
 const aws_key_prefixes = [_][]const u8{ "AKIA", "ASIA", "AIDA", "AGPA", "AROA", "ANPA" };
 
+const inline_key_starts = inline_key_prefixes ++ [_][]const u8{"Bearer "};
+
+/// The first byte of each start `matchesInlineKey` looks for. Masking asks
+/// it at every byte of a text, so one lookup rules out most bytes, however
+/// many prefixes there are.
+const inline_key_first_bytes: [256]bool = blk: {
+    var table: [256]bool = @splat(false);
+    for (inline_key_starts ++ github_token_prefixes) |prefix| table[prefix[0]] = true;
+    break :blk table;
+};
+
 fn matchesInlineKey(text: []const u8, start: usize) ?SecretSpan {
+    if (!inline_key_first_bytes[text[start]]) return null;
     if (!startsToken(text, start)) return null;
-    const prefixes = inline_key_prefixes ++ [_][]const u8{"Bearer "};
-    for (prefixes) |prefix| {
+    for (inline_key_starts) |prefix| {
         if (start + prefix.len < text.len and std.mem.startsWith(u8, text[start..], prefix)) {
             var end = start + prefix.len;
             while (end < text.len and isTokenChar(text[end])) : (end += 1) {}
@@ -4790,22 +4802,37 @@ fn startsToken(text: []const u8, start: usize) bool {
 /// then a final byte (0x40 to 0x7e). Each walk back covers only the bytes
 /// its kind allows before a final byte, and a final byte is not one of
 /// them, so no two starts' walks cover the same byte: the checks of a
-/// text's starts stay linear.
+/// text's starts stay linear. The `ESC` may also be written out as text
+/// (`escEndsAt`).
 fn escapeSequenceEndsAt(text: []const u8, end: usize) bool {
-    const esc = 0x1b;
     if (end < 2) return false;
     const final = text[end - 1];
     if (final < 0x30 or final > 0x7e) return false;
     var at = end - 1;
     while (at > 0 and text[at - 1] >= 0x20 and text[at - 1] <= 0x2f) at -= 1;
-    if (at > 0 and text[at - 1] == esc) return true;
+    if (escEndsAt(text, at)) return true;
     if (final < 0x40) return false;
     at = end - 1;
     while (at > 0 and text[at - 1] >= 0x20 and text[at - 1] <= 0x3f) at -= 1;
     if (at == 0) return false;
     const before = text[at - 1];
     // 0x9b is C1 CSI, alone or as the last byte of its UTF-8 form.
-    return before == esc or before == 0x9b or (before == '[' and at >= 2 and text[at - 2] == esc);
+    return escEndsAt(text, at) or before == 0x9b or (before == '[' and escEndsAt(text, at - 1));
+}
+
+/// How `ESC` is written out as text: in a JSON string, such as a provider's
+/// error body that a StopFailure hook gets, and in text that fx made
+/// terminal-safe (`encodeTerminalSafe`).
+const spelled_escapes = [_][]const u8{ "\\u001b", "\\x1b" };
+
+/// Whether `ESC` ends right before `end`: the byte, or one of `spelled_escapes`.
+fn escEndsAt(text: []const u8, end: usize) bool {
+    if (end == 0) return false;
+    if (text[end - 1] == 0x1b) return true;
+    for (spelled_escapes) |spelled| {
+        if (std.ascii.endsWithIgnoreCase(text[0..end], spelled)) return true;
+    }
+    return false;
 }
 
 fn eqlIgnoreCase(a: []const u8, b: []const u8) bool {
@@ -5003,15 +5030,43 @@ test "maskSecrets masks the keys of fx's own providers, whole or cut short" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // An AI Gateway key, a Google API key, and an xAI key.
-    for ([_][]const u8{ "vck_AbCdEf1234567890abcdef", "AIzaSyAbCdEf1234567890abcdefGHIJKLMNOPQ", "xai-AbCdEf1234567890abcdef" }) |key| {
+    // An AI Gateway key, a Google API key, an xAI key, a Vercel sign-in
+    // token, and a Google sign-in access token.
+    for ([_][]const u8{
+        "vck_AbCdEf1234567890abcdef",
+        "AIzaSyAbCdEf1234567890abcdefGHIJKLMNOPQ",
+        "xai-AbCdEf1234567890abcdef",
+        "vca_AbCdEf1234567890abcdef",
+        "ya29.a0AbCdEf1234567890abcdef-GhIj_KlMn",
+    }) |key| {
         const whole = try arena.print("Invalid key {s} for this team.", .{key});
         try std.testing.expectEqualStrings("Invalid key [redacted] for this team.", try maskSecrets(arena, whole));
         const cut = try arena.print("Invalid key {s}... for this team.", .{key[0..12]});
         try std.testing.expectEqualStrings("Invalid key [redacted]... for this team.", try maskSecretsCutShort(arena, cut));
     }
     // A prefix inside a word starts no key, and a short word is no key.
-    for ([_][]const u8{ "header x-xai-token-auth-value-long", "run xai-grok-cli now", "see AIzaWord." }) |text| {
+    for ([_][]const u8{ "header x-xai-token-auth-value-long", "run xai-grok-cli now", "see AIzaWord.", "foo_vca_AbCdEf1234567890", "see ya29.x now" }) |text| {
+        try std.testing.expectEqualStrings(text, try maskSecrets(arena, text));
+    }
+}
+
+test "a key right after a terminal escape sequence written out as text is masked" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A provider's JSON error body escapes ESC as `\u001b`, and fx shows it
+    // as `\x1b`, so the sequence before a key is text, not the byte.
+    const cases = [_]struct { raw: []const u8, masked: []const u8 }{
+        .{ .raw = "{\"message\":\"\\u001b[31mvck_AnsiSecret12345678\\u001B[0m\"}", .masked = "{\"message\":\"\\u001b[31m[redacted]\\u001B[0m\"}" },
+        .{ .raw = "{\"m\":\"\\u001b[31mxai-AnsiCut1...\"}", .masked = "{\"m\":\"\\u001b[31m[redacted]...\"}" },
+        .{ .raw = "{\"m\":\"\\u001b(BAKIA0123456789ABCDEF\"}", .masked = "{\"m\":\"\\u001b(B[redacted]\"}" },
+        .{ .raw = "shown \\x1b[31mya29.AnsiSecret12345678", .masked = "shown \\x1b[31m[redacted]" },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqualStrings(case.masked, try maskSecretsCutShort(arena, case.raw));
+    }
+    // Text that only looks like the end of a sequence still joins the word.
+    for ([_][]const u8{ "plain [31mvck_AnsiSecret12345678", "spelled \\u01b[31mvck_AnsiSecret12345678", "word \\u001x[31mvck_AnsiSecret12345678" }) |text| {
         try std.testing.expectEqualStrings(text, try maskSecrets(arena, text));
     }
 }
