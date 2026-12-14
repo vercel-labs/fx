@@ -47,6 +47,15 @@
 (* such as when the listing fails, the launch opens the session here, with *)
 (* the line that names both folders, and asks nothing: the one move no    *)
 (* answer chose, and never a silent one.                                   *)
+(*                                                                         *)
+(* A launch that names a session another fx holds (`fx -c`, `--resume     *)
+(* last`, or an id) opens the picker on it the same way, in any folder     *)
+(* (`LaunchAt`): its open fails busy and its row says so, as Enter's does. *)
+(* "f" on that busy row forks the session: the read copies it without its *)
+(* lock and opens the copy, a new session (`ForkOf`) that no other fx      *)
+(* holds and that works where the session does, so it asks about that      *)
+(* folder as any open does. This process never takes the lock of a        *)
+(* session another fx holds (NoLockOnHeld).                                *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -56,6 +65,7 @@ CONSTANTS
     Mode,           \* "current", "design-a", "design-b"
     Failures,       \* opens may fail: busy in another fx, unreadable, out of memory
     Elsewhere,      \* rows whose session last worked in another folder that still exists
+    LaunchAt,       \* rows a launch may name: of another folder, or held by another fx
     \* Planted bugs; each must break the rule its config names.
     BugInstallAfterCancel,  \* a finished open installs though Esc cancelled it
     BugSecondEnter,         \* Enter while an open runs starts another one
@@ -75,18 +85,21 @@ CONSTANTS
     BugRestartOverWork,     \* "y" restarts fx while another instance is open or a turn runs
     BugAskKeepsLock,        \* the read takes the lock and keeps it while the question shows
     BugAskWhileHeld,        \* the read skips the busy check and asks about a session another fx holds
-    BugLaunchSkipsQuestion  \* a launch opens its session here though a listing shows its row
+    BugLaunchSkipsQuestion, \* a launch opens its session here though a listing shows its row
+    BugForkTakesSourceLock, \* the fork's read takes the lock of the session it copies
+    BugForkSkipsQuestion    \* the fork of a session of another folder opens here without asking
 
-ASSUME Elsewhere \subseteq Rows
+ASSUME Elsewhere \subseteq Rows /\ LaunchAt \subseteq Rows
 
-None == "none"
+\* A tuple, so it compares with a row, a model value, and with a fork, a tuple.
+None == <<"none">>
 
 VARIABLES
     ui,          \* "free" or "busy": busy while the UI thread does slow work
     phase,       \* the open the picker shows: "idle", "reading", "replaying", "finalizing",
                  \* or "asking", the folder question
     req,         \* the request the picker shows as opening or asks about, 0 for none
-    reqRow,      \* [1..MaxRequests -> Rows \cup {None}]: the row each request opens
+    reqRow,      \* [1..MaxRequests -> Sessions \cup {None}]: the session each request opens
     nextReq,
     task,        \* the worker: [stage, req, done, abandoned, told, asks]
     pending,     \* a request queued behind an abandoned task, 0 for none
@@ -127,8 +140,16 @@ extra == <<sel, failMark, workerRace, oldTold, shellFreed, hidden, card>>
 folder == <<othersBusy, othersHold, moved, here, restart, refused, launch, fellBack>>
 \* The same but the refusal mark, which dropping a question clears.
 kept == <<othersBusy, othersHold, moved, here, restart, launch, fellBack>>
-\* The session a launch names, which last worked in another folder.
-LaunchRow == CHOOSE row \in Elsewhere : TRUE
+\* The session a launch names.
+LaunchRow == CHOOSE row \in LaunchAt : TRUE
+\* The fork "f" makes of a row's session: a new session, in the same folder.
+ForkOf(row) == <<"fork", row>>
+Forks == {ForkOf(row) : row \in Rows}
+Sessions == Rows \cup Forks
+\* The sessions that work in another folder that still exists.
+ElsewhereSessions == Elsewhere \cup {ForkOf(row) : row \in Elsewhere}
+\* The row an open's failure is about: a fork's is the row it copies.
+RowOf(s) == IF s \in Forks THEN s[2] ELSE s
 
 Reqs == 1..MaxRequests
 NoTask == [stage |-> "none", req |-> 0, done |-> FALSE, abandoned |-> FALSE, told |-> FALSE, asks |-> FALSE]
@@ -143,7 +164,7 @@ TypeOK ==
     /\ task.asks \in BOOLEAN
     /\ pending \in 0..MaxRequests
     /\ owner \in [Reqs -> {"none", "worker", "ui", "freed", "failed", "installed", "asked"}]
-    /\ locks \in [Rows -> 0..3]
+    /\ locks \in [Sessions -> 0..3]
     /\ sel \in Rows
     /\ failMark \in ((Rows \cup {None}) \X (Rows \cup {None}))
     /\ workerRace \in BOOLEAN
@@ -153,10 +174,10 @@ TypeOK ==
     /\ card \in BOOLEAN
     /\ othersBusy \in BOOLEAN
     /\ othersHold \subseteq Elsewhere
-    /\ moved \subseteq Elsewhere
+    /\ moved \subseteq ElsewhereSessions
     /\ here \subseteq Reqs
     /\ restart \in BOOLEAN
-    /\ refused \in Rows \cup {None}
+    /\ refused \in Sessions \cup {None}
     /\ launch \in {"none", "waiting", "shown", "unshown"}
     /\ fellBack \subseteq Reqs
 
@@ -169,7 +190,7 @@ Init ==
     /\ task = NoTask
     /\ pending = 0
     /\ owner = [r \in Reqs |-> "none"]
-    /\ locks = [r \in Rows |-> 0]
+    /\ locks = [r \in Sessions |-> 0]
     /\ cancelled = {}
     /\ installed = 0
     /\ oldOpen = TRUE
@@ -190,7 +211,7 @@ Init ==
     /\ restart = FALSE
     /\ refused = None
     \* Only design-b asks, so only there does a launch open the picker.
-    /\ launch \in IF Mode = "design-b" /\ Elsewhere # {} THEN {"none", "waiting"} ELSE {"none"}
+    /\ launch \in IF Mode = "design-b" /\ LaunchAt # {} THEN {"none", "waiting"} ELSE {"none"}
     /\ fellBack = {}
 
 KeysTaken == ui = "free" /\ ~exited /\ ~quitting /\ ~hidden /\ ~card
@@ -205,7 +226,7 @@ Begin(r) ==
 
 (* Opening a session in this folder takes its lock and writes `set        *)
 (* workspace`, which moves a session that worked elsewhere here.          *)
-MoveHere(row) == moved' = moved \cup ({row} \cap Elsewhere)
+MoveHere(row) == moved' = moved \cup ({row} \cap ElsewhereSessions)
 
 (* Enter on the selected row. A second Enter while an open runs does     *)
 (* nothing.                                                               *)
@@ -273,7 +294,12 @@ CurrentInstall ==
 (* design-b peeks the folder the session saved, without its lock, unless *)
 (* the person already answered "n" for this request, or a launch opens it *)
 (* here because no listing showed its row.                                *)
-AsksFolder(r) == Mode = "design-b" /\ reqRow[r] \in Elsewhere \ moved /\ r \notin here \cup fellBack
+AsksFolder(r) ==
+    /\ Mode = "design-b"
+    /\ reqRow[r] \in ElsewhereSessions \ moved
+    /\ r \notin here \cup fellBack
+    \* Under BugForkSkipsQuestion a fork opens here without asking.
+    /\ ~(BugForkSkipsQuestion /\ reqRow[r] \in Forks)
 
 (* The worker's read: open (and convert), durable state, newest cycle.   *)
 (* It checks the cancel flag before it opens; once open, it finishes.     *)
@@ -314,7 +340,11 @@ WorkerRead ==
               \/ /\ row \notin othersHold
                  /\ ~AsksFolder(r)
                  /\ locks[row] = 0
-                 /\ locks' = [locks EXCEPT ![row] = @ + 1]
+                 \* A fork's read copies its session without that session's
+                 \* lock; under BugForkTakesSourceLock it takes that lock too.
+                 /\ locks' = IF BugForkTakesSourceLock /\ row \in Forks
+                                THEN [locks EXCEPT ![row] = @ + 1, ![row[2]] = @ + 1]
+                                ELSE [locks EXCEPT ![row] = @ + 1]
                  /\ MoveHere(row)
                  /\ owner' = [owner EXCEPT ![r] = "worker"]
                  /\ task' = [task EXCEPT !.done = TRUE]
@@ -399,8 +429,8 @@ PollTask ==
            \* The open failed: the row says why, and the picker stays.
            THEN /\ NextTask
                 /\ phase' = "idle" /\ req' = 0
-                /\ failMark' = IF reqRow[r] = sel \/ BugFailOnSelection
-                                  THEN <<sel, reqRow[r]>>
+                /\ failMark' = IF RowOf(reqRow[r]) = sel \/ BugFailOnSelection
+                                  THEN <<sel, RowOf(reqRow[r])>>
                                   ELSE NoMark   \* a notice names the session
                 /\ UNCHANGED <<owner, locks, installed, oldOpen, pickerOpen>>
            ELSE CASE task.stage = "read" ->
@@ -440,8 +470,8 @@ PollTask ==
                           /\ task' = NoTask
                           /\ phase' = "idle"
                           /\ req' = 0
-                          /\ failMark' = IF reqRow[r] = sel \/ BugFailOnSelection
-                                            THEN <<sel, reqRow[r]>>
+                          /\ failMark' = IF RowOf(reqRow[r]) = sel \/ BugFailOnSelection
+                                            THEN <<sel, RowOf(reqRow[r])>>
                                             ELSE NoMark
                           /\ IF BugRefuseAfterTeardown
                                THEN /\ oldOpen' = FALSE /\ pickerOpen' = FALSE
@@ -521,6 +551,29 @@ ClosePicker ==
     /\ pickerOpen' = FALSE
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled, installed, oldOpen, quitting, exited>>
     /\ UNCHANGED extra
+    /\ UNCHANGED folder
+
+(* "f" on the busy row: the row whose open failed because another fx has *)
+(* the session open. A new read forks that session and opens the fork,   *)
+(* which no other fx holds and which works where the session does. The   *)
+(* model lets any failed row fork; fx offers it only on a busy one.      *)
+Fork ==
+    /\ Mode = "design-b"
+    /\ KeysTaken
+    /\ pickerOpen
+    /\ installed = 0
+    /\ phase = "idle"
+    /\ failMark = <<sel, sel>>
+    /\ nextReq <= MaxRequests
+    /\ LET r == nextReq IN
+       /\ nextReq' = nextReq + 1
+       /\ reqRow' = [reqRow EXCEPT ![r] = ForkOf(sel)]
+       /\ req' = r
+       /\ phase' = "reading"
+       /\ Begin(r)
+    /\ failMark' = NoMark
+    /\ UNCHANGED <<ui, owner, locks, cancelled, installed, oldOpen, pickerOpen, quitting, exited>>
+    /\ UNCHANGED <<sel, workerRace, oldTold, shellFreed, hidden, card>>
     /\ UNCHANGED folder
 
 (* The folder question: the session last worked in another folder that  *)
@@ -797,7 +850,7 @@ LaunchOpensHere ==
     /\ UNCHANGED <<othersBusy, othersHold, moved, here, restart, refused>>
 
 Next ==
-    \/ Enter \/ Move
+    \/ Enter \/ Move \/ Fork
     \/ ListingLands \/ LaunchOpensRow \/ LaunchOpensHere
     \/ SwitchAway \/ SwitchBack
     \/ LendCard \/ AnswerCard \/ OpenFromCard
@@ -848,13 +901,17 @@ NoUseAfterFree ==
         /\ owner[r] = "worker" => (task.stage # "none" /\ task.req = r)
 
 (* One writer per session (R3.6): this process never holds a lock twice. *)
-OneLockPerSession == \A row \in Rows : locks[row] <= 1
+OneLockPerSession == \A row \in Sessions : locks[row] <= 1
+
+(* R3.6: this process never holds the lock of a session another fx has   *)
+(* open: a fork copies such a session without it.                         *)
+NoLockOnHeld == \A row \in othersHold : locks[row] = 0
 
 (* R3.9: once nothing is in flight, the only lock left is the installed  *)
 (* session's. A folder question has nothing in flight.                    *)
 Quiet == task.stage = "none" /\ pending = 0 /\ phase \in {"idle", "asking"}
 LocksOwned ==
-    Quiet => \A row \in Rows :
+    Quiet => \A row \in Sessions :
         locks[row] = IF installed # 0 /\ reqRow[installed] = row THEN 1 ELSE 0
 
 (* The open session stays open, its transcript as it was, until the one  *)
@@ -882,7 +939,7 @@ AnsweredHere == {reqRow[r] : r \in here \cup fellBack}
 (* process, nor moved here, before the person answers "n" for it, or      *)
 (* before a launch that names it finds no listing that shows its row.     *)
 NoMoveBeforeAnswer ==
-    \A row \in Elsewhere :
+    \A row \in ElsewhereSessions :
         (locks[row] > 0 \/ row \in moved) => row \in AnsweredHere
 
 (* fx restarts in a session's folder only while no other instance is     *)
@@ -923,6 +980,7 @@ Rules ==
     /\ OneOpen
     /\ NoUseAfterFree
     /\ OneLockPerSession
+    /\ NoLockOnHeld
     /\ LocksOwned
     /\ OldKeptUntilInstall
     /\ ExitClean

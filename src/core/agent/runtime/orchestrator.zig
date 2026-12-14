@@ -8959,6 +8959,7 @@ pub fn processAgentPrompt(
         effective_lifecycle,
     );
     defer finalization.deinit();
+    finalization.noteOpeningPrompt(effective_job);
 
     var observed_error: ?anyerror = null;
     if (deps.observer) |observer| observer.beginTurn(job.prompt, job.resumed.checkpoint != null);
@@ -9415,7 +9416,7 @@ fn toolboxMenu(
     // Sorted here, so the menu never depends on the order a host lists them.
     const servers = try arena.dupe([]const u8, config.toolbox_mcp_servers);
     sort_utils.sort([]const u8, servers, {}, sort_utils.lessThanBytes);
-    for (servers) |name| try entries.append(arena, .{ .kind = .mcp_server, .name = name });
+    for (servers) |name| try entries.append(arena, if (kept) .{ .kind = .mcp_server, .name = name } else try toolbox.mcpServerEntry(arena, name, config.toolbox_mcp_tools));
     for (config.toolbox_behind) |name| {
         const tool = deps.tool_registry.lookup(name) orelse continue;
         try entries.append(arena, .{ .kind = .tool, .name = name, .description = if (kept) "" else tool.description });
@@ -12969,6 +12970,14 @@ fn processQueuedPromptLoop(
             } else {
                 // No write goes before this send, so its record goes now.
                 request_recovery.flushRecord();
+            }
+            // Every line the turn wrote, its prompt first, reaches the disk
+            // before the request leaves fx: a hard stop after the model has
+            // the prompt never loses it (`RULES.md` R3.4).
+            if (deps.sync_session_log) |sync| {
+                const sync_started_ns = io_mod.nanoTimestamp();
+                try sync(deps.ctx);
+                debug_trace.eventf("session", "synced_before_send", step_ctx, "sync_us={d}", .{@divTrunc(io_mod.nanoTimestamp() - sync_started_ns, std.time.ns_per_us)});
             }
             // The write just made keeps the try of a resend of fx's own, so
             // the failed call before it shows now and a death from here on

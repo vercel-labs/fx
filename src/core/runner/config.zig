@@ -2,6 +2,7 @@
 //! it gives a shell command. The caller reads the file and passes its text and
 //! the home folder. Parsing and deciding are pure: no I/O and no clock.
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const pathing = @import("../workspace/pathing.zig");
@@ -174,7 +175,9 @@ pub fn parse(
     };
 }
 
-/// The largest config file fx reads.
+/// The largest config file fx reads, and the largest it writes: a file of
+/// exactly this size is read. `readFileToEnd` refuses a file of its limit or
+/// more, so readers pass `max_bytes + 1`.
 pub const max_bytes: usize = 256 * 1024;
 
 /// write compares with what this process loaded (spec U9). The object is written
@@ -281,7 +284,7 @@ fn parseWorkspaces(
         else => return fail(diagnostic, "workspaces: must be an object"),
     };
     const workspaces = try arena.alloc(Workspace, fields.count());
-    var folders: std.array_hash_map.String(void) = .empty;
+    var folders: collections.StringArrayMap(void) = .empty;
     var keys = fields.iterator();
     var index: usize = 0;
     while (keys.next()) |entry| : (index += 1) {
@@ -367,7 +370,7 @@ fn parseTarget(arena: std.mem.Allocator, diagnostic: *Diagnostic, text: []const 
 
 fn parseEnv(arena: std.mem.Allocator, diagnostic: *Diagnostic, value: std.json.Value) ParseError![]const []const u8 {
     const names = try stringArray(arena, diagnostic, value, "env");
-    var seen: std.array_hash_map.String(void) = .empty;
+    var seen: collections.StringArrayMap(void) = .empty;
     for (names, 0..) |name, index| {
         if (name.len > max_env_name_len) {
             return failIndex(arena, diagnostic, "env", index, ": longer than 64 characters");
@@ -399,7 +402,7 @@ fn parseFolderPaths(
         else => return failLabel(arena, diagnostic, field, ": must be an object"),
     };
     const lists = try arena.alloc(FolderPaths, fields.count());
-    var folders: std.array_hash_map.String(void) = .empty;
+    var folders: collections.StringArrayMap(void) = .empty;
     var keys = fields.iterator();
     var index: usize = 0;
     while (keys.next()) |entry| : (index += 1) {
