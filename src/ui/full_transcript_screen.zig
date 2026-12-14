@@ -5587,7 +5587,9 @@ const PagedLiteralCommandRecord = struct {
     pending_row: std.ArrayList(u8) = .empty,
     pending_tabs: std.ArrayList(TabSpaces) = .empty,
     /// The blanks the break after the pending row dropped, as the text had
-    /// them: spaces, and a tab for each tab's spaces.
+    /// them: spaces, and the tabs among them that drew nothing at the row's
+    /// last column. A tab's spaces end the blanks (`breakRestStart`), so
+    /// they hold none.
     pending_separator: std.ArrayList(u8) = .empty,
     pending_valid: bool = false,
     row: std.ArrayList(u8) = .empty,
@@ -5795,10 +5797,10 @@ const PagedLiteralCommandRecord = struct {
         var tail: std.ArrayList(u8) = .empty;
         defer tail.deinit(alloc);
         if (self.pending_valid) {
-            try appendWithTabs(&tail, alloc, self.pending_row.items, 0, self.pending_tabs.items);
+            try appendWithTabs(&tail, alloc, self.pending_row.items, self.pending_tabs.items);
             try tail.appendSlice(alloc, self.pending_separator.items);
         }
-        try appendWithTabs(&tail, alloc, self.row.items, 0, self.row_tabs.items);
+        try appendWithTabs(&tail, alloc, self.row.items, self.row_tabs.items);
         return command_output_runtime.renderFullDetailCommandOutputRecordInterruptible(
             alloc,
             self.styles,
@@ -5823,15 +5825,13 @@ const PagedLiteralCommandRecord = struct {
         out: *std.ArrayList(u8),
         alloc: Allocator,
         bytes: []const u8,
-        base: usize,
         tabs: []const TabSpaces,
     ) !void {
         var at: usize = 0;
         for (tabs) |tab| {
-            const start = tab.start - base;
-            try out.appendSlice(alloc, bytes[at..start]);
+            try out.appendSlice(alloc, bytes[at..tab.start]);
             try out.appendNTimes(alloc, '\t', tab.count);
-            at = start + tab.len;
+            at = tab.start + tab.len;
         }
         try out.appendSlice(alloc, bytes[at..]);
     }
@@ -5943,17 +5943,14 @@ const PagedLiteralCommandRecord = struct {
     /// to the next row.
     fn wrapAtLastSpace(self: *PagedLiteralCommandRecord, alloc: Allocator, rest_start: usize) !void {
         const break_index = self.last_space_byte.?;
-        // The tabs before the break go with the row it ends, the ones in its
-        // blanks with the separator, and the rest move with the row's rest.
-        const separator_tabs = firstTabFrom(self.row_tabs.items, break_index);
-        const kept_tabs = firstTabFrom(self.row_tabs.items, rest_start);
+        // The tabs before the break go with the row it ends, and the rest
+        // move with the row's rest.
+        const content_tabs = firstTabFrom(self.row_tabs.items, break_index);
         try self.queueRow(
             alloc,
             self.row.items[0..break_index],
-            self.row_tabs.items[0..separator_tabs],
+            self.row_tabs.items[0..content_tabs],
             self.row.items[break_index..rest_start],
-            break_index,
-            self.row_tabs.items[separator_tabs..kept_tabs],
         );
         self.moved_row.clearRetainingCapacity();
         _ = try self.drawRowRest(alloc, rest_start, &self.moved_row);
@@ -6065,7 +6062,7 @@ const PagedLiteralCommandRecord = struct {
         alloc: Allocator,
         separator: []const u8,
     ) !void {
-        try self.queueRow(alloc, self.row.items, self.row_tabs.items, separator, 0, &.{});
+        try self.queueRow(alloc, self.row.items, self.row_tabs.items, separator);
         self.row.clearRetainingCapacity();
         self.row_tabs.clearRetainingCapacity();
         self.row_width = 0;
@@ -6074,15 +6071,13 @@ const PagedLiteralCommandRecord = struct {
     }
 
     /// Holds `content` as the pending row, with its tabs, and the blanks of
-    /// its break, `separator`, whose tabs start from `separator_base`.
+    /// its break, `separator`.
     fn queueRow(
         self: *PagedLiteralCommandRecord,
         alloc: Allocator,
         content: []const u8,
         content_tabs: []const TabSpaces,
         separator: []const u8,
-        separator_base: usize,
-        separator_tabs: []const TabSpaces,
     ) !void {
         if (self.pending_valid) try self.emitPendingRow();
         self.pending_row.clearRetainingCapacity();
@@ -6090,7 +6085,7 @@ const PagedLiteralCommandRecord = struct {
         self.pending_tabs.clearRetainingCapacity();
         try self.pending_tabs.appendSlice(alloc, content_tabs);
         self.pending_separator.clearRetainingCapacity();
-        try appendWithTabs(&self.pending_separator, alloc, separator, separator_base, separator_tabs);
+        try self.pending_separator.appendSlice(alloc, separator);
         self.pending_valid = true;
     }
 
