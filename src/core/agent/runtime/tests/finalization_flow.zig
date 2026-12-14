@@ -20,6 +20,7 @@ const runtime_user_hooks = @import("../user_hooks.zig");
 const hooks_host = @import("../../../hooks_host/hooks_host.zig");
 const agent_stream_provider = @import("../../stream_provider.zig");
 const RequestRecovery = @import("../request_recovery.zig").RequestRecovery;
+const agent_frame = @import("../../../shared/agent_frame.zig");
 
 const ChatMessage = types.ChatMessage;
 const ToolCall = types.ToolCall;
@@ -59,6 +60,7 @@ const PostTurnEndFinalizationCapture = struct {
     outcomes: [8]types.TurnPresentationOutcome = undefined,
     dispositions: [8]?types.ProviderCompletionDisposition = undefined,
     finish_event_attempts: [8]usize = undefined,
+    monitor_events_only: [8]bool = undefined,
     deps: ?*FakeAgentRuntimeDeps = null,
 
     fn run(raw: *anyopaque, input: lifecycle_hooks.PostTurnEndInput) lifecycle_hooks.HandlerError!void {
@@ -74,6 +76,7 @@ const PostTurnEndFinalizationCapture = struct {
         );
         self.outcomes[index] = input.outcome;
         self.dispositions[index] = input.provider_disposition;
+        self.monitor_events_only[index] = input.monitor_events_only;
         self.finish_event_attempts[index] = if (self.deps) |deps|
             deps.finish_event_attempt_count
         else
@@ -3811,6 +3814,47 @@ test "TurnFinalizationGuard runs PostTurnEnd once for every terminal outcome and
         try std.testing.expect(hook_capture.workspace_matches[index]);
         try std.testing.expectEqual(case.outcome, hook_capture.outcomes[index]);
         try std.testing.expectEqual(case.disposition, hook_capture.dispositions[index]);
+    }
+}
+
+test "a monitor's turn counts as one only while every message it answers is a monitor's event" {
+    const alloc = std.testing.allocator;
+    const monitor_event = agent_frame.monitor_header ++ "{\"agent\":\"ci\",\"source\":\"monitor\",\"message\":\"tick\"}\n";
+    const subagent_report = agent_frame.message_header ++ "{\"agent\":\"worker\",\"message\":\"done\"}\n";
+    const cases = [_]struct {
+        steering: []const []const u8,
+        author: worker_runtime.MessageAuthor,
+        monitor_events_only: bool,
+    }{
+        .{ .steering = &.{}, .author = .user, .monitor_events_only = true },
+        // The person's message joins the turn, so the turn answers the person.
+        .{ .steering = &.{"what does the tick mean?"}, .author = .user, .monitor_events_only = false },
+        .{ .steering = &.{monitor_event}, .author = .child, .monitor_events_only = true },
+        .{ .steering = &.{subagent_report}, .author = .child, .monitor_events_only = false },
+    };
+    for (cases) |case| {
+        var hook_capture = PostTurnEndFinalizationCapture{};
+        var hook_runtime = lifecycle_hooks.Runtime.init(alloc);
+        defer hook_runtime.deinit();
+        try hook_runtime.registerPostTurnEnd(.{ .name = "capture", .ctx = &hook_capture, .run = PostTurnEndFinalizationCapture.run });
+        const completions = [_]FakeCompletion{.{ .content = "answered" }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        // Joins at the first step's boundary, before its request.
+        deps.steering_messages = case.steering;
+        deps.steering_author = case.author;
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.author = .child;
+        job.prompt = @constCast(monitor_event);
+
+        try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), job, testLifecycleContext(hook_runtime.freeze(), alloc, "/tmp/workspace"));
+
+        if (case.steering.len > 0) try expectBodyContains(&gateway, 0, case.steering[0][0..12]);
+        try std.testing.expectEqual(@as(usize, 1), hook_capture.calls);
+        try std.testing.expectEqual(case.monitor_events_only, hook_capture.monitor_events_only[0]);
     }
 }
 

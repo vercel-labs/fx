@@ -1811,8 +1811,10 @@ pub fn Runtime(comptime App: type) type {
                 // Only a paste into the composer closes the menus over it. A
                 // prompt or a card takes the paste as its own input, and a
                 // sign-in's entry takes it whole, so the menus and the
-                // sign-in behind them stay.
-                if (paste_rt.pasteCaptureTarget(app, screen_agent, max_input_len).owner == .composer) {
+                // sign-in behind them stay. A paste that a key entry holding
+                // the composer refuses changes nothing, as with a paste event.
+                const target = paste_rt.pasteCaptureTarget(app, screen_agent, max_input_len);
+                if (target.owner == .composer and !target.key_entry_held) {
                     dismissActiveMenusThenRedraw(app, screen_agent);
                 }
                 paste_rt.beginPaste(app, screen_agent, max_input_len);
@@ -3164,7 +3166,7 @@ pub fn Runtime(comptime App: type) type {
                 else => if (byte < 0x20) return false,
             }
             if (byte >= 0x80) input_reset.resetPendingTextScalarWithTrace(&app.input_runtime.text_scalar, "folder_question");
-            debug_trace.logf("input", "folder question ignored byte=0x{x} reason=not_an_answer", .{byte});
+            debug_trace.logf("input", "folder question ignored key={s} reason=not_an_answer", .{droppedKeyKind(byte)});
             return true;
         }
 
@@ -3172,7 +3174,8 @@ pub fn Runtime(comptime App: type) type {
         /// the fork, and Enter retries the open, as it does on any row. Other
         /// text does nothing, so the search behind the row stays; arrows,
         /// Ctrl+J, Ctrl+K, and Tab go back to the list, as Esc does
-        /// (`clearBusyRowOnEscape`), and Ctrl+C and Ctrl+D keep their exit.
+        /// (`clearBusyRowOnEscape`), and Ctrl+C and Ctrl+D act as they do on
+        /// any picker row (`ctrlCComposerMenu`, `ctrlDComposerMenu`).
         fn routeBusyRowByte(app: *App, agent: *AppAgent, byte: u8) !bool {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
@@ -3191,7 +3194,7 @@ pub fn Runtime(comptime App: type) type {
                 else => if (byte < 0x20) return false,
             }
             if (byte >= 0x80) input_reset.resetPendingTextScalarWithTrace(&app.input_runtime.text_scalar, "busy_row");
-            debug_trace.logf("input", "busy row ignored byte=0x{x} reason=not_an_answer", .{byte});
+            debug_trace.logf("input", "busy row ignored key={s} reason=not_an_answer", .{droppedKeyKind(byte)});
             return true;
         }
 
@@ -3242,8 +3245,22 @@ pub fn Runtime(comptime App: type) type {
                 else => if (byte < 0x20) return false,
             }
             if (byte >= 0x80) input_reset.resetPendingTextScalarWithTrace(&app.input_runtime.text_scalar, "fork_question");
-            debug_trace.logf("input", "fork question ignored byte=0x{x} reason=not_an_answer", .{byte});
+            debug_trace.logf("input", "fork question ignored key={s} reason=not_an_answer", .{droppedKeyKind(byte)});
             return true;
+        }
+
+        /// The name a trace gives a key that a question drops: a control
+        /// key by its name, and typed text only as `text`, never its byte
+        /// (R3.8).
+        fn droppedKeyKind(byte: u8) []const u8 {
+            return switch (byte) {
+                ctrl_v_byte => "ctrl_v",
+                ctrl_d_byte => "ctrl_d",
+                '\t' => "tab",
+                10 => "ctrl_j",
+                11 => "ctrl_k",
+                else => if (byte < 0x20 or byte == 0x7f) "control" else "text",
+            };
         }
 
         fn answerForkQuestionOnEscape(app: *App, agent: *AppAgent) !bool {
@@ -9621,7 +9638,7 @@ test "app_input_runtime typing filters the active session catalog" {
     defer app.deinit();
     app.agent().session_persistence.session_picker.active = true;
 
-    try std.testing.expect(Runtime(RoutingFakeApp).isComposerEditingByte(22, null));
+    try std.testing.expect(Runtime(RoutingFakeApp).isComposerEditingByte(ctrl_v_byte, null));
 
     try Runtime(RoutingFakeApp).handleByte(&app, 'x', RoutingFakeApp.input_byte_limit, 100);
 
@@ -14506,7 +14523,7 @@ test "app_input_runtime blocks shift+tab, Super+R, and stray edits while fork me
 
     // Ctrl+V must not read the clipboard into the composer behind the fork question.
     app.clipboard_text = "pasted behind the question";
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
     try std.testing.expectEqual(@as(usize, 0), app.clipboard_image_reads);
     try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
@@ -14670,6 +14687,100 @@ test "the session picker's busy row drops typed text and edits, keeps the search
     try std.testing.expectEqual(@as(?session_catalog.ResumeFailure, null), picker.selection_failure);
     try std.testing.expect(picker.active);
     try std.testing.expectEqualStrings("search", app.input_runtime.edit_state.input.items);
+}
+
+test "Ctrl+C and Ctrl+D on the session picker's busy row close the picker as on any row, and arm no exit" {
+    const alloc = std.testing.allocator;
+    for ([_]u8{ 3, ctrl_d_byte }) |byte| {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const picker = &app.agent().session_persistence.session_picker;
+        picker.active = true;
+        picker.load_state = .ready;
+        picker.selection_failure = .open_elsewhere;
+
+        try feedRoutingBytes(&app, &.{byte});
+
+        try std.testing.expect(!picker.active);
+        try std.testing.expect(!app.should_exit);
+        try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
+    }
+}
+
+test "the busy row, the folder question, and /fork's question trace the kind of a key they drop, never its byte (R3.8)" {
+    const SessionPickerOpen = @import("../session/session_persistence.zig").SessionPickerOpen;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "dropped-keys.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const picker = &app.agent().session_persistence.session_picker;
+        picker.active = true;
+        picker.load_state = .ready;
+        picker.selection_failure = .open_elsewhere;
+        try feedRoutingBytes(&app, "z\xc3\xa9\x16");
+        try std.testing.expect(picker.selection_failure != null);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const persistence = &app.agent().session_persistence;
+        persistence.session_picker.active = true;
+        persistence.session_picker.load_state = .ready;
+        const open = &persistence.session_picker_open;
+        defer open.cancel("test_done");
+        // The open owns its request and folder, which it frees with the C allocator.
+        open.question = .{
+            .request = try SessionPickerOpen.Request.init("1786460757753-asking", "/w"),
+            .folder = try std.heap.c_allocator.dupe(u8, "/elsewhere"),
+        };
+        try feedRoutingBytes(&app, "z\xc3\xa9\x16\x0a\x0b");
+        try std.testing.expect(open.question != null);
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        try askRoutingForkQuestion(&app);
+        try feedRoutingBytes(&app, "z\xc3\xa9\x16\x04\x09\x0a\x0b");
+        try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
+    }
+    debug_trace.shutdown();
+
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "byte=") == null);
+    const want = [_][]const u8{
+        "busy row ignored key=text reason=not_an_answer",
+        "busy row ignored key=ctrl_v reason=not_an_answer",
+        "folder question ignored key=text reason=not_an_answer",
+        "folder question ignored key=ctrl_v reason=not_an_answer",
+        "folder question ignored key=ctrl_j reason=not_an_answer",
+        "folder question ignored key=ctrl_k reason=not_an_answer",
+        "fork question ignored key=text reason=not_an_answer",
+        "fork question ignored key=ctrl_v reason=not_an_answer",
+        "fork question ignored key=ctrl_d reason=not_an_answer",
+        "fork question ignored key=tab reason=not_an_answer",
+        "fork question ignored key=ctrl_j reason=not_an_answer",
+        "fork question ignored key=ctrl_k reason=not_an_answer",
+    };
+    for (want) |line| {
+        std.testing.expect(std.mem.find(u8, trace, line) != null) catch |err| {
+            std.debug.print("missing trace line: {s}\n", .{line});
+            return err;
+        };
+    }
+    // One line for each byte: z and the two bytes of é are text.
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, trace, "busy row ignored key=text"));
 }
 
 test "the control keys /fork's question drops still edit the composer when no prompt covers it" {
@@ -15704,7 +15815,7 @@ test "app_input_runtime image attach is skipped while the model catalog borrows 
     try feedRoutingBytes(&app, "\x10");
     try std.testing.expect(app.model_cache.menu.active);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
     try std.testing.expect(app.model_cache.menu.active);
@@ -15985,6 +16096,24 @@ test "a bracketed paste that starts while a /provider key saves is dropped and k
     }
 }
 
+test "a bracketed paste that starts while a /provider key saves closes no menu" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    defer app.auth.closePicker(alloc);
+    try app.input_runtime.textReplacementState().replace(alloc, "/provider vercel api-key ");
+    try startRoutingKeySave(&app);
+    const points = try alloc.alloc(session_adapter.Session.ForkPoint, 1);
+    points[0] = .{ .turn = 1, .prompt = try alloc.dupe(u8, "first") };
+    app.agent().session_persistence.fork_menu = .{ .points = points };
+
+    try feedRoutingBytes(&app, "\x1b[200~sk-held\x1b[201~");
+
+    try std.testing.expect(app.agent().session_persistence.fork_menu.active());
+    try std.testing.expectEqualStrings("/provider vercel api-key ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings(input_paste_runtime.key_field_paste_notice, app.notice_body.items);
+}
+
 test "Ctrl+V's clipboard text read, where fx reads no image first, is refused while a /provider key saves" {
     const alloc = std.testing.allocator;
     // After the image read found none, and into a menu's search.
@@ -16165,7 +16294,7 @@ test "a Ctrl+V clipboard read that a key field opened during never reads the cli
             app.clipboard_text = "sk-copied-key";
             try app.input_runtime.textReplacementState().replace(alloc, "draft ");
 
-            try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+            try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
             try std.testing.expect(clipboardReadStarted(&app.clipboard_read));
             entry.open(&app);
             if (collect_while_open) try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
@@ -16193,7 +16322,7 @@ test "a Ctrl+V clipboard read that ends while the sign-in picker's staged key fi
     app.clipboard_text = "sk-copied-key";
     try app.input_runtime.textReplacementState().replace(alloc, "draft ");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
     try waitClipboardReadDone(&app.clipboard_read);
     TestKeyEntry.staged_field.open(&app);
     try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
@@ -16304,7 +16433,7 @@ test "a Ctrl+V the person presses while a turn hides the sign-in picker's staged
         // fx collected its facts once after the field opened.
         try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
 
-        try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
         try waitClipboardReadDone(&app.clipboard_read);
         try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
 
@@ -16325,7 +16454,7 @@ test "a Ctrl+V the person presses in the same read of input as a hidden staged k
     app.clipboard_text = "clip text";
     try HiddenStagedKeyField.vercel.open(&app);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
     try waitClipboardReadDone(&app.clipboard_read);
     try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
 
@@ -16343,7 +16472,7 @@ test "a Ctrl+V clipboard read that began before a staged key field opened pastes
         app.clipboard_text = "sk-copied-key";
         try app.input_runtime.textReplacementState().replace(alloc, "draft ");
 
-        try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
         try field.open(&app);
         held.release.set(std.testing.io);
         try waitClipboardReadDone(&app.clipboard_read);
@@ -16419,7 +16548,7 @@ test "app_input_runtime ctrl+v with a clipboard image attaches it and reads no c
     app.clipboard_text = "never pasted";
     try app.input_runtime.textReplacementState().replace(alloc, "see ");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
     try waitClipboardReadDone(&app.clipboard_read);
     try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
 
@@ -16599,7 +16728,7 @@ test "app_input_runtime ctrl+v attaches no image while ctrl+p inline stages borr
     try std.testing.expect(app.input_runtime.model_picker_draft != null);
     const notices_before = app.notice_write_count;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
 
     // Only the clipboard text is read, and a clipboard with no text says
     // so without claiming it holds no image (R3.8).
@@ -18960,7 +19089,7 @@ test "app_input_runtime ctrl+v paste of only control bytes traces the dropped by
     app.clipboard_text = "\x01\x02";
     const notices_before = app.notice_write_count;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
@@ -19214,7 +19343,7 @@ test "app_input_runtime ctrl+v reads the clipboard through the app's reader" {
     defer app.deinit();
 
     countClipboardReads(&app);
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
     try waitClipboardReadDone(&app.clipboard_read);
     try std.testing.expectEqual(@as(usize, 1), app.clipboard_image_reads);
 }
@@ -19227,7 +19356,7 @@ test "app_input_runtime ctrl+v pastes clipboard text when the clipboard has no i
     app.clipboard_text = "hello";
     const notices_before = app.notice_write_count;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
     // The image read runs off the loop and starts silently: no text yet, no
     // "reading clipboard" line, and no "no image" notice ever.
     try std.testing.expect(clipboardReadStarted(&app.clipboard_read));
@@ -19252,7 +19381,7 @@ test "app_input_runtime ctrl+v pastes clipboard text at once where clipboard ima
     app.clipboard_text = "hello";
     const notices_before = app.notice_write_count;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("hello", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.clipboard_text_reads);
@@ -19269,7 +19398,7 @@ test "app_input_runtime ctrl+v pastes long clipboard text as a pasted block" {
     for (long_text, 0..) |*byte, index| byte.* = if (index % 100 == 99) '\n' else 'x';
     app.clipboard_text = long_text;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
 
     const blocks = app.input_runtime.entities.pasted_blocks.items;
     try std.testing.expectEqual(@as(usize, 1), blocks.len);
@@ -19285,7 +19414,7 @@ test "app_input_runtime ctrl+v with an empty clipboard shows one notice" {
     defer app.deinit();
     const notices_before = app.notice_write_count;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.clipboard_text_reads);
@@ -19299,7 +19428,7 @@ test "app_input_runtime ctrl+v filters control bytes like a bracketed paste" {
     app.clipboard_text = "a\x1b[31mb";
     const notices_before = app.notice_write_count;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("a[31mb", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(notices_before, app.notice_write_count);
@@ -19312,7 +19441,7 @@ test "app_input_runtime ctrl+v rejects clipboard text with invalid utf-8" {
     app.clipboard_text = "a\xffb";
     const notices_before = app.notice_write_count;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
@@ -19330,7 +19459,7 @@ test "app_input_runtime ctrl+v reads only the clipboard text while the model pic
     app.clipboard_text = "clip";
     try enterRoutingShortcutEffortStage(&app, "draft", "draft".len);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(usize, 0), app.clipboard_image_reads);
     try std.testing.expectEqual(@as(usize, 1), app.clipboard_text_reads);
@@ -19352,7 +19481,7 @@ test "app_input_runtime ctrl+v reports a failed clipboard read, not an empty cli
         app.clipboard_text_error = case.err;
         const notices_before = app.notice_write_count;
 
-        try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, ctrl_v_byte, RoutingFakeApp.input_byte_limit, 100);
 
         try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
