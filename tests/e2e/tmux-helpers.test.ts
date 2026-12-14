@@ -734,6 +734,45 @@ tmuxTest("the launched process PID skips a shell that runs the pane command as a
   }
 });
 
+tmuxTest("the launched process PID skips the wrapper shell when the temp folder's name holds a single quote", async () => {
+  // The wrapper shell names its exit status file as the shell quotes it,
+  // `'…it'\''s…'`, which does not hold the path itself. With a stderr file,
+  // the pane's shell runs that wrapper as its child.
+  const dir = mkdtempSync(join(tmpdir(), "fx-pane-it's-"));
+  const stderrPath = join(dir, "stderr.log");
+  writeFileSync(stderrPath, "");
+  const savedTmpdir = process.env.TMPDIR;
+  process.env.TMPDIR = dir;
+  let session: TmuxSession | undefined;
+  try {
+    session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 200, isolated: true, stderrPath });
+  } finally {
+    if (savedTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = savedTmpdir;
+  }
+  try {
+    // The watcher starts the command just after the pane starts.
+    let pid = 0;
+    const deadline = Date.now() + 5_000;
+    while (pid === 0) {
+      try {
+        pid = session.processPid();
+      } catch (err) {
+        if (Date.now() > deadline) throw err;
+        await Bun.sleep(25);
+      }
+    }
+    const name = execFileSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim();
+    expect(name.split("/").at(-1)).toBe("sleep");
+  } finally {
+    try {
+      await session.kill();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
 tmuxTest("reading the remain-on-exit format throws when tmux has no such pane or no server", async () => {
   const socketName = `fx-roe-format-${process.pid}-${Date.now().toString(36)}`;
   let first: TmuxSession | undefined;

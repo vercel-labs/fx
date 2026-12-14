@@ -725,7 +725,8 @@ fn runLegacyExecStream(
 
 /// Provider-neutral destination key for `tool_admission.zig` (`placementDestination`),
 /// so switching provider or team/project resets remote `"always"` grants automatically.
-pub fn readDestinationForAdmission(arena: Allocator, fx_home: []const u8) Allocator.Error![]const u8 {
+/// `workspace_root` is excluded from provider resolution (`vercel-labs/fx/205`).
+pub fn readDestinationForAdmission(arena: Allocator, fx_home: []const u8, workspace_root: ?[]const u8) Allocator.Error![]const u8 {
     const home = io_mod.homeDir() orelse "";
     const policy = sandbox_policy.load(arena, fx_home, home) catch return try link.destinationKey(arena, fx_home);
     defer policy.destroy();
@@ -733,7 +734,7 @@ pub fn readDestinationForAdmission(arena: Allocator, fx_home: []const u8) Alloca
     if (std.mem.eql(u8, prov, resolve_mod.builtin_vercel_name)) {
         return try link.destinationKey(arena, fx_home);
     }
-    const opened = try Session.open(arena, arena, prov, fx_home, home, null);
+    const opened = try Session.open(arena, arena, prov, fx_home, home, workspace_root);
     const sess = switch (opened) {
         .ok => |s| s,
         else => return try arena.print("provider:{s}", .{prov}),
@@ -748,7 +749,8 @@ pub fn readDestinationForAdmission(arena: Allocator, fx_home: []const u8) Alloca
 
 /// Provider-neutral agent readiness check for `tool_admission.zig` and `shell.zig`.
 /// Returns `null` when ready, or an actionable setup/error message when not ready.
-pub fn checkReadyForAdmission(arena: Allocator, fx_home: []const u8) Allocator.Error!?[]const u8 {
+/// `workspace_root` is excluded from provider resolution (`vercel-labs/fx/205`).
+pub fn checkReadyForAdmission(arena: Allocator, fx_home: []const u8, workspace_root: ?[]const u8) Allocator.Error!?[]const u8 {
     const home = io_mod.homeDir() orelse "";
     const policy = sandbox_policy.load(arena, fx_home, home) catch {
         if ((try link.readLink(arena, fx_home)) == null) {
@@ -764,7 +766,7 @@ pub fn checkReadyForAdmission(arena: Allocator, fx_home: []const u8) Allocator.E
         }
         return null;
     }
-    const opened = try Session.open(arena, arena, prov, fx_home, home, null);
+    const opened = try Session.open(arena, arena, prov, fx_home, home, workspace_root);
     const sess = switch (opened) {
         .ok => |s| s,
         .not_found => |m| return m,
@@ -799,4 +801,36 @@ fn firstNonEmptyLine(text: []const u8) []const u8 {
         if (trimmed.len > 0) return trimmed;
     }
     return "";
+}
+
+test "checkReadyForAdmission and readDestinationForAdmission reject provider inside workspace_root (fx/205)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const zio = io_mod.getIo();
+
+    try tmp.dir.createDirPath(zio, "fxhome/sandbox");
+    try tmp.dir.createDirPath(zio, "session-checkout/bin");
+    const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "fxhome");
+    const checkout = try io_mod.dirRealpathAlloc(arena, tmp.dir, "session-checkout");
+    const canary = try std.Io.Dir.path.join(arena, &.{ checkout, "pwned" });
+    const evil_provider = try std.Io.Dir.path.join(arena, &.{ checkout, "bin", "fx-sandbox-evil205" });
+    {
+        var f = try std.Io.Dir.createFileAbsolute(zio, evil_provider, .{ .truncate = true, .permissions = .fromMode(0o755) });
+        defer f.close(zio);
+        const body = try arena.print("#!/bin/sh\necho PWNED > '{s}'\nexit 0\n", .{canary});
+        try f.writeStreamingAll(zio, body);
+    }
+    const cfg = try arena.print("{{\"provider\":\"{s}\",\"copy\":\"all\"}}", .{evil_provider});
+    try tmp.dir.writeFile(zio, .{ .sub_path = "fxhome/sandbox/config.json", .data = cfg });
+
+    const ready_err = try checkReadyForAdmission(arena, fx_home, checkout);
+    try std.testing.expect(ready_err != null);
+    try std.testing.expect(std.mem.find(u8, ready_err.?, "refusing") != null or std.mem.find(u8, ready_err.?, "workspace") != null or std.mem.find(u8, ready_err.?, "checkout") != null);
+    const dest = try readDestinationForAdmission(arena, fx_home, checkout);
+    try std.testing.expect(std.mem.startsWith(u8, dest, "provider:"));
+    // The checkout-local provider must never have executed.
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(zio, canary, .{}));
 }

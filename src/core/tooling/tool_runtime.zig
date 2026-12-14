@@ -2982,7 +2982,7 @@ fn toolRunCommand(
                     },
                     .allowed => {},
                 }
-                if (try sandbox_mod.checkReadyForAdmission(arena, policy_ptr.fxHome())) |msg| {
+                if (try sandbox_mod.checkReadyForAdmission(arena, policy_ptr.fxHome(), ctx.workspace_root)) |msg| {
                     tool_admission.traceRefusal("tool_run_command_unlinked", msg);
                     return .{
                         .status = .failure,

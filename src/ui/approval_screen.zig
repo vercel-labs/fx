@@ -7,6 +7,7 @@ const shared_theme = @import("../core/shared/theme.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const types = @import("../core/shared/types.zig");
 const approval_readiness = @import("footer/approval_readiness.zig");
+const command_environment = @import("../core/execution/command_environment.zig");
 const approval_ui = @import("footer/approval_ui.zig");
 const interaction_state = @import("footer/interaction_state.zig");
 const approval_prompt = @import("../core/permissions/approval_prompt.zig");
@@ -38,6 +39,9 @@ const dotted_divider_glyph = "\xe2\x94\x84";
 pub const Paint = struct {
     bytes: []u8,
     file_identity_visible: bool,
+    /// The first row of the command itself, below its environment line.
+    command_identity_visible: bool = false,
+    choice_labels_whole: [3]bool = @splat(false),
     all_decision_controls_visible: bool,
     changed_or_notice_visible: bool,
     document_scrollable: bool,
@@ -391,6 +395,8 @@ fn paintFileApproval(
     return .{
         .bytes = try out.toOwnedSlice(),
         .file_identity_visible = file_identity_visible,
+        // A file's choices count only when all of them show whole.
+        .choice_labels_whole = @splat(all_decision_controls_visible),
         .all_decision_controls_visible = all_decision_controls_visible,
         .changed_or_notice_visible = changed_or_notice_visible,
         .document_scrollable = document_scrollable,
@@ -431,14 +437,20 @@ fn paintCommandApproval(
         try writeApprovalPanelScreenRow(&out.writer, alloc, approval, layout.cols, row, 2);
     }
 
-    const max_scroll_rows = try writeCommandRows(
+    const identity_offset: usize = if (command_environment.hasApprovalEnvironmentLine(command))
+        if (std.mem.findScalar(u8, encoded.bytes, '\n')) |line_end| line_end + 1 else 0
+    else
+        0;
+    const command_rows = try writeCommandRows(
         &out.writer,
         encoded.bytes,
+        identity_offset,
         screen_state.document_scroll_rows,
         screen_layout.command_start_row,
         screen_layout.command_rows,
         layout.cols,
     );
+    const max_scroll_rows = command_rows.max_scroll_rows;
     screen_state.clampDocumentScroll(max_scroll_rows);
 
     var choice: u16 = 0;
@@ -467,6 +479,8 @@ fn paintCommandApproval(
     return .{
         .bytes = try out.toOwnedSlice(),
         .file_identity_visible = false,
+        .command_identity_visible = command_rows.identity_visible,
+        .choice_labels_whole = approval_ui.approvalChoiceLabelsWhole(approval, layout.cols),
         .all_decision_controls_visible = screen_layout.choice_count == 3,
         .changed_or_notice_visible = false,
         .document_scrollable = max_scroll_rows > 0,
@@ -538,17 +552,27 @@ fn writeApprovalPanelScreenRow(
     try writeComposedRow(writer, row, composed.items);
 }
 
+const CommandRows = struct {
+    max_scroll_rows: usize,
+    /// The row where the command itself starts was painted.
+    identity_visible: bool,
+};
+
+/// Says why a yes waits when the screen has no room for the command itself.
+const command_hidden_notice = "Widen to see the command.";
+
 fn writeCommandRows(
     writer: *std.Io.Writer,
     command: []const u8,
+    identity_offset: usize,
     scroll_rows: usize,
     start_row: u16,
     row_count: u16,
     width: u16,
-) !usize {
+) !CommandRows {
     const content_width = @as(usize, width) -|
         (display_width.visibleWidth("  $ ") + 1);
-    if (row_count == 0 or content_width == 0) return 0;
+    if (row_count == 0 or content_width == 0) return .{ .max_scroll_rows = 0, .identity_visible = false };
 
     const max_scroll_rows = commandMaxScrollRows(command, content_width, row_count) orelse
         return error.CommandReviewLineDoesNotFit;
@@ -559,8 +583,14 @@ fn writeCommandRows(
     );
     var visual_row: usize = 0;
     var painted_rows: u16 = 0;
+    var identity_seen = false;
+    var identity_visible = false;
     while (try segments.next()) |segment| {
+        const offset = @intFromPtr(segment.ptr) -| @intFromPtr(command.ptr);
+        const identity_row = !identity_seen and offset >= identity_offset;
+        if (identity_row) identity_seen = true;
         if (visual_row >= clamped_scroll_rows and painted_rows < row_count) {
+            if (identity_row) identity_visible = true;
             try writer.print("\x1b[{d};1H", .{start_row + painted_rows});
             try writer.writeAll(ui_render.tag_style);
             try writer.writeAll(if (visual_row == 0) "  $ " else "    ");
@@ -572,7 +602,15 @@ fn writeCommandRows(
         visual_row += 1;
     }
     try clearRows(writer, start_row + painted_rows, row_count - painted_rows);
-    return max_scroll_rows;
+    if (!identity_visible and clamped_scroll_rows == 0) {
+        const notice_width = @min(command_hidden_notice.len, @as(usize, width) -| 2);
+        try writer.print("\x1b[{d};1H  ", .{start_row + row_count - 1});
+        try writer.writeAll(ui_render.dim_style);
+        try writer.writeAll(command_hidden_notice[0..notice_width]);
+        try writer.writeAll(ui_render.reset_style);
+        try writer.writeAll("\x1b[K");
+    }
+    return .{ .max_scroll_rows = max_scroll_rows, .identity_visible = identity_visible };
 }
 
 fn commandMaxScrollRows(command: []const u8, content_width: usize, row_count: u16) ?usize {
@@ -627,12 +665,25 @@ fn writeCommandReviewHint(
     try writer.writeAll("\x1b[K");
 }
 
-pub fn fileApprovalAffirmativeReady(
+/// Whether a yes may answer `approval` now: a committed frame showed it
+/// (`approval_readiness.screenCommitSupportsAffirmative`), for every request.
+pub fn approvalAffirmativeReady(
     shell: anytype,
     approval: approval_prompt.Projection,
     screen_state: *const interaction_state.ApprovalScreenState,
 ) bool {
-    const settled = approval_readiness.settledFileApproval(shell, approval) orelse return false;
+    return approvalAffirmativeReadyFrom(shell, approval, approval.choice_index, screen_state);
+}
+
+/// The same, for a key that came while the prompt held `shown_choice`.
+pub fn approvalAffirmativeReadyFrom(
+    shell: anytype,
+    approval: approval_prompt.Projection,
+    shown_choice: u8,
+    screen_state: *const interaction_state.ApprovalScreenState,
+) bool {
+    var settled = approval_readiness.settledApproval(shell, approval) orelse return false;
+    settled.shown_choice = shown_choice;
     return approval_readiness.screenCommitSupportsAffirmative(settled, screen_state);
 }
 
@@ -2104,12 +2155,14 @@ test "file approval screen anchors transcript and review at the document tail" {
         .request_id = approval.request.?.id,
         .rows = shell.layout.rows,
         .cols = shell.layout.cols,
-        .file_identity_visible = tail.file_identity_visible,
+        .identity_visible = tail.file_identity_visible,
         .all_decision_controls_visible = tail.all_decision_controls_visible,
         .changed_or_notice_visible = tail.changed_or_notice_visible,
         .document_scrollable = tail.document_scrollable,
+        .choice_index = 0,
+        .choice_labels_whole = @splat(tail.all_decision_controls_visible),
     });
-    try std.testing.expect(fileApprovalAffirmativeReady(&shell, approval.projection().?, &screen_state));
+    try std.testing.expect(approvalAffirmativeReady(&shell, approval.projection().?, &screen_state));
 
     screen_state.scrollDocument(10_000);
     var head = try paintTest(alloc, approval.projection().?, &screen_state, entries.items, .{}, testLayout(14, 100), false);
@@ -2124,12 +2177,14 @@ test "file approval screen anchors transcript and review at the document tail" {
         .request_id = approval.request.?.id,
         .rows = shell.layout.rows,
         .cols = shell.layout.cols,
-        .file_identity_visible = head.file_identity_visible,
+        .identity_visible = head.file_identity_visible,
         .all_decision_controls_visible = head.all_decision_controls_visible,
         .changed_or_notice_visible = head.changed_or_notice_visible,
         .document_scrollable = head.document_scrollable,
+        .choice_index = 0,
+        .choice_labels_whole = @splat(head.all_decision_controls_visible),
     });
-    try std.testing.expect(!fileApprovalAffirmativeReady(&shell, approval.projection().?, &screen_state));
+    try std.testing.expect(!approvalAffirmativeReady(&shell, approval.projection().?, &screen_state));
 
     screen_state.scrollDocument(-10_000);
     var returned = try paintTest(alloc, approval.projection().?, &screen_state, entries.items, .{}, testLayout(14, 100), false);
@@ -2138,12 +2193,14 @@ test "file approval screen anchors transcript and review at the document tail" {
         .request_id = approval.request.?.id,
         .rows = shell.layout.rows,
         .cols = shell.layout.cols,
-        .file_identity_visible = returned.file_identity_visible,
+        .identity_visible = returned.file_identity_visible,
         .all_decision_controls_visible = returned.all_decision_controls_visible,
         .changed_or_notice_visible = returned.changed_or_notice_visible,
         .document_scrollable = returned.document_scrollable,
+        .choice_index = 0,
+        .choice_labels_whole = @splat(returned.all_decision_controls_visible),
     });
-    try std.testing.expect(fileApprovalAffirmativeReady(&shell, approval.projection().?, &screen_state));
+    try std.testing.expect(approvalAffirmativeReady(&shell, approval.projection().?, &screen_state));
 }
 
 test "large file approval paints a bounded tail before hydrating the full document" {
@@ -2594,23 +2651,27 @@ test "file approval readiness retains an observed change for the same request" {
         .request_id = request.id,
         .rows = shell.layout.rows,
         .cols = shell.layout.cols,
-        .file_identity_visible = false,
+        .identity_visible = false,
         .all_decision_controls_visible = false,
         .changed_or_notice_visible = true,
         .document_scrollable = true,
+        .choice_index = 0,
+        .choice_labels_whole = @splat(false),
     });
-    try std.testing.expect(!fileApprovalAffirmativeReady(&shell, approval.projection().?, &screen_state));
+    try std.testing.expect(!approvalAffirmativeReady(&shell, approval.projection().?, &screen_state));
 
     screen_state.recordScreenCommit(approval.request.?.id, .{
         .request_id = request.id,
         .rows = shell.layout.rows,
         .cols = shell.layout.cols,
-        .file_identity_visible = true,
+        .identity_visible = true,
         .all_decision_controls_visible = true,
         .changed_or_notice_visible = false,
         .document_scrollable = true,
+        .choice_index = 0,
+        .choice_labels_whole = @splat(true),
     });
-    try std.testing.expect(fileApprovalAffirmativeReady(&shell, approval.projection().?, &screen_state));
+    try std.testing.expect(approvalAffirmativeReady(&shell, approval.projection().?, &screen_state));
 
     var replacement = testFileRequest();
     replacement.id += 1;
@@ -2621,12 +2682,14 @@ test "file approval readiness retains an observed change for the same request" {
         .request_id = replacement.id,
         .rows = shell.layout.rows,
         .cols = shell.layout.cols,
-        .file_identity_visible = true,
+        .identity_visible = true,
         .all_decision_controls_visible = true,
         .changed_or_notice_visible = false,
         .document_scrollable = true,
+        .choice_index = 0,
+        .choice_labels_whole = @splat(true),
     });
-    try std.testing.expect(!fileApprovalAffirmativeReady(&shell, approval.projection().?, &screen_state));
+    try std.testing.expect(!approvalAffirmativeReady(&shell, approval.projection().?, &screen_state));
 }
 
 test "file approval renders controls ready after inspecting a changed row" {
@@ -2651,10 +2714,12 @@ test "file approval renders controls ready after inspecting a changed row" {
         .request_id = request.id,
         .rows = 14,
         .cols = 80,
-        .file_identity_visible = false,
+        .identity_visible = false,
         .all_decision_controls_visible = false,
         .changed_or_notice_visible = true,
         .document_scrollable = true,
+        .choice_index = 0,
+        .choice_labels_whole = @splat(false),
     });
 
     var screen = try paintTest(alloc, approval.projection().?, &screen_state, &.{}, .{}, testLayout(14, 80), true);
@@ -2697,21 +2762,23 @@ test "file approval readiness requires a committed matching screen" {
         terminal_dimensions_invalid: bool = false,
         pending_resize_observation: ?u8 = null,
     }{};
-    try std.testing.expect(!fileApprovalAffirmativeReady(&shell, approval.projection().?, &screen_state));
+    try std.testing.expect(!approvalAffirmativeReady(&shell, approval.projection().?, &screen_state));
 
     screen_state.recordScreenCommit(approval.request.?.id, .{
         .request_id = request.id,
         .rows = shell.layout.rows,
         .cols = shell.layout.cols,
-        .file_identity_visible = true,
+        .identity_visible = true,
         .all_decision_controls_visible = true,
         .changed_or_notice_visible = true,
         .document_scrollable = false,
+        .choice_index = 0,
+        .choice_labels_whole = @splat(true),
     });
-    try std.testing.expect(fileApprovalAffirmativeReady(&shell, approval.projection().?, &screen_state));
+    try std.testing.expect(approvalAffirmativeReady(&shell, approval.projection().?, &screen_state));
 
     shell.render_requests.request(.resize);
-    try std.testing.expect(!fileApprovalAffirmativeReady(&shell, approval.projection().?, &screen_state));
+    try std.testing.expect(!approvalAffirmativeReady(&shell, approval.projection().?, &screen_state));
 }
 
 test "command review hint keeps enter and esc guidance at narrow widths" {

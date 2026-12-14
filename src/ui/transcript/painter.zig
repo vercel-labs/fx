@@ -599,7 +599,7 @@ fn selectionFlowOffset(
     selection: ViewportSelection,
     cols: u16,
 ) ?usize {
-    if (selection.split_active or selection.start_line > batch.lines.len) return null;
+    if (selection.start_line > batch.lines.len) return null;
     if (selection.start_line == batch.lines.len) return batch.transcript.bytes.len;
     const line = switch (batch.lines[selection.start_line]) {
         .transcript => |value| value,
@@ -2061,8 +2061,7 @@ fn prepareTranscriptSurfacePaintInternal(
                         settled_history_reflow))
                 {
                     const committed = stable.selection;
-                    if (!committed.split_active and
-                        committed.start_line < viewport_selection_snapshot.line_count and
+                    if (committed.start_line < viewport_selection_snapshot.line_count and
                         next_offset < stable.visual_offset)
                     {
                         viewport_selection_snapshot.start_line = committed.start_line;
