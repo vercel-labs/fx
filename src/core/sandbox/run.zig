@@ -847,8 +847,16 @@ fn runSingleExec(
     const zio = io_mod.getIo();
     const argv = try vercel.execRunArgv(arena, params);
 
+    var child_env = vercel.sanitizedChildEnv(arena) catch |err| {
+        return .{ .not_run = .{
+            .reason = .cli_failed,
+            .cli_kind = .other,
+            .detail = @errorName(err),
+        } };
+    };
     const spawned = process_group.spawn(zio, .{
         .argv = argv,
+        .environ_map = &child_env,
         .stdin = .ignore,
         .stdout = .pipe,
         .stderr = .pipe,

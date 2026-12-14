@@ -12546,6 +12546,19 @@ test "changing linked Vercel team or project changes remote grant identity and r
     const changed_proj = try requestPermissionOutcome(input, arena, call, .ask, grants);
     try std.testing.expectEqual(@as(?[]const u8, null), changed_proj.tool_failure);
     try std.testing.expectEqual(ToolPermissionDecision.permission_required, changed_proj.decision);
+
+    // fx/212: concurrent relink between admission and execution invalidates the approved fingerprint.
+    try io_mod.writeFileAtomic(arena, proj_file, "{\"orgId\":\"team_1\",\"projectId\":\"prj_1\",\"projectName\":\"fx-sandbox\"}");
+    const admitted_ctx = try runCommandContext(input, arena, call);
+    const admitted_fp = command_admission.AdmissionFingerprint.init(admitted_ctx);
+    try std.testing.expectEqualStrings("team_1/prj_1", admitted_fp.placement_destination);
+    try std.testing.expect((try placementAsApprovedWithReason(policy, arena, repo, admitted_fp, admitted_ctx, true, .remote)) != null);
+
+    try io_mod.writeFileAtomic(arena, proj_file, "{\"orgId\":\"team_2\",\"projectId\":\"prj_2\",\"projectName\":\"fx-sandbox\"}");
+    try std.testing.expectEqual(
+        @as(?ApprovedPlacement, null),
+        try placementAsApprovedWithReason(policy, arena, repo, admitted_fp, admitted_ctx, true, .remote),
+    );
 }
 
 test "remote git status with clean profile in auto mode requires safety review instead of direct_only" {
