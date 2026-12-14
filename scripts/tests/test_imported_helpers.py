@@ -221,6 +221,14 @@ class CoveredTests(unittest.TestCase):
             ("axb", ["a\\*b"], False),
             ("a.b", ["a.b"], True),
             ("axb", ["a.b"], False),
+            # `**/` matches zero folders too, as in GitHub's filter pattern
+            # cheat sheet (#6250's gate).
+            ("README.md", ["**/README.md"], True),
+            ("a/b/README.md", ["**/README.md"], True),
+            ("xREADME.md", ["**/README.md"], False),
+            ("README.md", ["**", "!**/README.md"], False),
+            ("docs/README.md", ["docs/**/*.md"], True),
+            ("docs/hello.md", ["**/docs/**"], True),
         ]
         for path, paths, expected in cases:
             with self.subTest(path=path, paths=paths):

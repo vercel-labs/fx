@@ -177,14 +177,18 @@ def scripts_run_by(workflow: str) -> set[str]:
 
 def _glob(pattern: str) -> re.Pattern[str]:
     """A GitHub Actions `paths` pattern as a regular expression: `*` matches
-    any characters but `/`, `**` any characters, `?` and `+` make the
-    character before them optional or repeated, `[...]` is a set of
-    characters, and `\\` escapes the character after it."""
+    any characters but `/`, `**/` any folders or none, `**` any characters,
+    `?` and `+` make the character before them optional or repeated, `[...]`
+    is a set of characters, and `\\` escapes the character after it."""
     out = []
     index = 0
     while index < len(pattern):
         char = pattern[index]
         if char == "*":
+            if pattern.startswith("**/", index):
+                out.append("(?:.*/)?")
+                index += 3
+                continue
             if pattern.startswith("**", index):
                 out.append(".*")
                 index += 2
