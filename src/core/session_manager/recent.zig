@@ -124,19 +124,24 @@ pub fn scopeHolds(workspace: ?[]const u8, summary: *const Summary) bool {
     return std.mem.eql(u8, own, summary.workspace);
 }
 
-fn sortNewestFirst(rows: []Summary) void {
-    std.mem.sortUnstable(Summary, rows, {}, struct {
-        fn lessThan(_: void, a: Summary, b: Summary) bool {
-            return Key.before(Key.of(&a), Key.of(&b));
-        }
-    }.lessThan);
+/// Puts `row` into `rows`, which are newest first, where it sorts.
+pub fn insertNewestFirst(arena: std.mem.Allocator, rows: *std.ArrayList(Summary), from: usize, row: Summary) error{OutOfMemory}!void {
+    var at = from;
+    while (at < rows.items.len and Key.before(Key.of(&rows.items[at]), Key.of(&row))) at += 1;
+    try rows.insert(arena, at, row);
 }
 
-/// A scope that keeps the newest `limit` of `rows`, which it sorts.
-fn keepNewest(workspace: ?[]const u8, rows: []Summary, limit: usize) Scope {
-    sortNewestFirst(rows);
-    if (rows.len <= limit) return .{ .workspace = workspace, .boundary = null, .rows = rows };
-    return .{ .workspace = workspace, .boundary = Key.of(&rows[limit - 1]), .rows = rows[0..limit] };
+fn removeId(rows: *std.ArrayList(Summary), id: []const u8) void {
+    for (rows.items, 0..) |row, at| {
+        if (!std.mem.eql(u8, row.id, id)) continue;
+        _ = rows.orderedRemove(at);
+        return;
+    }
+}
+
+fn containsId(ids: []const []const u8, id: []const u8) bool {
+    for (ids) |known| if (std.mem.eql(u8, known, id)) return true;
+    return false;
 }
 
 pub const Built = struct {
@@ -146,36 +151,53 @@ pub const Built = struct {
     every_workspace: bool,
 };
 
+/// A scope being filled with rows newest first, which keeps its first
+/// `limit` and notes whether more followed.
+const Filling = struct {
+    workspace: ?[]const u8,
+    rows: std.ArrayList(Summary) = .empty,
+    more: bool = false,
+
+    fn take(filling: *Filling, arena: std.mem.Allocator, row: Summary, limit: usize) error{OutOfMemory}!void {
+        if (filling.rows.items.len == limit) {
+            filling.more = true;
+            return;
+        }
+        try filling.rows.append(arena, row);
+    }
+
+    fn scope(filling: Filling) Scope {
+        const rows = filling.rows.items;
+        return .{ .workspace = filling.workspace, .boundary = if (filling.more) Key.of(&rows[rows.len - 1]) else null, .rows = rows };
+    }
+};
+
 /// Pure: the scopes of `roots`, every live root session of the folded
 /// index in any order. Borrows the summaries; allocates in `arena`.
 pub fn buildScopes(arena: std.mem.Allocator, roots: []const Summary, limit: usize) error{OutOfMemory}!Built {
-    var groups: std.array_hash_map.String(std.ArrayList(Summary)) = .empty;
-    var all: std.ArrayList(Summary) = .empty;
-    for (roots) |root| {
-        if (root.role != .root) continue;
-        try all.append(arena, root);
-        const slot = try groups.getOrPut(arena, root.workspace);
-        if (!slot.found_existing) slot.value_ptr.* = .empty;
-        try slot.value_ptr.append(arena, root);
+    var order: std.ArrayList(*const Summary) = .empty;
+    for (roots) |*root| if (root.role == .root) try order.append(arena, root);
+    catalog.sortNewestFirst(order.items);
+    // Walked newest first, each workspace's rows come in order, and the
+    // workspaces in the order of their newest session.
+    var all: Filling = .{ .workspace = null };
+    var fillings: std.ArrayList(Filling) = .empty;
+    var place: std.array_hash_map.String(usize) = .empty;
+    for (order.items) |root| {
+        try all.take(arena, root.*, limit);
+        const slot = try place.getOrPut(arena, root.workspace);
+        if (!slot.found_existing) {
+            slot.value_ptr.* = fillings.items.len;
+            try fillings.append(arena, .{ .workspace = root.workspace });
+        }
+        try fillings.items[slot.value_ptr.*].take(arena, root.*, limit);
     }
-    var scopes: std.ArrayList(Scope) = .empty;
-    try scopes.append(arena, keepNewest(null, all.items, limit));
-    for (groups.keys(), groups.values()) |workspace, *rows| {
-        try scopes.append(arena, keepNewest(workspace, rows.items, limit));
-    }
-    var every_workspace = true;
-    if (scopes.items.len > max_scopes) {
-        // The most recently used workspaces stay; the scope of every
-        // workspace sorts first, as it holds the newest row of all.
-        std.mem.sortUnstable(Scope, scopes.items[1..], {}, struct {
-            fn lessThan(_: void, a: Scope, b: Scope) bool {
-                return Key.before(Key.of(&a.rows[0]), Key.of(&b.rows[0]));
-            }
-        }.lessThan);
-        scopes.shrinkRetainingCapacity(max_scopes);
-        every_workspace = false;
-    }
-    return .{ .scopes = scopes.items, .every_workspace = every_workspace };
+    // Past the cap, the most recently used workspaces stay.
+    const kept = @min(fillings.items.len, max_scopes);
+    const scopes = try arena.alloc(Scope, kept + 1);
+    scopes[0] = all.scope();
+    for (fillings.items[0..kept], scopes[1..]) |filling, *scope| scope.* = filling.scope();
+    return .{ .scopes = scopes, .every_workspace = kept == fillings.items.len };
 }
 
 // ---------------------------------------------------------------------------
@@ -434,30 +456,28 @@ pub fn decodeFirstRows(arena: std.mem.Allocator, bytes: []const u8, entry: Heade
 /// boundary are dropped: the file never knew what lies there. Allocates in
 /// `arena`; the result borrows `delta`.
 pub fn foldDelta(arena: std.mem.Allocator, scope: Scope, delta: []const u8) error{OutOfMemory}!Scope {
-    var rows: std.array_hash_map.String(Summary) = .empty;
-    for (scope.rows) |row| try rows.put(arena, row.id, row);
-    var tombstoned: std.StringHashMapUnmanaged(void) = .empty;
+    var rows: std.ArrayList(Summary) = .empty;
+    try rows.appendSlice(arena, scope.rows);
+    var tombstoned: std.ArrayList([]const u8) = .empty;
     var at: usize = 0;
     while (std.mem.findScalarPos(u8, delta, at, '\n')) |nl| : (at = nl + 1) {
         const record = (try catalog.decodeRecord(arena, delta[at .. nl + 1])) orelse continue;
         switch (record) {
             .put => |put| {
                 // A tombstone is final, as in the index's fold.
-                if (tombstoned.contains(put.id)) continue;
-                _ = rows.orderedRemove(put.id);
-                if (scopeHolds(scope.workspace, &put) and scope.places(Key.of(&put))) try rows.put(arena, put.id, put);
+                if (containsId(tombstoned.items, put.id)) continue;
+                removeId(&rows, put.id);
+                if (scopeHolds(scope.workspace, &put) and scope.places(Key.of(&put))) try insertNewestFirst(arena, &rows, 0, put);
             },
             .del => |del| {
-                _ = rows.orderedRemove(del.id);
-                try tombstoned.put(arena, del.id, {});
+                removeId(&rows, del.id);
+                try tombstoned.append(arena, del.id);
             },
             // Open times are not part of a row a listing shows.
             .opened => {},
         }
     }
-    const folded = try arena.dupe(Summary, rows.values());
-    sortNewestFirst(folded);
-    return .{ .workspace = scope.workspace, .boundary = scope.boundary, .rows = folded };
+    return .{ .workspace = scope.workspace, .boundary = scope.boundary, .rows = rows.items };
 }
 
 /// Pure: every scope of a file after `delta`, so an index append can write

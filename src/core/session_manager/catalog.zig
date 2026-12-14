@@ -547,10 +547,10 @@ pub const Catalog = struct {
             // the scope; it stays only where the file can place it.
             if (!recent.scopeHolds(scope.workspace, &checked) or !scope.places(Key.of(&checked))) continue;
             if (shown.items.len > 0 and Key.before(Key.of(&checked), Key.of(&shown.items[shown.items.len - 1]))) {
-                try insertSorted(arena, &shown, 0, checked);
+                try recent.insertNewestFirst(arena, &shown, 0, checked);
                 dropped = trimPage(&shown, limit) or dropped;
             } else {
-                try insertSorted(arena, &waiting, next + 1, checked);
+                try recent.insertNewestFirst(arena, &waiting, next + 1, checked);
             }
         }
         const exhausted = next >= waiting.items.len;
@@ -1006,9 +1006,7 @@ pub const Catalog = struct {
             if (cursor) |c| if (!isAfter(entry.summary, c)) continue;
             try out.append(arena, &entry.summary);
         }
-        // Ids are unique, so the order is total: no stable sort, which
-        // moves whole summaries, is needed.
-        std.mem.sortUnstable(*const Summary, out.items, {}, newerFirst);
+        sortNewestFirst(out.items);
         return out.items;
     }
 
@@ -1074,15 +1072,14 @@ fn trimPage(shown: *std.ArrayList(Summary), limit: usize) bool {
     return true;
 }
 
-/// Puts `row` into `rows`, sorted newest first, at or after `from`.
-fn insertSorted(arena: std.mem.Allocator, rows: *std.ArrayList(Summary), from: usize, row: Summary) error{OutOfMemory}!void {
-    var at = from;
-    while (at < rows.items.len and Key.before(Key.of(&rows.items[at]), Key.of(&row))) at += 1;
-    try rows.insert(arena, at, row);
-}
-
 fn nowMs(env: *const session_mod.Env) u64 {
     return std.math.cast(u64, std.Io.Timestamp.now(env.s.io, .real).toMilliseconds()) orelse 0;
+}
+
+/// Newest update first, then the smaller id, the order every listing shows.
+/// Ids are unique, so the order is total: no stable sort is needed.
+pub fn sortNewestFirst(items: []*const Summary) void {
+    std.mem.sortUnstable(*const Summary, items, {}, newerFirst);
 }
 
 fn newerFirst(_: void, a: *const Summary, b: *const Summary) bool {
