@@ -3083,6 +3083,7 @@ pub fn handlePromptWithInputId(
     if (comptime !host_target.is_wasm) if (state.cfg.allowsAcpMcp()) if (session.mcp_host) |h| {
         const toolbox_arena = dynamic_tool_arena.allocator();
         agent_config.toolbox_mcp_servers = try h.catalog.serverNames(toolbox_arena);
+        agent_config.toolbox_mcp_tools = h.catalog.menuTools(toolbox_arena, agent_config.toolbox_mcp_servers, permissions.mcpRules(ctx.permissionMode(), session.permission_rules));
     };
     maybeStartAcpTitleTask(state, session, owned_prompt, recovery_checkpoint != null, ctx.observer);
     scope.complete_title_task = true;

@@ -23,6 +23,7 @@ const selected_schema = @import("../mcp/selected_schema.zig");
 const tool_names = @import("../mcp/tool_names.zig");
 const tool_result = @import("../mcp/tool_result.zig");
 const tool_search = @import("../mcp/tool_search.zig");
+const toolbox = @import("../tooling/toolbox.zig");
 const tools_feature = @import("../mcp/features/tools.zig");
 const dropped_tools = @import("dropped_tools.zig");
 const elicitation = @import("../mcp/elicitation.zig");
@@ -588,6 +589,46 @@ pub const Catalog = struct {
         return out.toOwnedSlice(alloc);
     }
 
+    /// The tool names the toolbox menu shows for each of `servers`: the tools
+    /// of a list the catalog or the runtime already holds, but none a rule
+    /// hides (`tool_search.rulesHide`). It never starts a server or waits on
+    /// one, so a server with no list held yet is left out and the menu names
+    /// it alone, as it names every server when the lists can't be read. The
+    /// result lives in `arena`.
+    pub fn menuTools(c: *Catalog, arena: Allocator, servers: []const []const u8, permission_rules: types.PermissionRuleSet) []const toolbox.ServerTools {
+        return c.heldTools(arena, servers, permission_rules) catch |err| {
+            debug_trace.logf("toolbox", "MCP tool names left out of the menu err={s}", .{@errorName(err)});
+            return &.{};
+        };
+    }
+
+    fn heldTools(
+        c: *Catalog,
+        arena: Allocator,
+        servers: []const []const u8,
+        permission_rules: types.PermissionRuleSet,
+    ) ![]const toolbox.ServerTools {
+        var out: collections.List(toolbox.ServerTools) = .empty;
+        for (servers) |name| {
+            try c.adoptKnown(name);
+            var tools: collections.List([]const u8) = .empty;
+            {
+                c.mutex.lockUncancelable(c.io);
+                defer c.mutex.unlock(c.io);
+                const i = c.indexLocked(name) orelse continue;
+                const l = c.lists[i];
+                if (l.state != .loaded) continue;
+                for (l.tools) |*tool| {
+                    if (try tool_search.rulesHide(arena, permission_rules, name, tool)) continue;
+                    try tools.append(arena, try arena.dupe(u8, tool.original_name));
+                }
+            }
+            if (tools.items.len == 0) continue;
+            try out.append(arena, .{ .server = try arena.dupe(u8, name), .tools = try tools.toOwnedSlice(arena) });
+        }
+        return out.toOwnedSlice(arena);
+    }
+
     // ---- lists ----
 
     fn searched(request: tool_mcp_runtime.SearchRequest, s: config.Server) bool {
@@ -858,25 +899,7 @@ pub const Catalog = struct {
         const epoch = c.runtime.toolsEpoch(server.name);
         const result = try c.runtime.tools(scratch.allocator(), server.name, cancel);
         switch (result) {
-            .tools => |listed| {
-                var arena: std.heap.ArenaAllocator = .init(c.gpa);
-                errdefer arena.deinit();
-                const tools = try c.build(arena.allocator(), server.name, listed);
-                const digest = catalog_state.digestTools(tools);
-                c.mutex.lockUncancelable(c.io);
-                defer c.mutex.unlock(c.io);
-                const l = c.listLocked(server.name, token) orelse {
-                    arena.deinit();
-                    return;
-                };
-                if (l.digest == null or !std.mem.eql(u8, &l.digest.?, &digest)) l.generation = c.serial();
-                if (l.arena) |*old| old.deinit();
-                l.arena = arena;
-                l.tools = tools;
-                l.digest = digest;
-                l.epoch = epoch;
-                c.setStateLocked(l, .loaded, null);
-            },
+            .tools => |listed| try c.adoptListed(server.name, token, epoch, listed),
             .needs_login => {
                 c.mutex.lockUncancelable(c.io);
                 defer c.mutex.unlock(c.io);
@@ -889,6 +912,47 @@ pub const Catalog = struct {
             },
             .unknown_server => {},
         }
+    }
+
+    /// Makes `listed` the list of server `name`, unless a reload replaced
+    /// the list `token` names meanwhile.
+    fn adoptListed(c: *Catalog, name: []const u8, token: u64, epoch: u64, listed: []const runtime_mod.Tool) !void {
+        var arena: std.heap.ArenaAllocator = .init(c.gpa);
+        errdefer arena.deinit();
+        const tools = try c.build(arena.allocator(), name, listed);
+        const digest = catalog_state.digestTools(tools);
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        const l = c.listLocked(name, token) orelse {
+            arena.deinit();
+            return;
+        };
+        if (l.digest == null or !std.mem.eql(u8, &l.digest.?, &digest)) l.generation = c.serial();
+        if (l.arena) |*old| old.deinit();
+        l.arena = arena;
+        l.tools = tools;
+        l.digest = digest;
+        l.epoch = epoch;
+        c.setStateLocked(l, .loaded, null);
+    }
+
+    /// Takes server `name`'s list from the runtime when the runtime already
+    /// holds one (`Runtime.knownTools`), without starting the server or
+    /// waiting on it.
+    fn adoptKnown(c: *Catalog, name: []const u8) !void {
+        const server, const token = found: {
+            c.mutex.lockUncancelable(c.io);
+            defer c.mutex.unlock(c.io);
+            const i = c.indexLocked(name) orelse return;
+            if (c.lists[i].state == .loaded) return;
+            break :found .{ c.servers[i], c.lists[i].token };
+        };
+        if (server.held != null) return;
+        var scratch: std.heap.ArenaAllocator = .init(c.gpa);
+        defer scratch.deinit();
+        const epoch = c.runtime.toolsEpoch(server.name);
+        const listed = (try c.runtime.knownTools(scratch.allocator(), server.name)) orelse return;
+        try c.adoptListed(server.name, token, epoch, listed);
     }
 
     fn setStateLocked(c: *Catalog, l: *List, state: @FieldType(List, "state"), failure: ?[]const u8) void {
@@ -1429,6 +1493,43 @@ test "a search cancelled before it starts starts no server and ends cancelled" {
     const query = try lexical_relevance.prepare("echo");
     try testing.expectError(error.Cancelled, c.searchTools(a, .{ .query = &query, .kind = .mcp, .server = "fake" }, .{}, .{}, .unrestricted, &cancel));
     try expectNeverStarted(&r, a, "fake", "other");
+}
+
+test "the menu names the tools of lists fx already holds, starts no server, and leaves out what a rule hides" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fake", .command = f.server },
+        .{ .name = "other", .command = f.server },
+    };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const servers = [_][]const u8{ "fake", "other" };
+
+    try testing.expectEqual(@as(usize, 0), c.menuTools(a, &servers, .{}).len);
+    try expectNeverStarted(&r, a, "fake", "other");
+
+    // The runtime holds fake's list, the catalog not yet: the menu takes it.
+    _ = try r.tools(a, "fake", null);
+    const shown = c.menuTools(a, &servers, .{});
+    try testing.expectEqualStrings("fake", shown[0].server);
+    var echo_listed = false;
+    for (shown[0].tools) |tool| echo_listed = echo_listed or std.mem.eql(u8, tool, "echo");
+    try testing.expect(echo_listed);
+
+    var deny = [_]types.PermissionRule{.{ .permission = @constCast("mcp_fake_echo"), .pattern = @constCast("*"), .action = .deny }};
+    for (c.menuTools(a, &servers, .{ .rules = &deny })) |server| {
+        if (!std.mem.eql(u8, server.server, "fake")) continue;
+        for (server.tools) |tool| try testing.expect(!std.mem.eql(u8, tool, "echo"));
+    }
 }
 
 test "always-loaded tools cancelled before they load start no server and end cancelled" {

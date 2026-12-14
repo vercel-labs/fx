@@ -2827,11 +2827,13 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     var toolbox_arena_state = std.heap.ArenaAllocator.init(alloc);
     scope.toolbox_arena_state = &toolbox_arena_state;
     const toolbox_mcp_servers = try toolboxMcpServerNames(toolbox_arena_state.allocator(), &ctx);
+    const toolbox_mcp_tools = toolboxMcpTools(toolbox_arena_state.allocator(), &ctx, toolbox_mcp_servers);
     const turn_config: agent_runtime.Config = .{
         .system_prompt = cfg.prompt_policy.system_prompt,
         .model_prompt_overlay = cfg.prompt_policy.modelPromptOverlay(ctx.model),
         .skill_catalog = .{ .skills = loaded_skills.skills, .diagnostics = loaded_skills.diagnostics },
         .toolbox_mcp_servers = toolbox_mcp_servers,
+        .toolbox_mcp_tools = toolbox_mcp_tools,
         .toolbox_behind = tool_projection.toolbox_builtins,
         .gateway_retry_count = cfg.gateway_retry_count,
         .gateway_chat_url = cfg.gateway_chat_url,
@@ -3581,6 +3583,11 @@ fn appendStaticContext(raw_ctx: *anyopaque, arena: Allocator, messages: *std.Arr
 fn toolboxMcpServerNames(arena: Allocator, ctx: *AskContext) ![]const []const u8 {
     const live_host = ctx.mcp_host orelse return &.{};
     return live_host.catalog.serverNames(arena);
+}
+
+fn toolboxMcpTools(arena: Allocator, ctx: *AskContext, servers: []const []const u8) []const toolbox.ServerTools {
+    const live_host = ctx.mcp_host orelse return &.{};
+    return live_host.catalog.menuTools(arena, servers, permissions.mcpRules(ctx.permission_mode, ctx.permission_rules));
 }
 
 fn snapshotMcpDefinition(raw_ctx: *anyopaque, arena: Allocator, name: []const u8, known: tool_mcp_runtime.Binding) !tool_mcp_runtime.DefinitionSnapshot {

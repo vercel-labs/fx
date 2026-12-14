@@ -542,6 +542,9 @@ const Request = struct {
         /// Starts a server's tool list without anyone waiting for it. The
         /// name is one of `servers()`, which outlive the runtime.
         need: []const u8,
+        /// The tools of a server's list fx already holds. It never starts the
+        /// server or asks it for its list.
+        known_tools: []const u8,
         call: struct { server: []const u8, tool: []const u8, arguments: ?[]const u8 },
         cancel: *Request,
         login: struct { server: []const u8, open_browser: bool },
@@ -564,7 +567,7 @@ const Request = struct {
         fn mayStart(k: Kind) bool {
             return switch (k) {
                 .tools, .need, .call, .login, .finish_login, .pick_up => true,
-                .cancel, .logout, .answer, .reload => false,
+                .known_tools, .cancel, .logout, .answer, .reload => false,
             };
         }
 
@@ -576,7 +579,7 @@ const Request = struct {
                 .call => |c| c.server,
                 .login => |l| l.server,
                 .finish_login => |f| f.server,
-                .pick_up, .cancel, .logout, .answer, .reload => null,
+                .known_tools, .pick_up, .cancel, .logout, .answer, .reload => null,
             };
         }
     };
@@ -1338,6 +1341,24 @@ pub const Runtime = struct {
         };
     }
 
+    /// Server `name`'s tools from the list fx already holds, owned by `alloc`;
+    /// null while fx holds none. It never starts the server or asks it for
+    /// its list, so the toolbox menu can name a ready server's tools without
+    /// waiting on it.
+    pub fn knownTools(r: *Runtime, alloc: Allocator, name: []const u8) Error!?[]Tool {
+        var req: Request = .{ .kind = .{ .known_tools = name }, .alloc = alloc };
+        try r.submit(&req, null);
+        return switch (req.result) {
+            .tools => |t| switch (t) {
+                .tools => |list| list,
+                .needs_login, .failed, .unknown_server => null,
+            },
+            .ok => null,
+            .failed => |err| err,
+            else => unreachable,
+        };
+    }
+
     /// Starts getting server `name`'s tool list without waiting, so several
     /// servers start at once; `tools` then waits less. `name` is one of
     /// `servers()`' names, which outlive the runtime.
@@ -1750,6 +1771,13 @@ pub const Runtime = struct {
                     _ = try r.pickUpLogin(i);
                 };
                 r.finish(req, .ok);
+            },
+            .known_tools => |name| {
+                const i = r.serverIndex(name) orelse return r.finish(req, .ok);
+                if (r.resolved.servers[i].held != null) return r.finish(req, .ok);
+                const status = r.statusOf(i) orelse return r.finish(req, .ok);
+                if (!status.tools_known) return r.finish(req, .ok);
+                r.finish(req, .{ .tools = .{ .tools = try r.copyTools(req.alloc, name) } });
             },
             .need => |name| {
                 if (r.engineServer(name) != null) r.needToolsOf(name) catch |err| {
@@ -5370,6 +5398,29 @@ test "running refuses a pid that names no one process before it probes" {
     try testing.expectError(error.NotOneProcess, running(1));
     try testing.expectError(error.NotOneProcess, running(0));
     try testing.expectError(error.NotOneProcess, running(-1));
+}
+
+test "knownTools names only a list fx already holds, and never starts the server" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try testing.expect(try r.knownTools(a, "fake") == null);
+    try testing.expect(try r.knownTools(a, "nobody") == null);
+    // Asking for the known list started nothing.
+    try testing.expect((try r.statuses(a))[0].state != .ready);
+
+    const listed = (try r.tools(a, "fake", null)).tools;
+    const known = (try r.knownTools(a, "fake")) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(listed.len, known.len);
+    try testing.expectEqualStrings(listed[0].name, known[0].name);
 }
 
 test "an idle server stops, keeps saying its tool count, a tool list comes from the kept list, and the next call starts it again" {
