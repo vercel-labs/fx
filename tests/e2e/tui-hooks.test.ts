@@ -3147,9 +3147,13 @@ for (const [exit, name] of [
 // A cancelled turn of an unsaved session leaves a steer that no request carried, or one whose request got no answer,
 // and the person starts a new session. The new session's requests carry none of the old history, so the switch names
 // the steer in the new session, once, and leaves no count of it for the new session's exit to name again (R3.8).
-for (const [stranded, name, line] of [
-  ["unsent", "/new names the steer an unsaved session's cancelled turn took but no request carried, once", UNSAVED_STEER_EXIT_LINE],
-  ["doubt", "/new names the steer whose request got no answer in an unsaved session, once", UNSAVED_DOUBT_EXIT_LINE],
+// With /quit in the same burst as /new, no frame shows the switch's notice, so the exit writes it as an owed notice:
+// still once, and its own count names nothing more.
+for (const [stranded, quit, name, line] of [
+  ["unsent", "after_notice", "/new names the steer an unsaved session's cancelled turn took but no request carried, once", UNSAVED_STEER_EXIT_LINE],
+  ["doubt", "after_notice", "/new names the steer whose request got no answer in an unsaved session, once", UNSAVED_DOUBT_EXIT_LINE],
+  ["unsent", "burst", "/new and /quit in one burst name the steer no request carried once", UNSAVED_STEER_EXIT_LINE],
+  ["doubt", "burst", "/new and /quit in one burst name the steer whose request got no answer once", UNSAVED_DOUBT_EXIT_LINE],
 ] as const) test.skipIf(!tmuxAvailable())(
   name,
   async () => {
@@ -3228,10 +3232,14 @@ for (const [stranded, name, line] of [
       const held = () => stranded === "unsent" ? hookRuns() === 1 : steerRequestHeld;
       expect(await waitForCondition(() => traced("prompt_steering_consumed") && held(), TIMEOUT)).toBe(true);
 
-      await session.sendText("/new");
-      await session.waitForPane((pane) => pane.includes(line), TIMEOUT);
-      await session.waitForComposer(TIMEOUT);
-      await session.sendText("/quit");
+      if (quit === "burst") {
+        session.sendKeysImmediate(["/new", "Enter", "/quit", "Enter"]);
+      } else {
+        await session.sendText("/new");
+        await session.waitForPane((pane) => pane.includes(line), TIMEOUT);
+        await session.waitForComposer(TIMEOUT);
+        await session.sendText("/quit");
+      }
       expect(await waitForCondition(() => session.paneStatus().dead, TIMEOUT)).toBe(true);
       expect(session.paneStatus().status).toBe(0);
       const printed = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
