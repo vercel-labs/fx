@@ -1398,6 +1398,14 @@ const App = struct {
         return AgentsAppRuntime.runWorkGoing(self);
     }
 
+    pub fn approvalWaitsOnPerson(self: *App, agent: *const agents.Agent) bool {
+        return AgentsAppRuntime.approvalWaitsOnPerson(self, agent);
+    }
+
+    pub fn monitorsRunning(self: *App) bool {
+        return MonitorAppRuntime.anyRunning(self);
+    }
+
     /// Logs the queued work fx drops as it exits for an upgrade's restart.
     pub fn logHeldWorkForRestart(self: *App) void {
         AgentsAppRuntime.logHeldWork(self);
@@ -4734,6 +4742,7 @@ const App = struct {
         AgentsAppRuntime.settleModelChoiceTarget(self);
         AgentsAppRuntime.settleLentWaitCard(self);
         AgentsAppRuntime.lendPrompt(self);
+        AgentsAppRuntime.announceUnansweredApprovals(self);
         AgentsAppRuntime.reportSubagentStatus(self);
         HerdrAppRuntime.reconcile(self);
         SessionAppRuntime.reportProgramResume(self);

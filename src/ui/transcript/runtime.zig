@@ -5232,6 +5232,28 @@ test "prepared canonical command mutation stays bounded across twenty four thous
     }
 }
 
+test "a command output batch that keeps no record leaves the replaceable line after it" {
+    // #6343's deep review: a batch whose first record alone is over the
+    // command's retention cap keeps no record and appends no entry, so the
+    // tail does not change and its replaceable line stays.
+    const alloc = testing_allocator.no_resize;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    runtime.notebook.command_output_block_cap = 4096;
+    var metrics: Metrics = .{};
+    // Past the compact rows, so the next whole record goes as a batch.
+    for (0..command_output_runtime.compact_output_row_limit + 1) |_| {
+        try runtime.writeCommandOutputChunk(alloc, &metrics, test_command_output_styles, .stdout, "r\n", true);
+    }
+    const line = try runtime.appendReplaceableTranscriptLine(alloc, &metrics, "STATUS_ONE\n");
+    const entries_len = runtime.notebook.entries.items.len;
+    const too_big = text_utils.repeat("x", 5000) ++ "\n";
+    try runtime.writeCommandOutputChunk(alloc, &metrics, test_command_output_styles, .stdout, too_big, true);
+    try std.testing.expect(runtime.notebook.command_output_blocks.items[0].retention_overflow);
+    try std.testing.expectEqual(entries_len, runtime.notebook.entries.items.len);
+    try std.testing.expectEqual(line, runtime.replaceableEntryId().?);
+}
+
 test "oversized open command record stops growing after overflow" {
     const alloc = testing_allocator.no_resize;
     var runtime = TranscriptRuntime{
@@ -17413,6 +17435,17 @@ test "resume recovery selects a safe materialized endpoint for every outcome" {
     var document_cut = result;
     document_cut.cut = .document_append;
     try std.testing.expectEqualDeep(transition.materialized_without_append, resolveRecoveryMaterializedEndpoint(&transition, document_cut, commit));
+    // A replay cut before its append wrote nothing, so nothing was erased:
+    // it keeps the end it started from.
+    var early_cut = result;
+    early_cut.cut = .before_document_append;
+    try std.testing.expectEqualDeep(transition.materialized_without_append, resolveRecoveryMaterializedEndpoint(&transition, early_cut, commit));
+    // An append with no band clear cut in its leading move erased no row
+    // either, so it keeps that end too.
+    transition.document_append = .{ .bytes = "first\n", .start_row = 2, .start_col = 3 };
+    transition.materialized_without_append = runtime.materializedEndpointWithoutAppend(false, transition.document_append, planned);
+    try std.testing.expect(transition.materialized_without_append.flow_len != null);
+    try std.testing.expectEqualDeep(transition.materialized_without_append, resolveRecoveryMaterializedEndpoint(&transition, clear_cut, commit));
 }
 
 test "a partial publication keeps its flow and debt and requests the next frame" {

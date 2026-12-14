@@ -253,24 +253,24 @@ pub const TerminalMovementSegments = struct {
     alignment_scroll: TerminalMovementSegment = .{},
 };
 
-pub const FrameScrollAttribution = struct {
+const FrameScrollAttribution = struct {
     control_prefix_scroll_rows: u16 = 0,
     document_append_scroll_rows: u16 = 0,
     alignment_scroll_rows: u16 = 0,
     movement_gap_scroll_rows: u16 = 0,
     paint_tail_scroll_rows: u16 = 0,
 
-    pub fn movementScrollRows(self: FrameScrollAttribution) u16 {
+    fn movementScrollRows(self: FrameScrollAttribution) u16 {
         return self.document_append_scroll_rows +| self.alignment_scroll_rows;
     }
 
-    pub fn neutralScrollRows(self: FrameScrollAttribution) u16 {
+    fn neutralScrollRows(self: FrameScrollAttribution) u16 {
         return self.control_prefix_scroll_rows +|
             self.movement_gap_scroll_rows +|
             self.paint_tail_scroll_rows;
     }
 
-    pub fn totalScrollRows(self: FrameScrollAttribution) u16 {
+    fn totalScrollRows(self: FrameScrollAttribution) u16 {
         return self.movementScrollRows() +| self.neutralScrollRows();
     }
 };
