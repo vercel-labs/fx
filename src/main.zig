@@ -1758,6 +1758,10 @@ const App = struct {
         self.hook_job.deinit();
         shutdown_trace.begin("trace_job_join");
         self.trace_job.deinit();
+        // Only the browser terminal, which has no threads, so each call ran
+        // inside its `begin`, and tests, whose calls start no child, reach
+        // this cancel. A native fx ends through `shutdownForProcessExit`,
+        // which leaves a call still running at the handover.
         self.host_calls.deinit();
         shutdown_trace.begin("folder_trust_stop");
         self.folder_trust.deinit();

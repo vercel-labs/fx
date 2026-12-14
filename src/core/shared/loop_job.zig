@@ -104,8 +104,12 @@ pub fn Job(comptime Work: type) type {
             work.deinit();
         }
 
-        /// Shutdown: cancels a running call's task, which ends its wait for
-        /// the child, awaits it, and frees the call.
+        /// Shutdown of an owner that the process outlives: cancels a running
+        /// call's task, awaits it, and frees the call. The cancel ends the
+        /// wait for the child's output, but the child then gets SIGTERM and
+        /// is reaped with no deadline (`std.process.Child.kill`), so a child
+        /// that ignores SIGTERM holds this. The process's exit calls
+        /// `leaveForExit` instead.
         pub fn deinit(self: *Self) void {
             const task = self.task orelse return;
             if (task.future) |*future| future.cancel(io_mod.getIo());
