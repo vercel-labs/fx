@@ -371,6 +371,15 @@ _cold_alias = _cold_internal
             run_with_outliner_suffix_fallback(paths, cancelled)
         self.assertEqual([True], cancel_calls)
 
+        # _record_outliner_suffix_fallback must propagate PipelineCancelled even when write_text fails.
+        from scripts.pgso import pipeline as pgso_pipeline
+
+        with (
+            mock.patch.object(pgso_pipeline, "write_text", side_effect=PipelineCancelled("cancelled")),
+            self.assertRaises(PipelineCancelled),
+        ):
+            pgso_pipeline._record_outliner_suffix_fallback(paths, "test reason")
+
     def test_discovery_never_uses_shared_temp_folder(self) -> None:
         shared = {pathlib.Path("/tmp"), pathlib.Path("/var/tmp"), pathlib.Path(tempfile.gettempdir())}
         with (

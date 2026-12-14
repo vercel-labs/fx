@@ -3226,6 +3226,8 @@ def _record_outliner_suffix_fallback(paths: PipelinePaths, reason: str) -> None:
             json.dumps(record, indent=2, sort_keys=True) + "\n",
             "outliner-suffix summary",
         )
+    except PipelineCancelled:
+        raise
     except (PgsoError, OSError) as write_err:
         emit_progress(f"warning: could not write outliner-suffix fallback summary: {write_err}")
     emit_progress(f"warning: outliner-suffix fallback ({paths.selector}): {' '.join(reason.split())}")
