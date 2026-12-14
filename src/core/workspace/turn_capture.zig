@@ -716,6 +716,18 @@ pub const TestHold = struct {
     }
 };
 
+/// Tests only: how many fork copies wait in `left_copies`.
+pub fn leftForkCopiesForTest() usize {
+    if (comptime !builtin.is_test) @compileError("leftForkCopiesForTest is for tests");
+    const io = io_mod.getIo();
+    left_copies.mutex.lockUncancelable(io);
+    defer left_copies.mutex.unlock(io);
+    var count: usize = 0;
+    var link = left_copies.first;
+    while (link) |copy| : (link = copy.left_next) count += 1;
+    return count;
+}
+
 /// The process's end, off the input loop: awaits each fork copy its owner
 /// left, which ends within its own `deadline_ms`, and frees it.
 pub fn finishLeftForkCopies() void {
