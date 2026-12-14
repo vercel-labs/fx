@@ -193,8 +193,13 @@ pub fn shellUpdateContentText(
     const cut = safe and (view.output_truncated or preview.cut);
     const text = preview.text;
     const marker_break: []const u8 = if (cut and text.len > 0 and text[text.len - 1] != '\n') "\n" else "";
+    // The notice can name a folder or a pattern from the runner's config, so
+    // it loses its escapes on its own before the output follows it, and an
+    // escape or a link in it never takes the output or the cut marker.
+    const notice: ?[]const u8 = if (view.notice) |raw| try prompt_handler.stripAnsiAlloc(alloc, raw) else null;
+    defer if (notice) |plain| if (plain.ptr != view.notice.?.ptr) alloc.free(plain);
     return try std.mem.concat(alloc, u8, &.{
-        view.notice orelse "",
+        notice orelse "",
         if (view.notice != null) "\n" else "",
         text,
         marker_break,
@@ -427,6 +432,31 @@ test "a shell preview loses its escapes before its cut, so the cut marker stays 
         const json = try shellResultJson(alloc, case.output);
         defer alloc.free(json);
         const text = (try shellUpdateContentText(alloc, "shell", json)).?;
+        defer alloc.free(text);
+        // What the live and the replayed final update send.
+        const shown = try prompt_handler.stripAnsiAlloc(alloc, text);
+        defer if (shown.ptr != text.ptr) alloc.free(shown);
+        try std.testing.expectEqualStrings(case.shown, shown);
+    }
+}
+
+// From #6212's review (FXC-4531): the notice went before the output as it
+// came, so a link or an escape in it took the output and the cut marker.
+test "a shell update's notice loses its escapes before the output follows it" {
+    const alloc = std.testing.allocator;
+    const Case = struct { notice: []const u8, shown: []const u8 };
+    for ([_]Case{
+        .{ .notice = "\x1b[31mshell\x1b[0m notice", .shown = "shell notice\n" ++ text_utils.repeat("x", 200) ++ "\n" ++ shell_output_cut_marker },
+        .{ .notice = "snapshot for \x1b]8;;https://a.example\x07/Users/example/x", .shown = "snapshot for [/Users/example/x](https://a.example)\n" ++ text_utils.repeat("x", 200) ++ "\n" ++ shell_output_cut_marker },
+        .{ .notice = "snapshot for \x1b]8;;https://a.example", .shown = "snapshot for \n" ++ text_utils.repeat("x", 200) ++ "\n" ++ shell_output_cut_marker },
+    }) |case| {
+        errdefer std.debug.print("notice: {f}\n", .{std.zig.fmtString(case.notice)});
+        var json: std.Io.Writer.Allocating = .init(alloc);
+        defer json.deinit();
+        try json.writer.writeAll("{\"state\":\"completed\",\"output_truncated\":false,\"output_delta\":\"" ++ text_utils.repeat("x", 250) ++ "\",\"notice\":");
+        try text_utils.writeJsonCompact(case.notice, &json.writer);
+        try json.writer.writeAll("}");
+        const text = (try shellUpdateContentText(alloc, "shell", json.written())).?;
         defer alloc.free(text);
         // What the live and the replayed final update send.
         const shown = try prompt_handler.stripAnsiAlloc(alloc, text);

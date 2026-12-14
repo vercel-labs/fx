@@ -712,7 +712,10 @@ pub noinline fn ansiSequenceEnd(text: []const u8, index: usize) usize {
 /// such as a lone ESC, `ESC [ 3`, or an OSC with no BEL or ST, is not, so a
 /// reader that gets text in chunks holds it for the next chunk.
 pub fn ansiSequenceComplete(bytes: []const u8, start: usize, end: usize) bool {
-    if (end <= start + 1) return false;
+    // An ESC before a character's first byte ends at the ESC
+    // (`ansiSequenceEnd`): the character is text, so no later byte makes the
+    // escape longer. A lone ESC at the end of `bytes` is not whole.
+    if (end <= start + 1) return end == start + 1 and start + 1 < bytes.len and bytes[start + 1] >= 0x80;
     if (start + 1 >= bytes.len) return false;
     const kind = bytes[start + 1];
     if (kind == '[') {
@@ -1454,6 +1457,27 @@ test "ansiSequenceEnd handles OSC terminated by ESC backslash" {
     const text = "\x1b]8;;file:///x\x1b\\body";
     try std.testing.expectEqual(@as(usize, 16), ansiSequenceEnd(text, 0));
     try std.testing.expectEqual(@as(usize, 4), visibleWidthIgnoringAnsi(text));
+}
+
+// From #6238's review (FXC-4531): an ESC before a character's first byte ends
+// at the ESC, but it read as unfinished, so a reader of chunks held it.
+test "ansiSequenceComplete reads an escape whole when no later byte can make it longer" {
+    const Case = struct { bytes: []const u8, whole: bool };
+    for ([_]Case{
+        .{ .bytes = "\x1b\xc3\xa9", .whole = true },
+        .{ .bytes = "\x1b\xf0\x9f\x98\x80b", .whole = true },
+        .{ .bytes = "\x1b", .whole = false },
+        .{ .bytes = "\x1b[3", .whole = false },
+        .{ .bytes = "\x1b[31m", .whole = true },
+        .{ .bytes = "\x1b]8;;https://a.example", .whole = false },
+        .{ .bytes = "\x1b]8;;https://a.example\x07", .whole = true },
+        .{ .bytes = "\x1b(", .whole = false },
+        .{ .bytes = "\x1b(B", .whole = true },
+        .{ .bytes = "\x1b7", .whole = true },
+    }) |case| {
+        errdefer std.debug.print("bytes: {f}\n", .{std.zig.fmtString(case.bytes)});
+        try std.testing.expectEqual(case.whole, ansiSequenceComplete(case.bytes, 0, ansiSequenceEnd(case.bytes, 0)));
+    }
 }
 
 test "runeWidth preserves current width table semantics" {

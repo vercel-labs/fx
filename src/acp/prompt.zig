@@ -9349,6 +9349,135 @@ test "every saved input of the acp_strip_ansi fuzz target starts with the length
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").acp_strip_ansi, acp_strip_ansi_buffer_bytes);
 }
 
+/// The most bytes of an input that `fuzzChunkStripper` reads. A saved input
+/// past it reads as empty. It is far below `ChunkStripper.max_held_bytes`,
+/// so every unfinished escape is held, never dropped.
+const acp_chunk_strip_buffer_bytes = 1024;
+
+/// A text this long or shorter is also cut in two at each of its points.
+const acp_chunk_strip_every_cut_bytes = 64;
+
+/// Checks `ChunkStripper` on fuzzed text cut into chunks (FXC-4531): in two
+/// at each point of a short text, and in many chunks at points that the text
+/// itself picks. No chunk's text holds an escape byte, nothing leaks, and
+/// the chunks' text, joined, is what the whole text shows as one chunk, once
+/// a link cut by chunks reads as one link.
+fn fuzzChunkStripper(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var buffer: [acp_chunk_strip_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const text = buffer[0..len];
+
+    var addresses: std.ArrayList([]const u8) = .empty;
+    defer addresses.deinit(alloc);
+    var index: usize = 0;
+    while (std.mem.findScalarPos(u8, text, index, 0x1b)) |start| {
+        const end = display_width.ansiSequenceEnd(text, start);
+        index = end;
+        const address = link_rows.linkAddress(text[start..end]) orelse continue;
+        if (address.len > 0 and text_utils.isLinkAddressText(address)) try addresses.append(alloc, address);
+    }
+
+    const whole = try stripChunksJoinedForTest(alloc, text, &.{});
+    defer alloc.free(whole);
+    const expected = try joinChunkLinksForTest(alloc, whole, addresses.items);
+    defer alloc.free(expected);
+
+    var cuts: std.ArrayList(usize) = .empty;
+    defer cuts.deinit(alloc);
+    if (text.len <= acp_chunk_strip_every_cut_bytes) {
+        for (1..@max(text.len, 1)) |cut| {
+            try expectChunksShowWhole(alloc, text, &.{cut}, addresses.items, expected);
+        }
+    }
+    var prng = std.Random.DefaultPrng.init(std.hash.Wyhash.hash(0, text));
+    const random = prng.random();
+    for (0..4) |_| {
+        cuts.clearRetainingCapacity();
+        var at: usize = 0;
+        while (true) {
+            at += 1 + random.uintLessThan(usize, 17);
+            if (at >= text.len) break;
+            try cuts.append(alloc, at);
+        }
+        try expectChunksShowWhole(alloc, text, cuts.items, addresses.items, expected);
+    }
+}
+
+fn expectChunksShowWhole(alloc: Allocator, text: []const u8, cuts: []const usize, addresses: []const []const u8, expected: []const u8) !void {
+    const joined = try stripChunksJoinedForTest(alloc, text, cuts);
+    defer alloc.free(joined);
+    const shown = try joinChunkLinksForTest(alloc, joined, addresses);
+    defer alloc.free(shown);
+    errdefer std.debug.print("text={f} cuts={any}\n", .{ std.zig.fmtString(text), cuts });
+    try std.testing.expectEqualStrings(expected, shown);
+}
+
+/// The text a `ChunkStripper` shows for `text` cut at `cuts`, each chunk's
+/// text joined, and checks that none holds an escape byte. Caller owns it.
+fn stripChunksJoinedForTest(alloc: Allocator, text: []const u8, cuts: []const usize) ![]u8 {
+    var stripper: ChunkStripper = .{};
+    defer stripper.end(alloc, "a fuzz test");
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var from: usize = 0;
+    for (0..cuts.len + 1) |index| {
+        const to = if (index < cuts.len) cuts[index] else text.len;
+        const shown = try stripper.strip(alloc, text[from..to]);
+        defer alloc.free(shown);
+        try std.testing.expect(std.mem.findScalar(u8, shown, 0x1b) == null);
+        try out.appendSlice(alloc, shown);
+        from = to;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+/// `shown` without each `](address)[` that ends one chunk's Markdown for a
+/// link and opens the next chunk's for the same link, so a link that chunks
+/// cut reads as one link. Caller owns the result.
+fn joinChunkLinksForTest(alloc: Allocator, shown: []const u8, addresses: []const []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, shown);
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (addresses) |address| {
+            const seam = try std.mem.concat(alloc, u8, &.{ "](", address, ")[" });
+            defer alloc.free(seam);
+            while (std.mem.find(u8, out.items, seam)) |at| {
+                out.replaceRangeAssumeCapacity(at, seam.len, "");
+                changed = true;
+            }
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+test "ChunkStripper shows fuzzed text cut into chunks as it shows the whole text" {
+    try std.testing.fuzz({}, fuzzChunkStripper, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "plain **markdown** [text](here)",
+            "\x1b[31mred\x1b[0m and \x1b]8;;https://a.example\x1b\\link\x1b]8;;\x1b\\",
+            "\x1b]8;id=1;https://a.example/b;c\x07docs\x1b]8;;\x07 ready",
+            "see \x1b]8;;https://a.example",
+            "\x1b]8;;https://a.example\x1b\\open at the end",
+            "\x1b]8;;https://a.example\x07a\x1b]8;;https://b.example\x07b\x1b]8;;\x07",
+            "Build failed\x1b(B\x1b[m\n",
+            "\x1b",
+            "\x1b[",
+            "a\x1b\xc3\xa9 b\x1b\xf0\x9f\x98\x80c",
+            "\x1b]8;;https://a.example\x07\xe6\x97\xa5\xe6\x9c\xac\x1b]8;;\x07",
+            "\x1b]8;;https://a.example/\x01x\x07docs\x1b]8;;\x07",
+        }) ++ @import("fuzz_corpus").acp_chunk_strip.*),
+    });
+}
+
+test "every saved input of the acp_chunk_strip fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").acp_chunk_strip, acp_chunk_strip_buffer_bytes);
+}
+
 test "ACP pending tool_call updates keep provider ids stable and dedupe" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
