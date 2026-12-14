@@ -361,20 +361,20 @@ function createSkillsMenuFixture() {
   const workspace = join(root, "workspace");
   const stderrPath = join(root, "stderr.log");
   mkdirSync(join(home, ".fx", "skills", "managed-menu"), { recursive: true });
-  mkdirSync(join(home, ".codex", "skills", "codex-menu"), { recursive: true });
+  mkdirSync(join(home, ".agents", "skills", "agents-menu"), { recursive: true });
   mkdirSync(join(home, ".agents", "skills", "compat-menu"), { recursive: true });
-  mkdirSync(join(workspace, "skills", "workspace-menu"), { recursive: true });
+  mkdirSync(join(workspace, ".fx", "skills", "workspace-menu"), { recursive: true });
   writeFileSync(
     join(home, ".fx", "skills", "managed-menu", "SKILL.md"),
     "---\nname: managed-menu\ndescription: |\n  managed menu first line\n  managed menu second line\n---\n\nManaged body\n",
   );
   writeFileSync(
-    join(workspace, "skills", "workspace-menu", "SKILL.md"),
+    join(workspace, ".fx", "skills", "workspace-menu", "SKILL.md"),
     "---\nname: workspace-menu\ndescription: workspace menu skill\n---\n\nWorkspace body\n",
   );
   writeFileSync(
-    join(home, ".codex", "skills", "codex-menu", "SKILL.md"),
-    "---\nname: codex-menu\ndescription: codex menu skill\n---\n\nCodex body\n",
+    join(home, ".agents", "skills", "agents-menu", "SKILL.md"),
+    "---\nname: agents-menu\ndescription: agents menu skill\n---\n\nAgents body\n",
   );
   writeFileSync(
     join(home, ".agents", "skills", "compat-menu", "SKILL.md"),
@@ -391,14 +391,14 @@ function createSkillRankingFixture() {
   const workspace = join(root, "workspace");
   const stderrPath = join(root, "stderr.log");
   mkdirSync(join(home, ".fx", "skills", "workflow-helper"), { recursive: true });
-  mkdirSync(join(home, ".codex", "skills", "zig-best-practices"), { recursive: true });
+  mkdirSync(join(home, ".agents", "skills", "zig-best-practices"), { recursive: true });
   mkdirSync(workspace, { recursive: true });
   writeFileSync(
     join(home, ".fx", "skills", "workflow-helper", "SKILL.md"),
     "---\nname: workflow-helper\ndescription: simplify Zig workflows\n---\n\nWorkflow body\n",
   );
   writeFileSync(
-    join(home, ".codex", "skills", "zig-best-practices", "SKILL.md"),
+    join(home, ".agents", "skills", "zig-best-practices", "SKILL.md"),
     "---\nname: zig-best-practices\ndescription: write robust Zig\n---\n\nZig body\n",
   );
   writeFileSync(stderrPath, "");
@@ -411,7 +411,7 @@ function createLinkedSkillsMenuFixture() {
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const source = join(workspace, "skill-source", "linked-menu");
-  const skillsRoot = join(workspace, ".codex", "skills");
+  const skillsRoot = join(workspace, ".agents", "skills");
   const stderrPath = join(root, "stderr.log");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(source, { recursive: true });
@@ -436,7 +436,7 @@ function createLinkedMetadataSkillsMenuFixture() {
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const source = join(workspace, "skill-source", "linked-leaf");
-  const candidate = join(workspace, ".codex", "skills", "linked-leaf");
+  const candidate = join(workspace, ".agents", "skills", "linked-leaf");
   const stderrPath = join(root, "stderr.log");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(source, { recursive: true });
@@ -460,7 +460,7 @@ function createUnavailableLinkedSkillFixture() {
   workDirs.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
-  const skillsRoot = join(workspace, ".codex", "skills");
+  const skillsRoot = join(workspace, ".agents", "skills");
   const stderrPath = join(root, "stderr.log");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(skillsRoot, { recursive: true });
@@ -631,7 +631,7 @@ function createExactSkillsMenuFixture() {
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const managed = join(home, ".fx", "skills", "exact-picker-managed");
-  const workspaceSkill = join(workspace, "skills", "exact-picker-workspace");
+  const workspaceSkill = join(workspace, ".fx", "skills", "exact-picker-workspace");
   const malformed = join(home, ".agents", "skills", "malformed-picker");
   const bodyA = "EXACT_PICKER_MANAGED_BODY";
   const bodyB = "EXACT_PICKER_WORKSPACE_BODY";
@@ -2260,7 +2260,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendText("/skills");
       const menu = await waitForSkillsMenu(session, 1);
       expect(menu.join("\n")).toContain("linked-menu");
-      expect(menu.join("\n")).toContain("Codex · Workspace");
+      expect(menu.join("\n")).toContain("Agents · Workspace");
       await session.sendKeys("Enter");
       await session.waitForPane(
         (pane) => composerContains(pane, "linked-menu"),
@@ -2311,7 +2311,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendText("/skills");
       const menu = await waitForSkillsMenu(session, 1);
       expect(menu.join("\n")).toContain("linked-leaf");
-      expect(menu.join("\n")).toContain("Codex · Workspace");
+      expect(menu.join("\n")).toContain("Agents · Workspace");
       await session.sendKeys("Enter");
       await session.waitForPane(
         (pane) => composerContains(pane, "linked-leaf"),
@@ -3847,7 +3847,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(await alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
       // The title shows only the active source; Tab moves through the rest.
       expect(pane).toContain("skills   < All >");
-      expect(pane).not.toContain("Claude");
+      expect(pane).not.toContain("< fx >");
       expect(pane).toContain("managed-menu");
       expect(pane).toContain("fx · Global");
       expect(pane).toContain("workspace-menu");
@@ -4056,16 +4056,16 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendKeys("C-u");
       await session.sendText("/skills");
       await waitForSkillsMenu(session, 4);
-      // Tab skips Claude, which has no skills here: fx, Workspace, Codex.
       await session.sendKeys("Tab");
       await session.sendKeys("Tab");
-      await session.sendKeys("Tab");
-      await session.waitForText("< Codex >", 5_000);
+      await session.waitForText("< Agents >", 5_000);
       grid = await session.capturePaneGrid();
-      const codexPane = grid.join("\n");
-      expect(codexPane).toContain("< Codex >");
-      expect(codexPane).toContain("codex-menu");
-      expect(codexPane).toContain("Codex · Global");
+      const agentsPane = grid.join("\n");
+      expect(agentsPane).toContain("< Agents >");
+      expect(agentsPane).toContain("agents-menu");
+      expect(agentsPane).toContain("compat-menu");
+      expect(agentsPane).toContain("Agents · Global");
+      expect(agentsPane).not.toContain("managed-menu");
 
       await session.sendKeys("C-[");
       await session.waitForPane((current) => !current.includes("↑↓ navigate"), 5_000);

@@ -1212,10 +1212,45 @@ pub fn executeDiff(
                 writeErr(cb, "fx: the sandbox copy has no changes since the last copy.\n");
                 return 0;
             }
-            try cb.write_stdout(cb.ctx, info.patch_bytes);
+            const safe_diff = try sanitizeDiffForDisplay(arena, info.patch_bytes);
+            try cb.write_stdout(cb.ctx, safe_diff);
             return 0;
         },
     }
+}
+
+/// Sanitizes sandbox-controlled diff output against terminal control/escape
+/// injection (`vercel-labs/fx/196`, e.g. OSC52 clipboard overwrite or ANSI CSI)
+/// while keeping ordinary diff lines (`\n`, `\t`, `\r\n`, printable UTF-8) intact.
+pub fn sanitizeDiffForDisplay(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var i: usize = 0;
+    while (i < raw.len) {
+        const b = raw[i];
+        if (b == '\n' or b == '\t') {
+            out.writer.writeByte(b) catch return error.OutOfMemory;
+            i += 1;
+        } else if (b == '\r') {
+            if (i + 1 < raw.len and raw[i + 1] == '\n') {
+                out.writer.writeAll("\r\n") catch return error.OutOfMemory;
+                i += 2;
+            } else {
+                out.writer.writeAll("\\x0d") catch return error.OutOfMemory;
+                i += 1;
+            }
+        } else if (b < 0x20 or b == 0x7f) {
+            out.writer.print("\\x{x:0>2}", .{b}) catch return error.OutOfMemory;
+            i += 1;
+        } else if (b == 0xc2 and i + 1 < raw.len and raw[i + 1] >= 0x80 and raw[i + 1] <= 0x9f) {
+            // UTF-8 C1 control code (U+0080..U+009F, including 8-bit CSI U+009B / OSC U+009D).
+            out.writer.print("\\x{x:0>2}\\x{x:0>2}", .{ b, raw[i + 1] }) catch return error.OutOfMemory;
+            i += 2;
+        } else {
+            out.writer.writeByte(b) catch return error.OutOfMemory;
+            i += 1;
+        }
+    }
+    return out.written();
 }
 
 /// Executes `fx sandbox pull [--root <dir>] [--to <dir>] [<path>...]`.
@@ -1592,4 +1627,22 @@ fn pullArchivePaths(
         .{ count, if (count == 1) "file" else "files", text_utils.terminalSafe(local_dest_dir) },
     );
     return true;
+}
+
+test "sanitizeDiffForDisplay escapes ANSI, OSC52, C1, and bare CR while keeping normal diffs intact (fx/196)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const normal = "diff --git a/f.txt b/f.txt\n@@ -1 +1 @@\n-old\tval\n+new\tval\r\n";
+    try std.testing.expectEqualStrings(normal, try sanitizeDiffForDisplay(arena, normal));
+
+    const malicious = "+hello \x1b]52;c;cHduZWQ=\x07 \x1b[31mred\x1b[0m \xc2\x9b31m \rFAKE\n";
+    const sanitized = try sanitizeDiffForDisplay(arena, malicious);
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, sanitized, 0x1b));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, sanitized, 0x07));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, sanitized, '\r'));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, sanitized, "\xc2\x9b"));
+    try std.testing.expect(std.mem.find(u8, sanitized, "\\x1b]52;c;cHduZWQ=\\x07") != null);
+    try std.testing.expect(std.mem.find(u8, sanitized, "\\x0dFAKE\n") != null);
 }

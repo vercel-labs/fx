@@ -1428,6 +1428,62 @@ describe("fx sandbox run (PR 3)", () => {
     }
   }, TIMEOUT);
 
+
+  test("PR4 security regressions (fx/195, fx/196, fx/197): strips origin credentials, escapes terminal sequences in diff, and rejects composed symlink escape on pull", () => {
+    // fx/195: embedded credentials in remote.origin.url never cross into sandbox or CLI argv.
+    {
+      const env = createSandboxEnv();
+      const secret = "ghp_PR4_ORIGIN_CRED_CANARY_195";
+      execFileSync("git", ["-C", env.workspace, "remote", "add", "origin", `https://user:${secret}@github.com/example/repo.git`]);
+      const res = spawnFxSync(
+        ["sandbox", "run", "--", "git -C \"$(git rev-parse --git-common-dir)\" config --get remote.origin.url 2>/dev/null || true"],
+        { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+      );
+      expect(res.status).toBe(0);
+      expect(res.stdout).not.toContain(secret);
+      expect(JSON.stringify(readCalls(env))).not.toContain(secret);
+    }
+
+    // fx/196: sandbox diff sanitizes ESC / OSC52 / BEL control bytes in remote patches.
+    {
+      const env = createSandboxEnv();
+      const edit = spawnFxSync(
+        ["sandbox", "run", "--", "printf 'hi \\033]52;c;cHduZWQ=\\007 \\033[31mred\\033[0m\\n' > README.md"],
+        { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+      );
+      expect(edit.status).toBe(0);
+      const diff = spawnFxSync(["sandbox", "diff"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(diff.status).toBe(0);
+      expect(diff.stdout).not.toContain("\x1b");
+      expect(diff.stdout).not.toContain("\x07");
+      expect(diff.stdout).toContain("\\x1b]52;c;cHduZWQ=\\x07");
+    }
+
+    // fx/197: composed symlinks (a -> . and b -> a/..) are rejected on pull without touching Mac.
+    {
+      const env = createSandboxEnv();
+      const mk = spawnFxSync(
+        ["sandbox", "run", "--", "ln -s . a && ln -s a/.. b"],
+        { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+      );
+      expect(mk.status).toBe(0);
+      const pull = spawnFxSync(["sandbox", "pull"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(pull.status).toBe(125);
+      expect(existsSync(join(env.workspace, "a"))).toBe(false);
+      expect(existsSync(join(env.workspace, "b"))).toBe(false);
+    }
+  }, TIMEOUT);
+
   test("PR5 A1-A3, A9, A13: plain-folder one-way copy, warm 1-call, incremental <= 3 calls, skips build dirs, keeps sandbox files, pull <path>", () => {
     const env = createSandboxEnv({ initGit: false });
     writeFileSync(join(env.workspace, "hello.txt"), "hello-plain\n");
