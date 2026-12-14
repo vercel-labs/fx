@@ -1646,6 +1646,10 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(App, "mcpServerNames")) {
                 const toolbox_arena = toolbox_arena_state.allocator();
                 config.toolbox_mcp_servers = try allowedMcpServers(toolbox_arena, try app.mcpServerNames(toolbox_arena), instanceMcpProfile(agent));
+                if (comptime @hasDecl(App, "mcpMenuTools")) {
+                    const menu_rules = try app_permission_runtime.Runtime(App).mcpRulesCopy(app, agent, toolbox_arena);
+                    config.toolbox_mcp_tools = app.mcpMenuTools(toolbox_arena, config.toolbox_mcp_servers, menu_rules);
+                }
             }
             if (comptime @hasField(App, "toolbox_behind")) config.toolbox_behind = tool_projection.toolbox_builtins;
             // A subagent is shown only the built-in tools its run was admitted
@@ -2232,7 +2236,11 @@ pub fn Runtime(comptime App: type) type {
                 .recovery_continue_flag = &agent.worker.recovery_continue_requested,
                 .recovery_sign_in_closed_flag = &agent.worker.recovery_sign_in_closed,
                 .recovery_end_flag = &agent.worker.recovery_end_requested,
+                .recovery_model_pick_flag = &agent.worker.recovery_model_picked,
                 .yield_flag = agent.worker.restartFlag(),
+                // Only the main conversation's request waits for the person;
+                // a subagent's ends on what needs them.
+                .exit_flag = if (parent_run != null) null else agent.worker.exitFlag(),
                 .workspace_root = workspace.root,
                 .access_scope = workspace.access_scope,
                 .session_child_capability = session_child_capability,
@@ -2699,6 +2707,14 @@ const FakeApp = struct {
     /// What the fake catalog names `mcp_name` as; null when it names nothing.
     mcp_tool_name: ?types.McpToolName = null,
     mcp_result: []const u8 = "{\"ok\":true}",
+    /// Rules an `/allowlist` reload puts in place while the toolbox menu's
+    /// MCP request is out, freeing the live ones; null reloads nothing.
+    menu_reload_rules: ?types.PermissionRuleSet = null,
+    menu_tools_calls: usize = 0,
+    menu_borrowed_live_rules: bool = false,
+    menu_held_authority: bool = false,
+    /// The patterns of the rules the menu read, after the reload.
+    menu_rule_patterns: std.ArrayList(u8) = .empty,
     diff_blocks: usize = 0,
     web_fetch_runtime: web_fetch_runtime.Runtime = web_fetch_runtime.Runtime.init(.{}),
     web_search_runtime: web_search_runtime.Runtime = web_search_runtime.Runtime.init(.{
@@ -2743,6 +2759,30 @@ const FakeApp = struct {
         return &.{};
     }
 
+    pub fn mcpMenuTools(self: *FakeApp, _: Allocator, _: []const []const u8, rules: types.PermissionRuleSet) []const toolbox.ServerTools {
+        self.menu_tools_calls += 1;
+        var reload = self.menu_reload_rules orelse return &.{};
+        self.menu_reload_rules = null;
+        if (rules.rules.ptr == self.permission_engine.rules.rules.ptr) {
+            // Reading `rules` after the reload would read freed memory.
+            self.menu_borrowed_live_rules = true;
+            reload.deinit(self.alloc);
+            return &.{};
+        }
+        if (!self.permission_state.authority_mutex.tryLock()) {
+            self.menu_held_authority = true;
+            reload.deinit(self.alloc);
+            return &.{};
+        }
+        self.permission_engine.replaceRules(self.alloc, reload);
+        self.permission_state.authority_mutex.unlock(io_mod.getIo());
+        for (rules.rules) |rule| {
+            // A failed copy leaves the patterns short, and the test's check of them fails.
+            self.menu_rule_patterns.appendSlice(self.alloc, rule.pattern) catch {};
+        }
+        return &.{};
+    }
+
     fn promptPolicy(_: *const FakeApp, _: anytype) prompt_policy_contract.Policy {
         return test_prompt_policy;
     }
@@ -2754,6 +2794,8 @@ const FakeApp = struct {
     fn deinit(self: *FakeApp) void {
         self.auth.deinit(self.alloc);
         self.selected_model.deinit(self.alloc);
+        self.menu_rule_patterns.deinit(self.alloc);
+        if (self.menu_reload_rules) |*rules| rules.deinit(self.alloc);
         self.permission_engine.deinit(self.alloc);
         self.agent().context_snapshot.deinit(self.alloc);
         self.agent().worker.deinit(std.heap.c_allocator);
@@ -4337,6 +4379,41 @@ test "app agent runtime processes a cancelled queued prompt" {
     );
     try std.testing.expect(events.items[1] == .finish_prompt);
     try std.testing.expect(events.items[1].finish_prompt.turn == .interrupted);
+}
+
+test "the toolbox menu filters MCP tools by its own copy of the rules, which an allowlist reload during its MCP request cannot free" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+
+    const configured = [_]types.PermissionRule{.{
+        .permission = @constCast("mcp_docs_*"),
+        .pattern = @constCast("configured-deny"),
+        .action = .deny,
+    }};
+    app.permission_engine.mode = .auto;
+    app.permission_engine.rules = try types.dupePermissionRuleSet(alloc, .{ .rules = @constCast(&configured) });
+    const reloaded = [_]types.PermissionRule{.{
+        .permission = @constCast("mcp_docs_*"),
+        .pattern = @constCast("reloaded-allow"),
+        .action = .allow,
+    }};
+    app.menu_reload_rules = try types.dupePermissionRuleSet(alloc, .{ .rules = @constCast(&reloaded) });
+    app.agent().worker.worker_cancel_requested.store(true, .seq_cst);
+
+    const job = try makeQueuedPrompt(alloc);
+    defer worker_runtime.freeQueuedPrompt(alloc, job);
+    try Runtime(FakeApp).processQueuedPrompt(&app, (&app).agent(), job, 1, test_gateway_chat_url, null);
+
+    var events = app.agent().worker.takeEvents();
+    defer events.deinit(std.heap.c_allocator);
+    defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+
+    try std.testing.expectEqual(@as(usize, 1), app.menu_tools_calls);
+    try std.testing.expect(!app.menu_borrowed_live_rules);
+    try std.testing.expect(!app.menu_held_authority);
+    try std.testing.expectEqualStrings("configured-deny", app.menu_rule_patterns.items);
+    try std.testing.expectEqualStrings("reloaded-allow", app.permission_engine.rules.rules[0].pattern);
 }
 
 test "app direct ask delivers semantic presentation through the runtime sink" {

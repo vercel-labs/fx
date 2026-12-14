@@ -381,8 +381,8 @@
     {
       "id": "C4",
       "breaks": "Load is checked before the token, so a client without one learns the bridge is busy.",
-      "find": "    if (owner == null) return .unauthorized;\n    if (version != protocol_version) return .unsupported_version;\n    if (entryCount(state) >= state.entry_limit) return .busy;\n",
-      "replace": "    if (entryCount(state) >= state.entry_limit) return .busy;\n    if (owner == null) return .unauthorized;\n    if (version != protocol_version) return .unsupported_version;\n",
+      "find": "    if (contextRefusal(state, owner, version)) |reason| return reason;\n    if (entryCount(state) >= state.entry_limit) return .busy;\n",
+      "replace": "    if (!state.open) return .closed;\n    if (entryCount(state) >= state.entry_limit) return .busy;\n    if (contextRefusal(state, owner, version)) |reason| return reason;\n",
       "expect": "RefusalsAreQuiet"
     },
     {
@@ -580,6 +580,76 @@
       "find": "            slot.* = .{ .id = owner, .token = token, .agent = agent, .session = session };",
       "replace": "            _ = session;\n            slot.* = .{ .id = owner, .token = token, .agent = agent, .session = main_session };",
       "expect": "ConformsToSpec"
+    },
+    {
+      "id": "C33",
+      "breaks": "A context request goes through a request's checks, load too, so it is refused busy while the table is full.",
+      "find": "    if (version != protocol_version) return .unsupported_version;\n    return null;\n",
+      "replace": "    if (version != protocol_version) return .unsupported_version;\n    if (entryCount(state) >= state.entry_limit) return .busy;\n    return null;\n",
+      "expect": "ContextNeverWaits"
+    },
+    {
+      "id": "C34",
+      "breaks": "An answer names the session of the bridge's own owner, so a command in a second session of the process hears about the first.",
+      "find": "    out.push(.{ .answer = .{ .op = op, .owner = holder.id, .session = holder.session, .agent = holder.agent } });",
+      "replace": "    out.push(.{ .answer = .{ .op = op, .owner = holder.id, .session = main_session, .agent = holder.agent } });",
+      "expect": "ContextNamesOwnSession"
+    },
+    {
+      "id": "C35",
+      "breaks": "A status goes to the permission check as an act request would.",
+      "find": "    out.push(.{ .answer = .{ .op = op, .owner = holder.id, .session = holder.session, .agent = holder.agent } });",
+      "replace": "    if (op == .status) out.push(.{ .authorize = .{ .id = @fromBackingInt(state.next), .owner = holder.id } }) else out.push(.{ .answer = .{ .op = op, .owner = holder.id, .session = holder.session, .agent = holder.agent } });",
+      "expect": "ContextNeverActs"
+    },
+    {
+      "id": "C36",
+      "breaks": "A status is set before the checks, so a refused one, such as a forged token's, lands on the bridge's own owner.",
+      "find": "    if (contextRefusal(state, asker, version)) |reason| {",
+      "replace": "    if (op == .status and state.owners[0] != null) state.owners[0].?.status = true;\n    if (contextRefusal(state, asker, version)) |reason| {",
+      "expect": "RefusedContextChangesNothing"
+    },
+    {
+      "id": "C37",
+      "breaks": "A context request skips the version check, so a client of another protocol version is answered.",
+      "find": "    if (contextRefusal(state, asker, version)) |reason| {",
+      "replace": "    _ = version;\n    if (contextRefusal(state, asker, protocol_version)) |reason| {",
+      "expect": "ContextAnswersOnlyValid"
+    },
+    {
+      "id": "C38",
+      "breaks": "An answered hello also sets its owner's status.",
+      "find": "    if (op == .status) holder.status = true;",
+      "replace": "    if (op == .status or op == .hello) holder.status = true;",
+      "expect": "StatusOnlyFromStatus"
+    },
+    {
+      "id": "C39",
+      "breaks": "An answered status sets no status.",
+      "find": "    if (op == .status) holder.status = true;\n",
+      "replace": "",
+      "expect": "StatusOnlyFromStatus"
+    },
+    {
+      "id": "C40",
+      "breaks": "A command's end clears every owner's status, not only its own.",
+      "find": "    state.owners[index] = null;\n    abandonWhere(state, &out, owner);",
+      "replace": "    state.owners[index] = null;\n    for (&state.owners) |*slot| {\n        if (slot.*) |*kept| kept.status = false;\n    }\n    abandonWhere(state, &out, owner);",
+      "expect": "StatusOnlyFromStatus"
+    },
+    {
+      "id": "C41",
+      "breaks": "A command's end sets the bridge's own owner's status.",
+      "find": "    state.owners[index] = null;\n    abandonWhere(state, &out, owner);",
+      "replace": "    state.owners[index] = null;\n    if (state.owners[0]) |*bridge_own| bridge_own.status = true;\n    abandonWhere(state, &out, owner);",
+      "expect": "StatusOnlyFromStatus"
+    },
+    {
+      "id": "C42",
+      "breaks": "A removal that removes no command, such as the bridge's own owner's, sets that owner's status.",
+      "find": "    if (owner == .main) return .{};",
+      "replace": "    if (owner == .main) {\n        if (state.owners[0]) |*own| own.status = true;\n        return .{};\n    }",
+      "expect": "StatusOnlyFromStatus"
     }
   ]
 }

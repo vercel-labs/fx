@@ -52,6 +52,7 @@ const command_replay_store = @import("../session/command_replay_store.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const error_words = @import("../shared/error_words.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
+const experiments = @import("../config/experiments.zig");
 const mcp_access_policy = @import("../mcp/access_policy.zig");
 const tool_admission = @import("tool_admission.zig");
 const tool_args = @import("tool_args.zig");
@@ -1014,8 +1015,12 @@ fn executeRegisteredTool(
         .input_responder = ctx.mcp_input_responder,
         .access = ctx.mcp_access,
     };
-    if (ctx.mcp_ctx != null and ctx.mcp_call_tool != null) {
-        dispatch_ctx.mcp_call_capability = mcp_call_bridge.capability();
+    const has_mcp_tools = ctx.mcp_ctx != null and ctx.mcp_call_tool != null;
+    if (has_mcp_tools) dispatch_ctx.mcp_call_capability = mcp_call_bridge.capability();
+    // A command reaches the bridge when the session has MCP tools, and with
+    // the child_cooperation experiment always, so `fx session info` can ask
+    // about its session; its `fx mcp call` then finds no MCP tool.
+    if (has_mcp_tools or experiments.on(.child_cooperation)) {
         dispatch_ctx.mcp_call_agent = ctx.mcp_call_agent;
         dispatch_ctx.mcp_call_root_user_intent_context = ctx.root_user_intent_context;
         dispatch_ctx.mcp_call_row = if (ctx.output_chunk_lifecycle_id) |id|

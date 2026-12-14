@@ -235,7 +235,9 @@ describe("toolbox", () => {
     expect(menu).toBeDefined();
     expect(menu).toContain("demo-review: Review one pull request and report problems with file:line cites.");
     expect(menu).toContain("demo-release: Cut a release from the changelog to the public download.");
-    expect(menu).toContain("fixture");
+    // fx ask starts no MCP server before its first request and never waits
+    // for one there, so the menu names the server alone.
+    expect(menu).toContain("- fixture\n");
     expect(menu).toContain("install_skill");
   }, 40_000);
 

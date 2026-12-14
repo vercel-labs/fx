@@ -4354,7 +4354,7 @@ test "a named skill's text rides on its turn's message and the turn saves it as 
         .name = "requested-workflow",
         .description = "Requested workflow",
         .path = skill_path,
-        .source = .workspace_shared,
+        .source = .workspace_fx,
     }};
     const calls = [_]ToolCall{toolCall("skill_glob", "glob_files", "{\"pattern\":\"*\"}")};
     var fixture = PromptFixture{ .workspace_root = workspace };

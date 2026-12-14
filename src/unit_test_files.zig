@@ -3,6 +3,7 @@
 //! filters by name still compiles each file's tests (scripts/unit_test_shards.py).
 
 test {
+    _ = @import("acp/catalog_update.zig");
     _ = @import("acp/client_instructions.zig");
     _ = @import("acp/command_output_text.zig");
     _ = @import("acp/history_pages.zig");
@@ -39,6 +40,7 @@ test {
     _ = @import("core/agent/assistant_presentation.zig");
     _ = @import("core/agent/event_queue.zig");
     _ = @import("core/agent/execution_memory.zig");
+    _ = @import("core/agent/loop_wake.zig");
     _ = @import("core/agent/presentation/block_render.zig");
     _ = @import("core/agent/presentation/code_highlight.zig");
     _ = @import("core/agent/presentation/code_highlight_languages.zig");
@@ -218,6 +220,7 @@ test {
     _ = @import("core/config/config_runtime.zig");
     _ = @import("core/config/configured_provider.zig");
     _ = @import("core/config/context_limits.zig");
+    _ = @import("core/config/env_secrets.zig");
     _ = @import("core/config/env_settings.zig");
     _ = @import("core/config/experiments.zig");
     _ = @import("core/config/model_capabilities.zig");
@@ -499,6 +502,8 @@ test {
     _ = @import("core/session/js_host_session_store.zig");
     _ = @import("core/session/libfx_journal.zig");
     _ = @import("core/session/prompt_history_store.zig");
+    _ = @import("core/session/draft_file.zig");
+    _ = @import("core/session/draft_saver.zig");
     _ = @import("core/session/result_store.zig");
     _ = @import("core/session/resume_folder.zig");
     _ = @import("core/session/session.zig");
@@ -841,6 +846,7 @@ test {
     _ = @import("ui/assistant/user_message_card.zig");
     _ = @import("ui/event_loop.zig");
     _ = @import("ui/footer/agents_menu_presentation.zig");
+    _ = @import("ui/footer/approval_readiness.zig");
     _ = @import("ui/footer/approval_ui.zig");
     _ = @import("ui/footer/compact_command_menu_presentation.zig");
     _ = @import("ui/footer/effort_menu_presentation.zig");
