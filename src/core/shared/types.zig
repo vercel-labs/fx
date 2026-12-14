@@ -552,7 +552,8 @@ pub const ModelRecoveryAction = enum {
 };
 
 pub const ModelFailureDiagnostic = struct {
-    pub const max_bytes: usize = 256;
+    // Leave room for a provider help link and keep 128 bytes for the status label around it.
+    pub const max_bytes: usize = 384;
 
     bytes: [max_bytes]u8 = @splat(0),
     len: u16 = 0,
