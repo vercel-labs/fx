@@ -1500,6 +1500,8 @@ pub var projection_entries_built_for_test: usize = 0;
 pub var override_blocks_rendered_for_test: usize = 0;
 /// Preparations that kept every action and refreshed only the overrides.
 pub var override_refreshes_for_test: usize = 0;
+/// Override refreshes whose entries were out of order, so they mapped them.
+pub var override_index_maps_for_test: usize = 0;
 
 /// Whether every projection a preparation takes from the notebook's memo is
 /// also built in full and compared: in every test build, where a mismatch
@@ -1952,15 +1954,9 @@ fn commandOutputOverridesFrom(
     const blocks = self.notebook.command_output_blocks.items;
     if (self.layout.cols == 0 or (details.len == 0 and blocks.len == 0)) return overrides;
 
-    var index_of: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+    var index_of = try EntryIndex.init(alloc, entries, start, checkpoint);
     defer index_of.deinit(alloc);
-    var lowest_id: u32 = std.math.maxInt(u32);
-    for (entries[start..], start..) |entry, index| {
-        try build_checkpoint.tick(checkpoint);
-        const result = try index_of.getOrPut(alloc, entry.id());
-        if (!result.found_existing) result.value_ptr.* = index;
-        lowest_id = @min(lowest_id, entry.id());
-    }
+    const lowest_id = index_of.lowest_id;
 
     // The details are sorted by entry id, so the ones before the lowest id
     // belong to no entry from `start` on.
@@ -1990,7 +1986,7 @@ fn commandOutputOverridesFrom(
         try build_checkpoint.tick(checkpoint);
         // Every entry from `start` on has an id at least `lowest_id`.
         if (blockHighestEntryId(&block) < lowest_id) continue;
-        if (!blockShowsAny(&block, &index_of)) continue;
+        if (!index_of.blockShowsAny(&block)) continue;
         try build_checkpoint.poll(checkpoint);
         if (builtin.is_test) override_blocks_rendered_for_test += 1;
         var projection = try command_output_runtime.renderCompactCommandOutputWithProcessPresentation(
@@ -2014,18 +2010,85 @@ fn commandOutputOverridesFrom(
 }
 
 fn blockHighestEntryId(block: *const command_output_runtime.CommandOutputBlock) u32 {
-    var ids: command_output_runtime.ShownEntryIds = .{ .block = block };
-    var highest: u32 = 0;
-    while (ids.next()) |id| highest = @max(highest, id);
+    const highest = command_output_runtime.ShownEntryIds.highest(block) orelse 0;
+    if (builtin.is_test) {
+        // Every test build checks the shortcut against the whole walk.
+        var ids: command_output_runtime.ShownEntryIds = .{ .block = block };
+        var walked: u32 = 0;
+        while (ids.next()) |id| walked = @max(walked, id);
+        std.debug.assert(walked == highest);
+    }
     return highest;
 }
 
-/// Whether `block` shows a line on any entry of `index_of`.
-fn blockShowsAny(block: *const command_output_runtime.CommandOutputBlock, index_of: *const std.AutoHashMapUnmanaged(u32, usize)) bool {
-    var ids: command_output_runtime.ShownEntryIds = .{ .block = block };
-    while (ids.next()) |id| if (index_of.contains(id)) return true;
-    return false;
-}
+/// Where each entry from `start` on is, by its id. Entries go in with rising
+/// ids, so the walk that finds the lowest id usually finds them in order, and
+/// a lookup is then a binary search; a running command's thousands of output
+/// rows then cost one comparison each, with no map. Entries out of order, as
+/// an insert leaves them, get a map, which keeps an id's first entry.
+const EntryIndex = struct {
+    entries: []const transcript_blocks.TranscriptEntry,
+    start: usize,
+    lowest_id: u32,
+    ascending: bool,
+    map: std.AutoHashMapUnmanaged(u32, usize) = .empty,
+
+    fn init(
+        alloc: Allocator,
+        entries: []const transcript_blocks.TranscriptEntry,
+        start: usize,
+        checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    ) !EntryIndex {
+        var self: EntryIndex = .{ .entries = entries, .start = start, .lowest_id = std.math.maxInt(u32), .ascending = true };
+        var previous: ?u32 = null;
+        for (entries[start..]) |entry| {
+            try build_checkpoint.tick(checkpoint);
+            const id = entry.id();
+            if (previous) |before| {
+                if (id <= before) self.ascending = false;
+            }
+            previous = id;
+            self.lowest_id = @min(self.lowest_id, id);
+        }
+        if (self.ascending) return self;
+        if (builtin.is_test) override_index_maps_for_test += 1;
+        errdefer self.map.deinit(alloc);
+        for (entries[start..], start..) |entry, index| {
+            try build_checkpoint.tick(checkpoint);
+            const result = try self.map.getOrPut(alloc, entry.id());
+            if (!result.found_existing) result.value_ptr.* = index;
+        }
+        return self;
+    }
+
+    fn deinit(self: *EntryIndex, alloc: Allocator) void {
+        self.map.deinit(alloc);
+    }
+
+    fn get(self: *const EntryIndex, id: u32) ?usize {
+        if (!self.ascending) return self.map.get(id);
+        var low = self.start;
+        var high = self.entries.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            const middle_id = self.entries[middle].id();
+            if (middle_id == id) return middle;
+            if (middle_id < id) low = middle + 1 else high = middle;
+        }
+        return null;
+    }
+
+    /// Whether `block` shows a line on an entry from `start` on. With the
+    /// entries in order, a block whose highest id reaches the lowest one may
+    /// show none of them only when entries before `start` are out of order;
+    /// its render then finds no entry and adds no override.
+    fn blockShowsAny(self: *const EntryIndex, block: *const command_output_runtime.CommandOutputBlock) bool {
+        if (self.ascending) return true;
+        var ids: command_output_runtime.ShownEntryIds = .{ .block = block };
+        while (ids.next()) |id| if (self.map.contains(id)) return true;
+        return false;
+    }
+};
 
 /// The oracle for a projection taken from the memo: builds it in full and
 /// compares. It leaves the test build counters as they were.
@@ -2379,12 +2442,16 @@ test "command output overrides from an entry match a full build's from there, at
         }
     };
 
-    for ([_]u16{ 80, 0 }) |cols| {
+    // Entries in the order of their ids, as appends leave them, and out of
+    // it, as an insert can.
+    const orders = [_][3]u32{ .{ 1, 2, 3 }, .{ 1, 3, 2 } };
+    for (orders) |order| for ([_]u16{ 80, 0 }) |cols| {
         var source: TestSource = .{ .layout = .{ .cols = cols } };
         defer source.deinit(alloc);
-        for ([_]u32{ 1, 2, 3 }) |id| {
+        for (order) |id| {
             try source.notebook.entries.append(alloc, .{ .raw_bytes = .{ .id = id, .bytes = @constCast(""), .class = .command_output } });
         }
+        const maps = override_index_maps_for_test;
         // The block shows entry 2 only on its line, and entry 3 only on a
         // range of pruned lines.
         try source.notebook.command_output_blocks.append(alloc, .{ .total_lines = 2 });
@@ -2396,6 +2463,9 @@ test "command output overrides from an entry match a full build's from there, at
         defer full.deinit(alloc);
         var from = try commandOutputOverridesFrom(&source, alloc, 1, null);
         defer derived.freeOverrides(alloc, &from);
+        // Only entries out of order need a map to find their rows.
+        const mapped: usize = if (cols != 0 and order[1] == 3) 1 else 0;
+        try std.testing.expectEqual(mapped, override_index_maps_for_test - maps);
 
         // A full build draws no overrides at no width.
         try std.testing.expectEqual(@as(usize, if (cols == 0) 0 else 2), full.items.items.len);
@@ -2405,7 +2475,7 @@ test "command output overrides from an entry match a full build's from there, at
             try std.testing.expectEqual(want.kind, got.kind);
             try std.testing.expectEqualStrings(want.bytes, got.bytes);
         }
-    }
+    };
 }
 
 test "minimal projection does not take ownership of command output overrides" {
