@@ -2923,6 +2923,134 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
+    "after a switch, each approval opens at its first row before a yes, also one with the same request id from another agent",
+    async () => {
+      // Main's command A and the writer's command B are both request 1, each on
+      // its own worker. A is scrolled past its first row on main's screen. What
+      // a frame showed of A says nothing about B: B opens at its first row, and
+      // only then does Enter grant it (`forgetShownApproval` on attach).
+      let childCalls = 0;
+      let releaseB!: () => void;
+      const heldB = new Promise<void>((resolve) => (releaseB = resolve));
+      const lines = (tag: string) => Array.from({ length: 90 }, (_, i) => `${tag}_LINE_${String(i + 1).padStart(3, "0")}`).join(" ");
+      const commandA = `touch same-id-a-marker && printf '%s\\n' '${lines("SAMEIDA")} SAMEIDA_END'`;
+      const commandB = `touch same-id-b-marker && printf '%s\\n' '${lines("SAMEIDB")} SAMEIDB_END'`;
+      // A mouse wheel event over the approval, which scrolls its command.
+      const wheel = Array.from(Buffer.from("\x1b[<64;40;7M"), (b) => b.toString(16).padStart(2, "0"));
+      // A opens at its first row each time main comes on screen, then the
+      // wheel scrolls it past that row.
+      const scrollPastFirstRow = async (session: TmuxSession) => {
+        const opened = await session.waitForPane((pane) => pane.includes("SAMEIDA_"), 10_000);
+        expect(opened).toContain("touch same-id-a-marker");
+        for (let i = 0; i < 8; i += 1) await session.sendHexBytes(wheel);
+        await session.waitForPane((pane) => pane.includes("SAMEIDA_") && !pane.includes("touch same-id-a-marker"), 10_000);
+      };
+      await withFx(async (body) => {
+        if (!isMainRequest(body)) {
+          childCalls += 1;
+          if (childCalls === 1) return text("same-id-c1", "SAMEID_WRITER_READY");
+          if (childCalls === 2) {
+            await heldB;
+            return toolCall("same_id_child_b", "shell", { request: { action: "run", command: commandB } });
+          }
+          return text("same-id-c3", "SAMEID_WRITER_DONE");
+        }
+        if (body.includes("same_id_main_a")) return text("same-id-m3", "SAMEID_MAIN_DONE");
+        if (userTexts(body).some((t) => t.includes("SAMEID_RUN_A"))) {
+          return toolCall("same_id_main_a", "shell", { request: { action: "run", command: commandA } });
+        }
+        if (body.includes("same_id_main_sub")) return text("same-id-m2", "SAMEID_MAIN_IDLE");
+        return toolCall("same_id_main_sub", "subagent", {
+          request: { action: "message", agent: "writer", message: "SAMEID_READY_TASK", profile: "writer" },
+        });
+      }, async (session, { workspace }) => {
+        await session.sendText("SWITCH_USER SAMEID");
+        await waitForSent(session, "writer");
+        await session.waitForPane((pane) => pane.includes("SAMEID_MAIN_IDLE"), 30_000);
+        await session.sendText("SAMEID_RUN_A");
+        await session.resizeWindow(80, 14);
+        await scrollPastFirstRow(session);
+
+        // The writer gets a task the person typed; its reply waits.
+        await typeTaskOnStartedSubagent(session, "writer", "SAMEID_WRITER_READY", "SAMEID_WRITE_TASK");
+        await showAgent(session, "main");
+        await scrollPastFirstRow(session);
+
+        // B is asked while main is on screen.
+        releaseB();
+        expect(await waitForCondition(() => childCalls >= 2 && traceText().includes("approval_requested"), 15_000)).toBe(true);
+        await showAgent(session, "writer");
+        const pane = await session.waitForPane((p) => p.includes("SAMEIDB_"), 15_000);
+        expect(pane).toContain("touch same-id-b-marker");
+
+        await session.sendKeys("Enter");
+        expect(await waitForCondition(() => existsSync(join(workspace, "same-id-b-marker")), 15_000)).toBe(true);
+        expect(existsSync(join(workspace, "same-id-a-marker"))).toBe(false);
+      }, (home) => {
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "ask" }));
+        const folder = join(home, ".fx", "agents", "writer");
+        mkdirSync(folder, { recursive: true });
+        writeFileSync(join(folder, "profile.json"), JSON.stringify({
+          description: "Runs one command",
+          tools: ["shell"],
+          permission_mode: "ask",
+        }));
+      }, false, { FX_PERMISSION_MODE: "ask", FX_TRACE_SCOPES: "input,permission,host" });
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "an Enter that comes with the Enter closing the agent list over an approval waits for the frame that shows it",
+    async () => {
+      // From #6337's deep review (FXC-4655): the agent list covers main's
+      // approval, so the frame before it opened no longer shows it. The first
+      // Enter keeps main and closes the list; the second, in the same read,
+      // comes before any frame shows the approval again and grants nothing.
+      await withFx(async (body) => {
+        if (!isMainRequest(body)) return text("cover-c1", "COVER_WRITER_READY");
+        if (body.includes("cover_main_cmd")) return text("cover-m3", "COVER_MAIN_DONE");
+        if (userTexts(body).some((t) => t.includes("COVER_RUN"))) {
+          return toolCall("cover_main_cmd", "shell", { request: { action: "run", command: "touch covered-approval-marker" } });
+        }
+        if (body.includes("cover_main_sub")) return text("cover-m2", "COVER_MAIN_IDLE");
+        return toolCall("cover_main_sub", "subagent", {
+          request: { action: "message", agent: "writer", message: "COVER_READY_TASK", profile: "writer" },
+        });
+      }, async (session, { workspace }) => {
+        const marker = join(workspace, "covered-approval-marker");
+        const approvalShown = (pane: string) => pane.includes("touch covered-approval-marker") && pane.includes("❯ 1. Yes") && !pane.includes(LIST_HINT);
+        await session.sendText("SWITCH_USER COVER");
+        await waitForSent(session, "writer");
+        await session.waitForPane((pane) => pane.includes("COVER_MAIN_IDLE"), 30_000);
+        await session.sendText("COVER_RUN");
+        await session.waitForPane(approvalShown, 30_000);
+
+        await openAgentList(session);
+        await session.sendHexBytes(["0d", "0d"]);
+        expect(await waitForCondition(() => traceText().includes("approval_answer_blocked"), 10_000)).toBe(true);
+        expect(traceText()).not.toContain("approval response submitted");
+        expect(existsSync(marker)).toBe(false);
+
+        // The frame that shows it again lets Enter grant it.
+        await session.waitForPane(approvalShown, 10_000);
+        await session.sendKeys("Enter");
+        expect(await waitForCondition(() => existsSync(marker), 15_000)).toBe(true);
+      }, (home) => {
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "ask" }));
+        const folder = join(home, ".fx", "agents", "writer");
+        mkdirSync(folder, { recursive: true });
+        writeFileSync(join(folder, "profile.json"), JSON.stringify({
+          description: "Runs one command",
+          tools: ["shell"],
+          permission_mode: "ask",
+        }));
+      }, false, { FX_PERMISSION_MODE: "ask", FX_TRACE_SCOPES: "input,permission,host" });
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "main's stop refuses a subagent's approval request, and its command never runs",
     async () => {
       let tracePath = "";
@@ -6589,11 +6717,12 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           () => {
             const seen = traceText().slice(mark);
             return (
-              seen.includes("fork question ignored byte=0x4 reason=not_an_answer") &&
-              seen.includes("fork question ignored byte=0x9 reason=not_an_answer") &&
-              seen.includes("fork question ignored byte=0xb reason=not_an_answer") &&
-              seen.includes("fork question ignored byte=0xa reason=not_an_answer") &&
-              seen.includes("fork question ignored byte=0x7a reason=not_an_answer") &&
+              seen.includes("fork question ignored key=ctrl_d reason=not_an_answer") &&
+              seen.includes("fork question ignored key=tab reason=not_an_answer") &&
+              seen.includes("fork question ignored key=ctrl_k reason=not_an_answer") &&
+              seen.includes("fork question ignored key=ctrl_j reason=not_an_answer") &&
+              seen.includes("fork question ignored key=text reason=not_an_answer") &&
+              !seen.includes("ignored byte=") &&
               seen.includes("fork question ignored shortcut reason=not_an_answer")
             );
           },

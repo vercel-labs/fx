@@ -3186,6 +3186,7 @@ pub fn fetchModelIdsCancellable(
 
 pub const model_catalog_provider = model_catalog.Provider{
     .fetch_fn = fetchCatalogForProvider,
+    .copy_scope_fn = modelCatalogCopyScope,
     // An active session refetches a stale catalog so newly released models
     // appear without a restart. Only user activity starts the refetch.
     .refresh_interval_ms = 5 * std.time.ms_per_min,
@@ -3323,6 +3324,42 @@ pub fn modelCatalogTeamPath(
     const team = access.teamContext() orelse return null;
     if (!shared_types.validGatewayTeam(team)) return null;
     return try alloc.print("{s}?teamId={s}", .{ path, team });
+}
+
+/// The place a catalog fetch for `path` and `access` reads: the URL with its
+/// team, the test override that replaces it, the team header, and the
+/// account. Two fetches with the same scope read the same catalog. Owned by
+/// the caller; null for a host that manages the catalog itself.
+fn modelCatalogCopyScope(alloc: Allocator, path: []const u8, access: credentials.CatalogAccess) Allocator.Error!?[]u8 {
+    if (access == .host_managed) return null;
+    const team_path = try modelCatalogTeamPath(alloc, path, access);
+    defer if (team_path) |owned| alloc.free(owned);
+    const url = try modelCatalogUrl(alloc, team_path orelse path, io_mod.getenv(gateway_base_url.env_name));
+    defer alloc.free(url);
+    return try alloc.print("{s}\n{s}\n{s}\n{s}", .{
+        url,
+        io_mod.getenv(e2e_gateway_models_url_env) orelse "",
+        modelCatalogHeaderTeam(access) orelse "",
+        access.accountId() orelse "",
+    });
+}
+
+test "each gateway, team, and account names its own catalog copy scope" {
+    const alloc = std.testing.allocator;
+    const fx_login = try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredential(.fx_login, "token-a", "team_1"));
+    defer if (fx_login) |scope| alloc.free(scope);
+    const renewed = try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredential(.fx_login, "token-b", "team_1"));
+    defer if (renewed) |scope| alloc.free(scope);
+    const other_team = try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredential(.fx_login, "token-a", "team_2"));
+    defer if (other_team) |scope| alloc.free(scope);
+    const key_team = try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredential(.ai_gateway_api_key, "key", "team_1"));
+    defer if (key_team) |scope| alloc.free(scope);
+    // A renewed token reads the same catalog; the scope never holds a credential.
+    try std.testing.expectEqualStrings(fx_login.?, renewed.?);
+    try std.testing.expect(std.mem.find(u8, fx_login.?, "token-a") == null);
+    try std.testing.expect(!std.mem.eql(u8, fx_login.?, other_team.?));
+    try std.testing.expect(!std.mem.eql(u8, fx_login.?, key_team.?));
+    try std.testing.expect((try modelCatalogCopyScope(alloc, models_path, .host_managed)) == null);
 }
 
 /// Returns the `x-vercel-ai-gateway-team` value for a catalog request, borrowed

@@ -605,8 +605,12 @@ fn formatFallbackBounded(
 }
 
 fn sanitizeExternalText(alloc: Allocator, raw: []const u8, max_bytes: usize) ![]u8 {
-    const masked = try text_utils.maskSecrets(alloc, raw);
-    defer if (masked.ptr != raw.ptr) alloc.free(masked);
+    // A provider can quote a key it cut short itself, such as `ghp_ab12...`,
+    // which `maskSecrets` finds only whole. A later cut that drops the `...`
+    // would leave a start that no mask finds, so both forms go here (R4.8).
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const masked = try text_utils.maskSecretsCutShort(arena.allocator(), raw);
 
     const encoded = try text_utils.encodeTerminalSafe(alloc, masked, max_bytes);
     return encoded.bytes;
@@ -823,6 +827,21 @@ test "formatHttpErrorMessage masks structured and fallback secrets" {
     try std.testing.expect(std.mem.find(u8, fallback, secret) == null);
 }
 
+test "formatHttpErrorMessage masks a standalone AI Gateway key and Google token that an error quotes" {
+    const alloc = std.testing.allocator;
+    const structured = try formatHttpErrorMessage(
+        alloc,
+        .unauthorized,
+        "{\"error\":{\"code\":\"invalid_api_key\",\"message\":\"key vck_Fk0Fk0Fk0Fk0Fk0Fk0Fk0Fk0Fk0Fk0 is not valid\"}}",
+    );
+    defer alloc.free(structured);
+    try std.testing.expectEqualStrings("API access denied · HTTP 401 · invalid_api_key: key [redacted] is not valid", structured);
+
+    const fallback = try formatHttpErrorMessage(alloc, .unauthorized, "token ya29.a0AfB_fakeAccessToken0123456789abcdef expired");
+    defer alloc.free(fallback);
+    try std.testing.expectEqualStrings("HTTP 401: token [redacted] expired", fallback);
+}
+
 test "formatHttpErrorNotice keeps the provider message and puts Token Pass rows after it" {
     const alloc = std.testing.allocator;
     const detail =
@@ -879,6 +898,19 @@ test "formatHttpErrorNotice keeps Token Pass rows for a param-only denial" {
 
     try std.testing.expect(std.mem.startsWith(u8, notice.body, "This model requires an active Vercel Token Pass."));
     try std.testing.expect(std.mem.find(u8, notice.body, "Subscribe to Token Pass") != null);
+}
+
+test "formatHttpErrorNotice masks a secret the provider cut short" {
+    const alloc = std.testing.allocator;
+    const detail =
+        \\{"error":{"message":"Key ghp_SplitSecret123456... was rejected."}}
+    ;
+    const notice = try formatHttpErrorNotice(alloc, .unauthorized, detail);
+    defer notice.deinit(alloc);
+
+    try std.testing.expect(std.mem.find(u8, notice.body, "ghp_Split") == null);
+    try std.testing.expect(std.mem.find(u8, notice.body, "[redacted]") != null);
+    try std.testing.expect(std.mem.endsWith(u8, notice.body, "was rejected."));
 }
 
 test "formatHttpErrorNotice names a quota code and no provider" {

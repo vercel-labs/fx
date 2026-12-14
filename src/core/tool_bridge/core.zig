@@ -115,6 +115,10 @@ pub const ReplyOutcome = enum { ok, tool_error, failed, denied, busy, ended, no_
 /// Why a request was not admitted, in the order the checks run.
 pub const Refusal = enum { closed, unauthorized, unsupported_version, busy };
 
+/// What a command may ask about its own session (`context_request`): the
+/// protocol, the session and agent it acts for, or to set its status.
+pub const ContextOp = enum { hello, info, status };
+
 /// User data, or an answer about it, that the core discards.
 pub const Drop = enum {
     /// An answer for a request that is gone or does not wait for it.
@@ -130,6 +134,11 @@ pub const Owner = struct {
     token: Token,
     agent: AgentId,
     session: SessionId,
+    /// Whether the owner holds a status: its latest `status` request set
+    /// one. The shell keeps the text; the status goes with the owner, so a
+    /// command's end, a stop, and a new process take it away
+    /// (`tests/tla/mcp_call/spec/McpCall.tla` StatusBounded).
+    status: bool = false,
 };
 
 pub const Entry = struct {
@@ -179,6 +188,8 @@ pub const Event = union(enum) {
     turn_ended: AgentId,
     /// A client sent one complete request line.
     request: struct { token: Token, version: u32 },
+    /// A client asked about its own session.
+    context_request: struct { token: Token, version: u32, op: ContextOp },
     /// The permission check answered. A withdrawn prompt answers `deny`.
     authorized: struct { id: RequestId, decision: Decision },
     call_finished: struct { id: RequestId, outcome: Outcome },
@@ -211,6 +222,9 @@ pub const Effect = union(enum) {
     reply: struct { id: RequestId, outcome: ReplyOutcome },
     /// Record a drop with `debug_trace.logf`.
     log: struct { id: RequestId, drop: Drop },
+    /// Answer a context request, then close its connection: the op, and the
+    /// session and agent of the owner whose token it presented.
+    answer: struct { op: ContextOp, owner: OwnerId, session: SessionId, agent: AgentId },
 };
 
 /// At most one effect per request the state holds, on a stop, an owner's end,
@@ -240,6 +254,7 @@ pub fn step(state: *State, event: Event) Output {
         .turn_started => |agent| onTurnStarted(state, agent),
         .turn_ended => |agent| onTurnEnded(state, agent),
         .request => |request| onRequest(state, request.token, request.version),
+        .context_request => |request| onContextRequest(state, request.token, request.version, request.op),
         .authorized => |answer| onAuthorized(state, answer.id, answer.decision),
         .call_finished => |finished| onCallFinished(state, finished.id, finished.outcome),
         .reply_done => |done| onReplyDone(state, done.id, done.delivery),
@@ -343,11 +358,20 @@ pub fn turnWaitOver(waited_ms: i64, limit_ms: u32) bool {
     return waited_ms >= @as(i64, limit_ms);
 }
 
-/// The first check a request fails, if any.
-fn refusal(state: *const State, owner: ?OwnerId, version: u32) ?Refusal {
+/// The checks a context request takes, in order: a request's checks but the
+/// last, since a context request takes no entry, so a full table never
+/// refuses it (`tests/tla/mcp_call/spec/McpCall.tla` ContextRefusal).
+fn contextRefusal(state: *const State, owner: ?OwnerId, version: u32) ?Refusal {
     if (!state.open) return .closed;
     if (owner == null) return .unauthorized;
     if (version != protocol_version) return .unsupported_version;
+    return null;
+}
+
+/// The first check a request fails, if any: a context request's checks, then
+/// load.
+fn refusal(state: *const State, owner: ?OwnerId, version: u32) ?Refusal {
+    if (contextRefusal(state, owner, version)) |reason| return reason;
     if (entryCount(state) >= state.entry_limit) return .busy;
     return null;
 }
@@ -363,6 +387,26 @@ fn onRequest(state: *State, token: Token, version: u32) Output {
     state.next += 1;
     state.slots[freeSlot(state)] = .{ .id = id, .owner = owner.?, .stage = .authorizing };
     out.push(.{ .authorize = .{ .id = id, .owner = owner.? } });
+    return out;
+}
+
+/// A command asks about its own session. It is checked as a request is, but
+/// it takes no entry and no id, so it is never busy, never waits, and starts
+/// no check and no call (`tests/tla/mcp_call/spec/McpCall.tla`
+/// ContextNeverWaits, ContextNeverActs). It is answered at once with the
+/// session and agent of the token's owner (ContextNamesOwnSession), and
+/// `status` sets that owner's one status (StatusOnlyFromStatus). A refused one
+/// changes nothing (RefusedContextChangesNothing).
+fn onContextRequest(state: *State, token: Token, version: u32, op: ContextOp) Output {
+    const asker = ownerOf(state, token);
+    var out: Output = .{};
+    if (contextRefusal(state, asker, version)) |reason| {
+        out.push(.{ .refuse = reason });
+        return out;
+    }
+    const holder = &state.owners[ownerSlot(state, asker.?).?].?;
+    if (op == .status) holder.status = true;
+    out.push(.{ .answer = .{ .op = op, .owner = holder.id, .session = holder.session, .agent = holder.agent } });
     return out;
 }
 
@@ -800,7 +844,7 @@ test "abstract lists registrations by owner and entries by id" {
 /// Seeded random events over a small id range, with the answers the model's
 /// environment can give: late, duplicated, and for requests never admitted.
 fn randomEvent(random: std.Random) Event {
-    const pick = random.uintLessThan(u8, 13);
+    const pick = random.uintLessThan(u8, 14);
     const any_id = rid(random.uintLessThan(u64, 6));
     const tokens = [_]Token{ main_token, child_token, forged_token };
     const agent = if (random.boolean()) main_agent else child_agent;
@@ -816,6 +860,7 @@ fn randomEvent(random: std.Random) Event {
         9 => .{ .turn_ended = agent },
         10 => .{ .queue_timeout = any_id },
         11 => .{ .turn_wait_timeout = any_id },
+        12 => .{ .context_request = .{ .token = tokens[random.uintLessThan(usize, 3)], .version = if (random.uintLessThan(u8, 5) == 0) 2 else 1, .op = random.enumValue(ContextOp) } },
         else => .{ .client_gone = any_id },
     };
 }
@@ -830,6 +875,12 @@ test "seeded random event sequences keep the bounds, the queue's order, one call
             const before = state;
             const event = randomEvent(random);
             const out = step(&state, event);
+            // A context request takes no entry and no id, and starts nothing.
+            if (event == .context_request) {
+                try testing.expectEqual(before.next, state.next);
+                try testing.expectEqualDeep(before.slots, state.slots);
+                try testing.expectEqual(@as(usize, 1), out.len);
+            }
             try testing.expect(entryCount(&state) <= state.entry_limit);
             try testing.expect(inFlight(&state) <= state.capacity);
             try testing.expect(out.len <= state.entry_limit);
@@ -1052,6 +1103,79 @@ test "each command's owner keeps the chat it was added in, and its end removes o
     try testing.expectEqual(@as(usize, 2), after.owners().len);
     try testing.expectEqual(other, after.owners()[1].id);
     try testing.expectEqual(main_chat_child, after.owners()[1].session);
+}
+
+test "a context request is answered at once with its owner's session and agent, even with a full table, and starts nothing" {
+    const other_token: Token = @splat(0x44);
+    const other: OwnerId = @fromBackingInt(2);
+    // One entry fills the table, so a request would be refused busy.
+    const full = run(State.init(1, 1), &.{
+        .{ .started = .{ .token = main_token, .agent = main_agent } },
+        .{ .owner_added = .{ .owner = child, .token = child_token, .agent = child_agent, .session = child_session } },
+        .{ .owner_added = .{ .owner = other, .token = other_token, .agent = child_agent, .session = main_session } },
+        .{ .request = .{ .token = main_token, .version = 1 } },
+    });
+    try testing.expectEqual(Effect{ .refuse = .busy }, single(stepCopy(full, .{ .request = .{ .token = child_token, .version = 1 } }).out));
+
+    for ([_]ContextOp{ .hello, .info }) |op| {
+        const asked = stepCopy(full, .{ .context_request = .{ .token = child_token, .version = 1, .op = op } });
+        try testing.expectEqual(Effect{ .answer = .{ .op = op, .owner = child, .session = child_session, .agent = child_agent } }, single(asked.out));
+        // It took no entry and no id, and changed nothing.
+        try testing.expectEqualDeep(full, asked.state);
+    }
+    // Two sessions in one process each hear about their own.
+    const main_chat = stepCopy(full, .{ .context_request = .{ .token = other_token, .version = 1, .op = .info } });
+    try testing.expectEqual(Effect{ .answer = .{ .op = .info, .owner = other, .session = main_session, .agent = child_agent } }, single(main_chat.out));
+    const bridge_own = stepCopy(full, .{ .context_request = .{ .token = main_token, .version = 1, .op = .hello } });
+    try testing.expectEqual(Effect{ .answer = .{ .op = .hello, .owner = .main, .session = main_session, .agent = main_agent } }, single(bridge_own.out));
+}
+
+test "a context request is refused by the checks of a request but the last, and a refused one changes nothing" {
+    const closed = State.init(2, 2);
+    const shut = stepCopy(closed, .{ .context_request = .{ .token = main_token, .version = 1, .op = .status } });
+    try testing.expectEqual(Effect{ .refuse = .closed }, single(shut.out));
+    try testing.expectEqualDeep(closed, shut.state);
+
+    const open = run(closed, &.{.{ .started = .{ .token = main_token, .agent = main_agent } }});
+    for ([_]struct { token: Token, version: u32, reason: Refusal }{
+        .{ .token = forged_token, .version = 1, .reason = .unauthorized },
+        // The token is checked before the version, as for a request.
+        .{ .token = forged_token, .version = 2, .reason = .unauthorized },
+        .{ .token = main_token, .version = 2, .reason = .unsupported_version },
+    }) |case| {
+        const refused = stepCopy(open, .{ .context_request = .{ .token = case.token, .version = case.version, .op = .status } });
+        try testing.expectEqual(Effect{ .refuse = case.reason }, single(refused.out));
+        try testing.expectEqualDeep(open, refused.state);
+    }
+}
+
+test "only status sets a status, one per owner, and it goes with the owner, a stop, and a new start" {
+    const two = run(State.init(2, 2), &.{
+        .{ .started = .{ .token = main_token, .agent = main_agent } },
+        .{ .owner_added = .{ .owner = child, .token = child_token, .agent = child_agent, .session = child_session } },
+        .{ .context_request = .{ .token = child_token, .version = 1, .op = .hello } },
+        .{ .context_request = .{ .token = child_token, .version = 1, .op = .info } },
+    });
+    for (abstract(&two).owners()) |owner| try testing.expect(!owner.status);
+
+    const set = run(two, &.{
+        .{ .context_request = .{ .token = child_token, .version = 1, .op = .status } },
+        .{ .context_request = .{ .token = child_token, .version = 1, .op = .status } },
+    });
+    const view = abstract(&set);
+    try testing.expect(!view.owners()[0].status);
+    try testing.expect(view.owners()[1].status);
+
+    // A command's end takes its status and leaves the others'.
+    const both = run(set, &.{.{ .context_request = .{ .token = main_token, .version = 1, .op = .status } }});
+    const ended = abstract(&run(both, &.{.{ .owner_removed = child }}));
+    try testing.expectEqual(@as(usize, 1), ended.owners().len);
+    try testing.expect(ended.owners()[0].status);
+    // Removing the bridge's own owner removes nothing and sets nothing.
+    try testing.expectEqualDeep(set, run(set, &.{.{ .owner_removed = .main }}));
+    // A stop takes every status, and the next start begins with none.
+    const restarted = abstract(&run(both, &.{ .stopped, .{ .started = .{ .token = main_token, .agent = main_agent } } }));
+    for (restarted.owners()) |owner| try testing.expect(!owner.status);
 }
 
 test "turnWaitOver reports true at and past the limit and false below it" {

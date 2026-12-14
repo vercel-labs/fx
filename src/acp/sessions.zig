@@ -518,6 +518,7 @@ fn startV2Session(
         server.prepareCredentialForProvider(state, plan.provider) catch |err|
             return state.writer.writeError(alloc, msg.id, server.signInRequiredError(err, plan.provider) orelse return err);
     defer if (staged_credential) |*credential| credential.deinit(alloc);
+    try server.settleStartupCredentialForSessionStart(state, plan.waitsForTeam());
     // The new session replaces the active one, so its prompt ends first and
     // the wait below holds no prompt's `session/cancel` or EOF.
     server.cancelAndReapActivePrompt(state);
@@ -527,7 +528,14 @@ fn startV2Session(
         credential.deinit(alloc);
         staged_credential = null;
     };
-    try server.awaitTokenPassForSessionStart(state, plan.waitsForTeam());
+    // The wait asks for the server provider's catalog, so it carries the
+    // credential this session takes for that provider, not the one that
+    // another provider's saved chat or a switch left the server.
+    const session_credential: ?*const credentials.Credential = if (staged_credential) |*credential|
+        if (plan.provider.same_authority(state.provider)) credential else null
+    else
+        null;
+    try server.awaitTokenPassForSessionStart(state, plan.waitsForTeam(), session_credential);
     var pair = try server.finishSessionPair(state, alloc, &plan);
     defer pair.deinit(alloc);
     // The session runs with the run's pair, which may be the environment's;
@@ -663,6 +671,19 @@ fn writeNewSessionResponse(
     try sendAvailableCommandsForState(state, alloc, session_id);
     prompt_handler.sendStartupNotes(state, session_id);
     if (state.client_config_option_updates) catalog_update.afterSetupReply(state, alloc, options.writer.buffered());
+}
+
+/// Before a `session/load` or `session/resume` changes anything, for a
+/// client that reads the models only from the setup reply: that reply waits
+/// for the catalog, which loads with the launch credential, so the open waits
+/// for the credential first. Then a read that fails, EOF, or a cancel of the
+/// request ends it before the active session changes and before any history
+/// goes out, and a cancel leaves the read for the next use. A client that
+/// applies `config_option_update` opens at once, and the models follow.
+fn settleBeforeSetupReply(state: *server.ServerState, provider: model_provider.ProviderId) !void {
+    if (state.client_config_option_updates) return;
+    if (!server.startupCredentialCovers(state, provider)) return;
+    try server.settleStartupCredential(state);
 }
 
 /// Before a setup reply. A client that applies `config_option_update` gets
@@ -943,7 +964,9 @@ fn handleRestoreSession(
             var saved = try active.sink.currentPreferences(alloc);
             defer saved.deinit(alloc);
             var checked = (try planOrRefuse(state, alloc, msg, workspace_root, .{ .provider = saved.provider, .model = saved.model })) orelse return;
+            const checked_provider = checked.provider;
             checked.deinit(alloc);
+            try settleBeforeSetupReply(state, checked_provider);
             server.cancelAndReapActivePrompt(state);
             server.stopSubagentsForReopen(state);
             try server.releaseActiveSession(state);
@@ -953,6 +976,7 @@ fn handleRestoreSession(
     const paged = kind.replaysHistory() and parsed.value == .object and (acp_types.fxMetaBool(parsed.value.object, "historyPages") orelse false);
     if (state.active_session) |*active| {
         if (sameSessionId(active.session_id, session_id)) {
+            try settleBeforeSetupReply(state, active.provider);
             return reloadActiveSession(state, alloc, msg, kind, paged, &mcp_configs, session_host, &session_host_owned, observer_hooks, gone_cwd);
         }
     }
@@ -997,6 +1021,7 @@ fn handleRestoreSession(
     defer run_pair.deinit(alloc);
     const effective_provider = run_pair.provider;
     const effective_model = run_pair.model;
+    try settleBeforeSetupReply(state, effective_provider);
     // The launch credential read, while it runs, is this session's sign-in:
     // the session opens now, and its first prompt waits for the read.
     var staged_credential = if (server.startupCredentialCovers(state, effective_provider)) null else server.prepareCredentialForProvider(state, effective_provider) catch |err|
@@ -2246,7 +2271,7 @@ pub fn planToolCallFrame(
             const content = if (r.status == .failure) (r.display_output orelse r.output) else r.output;
             if (content.len == 0) break :blk null;
             const text = try tool_call_presentation.shellUpdateContentText(arena, call.name, content) orelse
-                tool_call_presentation.toolUpdateContentText(r.status == .failure, content);
+                try tool_call_presentation.toolUpdateContentText(arena, r.status == .failure, content);
             break :blk try prompt_handler.stripAnsiAlloc(arena, text);
         } else null,
         .read_miss = read_miss,

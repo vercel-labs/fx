@@ -33,6 +33,7 @@ pub const State = struct {
     resolved: Resolved = .{},
 
     pub fn deinit(self: *State) void {
+        if (self.shown) |*shown| shown.deinit();
         self.resolved.deinit();
         self.* = .{};
     }
@@ -40,12 +41,13 @@ pub const State = struct {
 
 const Shown = struct {
     /// The escape map from the theme in use to the shown theme, and the fill
-    /// behind a sent message, which no slot holds. Its escapes borrow the two
-    /// themes and the fill buffers here, so a `Shown` stays where it was built.
+    /// behind a sent message, which no slot holds. The map owns copies of its
+    /// escapes in `escapes`, because the themes it was built from can be
+    /// freed while it shows: the list frees a theme file's theme when it
+    /// moves to another file with the same colors, which keeps this map.
     map_buf: [theme_retint.max_tokens + 1]theme_retint.Token = undefined,
     map_len: usize = 0,
-    fill_from_buf: [user_message_card.fill_style_bytes]u8 = undefined,
-    fill_to_buf: [user_message_card.fill_style_bytes]u8 = undefined,
+    escapes: std.heap.ArenaAllocator,
     colors: ScreenColors,
     /// The themes the map is between, so a change of either, as when another
     /// surface chose a theme, builds it again.
@@ -55,8 +57,22 @@ const Shown = struct {
     /// the scrollback holds rows in its colors.
     scrolled_into_history: bool = false,
 
+    fn deinit(self: *Shown) void {
+        self.escapes.deinit();
+    }
+
     fn map(self: *const Shown) []const theme_retint.Token {
         return self.map_buf[0..self.map_len];
+    }
+
+    /// Adds `token` to the map as a copy, so it outlives the escapes it was
+    /// built from.
+    fn add(self: *Shown, token: theme_retint.Token) error{OutOfMemory}!void {
+        const arena = self.escapes.allocator();
+        const from = try arena.dupe(u8, token.from);
+        const to = try arena.dupe(u8, token.to);
+        self.map_buf[self.map_len] = .{ .from = from, .to = to };
+        self.map_len += 1;
     }
 };
 
@@ -140,35 +156,43 @@ pub fn Runtime(comptime App: type) type {
                 scrolled_into_history = shown.scrolled_into_history and shown.from_key == from_key;
             }
 
-            app.theme_preview.shown = .{
-                .colors = .of(to),
-                .from_key = from_key,
-                .to_key = to_key,
-                .scrolled_into_history = scrolled_into_history,
-            };
-            const shown = &app.theme_preview.shown.?;
-            var slot_buf: [theme_retint.max_tokens]theme_retint.Token = undefined;
-            for (theme_retint.tokens(from, to, &slot_buf)) |token| {
-                shown.map_buf[shown.map_len] = token;
-                shown.map_len += 1;
-            }
-            const to_background = if (to.background) |rgb| ui_render.TerminalRgb{ .r = rgb.r, .g = rgb.g, .b = rgb.b } else ui_render.activeTerminalBackground();
-            const fill: theme_retint.Token = .{
-                .from = user_message_card.activeFillStyle(&shown.fill_from_buf),
-                .to = user_message_card.fillStyleFor(to, to_background, ui_render.truecolorIsEnabled(), &shown.fill_to_buf),
-            };
-            if (fill.from.len > 0 and !std.mem.eql(u8, fill.from, fill.to)) {
-                shown.map_buf[shown.map_len] = fill;
-                shown.map_len += 1;
-            }
+            const next = try buildShown(app.alloc, from, to, from_key, to_key, scrolled_into_history);
+            if (app.theme_preview.shown) |*old| old.deinit();
+            // From here the state owns the map: a failed redraw leaves it
+            // whole, and `sync` ends the preview, which frees it once.
+            app.theme_preview.shown = next;
             // The agent's programs get the mode of the background shown
             // (`tests/tla/theme/TerminalColors.tla` OneMode).
             shared_theme.noteShownBackground(shownBackgroundLight(to));
             try redrawScreen(app);
         }
 
+        /// The map that shows `to` in place of `from`. The caller owns it.
+        fn buildShown(alloc: std.mem.Allocator, from: shared_theme.Theme, to: shared_theme.Theme, from_key: u64, to_key: u64, scrolled_into_history: bool) error{OutOfMemory}!Shown {
+            var next: Shown = .{
+                .escapes = .init(alloc),
+                .colors = .of(to),
+                .from_key = from_key,
+                .to_key = to_key,
+                .scrolled_into_history = scrolled_into_history,
+            };
+            errdefer next.deinit();
+            var slot_buf: [theme_retint.max_tokens]theme_retint.Token = undefined;
+            for (theme_retint.tokens(from, to, &slot_buf)) |token| try next.add(token);
+            const to_background = if (to.background) |rgb| ui_render.TerminalRgb{ .r = rgb.r, .g = rgb.g, .b = rgb.b } else ui_render.activeTerminalBackground();
+            var fill_from_buf: [user_message_card.fill_style_bytes]u8 = undefined;
+            var fill_to_buf: [user_message_card.fill_style_bytes]u8 = undefined;
+            const fill: theme_retint.Token = .{
+                .from = user_message_card.activeFillStyle(&fill_from_buf),
+                .to = user_message_card.fillStyleFor(to, to_background, ui_render.truecolorIsEnabled(), &fill_to_buf),
+            };
+            if (fill.from.len > 0 and !std.mem.eql(u8, fill.from, fill.to)) try next.add(fill);
+            return next;
+        }
+
         fn stopShowing(app: *App) void {
-            const shown = app.theme_preview.shown orelse return;
+            var shown = app.theme_preview.shown orelse return;
+            defer shown.deinit();
             app.theme_preview.shown = null;
             const now = shared_theme.current();
             shared_theme.noteShownBackground(shownBackgroundLight(now));
@@ -256,6 +280,71 @@ fn themeKey(theme: shared_theme.Theme) u64 {
         if (color) |rgb| hasher.update(&.{ 1, rgb.r, rgb.g, rgb.b }) else hasher.update(&.{0});
     }
     return hasher.final();
+}
+
+/// An app whose screen refuses every redraw, so a preview's redraw fails.
+const RefusingRedrawApp = struct {
+    alloc: std.mem.Allocator,
+    theme_preview: State = .{},
+    metrics: void = {},
+    shell: Shell = .{},
+
+    const Shell = struct {
+        owned_top_row: u16 = 1,
+        layout: struct { rows: u16 } = .{ .rows = 10 },
+        render_requests: Requests = .{},
+
+        const Invalidation = struct { reason: enum { screen_recolor }, top: u16, bottom: u16 };
+
+        fn recordFrameInvalidation(_: *Shell, _: Invalidation) error{InvalidFrameInvalidationRange}!void {
+            return error.InvalidFrameInvalidationRange;
+        }
+
+        fn requestTerminalReset(_: *Shell, _: *void) error{}!void {}
+    };
+
+    const Requests = struct {
+        fn request(_: *Requests, _: @TypeOf(.transcript)) void {}
+    };
+};
+
+test "a preview whose redraw fails keeps its map until the preview ends, and frees it once" {
+    var app: RefusingRedrawApp = .{ .alloc = std.testing.allocator };
+    defer app.theme_preview.deinit();
+    const preview = Runtime(RefusingRedrawApp);
+    try std.testing.expectError(error.InvalidFrameInvalidationRange, preview.show(&app, "light"));
+    // The map stays whole for the frame that still shows it.
+    const shown = app.theme_preview.shown orelse return error.TestExpectedShown;
+    try std.testing.expect(shown.map().len > 0);
+    for (shown.map()) |token| try std.testing.expect(std.mem.startsWith(u8, token.from, "\x1b["));
+    // `sync` ends the preview after a failed show.
+    preview.stopShowing(&app);
+    try std.testing.expect(app.theme_preview.shown == null);
+}
+
+fn buildAndFreeShown(alloc: std.mem.Allocator) !void {
+    var shown = try Runtime(RefusingRedrawApp).buildShown(alloc, shared_theme.fx_dark, shared_theme.fx_light, 1, 2, false);
+    shown.deinit();
+}
+
+test "building a shown map frees what it took when an allocation fails" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, buildAndFreeShown, .{});
+}
+
+test "a shown map keeps its escapes after the themes it was built from are freed" {
+    const alloc = std.testing.allocator;
+    var shown: Shown = .{ .escapes = .init(alloc), .colors = .of(shared_theme.fx_dark), .from_key = 0, .to_key = 0 };
+    defer shown.deinit();
+    const from = try alloc.dupe(u8, "\x1b[38;5;245m");
+    const to = try alloc.dupe(u8, "\x1b[38;2;200;160;240m");
+    try shown.add(.{ .from = from, .to = to });
+    @memset(from, 'x');
+    @memset(to, 'x');
+    alloc.free(from);
+    alloc.free(to);
+    try std.testing.expectEqualStrings("\x1b[38;5;245m", shown.map()[0].from);
+    try std.testing.expectEqualStrings("\x1b[38;2;200;160;240m", shown.map()[0].to);
 }
 
 test "two themes that differ only in one slot are told apart, and a copy is not" {

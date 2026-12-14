@@ -215,6 +215,14 @@ pub const ArgsDecoder = struct {
         };
     }
 
+    /// Refuses a field outside `fields`, the names the tool's schema
+    /// advertises, so a misspelled or unknown field never runs as if the
+    /// call had left it out. A null asks for nothing and passes.
+    pub fn onlyFields(self: *ArgsDecoder, args: std.json.ObjectMap, comptime fields: []const []const u8) Error!void {
+        const name = firstUnknownField(args, fields) orelse return;
+        return self.fail("{s} has no field {f}; its fields are {s}", .{ self.tool, std.json.fmt(name, .{}), comptime fieldList(fields) });
+    }
+
     fn stringFailure(self: *ArgsDecoder, key: []const u8) Error {
         return self.fail("{s} field \"{s}\" must be a string", .{ self.tool, key });
     }
@@ -238,6 +246,50 @@ pub const ArgsDecoder = struct {
         };
     }
 };
+
+pub fn isOneOf(name: []const u8, names: []const []const u8) bool {
+    for (names) |candidate| {
+        if (std.mem.eql(u8, name, candidate)) return true;
+    }
+    return false;
+}
+
+/// The first field of `args` outside `fields` that asks for something, or
+/// null when there is none. A null asks for nothing, so it never counts.
+pub fn firstUnknownField(args: std.json.ObjectMap, fields: []const []const u8) ?[]const u8 {
+    var entries = args.iterator();
+    while (entries.next()) |entry| {
+        if (entry.value_ptr.* == .null) continue;
+        if (isOneOf(entry.key_ptr.*, fields)) continue;
+        return entry.key_ptr.*;
+    }
+    return null;
+}
+
+/// `fields` as the text a refusal lists them in, such as "path, count".
+pub fn fieldList(comptime names: []const []const u8) []const u8 {
+    var list: []const u8 = "";
+    for (names, 0..) |name, index| list = list ++ (if (index == 0) "" else ", ") ++ name;
+    return list;
+}
+
+test "onlyFields names the first field a tool does not take, written as JSON text" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var args: ArgsDecoder = .{ .alloc = arena, .scratch = arena, .tool = "probe" };
+    const fields = [_][]const u8{ "path", "count" };
+
+    var parsed = try args.parse("{\"path\":\"a\",\"count\":1,\"skip\":null}");
+    try args.onlyFields(parsed.value.object, &fields);
+
+    parsed = try args.parse("{\"path\":\"a\",\"c\\u001bunt\":1,\"other\":2}");
+    try std.testing.expectError(error.InvalidArguments, args.onlyFields(parsed.value.object, &fields));
+    try std.testing.expectEqualStrings(
+        "probe has no field \"c\\u001bunt\"; its fields are path, count",
+        try args.takeFailure(error.InvalidArguments),
+    );
+}
 
 test "parseToolArgsObject parses object roots" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);

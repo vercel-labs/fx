@@ -23,6 +23,8 @@ const std = @import("std");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const owed_replies = @import("owed_replies.zig");
+const paste_marks = @import("paste_marks.zig");
+const ready_read = @import("ready_read.zig");
 const poll_once = @import("../../core/shared/poll_once.zig");
 
 /// How long fx ask waits for answers still owed before an outside prompt and
@@ -35,6 +37,9 @@ const poll_slice_ms: i64 = 25;
 /// The most bytes one read takes as a delivery. The owed replies fit many
 /// times; a longer paste comes as more deliveries, each dropped whole.
 const delivery_bytes = 4096;
+/// The most bytes one read of the late answers takes in all, a second bound
+/// beside `wait_ms` for input that never stops.
+const max_read_bytes = 4 * delivery_bytes;
 
 /// The mode fx ask holds while answers are owed: the terminal's own, with
 /// echo and line editing off, so an answer is neither echoed nor kept as a
@@ -94,9 +99,28 @@ pub const LateAnswers = struct {
     /// wait passes at `deadline_ms`, `stop` is set, or the terminal hangs up.
     /// It never reads past the delivery with the last owed answer.
     pub fn read(self: *LateAnswers, fd: std.posix.fd_t, deadline_ms: i64, stop: *const std.atomic.Value(bool)) Read {
+        var marks: paste_marks.Tracker = .{};
+        return self.readMarked(fd, deadline_ms, stop, &marks);
+    }
+
+    /// `read`, which feeds every byte it reads to `marks`, so a paste that
+    /// starts here and ends at a prompt is still one paste.
+    ///
+    /// The read is bounded by its deadline, checked on every pass, and by
+    /// `max_read_bytes`, also while input keeps coming (vercel-labs/fx#5870
+    /// review B2). What it leaves unread can never decide: a prompt drops
+    /// the input that waits when it shows, and a line from a paste never
+    /// answers it.
+    pub fn readMarked(
+        self: *LateAnswers,
+        fd: std.posix.fd_t,
+        deadline_ms: i64,
+        stop: *const std.atomic.Value(bool),
+        marks: *paste_marks.Tracker,
+    ) Read {
         var read_bytes: usize = 0;
         var answer_bytes: usize = 0;
-        const outcome = self.readUntilLast(fd, deadline_ms, stop, &read_bytes, &answer_bytes);
+        const outcome = self.readUntilLast(fd, deadline_ms, stop, marks, &read_bytes, &answer_bytes);
         return .{ .outcome = outcome, .answer_bytes = answer_bytes, .dropped_bytes = read_bytes - answer_bytes };
     }
 
@@ -105,16 +129,24 @@ pub const LateAnswers = struct {
         fd: std.posix.fd_t,
         deadline_ms: i64,
         stop: *const std.atomic.Value(bool),
+        marks: *paste_marks.Tracker,
         read_bytes: *usize,
         answer_bytes: *usize,
     ) Outcome {
         // Once a delivery was dropped, the deliveries after it in this read
         // may be the rest of the same paste, so none of them counts either.
         var tainted = false;
+        // Past the deadline, what already waits is read once more, then the
+        // read ends.
+        var read_past_deadline = false;
         while (self.owed.plain_answer) {
             if (stop.load(.acquire)) return .stopped;
-            // Past the deadline, bytes that already wait are still read.
+            if (read_bytes.* >= max_read_bytes) return .timed_out;
             const remaining_ms: i64 = @max(0, deadline_ms - io_mod.milliTimestamp());
+            if (remaining_ms == 0) {
+                if (read_past_deadline) return .timed_out;
+                read_past_deadline = true;
+            }
             var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
             const polled = poll_once.pollOnce(&fds, @min(remaining_ms, poll_slice_ms)) catch return .hung_up;
             const ready = polled == .ready;
@@ -130,6 +162,7 @@ pub const LateAnswers = struct {
                 .hung_up => return .hung_up,
             };
             read_bytes.* += n;
+            _ = marks.feedAll(delivery[0..n]);
             if (tainted) {
                 // Never its bytes: they may be a secret someone pasted.
                 debug_trace.logf("ask", "late probe answers: delivery dropped bytes={d} reason=after a dropped delivery", .{n});
@@ -158,16 +191,13 @@ pub const LateAnswers = struct {
 
     const DeliveryRead = union(enum) { bytes: usize, again, hung_up };
 
-    /// One read(2) of `fd`. A terminal that reads without waiting may have
-    /// nothing although the poll said it had: the loop then waits again, as
-    /// the terminal is still there (vercel-labs/fx#5870 review F3).
+    /// One read(2) of `fd` after a ready poll (`ready_read.afterReady`).
     fn readDelivery(fd: std.posix.fd_t, delivery: []u8) DeliveryRead {
-        const n = std.posix.read(fd, delivery) catch |err| switch (err) {
-            error.WouldBlock => return .again,
-            else => return .hung_up,
+        return switch (ready_read.afterReady(std.posix.read(fd, delivery))) {
+            .bytes => |n| .{ .bytes = n },
+            .again => .again,
+            .ended, .failed => .hung_up,
         };
-        if (n == 0) return .hung_up;
-        return .{ .bytes = n };
     }
 
     /// Nothing more is owed, or fx gives up on it: forgets the answers and
@@ -446,4 +476,36 @@ test "a read that finds nothing on a terminal that reads without waiting waits a
     write_open = false;
     // With no writer left, the read finds the end: the terminal hung up.
     try testing.expectEqual(LateAnswers.DeliveryRead.hung_up, LateAnswers.readDelivery(fds[0], &delivery));
+}
+
+test "input that never stops ends the read soon after its deadline, and within a byte bound" {
+    const fds = try testPipe();
+    defer closePipe(fds);
+    const Stream = struct {
+        /// Writes keys, never a reply, until the read ended or 3 s passed.
+        fn keys(write_fd: std.posix.fd_t, done: *const std.atomic.Value(bool)) void {
+            const chunk: [256]u8 = @splat('k');
+            const started = io_mod.milliTimestamp();
+            while (!done.load(.acquire) and io_mod.milliTimestamp() - started < 3_000) {
+                var out = [_]std.posix.pollfd{.{ .fd = write_fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+                // A failed poll only tries once more.
+                const ready = std.posix.poll(&out, 10) catch 0;
+                if (ready == 0) continue;
+                if (std.c.write(write_fd, &chunk, chunk.len) <= 0) return;
+            }
+        }
+    };
+    var done = std.atomic.Value(bool).init(false);
+    var stream = try std.Io.concurrent(io_mod.getIo(), Stream.keys, .{ fds[1], &done });
+    defer stream.await(io_mod.getIo());
+    defer done.store(true, .release);
+    var answers: LateAnswers = .{};
+    noteOwed(&answers, false);
+    var stop = std.atomic.Value(bool).init(false);
+    const started = io_mod.milliTimestamp();
+    // The review saw 1.5 s and 1.5 MB past a 250 ms bound (vercel-labs/fx#5870 review B2).
+    const result = answers.read(fds[0], started + wait_ms, &stop);
+    try testing.expectEqual(Outcome.timed_out, result.outcome);
+    try testing.expect(io_mod.milliTimestamp() - started < 1_000);
+    try testing.expect(result.dropped_bytes <= 128 * 1024);
 }

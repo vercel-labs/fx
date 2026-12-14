@@ -21,6 +21,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const types = @import("../shared/types.zig");
+const session_usage = @import("../session_usage/session_usage.zig");
 const session_adapter = @import("session_adapter.zig");
 const session_codec = @import("session_codec.zig");
 const session_child_store = @import("session_child_store.zig");
@@ -661,11 +662,20 @@ pub const SessionSink = union(enum) {
 
     // -- the session's facts ------------------------------------------------
 
-    /// A reply's usage.
-    pub fn replyUsage(self: SessionSink, usage: types.Usage) !void {
+    /// A reply's usage, and who billed it.
+    pub fn replyUsage(self: SessionSink, reply: session_usage.Reply) !void {
         switch (self) {
             .none, .snapshot_store, .journal => {},
-            .v2 => |log| try log.recordUsage(usage),
+            .v2 => |log| try log.recordUsage(reply),
+        }
+    }
+
+    /// Every line written so far, on disk. The other stores keep their own
+    /// commit points.
+    pub fn syncWritten(self: SessionSink) !void {
+        switch (self) {
+            .none, .snapshot_store, .journal => {},
+            .v2 => |log| try log.syncWritten(),
         }
     }
 
@@ -1751,7 +1761,7 @@ test "a journal sink writes each fact as its journal event, and its store waits 
     // A fact the journal does not keep writes nothing.
     const before = wire.appended.items.len;
     var model = "m".*;
-    try sink.replyUsage(.{});
+    try sink.replyUsage(.{ .usage = .{} });
     try sink.preferencesChanged(.{ .model = &model, .effort = .auto, .fast_mode = false });
     try std.testing.expectEqual(before, wire.appended.items.len);
 }

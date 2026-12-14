@@ -4762,6 +4762,21 @@ test "trace last crash record masks a secret in the panic message in both places
     try std.testing.expect(std.mem.find(u8, try testString(shown, "message"), "[redacted]") != null);
 }
 
+test "trace last crash record masks a standalone Google refresh token in the panic message" {
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var buf: [8192]u8 = undefined;
+    const token = "1//0gFakeRefreshToken0123456789-abcdefghijklmnopqrstuvwxyz";
+    const record = crash_panic.formatRecord(&buf, "9.9.9", "abc1234", 1_700_000_000_123, "panic", "refresh failed for " ++ token);
+    try writeLastCrash(&w.records, record, crash_test_now_ms);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const crash = try trace.one("last_crash");
+    try std.testing.expectEqualStrings("refresh failed for [redacted]", try testString(crash, "message"));
+    const shown = try testObject(try trace.nth("last_crash_record", 1), "record");
+    try std.testing.expectEqualStrings("refresh failed for [redacted]", try testString(shown, "message"));
+}
+
 test "trace last crash record names the time of the crash it includes" {
     var buf: [8192]u8 = undefined;
     const timed = crash_panic.formatRecord(&buf, "9.9.9", "abc1234", 1_700_000_000_123, "panic", "boom");
@@ -8978,7 +8993,7 @@ test "trace skills records list each skill with its source and each load problem
     };
     const problems = [_]skill_runtime.SkillDiagnostic{
         .{ .path = "/Users/example/w/.agents/skills/broken/SKILL.md", .source = .workspace_agents, .scope = .candidate, .cause = .{ .invalid_metadata = .missing_name } },
-        .{ .path = "/Users/example/w/.claude/skills", .source = .workspace_claude, .scope = .root, .cause = .unreadable },
+        .{ .path = "/Users/example/w/.agents/skills", .source = .workspace_agents, .scope = .root, .cause = .unreadable },
     };
     const w = try TestWriter.create();
     defer w.destroy();

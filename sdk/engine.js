@@ -1320,13 +1320,16 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     const { rerun, answered } = settleAmbiguous(promptOptions.onAmbiguous);
     return normalizeTurn(startTurn(null, { ...promptOptions, [resumeTurn]: true, [rerunCallIds]: rerun }), answered);
   };
-  // Follow-ups waiting for the turn ahead of them, oldest first.
+  // Follow-ups waiting for the turn ahead of them, oldest first. Once
+  // `close()` begins, none is queued or starts: the turn it cancels still
+  // ends before `closing` is set.
   const followUps = [];
+  let closeBegun = false;
   // A follow-up this agent queued starts when the turn ahead of it ends, ahead
   // of any the journal held: those have no caller, so each waits for
   // `resume()` to start it, oldest first.
   const runNextFollowUp = (resuming = false) => {
-    if (activeTurn || closing || journalFailure) return;
+    if (activeTurn || closing || closeBegun || journalFailure) return;
     const index = followUps.findIndex((entry) => (entry.held === true) === resuming);
     if (index < 0) return;
     const [next] = followUps.splice(index, 1);
@@ -1439,6 +1442,8 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       emit("journal.error", { error: error instanceof Error ? error.name : "Error" });
       journalHook("journal.error", { error: error instanceof Error ? error.name : "Error", fenced: error?.code === "FX_FENCED" || error?.cause?.code === "FX_FENCED" });
       rejectInputWaiters([...inputWaiters.keys()], journalFailure);
+      // No turn starts after a failed append, so a queued follow-up fails now.
+      for (const entry of followUps.splice(0)) entry.rejectTurn?.(reportJournalFailure());
       // Nothing the turn does from here can be saved, and after a fence the
       // session has another owner: stop the turn and its effects now.
       activeTurn?.cancel();
@@ -2062,7 +2067,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
      * journal holds it.
      */
     followUp(input) {
-      if (closing) return Promise.reject(new Error("fx agent is closed"));
+      if (closing || closeBegun) return Promise.reject(new Error("fx agent is closed"));
       if (journalFailure) return Promise.reject(reportJournalFailure());
       if (handedOff) return Promise.reject(handedOffError());
       let text;
@@ -2121,14 +2126,17 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         if (journal) await closeJournal();
         return;
       }
+      // No follow-up starts once close begins, not even when the turn it
+      // waits for ends below. A journal keeps an accepted one; the next
+      // `resume()` runs it.
+      closeBegun = true;
+      for (const entry of followUps.splice(0)) entry.rejectTurn?.(new Error("fx agent closed before the follow-up ran"));
       const turn = activeTurn;
       turn?.cancel();
       if (turn) await turn.result.catch(() => {});
       // A checkpoint being taken needs the core; it finishes first.
       await checkpointing;
       closing = true;
-      // A journal keeps these; the next `resume()` runs them.
-      for (const entry of followUps.splice(0)) entry.rejectTurn?.(new Error("fx agent closed before the follow-up ran"));
       runtime.closeStdin();
       await runtime.exited;
       // Every append the session started has landed, or close reports why.

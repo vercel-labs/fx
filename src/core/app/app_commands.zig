@@ -959,7 +959,7 @@ pub fn Handlers(comptime App: type) type {
                         } },
                     );
                     debug_trace.logf("permission", "event=rule_management_prompt_published", .{});
-                    app.shell.render_requests.request(.footer);
+                    showNewApprovalPrompt(app);
                     return true;
                 }
 
@@ -1001,9 +1001,18 @@ pub fn Handlers(comptime App: type) type {
                         .expected_generation = rule.generation,
                     } },
                 );
-                app.shell.render_requests.request(.footer);
+                showNewApprovalPrompt(app);
                 return true;
             }
+        }
+
+        /// A rule prompt is a new approval: what a frame showed of an
+        /// earlier one, whose id can be the same number, says nothing about
+        /// it, and its Confirm waits for its own frame
+        /// (`render_request.reasonsAffectApproval`).
+        fn showNewApprovalPrompt(app: *App) void {
+            if (comptime @hasField(App, "approval_screen")) app.approval_screen.clear();
+            app.shell.render_requests.request(.modal);
         }
 
         const PermissionWord = struct {
@@ -3691,7 +3700,7 @@ test "skills list opens menu without transcript inventory" {
             .name = "workspace",
             .description = "workspace skill",
             .path = "/tmp/workspace/skills/workspace/SKILL.md",
-            .source = .workspace_shared,
+            .source = .workspace_fx,
         },
     };
     var app = SkillsInstallReplayApp{ .alloc = alloc, .skills = .{ .items = @constCast(&skills) } };
@@ -3714,7 +3723,7 @@ test "skills list keeps a bounded discovery warning in the full transcript only"
     const alloc = std.testing.allocator;
     const skill_diagnostics = [_]skill_runtime.SkillDiagnostic{.{
         .path = "/tmp/hostile\npath/body-sentinel",
-        .source = .workspace_shared,
+        .source = .workspace_fx,
         .scope = .candidate,
         .cause = .{ .invalid_metadata = .missing_name },
     }};
@@ -3753,8 +3762,8 @@ test "skills show focuses matching menu row without transcript body" {
         .{
             .name = "workspace",
             .description = "workspace skill",
-            .path = "/tmp/workspace/skills/workspace/SKILL.md",
-            .source = .workspace_shared,
+            .path = "/tmp/workspace/.agents/skills/workspace/SKILL.md",
+            .source = .workspace_agents,
         },
     };
     var app = SkillsInstallReplayApp{ .alloc = alloc, .skills = .{ .items = @constCast(&skills) } };
@@ -3765,7 +3774,7 @@ test "skills show focuses matching menu row without transcript body" {
     try std.testing.expectEqual(@as(usize, 1), app.reload_count);
     try std.testing.expectEqual(@as(usize, 0), app.write_count);
     try std.testing.expect(app.skills.menu.active);
-    try std.testing.expectEqual(skill_runtime.SkillMenuSourceFilter.workspace, app.skills.menu.source_filter);
+    try std.testing.expectEqual(skill_runtime.SkillMenuSourceFilter.agents, app.skills.menu.source_filter);
     try std.testing.expectEqual(@as(usize, 0), app.skills.menu.selected_index);
     try std.testing.expectEqualStrings("workspace", app.skills.selectedMenuSkill(app.input_runtime.edit_state.input.items).?.name);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
@@ -3784,7 +3793,7 @@ test "skills show exposes duplicate rows without focusing a precedence winner" {
             .name = "review",
             .description = "workspace review",
             .path = "/tmp/workspace/skills/review",
-            .source = .workspace_shared,
+            .source = .workspace_fx,
         },
     };
     var app = SkillsInstallReplayApp{ .alloc = alloc, .skills = .{ .items = @constCast(&skills) } };
@@ -3808,7 +3817,7 @@ test "a typed /skills over the images a command kept searches with its own query
     const alloc = std.testing.allocator;
     const skills = [_]skill_runtime.Skill{
         .{ .name = "review", .description = "managed review", .path = "/tmp/managed/review", .source = .global_fx },
-        .{ .name = "review", .description = "workspace review", .path = "/tmp/workspace/skills/review", .source = .workspace_shared },
+        .{ .name = "review", .description = "workspace review", .path = "/tmp/workspace/skills/review", .source = .workspace_fx },
     };
     // `show review` names two skills, so the menu opens with the name as its query.
     for ([_][]const u8{ "list", "show review" }) |rest| {
@@ -3874,7 +3883,7 @@ test "an ambiguous /skills show that runs out of memory gives back the draft it 
     const testing_allocator = @import("../shared/testing_allocator.zig");
     const skills = [_]skill_runtime.Skill{
         .{ .name = "review", .description = "managed review", .path = "/tmp/managed/review", .source = .global_fx },
-        .{ .name = "review", .description = "workspace review", .path = "/tmp/workspace/skills/review", .source = .workspace_shared },
+        .{ .name = "review", .description = "workspace review", .path = "/tmp/workspace/skills/review", .source = .workspace_fx },
     };
     // Each allocation the command makes is refused once, in turn.
     var fail_index: usize = 0;

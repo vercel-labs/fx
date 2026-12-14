@@ -3,8 +3,9 @@
 //! theme detection and the session load, and reads the answer right before
 //! the first frame (`app_lifecycle.finishLaunchViewport`), so the terminal
 //! answers while fx does that work. fx waits until
-//! `cursor_reply_deadline_ms` after the query; only a terminal that has not
-//! answered by then leaves fx to place its first row without the answer.
+//! `cursor_reply_deadline_ms` after the query, or until the terminal answers
+//! the theme probe's later query first (`noteFence`); only then does fx place
+//! its first row without the answer.
 //!
 //! The query asks twice, at columns 1 and 2 (`cursor_probe.queryBytes`), so
 //! a key that looks like one answer is never taken for it. Every byte read
@@ -65,6 +66,10 @@ pub const Miss = enum {
     not_asked,
     /// No whole answer arrived by the deadline.
     no_answer,
+    /// The terminal answered a query fx sent after this one, the theme
+    /// probe's fence, first. Terminals answer in order, so this answer
+    /// will never come.
+    fence_first,
     /// The bytes before the answer filled the hold.
     hold_full,
     /// The terminal closed or could not be read.
@@ -189,6 +194,13 @@ pub const LaunchCursor = struct {
         self.continues_in_terminal = true;
     }
 
+    /// The theme probe's fence came, after every byte before it was fed: an
+    /// answer that has not come by then never will, so the wait ends now
+    /// (`tests/tla/flow_ledger/FlowLedger.tla` `WaitEndsAtFence`).
+    pub fn noteFence(self: *LaunchCursor) void {
+        if (self.waiting()) self.giveUp(.fence_first);
+    }
+
     /// Stops waiting without the answer. Bytes that might have begun it are
     /// held, in order.
     pub fn giveUp(self: *LaunchCursor, miss: Miss) void {
@@ -243,6 +255,24 @@ const answer_row_3 = "\x1b[3;1R\x1b[3;2R";
 
 fn feedAll(launch: *LaunchCursor, bytes: []const u8) void {
     for (bytes) |byte| launch.feed(byte);
+}
+
+test "the theme probe's fence ends a wait the answer did not end, and keeps the held keys" {
+    var launch: LaunchCursor = .{};
+    launch.noteAsked(10_000);
+    feedAll(&launch, "ab");
+    launch.noteFence();
+    try testing.expect(!launch.waiting());
+    try testing.expectEqual(Miss.fence_first, launch.miss.?);
+    try testing.expectEqualStrings("ab", launch.heldBytes());
+
+    // An answer that came before the fence stands.
+    var answered: LaunchCursor = .{};
+    answered.noteAsked(10_000);
+    feedAll(&answered, answer_row_3);
+    answered.noteFence();
+    try testing.expectEqual(@as(u16, 3), answered.position.?.row);
+    try testing.expect(answered.miss == null);
 }
 
 test "the wait ends cursor_reply_deadline_ms after the query" {
@@ -436,7 +466,7 @@ test "keys that fill the hold end the wait, and every key read is held" {
 }
 
 test "only a wait that stops at a full hold leaves the terminal owing the answer" {
-    for ([_]Miss{ .not_asked, .no_answer, .hold_full, .terminal_closed }) |miss| {
+    for (std.enums.values(Miss)) |miss| {
         var launch: LaunchCursor = .{};
         launch.noteAsked(0);
         launch.giveUp(miss);

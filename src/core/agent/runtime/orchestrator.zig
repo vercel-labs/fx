@@ -10,6 +10,7 @@ const build_options = @import("build_options");
 // libfx's kernel loads no skills; its hosts send skills as instructions and host tools.
 const skills_built = !build_options.libfx_kernel;
 const agent_steps = @import("../../config/agent_steps.zig");
+const config_runtime = @import("../../config/config_runtime.zig");
 const context_limits = @import("../../config/context_limits.zig");
 const model_capabilities = @import("../../config/model_capabilities.zig");
 const model_provider = @import("../../config/model_provider.zig");
@@ -50,6 +51,7 @@ const tooling_tool_admission = @import("../../tooling/tool_admission.zig");
 const tool_args = @import("../../tooling/tool_args.zig");
 const hooks = @import("../../hooks/hooks.zig");
 const context_contract = @import("../../workspace/context_contract.zig");
+const pathing = @import("../../workspace/pathing.zig");
 const tool_preparation = @import("../tool_preparation.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
 const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
@@ -580,15 +582,20 @@ const TurnFinalizationGuard = runtime_finalization.TurnFinalizationGuard;
 const PromptFinishTrace = runtime_finalization.PromptFinishTrace;
 const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
 
+/// Takes the messages that wait at a boundary. Each message it returns to
+/// continue the turn joins the turn, so the turn's guard notes who wrote it.
 fn take_steering_boundary(
     deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
     arena: Allocator,
     turn_id: u64,
     kind: worker_runtime.SteeringBoundaryKind,
 ) !worker_runtime.SteeringBoundaryResult {
     const take = deps.take_steering_boundary orelse
         return if (kind == .cancelled) .interrupt else .none;
-    return take(deps.ctx, arena, turn_id, kind);
+    const boundary = try take(deps.ctx, arena, turn_id, kind);
+    if (boundary == .continue_turn) finalization.noteJoined(boundary.continue_turn);
+    return boundary;
 }
 
 /// A handoff ends the turn so the queued prompt can run as its own turn.
@@ -642,10 +649,11 @@ fn observe_steering_boundary(
     arena: Allocator,
     result_alloc: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),
+    finalization: *TurnFinalizationGuard,
     turn_id: u64,
     kind: worker_runtime.SteeringBoundaryKind,
 ) !SteeringBoundaryAction {
-    const boundary = try take_steering_boundary(deps, result_alloc, turn_id, kind);
+    const boundary = try take_steering_boundary(deps, finalization, result_alloc, turn_id, kind);
     switch (boundary) {
         .continue_turn => |guidance| {
             try append_steering_guidance(arena, within_turn_suffix, guidance);
@@ -700,23 +708,28 @@ fn append_pending_steering_after_assistant(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),
+    finalization: *TurnFinalizationGuard,
     turn_id: u64,
     assistant_text: []const u8,
     provider_replay: ?types.ProviderReplay,
     boundary_kind: worker_runtime.SteeringBoundaryKind,
 ) !bool {
-    const boundary = try take_steering_boundary(deps, arena, turn_id, boundary_kind);
+    const boundary = try take_steering_boundary(deps, finalization, arena, turn_id, boundary_kind);
     const guidance = switch (boundary) {
         .continue_turn => |messages| messages,
         .none, .handoff, .interrupt => return false,
     };
 
     // A reply with no text and nothing to replay adds no assistant message, as
-    // after a cancel (append_immediate_steering_after_cancel).
+    // after a cancel (append_immediate_steering_after_cancel). The text is
+    // copied: a caller may pass the step's streamed text, which the step frees
+    // before the next request reads the message (`tests/gateway_flow.zig`
+    // "steering after a reply that follows a provider-run tool keeps the
+    // reply's text").
     if (assistant_text.len > 0 or provider_replay != null) {
         try within_turn_suffix.append(arena, .{
             .role = .assistant,
-            .content = assistant_text,
+            .content = try arena.dupe(u8, assistant_text),
             .provider_replay = provider_replay,
         });
     }
@@ -738,10 +751,11 @@ fn append_immediate_steering_after_cancel(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),
+    finalization: *TurnFinalizationGuard,
     turn_id: u64,
     assistant_text: []const u8,
 ) !bool {
-    const boundary = try take_steering_boundary(deps, arena, turn_id, .cancelled);
+    const boundary = try take_steering_boundary(deps, finalization, arena, turn_id, .cancelled);
     const guidance = switch (boundary) {
         .continue_turn => |messages| messages,
         .none, .handoff, .interrupt => return false,
@@ -765,10 +779,11 @@ fn continue_steering_after_stop(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),
+    finalization: *TurnFinalizationGuard,
     turn_id: u64,
     stop_state: *CommonStopState,
 ) !bool {
-    const action = try observe_steering_boundary(deps, arena, arena, within_turn_suffix, turn_id, .finalizing);
+    const action = try observe_steering_boundary(deps, arena, arena, within_turn_suffix, finalization, turn_id, .finalizing);
     if (action != .continued) return false;
     stop_state.retained_candidate = null;
     stop_state.latest_partial = null;
@@ -890,7 +905,7 @@ const StepCancel = struct {
         stream_ctx: *runtime_assistant_stream.StreamChunkContext,
         result_alloc: Allocator,
     ) !SteeringBoundaryAction {
-        const guidance = switch (try take_steering_boundary(self.deps, result_alloc, self.turn_id, .model)) {
+        const guidance = switch (try take_steering_boundary(self.deps, self.finalization, result_alloc, self.turn_id, .model)) {
             .continue_turn => |messages| messages,
             .handoff => return .handoff,
             .none, .interrupt => return .none,
@@ -942,6 +957,9 @@ const StepCancel = struct {
         partial_assistant: *[]const u8,
         checkpoint: SteeredWaitCheckpoint,
     ) !ResendWait {
+        // No tool call of the failed attempt runs, so the person's message
+        // ends the wait at once, also after the attempt streamed one.
+        runtime_assistant_stream.endToolsPhase(stream_ctx);
         var steered = false;
         while (true) {
             if (try request_recovery.waitForSend() != null) return if (steered) .steered_resend else .resend;
@@ -966,7 +984,7 @@ const StepCancel = struct {
     /// (`joinSteeringAfter`). It is the person's new request, so the resend
     /// the step planned is dropped. Returns false when none waits.
     fn joinSteering(self: *const StepCancel, partial_assistant: []const u8) !bool {
-        if (!try joinSteeringAfter(self.deps, self.arena, self.within_turn_suffix, self.turn_id, partial_assistant)) return false;
+        if (!try joinSteeringAfter(self.deps, self.arena, self.within_turn_suffix, self.finalization, self.turn_id, partial_assistant)) return false;
         self.resend.drop();
         return true;
     }
@@ -982,7 +1000,7 @@ const StepCancel = struct {
         earlier_run: *EarlierRun,
         semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
     ) !CancelledStepEnd {
-        if (try earlier_run.joinSteering(self.deps, semantic_presentation, self.arena, self.within_turn_suffix, self.turn_id, self.step_ctx.step_id)) {
+        if (try earlier_run.joinSteering(self.deps, semantic_presentation, self.arena, self.within_turn_suffix, self.finalization, self.turn_id, self.step_ctx.step_id)) {
             self.resend.drop();
             return .steered;
         }
@@ -1050,10 +1068,11 @@ fn joinSteeringAfter(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),
+    finalization: *TurnFinalizationGuard,
     turn_id: u64,
     partial_assistant: []const u8,
 ) !bool {
-    if (!try append_immediate_steering_after_cancel(deps, arena, within_turn_suffix, turn_id, partial_assistant)) return false;
+    if (!try append_immediate_steering_after_cancel(deps, arena, within_turn_suffix, finalization, turn_id, partial_assistant)) return false;
     if (partial_assistant.len > 0) try endReply(deps);
     return true;
 }
@@ -1136,11 +1155,12 @@ const EarlierRun = struct {
         semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
         arena: Allocator,
         within_turn_suffix: *std.ArrayList(ChatMessage),
+        finalization: *TurnFinalizationGuard,
         turn_id: u64,
         step_id: u64,
     ) !bool {
         try self.show(deps, semantic_presentation, turn_id, step_id);
-        if (!try joinSteeringAfter(deps, arena, within_turn_suffix, turn_id, self.text())) return false;
+        if (!try joinSteeringAfter(deps, arena, within_turn_suffix, finalization, turn_id, self.text())) return false;
         self.steered = true;
         return true;
     }
@@ -1157,12 +1177,13 @@ const EarlierRun = struct {
         arena: Allocator,
         result_alloc: Allocator,
         within_turn_suffix: *std.ArrayList(ChatMessage),
+        finalization: *TurnFinalizationGuard,
         turn_id: u64,
         step_id: u64,
     ) !SteeringBoundaryAction {
-        if (!self.waits()) return observe_steering_boundary(deps, arena, result_alloc, within_turn_suffix, turn_id, .model);
+        if (!self.waits()) return observe_steering_boundary(deps, arena, result_alloc, within_turn_suffix, finalization, turn_id, .model);
         try self.show(deps, semantic_presentation, turn_id, step_id);
-        const guidance = switch (try take_steering_boundary(deps, result_alloc, turn_id, .model)) {
+        const guidance = switch (try take_steering_boundary(deps, finalization, result_alloc, turn_id, .model)) {
             .continue_turn => |messages| messages,
             .handoff => return .handoff,
             .none, .interrupt => return .none,
@@ -1311,7 +1332,7 @@ fn askStoppedQuestionsAgain(
         }) catch |err| blk: {
             if (err == error.OutOfMemory or err == error.TerminalHungUp) return err;
             // A cancel keeps the answer that the question may have partly run.
-            if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) return .cancelled;
+            if (err == error.Cancelled and try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) return .cancelled;
             break :blk ToolExecutionResult{ .status = .failure, .model_output = try deps.format_tool_execution_error(deps.ctx, arena, question.name, err) };
         };
         if (execution.result_commit) |commit| try commit.commit();
@@ -1326,7 +1347,9 @@ fn askStoppedQuestionsAgain(
             message.* = try runtime_tool_batch.toolResultMessage(arena, question, prepared.model_output, prepared.memory, status);
             break;
         }
-        if (execution.cancelled or config.cancel_flag.load(.seq_cst)) return .cancelled;
+        // A host's question can end before its pulse reads a cancel, so the
+        // pulse runs before the next question shows.
+        if (execution.cancelled or try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) return .cancelled;
     }
     return .answered;
 }
@@ -1467,6 +1490,81 @@ test "a resumed turn asks its open question as the question tool itself, and a c
             try std.testing.expectEqualStrings("toolbox", answer.tool_name.?);
             try std.testing.expect(answer.user_answer);
         }
+    }
+}
+
+test "FXC-4467: a cancel only the pulse reads after a stopped question ends asks no next question and keeps no error as the answer" {
+    const support = @import("tests/support.zig");
+    // A host whose question tool ends, answered or with error.Cancelled,
+    // before its pulse reads the cancel, as the libfx web host's can.
+    const CancelAfterQuestion = struct {
+        cancel_flag: *std.atomic.Value(bool),
+        fake: *const support.FakeAgentRuntimeDeps,
+
+        fn run(raw: *anyopaque) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.fake.executed_names.items.len > 0) self.cancel_flag.store(true, .seq_cst);
+        }
+
+        fn firstAnswer(messages: []const ChatMessage) []const u8 {
+            for (messages) |message| {
+                if (message.role == .tool and std.mem.eql(u8, message.tool_call_id orelse continue, "q1")) return message.content orelse "";
+            }
+            return "";
+        }
+    };
+    const question_tool = tool_dispatch.Tool{
+        .name = "ask_user_question",
+        .description = "ask",
+        .model_schema = .{ .name = "ask_user_question", .description = "ask" },
+        .executor_kind = .ask_user_question,
+        .decode = undefined,
+        .call = undefined,
+        .reads_only_fn = undefined,
+        .irreversible_fn = undefined,
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Two questions the stop left open in the same step.
+    var calls = [_]ToolCall{
+        .{ .id = "q1", .name = "ask_user_question", .arguments_json = "{\"questions\":[]}" },
+        .{ .id = "q2", .name = "ask_user_question", .arguments_json = "{\"questions\":[]}" },
+    };
+    var results = [_]types.PersistedToolResult{
+        session_codec.answeredResult("q1", "ask_user_question", null),
+        session_codec.answeredResult("q2", "ask_user_question", null),
+    };
+    var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+    const answered: support.FakeExecPlan = .{ .result = .{ .model_output = "[{\"question\":\"Which?\",\"answer\":\"A\"}]" } };
+    for ([_]support.FakeExecPlan{ answered, .{ .err = error.Cancelled } }) |plan| {
+        errdefer std.debug.print("failed case: {s}\n", .{@tagName(plan)});
+        var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+        defer fake.deinit();
+        const plans = [_]support.FakeExecPlan{ plan, plan };
+        fake.exec_plans = &plans;
+        var fixture: support.PromptFixture = .{};
+        var pulse: CancelAfterQuestion = .{ .cancel_flag = &fixture.cancel_flag, .fake = &fake };
+        fake.cooperative_transport_pulse = .{ .ctx = &pulse, .run = CancelAfterQuestion.run };
+        var deps = fake.deps();
+        deps.tool_registry = .{ .tools = &.{question_tool} };
+        var job = fixture.job();
+        job.resumed.checkpoint = session_codec.unsentTurnCheckpoint(.{ .text = @constCast("user prompt") }, .{ .tool_steps = &steps }, .gateway, "model");
+        var finalization = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(hooks.RuntimeView.empty(), std.testing.allocator, fixture.workspace_root));
+        defer finalization.deinit();
+        var suffix: std.ArrayList(ChatMessage) = .empty;
+        try session_runtime.appendExecutionMemoryChatMessages(arena, &suffix, job.resumed.checkpoint.?.execution);
+        const stopped_answer = CancelAfterQuestion.firstAnswer(suffix.items);
+        try std.testing.expect(stopped_answer.len > 0);
+
+        const asked = try askStoppedQuestionsAgain(&deps, &finalization, arena, fixture.config(), job, 1, &suffix);
+
+        try std.testing.expectEqual(AskedAgain.cancelled, asked);
+        // The second question never shows.
+        try std.testing.expectEqual(@as(usize, 1), fake.executed_names.items.len);
+        // A question the cancel ended keeps what the stop left as its
+        // answer, not the error it ended with.
+        if (plan == .err) try std.testing.expectEqualStrings(stopped_answer, CancelAfterQuestion.firstAnswer(suffix.items));
     }
 }
 
@@ -4258,8 +4356,9 @@ fn containsString(items: []const []const u8, item: []const u8) bool {
     return false;
 }
 
-/// Removes the first copy of `item` from `list`, keeping the order.
-fn removeString(list: *std.ArrayList([]const u8), item: []const u8) void {
+/// Removes the first copy of `item` from `list`, a `*std.ArrayList` of
+/// strings, keeping the order. The removed string stays with its owner.
+fn removeString(list: anytype, item: []const u8) void {
     for (list.items, 0..) |candidate, index| {
         if (std.mem.eql(u8, candidate, item)) {
             _ = list.orderedRemove(index);
@@ -4909,6 +5008,88 @@ test "a file the gather took that a stale saved note covers is checked against t
     try std.testing.expectEqual(@as(u64, 7), heldForCheck(local_seed, true, null).stamp);
 }
 
+/// A host whose reads count, and fail for `broken`.
+const SeedHost = struct {
+    var reads: usize = 0;
+    const broken = "/workspace/broken/AGENTS.md";
+
+    fn read(alloc: Allocator, path: []const u8, max_bytes: usize) context_contract.InstructionFileError!?context_contract.InstructionFile {
+        _ = max_bytes;
+        reads += 1;
+        if (std.mem.eql(u8, path, broken)) return error.Unreadable;
+        return .{ .bytes = try alloc.dupe(u8, "rules"), .total_bytes = 5 };
+    }
+
+    const files = context_contract.InstructionFiles{ .host = .{
+        .home = "/home/visitor",
+        .reader = .{ .read_fn = read, .max_read_bytes = 1024 },
+    } };
+};
+
+/// Refuses every read.
+fn refuseEveryRead(_: *anyopaque, _: []const u8) bool {
+    return false;
+}
+
+test "a saved note's file that the read policy refuses is not read, and one that cannot be read stays delivered" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    SeedHost.reads = 0;
+    var context: u8 = 0;
+    const guard: NoteSourceGuard = .{
+        .workspace_root = "/workspace",
+        .read_policy = .{ .context = &context, .allows = refuseEveryRead },
+    };
+    var sources = [_]types.ContextNoteSource{
+        .{ .path = "/other/AGENTS.md", .stamp = 7 },
+        .{ .path = SeedHost.broken, .stamp = 9 },
+    };
+    var notes = [_]types.PersistedContextNote{.{ .text = @constCast("note"), .after_tool_step_count = 0, .sources = &sources }};
+    var state: context_contract.DeliveryState = .{};
+    var replaced: std.ArrayList([]const u8) = .empty;
+    var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
+    try seedNoteSources(arena, &state, &replaced, null, &note_stamps, SeedHost.files, guard, &notes);
+
+    // Only the file inside the workspace was read, and its failed read did
+    // not make it look gone.
+    try std.testing.expectEqual(@as(usize, 1), SeedHost.reads);
+    try std.testing.expectEqual(@as(usize, 0), replaced.items.len);
+    try std.testing.expectEqual(@as(usize, 1), state.delivered_sources.items.len);
+    try std.testing.expectEqualStrings(SeedHost.broken, state.delivered_sources.items[0]);
+}
+
+test "a saved deletion note ends what an older note delivered, also when the file cannot be stamped or came back the same" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const restored = "/workspace/sub/AGENTS.md";
+    const restored_stamp = SeedHost.files.sourceStamp(arena, restored);
+    var delivered = [_]types.ContextNoteSource{
+        .{ .path = SeedHost.broken, .stamp = 9 },
+        .{ .path = restored, .stamp = restored_stamp },
+    };
+    var deleted = [_]types.ContextNoteSource{
+        .{ .path = SeedHost.broken, .stamp = 0 },
+        .{ .path = restored, .stamp = 0 },
+    };
+    var notes = [_]types.PersistedContextNote{
+        .{ .text = @constCast("rules"), .after_tool_step_count = 0, .sources = &delivered },
+        .{ .text = @constCast("deleted"), .after_tool_step_count = 1, .sources = &deleted },
+    };
+    var state: context_contract.DeliveryState = .{};
+    var replaced: std.ArrayList([]const u8) = .empty;
+    var remindable: std.ArrayList([]const u8) = .empty;
+    var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
+    try seedNoteSources(arena, &state, &replaced, &remindable, &note_stamps, SeedHost.files, .{ .workspace_root = "/workspace" }, &notes);
+
+    // The model last read that both files are gone, so neither counts as
+    // delivered and no reminder says their rules still apply.
+    try std.testing.expectEqual(@as(usize, 0), state.delivered_sources.items.len);
+    try std.testing.expectEqual(@as(usize, 0), remindable.items.len);
+    try std.testing.expectEqual(@as(usize, 2), replaced.items.len);
+}
+
 fn noteStamp(note_stamps: []const types.ContextNoteSource, path: []const u8) u64 {
     for (note_stamps) |entry| {
         if (std.mem.eql(u8, entry.path, path)) return entry.stamp;
@@ -4925,8 +5106,9 @@ fn heldContains(held: []const context_contract.HeldRule, path: []const u8) bool 
 
 /// Counts each instruction file a saved note delivered as delivered when the
 /// file has not changed since, by its stamp from `instruction_files`, so the
-/// gate does not deliver it again (D93). A changed or missing file goes to
-/// `replaced` instead, and the next tool call that reaches it delivers its
+/// gate does not deliver it again (D93). A changed or missing file, or one
+/// whose newest note says it is gone, goes to `replaced` instead and stops
+/// counting as delivered, and the next tool call that reaches it delivers its
 /// current rules in a new note. A note a compaction dropped is not counted
 /// either. Files an earlier turn's note delivered also go to `remindable`;
 /// the recovered turn's own notes do not.
@@ -4937,6 +5119,7 @@ fn seedNoteDeliveredSources(
     remindable: *std.ArrayList([]const u8),
     note_stamps: *std.ArrayList(types.ContextNoteSource),
     instruction_files: context_contract.InstructionFiles,
+    guard: NoteSourceGuard,
     history: []const types.HistoryTurn,
     recovery: ?types.ExecutionMemory,
 ) Allocator.Error!void {
@@ -4946,10 +5129,32 @@ fn seedNoteDeliveredSources(
             .interrupted => |entry| entry.execution,
             .compacted_summary => continue,
         };
-        try seedNoteSources(arena, state, replaced, remindable, note_stamps, instruction_files, execution.context_notes);
+        try seedNoteSources(arena, state, replaced, remindable, note_stamps, instruction_files, guard, execution.context_notes);
     }
-    if (recovery) |execution| try seedNoteSources(arena, state, replaced, null, note_stamps, instruction_files, execution.context_notes);
+    if (recovery) |execution| try seedNoteSources(arena, state, replaced, null, note_stamps, instruction_files, guard, execution.context_notes);
 }
+
+/// What a turn may learn about a file that a saved note names (D93).
+const NoteSourceGuard = struct {
+    workspace_root: []const u8,
+    read_policy: ?context_contract.InstructionReadPolicy = null,
+    /// The files the instructions carry; a note on one is checked like the
+    /// instructions are, whatever the read policy says.
+    session_start: []const context_contract.RuleStamp = &.{},
+
+    /// Whether fx may stamp `path`, as a rule update would: not when a
+    /// symlink replaced a folder on its path, nor outside the workspace
+    /// where the read policy refuses it, which judges a gone file by its path.
+    fn mayStamp(self: NoteSourceGuard, arena: Allocator, files: context_contract.InstructionFiles, path: []const u8) Allocator.Error!bool {
+        if (files == .filesystem and !try context_contract.folderStillCanonical(arena, path)) return false;
+        if (pathing.pathInside(self.workspace_root, path)) return true;
+        for (self.session_start) |entry| {
+            if (std.mem.eql(u8, entry.path, path)) return true;
+        }
+        const policy = self.read_policy orelse return false;
+        return policy.allows(policy.context, path);
+    }
+};
 
 fn seedNoteSources(
     arena: Allocator,
@@ -4958,17 +5163,31 @@ fn seedNoteSources(
     remindable: ?*std.ArrayList([]const u8),
     note_stamps: *std.ArrayList(types.ContextNoteSource),
     instruction_files: context_contract.InstructionFiles,
+    guard: NoteSourceGuard,
     notes: []const types.PersistedContextNote,
 ) Allocator.Error!void {
     for (notes) |note| for (note.sources) |source| {
         try putNoteStamp(arena, note_stamps, source);
-        const current = instruction_files.sourceStamp(arena, source.path);
+        if (!try guard.mayStamp(arena, instruction_files, source.path)) {
+            debug_trace.logf("context", "context note source not checked: fx may not read it path={s}", .{source.path});
+            continue;
+        }
+        // A file fx cannot stamp keeps what the note says of it.
+        const current = instruction_files.sourceStampChecked(arena, source.path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Unreadable => source.stamp,
+        };
+        // Notes come oldest first, so the newest note on a file decides: one
+        // that said the file is gone, or that a change made stale, ends what
+        // an older note delivered.
         if (source.stamp == 0 or source.stamp != current) {
             debug_trace.logf("context", "context note source not counted as delivered reason={s} path={s}", .{
-                if (current == 0) "missing" else "changed",
+                if (source.stamp == 0) "deleted" else if (current == 0) "missing" else "changed",
                 source.path,
             });
             if (!containsString(replaced.items, source.path)) try replaced.append(arena, try arena.dupe(u8, source.path));
+            removeString(&state.delivered_sources, source.path);
+            if (remindable) |list| removeString(list, source.path);
             continue;
         }
         // A later note delivered this file again after it changed.
@@ -6145,7 +6364,9 @@ fn disarmCacheWarming(deps: *const AgentRuntimeDeps) void {
         });
         return;
     };
-    record(deps.ctx, usage) catch |err| {
+    // A ping is not yet tied to a request, so it counts in the session's
+    // totals only.
+    record(deps.ctx, .{ .usage = usage }) catch |err| {
         debug_trace.logf("cache_warming", "event=usage_not_saved err={s}", .{@errorName(err)});
     };
 }
@@ -8077,8 +8298,28 @@ fn providerFailureReplaySafe(
         streamReplaySafe(stream_ctx);
 }
 
-fn routeFailureDetail(completion: types.ModelCompletion) []const u8 {
-    return if (completion.provider_failure_detail) |detail| debug_trace.preview(detail, 240) else "";
+/// The provider's words for a route failure's trace line. Only the request's
+/// own key is masked before here, and the trace masks nothing, so any key the
+/// provider quotes, whole or cut short, is masked before the cut (R4.8). The
+/// result is in `arena`.
+fn routeFailureDetail(arena: Allocator, completion: types.ModelCompletion) []const u8 {
+    const detail = completion.provider_failure_detail orelse return "";
+    const masked = text_utils.maskSecretsCutShort(arena, detail) catch return "[not traced: out of memory]";
+    return debug_trace.preview(masked, 240);
+}
+
+test "a route failure's trace detail masks a key the provider quotes, whole or cut short" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const quoted = [_][]const u8{
+        "Key ghp_SplitSecret123456... was rejected.",
+        "Key ghp_" ++ text_utils.repeat("a", 36) ++ " was rejected.",
+    };
+    for (quoted) |detail| {
+        const traced = routeFailureDetail(arena_state.allocator(), .{ .provider_failure_detail = detail });
+        try std.testing.expect(std.mem.find(u8, traced, "ghp_") == null);
+        try std.testing.expect(std.mem.find(u8, traced, "[redacted]") != null);
+    }
 }
 
 fn isTerminalProviderExecutedCompletion(completion: types.ModelCompletion) bool {
@@ -8555,6 +8796,28 @@ fn pushUnsafeNoRetryStatus(
 /// A turn that can never recover hands the user's prompt back to the composer
 /// so nothing typed is lost. Only genuine user turns restore: resumed recovery
 /// jobs and subagent turns keep their own state.
+/// fx's words for why it could not send a request, cut to what the status
+/// line takes, with a mark where it was cut, so a long reason still shows.
+/// Borrows `buf`.
+fn notSentCause(buf: *[runtime_request_recovery.max_cause_text_bytes]u8, words: []const u8) []const u8 {
+    if (words.len <= buf.len) return words;
+    const marker = "...";
+    const prefix = text_utils.utf8PrefixByBytes(words, buf.len - marker.len);
+    @memcpy(buf[0..prefix.len], prefix);
+    @memcpy(buf[prefix.len..][0..marker.len], marker);
+    return buf[0 .. prefix.len + marker.len];
+}
+
+test "a reason too long for the status line is cut at a whole character, with a mark" {
+    var buf: [runtime_request_recovery.max_cause_text_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("invalid gateway url", notSentCause(&buf, "invalid gateway url"));
+    const long = text_utils.repeat("é", 100);
+    const cut = notSentCause(&buf, long);
+    try std.testing.expectEqual(buf.len - 1, cut.len);
+    try std.testing.expect(std.mem.endsWith(u8, cut, "é..."));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(cut));
+}
+
 fn restorePromptAfterTerminalFailure(
     deps: *const AgentRuntimeDeps,
     job: QueuedPrompt,
@@ -8723,8 +8986,11 @@ fn prepareExternalFailureDiagnostic(
         null;
     defer if (owned_source) |source| alloc.free(source);
     const source = owned_source orelse if (trimmed.len > 0) trimmed else fallback;
-    const masked = try text_utils.maskSecrets(alloc, source);
-    defer if (masked.ptr != source.ptr) alloc.free(masked);
+    // A provider can quote a key it cut short, which `maskSecrets` finds
+    // only whole; the cut below could also drop its `...` (R4.8).
+    var mask_arena = std.heap.ArenaAllocator.init(alloc);
+    defer mask_arena.deinit();
+    const masked = try text_utils.maskSecretsCutShort(mask_arena.allocator(), source);
 
     var encoded = try text_utils.encodeTerminalSafe(
         alloc,
@@ -8747,6 +9013,17 @@ fn hasDiagnosticIdentifier(text: []const u8) bool {
     return text.len > 0;
 }
 
+test "a provider failure detail masks a key the provider cut short before its cut" {
+    // The key starts a few bytes before the diagnostic's limit, so a cut
+    // after it would keep its start and lose the `...` that marks it.
+    const raw = text_utils.repeat("x", 232) ++ " ghp_SplitSecret123456... tail";
+    const diagnostic = try prepareExternalFailureDiagnostic(std.testing.allocator, raw, "provider failed");
+    try std.testing.expect(std.mem.find(u8, diagnostic.view(), "ghp") == null);
+    const short = try prepareExternalFailureDiagnostic(std.testing.allocator, "Key ghp_SplitSecret123456... was rejected.", "provider failed");
+    try std.testing.expect(std.mem.find(u8, short.view(), "ghp_Sp") == null);
+    try std.testing.expect(std.mem.find(u8, short.view(), "[redacted]") != null);
+}
+
 fn providerCompletionDiagnostic(
     alloc: Allocator,
     completion: types.ModelCompletion,
@@ -8760,6 +9037,7 @@ fn providerCompletionDiagnostic(
 }
 
 fn traceRouteFailure(
+    arena: Allocator,
     step_ctx: TraceContext,
     selected_model: []const u8,
     route_model: []const u8,
@@ -8790,7 +9068,7 @@ fn traceRouteFailure(
             if (stream_ctx.saw_visible_text or completionContentBytes(completion) > 0) "true" else "false",
             if (stream_ctx.saw_tool_start) "true" else "false",
             if (retry) "true" else "false",
-            routeFailureDetail(completion),
+            routeFailureDetail(arena, completion),
         },
     );
 }
@@ -8847,6 +9125,7 @@ pub fn processAgentPrompt(
         effective_lifecycle,
     );
     defer finalization.deinit();
+    finalization.noteOpeningPrompt(effective_job);
 
     var observed_error: ?anyerror = null;
     if (deps.observer) |observer| observer.beginTurn(job.prompt, job.resumed.checkpoint != null);
@@ -9303,7 +9582,7 @@ fn toolboxMenu(
     // Sorted here, so the menu never depends on the order a host lists them.
     const servers = try arena.dupe([]const u8, config.toolbox_mcp_servers);
     sort_utils.sort([]const u8, servers, {}, sort_utils.lessThanBytes);
-    for (servers) |name| try entries.append(arena, .{ .kind = .mcp_server, .name = name });
+    for (servers) |name| try entries.append(arena, if (kept) .{ .kind = .mcp_server, .name = name } else try toolbox.mcpServerEntry(arena, name, config.toolbox_mcp_tools));
     for (config.toolbox_behind) |name| {
         const tool = deps.tool_registry.lookup(name) orelse continue;
         try entries.append(arena, .{ .kind = .tool, .name = name, .description = if (kept) "" else tool.description });
@@ -9669,7 +9948,7 @@ fn processQueuedPromptInner(
                 .{ .cancel_flag = config.cancel_flag },
             ) catch |err| {
                 if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) {
-                    if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) continue :verify;
+                    if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, finalization, turn_id, 0)) continue :verify;
                     try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
                     return;
                 }
@@ -9684,7 +9963,7 @@ fn processQueuedPromptInner(
     // A question the stop left open is asked again before anything goes to
     // the model (D118); the crash-loop guard above came first.
     if (try askStoppedQuestionsAgain(deps, finalization, arena, config, job, turn_id, &within_turn_suffix) == .cancelled) {
-        if (!try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) {
+        if (!try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, finalization, turn_id, 0)) {
             try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
             return;
         }
@@ -9704,7 +9983,7 @@ fn processQueuedPromptInner(
         const read = read: while (true) {
             break :read read_fn(deps.ctx, job.model) catch |err| {
                 if (err != error.Cancelled) return err;
-                if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) continue :read;
+                if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, finalization, turn_id, 0)) continue :read;
                 try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
                 return;
             };
@@ -9748,15 +10027,17 @@ fn processQueuedPromptInner(
         resolve_capabilities: while (true) {
             request_capabilities = deps.resolve_model_capabilities(deps.ctx, arena, job.model) catch |err| {
                 if (err != error.Cancelled) return err;
-                if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) continue :resolve_capabilities;
+                if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, finalization, turn_id, 0)) continue :resolve_capabilities;
                 try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
                 return;
             };
             break :resolve_capabilities;
         }
     }
-    if (config.cancel_flag.load(.seq_cst)) {
-        if (!try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) {
+    // A resumed turn's image snapshot reads above are host waits that a
+    // one-thread host does not pulse.
+    if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
+        if (!try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, finalization, turn_id, 0)) {
             try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
             return;
         }
@@ -9768,7 +10049,7 @@ fn processQueuedPromptInner(
         explicit_section = load_explicit: while (true) {
             const prepared = skill_invocation.buildExplicitPromptSection(arena, config.skill_catalog, job.prompt, config.skill_bindings, config.context_limits, config.cancel_flag) catch |err| {
                 if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
-                if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) continue :load_explicit;
+                if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, finalization, turn_id, 0)) continue :load_explicit;
                 try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
                 return;
             };
@@ -11608,22 +11889,6 @@ fn processQueuedPromptLoop(
     var remind_sources: std.ArrayList([]const u8) = .empty;
     // The newest saved note's stamp for each file a note delivered.
     var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
-    // Without a registry the gate never runs, so nothing is seeded.
-    if (deps.context_enabled) if (deps.context_registry) |registry| try seedNoteDeliveredSources(
-        arena,
-        &context_delivery_state,
-        &replaced_note_sources,
-        &remind_sources,
-        &note_stamps,
-        registry.instruction_files,
-        job.history,
-        if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null,
-    );
-    // Notes the gate queued during a step; they join the turn at the next
-    // step boundary.
-    var pending_context_notes: std.ArrayList(ChatMessage) = .empty;
-    // The user's InstructionsLoaded hooks decide each folder file that a context selection would load.
-    var instruction_filter_state: runtime_user_hooks.InstructionFilterState = .{ .lifecycle = lifecycle };
     // The permission policy decides each rule file outside the workspace that a selection would load.
     var instruction_read_check: InstructionReadCheck = .{
         .deps = deps,
@@ -11632,6 +11897,27 @@ fn processQueuedPromptLoop(
         .captured_permission_mode = job.permission_mode,
         .local_grants = &local_grants,
     };
+    // Without a registry the gate never runs, so nothing is seeded.
+    if (deps.context_enabled) if (deps.context_registry) |registry| try seedNoteDeliveredSources(
+        arena,
+        &context_delivery_state,
+        &replaced_note_sources,
+        &remind_sources,
+        &note_stamps,
+        registry.instruction_files,
+        .{
+            .workspace_root = config.workspace_root,
+            .read_policy = instruction_read_check.policy(),
+            .session_start = job.context_snapshot.rule_stamps,
+        },
+        job.history,
+        if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null,
+    );
+    // Notes the gate queued during a step; they join the turn at the next
+    // step boundary.
+    var pending_context_notes: std.ArrayList(ChatMessage) = .empty;
+    // The user's InstructionsLoaded hooks decide each folder file that a context selection would load.
+    var instruction_filter_state: runtime_user_hooks.InstructionFilterState = .{ .lifecycle = lifecycle };
     // The rules of the folders the turn's attachments come from join the
     // turn's own message at its first boundary.
     if (deps.context_enabled) if (deps.context_registry) |registry| try queueAttachedFolderRules(
@@ -11858,7 +12144,9 @@ fn processQueuedPromptLoop(
             .finish_trace = &finish_trace,
             .origin = config.origin,
         };
-        if (config.cancel_flag.load(.seq_cst)) switch (try step_cancel.beforeRequest(earlier_run, semantic_presentation)) {
+        // What ran since the last check, such as the turn's prompt image
+        // save, can be a host wait that a one-thread host does not pulse.
+        if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) switch (try step_cancel.beforeRequest(earlier_run, semantic_presentation)) {
             .steered => {},
             .interrupted => return,
         };
@@ -11880,7 +12168,7 @@ fn processQueuedPromptLoop(
             debug_trace.logf("context", "runtime context update queued step={d} bytes={d}", .{ current_step_index, note.len });
         }
         const earlier_run_waited = earlier_run.waits();
-        const steering_action = try earlier_run.observeSteering(deps, semantic_presentation, arena, overlay_arena, &within_turn_suffix, turn_id, step_ctx.step_id);
+        const steering_action = try earlier_run.observeSteering(deps, semantic_presentation, arena, overlay_arena, &within_turn_suffix, finalization, turn_id, step_ctx.step_id);
         if (steering_action == .handoff) {
             // A resumed turn's first step keeps the text its earlier run
             // wrote, as a cancel before it does.
@@ -11906,7 +12194,7 @@ fn processQueuedPromptLoop(
             // before the earlier run is restored or its reply delivered.
             if (earlier_run.steered) {
                 step_cancel.resend.drop();
-            } else if (config.cancel_flag.load(.seq_cst)) switch (try step_cancel.beforeRequest(earlier_run, semantic_presentation)) {
+            } else if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) switch (try step_cancel.beforeRequest(earlier_run, semantic_presentation)) {
                 .steered => {},
                 .interrupted => return,
             };
@@ -11952,6 +12240,13 @@ fn processQueuedPromptLoop(
             },
         };
         step_scope.stream_ctx = &stream_ctx;
+        // A step begins only once every tool of the step before it ended, so the turn works on this step from
+        // here, and its model has done nothing yet. Publishing that ends the tools phase the step before left
+        // set, so a steer during this step's compaction and its PreCompact hooks, or anything else that reads
+        // the phase, sees no tools to wait for, while a step's own tools still keep it waiting between its calls
+        // (`tests/e2e/tui-hooks.test.ts` "steering during a PreCompact hook after a step that ran tools stops the
+        // hook and joins the turn").
+        runtime_assistant_stream.publishTurnPhase(&stream_ctx, .working);
 
         if (earlier_run.toRestore()) |checkpoint| {
             earlier_run.restored = true;
@@ -12055,6 +12350,8 @@ fn processQueuedPromptLoop(
         request_recovery.continue_flag = config.recovery_continue_flag;
         request_recovery.sign_in_closed_flag = config.recovery_sign_in_closed_flag;
         request_recovery.end_flag = config.recovery_end_flag;
+        request_recovery.model_pick_flag = config.recovery_model_pick_flag;
+        request_recovery.exit_flag = config.exit_flag;
         request_recovery.retry_budget_ms = config.recovery_retry_budget_ms;
         request_recovery.failure_noted = call_rows.hook();
         if (config.recovery_retry_budget_exhausted) |out| out.* = false;
@@ -12853,6 +13150,14 @@ fn processQueuedPromptLoop(
                 // No write goes before this send, so its record goes now.
                 request_recovery.flushRecord();
             }
+            // Every line the turn wrote, its prompt first, reaches the disk
+            // before the request leaves fx: a hard stop after the model has
+            // the prompt never loses it (`RULES.md` R3.4).
+            if (deps.sync_session_log) |sync| {
+                const sync_started_ns = io_mod.nanoTimestamp();
+                try sync(deps.ctx);
+                debug_trace.eventf("session", "synced_before_send", step_ctx, "sync_us={d}", .{@divTrunc(io_mod.nanoTimestamp() - sync_started_ns, std.time.ns_per_us)});
+            }
             // The write just made keeps the try of a resend of fx's own, so
             // the failed call before it shows now and a death from here on
             // leaves the same row after a resume.
@@ -13053,10 +13358,32 @@ fn processQueuedPromptLoop(
                 // start another tool, so a tool start ends the turn instead.
                 const reconciliation_tool_violation =
                     recovery_strategy == .reconcile_tool and stream_ctx.saw_tool_start;
+                // fx itself failed before the request left: nothing reached
+                // the provider and no tool started, so sending it again
+                // repeats no work. A host that can ask keeps the turn and
+                // waits for the person, saying why, also across a relaunch
+                // (`tests/tla/recovery/Recovery.tla` NotSentAsks).
+                const not_sent = network_failure == null and
+                    !cancel_requested and
+                    gateway_delivery.load() == .definitely_unsent and
+                    !stream_ctx.saw_tool_start and
+                    stream_ctx.raw_text.items.len == 0 and
+                    request_recovery.canAskUser();
+                var not_sent_words: [runtime_request_recovery.max_cause_text_bytes]u8 = undefined;
+                // A custom connection's own words name what to fix, as the
+                // turn's error notice did before.
+                const connection_words = if (not_sent) try config_runtime.configuredProviderMessage(arena, err) else null;
+                const failure_cause_text = if (not_sent)
+                    notSentCause(&cause_text_buf, connection_words orelse failure_diagnostic.humanText(&not_sent_words))
+                else
+                    cause_text;
                 // Network failures wait and resend through the recovery
-                // module. Any other thrown error keeps its terminal path.
+                // module, and so does a send fx could not make. Any other
+                // thrown error keeps its terminal path.
                 const failure_kind: ?runtime_request_recovery.Failure.Kind = if (network_failure) |evidence|
                     if (evidence.cause == .unreadable_reply) .unreadable else runtime_request_recovery.failureKind(failure_cause)
+                else if (not_sent)
+                    .not_sent
                 else
                     null;
                 const retryable = !cancel_requested and
@@ -13107,7 +13434,7 @@ fn processQueuedPromptLoop(
                 var delay_completed = true;
                 var steered_during_wait = false;
                 if (will_auto_retry) {
-                    _ = try request_recovery.failed(.{ .kind = failure_kind.?, .cause_text = cause_text });
+                    _ = try request_recovery.failed(.{ .kind = failure_kind.?, .cause_text = failure_cause_text });
                     if (!request_recovery.budgetExhausted()) {
                         var partial_assistant = stream_ctx.interruption_source_or("");
                         const wait = try step_cancel.waitForResend(&request_recovery, &stream_ctx, &partial_assistant, .{
@@ -13268,7 +13595,11 @@ fn processQueuedPromptLoop(
                     }
                 }
                 agent.observeUsage(completion.usage);
-                if (deps.record_usage) |record| record(deps.ctx, completion.usage) catch |err| {
+                if (deps.record_usage) |record| record(deps.ctx, .{ .usage = completion.usage, .source = .{
+                    .provider = job.provider.label(),
+                    .billing = types.billingOf(job.credential_source),
+                    .request_id = completion.generation_id,
+                } }) catch |err| {
                     debug_trace.logf("agent", "event=usage_not_saved err={s}", .{@errorName(err)});
                 };
                 armCacheWarming(deps, .{
@@ -13934,6 +14265,7 @@ fn processQueuedPromptLoop(
                     !(content_filtered and retries))
                 {
                     traceRouteFailure(
+                        arena,
                         step_ctx,
                         job.model,
                         gateway_model,
@@ -14047,6 +14379,7 @@ fn processQueuedPromptLoop(
                     // every other failure here waits.
                     const resend_now = try request_recovery.failed(.{ .kind = failure_kind.? }) != null;
                     if (content_filtered) traceRouteFailure(
+                        arena,
                         step_ctx,
                         job.model,
                         gateway_model,
@@ -14784,7 +15117,7 @@ fn processQueuedPromptLoop(
                 completion.tool_calls.len,
             });
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, turn_id, assistant_text, provider_replay, .finalizing))
+                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, assistant_text, provider_replay, .finalizing))
             {
                 try endReply(deps);
                 continue :agent_steps_loop;
@@ -14831,6 +15164,10 @@ fn processQueuedPromptLoop(
         }
 
         if (completion.tool_calls.len == 0) {
+            // No tool runs here, also when the provider ran one, so a steer
+            // during the Stop hooks below asks the turn to stop at once, as
+            // after any reply.
+            runtime_assistant_stream.endToolsPhase(&stream_ctx);
             // This reply finishes an answer that cut replies began, so the
             // turn's text is every part of it.
             const answer = try continued_answer.finish(arena, partial_assistant, &within_turn_suffix);
@@ -14890,7 +15227,7 @@ fn processQueuedPromptLoop(
                 awaitHandoffMail(deps, turn_id, step_ctx);
             }
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, turn_id, history_text, history_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
+                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, history_text, history_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
             {
                 try endReply(deps);
                 continue;
@@ -15009,6 +15346,7 @@ fn processQueuedPromptLoop(
                         deps,
                         arena,
                         &within_turn_suffix,
+                        finalization,
                         turn_id,
                         "",
                     )) {
@@ -15040,7 +15378,7 @@ fn processQueuedPromptLoop(
             switch (stop_outcome) {
                 .allow => {
                     if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                        try continue_steering_after_stop(deps, arena, &within_turn_suffix, turn_id, stop_state))
+                        try continue_steering_after_stop(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state))
                         continue :agent_steps_loop;
                     // A continue request from the user's Stop hooks. It is asked here only when fx's own Stop ran first.
                     const message = user_stop_message orelse if (agent_steps.allowsStep(config.agent_step_limit, step + 1))
@@ -15584,19 +15922,9 @@ fn processQueuedPromptLoop(
                     last_tool_call_name = parallel_call.name;
                     last_tool_call_id = parallel_call.id;
                     debug_trace.eventf("tool", "tool_call", step_ctx, "call_id={s} name={s}", .{ parallel_call.id, parallel_call.name });
-                    switch (parallel_prepared_call) {
-                        .blocked => |blocked| {
-                            precomputed_results[group_index] = .{
-                                .status = .failure,
-                                .model_output = blocked.model_output.?,
-                            };
-                            continue;
-                        },
-                        .provider_executed => unreachable,
-                        .ready => {},
-                    }
                     // A call before the group can end with a cancel that only
-                    // the one-thread host's pulse has read.
+                    // the one-thread host's pulse has read, so the check runs
+                    // before a blocked call is settled, as for a single call.
                     if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                         runtime_telemetry.traceCancelObserved(step_ctx, true);
                         try finishPendingParallelCancelled(
@@ -15617,6 +15945,17 @@ fn processQueuedPromptLoop(
                         try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, parallel_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
                         finish_trace.finish("interrupted");
                         return;
+                    }
+                    switch (parallel_prepared_call) {
+                        .blocked => |blocked| {
+                            precomputed_results[group_index] = .{
+                                .status = .failure,
+                                .model_output = blocked.model_output.?,
+                            };
+                            continue;
+                        },
+                        .provider_executed => unreachable,
+                        .ready => {},
                     }
                     if (preparation_batch.preparations[tool_call_index + group_index]) |preparation| {
                         switch (preparation) {
@@ -16025,6 +16364,27 @@ fn processQueuedPromptLoop(
             last_tool_call_name = tool_call.name;
             last_tool_call_id = tool_call.id;
             debug_trace.eventf("tool", "tool_call", step_ctx, "call_id={s} name={s}", .{ tool_call.id, tool_call.name });
+            // The step's previous tool call can return normally while a cancel
+            // waits in a one-thread host, which only the pulse reads, so it
+            // runs before this call starts or, when blocked, is settled.
+            if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
+                runtime_telemetry.traceCancelObserved(step_ctx, true);
+                try finishPendingCancelledCalls(
+                    deps,
+                    &stream_ctx.provisional_statuses,
+                    stream_ctx.alloc,
+                    arena,
+                    config,
+                    job.agent_settings.max_tool_result_bytes,
+                    turn_id,
+                    effective_tool_calls[tool_call_index..],
+                    advertised_dynamic_tool_names,
+                );
+                try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
+                try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+                finish_trace.finish("interrupted");
+                return;
+            }
             switch (prepared_tool_call) {
                 .blocked => |blocked| {
                     if (blocked.kind == .malformed_arguments) {
@@ -16120,26 +16480,6 @@ fn processQueuedPromptLoop(
             }
             if (tool_call.argument_integrity != .valid) {
                 unreachable;
-            }
-            // The step's previous tool call can return normally while a cancel
-            // waits in a one-thread host, which only the pulse reads.
-            if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
-                runtime_telemetry.traceCancelObserved(step_ctx, true);
-                try finishPendingCancelledCalls(
-                    deps,
-                    &stream_ctx.provisional_statuses,
-                    stream_ctx.alloc,
-                    arena,
-                    config,
-                    job.agent_settings.max_tool_result_bytes,
-                    turn_id,
-                    effective_tool_calls[tool_call_index..],
-                    advertised_dynamic_tool_names,
-                );
-                try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
-                try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
-                finish_trace.finish("interrupted");
-                return;
             }
             if (tool_call.provenance == .provider_executed) {
                 try appendProviderExecutedToolResult(
@@ -17761,6 +18101,55 @@ fn processQueuedPromptLoop(
                 );
             }
         }
+        if (successful_vision_route == .text_only and settled_vision_ids.items.len > 0) {
+            const transition = try runtime_vision_contracts.transition_pending_images(
+                arena,
+                .text_only,
+                pending_image_ids,
+                .{ .valid = settled_vision_ids.items },
+            );
+            pending_image_ids = transition.pending_ids;
+        }
+        // The streamed text, as on the other paths: it holds the paragraph
+        // break after a tool with no row that the provider's content lacks,
+        // and it matches the reply that keeps the provider's replay. The
+        // arena holds it, since the step's stream frees its text when the
+        // step ends and the turn can go on with it.
+        const terminal_reply: ?[]const u8 = if (!terminal_provider_completion)
+            null
+        else
+            try arena.dupe(u8, if (std.mem.trim(u8, partial_assistant, " \t\r\n").len > 0) partial_assistant else completion.content.?);
+        // The step's last call can also return normally while a cancel waits
+        // in a one-thread host's pulse, and the step's end must not take the
+        // turn on to a hook, a retry, or a failure past it (RULES.md R2.4).
+        // Steering that set the flag joins after the step's notes and reply,
+        // as at the next step's start, when the turn can go on: another step
+        // is allowed and no hook stopped the turn. Otherwise it stays queued
+        // for the next turn (RULES.md R3.8).
+        if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
+            runtime_telemetry.traceCancelObserved(step_ctx, true);
+            try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
+            if (step_batch.stop_reason == null and
+                agent_steps.allowsStep(config.agent_step_limit, step + 1) and
+                try append_pending_steering_after_assistant(
+                    deps,
+                    arena,
+                    &within_turn_suffix,
+                    finalization,
+                    turn_id,
+                    terminal_reply orelse "",
+                    if (terminal_reply != null) final_provider_replay else null,
+                    .cancelled,
+                ))
+            {
+                step_cancel.resend.drop();
+                if (terminal_reply != null) try endReply(deps);
+                continue :agent_steps_loop;
+            }
+            try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, null, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+            finish_trace.finish("interrupted");
+            return;
+        }
 
         if (user_hooks.active()) {
             // The user's PostToolBatch hooks see every call of this step, named as the per-call hooks name them.
@@ -17775,15 +18164,6 @@ fn processQueuedPromptLoop(
             &step_batch,
             &within_turn_suffix,
         );
-        if (successful_vision_route == .text_only and settled_vision_ids.items.len > 0) {
-            const transition = try runtime_vision_contracts.transition_pending_images(
-                arena,
-                .text_only,
-                pending_image_ids,
-                .{ .valid = settled_vision_ids.items },
-            );
-            pending_image_ids = transition.pending_ids;
-        }
         if (step_batch.stop_reason) |hook_reason| {
             const hook_notice = try runtime_user_hooks.stopNoticeText(arena, hook_reason);
             deps.pushHookNotice(.warning, hook_notice) catch |err| debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
@@ -17814,7 +18194,7 @@ fn processQueuedPromptLoop(
         }
         if (malformed_arguments_retry.finishBatch()) {
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
-                const terminal_action = try observe_steering_boundary(deps, arena, arena, &within_turn_suffix, turn_id, .finalizing);
+                const terminal_action = try observe_steering_boundary(deps, arena, arena, &within_turn_suffix, finalization, turn_id, .finalizing);
                 switch (terminal_action) {
                     // The turn is already ending; an ineligible prompt runs as
                     // the next turn after the normal terminal finish.
@@ -17846,7 +18226,7 @@ fn processQueuedPromptLoop(
         }
         if (terminal_validation_retry.finishBatch()) {
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
-                const terminal_action = try observe_steering_boundary(deps, arena, arena, &within_turn_suffix, turn_id, .finalizing);
+                const terminal_action = try observe_steering_boundary(deps, arena, arena, &within_turn_suffix, finalization, turn_id, .finalizing);
                 switch (terminal_action) {
                     .handoff, .none => {},
                     .continued => continue :agent_steps_loop,
@@ -17871,7 +18251,7 @@ fn processQueuedPromptLoop(
         }
         if (shell_execution_failure_retry.finishBatch(step_batch.step_changed_files)) {
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
-                const terminal_action = try observe_steering_boundary(deps, arena, arena, &within_turn_suffix, turn_id, .finalizing);
+                const terminal_action = try observe_steering_boundary(deps, arena, arena, &within_turn_suffix, finalization, turn_id, .finalizing);
                 switch (terminal_action) {
                     .handoff, .none => {},
                     .continued => continue :agent_steps_loop,
@@ -17899,11 +18279,11 @@ fn processQueuedPromptLoop(
             );
             return;
         }
-        if (terminal_provider_completion) {
-            // The streamed text, as on the other paths: it holds the paragraph
-            // break after a tool with no row that the provider's content lacks,
-            // and it matches the reply that keeps the provider's replay.
-            const raw_final = if (std.mem.trim(u8, partial_assistant, " \t\r\n").len > 0) partial_assistant else completion.content.?;
+        if (terminal_reply) |raw_final| {
+            // The provider ran every tool call, so none runs here: a steer
+            // during the Stop hooks below asks the turn to stop at once, as
+            // after any reply.
+            runtime_assistant_stream.endToolsPhase(&stream_ctx);
             const final_text = try runtime_assistant_stream.normalizeAssistantTextForDisplay(arena, raw_final);
             const rendered = if (final_text.len > 0) final_text else "Done.";
 
@@ -17919,7 +18299,7 @@ fn processQueuedPromptLoop(
             }
 
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, turn_id, raw_final, final_provider_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
+                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, raw_final, final_provider_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
             {
                 try endReply(deps);
                 continue;
@@ -17995,6 +18375,7 @@ fn processQueuedPromptLoop(
                         deps,
                         arena,
                         &within_turn_suffix,
+                        finalization,
                         turn_id,
                         "",
                     )) {
@@ -18026,7 +18407,7 @@ fn processQueuedPromptLoop(
             switch (stop_outcome) {
                 .allow => {
                     if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                        try continue_steering_after_stop(deps, arena, &within_turn_suffix, turn_id, stop_state))
+                        try continue_steering_after_stop(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state))
                         continue :agent_steps_loop;
                     // A continue request from the user's Stop hooks. It is asked here only when fx's own Stop ran first.
                     const message = user_stop_message orelse if (agent_steps.allowsStep(config.agent_step_limit, step + 1))

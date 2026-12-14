@@ -12,6 +12,8 @@ const self_exe = @import("../shared/self_exe.zig");
 const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const settings_keys = @import("../config/settings_keys.zig");
+const env_secrets = @import("../config/env_secrets.zig");
+const fast_talker = @import("../config/fast_talker.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const error_words = @import("../shared/error_words.zig");
@@ -55,6 +57,8 @@ pub const CheckName = enum {
     config,
     env,
     hooks,
+    env_secrets,
+    fast_talker,
     startup,
     profiles,
     auth,
@@ -73,7 +77,7 @@ pub const CheckName = enum {
     pub fn area(name: CheckName) Area {
         return switch (name) {
             .workspace, .install => .install,
-            .config, .env, .hooks, .startup, .profiles => .config,
+            .config, .env, .hooks, .env_secrets, .fast_talker, .startup, .profiles => .config,
             .auth, .provider, .model => .auth,
             .mcp_config, .mcp => .mcp,
             .state, .session, .sessions => .sessions,
@@ -242,6 +246,7 @@ pub fn collect(
     }
     if (areas.contains(.auth)) try appendAuthCheck(&checks, alloc, snapshot.auth, snapshot.provider, if (detailed.settings.providers) |*providers| providers else null);
     if (areas.contains(.config)) try appendHooksCheck(&checks, alloc, detailed.settings.experimental_hooks orelse false, snapshot.workspace_root, options.summarize_hooks);
+    if (areas.contains(.config) and experiments.on(.remove_env_secrets)) try appendEnvSecretsCheck(&checks, alloc, detailed.settings.env_allow orelse &.{});
     const selection = config_runtime.selectProviderModel(
         default_model,
         &detailed.settings,
@@ -252,6 +257,9 @@ pub fn collect(
         .permission_mode = detailed.settings.permission_mode,
         .max_agent_steps = detailed.settings.max_agent_steps,
     }, default_agent_step_limit);
+    if (areas.contains(.config) and experiments.on(.live_steering) and snapshot.model.len > 0) {
+        try appendFastTalkerCheck(&checks, alloc, &detailed.settings.fast_talker, snapshot.provider, snapshot.model);
+    }
     try appendWorkspaceChecks(&snapshot, &checks, alloc, paths.home_fx_dir, options);
 
     snapshot.checks = try checks.toOwnedSlice(alloc);
@@ -1118,6 +1126,118 @@ fn appendCheckOwned(checks: *std.ArrayList(Check), alloc: Allocator, name: Check
         .detail = detail,
         .owned_detail = detail,
     });
+}
+
+/// What `remove_env_secrets` takes from the agent's commands, by name only.
+fn appendEnvSecretsCheck(checks: *std.ArrayList(Check), alloc: Allocator, allowed: []const []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var environment = try io_mod.cloneEnvironMap(arena);
+    const report = try env_secrets.report(arena, true, allowed, &environment);
+    try appendCheckOwned(checks, alloc, .env_secrets, .ok, try envSecretsDetail(alloc, report));
+}
+
+/// The check's text: the names the agent's commands lose and the names
+/// `env_allow` keeps. Never a value. The caller owns it.
+fn envSecretsDetail(alloc: Allocator, report: env_secrets.Report) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.print("the agent's commands lose {d} variable{s} whose names look secret", .{ report.removed.len, if (report.removed.len == 1) "" else "s" });
+    try writeNames(w, "removed", report.removed);
+    try writeNames(w, "kept by env_allow", report.kept_by_you);
+    return out.toOwnedSlice();
+}
+
+fn writeNames(w: *std.Io.Writer, label: []const u8, names: []const []const u8) !void {
+    if (names.len == 0) return;
+    try w.print("; {s}: ", .{label});
+    for (names, 0..) |name, index| {
+        if (index > 0) try w.writeAll(", ");
+        try w.writeAll(name);
+    }
+}
+
+test "the env secrets check names what the agent's commands lose and keep, and no value" {
+    const alloc = std.testing.allocator;
+    const detail = try envSecretsDetail(alloc, .{ .on = true, .removed = &.{ "NPM_TOKEN", "OPENAI_API_KEY" }, .kept_by_you = &.{"GH_TOKEN"} });
+    defer alloc.free(detail);
+    try std.testing.expectEqualStrings("the agent's commands lose 2 variables whose names look secret; removed: NPM_TOKEN, OPENAI_API_KEY; kept by env_allow: GH_TOKEN", detail);
+    const none = try envSecretsDetail(alloc, .{ .on = true });
+    defer alloc.free(none);
+    try std.testing.expectEqualStrings("the agent's commands lose 0 variables whose names look secret", none);
+}
+
+/// The model and effort rule the Fast Talker of live steering uses on the
+/// provider fx starts with, and each bad `fast_talker` value. It reads no
+/// catalog, so it names the rule, not the level.
+fn appendFastTalkerCheck(
+    checks: *std.ArrayList(Check),
+    alloc: Allocator,
+    settings: *const fast_talker.Settings,
+    provider: model_provider.ProviderId,
+    main_model: []const u8,
+) !void {
+    const detail = try fastTalkerDetail(alloc, settings, provider, main_model);
+    const problems = settings.problems.items.len > 0 or settings.entryFor(provider).model == .invalid;
+    if (!problems) return appendCheckOwned(checks, alloc, .fast_talker, .ok, detail);
+    try appendCheckOwnedStaticFix(checks, alloc, .fast_talker, .warn, detail, profile_paths.displayText("fix fast_talker in ~/.fx/settings.json, then restart fx"));
+}
+
+/// The check's text. The caller owns it.
+fn fastTalkerDetail(
+    alloc: Allocator,
+    settings: *const fast_talker.Settings,
+    provider: model_provider.ProviderId,
+    main_model: []const u8,
+) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const w = &out.writer;
+    const name = text_utils.terminalSafe(provider.label());
+    const entry = settings.entryFor(provider);
+    switch (entry.model) {
+        .invalid => try w.print("live steering on {f} sends each steer to the main agent: fast_talker.{f} names no model id", .{ name, name }),
+        .main => try w.print("live steering on {f} answers with the main model, {f}, ", .{ name, text_utils.terminalSafe(main_model) }),
+        .id => |id| try w.print("live steering on {f} answers with {f}, from fast_talker.{f}.model, ", .{ name, text_utils.terminalSafe(id), name }),
+    }
+    if (entry.model != .invalid) switch (entry.effort) {
+        .lowest, .invalid => try w.writeAll("at the lowest effort it lists"),
+        .named => |named| if (named.isDefault())
+            try w.print("at the provider's default effort, from fast_talker.{f}.effort", .{name})
+        else
+            try w.print("at effort {s} when the model lists it, from fast_talker.{f}.effort", .{ named.label(), name }),
+    };
+    for (settings.problems.items) |problem| {
+        try w.print("; {f} is {s}", .{ text_utils.terminalSafe(problem.path), problem.what.phrase() });
+    }
+    if (settings.more_problems > 0) try w.print("; {d} more problems", .{settings.more_problems});
+    return out.toOwnedSlice();
+}
+
+test "the fast_talker check names the model and effort rule of the provider fx starts with" {
+    const alloc = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+        \\{"codex":{"model":"gpt-5.4-mini","effort":"low"},"google":{"effort":"auto"},"grok":{"model":""},"local":{"effort":"lo w"}}
+    , .{});
+    defer parsed.deinit();
+    var settings = try fast_talker.parse(alloc, parsed.value);
+    defer settings.deinit(alloc);
+    const Case = struct { provider: model_provider.ProviderId, want: []const u8 };
+    const problems = "; fast_talker.grok.model is not a model id; fast_talker.local.effort is not an effort name";
+    const cases = [_]Case{
+        .{ .provider = .gateway, .want = "live steering on gateway answers with the main model, main/model, at the lowest effort it lists" ++ problems },
+        .{ .provider = .codex, .want = "live steering on codex answers with gpt-5.4-mini, from fast_talker.codex.model, at effort low when the model lists it, from fast_talker.codex.effort" ++ problems },
+        .{ .provider = .google, .want = "live steering on google answers with the main model, main/model, at the provider's default effort, from fast_talker.google.effort" ++ problems },
+        .{ .provider = .grok, .want = "live steering on grok sends each steer to the main agent: fast_talker.grok names no model id" ++ problems },
+        .{ .provider = model_provider.parse("local").?, .want = "live steering on local answers with the main model, main/model, at the lowest effort it lists" ++ problems },
+    };
+    for (cases) |case| {
+        const detail = try fastTalkerDetail(alloc, &settings, case.provider, "main/model");
+        defer alloc.free(detail);
+        try std.testing.expectEqualStrings(case.want, detail);
+    }
 }
 
 const hook_list_hint = "Run fx hook list for details.";

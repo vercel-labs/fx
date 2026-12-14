@@ -19,17 +19,19 @@ A literal is any `{` whose first item is a field, `.name = ...`, so a
 switch, whose items are `.name => ...`, is not one. A field
 allocates when it holds a `try` call of a name that ends in `dupe...`,
 `alloc...`, `create`, `clone...`, or `realloc`, as `try alloc.dupe(` or
-`try types.dupeUserTurn(` does, unless it copies into an arena, which frees
-all of it at once: the call's object or its first argument says `arena`, or
-is a name that the same function binds with a type or value that says
-`arena` or names an earlier such binding, such as `const owned =
-state.arena.allocator();`, or `var kept_state: std.heap.ArenaAllocator` and
-then `const kept = kept_state.allocator();`. A literal counts when a
-field that allocates comes before a later field that holds any `try`. A
-literal whose `{` line, or the line above it, has a comment
-`// check_alloc_literals: <reason>` does not count, for an arena this check
-cannot see, such as one a caller passes in. The marker counts only in a
-comment, not in a string.
+`try types.dupeUserTurn(` does, with line breaks around its dots or not,
+unless the call itself says it copies into an arena, which frees all of it
+at once: its object, or its first argument up to the first `(` or `,` in
+it, holds `arena` in any case, as `try arena.dupe(`, `try dupeAll(arena, `,
+or `try dupeAll(self.arena.allocator(), ` does. `try dupeAll(get(arena), `
+counts, since `arena` comes after a `(`. A literal counts when a field that
+allocates comes before a later field that holds any `try`.
+
+The check does not guess which local names are arenas: every other arena,
+such as `const owned = state.arena.allocator();` or one a caller passes in,
+needs a comment `// check_alloc_literals: <reason>` on the literal's `{`
+line or the line above it, which a person can check. The marker counts only
+in a comment, not in a string.
 
 Test code does not count: a test, and each top-level declaration that is not
 `pub` or `export` and that only test code uses, as scripts/check_test_sleeps.py
@@ -56,7 +58,6 @@ import bisect
 import pathlib
 import re
 import sys
-from collections.abc import Callable
 
 from scripts import count_baseline, zig_facts, zig_text
 from scripts.check_test_sleeps import parts_in_test_code
@@ -68,12 +69,10 @@ BaselineError = count_baseline.BaselineError
 
 FIRST_FIELD = re.compile(r"\s*\.[A-Za-z_]\w*\s*=(?![=>])")
 FIELD = re.compile(r"\s*\.[A-Za-z_]\w*\s*=(?![=>])(.*)\Z", re.S)
-TRY_CALL = re.compile(r"\btry\s+([A-Za-z_@][\w.]*)\s*\(([^,()]*)")
+TRY_CALL = re.compile(r"\btry\s+([A-Za-z_@]\w*(?:\s*\.\s*[A-Za-z_@]\w*)*)\s*\(([^,()]*)")
+SPACE = re.compile(r"\s+")
 ALLOCATING_NAME = re.compile(r"(?:^|\.)(?:dupe\w*|alloc\w*|create|clone\w*|realloc)$")
 TRY = re.compile(r"\btry\b")
-FN = re.compile(r"\bfn\b[^(]*\(")
-BINDING = re.compile(r"\b(?:const|var)\s+([A-Za-z_]\w*)([^;]*);")
-NAME = re.compile(r"[A-Za-z_]\w*")
 MARK = re.compile(rb"//\s*check_alloc_literals:\s*\S")
 OPENERS, CLOSERS = "([{", ")]}"
 
@@ -111,42 +110,19 @@ def top_level_items(body: str) -> list[str]:
     return items
 
 
-def function_bodies(code: str, braces: dict[int, int]) -> list[tuple[int, int]]:
-    """The offsets of the `{` and `}` of each function body in `code`."""
-    bodies = []
-    parens = matching(code, "(", ")")
-    for match in FN.finditer(code):
-        closing_paren = parens.get(match.end() - 1)
-        if closing_paren is None:
-            continue
-        offset = closing_paren + 1
-        opening = code.find("{", offset)
-        if opening in braces and code.find(";", offset, opening) == -1:
-            bodies.append((opening, braces[opening]))
-    return sorted(bodies)
+def says_arena(text: str) -> bool:
+    return "arena" in text.lower()
 
 
-def arena_names(body: str) -> set[str]:
-    """The names that `body` binds with a type or value that says `arena` or
-    names an earlier such binding, as `var kept_state: ArenaAllocator` and
-    then `const kept = kept_state.allocator();`."""
-    names: set[str] = set()
-    for binding in BINDING.finditer(body):
-        text = binding.group(2)
-        if "arena" in text.lower() or any(name in names for name in NAME.findall(text)):
-            names.add(binding.group(1))
-    return names
-
-
-def allocates(value: str, arenas: Callable[[], set[str]]) -> bool:
-    """Whether `value` holds a `try` call that allocates outside an arena.
-    `arenas` gives the function's arena names, read only when needed."""
+def allocates(value: str) -> bool:
+    """Whether `value` holds a `try` call that allocates outside an arena:
+    a call whose object and first argument do not say `arena`."""
     for call in TRY_CALL.finditer(value):
-        name, first_argument = call.group(1), call.group(2).strip()
+        name, first_argument = SPACE.sub("", call.group(1)), call.group(2).strip()
         if not ALLOCATING_NAME.search(name):
             continue
         owners = [name.rsplit(".", 1)[0] if "." in name else "", first_argument]
-        if not any(owner and ("arena" in owner.lower() or owner in arenas()) for owner in owners):
+        if not any(says_arena(owner) for owner in owners):
             return True
     return False
 
@@ -173,34 +149,15 @@ def leaky_literals(code: str, source: str, strings: str) -> list[int]:
     strings view of `source`."""
     lines = []
     source_lines, code_lines, strings_lines = zig_text.lines(source), zig_text.lines(code), zig_text.lines(strings)
-    braces = matching_braces(code)
     newlines = [match.start() for match in re.finditer("\n", code)]
-    bodies = function_bodies(code, braces)
-    starts = [opening for opening, _ in bodies]
-    for opening, closing in sorted(braces.items()):
+    for opening, closing in sorted(matching_braces(code).items()):
         if not FIRST_FIELD.match(code, opening + 1):
             continue
-        body = code[opening + 1 : closing]
         line = bisect.bisect_left(newlines, opening) + 1
         if any(marked(source_lines[number - 1], code_lines[number - 1], strings_lines[number - 1]) for number in (line - 1, line) if number >= 1):
             continue
-        cache: list[set[str]] = []
-
-        def arenas(opening: int = opening, cache: list[set[str]] = cache) -> set[str]:
-            if not cache:
-                names: set[str] = set()
-                at = bisect.bisect_left(starts, opening) - 1
-                while at >= 0:
-                    start, end = bodies[at]
-                    if end > opening:
-                        names = arena_names(code[start:opening])
-                        break
-                    at -= 1
-                cache.append(names)
-            return cache[0]
-
         allocated = False
-        for item in top_level_items(body):
+        for item in top_level_items(code[opening + 1 : closing]):
             field = FIELD.match(item)
             if field is None:
                 continue
@@ -208,7 +165,7 @@ def leaky_literals(code: str, source: str, strings: str) -> list[int]:
             if allocated and TRY.search(value):
                 lines.append(line)
                 break
-            allocated = allocated or allocates(value, arenas)
+            allocated = allocated or allocates(value)
     return lines
 
 

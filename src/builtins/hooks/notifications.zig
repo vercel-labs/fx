@@ -156,14 +156,29 @@ fn Runtime(comptime App: type) type {
         }
 
         /// A run of turns, and the subagents they started, ends with one cue
-        /// once the work on screen is done.
+        /// once the whole run on screen is done, whichever of its agents the
+        /// person looks at.
         fn turnEndHeld(app: *App) bool {
             if (app.pacer.hasPending()) return true;
-            if (comptime !@hasDecl(App, "screenWorkGoing")) return false;
-            return app.screenWorkGoing();
+            if (comptime !@hasDecl(App, "runWorkGoing")) return false;
+            return app.runWorkGoing();
+        }
+
+        /// While any monitor still runs, fx goes on with the run when its
+        /// next event comes, so a turn that answered only monitors' events
+        /// ends without a cue. Once the last monitor has stopped, the turn of
+        /// its last event plays one.
+        fn monitorKeepsRunGoing(app: *App, notification: Notification) bool {
+            if (notification.kind != .turn_end or !notification.monitor_events_only) return false;
+            if (comptime !@hasDecl(App, "monitorsRunning")) return false;
+            return app.monitorsRunning();
         }
 
         pub fn queue(app: *App, notification: Notification) void {
+            if (monitorKeepsRunGoing(app, notification)) {
+                debug_trace.logf("notifications", "turn-end cue dropped reason=monitor_running", .{});
+                return;
+            }
             if (app.notifications.queue(notification, turnEndHeld(app))) {
                 app.shell.render_requests.request(.notification);
             }
@@ -249,7 +264,7 @@ fn Runtime(comptime App: type) type {
                 // Cancellation already plays the press cue; stay silent here.
                 .interrupted, .paused => return,
             };
-            enqueue(app, .{ .kind = .turn_end, .cue = cue });
+            enqueue(app, .{ .kind = .turn_end, .cue = cue, .monitor_events_only = input.monitor_events_only });
         }
 
         fn attentionRequiredHandler(

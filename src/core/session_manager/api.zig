@@ -62,9 +62,6 @@ pub const max_blob_bytes = session_mod.max_blob_bytes;
 pub const new_id_len = schema.new_id_len;
 pub const newId = schema.newId;
 pub const validId = schema.validId;
-/// The format version from which a `compacted` line may leave a turn in
-/// progress without its text (`Session.raiseVersion`).
-pub const open_turn_version = schema.open_turn_version;
 /// Largest `data` or `value` accepted in one event; the adapter moves
 /// bodies above its own, smaller threshold into blobs.
 const max_value_bytes: usize = log_mod.max_line_bytes - 64 * 1024;
@@ -494,6 +491,21 @@ pub const Manager = struct {
         return try gpa.dupe(u8, id);
     }
 
+    /// `lastOpened`, from only the newest entries of the index, for a check
+    /// that runs at every start: its cost does not grow with saved sessions
+    /// (R2.2). A session `host` last worked in long ago is not found, and no
+    /// log is read to check an entry (`Catalog.resolveRecent`). The caller
+    /// frees the id.
+    pub fn lastOpenedRecently(m: *Manager, gpa: std.mem.Allocator, workspace: []const u8, host: Host) OpenError!?[]u8 {
+        try checkText(workspace);
+        if (!try readyToRead(m)) return null;
+        return m.catalog().resolveRecent(gpa, workspace, host) catch |err| switch (err) {
+            error.Busy => error.Busy,
+            error.OutOfMemory => error.OutOfMemory,
+            else => |io_err| storage.ioFault(io_err),
+        };
+    }
+
     /// Whether another process has session `id` open for writing. When none
     /// has, this holds its lock for an instant (`session.zig` `isBusy`).
     pub fn isBusy(m: *Manager, id: []const u8) OpenError!bool {
@@ -595,18 +607,16 @@ pub const Session = struct {
         return s.inner.id();
     }
 
-    /// Writes this and every later line of the session with format version
-    /// `v` or newer, so an fx that knows only an older one opens it
-    /// read-only (`schema.version`). The raise outlives the handle.
-    pub fn raiseVersion(s: Session, v: u32) void {
-        s.inner.raiseVersion(v);
-    }
-
     /// Appends a batch and returns the seq of its last line. Returns after
     /// the fsync when the batch holds a durable-class event (D3).
     pub fn append(s: Session, events: []const Event) AppendError!u64 {
         if (s.import and s.inner.awaitsPublish()) return error.InvalidArgument;
         return s.appendChecked(events, null);
+    }
+
+    /// Returns once every line appended so far is synced (`Session.syncWritten`).
+    pub fn syncWritten(s: Session) AppendError!void {
+        return s.inner.syncWritten();
     }
 
     /// Import only, before `publishImport`: appends a batch stamped with its

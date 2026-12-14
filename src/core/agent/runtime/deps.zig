@@ -10,6 +10,7 @@ const model_capabilities = @import("../../config/model_capabilities.zig");
 const model_provider = @import("../../config/model_provider.zig");
 const model_catalog = @import("../../gateway/model_catalog.zig");
 const types = @import("../../shared/types.zig");
+const session_usage = @import("../../session_usage/session_usage.zig");
 const worker_runtime = @import("../worker_runtime.zig");
 const file_mutation = @import("../../tooling/file_mutation.zig");
 const tool_admission = @import("../../tooling/tool_admission.zig");
@@ -427,6 +428,11 @@ pub const AgentRuntimeDeps = struct {
     /// pieces on disk yet. Null on hosts that never resume a request, which
     /// keep no record.
     save_recovery_record: ?*const fn (ctx: *anyopaque, record: types.RecoveryRecordWrite) anyerror!bool = null,
+    /// Returns once every line the session wrote is on disk. The turn calls
+    /// it right before each request leaves fx, so the prompt the request
+    /// carries is never only in memory when the model has it (`RULES.md`
+    /// R3.4). Null on hosts that keep no session log.
+    sync_session_log: ?*const fn (ctx: *anyopaque) anyerror!void = null,
     /// This turn, in the host's record of the turns whose cancel their log
     /// keeps (D108). A close writes no clean record for the request of a
     /// turn whose mark was asked for: its mark decides the next launch
@@ -448,10 +454,11 @@ pub const AgentRuntimeDeps = struct {
     /// goes ahead or is cancelled (`WorkerRuntime.holdForRestart`). Null: the
     /// turn returns `error.TurnYielded` at once.
     hold_for_restart: ?*const fn (ctx: *anyopaque) RestartHoldEnd = null,
-    /// Called once with each main-model completion's provider usage, as soon
-    /// as it arrives, so a saved session keeps the usage of every reply even
-    /// when the turn never ends. A failure is traced and never fails the turn.
-    record_usage: ?*const fn (ctx: *anyopaque, usage: types.Usage) anyerror!void = null,
+    /// Called once with each main-model completion's provider usage, and the
+    /// provider, billing mode, and request id behind it, as soon as it
+    /// arrives, so a saved session keeps the usage of every reply even when
+    /// the turn never ends. A failure is traced and never fails the turn.
+    record_usage: ?*const fn (ctx: *anyopaque, reply: session_usage.Reply) anyerror!void = null,
     /// Keeps the conversation's Claude prompt cache warm between requests.
     /// Owned by the conversation's `SessionRuntime`; null where no one waits
     /// on the conversation, as in `fx ask` and subagents.

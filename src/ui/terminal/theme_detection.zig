@@ -5,6 +5,7 @@ const terminal_env = @import("../../core/shared/terminal_env.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const themes = @import("../../core/themes/themes.zig");
 const shell_runtime = @import("../shell_runtime.zig");
+const ready_read = @import("ready_read.zig");
 const terminal_sequences = @import("terminal.zig");
 const theme_protocol = @import("theme_protocol.zig");
 const launch_cursor = shell_runtime.launch_cursor;
@@ -88,16 +89,24 @@ fn readBackgroundReplyUntilDeadline(
     const bytes = read.bytes();
     const reply = backgroundReply(bytes);
     if (launch) |owner| {
-        handOn(owner, &read, reply);
+        tellLaunchCursor(owner, &read, reply);
         // The probe stopped at its fence or its buffer while bytes waited: the launch cursor holds them now, so the
         // held delivery ends where the terminal has none, not where the probe stopped reading.
-        if (read.continues) {
-            // A full buffer before the fence leaves the fence, and the reply if it has not come, in the terminal.
-            if (reply.fence_start == null) owner.owed.oweBackground(reply.osc == null);
-            terminal_state.readLaunchBytesWhileReady(owner);
-        }
+        if (read.continues) terminal_state.readLaunchBytesWhileReady(owner);
     }
     return reply.background;
+}
+
+/// Tells the launch cursor what the probe read: every byte that is not the
+/// reply (`handOn`), then the fence, and the replies that a full buffer left
+/// in the terminal. The `launch_terminal_input` fuzz target calls it too, so
+/// it reads as the probe does.
+fn tellLaunchCursor(owner: *launch_cursor.LaunchCursor, read: *const BackgroundBytes, reply: Reply) void {
+    handOn(owner, read, reply);
+    // The fence came after every byte handed on, an answer included.
+    if (reply.fence_start != null) owner.noteFence();
+    // A full buffer before the fence leaves the fence, and the reply if it has not come, in the terminal.
+    if (read.continues and reply.fence_start == null) owner.owed.oweBackground(reply.osc == null);
 }
 
 /// What the probe read, and after which bytes the terminal had no byte
@@ -149,8 +158,12 @@ fn readBackgroundBytes(terminal_state: *shell_runtime.TerminalState, deadline_ms
             continue;
         }
 
-        const n = terminal_state.read(read.buf[read.len .. read.len + 1]) catch break;
-        if (n == 0) break;
+        const n = switch (ready_read.afterReady(terminal_state.read(read.buf[read.len .. read.len + 1]))) {
+            .bytes => |count| count,
+            // Past the deadline, nothing waits after all.
+            .again => if (remaining_ms == 0) break else continue,
+            .ended, .failed => break,
+        };
         read.len += n;
         if (fenceStart(read.bytes()) != null) break;
     }
@@ -249,6 +262,20 @@ test "the startup background query reads a reply that waited past its deadline" 
     try std.testing.expect(background.light);
 }
 
+test "the background probe waits again when a read after a ready poll would block" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (stdin_pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    const reply = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c";
+    try std.testing.expectEqual(@as(isize, reply.len), std.c.write(stdin_pipe[1], reply, reply.len));
+    var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0], .test_would_block_reads = 1 };
+
+    const background = readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + 10_000, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(background.light);
+}
+
 test "the background probe finds its reply after the launch cursor answer, and hands the other bytes on in order, the key after the fence too" {
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
@@ -269,6 +296,25 @@ test "the background probe finds its reply after the launch cursor answer, and h
     try std.testing.expectEqualStrings("kjz", launch.heldBytes());
     var rest: [8]u8 = undefined;
     try std.testing.expect(std.c.read(stdin_pipe[0], &rest, rest.len) <= 0);
+}
+
+test "a terminal that answers the theme probe but not the cursor query ends the launch wait at the fence" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (stdin_pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    // A key, the background reply, and the fence; no cursor answer.
+    const bytes = "k\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c";
+    try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(stdin_pipe[1], bytes, bytes.len));
+    var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
+    var launch: launch_cursor.LaunchCursor = .{};
+    launch.noteAsked(io_mod.milliTimestamp());
+
+    _ = readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + 10_000, &launch) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!launch.waiting());
+    try std.testing.expectEqual(launch_cursor.Miss.fence_first, launch.miss.?);
+    try std.testing.expectEqualStrings("k", launch.heldBytes());
 }
 
 test "a background probe that runs out of time hands on every byte it read that is not its reply" {
@@ -545,10 +591,11 @@ test "the launch reads keep every byte that is not a reply, in order, and end th
             "\x1b[200~SAFE\x1b[201~\x1b[2;1R\x1b[2;2REVIL\r\x1b]11;rgb:0000/0000/0000\x1b\\\x1b[?62;22c",
             "\x1b[200~SAFE\x1b[201~\x1b[?62;22cEVIL\r",
             // A paste made while fx starts, then the terminal's answers, in one burst: one the probe reads whole, one
-            // that fills its buffer and the hold, and one that fills the hold in the cursor wait after the probe.
+            // that fills its buffer and the hold, and one that fills the hold in the cursor wait after a probe that ran
+            // out of time before its fence.
             "\x1b[200~" ++ text_utils.repeat("p", 600) ++ "\x1b[201~\x1b[2;1R\x1b[2;2R\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22cworld",
             "\x1b[200~" ++ text_utils.repeat("p", 6000) ++ "\x1b[201~\x1b[2;1R\x1b[2;2R\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c",
-            "\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c\x00\x00\x1b[200~" ++ text_utils.repeat("p", 6000) ++ "\x1b[201~\x1b[2;1R\x1b[2;2R",
+            "\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x00\x01\x1b[200~" ++ text_utils.repeat("p", 6000) ++ "\x1b[201~\x1b[2;1R\x1b[2;2R",
         }) ++ @import("fuzz_corpus").launch_terminal_input.*),
     });
 }
@@ -565,7 +612,8 @@ const launch_terminal_input_buffer_bytes = 8192;
 /// 0 byte, which makes the byte after it a step: 0 the terminal had no byte ready, 1 the background probe stops
 /// there, 2 the cursor wait gives up without the answer, 3 a read stopped at its buffer while bytes waited, and 4
 /// a 0 byte the terminal sent. The background probe reads first, as `readBackgroundBytes` does, then the cursor
-/// wait, as `awaitLaunchCursorAnswer` does, until it has the answer or gives up. Where a read stops at a fence, an
+/// wait, as `awaitLaunchCursorAnswer` does, until it has the answer or gives up. A fence the probe read ends the
+/// wait first, unless an answer came before it. Where a read stops at a fence, an
 /// answer, or a full buffer, the terminal has a byte ready when the input goes on with one. The terminal owes a
 /// reply afterwards only where a read stopped at a full buffer or hold while bytes waited (`owed_replies.zig`).
 fn fuzzLaunchTerminalInput(_: void, smith: *std.testing.Smith) !void {
@@ -617,11 +665,10 @@ fn fuzzLaunchTerminalInput(_: void, smith: *std.testing.Smith) !void {
         if (stoppedOnByteReady(&input, at, len) and !probe_timed_out) read.continues = true else read.delivery_ends.set(read.len - 1);
     }
     const reply = backgroundReply(read.bytes());
-    handOn(&launch, &read, reply);
+    tellLaunchCursor(&launch, &read, reply);
     var continues = read.continues;
-    // As `readBackgroundReplyUntilDeadline` does: a full buffer before the fence leaves the fence to come.
+    // A full buffer before the fence leaves the fence to come.
     const probe_cut = read.continues and reply.fence_start == null;
-    if (probe_cut) launch.owed.oweBackground(reply.osc == null);
     if (read.continues) continues = holdWhileReady(&launch, &input, &at, len, &sent, &sent_len);
 
     const waited = launch.waiting();
@@ -664,6 +711,10 @@ fn fuzzLaunchTerminalInput(_: void, smith: *std.testing.Smith) !void {
     // probe stopped at a full buffer, both while bytes waited behind them.
     try std.testing.expectEqual(launch.miss == .hold_full, launch.owed.answer);
     try std.testing.expectEqual(probe_cut, launch.owed.fence);
+    // The fence ends a wait that no answer before it ended, so the cursor wait reads nothing after it
+    // (`tests/tla/flow_ledger/FlowLedger.tla` `WaitEndsAtFence`).
+    if (reply.fence_start != null) try std.testing.expect(!waited);
+    try std.testing.expectEqual(reply.fence_start != null and launch.position == null, launch.miss == .fence_first);
 
     // Every held byte is one the terminal sent, in the order it sent them: only replies are left out.
     const held = launch.heldBytes();
