@@ -95,10 +95,11 @@
 # each check that tmux-helpers.ts starts also runs when that file changes.
 #
 # All six run when the change touches build.zig, build.zig.zon,
-# .github/workflows/ci.yml, this script, scripts/ci-diff-base.sh, which picks
-# the base it diffs against, or scripts/download-tla2tools.sh and the
-# scripts/download-verified.sh it runs, which every one of them uses to fetch
-# TLC. A change to shared code the checks also run, such
+# .github/workflows/ci.yml, this script, the scripts/clean-git.sh it sources,
+# scripts/ci-diff-base.sh, which picks the base it diffs against, or
+# scripts/download-tla2tools.sh and the scripts/download-verified.sh it runs,
+# which every one of them uses to fetch TLC. A change to shared code the checks
+# also run, such
 # as the agent loop, is checked by the run on main. Set CI_NEED_REQUESTED to a
 # reason to force every check.
 #
@@ -197,7 +198,7 @@ fi
 while IFS= read -r -d '' path; do
   [ -n "$path" ] || continue
   case "$path" in
-    .github/workflows/ci.yml | scripts/detect-ci-need.sh | scripts/ci-diff-base.sh)
+    .github/workflows/ci.yml | scripts/detect-ci-need.sh | scripts/ci-diff-base.sh | scripts/clean-git.sh)
       require_all "$path: the checks changed" ;;
     build.zig | build.zig.zon)
       require_all "$path: build configuration changed" ;;
