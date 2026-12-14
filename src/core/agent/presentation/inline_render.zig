@@ -11,6 +11,7 @@ const shared_theme = @import("../../shared/theme.zig");
 const sort_utils = @import("../../shared/sort_utils.zig");
 const build_options = @import("build_options");
 const host_target = @import("../../hosts/target.zig");
+const testing_allocator = @import("../../shared/testing_allocator.zig");
 
 /// Renders heading content: emphasis is resolved normally, but bold tags are
 /// suppressed because the heading style already owns bold.
@@ -1195,10 +1196,12 @@ fn emitInlineLink(
     try out.appendSlice(alloc, link.destination_prefix);
     try out.appendSlice(alloc, link.url);
     try out.appendSlice(alloc, "\x1b\\");
-    // Link text carries the theme's link color in addition to the underline.
+    // The link color opens inside the underline, so drawing it again after a
+    // code span in the label stays the innermost span, as a live theme switch
+    // reads spans (`theme_retint.OpenSpans`).
     const link_style = shared_theme.current().link_style;
-    try out.appendSlice(alloc, link_style);
     try out.appendSlice(alloc, ansi.underline_open);
+    try out.appendSlice(alloc, link_style);
     if (visible_prefix) |prefix| try out.appendSlice(alloc, prefix);
     const visible_text = if (link.text.len == 0 and visible_prefix != null) "image" else link.text;
     switch (link.label_mode) {
@@ -1206,14 +1209,23 @@ fn emitInlineLink(
             .suppress_bold = options.suppress_bold,
             .restore_after_close = link_style,
             .nesting = if (visible_prefix == null) .link_label else .image_description,
-        }, outer_depth, link_id),
+        }, withStylesOf(link_style, outer_depth), link_id),
         .escaped => try tu.appendEscapedPunctuation(alloc, out, visible_text),
         .literal => try out.appendSlice(alloc, visible_text),
     }
-    try out.appendSlice(alloc, ansi.underline_close);
     try out.appendSlice(alloc, shared_theme.closingFor(link_style));
+    try out.appendSlice(alloc, ansi.underline_close);
     try out.appendSlice(alloc, "\x1b]8;;\x1b\\");
     if (options.restore_underline_after_link) try out.appendSlice(alloc, ansi.underline_open);
+}
+
+/// `depth` with the bold and italic that `open` sets counted as open, so a
+/// span of that style closing inside a label keeps the style on.
+fn withStylesOf(open: []const u8, depth: [3]usize) [3]usize {
+    var styled = depth;
+    if (shared_theme.sgrHasParam(open, "1")) styled[@backingInt(Style.bold)] += 1;
+    if (shared_theme.sgrHasParam(open, "3")) styled[@backingInt(Style.italic)] += 1;
+    return styled;
 }
 
 /// Rejects control bytes so a URL cannot terminate its OSC 8 wrapper.
@@ -1852,6 +1864,43 @@ test "a bare URL keeps its underscores and stars as text" {
     defer alloc.free(shown);
     try std.testing.expectEqualStrings("see https://x.com/a_b_c/*d*", shown);
     try std.testing.expect(std.mem.find(u8, out, ansi.italic_open) == null);
+}
+
+test "a bold or italic link style stays on after a span of its own style closes inside the label" {
+    const alloc = std.testing.allocator;
+    defer shared_theme.activate(shared_theme.fx_dark);
+    const Case = struct { link_style: []const u8, input: []const u8, label: []const u8 };
+    for ([_]Case{
+        .{ .link_style = "\x1b[1;38;5;75m", .input = "[**PR** #536](https://example.com/536)", .label = "PR" ++ ansi.bold_close ++ ansi.bold_open ++ " #536" },
+        .{ .link_style = "\x1b[3;38;5;75m", .input = "[*PR* #536](https://example.com/536)", .label = "PR" ++ ansi.italic_close ++ ansi.italic_open ++ " #536" },
+    }) |case| {
+        var theme = shared_theme.fx_dark;
+        theme.link_style = case.link_style;
+        shared_theme.activate(theme);
+        const out = try renderMode(alloc, case.input, false);
+        defer alloc.free(out);
+        try std.testing.expect(std.mem.find(u8, out, case.label) != null);
+    }
+}
+
+fn renderForAllocationSweep(alloc: Allocator, text: []const u8) !void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    var link_id: u32 = 1;
+    try writeInline(alloc, text, &out, false, null, &link_id, .committed);
+}
+
+test "a link label too long for its stack buffer returns each failed allocation and frees what it took" {
+    const alloc = std.testing.allocator;
+    const repeats = 400;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    try text.append(alloc, '[');
+    for (0..repeats) |_| try text.appendSlice(alloc, "**a** `b` ");
+    try text.appendSlice(alloc, "](https://example.com/long)");
+    // Each repeat makes at least four tokens, so the label's tokens fall back to the heap.
+    try std.testing.expect(repeats * 4 * @sizeOf(Token) > label_scratch_bytes);
+    try testing_allocator.expectEachAllocationFailureReturned(renderForAllocationSweep, .{text.items});
 }
 
 test "open end shows a complete link with a styled label as committed text does" {

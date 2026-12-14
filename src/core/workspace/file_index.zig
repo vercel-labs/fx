@@ -19,6 +19,7 @@ const unicode_simple_fold = @import("unicode_simple_fold.zig");
 const pathing = @import("pathing.zig");
 const workspace_access = @import("workspace_access.zig");
 const indexer = @import("../indexer/indexer.zig");
+const control_files = @import("../control_files/control_files.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 
 const Allocator = std.mem.Allocator;
@@ -985,7 +986,12 @@ fn refreshTrees(
             trees.appendAssumeCapacity(previous[root_index]);
             continue;
         }
-        const result = indexer.scan(alloc, root, .{ .candidate_cap = max_indexed_files }, stop_requested) catch |err| switch (err) {
+        // `@` completion never offers what the guard's folder keeps (`control_files.guardStateInWalk`).
+        const guard_state = try control_files.guardStateInWalk(alloc, root);
+        defer if (guard_state == .below) alloc.free(guard_state.below);
+        if (guard_state == .inside) continue;
+        const hidden_paths: []const []const u8 = if (guard_state == .below) &.{guard_state.below} else &.{};
+        const result = indexer.scan(alloc, root, .{ .candidate_cap = max_indexed_files, .hidden_paths = hidden_paths }, stop_requested) catch |err| switch (err) {
             error.RootUnavailable => {
                 debug_trace.logf("core", "file index root discovery omitted root={d} err={s}", .{ root_index, @errorName(err) });
                 continue;

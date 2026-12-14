@@ -10,6 +10,11 @@ pub const max_external_scope_tail_bytes =
     file_mutation_contract.max_external_scope_tail_bytes;
 pub const max_tool_arguments_preview_bytes = diff_mod.max_encoded_label_bytes;
 const max_explanation_bytes: usize = 256;
+
+test "a control-file question's detail always fits the prompt's explanation" {
+    const control_files = @import("../control_files/control_files.zig");
+    try std.testing.expect(control_files.max_question_detail_bytes <= max_explanation_bytes);
+}
 const max_subagent_origin_bytes: usize = 128;
 /// The longest MCP server or tool name a request carries. MCP tool names are
 /// at most 128 characters, and fx's own server names are short config keys.
@@ -29,6 +34,16 @@ pub const RequestOrigin = union(enum) {
     subagent: []const u8,
 };
 
+/// The two choices of a `confirmation_only` prompt: the first allows, the second refuses.
+pub const ChoiceWords = enum {
+    confirm_or_cancel,
+    /// A control file that changed outside the session: keep the change, or put the file back.
+    keep_or_put_back,
+    /// A control file a start could not tell who changed: keep the new version, or not now, which writes nothing and
+    /// asks again at the next start.
+    keep_or_not_now,
+};
+
 pub const PermissionRequest = struct {
     id: u64 = 0,
     label: []const u8,
@@ -46,6 +61,8 @@ pub const PermissionRequest = struct {
     file: ?FileApprovalRequest = null,
     amendment_allowed: bool = true,
     confirmation_only: bool = false,
+    /// The words of a two-choice prompt's choices.
+    choice_words: ChoiceWords = .confirm_or_cancel,
 
     pub fn eql(a: PermissionRequest, b: PermissionRequest) bool {
         if (a.id != b.id) return false;
@@ -60,6 +77,7 @@ pub const PermissionRequest = struct {
         if (a.command) |command| if (!std.mem.eql(u8, command, b.command.?)) return false;
         if (a.amendment_allowed != b.amendment_allowed) return false;
         if (a.confirmation_only != b.confirmation_only) return false;
+        if (a.choice_words != b.choice_words) return false;
         if (a.file) |a_file| {
             const b_file = b.file orelse return false;
             return fileApprovalRequestEql(a_file, b_file);
@@ -227,6 +245,7 @@ pub const OwnedPermissionRequest = struct {
     file: ?FileApprovalRequest = null,
     amendment_allowed: bool = true,
     confirmation_only: bool = false,
+    choice_words: ChoiceWords = .confirm_or_cancel,
 
     pub fn dupe(
         alloc: Allocator,
@@ -265,6 +284,7 @@ pub const OwnedPermissionRequest = struct {
             .file = file,
             .amendment_allowed = request.amendment_allowed,
             .confirmation_only = request.confirmation_only,
+            .choice_words = request.choice_words,
         };
     }
 
@@ -280,6 +300,7 @@ pub const OwnedPermissionRequest = struct {
             .file = self.file,
             .amendment_allowed = self.amendment_allowed,
             .confirmation_only = self.confirmation_only,
+            .choice_words = self.choice_words,
         };
     }
 

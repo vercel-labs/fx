@@ -12,6 +12,7 @@ const fmt_rt = @import("../shared/fmt_rt.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const file_index = @import("file_index.zig");
 const indexer = @import("../indexer/indexer.zig");
+const control_files = @import("../control_files/control_files.zig");
 const pathing = @import("pathing.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 
@@ -57,13 +58,22 @@ pub const Error = Allocator.Error || error{FileNotFound};
 /// Lists the files under `absolute_root`. `alloc` must be thread-safe; the
 /// result is owned by `arena`.
 pub fn list(alloc: Allocator, arena: Allocator, workspace_root: []const u8, absolute_root: []const u8, options: Options) Error!Listing {
+    // The guard's folder keeps copies of the control files: nothing in it is listed or counted
+    // (`control_files.guardStateInWalk`).
+    const hidden: ?[]const u8 = switch (try guardStateIn(arena, absolute_root)) {
+        .outside => null,
+        .below => |rel| rel,
+        .inside => return emptyListing(options),
+    };
     if (relativeInside(workspace_root, absolute_root)) |subtree| {
-        if (try listFromSnapshot(alloc, arena, workspace_root, subtree, options)) |listing| return listing;
+        if (try listFromSnapshot(alloc, arena, workspace_root, subtree, hidden, options)) |listing| return listing;
     }
+    const hidden_paths: []const []const u8 = if (hidden) |rel| &.{rel} else &.{};
     var result = indexer.scan(alloc, absolute_root, .{
         .candidate_cap = options.candidate_cap,
         .max_path_bytes = max_relative_path_bytes,
         .skipped_names = options.skipped_names,
+        .hidden_paths = hidden_paths,
     }, null) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.RootUnavailable => return error.FileNotFound,
@@ -71,7 +81,17 @@ pub fn list(alloc: Allocator, arena: Allocator, workspace_root: []const u8, abso
     };
     defer result.deinit();
     debug_trace.logf("core", "tool files scanned entries={d} incomplete={} cap_reached={}", .{ result.tree.entries.len, result.tree.incomplete, result.tree.cap_reached });
-    return collect(arena, &result.tree, "", options);
+    return collect(arena, &result.tree, "", hidden, options);
+}
+
+fn guardStateIn(arena: Allocator, folder: []const u8) Allocator.Error!control_files.GuardStateInWalk {
+    return control_files.guardStateInWalk(arena, folder) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+}
+
+fn emptyListing(options: Options) Listing {
+    return .{ .files = &.{}, .candidate_cap = options.candidate_cap, .incomplete = false, .cap_reached = false, .skipped_overlong = 0, .skipped_by_name = .{} };
 }
 
 /// `absolute_root` relative to `workspace_root`, "" for the root itself, or
@@ -104,7 +124,8 @@ fn capAllowsReuse(tree: *const indexer.Tree, subtree: []const u8, candidate_cap:
     return !tree.cap_reached or (subtree.len == 0 and files == candidate_cap);
 }
 
-fn listFromSnapshot(alloc: Allocator, arena: Allocator, workspace_root: []const u8, subtree: []const u8, options: Options) Allocator.Error!?Listing {
+/// `hidden` is relative to the folder searched, which is `subtree` of the workspace.
+fn listFromSnapshot(alloc: Allocator, arena: Allocator, workspace_root: []const u8, subtree: []const u8, hidden: ?[]const u8, options: Options) Allocator.Error!?Listing {
     const roots = [_][]const u8{workspace_root};
     const path = (try file_index.snapshotPath(arena, &roots)) orelse return null;
     var snapshot = (try indexer.loadSnapshot(alloc, path, &roots)) orelse return null;
@@ -114,7 +135,15 @@ fn listFromSnapshot(alloc: Allocator, arena: Allocator, workspace_root: []const 
     if (!subtreeFromSnapshot(tree, subtree)) return null;
     if (!indexer.isCurrent(tree, workspace_root, options.skipped_names, if (subtree.len == 0) null else subtree)) return null;
     debug_trace.logf("core", "tool files reused snapshot entries={d} subtree_bytes={d}", .{ tree.entries.len, subtree.len });
-    return try collect(arena, tree, subtree, options);
+    // A snapshot saved before the walk left the guard's folder out may still hold it.
+    const tree_hidden: ?[]const u8 = if (hidden) |rel| (if (subtree.len == 0) rel else try std.Io.Dir.path.join(arena, &.{ subtree, rel })) else null;
+    return try collect(arena, tree, subtree, tree_hidden, options);
+}
+
+/// Whether `path`, relative to a tree's root, is `hidden` or below it.
+fn isHiddenPath(path: []const u8, hidden: ?[]const u8) bool {
+    const rel = hidden orelse return false;
+    return std.mem.startsWith(u8, path, rel) and (path.len == rel.len or path[rel.len] == '/');
 }
 
 /// The path of a file entry relative to `subtree`, or null when the entry is
@@ -137,10 +166,11 @@ fn belowSubtree(path: []const u8, subtree: []const u8) ?[]const u8 {
 /// the hidden filter drops anyway (`tests/tla/indexer/SkipNote.tla`
 /// NoteHonest). Only names in `skipped_names` count, so a snapshot can never
 /// put other text in the note.
-fn skippedByName(arena: Allocator, tree: *const indexer.Tree, subtree: []const u8, skipped_names: []const []const u8, keep_hidden: bool) Allocator.Error!SkippedByName {
+fn skippedByName(arena: Allocator, tree: *const indexer.Tree, subtree: []const u8, guard_state: ?[]const u8, skipped_names: []const []const u8, keep_hidden: bool) Allocator.Error!SkippedByName {
     var count: usize = 0;
     var names: std.ArrayList([]const u8) = .empty;
     for (tree.skipped) |entry| {
+        if (isHiddenPath(entry, guard_state)) continue;
         const path = belowSubtree(entry, subtree) orelse continue;
         const name = std.Io.Dir.path.basename(path);
         if (!isSkippedName(skipped_names, name)) continue;
@@ -165,7 +195,8 @@ fn nameLessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }
 
-fn collect(arena: Allocator, tree: *const indexer.Tree, subtree: []const u8, options: Options) Allocator.Error!Listing {
+/// `guard_state` is the guard's folder relative to the tree's root, whose entries are left out.
+fn collect(arena: Allocator, tree: *const indexer.Tree, subtree: []const u8, guard_state: ?[]const u8, options: Options) Allocator.Error!Listing {
     const keep_hidden = options.include_hidden or (options.include_hidden_in_repository and tree.repository);
     // Reserve once for every file in the subtree, so the list never grows.
     // Only the cheap checks run here; hidden paths are left out while filling.
@@ -174,6 +205,7 @@ fn collect(arena: Allocator, tree: *const indexer.Tree, subtree: []const u8, opt
     const files = try arena.alloc([]const u8, upper);
     var count: usize = 0;
     for (tree.entries) |entry| {
+        if (isHiddenPath(entry.path, guard_state)) continue;
         const path = subtreePath(entry, subtree) orelse continue;
         if (!keep_hidden and pathContainsHiddenDirectoryComponent(path)) continue;
         files[count] = try arena.dupe(u8, path);
@@ -186,7 +218,7 @@ fn collect(arena: Allocator, tree: *const indexer.Tree, subtree: []const u8, opt
         .incomplete = tree.incomplete or tree.cap_reached,
         .cap_reached = tree.cap_reached,
         .skipped_overlong = tree.skipped_overlong,
-        .skipped_by_name = try skippedByName(arena, tree, subtree, options.skipped_names, keep_hidden),
+        .skipped_by_name = try skippedByName(arena, tree, subtree, guard_state, options.skipped_names, keep_hidden),
     };
 }
 
@@ -348,13 +380,13 @@ test "a reused tree reports only the skipped entries below the searched folder" 
     const names = [_][]const u8{ ".next", "build", "dist", "node_modules" };
     const tree: indexer.Tree = .{ .root = "/w", .root_inode = 1, .scan_started_ns = 0, .repository = false, .incomplete = false, .cap_reached = false, .skipped_overlong = 0, .skipped_names = &names, .skipped = &skipped, .entries = &entries, .folders = &.{}, .sources = &.{} };
 
-    const whole = try collect(arena, &tree, "", .{ .skipped_names = &names });
+    const whole = try collect(arena, &tree, "", null, .{ .skipped_names = &names });
     try std.testing.expectEqualStrings("... skipped 3 entries named build, node_modules outside a git repository; pass path to search one\n", try testNotes(arena, whole));
-    const app = try collect(arena, &tree, "app", .{ .skipped_names = &names });
+    const app = try collect(arena, &tree, "app", null, .{ .skipped_names = &names });
     try std.testing.expectEqualStrings("... skipped 1 entry named build outside a git repository; pass path to search one\n", try testNotes(arena, app));
-    const app_hidden = try collect(arena, &tree, "app", .{ .skipped_names = &names, .include_hidden = true });
+    const app_hidden = try collect(arena, &tree, "app", null, .{ .skipped_names = &names, .include_hidden = true });
     try std.testing.expectEqualStrings("... skipped 2 entries named .next, build outside a git repository; pass path to search one\n", try testNotes(arena, app_hidden));
-    const src = try collect(arena, &tree, "src", .{ .skipped_names = &names });
+    const src = try collect(arena, &tree, "src", null, .{ .skipped_names = &names });
     try std.testing.expectEqualStrings("", try testNotes(arena, src));
 }
 
@@ -443,7 +475,7 @@ fn fuzzSnapshot(context: SnapshotFuzz, smith: *std.testing.Smith) anyerror!void 
 
 fn expectConfiguredNote(arena: Allocator, tree: *const indexer.Tree) !void {
     for ([_]bool{ false, true }) |include_hidden| {
-        const listing = try collect(arena, tree, "", .{ .include_hidden = include_hidden });
+        const listing = try collect(arena, tree, "", null, .{ .include_hidden = include_hidden });
         const skipped = listing.skipped_by_name;
         try std.testing.expect(skipped.count <= tree.skipped.len);
         try std.testing.expect(skipped.names.len <= skipped.count);
