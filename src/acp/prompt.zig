@@ -3453,13 +3453,20 @@ fn initialDynamicTools(
     if (comptime host_target.is_wasm) return host_tools;
     const session = if (ctx.state.active_session) |*active| active else return host_tools;
     const session_mcp_host = if (ctx.state.cfg.allowsAcpMcp()) session.mcp_host else null;
-    const loaded = if (session_mcp_host) |h| try h.catalog.snapshotAlwaysLoadedTools(
+    const loaded = if (session_mcp_host) |h| h.catalog.snapshotAlwaysLoadedTools(
         arena,
         permissions.mcpRules(ctx.permissionMode(), session.permission_rules),
         ctx.state.context_limits,
         .unrestricted,
         &session.cancel_flag,
-    ) else return host_tools;
+    ) catch |err| {
+        // The prompt's cancel came before the servers' tools loaded. The
+        // turn goes on with the host's tools and ends at its first cancel
+        // check, so the prompt ends cancelled, as a cancel anywhere else
+        // ends it, and its open turn closes the same way (R2.4).
+        if (err == error.Cancelled and session.cancel_flag.load(.seq_cst)) return host_tools;
+        return err;
+    } else return host_tools;
     if (loaded.notice) |notice| try pushContextNotice(@ptrCast(ctx), notice);
     if (loaded.tools.len == 0) return host_tools;
     var tools: std.ArrayList(agent_stream_provider.DynamicFunctionTool) = .empty;
@@ -11189,6 +11196,46 @@ test "a continued turn that fx leaves out gives its stopped turn back before a r
                 try std.testing.expect(std.mem.find(u8, sent.items, "\"sessionUpdate\":\"session_info_update\",\"title\":\"Stopped prompt\"") != null);
             },
         }
+    }
+}
+
+// From the review of #5644: the snapshot's cancel escaped the prompt as a
+// JSON-RPC internal error, where the turn ends cancelled.
+test "a prompt cancelled before its always-loaded MCP tools load goes on with the host's tools and starts no server" {
+    const alloc = std.testing.allocator;
+    var fixture: fake_server.Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    for ([_]bool{ true, false }) |always_loaded| {
+        var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+        defer state.deinit();
+        const configs = [_]mcp_contract.McpServerConfig{
+            .{ .name = "fake", .command = fixture.server, .always_loaded = always_loaded },
+            .{ .name = "other", .command = fixture.server },
+        };
+        const session = &state.active_session.?;
+        session.mcp_host = try mcp_host.Host.create(alloc, io_mod.getIo(), &configs, &fixture.inherited, fixture.options(), builtin_tools.registry);
+        session.cancel_flag.store(true, .seq_cst);
+
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        defer ctx.deinitPublishedToolCalls();
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const tools = try initialDynamicTools(&ctx, arena);
+        try std.testing.expectEqual(state.host_tools.dynamic_tools.len, tools.len);
+
+        // The owner takes its requests in turn, so once a later one is
+        // answered, a start asked for before it shows in the statuses.
+        const runtime = &session.mcp_host.?.runtime;
+        _ = try runtime.tools(arena, "other", null);
+        var seen: usize = 0;
+        for (try runtime.statusesNow(arena)) |status| {
+            if (!std.mem.eql(u8, status.name, "fake")) continue;
+            seen += 1;
+            try std.testing.expectEqual(mcp_runtime.State.idle, status.state);
+        }
+        try std.testing.expectEqual(@as(usize, 1), seen);
     }
 }
 

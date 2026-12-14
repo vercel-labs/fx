@@ -2881,6 +2881,82 @@ test("ACP session/cancel stops a direct MCP call while its check that the tool e
   }
 }, 45000);
 
+// From the review of #5644: a cancel while the prompt loads its always-loaded MCP tools ended it with a JSON-RPC
+// internal error.
+test("ACP session/cancel ends a prompt as cancelled while it waits on an always-loaded server's tools/list that never answers", async () => {
+  const root = createIsolatedRoot("fx-acp-always-loaded-stall-");
+  const wire = join(root.root, "wire.jsonl");
+  const gateway = startFakeGateway([finalText("Not asked.")]);
+  let client: AcpClient | undefined;
+  try {
+    client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await client.request("session/new", {
+      cwd: root.workspace,
+      mcpServers: [{
+        name: "fixture",
+        command: process.execPath,
+        args: [join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs")],
+        env: [{ name: "FX_MCP_WIRE_LOG", value: wire }, { name: "FX_MCP_MODE", value: "stall_list" }],
+        // The prompt loads an always-loaded server's tools before it asks the model.
+        _meta: { fx: { alwaysLoaded: true } },
+      }],
+    }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    sendPrompt(client, 4, "Hello.");
+    await waitForCondition("the prompt's tools/list sent", () => existsSync(wire) && readFileSync(wire, "utf8").includes("\"tools/list\""), 15_000);
+    client.send({ jsonrpc: "2.0", method: "session/cancel", params: {} });
+    const { responses } = await readUntilResponses(client, [4], 5_000);
+    expect(responses.get(4)?.error).toBeUndefined();
+    expect(responses.get(4)?.result?.stopReason).toBe("cancelled");
+    expect(gateway.requests).toHaveLength(0);
+    expect(client.stderr).toBe("");
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
+// From the review of #5644: a cancel that came before the prompt's MCP tools loaded ended it with a JSON-RPC internal
+// error even with no always-loaded server. The cancel goes out right after the prompt, so it can come before the
+// prompt reaches its tools or after; the prompt ends cancelled either way.
+test("ACP session/cancel sent right after a prompt ends it as cancelled, starts no server, and the next prompt is answered", async () => {
+  const root = createIsolatedRoot("fx-acp-cancel-at-start-");
+  const pid = join(root.root, "mcp.pid");
+  const gateway = startFakeGateway([finalText("Next prompt answered."), finalText("Next prompt answered.")]);
+  let client: AcpClient | undefined;
+  try {
+    client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+    await client.request("initialize", { protocolVersion: 1 }, 1);
+    const created = await client.request("session/new", {
+      cwd: root.workspace,
+      mcpServers: [{
+        name: "fixture",
+        command: process.execPath,
+        args: [join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs")],
+        env: [{ name: "FX_MCP_PID_PATH", value: pid }],
+        _meta: { fx: { alwaysLoaded: false } },
+      }],
+    }, 2) as any;
+    if (created.error) throw new Error(JSON.stringify(created));
+    sendPrompt(client, 4, "Hello.");
+    client.send({ jsonrpc: "2.0", method: "session/cancel", params: {} });
+    const { responses } = await readUntilResponses(client, [4], 10_000);
+    expect(responses.get(4)?.error).toBeUndefined();
+    expect(responses.get(4)?.result?.stopReason).toBe("cancelled");
+    expect(existsSync(pid)).toBe(false);
+    sendPrompt(client, 5, "Are you there?");
+    const next = await readUntilResponses(client, [5]);
+    expect(next.responses.get(5)?.result?.stopReason).toBe("end_turn");
+    expect(client.stderr).toBe("");
+  } finally {
+    await client?.close();
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
 test("ACP finishes tool calls that a cancel stopped before they ran", async () => {
   const root = createIsolatedRoot("fx-acp-cancel-cards-");
   const gateway = startFakeGateway([
