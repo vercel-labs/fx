@@ -2234,6 +2234,9 @@ pub fn Runtime(comptime App: type) type {
                 .recovery_end_flag = &agent.worker.recovery_end_requested,
                 .recovery_model_pick_flag = &agent.worker.recovery_model_picked,
                 .yield_flag = agent.worker.restartFlag(),
+                // Only the main conversation's request waits for the person;
+                // a subagent's ends on what needs them.
+                .exit_flag = if (parent_run != null) null else agent.worker.exitFlag(),
                 .workspace_root = workspace.root,
                 .access_scope = workspace.access_scope,
                 .session_child_capability = session_child_capability,

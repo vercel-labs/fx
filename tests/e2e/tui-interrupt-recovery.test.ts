@@ -16,7 +16,7 @@ import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { bunSpawnFxSync } from "./fx-spawn";
 import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { findFooterBlocks, readTrace } from "./tui-render-assertions";
-import { parseCompleteJsonlLines, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
+import { onlySessionId, parseCompleteJsonlLines, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -1171,6 +1171,99 @@ while :; do sleep 1; done
       expect(session.isPaneAlive()).toBe(true);
     },
     TIMEOUT * 2,
+  );
+
+  // G's lost prompt (Dec 13): fx itself failed before the request left, the
+  // turn ended as a normal one, and after the relaunch the prompt showed only
+  // "Failed" and was never sent. Here a gateway address fx cannot use is the
+  // cause, and the relaunch, as in G's case, clears it.
+  test(
+    "a prompt fx could not send stays with its reason, survives a quit, and goes out once after the relaunch",
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-unsent-prompt-")));
+      const home = join(root, "home"), workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace);
+      const stderrPath = join(root, "stderr.log");
+      gateway = startFakeGateway([fakeGatewayFinalText("UNSENT_PROMPT_REPLY_517")]);
+      const env = {
+        HOME: home, AI_GATEWAY_API_KEY: "fake-unsent-prompt", VERCEL_OIDC_TOKEN: undefined, FX_AUTO_UPGRADE: "0",
+        FX_MODEL: FAKE_GATEWAY_MODEL, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      };
+      session = await TmuxSession.create({
+        cwd: workspace, isolated: true, width: 110, height: 30, stderrPath,
+        env: { ...env, FX_GATEWAY_CHAT_URL: "http://[::1", FX_TEST_GATEWAY_CHAT_URL: "http://[::1" },
+      });
+      await session.waitForStableComposer(TIMEOUT);
+      await session.sendText("UNSENT_PROMPT_TEXT_517 keep me");
+      const failed = await session.waitForText("Not sent: invalid e2e gateway url", TIMEOUT);
+      expect(failed).toContain("Enter to send again, ↑ to edit, Esc to stop");
+      expect(failed).toContain("UNSENT_PROMPT_TEXT_517 keep me");
+      expect(failed).not.toContain("Request failed");
+      await session.sendText("/quit");
+      await session.waitForSessionEnd(TIMEOUT);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+      expect(gateway.requests).toHaveLength(0);
+      await session.kill();
+
+      const id = onlySessionId(home);
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(id)}`, cwd: workspace, isolated: true, width: 110, height: 30,
+        stderrPath, env,
+      });
+      const resumed = await session.waitForReplyAndTurnEnd("UNSENT_PROMPT_REPLY_517", TIMEOUT);
+      expect(gateway.requests).toHaveLength(1);
+      expect(gateway.requests[0]!.body).toContain("UNSENT_PROMPT_TEXT_517 keep me");
+      expect(resumed).toContain("fx stopped before this turn finished");
+      expect(resumed).not.toContain("Cancelled");
+      expect(resumed).not.toContain("Failed");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "a quit while a refused request waits for the person keeps the turn, and the relaunch asks again",
+    async () => {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-refused-quit-")));
+      const home = join(root, "home"), workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace);
+      const stderrPath = join(root, "stderr.log");
+      gateway = startFakeGateway([
+        Response.json({ error: { message: "refused by the test" } }, { status: 400 }),
+        fakeGatewayFinalText("REFUSED_THEN_SENT_518"),
+      ]);
+      const env = {
+        HOME: home, AI_GATEWAY_API_KEY: "fake-refused-quit", VERCEL_OIDC_TOKEN: undefined, FX_AUTO_UPGRADE: "0",
+        FX_MODEL: FAKE_GATEWAY_MODEL, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      };
+      session = await TmuxSession.create({ cwd: workspace, isolated: true, width: 110, height: 30, stderrPath, env });
+      await session.waitForStableComposer(TIMEOUT);
+      await session.sendText("REFUSED_PROMPT_518");
+      await session.waitForText("The provider rejected this request", TIMEOUT);
+      await session.sendText("/quit");
+      await session.waitForSessionEnd(TIMEOUT);
+      await session.kill();
+
+      const id = onlySessionId(home);
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(id)}`, cwd: workspace, isolated: true, width: 110, height: 30,
+        stderrPath, env,
+      });
+      // A refusal is not fx's own: the relaunch asks again, and sends nothing first.
+      const asked = await session.waitForText("The provider rejected this request", TIMEOUT);
+      expect(asked).not.toContain("Cancelled");
+      expect(gateway.requests).toHaveLength(1);
+      await session.sendKeys("Enter");
+      await session.waitForReplyAndTurnEnd("REFUSED_THEN_SENT_518", TIMEOUT);
+      expect(gateway.requests).toHaveLength(2);
+      expect(gateway.requests[1]!.body).toContain("REFUSED_PROMPT_518");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 3,
   );
 
 });

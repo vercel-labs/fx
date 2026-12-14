@@ -67,6 +67,12 @@ pub const Config = struct {
     /// for an upgrade (Ctrl+G): the turn stops at its next step boundary
     /// after its first model request (`src/core/quiesce/`).
     yield_flag: ?*const std.atomic.Value(bool) = null,
+    /// Set once fx exits. A cancel that this exit makes while the turn's
+    /// request waits to be sent again leaves the turn open, as a closed
+    /// window does, so the next launch goes on with it and nothing the
+    /// person sent is lost (`tests/tla/recovery/Resume.tla` QuitKeepsWait).
+    /// Null where a turn's request cannot wait for the person.
+    exit_flag: ?*const std.atomic.Value(bool) = null,
     workspace_root: []const u8 = "",
     access_scope: ?workspace_access.AccessScope = null,
     origin: TurnOrigin = .root,
