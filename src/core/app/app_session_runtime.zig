@@ -11249,6 +11249,27 @@ test "enableSessionStores replaces existing subagent host without leaking" {
     try std.testing.expect(app.agent().session_persistence.subagent_host != null);
 }
 
+test "the terminal's subagent host says a person answers its tree, so a child's control-file change can reach them" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    Runtime(TestApp).enableSessionStores(&app, (&app).agent());
+    const host = app.agent().session_persistence.subagent_host orelse return error.TestExpectedSubagentHost;
+    try std.testing.expect(host.managed.person_at_root);
+}
+
 test "interactive subagent host resolves current tools rules grants and integrations" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
