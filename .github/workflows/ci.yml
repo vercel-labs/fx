@@ -2059,6 +2059,7 @@ jobs:
             tests/tla/acp/check.sh
             tests/tla/acp_eof/check.sh
             tests/tla/agent_runtime/check.sh
+            tests/tla/bash_tool/check.sh
             tests/tla/cli_hangup/check.sh
             tests/tla/compaction_progress/check.sh
             tests/tla/configured_provider/check.sh
