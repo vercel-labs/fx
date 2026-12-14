@@ -5693,53 +5693,141 @@ describe("acp: model-independent", () => {
   test(
     "ACP session/new after opening another provider's saved chat takes AI Gateway's catalog and its Token Pass marks",
     async () => {
+      // AI Gateway marks a team's Token Pass models only for a request with
+      // its key. The saved chats are on `local`, which takes no key, and on
+      // `remote`, which takes its own.
+      const outcomes: Array<Record<string, unknown>> = [];
+      for (const savedOn of ["local", "remote"]) {
+        const fixture = createConfiguredProviderFixture();
+        let releaseCatalog = () => {};
+        const catalogReleased = new Promise<void>((resolve) => { releaseCatalog = resolve; });
+        let releaseCredits = () => {};
+        const creditsReleased = new Promise<void>((resolve) => { releaseCredits = resolve; });
+        const catalogAuths: Array<string | null> = [];
+        const gateway = startDynamicFakeGateway(_raw => finalText("ACP_GATEWAY_AFTER_SAVED_CHAT_OK"), {
+          models: (req) => {
+            const auth = req.headers.get("authorization");
+            catalogAuths.push(auth);
+            return catalogReleased.then(() => tokenPassCatalog(auth === "Bearer fake-acp-file-key"));
+          },
+          usage: (url) => url.pathname === "/coding-agent/v1/credits"
+            ? creditsReleased.then(() => Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } }))
+            : null,
+        });
+        const env = {
+          ...fixture.env,
+          AI_GATEWAY_API_KEY: "fake-acp-file-key",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        };
+        try {
+          // A chat saved on the configured provider.
+          fixture.settings.provider = savedOn;
+          fixture.save();
+          client = await AcpClient.create({ cwd: fixture.workspace, env });
+          await client.request("initialize", { protocolVersion: 1 }, 1);
+          const saved = await client.request("session/new", { mcpServers: [] }, 2) as any;
+          const sessionId = saved.result.sessionId as string;
+          sendPrompt(client, 3, "Save this chat.");
+          expect((await readResponse(client, 3)).result.stopReason).toBe("end_turn");
+          await client.close();
+          client = undefined;
+
+          // fx now starts on AI Gateway, whose catalog is held, and the client
+          // opens the saved chat first.
+          fixture.settings.provider = "gateway";
+          fixture.save();
+          catalogAuths.length = 0;
+          const providerRequestsBefore = fixture.requests.length;
+          client = await AcpClient.create({ cwd: fixture.workspace, env });
+          await client.request("initialize", { protocolVersion: 1 }, 1, 1_000);
+          const loaded = await client.request("session/load", { sessionId, cwd: fixture.workspace, mcpServers: [] }, 2) as any;
+          releaseCatalog();
+          const sentAt = Date.now();
+          const created = await client.request("session/new", { mcpServers: [] }, 3) as any;
+          outcomes.push({
+            savedOn,
+            loadError: loaded.error?.message ?? null,
+            // AI Gateway's catalog answers for the team, so the credits
+            // check, still held, holds nothing; waiting for it takes 2 s.
+            waitedForCredits: Date.now() - sentAt >= 1_000,
+            model: created.result.configOptions.find((option: any) => option.id === "model").currentValue,
+            catalogAuths: [...new Set(catalogAuths)],
+            gatewayKeyToProvider: fixture.requests.slice(providerRequestsBefore).some((request) => request.authorization?.includes("fake-acp-file-key") ?? false),
+            stderr: client.stderr,
+          });
+        } finally {
+          releaseCatalog();
+          releaseCredits();
+          await client?.close();
+          client = undefined;
+          gateway.stop();
+          fixture.close();
+        }
+      }
+      expect(outcomes).toEqual(["local", "remote"].map((savedOn) => ({
+        savedOn,
+        loadError: null,
+        waitedForCredits: false,
+        model: "deepseek/deepseek-v4.1-flash",
+        catalogAuths: ["Bearer fake-acp-file-key"],
+        gatewayKeyToProvider: false,
+        stderr: "",
+      })));
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP session/new after a session switches to another provider asks AI Gateway's catalog with AI Gateway's key",
+    async () => {
       const fixture = createConfiguredProviderFixture();
-      let releaseCatalog = () => {};
-      const catalogReleased = new Promise<void>((resolve) => { releaseCatalog = resolve; });
       let releaseCredits = () => {};
       const creditsReleased = new Promise<void>((resolve) => { releaseCredits = resolve; });
-      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_GATEWAY_AFTER_SAVED_CHAT_OK"), {
-        models: () => catalogReleased.then(() => tokenPassCatalog(true)),
+      const catalogAuths: Array<string | null> = [];
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_GATEWAY_AFTER_SWITCH_OK"), {
+        models: (req) => {
+          const auth = req.headers.get("authorization");
+          catalogAuths.push(auth);
+          return tokenPassCatalog(auth === "Bearer fake-acp-file-key");
+        },
         usage: (url) => url.pathname === "/coding-agent/v1/credits"
           ? creditsReleased.then(() => Response.json({ balance: "5.00", token_pass: { remaining: "79.92906" } }))
           : null,
       });
-      const env = {
-        ...fixture.env,
-        AI_GATEWAY_API_KEY: "fake-acp-file-key",
-        FX_GATEWAY_BASE_URL: gateway.baseUrl,
-        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-      };
       try {
-        // A chat saved on the configured provider.
-        client = await AcpClient.create({ cwd: fixture.workspace, env });
-        await client.request("initialize", { protocolVersion: 1 }, 1);
-        const saved = await client.request("session/new", { mcpServers: [] }, 2) as any;
-        const sessionId = saved.result.sessionId as string;
-        sendPrompt(client, 3, "Save this chat.");
-        expect((await readResponse(client, 3)).result.stopReason).toBe("end_turn");
-        await client.close();
-        client = undefined;
-
-        // fx now starts on AI Gateway, whose catalog is held, and the client
-        // opens the saved chat first.
         fixture.settings.provider = "gateway";
         fixture.save();
-        client = await AcpClient.create({ cwd: fixture.workspace, env });
-        await client.request("initialize", { protocolVersion: 1 }, 1, 1_000);
-        const loaded = await client.request("session/load", { sessionId, cwd: fixture.workspace, mcpServers: [] }, 2) as any;
-        expect(loaded.error).toBeUndefined();
-        releaseCatalog();
+        client = await AcpClient.create({
+          cwd: fixture.workspace,
+          env: { ...fixture.env, AI_GATEWAY_API_KEY: "fake-acp-file-key", FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl },
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const first = await client.request("session/new", { mcpServers: [] }, 2) as any;
+        const switched = await client.request("session/set_config_option", { sessionId: first.result.sessionId, configId: "provider", value: "remote" }, 3) as any;
         const sentAt = Date.now();
-        const created = await client.request("session/new", { mcpServers: [] }, 3) as any;
-        const model = created.result.configOptions.find((option: any) => option.id === "model");
-        // AI Gateway's catalog answers for the team, so the credits check,
-        // still held, holds nothing; waiting for it would take 2 s.
-        expect(Date.now() - sentAt).toBeLessThan(1_000);
-        expect(model.currentValue).toBe("deepseek/deepseek-v4.1-flash");
-        expect(client.stderr).toBe("");
+        const second = await client.request("session/new", { mcpServers: [] }, 4) as any;
+        const model = (reply: any) => reply.result.configOptions.find((option: any) => option.id === "model").currentValue;
+        expect({
+          first: model(first),
+          switchError: switched.error?.message ?? null,
+          second: model(second),
+          waitedForCredits: Date.now() - sentAt >= 1_000,
+          // The switch's own catalog is `remote`'s; AI Gateway's is asked
+          // for with its key alone, never `remote`'s or none.
+          catalogAuths: [...new Set(catalogAuths)],
+          gatewayKeyToProvider: fixture.requests.some((request) => request.authorization?.includes("fake-acp-file-key") ?? false),
+          stderr: client.stderr,
+        }).toEqual({
+          first: "deepseek/deepseek-v4.1-flash",
+          switchError: null,
+          second: "deepseek/deepseek-v4.1-flash",
+          waitedForCredits: false,
+          catalogAuths: ["Bearer fake-acp-file-key"],
+          gatewayKeyToProvider: false,
+          stderr: "",
+        });
       } finally {
-        releaseCatalog();
         releaseCredits();
         await client?.close();
         client = undefined;
@@ -21319,6 +21407,117 @@ describe("acp: model-independent", () => {
         const secondTurn = JSON.stringify(secondPrompt.at(-1));
         expect(secondTurn).toContain(`<project-rules from=\\"AGENTS.md\\">`);
         expect(secondTurn).toContain(secondMarker);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a deleted outside rule file that a read rule denies by name gets no note",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-denied-rule-delete-");
+      const outsideRules = join(root.external, "AGENTS.md");
+      const marker = "ACP_DENIED_OUTSIDE_RULE_SENTINEL";
+      mkdirSync(join(root.external, ".git"), { recursive: true });
+      writeFileSync(join(root.external, ".git", "HEAD"), "ref: refs/heads/main\n");
+      writeFileSync(outsideRules, `${marker}\n`);
+      writeFileSync(join(root.external, "app.ts"), "export const app = 1;\n");
+      // The rule names the file alone, so its folder stays readable. Full
+      // access reads past it on the first turn; ask mode applies it after.
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({ permission: { read: { [outsideRules]: "deny" } } }),
+      );
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("denied_rule_read", "read_file", { path: join(root.external, "app.ts") }),
+        finalText("first turn complete"),
+        finalText("second turn complete"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        await client.request("session/new", { mcpServers: [] }, 2);
+        await client.readLine(); // consume session/update notification
+        await client.request("session/set_mode", { modeId: "full-access" }, 3);
+        const first = await runPrompt(client, "Read the app file in the other checkout.", TIMEOUT);
+        expect(first.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests[1]!.body).toContain(marker);
+
+        rmSync(outsideRules);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const second = await runPrompt(client, "Run the second probe.", TIMEOUT);
+        expect(second.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(3);
+        expect(gateway.requests[2]!.body).not.toContain("deleted or emptied");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a rule file the total limit left out is never sent as a diff later",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-dropped-rule-diff-");
+      const body = (name: string) =>
+        `${name}_RULE_SENTINEL\nline two\n` + "padding line for the rule file\n".repeat(46);
+      for (const name of ["sub", "two"]) {
+        mkdirSync(join(root.workspace, name), { recursive: true });
+        writeFileSync(join(root.workspace, name, "AGENTS.md"), body(name.toUpperCase()));
+        writeFileSync(join(root.workspace, name, "file.txt"), `${name} file\n`);
+      }
+      const gateway = startFakeGateway([
+        finalText("first turn complete"),
+        finalText("second turn complete"),
+        finalText("third turn complete"),
+      ]);
+      const attach = (name: string) => ({
+        type: "resource",
+        resource: {
+          uri: pathToFileURL(join(root.workspace, name, "file.txt")).href,
+          mimeType: "text/plain",
+          text: `${name} file`,
+        },
+      });
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+          args: ["--context-limit", "project_instructions_total_bytes=2000", "acp"],
+        });
+        await startAutoSession(client);
+        const first = await runPromptBlocks(client, [
+          { type: "text", text: "Inspect both attached files." },
+          attach("sub"),
+          attach("two"),
+        ], TIMEOUT);
+        expect(first.promptResult.result.stopReason).toBe("end_turn");
+        // The limit keeps one folder file and leaves the other out.
+        const firstBody = gateway.requests[0]!.body;
+        const sent = ["SUB", "TWO"].filter((name) => firstBody.includes(`${name}_RULE_SENTINEL`));
+        expect(sent).toHaveLength(1);
+        const dropped = sent[0] === "SUB" ? "two" : "sub";
+
+        await runPrompt(client, "Run the second probe.", TIMEOUT);
+        writeFileSync(
+          join(root.workspace, dropped, "AGENTS.md"),
+          body(dropped.toUpperCase()).replace("line two", "line TWO EDITED"),
+        );
+        const third = await runPrompt(client, "Run the third probe.", TIMEOUT);
+        expect(third.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(3);
+        const thirdBody = gateway.requests[2]!.body;
+        expect(thirdBody).not.toContain("+line TWO EDITED");
+        expect(thirdBody).not.toContain(`project-rules-update from=\\"${dropped}/AGENTS.md\\"`);
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();

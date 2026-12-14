@@ -3544,9 +3544,9 @@ const App = struct {
         self.model_cache.markHeldModelQueryStale();
     }
 
-    /// Cancels a provider switch still preparing when the screen moves from
-    /// `leaving` to another agent, as the held `/model <name>` below is
-    /// dropped. Never fails.
+    /// Ends a provider switch or team change still preparing when the screen
+    /// moves from `leaving` to another agent, as the held `/model <name>`
+    /// below is dropped. Never fails.
     pub fn dropProviderPreparationForScreenChange(self: *App, leaving: *agents.Agent) void {
         AuthAppRuntime.dropPreparationForScreenChange(self, leaving);
     }

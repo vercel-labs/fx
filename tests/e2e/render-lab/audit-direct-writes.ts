@@ -614,10 +614,19 @@ function visibleStdio(scopes: StdioProvenance[]): VisibleStdio {
   };
 }
 
+/**
+ * The last name of `path`, such as `out` in `S.out`, `&out`, or `out.?`: a
+ * pointer to a name, an optional's unwrap, and a pointer's dereference hold
+ * what the name holds.
+ */
+function lastName(path: string): string {
+  return path.replace(/^&/, "").replace(/(?:\.[?*])+$/, "").split(".").at(-1)!;
+}
+
 function callsAcquirer(code: string, visible: VisibleStdio): boolean {
   if (!visible.anyAcquirer) return false;
-  for (const match of code.matchAll(/\b([A-Za-z_][A-Za-z0-9_]*)\s*\(/g)) {
-    if (visible.isAcquirer(match[1]!)) return true;
+  for (const match of code.matchAll(/\b([A-Za-z_][A-Za-z0-9_.?*]*)\s*\(/g)) {
+    if (visible.isAcquirer(lastName(match[1]!))) return true;
   }
   return false;
 }
@@ -626,16 +635,20 @@ function callsAcquirer(code: string, visible: VisibleStdio): boolean {
 const stdioFile = String.raw`std\.Io\.File\.(?:stdout|stderr)`;
 const stdioAcquirer = new RegExp(`^${stdioFile}$`);
 const stdioHandle = new RegExp(String.raw`^${stdioFile}\s*\(\s*\)$`);
-// A name or a path, such as `out`, `self.stdout_file`, or `out.?`, that a write takes.
-const handlePath = /^[A-Za-z_][A-Za-z0-9_.?*]*$/;
+// A name or a path, such as `out`, `self.stdout_file`, `out.?`, or `&out`,
+// that an assignment reads.
+const handlePath = /^&?[A-Za-z_][A-Za-z0-9_.?*]*$/;
+// A call of a name or a path with no arguments, such as `S.out()`.
+const pathCall = /^([A-Za-z_][A-Za-z0-9_.?*]*)\s*\(\s*\)$/;
 // The last name of a path that only a stdio handle has.
 const stdioOnlyName = String.raw`(?:stdout|stderr)(?:_file)?`;
 const stdioOnlyHandle = new RegExp(`^${stdioOnlyName}$`);
-// An assignment of a path whose last name, before any `.?` or `.*`, only a
-// stdio handle has, such as `const h = stdout.*;`: it gives a file with no
-// stdio acquisition a stdio name.
+// An assignment of a path or a pointer to one whose last name, before any
+// `.?` or `.*`, only a stdio handle has, such as `const h = stdout.*;` or
+// `const p = &self.stdout_file;`: it gives a file with no stdio acquisition a
+// stdio name.
 const stdioNameAssignment = new RegExp(
-  String.raw`=\s*(?:[A-Za-z_][A-Za-z0-9_.?*]*\.)?${stdioOnlyName}(?:\.[?*])*\s*;`,
+  String.raw`=\s*&?(?:[A-Za-z_][A-Za-z0-9_.?*]*\.)?${stdioOnlyName}(?:\.[?*])*\s*;`,
 );
 
 /** Records the stdio name that `const target = expression;` makes in `scope`; true when it acquires stdio. */
@@ -654,17 +667,18 @@ function recordAssignment(
     return true;
   }
 
-  const called = /^([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)$/.exec(expression)?.[1];
-  if (called && visible.isAcquirer(called)) {
+  const called = pathCall.exec(expression)?.[1];
+  if (called && visible.isAcquirer(lastName(called))) {
     scope.handles.add(target);
     return true;
   }
 
-  if (visible.isAcquirer(expression)) {
+  if (!handlePath.test(expression)) return false;
+  if (visible.isAcquirer(lastName(expression))) {
     scope.acquirers.add(target);
     return true;
   }
-  if (handlePath.test(expression) && namesStdioHandle(expression, visible)) {
+  if (namesStdioHandle(expression, visible)) {
     scope.handles.add(target);
   }
   return false;
@@ -719,14 +733,12 @@ const bufferedAcquisitions = new RegExp(primitiveText.bufferedAcquisition.source
 
 /**
  * Whether `path`, a name or a path such as `self.stdout_file` that a write or
- * a buffered writer takes, is a stdio handle: by its last name, a handle
- * the part can see or a name that only a stdio handle has. An optional's
- * unwrap or a pointer's dereference, such as `out.?` or `out.*`, reads the
- * handle that its name holds.
+ * a buffered writer takes, is a stdio handle: by its last name (`lastName`),
+ * a handle the part can see or a name that only a stdio handle has.
  */
 function namesStdioHandle(path: string, visible: VisibleStdio): boolean {
-  const name = path.replace(/(?:\.[?*])+$/, "").split(".").at(-1);
-  return name !== undefined && (visible.isHandle(name) || stdioOnlyHandle.test(name));
+  const name = lastName(path);
+  return visible.isHandle(name) || stdioOnlyHandle.test(name);
 }
 
 /**
