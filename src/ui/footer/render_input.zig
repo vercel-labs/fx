@@ -1337,11 +1337,11 @@ pub fn activityProjectionLabel(projection: ActivityProjection) ?[]const u8 {
 test "skillsMenuProjection mirrors runtime menu state" {
     var skills = [_]skill_runtime.Skill{
         .{ .name = "managed", .description = "managed desc", .path = "/tmp/managed/SKILL.md", .source = .global_fx },
-        .{ .name = "workspace", .description = "workspace desc", .path = "/tmp/workspace/SKILL.md", .source = .workspace_shared },
+        .{ .name = "workspace", .description = "workspace desc", .path = "/tmp/workspace/SKILL.md", .source = .workspace_fx },
     };
     var runtime: skill_runtime.Runtime = .{ .items = &skills };
     runtime.menu.active = true;
-    runtime.menu.source_filter = .workspace;
+    runtime.menu.source_filter = .fx;
     runtime.menu.selected_index = 1;
     runtime.menu.window_start = 1;
 
@@ -1349,7 +1349,7 @@ test "skillsMenuProjection mirrors runtime menu state" {
 
     try std.testing.expect(projection.active);
     try std.testing.expectEqual(@as(usize, skills.len), projection.items.len);
-    try std.testing.expectEqual(skill_runtime.SkillMenuSourceFilter.workspace, projection.source_filter);
+    try std.testing.expectEqual(skill_runtime.SkillMenuSourceFilter.fx, projection.source_filter);
     try std.testing.expectEqual(@as(usize, 1), projection.selected_index);
     try std.testing.expectEqual(@as(usize, 1), projection.window_start);
     try std.testing.expectEqualStrings("work", projection.query);

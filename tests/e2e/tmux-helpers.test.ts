@@ -35,6 +35,7 @@ import { endedJsonlLineTexts, firstCompleteJsonlLine, parseCompleteJsonlLines, p
 import { endedLogLines, logLines, rootSessionIds, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
 import { endPending, untilStopped } from "./fixtures/held-replies";
 import { readTapeFrames } from "./render-lab/tape";
+import { terminalModeWithoutPendin } from "./terminal-mode";
 import {
   buildObservedCommand,
   buildTmuxLaunchCommand,
@@ -732,6 +733,45 @@ tmuxTest("the launched process PID skips a shell that runs the pane command as a
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+tmuxTest("the launched process PID skips the wrapper shell when the temp folder's name holds a single quote", async () => {
+  // The wrapper shell names its exit status file as the shell quotes it,
+  // `'…it'\''s…'`, which does not hold the path itself. With a stderr file,
+  // the pane's shell runs that wrapper as its child.
+  const dir = mkdtempSync(join(tmpdir(), "fx-pane-it's-"));
+  const stderrPath = join(dir, "stderr.log");
+  writeFileSync(stderrPath, "");
+  const savedTmpdir = process.env.TMPDIR;
+  process.env.TMPDIR = dir;
+  let session: TmuxSession | undefined;
+  try {
+    session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 200, isolated: true, stderrPath });
+  } finally {
+    if (savedTmpdir === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = savedTmpdir;
+  }
+  try {
+    // The watcher starts the command just after the pane starts.
+    let pid = 0;
+    const deadline = Date.now() + 5_000;
+    while (pid === 0) {
+      try {
+        pid = session.processPid();
+      } catch (err) {
+        if (Date.now() > deadline) throw err;
+        await Bun.sleep(25);
+      }
+    }
+    const name = execFileSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim();
+    expect(name.split("/").at(-1)).toBe("sleep");
+  } finally {
+    try {
+      await session.kill();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });
 
@@ -3750,3 +3790,36 @@ test("no file under tests/ or benchmarks/ runs tmux except through tmux-helpers.
   // It reads every source file under tests/ and benchmarks/, which on a
   // loaded runner can pass Bun's 5 s default (FXC-4159).
 }, 30_000);
+
+test("terminalModeWithoutPendin clears only Darwin PENDIN (0x20000000) and keeps every other bit and field exact", () => {
+  const before =
+    "gfmt1:cflag=4b00:iflag=6b02:lflag=5cf:oflag=3:discard=f:dsusp=19:eof=4:eol=0:eol2=ff:erase=7f:intr=3:kill=15:lnext=16:min=1:quit=1c:reprint=12:start=11:status=14:stop=13:susp=1a:time=0:werase=17:ispeed=38400:ospeed=38400";
+  const withPendin = before.replace("lflag=5cf", "lflag=200005cf");
+  expect(terminalModeWithoutPendin(withPendin)).toBe(before);
+  expect(terminalModeWithoutPendin(before)).toBe(before);
+  expect(terminalModeWithoutPendin("gfmt1:lflag=20000000:oflag=3")).toBe("gfmt1:lflag=0:oflag=3");
+
+  // Every other lflag bit must still cause a mismatch: -icanon (0x100),
+  // -echo (0x8), -isig (0x80), adjacent high bit (0x40000000), and bit 32+.
+  for (const leaked of ["200004cf", "200005c7", "2000054f", "600005cf", "1200005cf"]) {
+    expect(terminalModeWithoutPendin(before.replace("lflag=5cf", `lflag=${leaked}`))).not.toBe(before);
+  }
+
+  // Every other stty -g field must still cause a mismatch.
+  for (const [orig, changed] of [
+    ["cflag=4b00", "cflag=4b01"],
+    ["iflag=6b02", "iflag=6b00"],
+    ["oflag=3", "oflag=2"],
+    ["min=1", "min=0"],
+    ["time=0", "time=1"],
+    ["ispeed=38400", "ispeed=9600"],
+    ["ospeed=38400", "ospeed=9600"],
+  ]) {
+    expect(terminalModeWithoutPendin(withPendin.replace(orig, changed))).not.toBe(before);
+  }
+
+  // Linux stty -g (non-gfmt1) passes through unchanged.
+  const linux = "4500:5:bf:8a3b:3:1c:7f:15:4:0:1:0:11:13:1a:0:12:f:17:16:0:0:0:0:0:0:0:0:0:0:0:0:0:0:0:0";
+  expect(terminalModeWithoutPendin(linux)).toBe(linux);
+  expect(terminalModeWithoutPendin("4500:5:bf:200005cf:3")).toBe("4500:5:bf:200005cf:3");
+});

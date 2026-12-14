@@ -2357,6 +2357,42 @@ test "common Stop handler errors fail open" {
     }
 }
 
+test "the step after a tool step starts out of the tools phase, before its compaction and its request" {
+    const alloc = std.testing.allocator;
+    // The turn starts the way the worker loop starts one, and the agent takes its cancel flag and events from it.
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    try worker.admitInteractivePrompt(alloc, try ownedWorkerPrompt(alloc, "user prompt"));
+    const work = (try worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedQueuedWork;
+    defer worker_runtime.freeWorkItem(alloc, work);
+
+    const calls = [_]ToolCall{toolCall("call_only", "terminal", "{\"action\":\"exec\",\"command\":\"only\"}")};
+    const completions = [_]FakeCompletion{ .{ .tool_calls = &calls }, .{ .content = "It ran." } };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.steering_worker = &worker;
+    const plans = [_]FakeExecPlan{.{ .result = .{ .model_output = "only ran" } }};
+    hooks.exec_plans = &plans;
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.cancel_flag = &worker.worker_cancel_requested;
+    var job = fixture.job();
+    job.turn_id = work.prompt.turn_id;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+    worker.finishProcessing();
+
+    // Step 1 worked on its tool call; step 2 began once every tool of step 1 had ended, so from its start, through
+    // its compaction and up to its request, a steer reads no tools to wait for.
+    try std.testing.expectEqual(@as(usize, 2), hooks.admitted_by_worker);
+    try std.testing.expectEqual(@as(?bool, false), hooks.tools_phase_at_admit[0]);
+    try std.testing.expectEqual(@as(?bool, false), hooks.tools_phase_at_admit[1]);
+    try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
+    try std.testing.expect(std.mem.findScalar(types.TurnPhase, hooks.turn_phases.items, .running) != null);
+}
+
 /// A prompt the worker owns, allocated the way its queue frees it.
 fn ownedWorkerPrompt(alloc: std.mem.Allocator, text: []const u8) !worker_runtime.QueuedPrompt {
     return .{
