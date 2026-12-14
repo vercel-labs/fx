@@ -16,8 +16,9 @@ nothing when a check fails:
   build.zig, the CI path filters, the boundary checks, the count baselines,
   the model drivers, and the docs. Each old path, or a path under an old
   folder, becomes the new one. Files that must stay as they are keep their
-  text: the E2E tests and TLA+ models that the arch-v2 rules freeze, and
-  CHANGELOG.md, whose entries name the paths of their time. They are listed
+  text: the E2E tests and TLA+ models that the arch-v2 rules freeze,
+  CHANGELOG.md, whose entries name the paths of their time, and this script's
+  own tests, whose fixture paths stand only for themselves. They are listed
   when they name an old path.
 - scripts/unit_test_weights.json names unit test groups from src/: a group
   whose moved files all go to one new group is renamed.
@@ -67,7 +68,10 @@ from scripts.zig_imports import show_error  # noqa: E402
 DETECTORS = ("scripts/detect-ci-need.sh", "scripts/detect-session-compat-need.sh")
 DETECTOR_HELPER = "scripts/clean-git.sh"
 WEIGHTS = "scripts/unit_test_weights.json"
-KEEP_AS_WRITTEN = ("CHANGELOG.md",)
+# CHANGELOG.md names the paths of its time. The script's own tests use paths
+# such as src/acp/ in fixtures that stand only for themselves, and a move PR
+# could not fix them if a rewrite broke them.
+KEEP_AS_WRITTEN = ("CHANGELOG.md", "scripts/tests/test_arch_move.py")
 # While the arch-v2 runner exists, its list of frozen files is the one list.
 # Task 11 of the plan removes it, and then every file is rewritten.
 ARCH_V2_RULES = "ci/arch-v2/pr_rules.py"

@@ -243,6 +243,19 @@ class RootPathsTest(unittest.TestCase):
                 self.assertIn(f"  {where}\n", out)
             self.assertIn("check it by hand:\n  sdk/tests/symbols.mjs:1", out)
 
+    def test_these_tests_keep_their_fixtures_through_any_move(self) -> None:
+        # Their fixture paths, such as src/acp/, stand only for themselves:
+        # a later real move that rewrote them would fail the enforced check,
+        # and a move PR cannot fix a test (RULES 1.5, 1a.3).
+        own = "scripts/tests/test_arch_move.py"
+        text = 'FIXTURE = "src/acp/x.zig"\nGROUP = "core/app"\n'
+        with tempfile.TemporaryDirectory() as folder:
+            repo = make_repo(pathlib.Path(folder), {"src/acp/x.zig": "", own: text})
+            status, out, err = move(repo, "src/acp/ -> src/protocol/acp/\n")
+            self.assertEqual(status, 0, err)
+            self.assertEqual(read(repo, own), text)
+            self.assertIn(f"  {own}:1\n", out)
+
     def test_unit_test_weights_follow_a_group_that_moves_whole(self) -> None:
         tracked = {"src/acp/x.zig", "src/acp/x/inner.zig", "src/core/app/a.zig", "src/core/app/b.zig"}
         text = '{\n  "run_seconds": {\n    "acp/x": 3.0,\n    "core/app": 9.0\n  }\n}\n'
@@ -465,9 +478,10 @@ REAL_MOVE_MIN_BYTES = 2000
 
 
 def pick_real_move(repo: pathlib.Path, paths: set[tuple[str, str]]) -> tuple[str, str]:
-    """The smallest file in src/ that another file imports and that imports
-    from a parent folder, and its place in PROBE_FOLDER. The test picks it
-    when it runs, so no later change to the tree leaves it stale."""
+    """The smallest file in src/ that another file imports, that imports
+    from a parent folder, and that the script can plan to move, and its place
+    in PROBE_FOLDER. The test picks it when it runs, so no later change to the
+    tree leaves it stale."""
     imported = {target for source, target in paths if source != target}
     found = []
     for path in sorted(imported):
@@ -475,10 +489,16 @@ def pick_real_move(repo: pathlib.Path, paths: set[tuple[str, str]]) -> tuple[str
             text = zig_text.read(repo / path)
             if len(text) >= REAL_MOVE_MIN_BYTES and '@import("../' in text:
                 found.append((len(text), path))
-    if not found:
-        raise AssertionError("no file in src/ imports from a parent folder")
-    old = min(found)[1]
-    return old, PROBE_FOLDER + posixpath.basename(old)
+    refused = []
+    for _, old in sorted(found):
+        new = PROBE_FOLDER + posixpath.basename(old)
+        try:
+            arch_move.make_plan(repo, [(old, new)])
+        except arch_move.MoveError as error:
+            refused.append(f"{old}: {error}")
+            continue
+        return old, new
+    raise AssertionError("no file in src/ that imports from a parent folder can move: " + "; ".join(refused[:3]))
 
 
 class RealMoveTest(unittest.TestCase):
