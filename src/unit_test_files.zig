@@ -355,6 +355,7 @@ test {
     _ = @import("core/input/text_boundaries.zig");
     _ = @import("core/input/text_scalar.zig");
     _ = @import("core/input/vertical_navigation.zig");
+    _ = @import("core/live_steering/live_steering.zig");
     _ = @import("core/mcp/access_policy.zig");
     _ = @import("core/mcp/atomic_value.zig");
     _ = @import("core/mcp/catalog_state.zig");
@@ -398,6 +399,7 @@ test {
     _ = @import("core/mcp_host/owner_test_controls.zig");
     _ = @import("core/mcp_host/owner_wire.zig");
     _ = @import("core/mcp_host/runtime.zig");
+    _ = @import("core/mcp_host/saved_tool_names.zig");
     _ = @import("core/mcp_host/share_key.zig");
     _ = @import("core/mcp_host/shared_servers.zig");
     _ = @import("core/mcp_host/sign_in_events.zig");
@@ -536,6 +538,8 @@ test {
     _ = @import("core/session/v1_conversion.zig");
     _ = @import("core/session/web_fetch_artifacts.zig");
     _ = @import("core/session/write_test_controls.zig");
+    _ = @import("core/session_usage/decimal.zig");
+    _ = @import("core/session_usage/session_usage.zig");
     _ = @import("core/shared/agent_frame.zig");
     _ = @import("core/shared/ascii_case.zig");
     _ = @import("core/shared/base64_decode.zig");

@@ -169,10 +169,12 @@ const max_error_detail_bytes: usize = 64 * 1024;
 /// detail becomes a fixed message.
 const max_masked_secret_bytes: usize = 16 * 1024;
 
-/// Caller owns the bounded diagnostic, with each of `secrets` masked in the
-/// whole of it. Normalize JSON before masking so later diagnostic decoding
-/// cannot restore an escaped credential: the parse reads the whole text and
-/// cuts none of it.
+/// Caller owns the bounded diagnostic, which holds none of `secrets` and no
+/// secret of a shape `text_utils.maskSecrets` knows. Each JSON string and key
+/// is masked after it is decoded, so later diagnostic decoding cannot restore
+/// an escaped secret, and the detail stays valid JSON; the parse reads the
+/// whole text and cuts none of it. `secrets` are masked with asterisks first,
+/// then the other shapes, and once more over the whole detail.
 pub fn redact_error_detail(alloc: Allocator, raw: []const u8, secrets: []const []const u8) Allocator.Error![]u8 {
     if (raw.len > max_error_detail_bytes) return alloc.dupe(u8, "Provider error details exceeded the local limit");
     for (secrets) |value| if (value.len > max_masked_secret_bytes) return alloc.dupe(u8, "Provider error details exceeded the local limit");
@@ -187,7 +189,14 @@ pub fn redact_error_detail(alloc: Allocator, raw: []const u8, secrets: []const [
         else => if (json_shaped) return alloc.dupe(u8, "Provider error details could not be decoded") else null,
     };
     defer if (parsed) |*value| value.deinit();
-    const detail = if (parsed) |value| try std.json.Stringify.valueAlloc(wiped, value.value, .{}) else try alloc.dupe(u8, raw);
+    const detail = if (parsed) |*value| detail: {
+        try maskJsonSecrets(value.arena.allocator(), &value.value, secrets);
+        break :detail try std.json.Stringify.valueAlloc(wiped, value.value, .{});
+    } else detail: {
+        var masked_arena: std.heap.ArenaAllocator = .init(wiped);
+        defer masked_arena.deinit();
+        break :detail try alloc.dupe(u8, try maskSecretText(masked_arena.allocator(), raw, secrets));
+    };
     if (detail.len > max_error_detail_bytes) {
         secret_wipe.zeroAndFree(alloc, detail);
         return alloc.dupe(u8, "Provider error details exceeded the local limit");
@@ -195,6 +204,34 @@ pub fn redact_error_detail(alloc: Allocator, raw: []const u8, secrets: []const [
     errdefer secret_wipe.zeroAndFree(alloc, detail);
     try maskHeldSecrets(alloc, detail, secrets);
     return detail;
+}
+
+/// Masks each of `secrets` and every other secret in every string of
+/// `value`, object keys included, in place. `arena` owns the masked strings
+/// and the rebuilt objects.
+fn maskJsonSecrets(arena: Allocator, value: *std.json.Value, secrets: []const []const u8) Allocator.Error!void {
+    switch (value.*) {
+        .string => |text| value.* = .{ .string = try maskSecretText(arena, text, secrets) },
+        .array => |*items| for (items.items) |*item| try maskJsonSecrets(arena, item, secrets),
+        .object => |*fields| {
+            var masked: std.json.ObjectMap = .empty;
+            for (fields.keys(), fields.values()) |key, *field| {
+                try maskJsonSecrets(arena, field, secrets);
+                try masked.put(arena, try maskSecretText(arena, key, secrets), field.*);
+            }
+            value.* = .{ .object = masked };
+        },
+        else => {},
+    }
+}
+
+/// `text` with each of `secrets` masked first, as `maskHeldSecrets` masks
+/// them, with asterisks of their length, then every secret
+/// `text_utils.maskSecrets` knows. `arena` owns the result.
+fn maskSecretText(arena: Allocator, text: []const u8, secrets: []const []const u8) Allocator.Error![]const u8 {
+    const copy = try arena.dupe(u8, text);
+    try maskHeldSecrets(arena, copy, secrets);
+    return text_utils.maskSecrets(arena, copy);
 }
 
 /// Masks each of `secrets`, the keys a request sent, in the whole of `text`,
@@ -326,6 +363,29 @@ test "chat completions error masking survives JSON and recovery decoding" {
     const bounded = try redact_error_detail(alloc, nested, &.{"alpha"});
     defer alloc.free(bounded);
     try std.testing.expectEqualStrings("Provider error details exceeded the nesting limit", bounded);
+}
+
+test "redact_error_detail masks every known token shape, in JSON strings and keys and in plain text" {
+    const alloc = std.testing.allocator;
+    const github = "ghp_" ++ text_utils.repeat("Fk0", 12);
+    const json_detail = try redact_error_detail(
+        alloc,
+        "{\"error\":{\"message\":\"rejected \\u0076ck_fxsentinel0d7shapes00000001 and " ++ github ++ "\",\"sk-fxsentinel0d7shape0002\":1}}",
+        &.{"credential-not-quoted"},
+    );
+    defer alloc.free(json_detail);
+    for ([_][]const u8{ "ck_fxsentinel0d7shapes00000001", github, "sk-fxsentinel0d7shape0002" }) |token| {
+        try std.testing.expect(std.mem.find(u8, json_detail, token) == null);
+    }
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_detail, .{});
+    defer parsed.deinit();
+    const error_object = parsed.value.object.get("error").?.object;
+    try std.testing.expectEqualStrings("rejected [redacted] and [redacted]", error_object.get("message").?.string);
+    try std.testing.expect(error_object.get("[redacted]") != null);
+
+    const plain = try redact_error_detail(alloc, "rejected AIzaSyD-fake0fake1fake2fake3fake4fake56 here", &.{"credential-not-quoted"});
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings("rejected [redacted] here", plain);
 }
 
 test "redact_error_detail wipes its JSON-quoted credential copy before it is freed" {
