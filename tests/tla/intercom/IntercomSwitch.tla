@@ -21,12 +21,12 @@
 (*   malformed            the file is not JSON fx can read as settings     *)
 (*   unreadable           fx can't open it as a regular file               *)
 (*                                                                         *)
-(* Design "a" is the code: a value of the wrong type makes the whole       *)
-(* profile invalid, as for every typed switch, so a launch refuses to      *)
-(* start. Design "b" ignores a wrong-type intercom value alone, with a     *)
-(* notice, and starts with Intercom off. "current" is fx before this       *)
-(* change, which did not know the key. tests/tla/drivers/intercom/         *)
-(* switch.ts walks the built fx along this model.                          *)
+(* Design "b" is the code: a value of the wrong type is ignored alone,     *)
+(* with a notice, and fx starts with Intercom off. Design "a" is the rule  *)
+(* of every other typed switch, where such a value makes the whole profile *)
+(* invalid, so a start refuses. "current" is fx before this change, which  *)
+(* did not know the key. tests/tla/drivers/intercom/switch.ts walks the    *)
+(* built fx along this model.                                              *)
 (***************************************************************************)
 EXTENDS Naturals
 
@@ -204,8 +204,8 @@ RefusedWritesNothing ==
 \* A save keeps the profile's other settings.
 OthersKept == profile \in Writable => kept
 
-\* Design "b"'s extra promise: a value of the wrong type leaves Intercom off
-\* and fx still starts. Design "a" breaks it on purpose (design-a-starts.cfg).
+\* A value of the wrong type leaves Intercom off and fx still starts. Design
+\* "a" breaks it (design-a-starts.cfg).
 InvalidValueStillStarts ==
     [][act'.name = "Launch" /\ profile # "malformed" => launched' # "refused"]_vars
 =============================================================================

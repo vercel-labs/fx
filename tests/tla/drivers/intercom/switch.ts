@@ -19,14 +19,15 @@
 //   bun tests/tla/drivers/intercom/switch.ts [--walks N] [--steps N] [--seed S] [--verbose]
 //   bun tests/tla/drivers/intercom/switch.ts --self-check
 //
-// --self-check also walks fx along walk-b.cfg (design b, which the code is
-// not) and along walk-mutant-*.cfg, each a model with one planted bug, and
+// The code is design b, so the walk follows walk-b.cfg. --self-check also
+// walks fx along walk-a.cfg (design a, which the code is not) and along
+// walk-mutant-*.cfg, each a model with one planted bug, and
 // fails unless each of those walks fails: the driver can tell the code from
 // a model it does not follow.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadGraph } from "../graph.mjs";
-import { binary, targetHelpers, testEnvironment } from "../lib/context";
+import { binary, targetHelpers, targetModule, testEnvironment } from "../lib/context";
 import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
 
 const SPEC_DIR = join(TLA_ROOT, "intercom");
@@ -59,6 +60,7 @@ type Act = { name: string; word?: string; value?: string; proc?: number };
 type Model = { profile: string; entry: string; project: string; kept: boolean; procs: Record<string, string> | string[]; result: string; launched: string; act: Act };
 
 const { TmuxSession } = await targetHelpers();
+const { waitForCondition } = await targetModule("fixtures/shared-helpers.ts");
 
 async function graphOf(cfg: string) {
   const dir = outDir(`intercom-switch-${cfg}`);
@@ -197,28 +199,23 @@ class Code {
       remainOnExit: true,
       startupWaitMs: 0,
     });
-    const deadline = Date.now() + START_TIMEOUT_MS;
-    for (;;) {
-      const values = launchValues(trace);
-      if (values.length > 0) {
-        this.sessions.set(proc, { session, trace, value: values[0]! });
-        this.launched = values[0]!;
-        return;
-      }
-      if (session.paneStatus().dead) {
-        await session.kill();
-        const said = existsSync(stderr) ? readFileSync(stderr, "utf8") : "";
-        if (said !== "fx: invalid profile configuration\n") this.problems.push(`fx ended at start without the refusal: ${JSON.stringify(said)}`);
-        this.launched = "refused";
-        return;
-      }
-      if (Date.now() > deadline) {
-        this.problems.push(`fx neither started nor refused within ${START_TIMEOUT_MS} ms: ${(await session.capturePane()).trim()}`);
-        await session.kill();
-        return;
-      }
-      await Bun.sleep(25);
+    // fx traces the switch once it read it, or ends at once when it refuses.
+    await waitForCondition(() => launchValues(trace).length > 0 || session.paneStatus().dead, START_TIMEOUT_MS);
+    const values = launchValues(trace);
+    if (values.length > 0) {
+      this.sessions.set(proc, { session, trace, value: values[0]! });
+      this.launched = values[0]!;
+      return;
     }
+    if (!session.paneStatus().dead) {
+      this.problems.push(`fx neither started nor refused within ${START_TIMEOUT_MS} ms: ${(await session.capturePane()).trim()}`);
+      await session.kill();
+      return;
+    }
+    await session.kill();
+    const said = existsSync(stderr) ? readFileSync(stderr, "utf8") : "";
+    if (said !== "fx: invalid profile configuration\n") this.problems.push(`fx ended at start without the refusal: ${JSON.stringify(said)}`);
+    this.launched = "refused";
   }
 
   private async quit(proc: number) {
@@ -226,8 +223,7 @@ class Code {
     if (!running) throw new Error(`process ${proc} is not running`);
     this.sessions.delete(proc);
     await running.session.sendText("/quit");
-    const deadline = Date.now() + START_TIMEOUT_MS;
-    while (!running.session.paneStatus().dead && Date.now() < deadline) await Bun.sleep(25);
+    if (!(await waitForCondition(() => running.session.paneStatus().dead, START_TIMEOUT_MS))) this.problems.push(`process ${proc} did not end after /quit`);
     await running.session.kill();
   }
 
@@ -339,13 +335,13 @@ async function walk(cfg: string, count: number) {
   return { ...(await walkCode(graph, count)), states };
 }
 
-const main = await walk("walk-a", walks);
-console.log(`walk-a: ${main.failed ? "FAIL" : "ok"}, ${main.states} model states, ${main.steps} steps on the real fx, ${main.covered} of ${main.totalEdges} edges; steps: ${JSON.stringify(main.tally)}`);
+const main = await walk("walk-b", walks);
+console.log(`walk-b: ${main.failed ? "FAIL" : "ok"}, ${main.states} model states, ${main.steps} steps on the real fx, ${main.covered} of ${main.totalEdges} edges; steps: ${JSON.stringify(main.tally)}`);
 let ok = !main.failed;
 
 if (selfCheck && ok) {
   quietFailure = !verbose;
-  for (const cfg of ["walk-b", "walk-mutant-workspace-entry", "walk-mutant-default-on", "walk-mutant-refused-write", "walk-mutant-live-read"]) {
+  for (const cfg of ["walk-a", "walk-mutant-workspace-entry", "walk-mutant-default-on", "walk-mutant-refused-write", "walk-mutant-live-read"]) {
     const run = await walk(cfg, walks * 3);
     console.log(`${cfg}: ${run.failed ? "ok, the code does not follow it" : "FAIL, the code followed a model it should break"} (${run.steps} steps)`);
     if (!run.failed) ok = false;

@@ -47,14 +47,19 @@ test("experimental.intercom is on only when the profile's own settings.json hold
   expect(await resolved('{"experimental":{"intercom":false}}')).toEqual(off);
   expect(await resolved('{"experimental":{"intercom":true}}')).toEqual(on);
 
-  // A value that is not a boolean makes the profile invalid: `fx config get`
-  // ignores the file, reports off, and says why, and an interactive start
-  // refuses, as for every typed switch (tests/tla/intercom/IntercomSwitch.tla
-  // design-a-starts). A file that is not JSON at all is covered by the
-  // loader's own test, since `fx config` refuses to read it.
-  for (const bad of ['{"experimental":{"intercom":"true"}}', '{"experimental":{"intercom":1}}', '{"experimental":true}']) {
-    expect(await resolved(bad)).toEqual({ ...off, stderr: "fx: ~/.fx/settings.json is ignored: fx can't read it as settings\n" });
+  // A value that is not a boolean is ignored alone: the switch stays off, the
+  // rest of the profile loads, and fx names the value
+  // (tests/tla/intercom/IntercomSwitch.tla InvalidValueStillStarts).
+  for (const [bad, shown] of [['"true"', '"true"'], ["1", "1"], ["null", "null"], ['"\\u001b[31m"', '"\\u001b[31m"']]) {
+    expect(await resolved(`{"theme":"light","experimental":{"intercom":${bad}}}`)).toEqual({
+      ...off,
+      stderr: `fx: ~/.fx/settings.json: experimental.intercom is ignored, since ${shown} isn't true or false, so Intercom stays off; other settings still load\n`,
+    });
   }
+  // An experimental group that is not an object still makes fx ignore the
+  // file, as for every switch. A file that is not JSON at all is covered by
+  // the loader's own test, since `fx config` refuses to read it.
+  expect(await resolved('{"experimental":true}')).toEqual({ ...off, stderr: "fx: ~/.fx/settings.json is ignored: fx can't read it as settings\n" });
 
   // A repository's .fx.json never changes it, and fx says so.
   expect(await resolved(null, '{"experimental":{"intercom":true}}')).toEqual({
@@ -72,16 +77,19 @@ test("experimental.intercom is on only when the profile's own settings.json hold
   });
 }, TIMEOUT);
 
-// The setting absent, and set to true only where fx must not read it.
-for (const [label, setup] of [
-  ["absent", (_profile: Profile) => {}],
+// The setting absent, set to true only where fx must not read it, and set to
+// a value that isn't true or false, which fx ignores with a notice.
+for (const [label, setup, notice] of [
+  ["absent", (_profile: Profile) => {}, false],
   [
     "set only in .fx.json and a workspace entry",
     (profile: Profile) => {
       writeFileSync(join(profile.workspace, ".fx.json"), JSON.stringify({ experimental: { intercom: true } }));
       profile.settings({ workspaces: { [profile.workspace]: { experimental: { intercom: true } } } });
     },
+    false,
   ],
+  ["set to the string \"true\"", (profile: Profile) => profile.settings({ experimental: { intercom: "true" } }), true],
 ] as const) {
   test.skipIf(!tmuxAvailable())(`with experimental.intercom ${label}, fx keeps @ files, /agents, and resume, and shows nothing of Intercom`, async () => {
     const profile = new Profile("off");
@@ -92,6 +100,8 @@ for (const [label, setup] of [
       writeFileSync(join(profile.workspace, "src", "backend.ts"), "export {};\n");
       const shell = await profile.launch();
       const session = shell.session;
+      // fx starts; a value it ignored shows as a configuration issue.
+      if (notice) await session.waitForText("1 configuration issue", TIMEOUT);
 
       // `@` offers files and no sessions.
       await session.sendLiteral("@back");
