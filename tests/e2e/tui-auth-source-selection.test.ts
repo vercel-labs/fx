@@ -2767,6 +2767,96 @@ tmuxTest("out of credits after a /fork made inside a second instance offers a sw
   await switchToCodexAndSendAgain(prompt, 4);
 }, TIMEOUT * 3);
 
+// A team pick that still prepares when the person leaves its instance ends
+// there, with its notice on the screen that asked and nothing on the one shown
+// next. On Codex the pick also switches to AI Gateway, so it is a provider
+// switch; on AI Gateway it is a team change, which closing the team list for
+// the screen change cancels.
+for (const { what, provider, notice } of [
+  { what: "a provider switch through a team pick", provider: "codex", notice: "Provider not changed: you left this chat before the switch finished." },
+  { what: "a team change", provider: "gateway", notice: "Team not changed: you left this chat before the change finished." },
+] as const) {
+  tmuxTest(`leaving an instance while ${what} still prepares ends it on that instance's screen only`, async () => {
+    let armed = false;
+    let listAsked!: () => void;
+    const asked = new Promise<void>((resolve) => (listAsked = resolve));
+    let releaseList!: () => void;
+    const released = new Promise<void>((resolve) => (releaseList = resolve));
+    home = mkdtempSync(join(tmpdir(), "fx-team-pick-left-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    // AI Gateway's model list, held once armed: the team pick prepares until
+    // the test lets it go.
+    gateway = startFakeGateway([], {
+      models: async () => {
+        if (armed) {
+          armed = false;
+          listAsked();
+          await released;
+        }
+        return [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }];
+      },
+    });
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
+      teams: [
+        { id: "team_alpha", slug: "alpha-team", name: "Alpha Team" },
+        { id: "team_beta", slug: "beta-team", name: "Beta Team" },
+      ],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_alpha");
+    chatgptOauth = startFakeChatGptOAuth();
+    writeSeededChatGptLogin(home);
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({
+      provider,
+      models: { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" },
+    }), { mode: 0o600 });
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, { ...chatgptOauth.env, FX_MODEL: undefined, FX_TEST_INSTANCES: "2" });
+    const enter = async (row: "Up" | "Down", label: string) => {
+      await session!.sendKeys("C-x");
+      await session!.waitForPane((pane) => pane.includes("fx 2"), TIMEOUT);
+      await session!.sendKeys(row);
+      await session!.sendKeys("Enter");
+      await session!.waitForText(label, TIMEOUT);
+      await session!.waitForComposer(TIMEOUT);
+    };
+    try {
+      await session.waitForText("fx 1/2", TIMEOUT);
+      await enter("Down", "fx 2/2");
+      // Enter on oauth lists the teams.
+      await session.sendLiteral("/provider vercel oauth");
+      await session.waitForPane((pane) => pane.includes("┃ /provider vercel oauth") && /^\s+oauth/m.test(pane), TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForPane((pane) => pane.includes("alpha-team") && pane.includes("beta-team"), TIMEOUT);
+      await session.sendLiteral("beta");
+      await session.waitForPane((pane) => pane.includes("beta-team") && !pane.includes("alpha-team"), TIMEOUT);
+      armed = true;
+      await session.sendKeys("Enter");
+      await asked;
+      await enter("Up", "fx 1/2");
+      releaseList();
+      const first = await session.captureFullScrollback();
+      expect(first).not.toContain("not changed: you left this chat");
+      expect(first).not.toContain("Provider preparation cancelled");
+      await enter("Down", "fx 2/2");
+      const second = await session.waitForText(notice, TIMEOUT);
+      expect(second).not.toContain("Provider preparation cancelled");
+      expect(second).not.toContain("Switched to");
+      // The pick ended, so the first instance still shows nothing of it.
+      await enter("Up", "fx 1/2");
+      const firstAgain = await session.captureFullScrollback();
+      expect(firstAgain).not.toContain("not changed: you left this chat");
+      expect(firstAgain).not.toContain("Provider preparation cancelled");
+      expect(JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")).team_id).toBe("team_alpha");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } catch (err) {
+      console.error(await session.captureFullScrollback());
+      throw err;
+    } finally {
+      releaseList();
+    }
+  }, TIMEOUT * 3);
+}
+
 tmuxTest("Enter on an empty composer still resends a content-filter wait", async () => {
   const blocked = () => fakeGatewaySse([{ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } }]);
   await startWaitingForProviderSwitch("fx-filter-enter-", [blocked, blocked, blocked, blocked, () => fakeGatewayFinalText("FILTER_ANSWERED_AFTER_ENTER")]);
