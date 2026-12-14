@@ -19,10 +19,10 @@ CRC_FIELD = ',"crc":"'
 
 def payload_of(line: str) -> str:
     """The bytes a line's checksum covers, after checking it as fx does."""
-    assert line.endswith('"}\n'), line
     at = line.rindex(CRC_FIELD)
     payload = line[:at]
-    assert int(line[at + len(CRC_FIELD):-3], 16) == bench.crc32c(payload.encode()), line
+    if not line.endswith('"}\n') or int(line[at + len(CRC_FIELD):-3], 16) != bench.crc32c(payload.encode()):
+        raise AssertionError(f"not a framed line: {line!r}")
     return payload
 
 
