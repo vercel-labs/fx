@@ -43,6 +43,7 @@ import { childLines, childWork, copyV1Fixture, endedLogLines, logLines, logLines
 import { bearer, rotateFxLogin, startFakeIssuer, storedFxLoginToken, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { ignoresFileModes } from "./file-modes";
 import { processAlive } from "./process-alive";
+import { PROVIDER_KEY_ERROR_SHOWN, PROVIDER_KEY_MARK, providerKeyErrorResponse } from "./provider-key-error";
 import {
   canonicalSubagentIdForStore,
   FAKE_GATEWAY_MODEL,
@@ -11385,6 +11386,29 @@ describe("acp: model-independent", () => {
         expect(refused.messages.map((message) => message.text)).toEqual(["AI_GATEWAY_API_KEY authentication failed · HTTP 401"]);
 
         expect(gateway.requests).toHaveLength(4);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "an HTTP failure that ends an ACP turn masks every key of fx's providers it quotes, as fx ask does",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-provider-keys-");
+      const gateway = startFakeGateway([providerKeyErrorResponse]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startNoticeSession(client, root.workspace, { session: { notices: {} } });
+
+        const refused = await noticeTurn(client, "Fail on the quoted keys.");
+        expect(JSON.stringify(refused).includes(PROVIDER_KEY_MARK)).toBe(false);
+        expect(refused.notices).toEqual([]);
+        expect(refused.messages.map((message) => message.text).join("").trim()).toBe(PROVIDER_KEY_ERROR_SHOWN);
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
