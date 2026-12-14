@@ -1177,13 +1177,15 @@ class Tree:
         self.facts: dict[str, zig_facts.Facts] = {}
         self.parsed: dict[str, list[Import]] = {}
         self.reals: dict[str, str | None] = {}
+        self.listings: dict[tuple[str, ...], list[str]] = {}
         self.listed: dict[tuple[str, ...], list[str]] = {}
 
-    def files(self, *pathspecs: str) -> list[str]:
-        """Every Zig file git lists for `pathspecs`, tracked or untracked but
-        not ignored, by its exact name."""
-        if pathspecs in self.listed:
-            return self.listed[pathspecs]
+    def listing(self, *pathspecs: str) -> list[str]:
+        """Every name git lists for `pathspecs`, tracked or untracked but not
+        ignored, as git writes it, and nothing read from the disk. The check
+        runs git only here."""
+        if pathspecs in self.listings:
+            return self.listings[pathspecs]
         try:
             result = child_process.run(
                 ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *pathspecs],
@@ -1199,8 +1201,14 @@ class Tree:
         if result.returncode != 0:
             reason = result.stderr.decode("utf-8", "surrogateescape").strip()
             raise CheckError(f"git ls-files failed with status {result.returncode}" + (f": {reason}" if reason else ""))
-        names = (os.fsdecode(name) for name in result.stdout.split(b"\0") if name)
-        self.listed[pathspecs] = sorted({name for name in names if name.endswith(".zig") and self.is_file(name)})
+        self.listings[pathspecs] = [os.fsdecode(name) for name in result.stdout.split(b"\0") if name]
+        return self.listings[pathspecs]
+
+    def files(self, *pathspecs: str) -> list[str]:
+        """Every Zig file git lists for `pathspecs` (`listing`), by its exact
+        name, that is a file."""
+        if pathspecs not in self.listed:
+            self.listed[pathspecs] = sorted({name for name in self.listing(*pathspecs) if name.endswith(".zig") and self.is_file(name)})
         return self.listed[pathspecs]
 
     def mode(self, path: str) -> int | None:
@@ -1220,14 +1228,26 @@ class Tree:
         mode = self.mode(path)
         return mode is not None and stat.S_ISREG(mode)
 
+    def plain(self, path: str) -> None:
+        """Fails the check unless `path` is one a rule may name (`need_plain`),
+        after git listed the tree once, with nothing in the tree read: a file
+        that cannot be read elsewhere in the tree fails only a rule that reads
+        it. Outside a repository git's error is
+        the one shown, whatever the order a rule checks its paths in: a rule
+        path is not in the tree there only because git cannot say what is
+        (#6286's review). git is asked for the whole tree, never for `path`,
+        which can hold a NUL byte. Every check of a rule path starts here."""
+        self.listing(".")
+        need_plain(path)
+
     def need(self, path: str, folder: bool = False) -> None:
         """Fails the check unless `path` is in the tree, as a folder or a file:
         a rule about a module that moved would check nothing. Every path a
-        rule names comes here: it must be one a rule may name (`need_plain`,
-        which `Tree.sources`, `front_door`, and `name_front_door` also check
+        rule names comes here: it must be one a rule may name (`Tree.plain`,
+        which `Tree.sources`, `front_door`, and `name_front_door` also call
         before git reads the path), and it must not lead through a link.
         Otherwise the rule would guard nothing."""
-        need_plain(path)
+        self.plain(path)
         there = (self.root / path).is_dir() if folder else self.is_file(path)
         if not there:
             raise CheckError(f"{path} is named in a boundary rule but is not in the tree")
@@ -1251,7 +1271,7 @@ class Tree:
         # A path no file matches fails before git reads it, which could
         # refuse it as outside the repository or list nothing for it.
         for name in (sources,) if isinstance(sources, str) else sources:
-            need_plain(name)
+            self.plain(name)
         if isinstance(sources, str):
             # git is asked first, so outside a repository its error is the one shown.
             files = self.files(pathspec(sources))
@@ -1344,8 +1364,8 @@ class Tree:
 def front_door(tree: Tree, rule: FrontDoor) -> list[str]:
     door = f"{rule.folder}/{rule.door}"
     # Before git reads the folder (Tree.sources).
-    need_plain(rule.folder)
-    need_plain(rule.door)
+    tree.plain(rule.folder)
+    tree.plain(rule.door)
     sources = tree.files(".", pathspec(rule.folder, exclude=True), pathspec(UNIT_TEST_LIST, exclude=True), pathspec(FUZZ_ROOT, exclude=True))
     tree.need(rule.folder, folder=True)
     tree.need(door)
@@ -1361,13 +1381,11 @@ def front_door(tree: Tree, rule: FrontDoor) -> list[str]:
 
 
 def own_imports(tree: Tree, rule: OwnImports) -> list[str]:
-    # A path the rule allows must be one a rule may name, there, and not
-    # through a link, as every rule path is (Tree.need): otherwise it allows
-    # nothing.
-    for path in rule.paths:
-        tree.need(path)
     found = []
     sources = tree.sources(rule.sources)
+    # A path the rule allows must be one a rule may name, there, and not
+    # through a link, as every rule path is: otherwise it allows nothing.
+    need_paths(tree, rule)
     tree.load(sources)
     for source in sources:
         home = source.rsplit("/", 1)[0] if isinstance(rule.sources, tuple) else rule.sources
@@ -1400,6 +1418,7 @@ class PathKind(enum.Enum):
 # them, and what the list may hold. An entry of a list is a path, or a
 # tuple whose first item is the path.
 RULE_PATHS: dict[type, tuple[tuple[str, PathKind], ...]] = {
+    OwnImports: (("paths", PathKind.FILE),),
     NoReach: (("banned", PathKind.PLACE), ("step_banned", PathKind.PLACE)),
     Scan: (("allowed", PathKind.PLACE), ("allowed_in", PathKind.FILE)),
     DoorScan: (("allowed", PathKind.PLACE), ("allowed_in", PathKind.FILE), ("allowed_decls", PathKind.FILE)),
@@ -1682,7 +1701,7 @@ def names_constant(tree: Tree, source: str, value: tuple[str, ...], rule: NameFr
 
 def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
     # Before git reads it (Tree.sources).
-    need_plain(rule.module)
+    tree.plain(rule.module)
     sources = tree.files(".", pathspec(rule.module, exclude=True))
     tree.need(rule.module)
     tree.load([*sources, rule.module])
