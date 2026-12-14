@@ -599,6 +599,11 @@ pub const Session = struct {
         return s.appendChecked(events, null);
     }
 
+    /// Returns once every line appended so far is synced (`Session.syncWritten`).
+    pub fn syncWritten(s: Session) AppendError!void {
+        return s.inner.syncWritten();
+    }
+
     /// Import only, before `publishImport`: appends a batch stamped with its
     /// original time. It stays in memory until the publish (D59).
     pub fn appendAt(s: Session, events: []const Event, ts_ms: u64) AppendError!u64 {
