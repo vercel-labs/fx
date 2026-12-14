@@ -4721,8 +4721,10 @@ pub const Runtime = struct {
         adopted,
         /// The selection is on another provider, so it stays as it is.
         other_provider,
-        /// The selection is on the same provider with another authority,
-        /// such as a team the person chose since the worker read it.
+        /// The selection no longer takes it: there is none, such as after
+        /// the person signed out since the worker read it, or it is on the
+        /// same provider with another authority, such as a team the person
+        /// chose since then.
         authority_changed,
     };
 
@@ -5473,6 +5475,51 @@ test "a hidden worker's own refreshed sign-in passes another provider's selectio
     defer other_account.deinit(alloc);
     try std.testing.expectEqual(Runtime.WorkerAdoption.authority_changed, runtime.adoptWorkerRefresh(alloc, &other_account));
     try std.testing.expectEqualStrings("codex-new", runtime.selected_credential.?.token);
+}
+
+test "a hidden worker refuses a teamless fx login or a refresh for a request that named no account, with or without a selection" {
+    // The deep review of #6142: another Vercel account's fx login, saved
+    // before its team was chosen, went out on a hidden fx login request with
+    // that request's old team.
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    var teamless_fx_login = try makeTestCredential(alloc, "other-account-fx", .fx_login, null, null);
+    defer teamless_fx_login.deinit(alloc);
+    var codex_without_account = try makeTestCredential(alloc, "codex-no-account", .chatgpt_subscription, null, null);
+    defer codex_without_account.deinit(alloc);
+    var codex = try makeTestCredential(alloc, "codex-new", .chatgpt_subscription, null, null);
+    codex.account_id = try alloc.dupe(u8, "acct_1");
+    defer codex.deinit(alloc);
+    const fx_job: auth_transition.WorkerSignIn = .{ .source = .fx_login, .account_id = null };
+    const codex_job_without_account: auth_transition.WorkerSignIn = .{ .source = .chatgpt_subscription, .account_id = null };
+
+    // No selection, such as after `/logout vercel` on the fork on screen.
+    try std.testing.expect(runtime.selected_credential == null);
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(fx_job, teamless_fx_login));
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(codex_job_without_account, codex_without_account));
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(codex_job_without_account, codex));
+
+    // Another provider's selection: the fork on screen runs Google.
+    var google = try makeTestCredential(alloc, "google-selected", .google_subscription, null, null);
+    google.account_id = try alloc.dupe(u8, "sub-1");
+    _ = runtime.adoptCredential(alloc, &google);
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(fx_job, teamless_fx_login));
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(codex_job_without_account, codex_without_account));
+    // The request's own account still passes.
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.worker_only, runtime.workerRefreshDecision(.{ .source = .chatgpt_subscription, .account_id = "acct_1" }, codex));
+
+    // A teamless fx login selected on the same provider does not let a
+    // teamless refresh through either.
+    var selected_teamless = try teamless_fx_login.clone(alloc);
+    _ = runtime.adoptCredential(alloc, &selected_teamless);
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.refuse, runtime.workerRefreshDecision(fx_job, teamless_fx_login));
+    // The selection's own team does.
+    var team_login = try makeTestCredential(alloc, "fx-team", .fx_login, "team_1", "team-one");
+    defer team_login.deinit(alloc);
+    var selected_team = try team_login.clone(alloc);
+    _ = runtime.adoptCredential(alloc, &selected_team);
+    try std.testing.expectEqual(auth_transition.WorkerRefresh.share, runtime.workerRefreshDecision(fx_job, team_login));
 }
 
 fn makeTestCredential(
