@@ -46,8 +46,7 @@ fn runClipboardCopy(
         return error.CopyFailed;
     };
     var child = spawned.child;
-    defer child_wait.killAndReap(&child, "clipboard copy");
-    defer process_group.release(spawned.slot);
+    defer process_group.killAndReap(&child, spawned.slot, "clipboard copy");
 
     const stdin = child.stdin orelse {
         debug_trace.logf("host", "clipboard copy failed reason=stdin_unavailable", .{});
@@ -184,8 +183,7 @@ fn run_clipboard_process(
         .stderr = .pipe,
     }, .{});
     var child = spawned.child;
-    defer child_wait.killAndReap(&child, "clipboard file copy");
-    defer process_group.release(spawned.slot);
+    defer process_group.killAndReap(&child, spawned.slot, "clipboard file copy");
     defer close_clipboard_process_streams(&child);
 
     const term = try child_wait.waitWithDeadline(&child, deadline);
@@ -317,8 +315,7 @@ fn run_clipboard_read(
         .stderr = .pipe,
     }, .{});
     var child = spawned.child;
-    defer child_wait.killAndReap(&child, "clipboard text read");
-    defer process_group.release(spawned.slot);
+    defer process_group.killAndReap(&child, spawned.slot, "clipboard text read");
     defer close_clipboard_process_streams(&child);
 
     const output = try collect_clipboard_read_output(alloc, &child, deadline, max_stdout_bytes);
@@ -659,6 +656,38 @@ test "native clipboard copy delivers a large text in order to a helper that read
     const copied = try tmp.dir.readFileAlloc(io, "copied.bin", alloc, .limited(one_mebibyte_bytes + 1));
     defer alloc.free(copied);
     try std.testing.expectEqualSlices(u8, text, copied);
+}
+
+/// What `process_group.test_before_kill` saw: whether it ran, and whether the
+/// process door still listed the child it was about to kill.
+var kill_seen: std.atomic.Value(bool) = .init(false);
+var listed_at_kill: std.atomic.Value(bool) = .init(false);
+
+fn recordListedAtKill(pid: std.posix.pid_t) void {
+    listed_at_kill.store(process_group.stopOfListedForTest(pid) != null, .seq_cst);
+    kill_seen.store(true, .seq_cst);
+}
+
+fn expectListedAtKill() !void {
+    try std.testing.expect(kill_seen.load(.seq_cst));
+    try std.testing.expect(listed_at_kill.load(.seq_cst));
+    kill_seen.store(false, .seq_cst);
+    listed_at_kill.store(false, .seq_cst);
+}
+
+test "each clipboard helper still lists a child that outlives its deadline when it kills it" {
+    const alloc = std.testing.allocator;
+    kill_seen.store(false, .seq_cst);
+    process_group.test_before_kill = recordListedAtKill;
+    defer process_group.test_before_kill = null;
+    const sleeper: []const []const u8 = &.{ "/bin/sh", "-c", "exec sleep 30" };
+
+    try std.testing.expectError(error.CopyFailed, runClipboardCopy(sleeper, testReadDeadline(100), "text"));
+    try expectListedAtKill();
+    try std.testing.expectError(error.Timeout, run_clipboard_process(alloc, sleeper, testReadDeadline(100)));
+    try expectListedAtKill();
+    try std.testing.expectError(error.Timeout, run_clipboard_read(alloc, sleeper, testReadDeadline(100), 1024));
+    try expectListedAtKill();
 }
 
 test "the clipboard helpers hold at the process door once a close saved" {
