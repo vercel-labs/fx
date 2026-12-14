@@ -49,15 +49,33 @@ test("visibleText leaves no byte of ESC 7, ESC ( B, or a CSI with an intermediat
   expect(visibleText("pa01\x1b7pa02\x1b(Bpa03\x1b[2 qpa04")).toBe("pa01pa02pa03pa04");
 });
 
+// FXC-4600: a trace line with no fx output after it woke no wait on macOS.
+test("waitFor sees a change that no event announces", async () => {
+  let ready = false;
+  const waiting = waitFor(() => ready, "an unannounced change", new Promise<never>(() => {}));
+  ready = true;
+  await waiting;
+}, 5_000);
+
+// On macOS, Bun watches a directory through FSEvents, which reports a write
+// only when the writer closes the file, and fx keeps its trace open. So a
+// wait also checks again on this interval.
+const RECHECK_MS = 25;
+
 // The test's own timeout bounds every wait.
-async function waitFor(check: () => boolean, label: string): Promise<void> {
-  const exited = ptyFx!.exited.then(() => `fx exited while waiting for ${label}`);
-  while (!check()) {
-    const reason = await Promise.race([
-      new Promise<null>((resolve) => waiters.push(() => resolve(null))),
-      exited,
-    ]);
-    if (reason) throw new Error(reason);
+async function waitFor(check: () => boolean, label: string, fxExited: Promise<unknown> = ptyFx!.exited): Promise<void> {
+  const exited = fxExited.then(() => `fx exited while waiting for ${label}`);
+  const recheck = setInterval(wake, RECHECK_MS);
+  try {
+    while (!check()) {
+      const reason = await Promise.race([
+        new Promise<null>((resolve) => waiters.push(() => resolve(null))),
+        exited,
+      ]);
+      if (reason) throw new Error(reason);
+    }
+  } finally {
+    clearInterval(recheck);
   }
 }
 
