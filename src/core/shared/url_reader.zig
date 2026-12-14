@@ -296,13 +296,13 @@ pub fn maskSecretsKeepingShownUrls(arena: std.mem.Allocator, text: []const u8) s
         // it. No secret value runs past a line break.
         const line_start = if (std.mem.findLastAny(u8, text[0..start], "\r\n")) |at| at + 1 else 0;
         if (text_utils.secretValueCovers(text[line_start..], start - line_start)) continue;
-        try out.appendSlice(arena, try text_utils.maskSecrets(arena, text[masked_from..start]));
+        try out.appendSlice(arena, try text_utils.maskSecretsCutShort(arena, text[masked_from..start]));
         try out.appendSlice(arena, span);
         masked_from = end;
         kept_any = true;
     }
-    if (!kept_any) return text_utils.maskSecrets(arena, text);
-    try out.appendSlice(arena, try text_utils.maskSecrets(arena, text[masked_from..]));
+    if (!kept_any) return text_utils.maskSecretsCutShort(arena, text);
+    try out.appendSlice(arena, try text_utils.maskSecretsCutShort(arena, text[masked_from..]));
     return out.items;
 }
 
@@ -1405,6 +1405,24 @@ test "maskSecretsKeepingShownUrls masks a URL that is the value of a sensitive a
     // A shown URL after an assignment that is not sensitive stays whole.
     const plain = "NEXT=https://example.com/p?token=[redacted]&b=1";
     try std.testing.expectEqualStrings(plain, try maskSecretsKeepingShownUrls(arena, plain));
+}
+
+test "maskSecretsKeepingShownUrls masks a key or a URL credential that a cut marker ends" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const shown = "https://example.com/p?a&token=[redacted]&b=1";
+    for ([_]struct { text: []const u8, secret: []const u8 }{
+        .{ .text = "web_fetch failed: key ghp_SplitSecret123456... was rejected", .secret = "ghp_Sp" },
+        .{ .text = "fetched " ++ shown ++ " then key ghp_SplitSecret123456\u{2026} failed", .secret = "ghp_Sp" },
+        .{ .text = "key sk-proj-abc... then " ++ shown, .secret = "sk-proj" },
+        .{ .text = "fetch https://alice:S3cretPass... failed", .secret = "S3cret" },
+    }) |case| {
+        const masked = try maskSecretsKeepingShownUrls(arena, case.text);
+        try std.testing.expect(std.mem.find(u8, masked, case.secret) == null);
+        try std.testing.expect(std.mem.find(u8, masked, "[redacted]") != null);
+        if (std.mem.find(u8, case.text, shown) != null) try std.testing.expect(std.mem.find(u8, masked, shown) != null);
+    }
 }
 
 test "url_reader reads the parts of a URL as slices of it" {
