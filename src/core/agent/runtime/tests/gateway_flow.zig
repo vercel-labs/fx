@@ -7203,7 +7203,7 @@ test "a named skill's text stays in the turn once after an in-turn compaction cu
         .name = "requested-workflow",
         .description = "Requested workflow",
         .path = path,
-        .source = .workspace_shared,
+        .source = .workspace_fx,
     }};
     const original_result = "RECENT_ONLY\n" ++ text_utils.repeat("r", 10_000);
     var gateway = FakeGateway.init(alloc, &.{
@@ -8626,7 +8626,7 @@ test "explicit skill loads publish one interactive summary without extra tool ca
         .name = "requested-workflow",
         .description = "Requested workflow",
         .path = path,
-        .source = .workspace_shared,
+        .source = .workspace_fx,
     }};
     const read_call = [_]ToolCall{toolCall("status_read", "read_file", "{\"path\":\"file.txt\"}")};
     var gateway = FakeGateway.init(alloc, &.{
@@ -9304,7 +9304,7 @@ test "processQueuedPrompt prepares each origin skill catalog with its supplied m
                 .name = name,
                 .description = description,
                 .path = try std.Io.Dir.path.join(scratch.allocator(), &.{ case.workspace, "skills", name }),
-                .source = .workspace_shared,
+                .source = .workspace_fx,
             };
         }
         const completions = [_]FakeCompletion{.{ .content = "Final" }};

@@ -513,6 +513,55 @@ pub const Entry = struct {
     open_as: ?[]const u8 = null,
 };
 
+/// One MCP server's tool names, from a list fx already held when the menu was
+/// made. A model that sees only a server's name cannot tell that a request
+/// for its app is a request for it (`tests/evals/mcp-routing.test.ts`).
+pub const ServerTools = struct {
+    server: []const u8,
+    tools: []const []const u8,
+};
+
+/// The menu entry for MCP server `name`: its tool count and tool names when
+/// `known` holds its list, its name alone otherwise. The description is
+/// allocated in `arena`.
+pub fn mcpServerEntry(arena: Allocator, name: []const u8, known: []const ServerTools) Allocator.Error!Entry {
+    const tools = for (known) |server| {
+        if (std.mem.eql(u8, server.server, name)) break server.tools;
+    } else return .{ .kind = .mcp_server, .name = name };
+    if (tools.len == 0) return .{ .kind = .mcp_server, .name = name };
+    return .{
+        .kind = .mcp_server,
+        .name = name,
+        .tool_count = tools.len,
+        .description = try std.mem.join(arena, ", ", tools),
+    };
+}
+
+test "an MCP server's menu line names its tools when fx holds its list" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const known = [_]ServerTools{
+        .{ .server = "paper", .tools = &.{ "create_frame", "get_selection", "write_html" } },
+        .{ .server = "empty", .tools = &.{} },
+    };
+    const entries = [_]Entry{
+        try mcpServerEntry(arena, "paper", &known),
+        try mcpServerEntry(arena, "linear", &known),
+        try mcpServerEntry(arena, "empty", &known),
+    };
+    const menu = try render(arena, &entries, .{});
+    try std.testing.expectEqualStrings(
+        "<toolbox>\n" ++
+            "MCP servers\n" ++
+            "- paper (3 tools): create_frame, get_selection, write_html\n" ++
+            "- linear\n" ++
+            "- empty\n" ++
+            "</toolbox>\n",
+        menu[intro.len + mcp_call_hint.len ..],
+    );
+}
+
 /// The most a rendered menu may take; `renderBounded` lists fewer entries of
 /// each kind until it fits.
 pub const max_menu_bytes = 32 * 1024;
