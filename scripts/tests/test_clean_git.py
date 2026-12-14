@@ -140,7 +140,7 @@ class GitDoorTests(unittest.TestCase):
 # runs the next one (with its options), or after variable assignments; as
 # git, \\git, "git", or a path to it.
 SHELL_DOOR = "scripts/clean-git.sh"
-RUNNER = r"(?:then|do|else|if|elif|while|until|exec|command(?:\s+-p)?|eval|nohup|timeout(?:\s+-[ks]\s+\S+|\s+-\S+)*\s+\S+|stdbuf(?:\s+-\S+)*|time(?:\s+-p)?|nice(?:\s+-n\s*\S+)?|sudo(?:\s+-u\s+\S+|\s+-\S+)*|xargs(?:\s+-\S+)*|env(?:\s+-u\s+\S+|\s+-\S+|\s+\w+=\S*)*|(?:ba)?sh\s+-c)"
+RUNNER = r"(?:then|do|else|if|elif|while|until|exec|command(?:\s+-p)?|eval|nohup|timeout(?:\s+-[ks]\s+\S+|\s+-\S+)*\s+\S+|stdbuf(?:\s+-[oei]\s+\S+|\s+-\S+)*|time(?:\s+-p)?|nice(?:\s+-n\s*\S+)?|sudo(?:\s+-u\s+\S+|\s+-\S+)*|xargs(?:\s+-\S+)*|env(?:\s+-u\s+\S+|\s+-\S+|\s+\w+=\S*)*|(?:ba)?sh\s+-c)"
 ASSIGNMENTS = r"(?:\w+=(?:'[^']*'|\"[^\"]*\"|\S*)\s+)*"
 SHELL_GIT = re.compile(rf"(?:^|[;&|({{!`]|\$\(|\b{RUNNER}\s)\s*{ASSIGNMENTS}[\"']?\\?(?:[^\s\"';&|()]*/)?git[\"']?(?=\s|$)")
 # The scripts that may fetch with fetch_git, which keeps the shell's
@@ -215,7 +215,7 @@ class ShellGitDoorTests(unittest.TestCase):
             "env -i git status", "env -u GIT_DIR git status", "FOO=1 git status", "GIT_TERMINAL_PROMPT=0 git fetch x",
             "nice git status", "nohup git status", "sudo git status", "time -p git log", "xargs -0 git rm",
             'eval "git status"', "bash -c 'git status'", "timeout 60 git ls-remote origin", "timeout -k 5 60 git log",
-            "command -p git status", "stdbuf -oL git log",
+            "command -p git status", "stdbuf -oL git log", "stdbuf -o L -e 0 git log",
         )
         for line in runs:
             with self.subTest(line):
