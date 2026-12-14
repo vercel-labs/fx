@@ -214,6 +214,33 @@ pub fn settleOpenPasteAtExit() void {
     if (outcome.end == .stopped) dropQueuedInputTraced(fd, "cancel");
 }
 
+/// How a `[y/N]` prompt's read of an open paste ended.
+pub const PromptPasteEnd = enum { ended, input_gone };
+
+/// A `[y/N]` prompt outside fx ask found a paste still open: reads and drops
+/// the input through `marks` until the paste's end marker came and nothing
+/// waits, with no timer and the exit notice (vercel-labs/fx/206). The
+/// prompt's close signals end it: their handler puts back the terminal mode
+/// saved here (`giveBackTerminal`) and ends fx. Never its bytes in the trace.
+pub fn readPromptPasteToEnd(fd: std.posix.fd_t, marks: *paste_marks.Tracker) PromptPasteEnd {
+    if (comptime builtin.target.os.tag == .wasi) return .ended;
+    const saved = io_mod.tcgetattr(fd) catch null;
+    const takes_mode = saved != null and !giveback.own_mode_saved.load(.acquire);
+    if (takes_mode) {
+        giveback.own_mode = saved.?;
+        giveback.own_mode_saved.store(true, .release);
+    }
+    defer if (takes_mode) giveback.own_mode_saved.store(false, .release);
+    const paste_fd = giveback.paste_mode_fd.load(.acquire);
+    const notice_fd = if (paste_fd >= 0) paste_fd else std.posix.STDERR_FILENO;
+    // Nothing sets it: a close signal ends fx through its handler instead,
+    // and poll(2) skips the wake fd -1.
+    const never_stops: std.atomic.Value(bool) = .init(false);
+    const outcome = readOpenPasteToEnd(fd, marks, -1, &never_stops, notice_fd);
+    debug_trace.logf("decision", "open paste at a [y/N] prompt read bytes={d} ended={s} waited={}", .{ outcome.dropped, @tagName(outcome.end), outcome.waited });
+    return if (outcome.end == .input_gone) .input_gone else .ended;
+}
+
 /// A close signal's step before the give-back: a paste that fx read part of
 /// is not waited for (R2.5), its queued rest is dropped, so the shell runs
 /// none of it (vercel-labs/fx/188). With `may_trace`, on a plain thread, the

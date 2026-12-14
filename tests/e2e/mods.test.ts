@@ -735,6 +735,113 @@ describe("fx mod add on a live terminal", () => {
     }
   }, 60_000);
 
+  /// A git first on PATH that notes its pid in `started`, waits until the
+  /// test makes `go`, then runs the real git: a fetch as slow as the test
+  /// wants.
+  function slowGit(f: Fixture): { bin: string; started: string; go: string } {
+    const found = spawnSync("/bin/sh", ["-c", "command -v git"], { encoding: "utf8" });
+    expect(found.status).toBe(0);
+    const bin = join(f.home, "slow-git-bin");
+    const started = join(f.home, "git-started");
+    const go = join(f.home, "git-go");
+    writeFile(bin, "git", `#!/bin/sh\necho $$ >> '${started}'\nwhile [ ! -e '${go}' ]; do sleep 0.01; done\nexec '${found.stdout.trim()}' "$@"\n`, true);
+    return { bin, started, go };
+  }
+
+  // Paste mode is on from the command's start, so a paste that begins while
+  // fx fetches has markers. One still open when the question shows is read
+  // to its end marker, the answer is no, and none of it reaches the shell
+  // (vercel-labs/fx/206). The test sends markers only when paste mode is on,
+  // as a terminal does.
+  test("a paste that starts while fx mod add fetches and ends after the question shows is read to its end, so none of it reaches the shell", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const repo = makeRepo(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      const git = slowGit(f);
+      const dir = join(f.home, "live");
+      mkdirSync(dir, { recursive: true });
+      const left = 'old=$(stty -g); stty -icanon -echo min 0 time 5; left=$(dd bs=256 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n"); stty "$old"';
+      const script = `export PATH="$2:/usr/bin:/bin"; "$0" mod add "$1"; status=$?; ${left}; printf '\\n__LEFT_[%s]__ __STATUS_[%s]__\\n' "$left" "$status"`;
+      const session = await PtySession.launch({ bin: "/bin/sh", args: ["-c", script, FX_BIN, `file://${repo}`, git.bin], env: definedEnv(f.env), cwd: f.workspace, dir });
+      try {
+        expect(await waitForCondition(() => existsSync(git.started), 20_000)).toBe(true);
+        const marked = session.output().includes("\x1b[?2004h");
+        session.write(marked ? "\x1b[200~first line\r" : "first line\r");
+        writeFileSync(git.go, "");
+        expect(await waitForInstallQuestion(session)).toBe(true);
+        session.write(marked ? "; echo PWNED\r\x1b[201~" : "; echo PWNED\r");
+        expect(await session.waitForOutput((output) => /__STATUS_\[\d+\]__/.test(output), 45_000)).toBe(true);
+        const output = session.output();
+        expect({ marked, status: output.match(/__STATUS_\[(\d+)\]__/)?.[1], left: output.match(/__LEFT_\[([0-9a-f]*)\]__/)?.[1] }).toEqual({ marked: true, status: "1", left: "" });
+        expect(output).not.toMatch(/^PWNED/m);
+        expect(isModLink(f, "glm")).toBe(false);
+        expect(session.stderr()).toContain("Input from a paste was still arriving, so this counts as no.");
+      } finally {
+        await session.dispose();
+      }
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  // `--yes` asks nothing, so it writes no paste mode bytes, as before.
+  test("fx mod add --yes on a terminal writes no paste mode bytes", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      const dir = join(f.home, "live");
+      mkdirSync(dir, { recursive: true });
+      const session = await PtySession.launch({ bin: FX_BIN, args: ["mod", "add", "--yes", folder], env: definedEnv(f.env), cwd: f.workspace, dir });
+      try {
+        const exit = await session.waitForExit(45_000);
+        expect(exit?.code).toBe(0);
+        expect(isModLink(f, "glm")).toBe(true);
+        expect(session.output()).not.toContain("\x1b[?2004");
+        expect(session.stderr()).not.toContain("\x1b[?2004");
+      } finally {
+        await session.dispose();
+      }
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
+  // A Ctrl+C while fx fetches turns paste mode off and ends git's process
+  // group, which the terminal's Ctrl+C does not reach.
+  test("Ctrl+C while fx mod add fetches turns paste mode off and ends git", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    const pids: number[] = [];
+    try {
+      const repo = makeRepo(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      const git = slowGit(f);
+      const dir = join(f.home, "live");
+      mkdirSync(dir, { recursive: true });
+      const env = { ...definedEnv(f.env), PATH: `${git.bin}:${process.env.PATH ?? ""}` };
+      const session = await PtySession.launch({ bin: FX_BIN, args: ["mod", "add", `file://${repo}`], env, cwd: f.workspace, dir });
+      try {
+        expect(await waitForCondition(() => existsSync(git.started), 20_000)).toBe(true);
+        pids.push(Number(readFileSync(git.started, "utf8").split("\n")[0]));
+        expect(session.output()).toContain("\x1b[?2004h");
+        // The terminal driver sends a Ctrl+C as SIGINT.
+        process.kill(session.pid, "SIGINT");
+        const exit = await session.waitForExit(15_000);
+        expect(exit === null ? null : exit.signal ?? String(exit.code)).toMatch(/^(SIGINT|130)$/);
+        const output = session.output();
+        expect(output.lastIndexOf("\x1b[?2004l")).toBeGreaterThan(output.lastIndexOf("\x1b[?2004h"));
+        expect(await waitForCondition(() => pids.every((pid) => !processRuns(pid)), 3000)).toBe(true);
+        expect(isModLink(f, "glm")).toBe(false);
+      } finally {
+        await session.dispose();
+      }
+    } finally {
+      for (const pid of pids) {
+        // A git that is already gone is the expected case.
+        try { process.kill(pid, "SIGKILL"); } catch {}
+      }
+      f.close();
+    }
+  }, 60_000);
+
   test("the install question marks a paste, a pasted y installs nothing, and the mode goes off at the end", async () => {
     const f = fixture(() => completion("glm-model", "unused"));
     try {

@@ -71,7 +71,7 @@ pub const PromptVerb = enum { add, update };
 pub const PromptOps = struct {
     ctx: ?*anyopaque = null,
     is_tty: *const fn (?*anyopaque) error{TerminalHungUp}!bool = defaultIsTty,
-    confirm: *const fn (?*anyopaque, *Writer, PromptVerb, []const u8) anyerror!bool = defaultConfirm,
+    confirm: *const fn (?*anyopaque, *Writer, PromptVerb, []const u8, *decision_line.OneShot) anyerror!bool = defaultConfirm,
 };
 
 /// Asks whether the terminal that stdout or stderr writes to hung up: a write that
@@ -122,21 +122,20 @@ fn defaultIsTty(_: ?*anyopaque) error{TerminalHungUp}!bool {
     return stdinTtyOrHungUp(std.posix.STDIN_FILENO);
 }
 
-fn defaultConfirm(_: ?*anyopaque, err_writer: *Writer, verb: PromptVerb, mod_name: []const u8) anyerror!bool {
+fn defaultConfirm(_: ?*anyopaque, err_writer: *Writer, verb: PromptVerb, mod_name: []const u8, decision: *decision_line.OneShot) anyerror!bool {
     const label = switch (verb) {
         .add => "Install ",
         .update => "Update ",
     };
     // Only a "y" typed after the question shows, outside every paste,
     // installs (`decision_line.zig`).
-    var decision: decision_line.OneShot = .{};
     decision.begin();
     defer decision.end();
     try err_writer.print("\n{s}{f}? [y/N] ", .{ label, text_utils.terminalSafe(mod_name) });
     if (decision.notice()) |line| try err_writer.print("\n{s}", .{line});
     try err_writer.flush();
 
-    return readConfirmAnswer(&decision, std.Io.File.stdin());
+    return readConfirmAnswer(decision, std.Io.File.stdin());
 }
 
 fn readConfirmAnswer(decision: *decision_line.OneShot, file: std.Io.File) anyerror!bool {
@@ -830,6 +829,9 @@ noinline fn writeShowMissing(c: Context, arena: Allocator, name: []const u8, jso
 }
 
 noinline fn runAdd(c: Context, arena: Allocator, root: []const u8, arg: []const u8, yes: bool) !u8 {
+    var decision: decision_line.OneShot = .{};
+    beginQuestionSpan(c, yes, &decision);
+    defer decision.endSpan();
     var prep = switch (try mods.prepareInstall(arena, root, arg, c.cancel)) {
         .prepared => |p| p,
         .not_a_folder => |path| {
@@ -891,13 +893,15 @@ noinline fn runAdd(c: Context, arena: Allocator, root: []const u8, arg: []const 
             try c.out.print("\nRun /mods add {f} --yes to install.\n", .{text_utils.terminalSafe(arg)});
             return 0;
         }
-        if (!(try c.prompt.is_tty(c.prompt.ctx))) {
+        // A terminal the span found revoked is a hang-up, not a missing
+        // terminal: the question's read ends the command with 129.
+        if (!decision.span_input_gone and !(try c.prompt.is_tty(c.prompt.ctx))) {
             try c.err.writeAll(preview_text);
             try c.err.writeAll("\nCannot confirm installation without a terminal. Re-run with --yes to install.\n");
             return 1;
         }
         try c.err.writeAll(preview_text);
-        const confirmed = try c.prompt.confirm(c.prompt.ctx, c.err, .add, prep.manifest.name);
+        const confirmed = try c.prompt.confirm(c.prompt.ctx, c.err, .add, prep.manifest.name, &decision);
         if (!confirmed) {
             try c.err.writeAll("Cancelled.\n");
             return 1;
@@ -943,12 +947,15 @@ noinline fn writeBadMcp(c: Context, verb_name: []const u8, server: []const u8, r
 }
 
 noinline fn runUpdate(c: Context, arena: Allocator, root: []const u8, maybe_name: ?[]const u8, yes: bool) !u8 {
+    var decision: decision_line.OneShot = .{};
+    beginQuestionSpan(c, yes, &decision);
+    defer decision.endSpan();
     if (maybe_name) |name| {
         if (!mods.manifest.validName(name)) {
             try writeErrSafeLine(c, "update", "invalid mod name '", name, "'.");
             return 1;
         }
-        return switch (try runSingleUpdate(c, arena, root, name, yes, false)) {
+        return switch (try runSingleUpdate(c, arena, root, name, yes, false, &decision)) {
             .ok, .changed => 0,
             .shell_pending => 0,
             .failed => 1,
@@ -968,7 +975,7 @@ noinline fn runUpdate(c: Context, arena: Allocator, root: []const u8, maybe_name
         // Checked before each mod is prepared, so a hang-up after one mod's result line stops the batch before the
         // next mod fetches or changes anything (`tests/tla/cli_hangup/CliHangupEffects.tla` `NoEffectAfterGone`).
         try failIfStdioHungUp(c);
-        const outcome = try runSingleUpdate(c, arena, root, item.name, yes, true);
+        const outcome = try runSingleUpdate(c, arena, root, item.name, yes, true, &decision);
         // A mod's stderr lines (a refusal, a cancel, a failure) go out before the next mod's result line, so a shared terminal shows them in order.
         // A closed stderr loses only those lines, and a hang-up is caught by the next check.
         c.err.flush() catch {};
@@ -985,6 +992,14 @@ noinline fn runUpdate(c: Context, arena: Allocator, root: []const u8, maybe_name
     return if (any_failed) 1 else 0;
 }
 
+/// A command that may ask on the terminal turns paste mode on before it
+/// fetches, so a paste while it fetches has markers and never answers the
+/// question (vercel-labs/fx/206). `--yes` and fx's shell ask nothing.
+fn beginQuestionSpan(c: Context, yes: bool, decision: *decision_line.OneShot) void {
+    if (yes or c.surface == .shell) return;
+    decision.beginSpan();
+}
+
 const SingleUpdateOutcome = enum { ok, changed, shell_pending, failed };
 
 noinline fn runSingleUpdate(
@@ -994,6 +1009,7 @@ noinline fn runSingleUpdate(
     name: []const u8,
     yes: bool,
     batch: bool,
+    decision: *decision_line.OneShot,
 ) !SingleUpdateOutcome {
     const prep_res = try mods.prepareUpdate(arena, root, name, c.cancel);
     switch (prep_res) {
@@ -1025,7 +1041,7 @@ noinline fn runSingleUpdate(
                     try writeUpdatePreview(c.out, preview_text, diff);
                     try c.out.print("\nRun /mods update {f} --yes to update.\n", .{text_utils.terminalSafe(name)});
                     return .shell_pending;
-                } else if (!(try c.prompt.is_tty(c.prompt.ctx))) {
+                } else if (!decision.span_input_gone and !(try c.prompt.is_tty(c.prompt.ctx))) {
                     if (batch) {
                         try c.err.print(
                             "{f}: update adds or changes what the mod runs or sends; run fx mod update {f} --yes\n",
@@ -1038,7 +1054,7 @@ noinline fn runSingleUpdate(
                     return .failed;
                 } else {
                     try writeUpdatePreview(c.err, preview_text, diff);
-                    const confirmed = try c.prompt.confirm(c.prompt.ctx, c.err, .update, name);
+                    const confirmed = try c.prompt.confirm(c.prompt.ctx, c.err, .update, name, decision);
                     if (!confirmed) {
                         if (batch) {
                             try c.err.print("{f}: cancelled\n", .{text_utils.terminalSafe(name)});
@@ -1725,7 +1741,7 @@ const TestPrompt = struct {
         return self.tty;
     }
 
-    fn confirm(ctx: ?*anyopaque, w: *Writer, verb: PromptVerb, mod_name: []const u8) anyerror!bool {
+    fn confirm(ctx: ?*anyopaque, w: *Writer, verb: PromptVerb, mod_name: []const u8, _: *decision_line.OneShot) anyerror!bool {
         const self: *TestPrompt = @ptrCast(@alignCast(ctx.?));
         self.asked = true;
         const label = switch (verb) {

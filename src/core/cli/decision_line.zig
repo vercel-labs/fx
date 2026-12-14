@@ -12,6 +12,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const process_group = @import("../shared/process_group.zig");
 const signal_disposition = @import("../shared/signal_disposition.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const ask_presentation = @import("../../ui/ask_presentation.zig");
@@ -49,6 +50,9 @@ pub const Drop = struct {
     /// The last dropped byte that was no marker left a line open: its rest
     /// may still come, such as an unmarked paste's (vercel-labs/fx/206).
     ends_open_line: bool = false,
+    /// A read failed or read nothing after a poll said input waited: the
+    /// terminal was revoked or hung up.
+    input_gone: bool = false,
 };
 
 /// Drops the input that waits on terminal `fd` when a decision prompt shows,
@@ -99,8 +103,14 @@ pub fn dropWaiting(fd: std.posix.fd_t, marks: *paste_marks.Tracker, read_cut: ?*
         }
         if (fds[0].revents & std.posix.POLL.IN == 0) break;
         var bytes: [4096]u8 = undefined;
-        const n = std.posix.read(fd, &bytes) catch break;
-        if (n == 0) break;
+        const n = std.posix.read(fd, &bytes) catch |err| {
+            result.input_gone = err != error.WouldBlock;
+            break;
+        };
+        if (n == 0) {
+            result.input_gone = true;
+            break;
+        }
         for (bytes[0..n]) |byte| {
             if (marks.feed(byte) == .marker) continue;
             result.text_bytes += 1;
@@ -180,26 +190,83 @@ pub fn pasteModeTerminal() ?std.posix.fd_t {
 /// turns bracketed paste mode on, with Ctrl+Z and the close signals turning
 /// it off again (`ask_presentation.beginPasteMode`); on a pipe it does
 /// nothing, so a scripted answer still answers.
+///
+/// A command that prepares before it asks, such as `fx mod add` with its
+/// fetch, calls `beginSpan` when it starts and `endSpan` on every path:
+/// paste mode is on for the whole time input can come before the question,
+/// so a paste in that time has markers, and each question's `begin` only
+/// drops (vercel-labs/fx/206).
 pub const OneShot = struct {
     marks: paste_marks.Tracker = .{},
-    /// Whether any byte waited before the prompt. Paste mode was off then,
-    /// so a paste came with no markers, and any byte may be its start: the
-    /// decision counts as no (vercel-labs/fx/201).
+    /// Whether any byte waited before the prompt. Outside a span, paste mode
+    /// was off then, so a paste came with no markers, and any byte may be
+    /// its start: the decision counts as no (vercel-labs/fx/201).
     tainted: bool = false,
     /// Whether that input left a line open, whose rest may still come.
     open_line: bool = false,
+    /// Whether that input carried a paste marker, so it came from a paste.
+    from_paste: bool = false,
+    /// Whether a paste that input started has not ended yet.
+    open_paste: bool = false,
+    /// Whether `beginSpan` holds paste mode until `endSpan`.
+    span: bool = false,
+    /// What waited when the span began, before paste mode was on; it makes
+    /// the span's first question count as no.
+    span_tainted: bool = false,
+    span_open_line: bool = false,
+    /// Whether the span's first read found its terminal revoked or hung up.
+    /// Stdin was a terminal when the command began, so the question still
+    /// asks, and its read ends the command as a hang-up.
+    span_input_gone: bool = false,
     /// Whether this prompt turned paste mode on, and so turns it off.
     owns_paste_mode: bool = false,
     on_terminal: bool = false,
 
     pub fn begin(self: *OneShot) void {
         if (comptime !has_terminal) return;
+        if (self.span) return self.beginInSpan();
         const fd = std.posix.STDIN_FILENO;
         if (!(std.Io.File.stdin().isTty(io_mod.getIo()) catch false)) return;
         self.on_terminal = true;
         const drop = dropWaiting(fd, &self.marks, null, "before a [y/N] prompt");
-        self.tainted = drop.tainted or drop.text_bytes > 0;
-        self.open_line = drop.ends_open_line;
+        self.takeDrop(drop, false, false);
+        self.turnPasteModeOn();
+    }
+
+    /// Turns paste mode on for a whole command on a terminal, before it
+    /// prepares what it asks about. What waited before counts as no at the
+    /// first question. With no terminal, or one that hung up, it does
+    /// nothing, and each `begin` works alone.
+    pub fn beginSpan(self: *OneShot) void {
+        if (comptime !has_terminal) return;
+        const fd = std.posix.STDIN_FILENO;
+        if (!(std.Io.File.stdin().isTty(io_mod.getIo()) catch false)) return;
+        if (terminal_hangup.terminalHungUp(fd)) return;
+        self.on_terminal = true;
+        self.span = true;
+        const drop = dropWaiting(fd, &self.marks, null, "before paste mode for a command");
+        self.span_tainted = drop.tainted or drop.text_bytes > 0;
+        self.span_open_line = drop.ends_open_line;
+        self.span_input_gone = drop.input_gone;
+        if (drop.input_gone) debug_trace.logf("decision", "the terminal's input is gone at the start of a command's paste mode", .{});
+        self.turnPasteModeOn();
+    }
+
+    fn beginInSpan(self: *OneShot) void {
+        const drop = dropWaiting(std.posix.STDIN_FILENO, &self.marks, null, "before a [y/N] prompt in a command's paste mode");
+        self.takeDrop(drop, self.span_tainted, self.span_open_line);
+        self.span_tainted = false;
+        self.span_open_line = false;
+    }
+
+    fn takeDrop(self: *OneShot, drop: Drop, earlier_tainted: bool, earlier_open_line: bool) void {
+        self.from_paste = drop.tainted or self.marks.inside;
+        self.open_paste = self.marks.inside;
+        self.tainted = earlier_tainted or self.from_paste or drop.text_bytes > 0;
+        self.open_line = if (drop.text_bytes > 0) drop.ends_open_line else earlier_open_line;
+    }
+
+    fn turnPasteModeOn(self: *OneShot) void {
         if (ask_presentation.pasteModeHeld()) return;
         const terminal = pasteModeTerminal() orelse return;
         close_signals.install();
@@ -211,6 +278,7 @@ pub const OneShot = struct {
     /// as no, or null.
     pub fn notice(self: *const OneShot) ?[]const u8 {
         if (!self.tainted) return null;
+        if (self.from_paste) return tainted_notice;
         return if (self.open_line) one_shot_open_line_notice else one_shot_tainted_notice;
     }
 
@@ -220,12 +288,16 @@ pub const OneShot = struct {
     /// `error.TerminalHungUp`.
     pub fn readYes(self: *OneShot, file: std.Io.File, yes_words: []const []const u8) anyerror!bool {
         if (self.tainted) {
-            debug_trace.logf("decision", "[y/N] counts as no: input came before the prompt open_line={}", .{self.open_line});
-            // The answer stays no, but a line the input left open is read
-            // and dropped first, with no timer: its rest, such as an
-            // unmarked paste's next line, never reaches the shell after fx
-            // (vercel-labs/fx/206). A Ctrl+C or a hang-up ends the wait.
-            if (self.open_line and self.on_terminal) {
+            debug_trace.logf("decision", "[y/N] counts as no: input came before the prompt from_paste={} open_paste={} open_line={}", .{ self.from_paste, self.open_paste, self.open_line });
+            // The answer stays no, but a paste the input left open is read
+            // and dropped to its end marker first, with no timer, so its
+            // rest never reaches the shell after fx (vercel-labs/fx/206).
+            if (self.open_paste and self.on_terminal) return self.readOpenPaste(file.handle);
+            // With no markers, the line the input left open is read and
+            // dropped the same way: its rest, such as an unmarked paste's
+            // next line, is the part fx can tell. A Ctrl+C or a hang-up
+            // ends the wait.
+            if (self.open_line and !self.from_paste and self.on_terminal) {
                 var rest_buf: [256]u8 = undefined;
                 var rest = file.reader(io_mod.getIo(), &rest_buf);
                 const line = takeLine(&rest, file.handle, &self.marks, null) catch |err| switch (err) {
@@ -253,7 +325,9 @@ pub const OneShot = struct {
             // A paste never decides by itself. Never its bytes: they may be
             // a secret someone pasted.
             debug_trace.logf("decision", "[y/N] line came in a paste: bytes={d} counts as no", .{text.len});
-            if (self.on_terminal) _ = dropWaiting(file.handle, &self.marks, null, "rest of a paste");
+            if (!self.on_terminal) return false;
+            _ = dropWaiting(file.handle, &self.marks, null, "rest of a paste");
+            if (self.marks.inside) return self.readOpenPaste(file.handle);
             return false;
         }
         const answer = std.mem.trim(u8, text, " \t\r\n");
@@ -263,7 +337,29 @@ pub const OneShot = struct {
         return false;
     }
 
+    /// Reads and drops a paste that is still open to its end marker, then
+    /// answers no. A hang-up is `error.TerminalHungUp`.
+    fn readOpenPaste(self: *OneShot, fd: std.posix.fd_t) anyerror!bool {
+        close_signals.drops_input.store(true, .release);
+        defer close_signals.drops_input.store(false, .release);
+        const end_of_read = ask_presentation.readPromptPasteToEnd(fd, &self.marks);
+        if (end_of_read == .input_gone and terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
+        return false;
+    }
+
+    /// Ends the question. Inside a span, paste mode stays on until `endSpan`.
     pub fn end(self: *OneShot) void {
+        if (self.span) return;
+        self.endPasteMode();
+    }
+
+    /// Ends the span `beginSpan` began, and turns paste mode off.
+    pub fn endSpan(self: *OneShot) void {
+        self.span = false;
+        self.endPasteMode();
+    }
+
+    fn endPasteMode(self: *OneShot) void {
         if (!self.owns_paste_mode) return;
         self.owns_paste_mode = false;
         ask_presentation.endPasteMode();
@@ -276,6 +372,10 @@ pub const OneShot = struct {
 const close_signals = if (has_terminal) struct {
     const signals = [_]std.posix.SIG{ .INT, .TERM, .HUP };
     var old: [signals.len]?std.posix.Sigaction = @splat(null);
+    /// Set while a prompt reads an open paste to its end: a close signal
+    /// does not wait for it (R2.5) and drops its queued rest, so the shell
+    /// runs none of it. A Ctrl+C's own flush drops it too.
+    var drops_input: std.atomic.Value(bool) = .init(false);
 
     fn install() void {
         const action: std.posix.Sigaction = .{
@@ -296,8 +396,15 @@ const close_signals = if (has_terminal) struct {
 
     /// Turns paste mode off, puts the signal's earlier action back, and
     /// sends the signal again, which that action takes once this returns.
-    /// Async-signal-safe: atomic loads, write(2), sigaction(2), raise(3).
+    /// A span holds the handler while a fetch runs git: a run passes a
+    /// signal at its default on to its group, but this handler replaces the
+    /// default, so it stops those groups first (`process_group.zig`
+    /// `killLive`), as `exit_signals.exitBySignal` does.
+    /// Async-signal-safe: atomic loads, kill(2), tcflush(3), tcsetattr(3),
+    /// write(2), sigaction(2), raise(3).
     fn handle(sig: std.posix.SIG) callconv(.c) void {
+        process_group.killLive();
+        if (drops_input.load(.acquire)) _ = io_mod.dropQueuedInput(std.posix.STDIN_FILENO);
         ask_presentation.giveBackTerminal();
         for (signals, old) |each, saved| {
             if (each != sig) continue;
@@ -307,6 +414,7 @@ const close_signals = if (has_terminal) struct {
         _ = std.c.raise(sig);
     }
 } else struct {
+    var drops_input: std.atomic.Value(bool) = .init(false);
     fn install() void {}
     fn uninstall() void {}
 };
@@ -380,4 +488,42 @@ test "a paste marker in what waited before a decision taints it, also an end mar
     const drop = dropWaiting(pty.slave, &marks, null, "test");
     try std.testing.expect(drop.tainted);
     try std.testing.expect(!marks.inside);
+}
+
+test "in a command's paste mode, a paste still open at the question counts as no, is read to its end, and says it came from a paste" {
+    var question: OneShot = .{ .span = true };
+    _ = question.marks.feedAll("\x1b[200~line one\nline tw");
+    question.takeDrop(.{ .text_bytes = 16, .ends_open_line = true }, false, false);
+    try std.testing.expect(question.tainted);
+    try std.testing.expect(question.from_paste);
+    try std.testing.expect(question.open_paste);
+    try std.testing.expectEqualStrings(tainted_notice, question.notice().?);
+}
+
+test "in a command's paste mode, a whole paste before the question counts as no with nothing left to read" {
+    var question: OneShot = .{ .span = true };
+    _ = question.marks.feedAll("\x1b[200~y\n\x1b[201~");
+    question.takeDrop(.{ .text_bytes = 2, .tainted = true }, false, false);
+    try std.testing.expect(question.tainted);
+    try std.testing.expect(question.from_paste);
+    try std.testing.expect(!question.open_paste);
+}
+
+test "a span's first question counts as no for what waited before paste mode, and its open line, and the next question starts clean" {
+    var question: OneShot = .{ .span = true, .span_tainted = true, .span_open_line = true };
+    question.takeDrop(.{}, question.span_tainted, question.span_open_line);
+    try std.testing.expect(question.tainted);
+    try std.testing.expect(!question.from_paste);
+    try std.testing.expectEqualStrings(one_shot_open_line_notice, question.notice().?);
+    question.takeDrop(.{}, false, false);
+    try std.testing.expect(!question.tainted);
+    try std.testing.expect(question.notice() == null);
+}
+
+test "inside a span, a question's end keeps paste mode, and only the span's end turns it off" {
+    var question: OneShot = .{ .span = true };
+    question.end();
+    try std.testing.expect(question.span);
+    question.endSpan();
+    try std.testing.expect(!question.span);
 }
