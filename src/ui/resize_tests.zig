@@ -17054,12 +17054,12 @@ test "the past-edge check finds a row written wider than the screen and follows 
     try std.testing.expectEqual(@as(?PastEdge, null), firstWrittenPastEdge("abc\x1b[1Gxyz", 3));
 }
 
-// FXC-4435: after a resize to 3 to 6 columns, the rewrite wrote the banner
-// and a turn's time line as one row each, wider than the screen, so the
-// terminal wrapped them.
-test "after a resize to 3 to 6 columns no row fx writes is wider than the screen" {
+// FXC-4435: after a resize to 3 to 6 columns, or any screen narrower than
+// them, the rewrite wrote the banner and a turn's time line as one row each,
+// wider than the screen, so the terminal wrapped them.
+test "after a resize to a screen narrower than the banner no row fx writes is wider than the screen" {
     const alloc = std.testing.allocator;
-    for ([_]u16{ 3, 4, 5, 6 }) |cols| {
+    for ([_]u16{ 3, 4, 5, 6, 10, 20 }) |cols| {
         errdefer std.debug.print("columns: {d}\n", .{cols});
         var h = try Harness.init(alloc, 80, 24, 4);
         defer h.deinit();

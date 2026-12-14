@@ -11177,3 +11177,52 @@ test "sgrEndsStyles reads every short SGR of digits and semicolons by the rule i
         }
     }
 }
+
+/// The characters that `text` shows, without its escapes, spaces, and row
+/// breaks.
+fn shownCharactersForTest(alloc: Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] == 0x1b) {
+            index = display_width.ansiSequenceEnd(text, index);
+            continue;
+        }
+        if (text[index] != ' ' and text[index] != '\n') try out.append(alloc, text[index]);
+        index += 1;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+// FXC-4435: the banner and a turn's time line were written as one row each,
+// wider than a narrow screen, so the terminal wrapped them.
+test "the banner and a turn's time line wrap to fit a narrow screen and keep every character" {
+    const alloc = std.testing.allocator;
+    const Sample = struct { class: RawEntryClass, bytes: []const u8 };
+    for ([_]Sample{
+        .{ .class = .welcome, .bytes = "\x1b[1m\u{1d487}x\x1b[0m\x1b[2m v0.0.20 \u{b7} Run /help for commands\x1b[0m\n\n" },
+        .{ .class = .turn_summary, .bytes = "\x1b[38;5;245m  2m 10s (\u{2191}12k \u{2193}5k)\x1b[0m\n" },
+    }) |sample| {
+        const entry: TranscriptEntry = .{ .raw_bytes = .{ .id = 1, .bytes = sample.bytes, .class = sample.class } };
+        const source_shown = try shownCharactersForTest(alloc, sample.bytes);
+        defer alloc.free(source_shown);
+        for ([_]u16{ 3, 4, 5, 6, 10, 20 }) |cols| {
+            errdefer std.debug.print("{t} at {d} columns\n", .{ sample.class, cols });
+            const block = try renderEntryToBlock(alloc, entry, cols, .{});
+            defer block.deinit(alloc);
+            var rows = std.mem.splitScalar(u8, block.bytes, '\n');
+            while (rows.next()) |row| {
+                errdefer std.debug.print("row: {f}\n", .{std.zig.fmtString(row)});
+                try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row) <= cols);
+            }
+            const shown = try shownCharactersForTest(alloc, block.bytes);
+            defer alloc.free(shown);
+            try std.testing.expectEqualStrings(source_shown, shown);
+        }
+        // A screen wide enough shows the rows as fx wrote them.
+        const wide = try renderEntryToBlock(alloc, entry, 80, .{});
+        defer wide.deinit(alloc);
+        try std.testing.expectEqualStrings(std.mem.trimEnd(u8, sample.bytes, "\n"), wide.bytes);
+    }
+}
