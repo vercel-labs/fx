@@ -5289,38 +5289,17 @@ fn writeWebFetchProgressUpdate(alloc: Allocator, writer: *std.Io.Writer, tool_ca
 /// `text` as a label of at most `max_width` columns, as
 /// `text_utils.clippedLabel` clips one, in the Markdown that `stripAnsiAlloc`
 /// makes. The columns count only the text it shows: escapes and the brackets
-/// and target of a link do not take any. A text too wide is cut after the last
-/// character that fits in `max_width - 3` columns, outside every escape, and
-/// then stripped, so a link that the cut leaves open closes with its target,
-/// and fx's "..." comes after it. A link that would open just after the cut
-/// never opens. The caller owns the result.
+/// and target of a link do not take any. A text too wide is cut by
+/// `display_width.cutPrefixIgnoringAnsi` to `max_width - 3` columns and then
+/// stripped, so a link that the cut leaves open closes with its target, and
+/// fx's "..." comes after it. A link that would open just after the cut never
+/// opens. The caller owns the result.
 fn progressLabelAlloc(alloc: Allocator, text: []const u8, max_width: usize) ![]u8 {
     const fits = display_width.fitsWidthIgnoringAnsi(text, max_width);
-    const kept = if (fits) text else text[0..shownPrefixEnd(text, max_width -| 3)];
+    const kept = if (fits) text else display_width.cutPrefixIgnoringAnsi(text, max_width -| 3);
     const plain = try stripAnsiAlloc(alloc, kept);
     defer if (plain.ptr != kept.ptr) alloc.free(plain);
     return alloc.print("{s}{s}", .{ plain, if (fits) "" else "..." });
-}
-
-/// Where the longest prefix of `text` ends whose shown characters fit in
-/// `max_width` columns, just after its last character: an escape after it
-/// is left out.
-fn shownPrefixEnd(text: []const u8, max_width: usize) usize {
-    var width: usize = 0;
-    var index: usize = 0;
-    var end: usize = 0;
-    while (index < text.len) {
-        if (text[index] == 0x1b) {
-            index = display_width.ansiSequenceEnd(text, index);
-            continue;
-        }
-        const unit = display_width.displayUnitAt(text, index);
-        if (unit.cell_width > max_width - width) break;
-        width += unit.cell_width;
-        index += unit.byte_len;
-        end = index;
-    }
-    return end;
 }
 
 fn recordToolCallRejected(
@@ -7976,6 +7955,39 @@ test "ACP web progress labels count only the text a link shows and close a link 
             .progress = .{ .fetch = .{ .fetching = link ++ text_utils.repeat("p", 100) ++ close } },
             .shown = "Fetching [" ++ text_utils.repeat("p", 93) ++ target ++ "...",
         },
+        .{
+            .name = "an address being converted, with a link that the clip cuts",
+            .progress = .{ .fetch = .{ .converting = link ++ text_utils.repeat("p", 100) ++ close } },
+            .shown = "Converting [" ++ text_utils.repeat("p", 93) ++ target ++ "...",
+        },
+        // From #6259's deep review (FXC-4609): a zero-width mark right after
+        // the escapes at the clip took no columns, so the cut kept it and the
+        // escapes before it, and a link opened for text the clip drops.
+        .{
+            .name = "a link that would open just after the clip, before a zero-width space",
+            .progress = .{ .search = .{ .query_started = text_utils.repeat("q", 117) ++ link ++ "\u{200b}docs" ++ close } },
+            .shown = "Searching " ++ text_utils.repeat("q", 117) ++ "...",
+        },
+        .{
+            .name = "a link that would open just after the clip, before a combining accent",
+            .progress = .{ .search = .{ .query_started = text_utils.repeat("q", 117) ++ link ++ "\u{0301}docs" ++ close } },
+            .shown = "Searching " ++ text_utils.repeat("q", 117) ++ "...",
+        },
+        .{
+            .name = "a link that would open just after the clip, before a newline",
+            .progress = .{ .search = .{ .query_started = text_utils.repeat("q", 117) ++ link ++ "\ndocs" ++ close } },
+            .shown = "Searching " ++ text_utils.repeat("q", 117) ++ "...",
+        },
+        .{
+            .name = "a link that would open one column before the clip, on a zero-width space and a wide character",
+            .progress = .{ .search = .{ .query_started = text_utils.repeat("q", 116) ++ link ++ "\u{200b}\u{754c}docs" ++ close } },
+            .shown = "Searching " ++ text_utils.repeat("q", 116) ++ "...",
+        },
+        .{
+            .name = "a style that would open just after the clip, before a combining accent",
+            .progress = .{ .search = .{ .query_started = text_utils.repeat("q", 117) ++ "\x1b[1m\u{0301}bold\x1b[0m" } },
+            .shown = "Searching " ++ text_utils.repeat("q", 117) ++ "...",
+        },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case.name});
         var out: std.Io.Writer.Allocating = .init(alloc);
@@ -8849,6 +8861,47 @@ test "ACP auth failure emits a valid detail-free JSON-RPC notification" {
     try std.testing.expect(std.mem.find(u8, captured, "access-token-secret") == null);
     try std.testing.expect(std.mem.find(u8, captured, "provider rejected") == null);
     try std.testing.expect(std.mem.find(u8, captured, "\x1b") == null);
+}
+
+test "ACP HTTP error shows every known token shape its detail quotes masked" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-http-error.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.writer = .{ .stdout = capture };
+    var ctx = AcpContext{
+        .alloc = alloc,
+        .state = &state,
+        .session_id = "session_1",
+    };
+    const tokens = [_][]const u8{
+        "sk-fxsentinel0d7acp0001",
+        "ghp_" ++ text_utils.repeat("Fk0", 12),
+        "vck_fxsentinel0d7acphttp000003",
+        "ya29.a0fxsentinel0d7acp0004googleaccess",
+    };
+    const detail = "rejected " ++ tokens[0] ++ " " ++ tokens[1] ++ " " ++ tokens[2] ++ " " ++ tokens[3];
+
+    const deps = agentRuntimeDeps(&ctx);
+    try deps.push_http_error(deps.ctx, .forbidden, detail, null);
+    try capture.sync(io_mod.getIo());
+
+    var captured_file = try tmp.dir.openFile(io_mod.getIo(), "acp-http-error.jsonl", .{});
+    defer captured_file.close(io_mod.getIo());
+    const captured = try io_mod.readFileToEnd(alloc, &captured_file, 16 * 1024);
+    defer alloc.free(captured);
+    for (tokens) |token| try std.testing.expect(std.mem.find(u8, captured, token) == null);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, captured, .{});
+    defer parsed.deinit();
+    const content = parsed.value.object.get("params").?.object.get("update").?.object.get("content").?.object;
+    try std.testing.expectEqualStrings(
+        "HTTP 403: rejected [redacted] [redacted] [redacted] [redacted]",
+        content.get("text").?.string,
+    );
 }
 
 test "ACP tool updates preserve typed permission failures without truncation" {

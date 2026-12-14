@@ -30,6 +30,7 @@ const model_preferences = @import("model_preferences.zig");
 const configured_provider = @import("configured_provider.zig");
 const update_target = @import("../upgrade/update_target.zig");
 pub const context_limits = @import("context_limits.zig");
+const fast_talker = @import("fast_talker.zig");
 pub const tool_placement = @import("tool_placement.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
@@ -75,6 +76,9 @@ pub const Settings = struct {
     /// Personal key shortcuts, heap-owned and freed in deinit. Profile-only;
     /// null when the profile sets none, so an unset profile costs one pointer.
     shortcuts: ?*shortcut_rules.Map = null,
+    /// The Fast Talker's model and effort for each provider, for live steering
+    /// v2. Profile top level only.
+    fast_talker: fast_talker.Settings = .{},
     /// The `shortcuts` entry that failed to parse, such as `shortcuts.ctrl+2.model`,
     /// owned. The rest of the profile still loads; the detailed loader reports it.
     shortcut_problem: ?[]u8 = null,
@@ -145,6 +149,7 @@ pub const Settings = struct {
     pub fn deinit(self: *Settings, alloc: Allocator) void {
         if (self.shortcuts) |map| alloc.destroy(map);
         if (self.shortcut_problem) |key| alloc.free(key);
+        self.fast_talker.deinit(alloc);
         if (self.skill_symlink_authorities) |paths| freeStringSlice(alloc, paths);
         if (self.env_allow) |names| freeStringSlice(alloc, names);
         self.models.deinit(alloc);
@@ -2674,6 +2679,11 @@ fn parseSettingsValueForLayer(
     if (layer == .profile) {
         if (root.object.get("providers")) |value| settings.providers = try configured_provider.Registry.parse(alloc, value);
         if (root.object.get("shortcuts")) |value| try parseShortcutsSetting(alloc, &settings, value);
+        // libfx has no profile and never turns on live steering
+        // (`experiments.on`), so it leaves the Fast Talker settings out.
+        if (!build_options.libfx) {
+            if (root.object.get(fast_talker.key)) |value| settings.fast_talker = try fast_talker.parse(alloc, value);
+        }
     }
     if (layer != .project) try parseProfileOnlyFields(
         &settings,
@@ -3181,6 +3191,13 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
         if (target.shortcuts) |old| alloc.destroy(old);
         target.shortcuts = value;
         incoming.shortcuts = null;
+    }
+    // Only the profile's top level parses the map, so a layer without one
+    // leaves it alone.
+    if (incoming.fast_talker.entries.items.len > 0 or incoming.fast_talker.problems.items.len > 0) {
+        target.fast_talker.deinit(alloc);
+        target.fast_talker = incoming.fast_talker;
+        incoming.fast_talker = .{};
     }
     if (incoming.first_call_tool_choice) |value| target.first_call_tool_choice = value;
     if (incoming.context) |value| target.context = value;
@@ -6543,8 +6560,8 @@ test "configuredProviderMessage names failed sign-in command without arguments a
 
     const msg = (try configuredProviderMessage(alloc, error.ConfiguredCommandAuthFailed)).?;
     defer alloc.free(msg);
-    try std.testing.expect(std.mem.find(u8, msg, "connection glm (/bin/sh) failed:") != null);
-    try std.testing.expect(std.mem.find(u8, msg, "no session") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "connection glm (/bin/sh) failed: the helper exited with status 3;") != null);
+    try std.testing.expect(std.mem.find(u8, msg, "no session") == null);
     try std.testing.expect(std.mem.find(u8, msg, "providers.glm.auth.command") != null);
     try std.testing.expect(std.mem.find(u8, msg, "~/.fx/settings.json") != null);
     try std.testing.expect(std.mem.find(u8, msg, "--secret-arg") == null);
@@ -6831,6 +6848,15 @@ test "the settings list gives the types, values, and bounds the settings parser 
             try expectSettingForTest(layer, key.name, "{}", true);
             continue;
         }
+        // A bad `fast_talker` value fails only itself: `fast_talker.parse`
+        // keeps it as a problem for fx doctor, and the rest still loads.
+        if (std.mem.eql(u8, key.name, fast_talker.key)) {
+            try expectSettingForTest(layer, key.name, "\"wrong\"", true);
+            try expectSettingForTest(layer, key.name, "{\"codex\":{\"effort\":7}}", true);
+            try expectSettingForTest(layer, key.name, "{}", true);
+            try expectSettingForTest(.project, key.name, "\"wrong\"", true);
+            continue;
+        }
         const wrong = switch (key.kind) {
             .string, .string_or_null => try alloc.dupe(u8, "5"),
             .switches => try alloc.print("{{\"{s}\": \"wrong\"}}", .{key.children()[0]}),
@@ -7082,6 +7108,39 @@ test "attemptProjectMcpMutationInHome revoke_all takes back approve_all, and an 
     var trusted_again = attemptProjectMcpMutationInHome(alloc, home, workspace, .approve_all);
     defer trusted_again.deinit(alloc);
     try std.testing.expect(trusted_again == .outcome);
+}
+
+test "fast_talker is read from the profile top level only, and a bad entry keeps the rest" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    const user_settings = try alloc.print(
+        \\{{"theme":"light","fast_talker":{{"codex":{{"model":"gpt-5.4-mini","effort":"low"}},"grok":3}},
+        \\ "workspaces":{{"{s}":{{"fast_talker":{{"gateway":{{"model":"workspace/model"}}}}}}}}}}
+    , .{workspace_root});
+    defer alloc.free(user_settings);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", user_settings);
+    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"fast_talker\":{\"gateway\":{\"effort\":\"high\"}}}");
+
+    var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+    defer detailed.deinit(alloc);
+    const talker = &detailed.settings.fast_talker;
+    try std.testing.expectEqualStrings("gpt-5.4-mini", talker.entryFor(.codex).model.id);
+    try std.testing.expectEqualStrings("low", talker.entryFor(.codex).effort.named.label());
+    try std.testing.expect(talker.entryFor(.grok).model == .invalid);
+    try std.testing.expectEqualStrings("fast_talker.grok", talker.problems.items[0].path);
+    // Neither the workspace entry nor the project file reaches the map.
+    const gateway = talker.entryFor(.gateway);
+    try std.testing.expect(gateway.model == .main and gateway.effort == .lowest);
+    try std.testing.expectEqualStrings("light", detailed.settings.theme.?);
+    try expectIgnoredProjectKey(detailed.diagnostics, "fast_talker");
 }
 
 test "shortcuts are read from the profile top level only" {
