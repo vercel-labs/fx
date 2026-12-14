@@ -520,7 +520,11 @@ def removed_sections(linker_stdout: str, obj: pathlib.Path) -> set[str]:
         if match is None:
             raise PgsoError(f"unexpected linker output: {line}")
         if pathlib.Path(match[1]) == obj:
-            removed.add(match[2])
+            section = match[2]
+            removed.add(section)
+            unescaped = section.replace('\\"', '"').replace("\\\\", "\\")
+            if unescaped != section:
+                removed.add(unescaped)
     return removed
 
 

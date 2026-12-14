@@ -33,7 +33,9 @@ from scripts.pgso.pipeline import (
     candidate_object_argv,
     cleanup_outlined_ir_argv,
     emit_bitcode,
+    emit_candidate_object,
     rewrite_sparse_constants,
+    run_with_outliner_suffix_fallback,
 )
 from scripts.pgso.runner import display_line, error_with_notes, run_checked, show
 from scripts.pgso.toolchain import Toolchain
@@ -264,27 +266,34 @@ def build_transformed(toolchain: Toolchain, paths: PipelinePaths) -> dict[str, o
     _require_nonempty_file(paths.profile_use_bitcode, "outlined unit test bitcode")
     rewrite_sparse_constants(toolchain, paths)
     passes = {name: require_pass_applied(paths, name) for name in REQUIRED_PASSES}
-    run_checked(
-        object_argv(toolchain, paths),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=900,
-        log_path=paths.logs / "unit-tests-object.json",
-        require_empty_stderr=True,
-    )
-    _require_nonempty_file(paths.profile_use_object, "unit test object")
-    link_result = run_checked(
-        link_argv(toolchain, paths),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=900,
-        log_path=paths.logs / "link-unit-tests.json",
-        require_empty_stderr=False,
-    )
-    if link_result.stderr_truncated:
-        raise PgsoError("unit test linker stderr exceeded the capture limit")
-    check_link_stderr(link_result.stderr)
-    _require_nonempty_file(paths.candidate_binary, "transformed unit test executable")
+    def _emit_and_link(enable_outliner_suffix: bool) -> None:
+        if enable_outliner_suffix and toolchain.target == linux.ARM64.TARGET and getattr(toolchain, "llvm_mc", None) is not None:
+            run_checked(
+                (str(toolchain.opt), "-S", str(paths.profile_use_bitcode), "-o", str(paths.profile_use_ir)),
+                cwd=paths.root, env=os.environ.copy(), timeout_s=900,
+                log_path=paths.logs / "unit-tests-ir.json", require_empty_stderr=True,
+            )
+            emit_candidate_object(
+                toolchain, dataclasses.replace(paths, selector="fx"),
+                production_flags=True, enable_outliner_suffix=True,
+                extra_llc_flags=("-relocation-model=pic",), log_stem="unit-tests-object",
+            )
+        else:
+            run_checked(
+                object_argv(toolchain, paths), cwd=paths.root, env=os.environ.copy(), timeout_s=900,
+                log_path=paths.logs / "unit-tests-object.json", require_empty_stderr=True,
+            )
+            _require_nonempty_file(paths.profile_use_object, "unit test object")
+        link_result = run_checked(
+            link_argv(toolchain, paths), cwd=paths.root, env=os.environ.copy(), timeout_s=900,
+            log_path=paths.logs / "link-unit-tests.json", require_empty_stderr=False,
+        )
+        if link_result.stderr_truncated:
+            raise PgsoError("unit test linker stderr exceeded the capture limit")
+        check_link_stderr(link_result.stderr)
+        _require_nonempty_file(paths.candidate_binary, "transformed unit test executable")
+
+    run_with_outliner_suffix_fallback(paths, _emit_and_link)
     return passes
 
 

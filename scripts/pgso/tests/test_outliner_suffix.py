@@ -1,0 +1,365 @@
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import tempfile
+import types
+import unittest
+
+from scripts.pgso import outliner_suffix
+from scripts.pgso.model import PgsoError
+from scripts.pgso.pipeline import (
+    PipelineCancelled,
+    PipelinePaths,
+    link_candidate,
+    run_with_outliner_suffix_fallback,
+)
+from scripts.pgso.toolchain import Toolchain
+
+
+def _find_llvm_bin() -> pathlib.Path | None:
+    env = os.environ.get("FX_PGSO_LLVM_BIN")
+    candidates = [pathlib.Path(env)] if env else []
+    candidates.append(pathlib.Path("/tmp/llvm22/bin"))
+    for root in candidates:
+        if (root / "llvm-mc").is_file():
+            return root
+    found = shutil.which("llvm-mc")
+    return pathlib.Path(found).parent if found else None
+
+
+LLVM_BIN = _find_llvm_bin()
+
+
+class OutlinerSuffixUnitTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="fx-pgso-osfx-")
+        self.root = pathlib.Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_rejects_interior_label_cond_branch_literal_load_unknown_op_cfi_prolog_and_loh(self) -> None:
+        asm = """\
+\t.section __TEXT,__text,regular,pure_instructions
+_caller:
+\tbl _OUTLINED_FUNCTION_11
+\tbl _OUTLINED_FUNCTION_21
+\tbl _OUTLINED_FUNCTION_31
+\tbl _OUTLINED_FUNCTION_41
+\tbl _OUTLINED_FUNCTION_51
+\tbl _OUTLINED_FUNCTION_61
+\tbl _OUTLINED_FUNCTION_71
+\tbl _OUTLINED_FUNCTION_81
+\tbl _OUTLINED_FUNCTION_91
+\tbl _OUTLINED_FUNCTION_PROLOG_x19x20
+\tadrp x8, _OUTLINED_FUNCTION_81@PAGE
+\tret
+_OUTLINED_FUNCTION_10:
+\tmov x0, #1
+\tadd x1, x1, #2
+\tmov w2, #3
+\tret
+_OUTLINED_FUNCTION_11:
+\tadd x1, x1, #2
+\tmov w2, #3
+\tret
+_OUTLINED_FUNCTION_20:
+\tmov x0, #9
+LBB0_1:
+\tadd x3, x3, #4
+\tmov w4, #5
+\tret
+_OUTLINED_FUNCTION_21:
+\tadd x3, x3, #4
+\tmov w4, #5
+\tret
+_OUTLINED_FUNCTION_30:
+\tcbz x0, LBB1_1
+\tadd x5, x5, #6
+\tmov w6, #7
+\tret
+LBB1_1:
+\tret
+_OUTLINED_FUNCTION_31:
+\tadd x5, x5, #6
+\tmov w6, #7
+\tret
+_OUTLINED_FUNCTION_40:
+\tmov x0, #11
+\tldr x7, LCPI0_0
+\tret
+_OUTLINED_FUNCTION_41:
+\tldr x7, LCPI0_0
+\tret
+_OUTLINED_FUNCTION_50:
+\tmov x0, #12
+\tunknown_fake_op x1, x2
+\tmov w2, #9
+\tret
+_OUTLINED_FUNCTION_51:
+\tunknown_fake_op x1, x2
+\tmov w2, #9
+\tret
+_OUTLINED_FUNCTION_60:
+\t.cfi_startproc
+\tstp x29, x30, [sp, #-16]!
+\t.cfi_def_cfa_offset 16
+\tadd x8, x8, #8
+\tmov w9, #10
+\tret
+\t.cfi_endproc
+_OUTLINED_FUNCTION_61:
+\tadd x8, x8, #8
+\tmov w9, #10
+\tret
+_OUTLINED_FUNCTION_70:
+\tmov x0, #13
+Lloh0:
+\tadrp x10, _g_sym@PAGE
+Lloh1:
+\tadd x10, x10, _g_sym@PAGEOFF
+\tret
+_OUTLINED_FUNCTION_71:
+\tadrp x10, _g_sym@PAGE
+\tadd x10, x10, _g_sym@PAGEOFF
+\tret
+_OUTLINED_FUNCTION_81:
+\tadd x1, x1, #2
+\tmov w2, #3
+\tret
+_OUTLINED_FUNCTION_91:
+\tadd x1, x1, #2
+\tmov w2, #3
+\tret
+_OUTLINED_FUNCTION_PROLOG_x19x20:
+\tadd x1, x1, #2
+\tmov w2, #3
+\tret
+\t.loh AdrpAdd Lloh0, Lloh1
+.subsections_via_symbols
+"""
+        in_asm = self.root / "in.s"
+        out_asm = self.root / "out.s"
+        in_asm.write_text(asm, encoding="utf-8")
+        summary = outliner_suffix.rewrite_assembly(
+            in_asm,
+            out_asm,
+            is_macos=True,
+            order_symbols={"_OUTLINED_FUNCTION_91"},
+        )
+        rewritten = out_asm.read_text(encoding="utf-8")
+        self.assertEqual(1, summary["rewritten_helpers"])
+        self.assertIn("\tbl _OUTLINED_FUNCTION_10+4\n", rewritten)
+        for blocked in (
+            "_OUTLINED_FUNCTION_21",
+            "_OUTLINED_FUNCTION_31",
+            "_OUTLINED_FUNCTION_41",
+            "_OUTLINED_FUNCTION_51",
+            "_OUTLINED_FUNCTION_61",
+            "_OUTLINED_FUNCTION_71",
+            "_OUTLINED_FUNCTION_81",
+            "_OUTLINED_FUNCTION_91",
+            "_OUTLINED_FUNCTION_PROLOG_x19x20",
+        ):
+            self.assertIn(f"\tbl {blocked}\n", rewritten, f"{blocked} must not be redirected")
+
+    def test_chained_suffixes_resolve_to_one_hop_and_forbid_cycles(self) -> None:
+        asm = """\
+\t.section .text.caller,"ax",@progbits
+caller:
+\tbl OUTLINED_FUNCTION_1
+\tbl OUTLINED_FUNCTION_2
+\tbl OUTLINED_FUNCTION_3
+\tret
+\t.section .text.OUTLINED_FUNCTION_3,"ax",@progbits
+OUTLINED_FUNCTION_3:
+\tmov x0, #1
+\tmov x1, #2
+\tmov x2, #3
+\tret
+.Lfunc_end_3:
+\t.size OUTLINED_FUNCTION_3, .Lfunc_end_3-OUTLINED_FUNCTION_3
+\t.section .text.OUTLINED_FUNCTION_2,"ax",@progbits
+OUTLINED_FUNCTION_2:
+\tmov x1, #2
+\tmov x2, #3
+\tret
+.Lfunc_end_2:
+\t.size OUTLINED_FUNCTION_2, .Lfunc_end_2-OUTLINED_FUNCTION_2
+\t.section .text.OUTLINED_FUNCTION_1,"ax",@progbits
+OUTLINED_FUNCTION_1:
+\tmov x2, #3
+\tret
+.Lfunc_end_1:
+\t.size OUTLINED_FUNCTION_1, .Lfunc_end_1-OUTLINED_FUNCTION_1
+"""
+        in_asm = self.root / "chain.s"
+        out_asm = self.root / "chain_out.s"
+        in_asm.write_text(asm, encoding="utf-8")
+        summary = outliner_suffix.rewrite_assembly(in_asm, out_asm, is_macos=False)
+        out_text = out_asm.read_text(encoding="utf-8")
+        self.assertEqual(2, summary["rewritten_helpers"])
+        self.assertIn("\tbl OUTLINED_FUNCTION_3+8\n", out_text)
+        self.assertIn("\tbl OUTLINED_FUNCTION_3+4\n", out_text)
+        self.assertNotIn("OUTLINED_FUNCTION_2+", out_text)
+
+    @unittest.skipUnless(LLVM_BIN is not None, "llvm-mc not installed")
+    def test_macos_cold_func_with_quoted_hex_escaped_name_gets_n_desc_0x400(self) -> None:
+        ir = """\
+target triple = "aarch64-apple-macosx15.0.0-unknown"
+define private void @"mod.Tag.@\\22union\\22.slash\\5Cend"() #0 {
+  ret void
+}
+define internal void @cold_internal() #0 {
+  ret void
+}
+define void @warm_fn() #1 {
+  ret void
+}
+attributes #0 = { cold minsize "target-cpu"="apple-m1" }
+attributes #1 = { "target-cpu"="apple-m1" }
+"""
+        asm = """\
+\t.section __TEXT,__text,regular,pure_instructions
+"l_mod.Tag.@\\"union\\".slash\\\\end":
+\tret
+_cold_internal:
+\tret
+_warm_fn:
+\tret
+\t.globl _cold_alias
+_cold_alias = _cold_internal
+.subsections_via_symbols
+"""
+        ir_path = self.root / "mod.ll"
+        in_asm = self.root / "mod.s"
+        out_asm = self.root / "mod_out.s"
+        out_obj = self.root / "mod_out.o"
+        ir_path.write_text(ir, encoding="utf-8")
+        in_asm.write_text(asm, encoding="utf-8")
+
+        summary = outliner_suffix.rewrite_assembly(
+            in_asm,
+            out_asm,
+            is_macos=True,
+            ir_path=ir_path,
+        )
+        self.assertEqual(2, summary["cold_func_descs"])
+        expected_cold = set(summary["expected_cold_symbols"])
+        self.assertEqual(
+            {'l_mod.Tag.@"union".slash\\end', "_cold_internal", "_cold_alias"},
+            expected_cold,
+        )
+        subprocess.run(
+            [
+                str(LLVM_BIN / "llvm-mc"),
+                "-triple=aarch64-apple-macosx15.0.0-unknown",
+                "-mcpu=apple-m1",
+                "-filetype=obj",
+                str(out_asm),
+                "-o",
+                str(out_obj),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        cold_syms = outliner_suffix.read_macho_cold_symbols(out_obj)
+        self.assertEqual(expected_cold, cold_syms)
+        outliner_suffix.verify_macho_cold_symbols(out_obj, expected=expected_cold)
+        with self.assertRaises(outliner_suffix.OutlinerSuffixError):
+            outliner_suffix.verify_macho_cold_symbols(out_obj, expected={"_cold_internal"})
+
+    def test_unmappable_cold_ir_function_triggers_local_fallback_in_link_candidate(self) -> None:
+        paths = PipelinePaths.create(self.root / "local-fb")
+        paths.profile_use_bitcode.write_bytes(b"bc")
+        ir_text = (
+            'target triple = "aarch64-apple-macosx15.0.0-unknown"\n'
+            'define internal void @missing_cold() #0 {\n  ret void\n}\n'
+            'attributes #0 = { cold "target-cpu"="apple-m1" }\n'
+        )
+        asm_text = "\t.section __TEXT,__text,regular,pure_instructions\n_other:\n\tret\n.subsections_via_symbols\n"
+        actions: list[str] = []
+
+        def write_tool(name: str, body: str) -> pathlib.Path:
+            p = self.root / name
+            p.write_text(f"#!/usr/bin/env python3\n{body}\n", encoding="utf-8")
+            p.chmod(0o755)
+            return p
+
+        opt = write_tool(
+            "opt",
+            f"import pathlib, sys\npathlib.Path(sys.argv[sys.argv.index('-o')+1]).write_text({ir_text!r})",
+        )
+        llc = write_tool(
+            "llc",
+            f"import pathlib, sys\n"
+            f"out = pathlib.Path(sys.argv[sys.argv.index('-o')+1])\n"
+            f"if '-filetype=asm' in sys.argv:\n"
+            f"    out.write_text({asm_text!r})\n"
+            f"else:\n"
+            f"    out.write_bytes(b'FALLBACK_OBJ')\n",
+        )
+        mc = write_tool("llvm-mc", "import sys; sys.exit(99)")
+        platform = types.SimpleNamespace(
+            prepare_candidate_bitcode=lambda _t, _p: None,
+            candidate_object_flags=lambda _p: (),
+            link_candidate_binary=lambda _t, p: actions.append(p.profile_use_object.read_bytes().decode()),
+        )
+        tc = Toolchain(
+            zig=opt, llvm_bin=self.root, opt=opt, llc=llc, llvm_mc=mc,
+            llvm_profdata=opt, llvm_ar=opt, llvm_nm=opt, llvm_link=opt,
+            llvm_split=opt, clang=opt, libllvm=opt, ir_size=opt,
+            platform=platform, tools=None, profile_runtime=opt,
+            zig_version="0.17.1", llvm_version="22.1.8",
+            target="aarch64-macos", host_arch="arm64",
+        )
+        link_candidate(tc, paths, require_release_safe_evidence=False)
+        self.assertEqual(["FALLBACK_OBJ"], actions)
+        rec = json.loads((paths.logs / "outliner-suffix.json").read_text(encoding="utf-8"))
+        self.assertTrue(rec["fallback"])
+        self.assertFalse(rec["applied"])
+        self.assertIn("missing_cold", rec["fallback_reason"])
+
+    def test_downstream_fallback_rebuilds_once_and_propagates_cancellation(self) -> None:
+        paths = PipelinePaths.create(self.root / "fb")
+        (paths.logs / "outliner-suffix.json").write_text(
+            json.dumps({"applied": True, "fallback": False, "rewritten_helpers": 10}) + "\n",
+            encoding="utf-8",
+        )
+        calls: list[bool] = []
+
+        def flaky(enable: bool) -> str:
+            calls.append(enable)
+            if enable:
+                raise PgsoError("apple ld rejected addend")
+            return "recovered"
+
+        self.assertEqual("recovered", run_with_outliner_suffix_fallback(paths, flaky))
+        self.assertEqual([True, False], calls)
+        rec = json.loads((paths.logs / "outliner-suffix.json").read_text(encoding="utf-8"))
+        self.assertTrue(rec["fallback"])
+        self.assertFalse(rec["applied"])
+        self.assertIn("apple ld rejected addend", rec["fallback_reason"])
+
+        (paths.logs / "outliner-suffix.json").write_text(
+            json.dumps({"applied": True, "fallback": False, "rewritten_helpers": 10}) + "\n",
+            encoding="utf-8",
+        )
+        cancel_calls: list[bool] = []
+
+        def cancelled(enable: bool) -> str:
+            cancel_calls.append(enable)
+            raise PipelineCancelled("stopped")
+
+        with self.assertRaises(PipelineCancelled):
+            run_with_outliner_suffix_fallback(paths, cancelled)
+        self.assertEqual([True], cancel_calls)
+
+
+if __name__ == "__main__":
+    unittest.main()
