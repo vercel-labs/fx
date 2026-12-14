@@ -489,4 +489,11 @@ test "resolveTrustedVercelBin rejects empty, relative, and checkout-local PATH e
 
     const only_hostile = try arena.print(":.:{s}:{s}", .{ repo_bin, sym_bin });
     try std.testing.expectError(error.FileNotFound, resolveTrustedVercelBin(arena, only_hostile, &.{repo_root}));
+
+    // prepareCommandMultiForbidden excludes an explicit --root checkout (fx/83).
+    {
+        const prep = prepareCommandMultiForbidden(arena, &.{"/bin/echo"}, &.{repo_root}) catch unreachable;
+        const p = prep.environ_map.get("PATH") orelse "";
+        try std.testing.expect(std.mem.find(u8, p, repo_bin) == null);
+    }
 }

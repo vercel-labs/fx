@@ -973,11 +973,11 @@ const TestCapture = struct {
 var active_capture: ?*TestCapture = null;
 
 const test_workspace_skill_roots = [_]skill_contract.RootSpec{
-    .{ .source = .workspace_shared, .path = "skills" },
+    .{ .source = .workspace_fx, .path = "skills" },
 };
 
 const test_global_skill_roots = [_]skill_contract.RootSpec{
-    .{ .source = .global_codex, .path = ".codex/skills" },
+    .{ .source = .global_agents, .path = ".agents/skills" },
 };
 
 const TestApp = struct {

@@ -218,6 +218,7 @@ test {
     _ = @import("core/config/config_runtime.zig");
     _ = @import("core/config/configured_provider.zig");
     _ = @import("core/config/context_limits.zig");
+    _ = @import("core/config/env_secrets.zig");
     _ = @import("core/config/env_settings.zig");
     _ = @import("core/config/experiments.zig");
     _ = @import("core/config/model_capabilities.zig");
@@ -840,6 +841,7 @@ test {
     _ = @import("ui/assistant/user_message_card.zig");
     _ = @import("ui/event_loop.zig");
     _ = @import("ui/footer/agents_menu_presentation.zig");
+    _ = @import("ui/footer/approval_readiness.zig");
     _ = @import("ui/footer/approval_ui.zig");
     _ = @import("ui/footer/compact_command_menu_presentation.zig");
     _ = @import("ui/footer/effort_menu_presentation.zig");
