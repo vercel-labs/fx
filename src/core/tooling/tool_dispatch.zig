@@ -1819,6 +1819,8 @@ test "the denied web_search trace masks a key the query cut short" {
     traceDeniedWebSearch(.{}, styled, .user_denied);
     const nested: message.ToolCall = .{ .id = "c3", .name = "web_search", .arguments_json = "{\"query\":\"Bearer OPENAI_API_KEY=PASSWORD=\\\"quoted nested pass\\\"\"}" };
     traceDeniedWebSearch(.{}, nested, .user_denied);
+    const apostrophe: message.ToolCall = .{ .id = "c4", .name = "web_search", .arguments_json = "{\"query\":\"OPENAI_API_KEY=MY_TOKEN='{\\\"password\\\":\\\"it's quoted json pass\\\"}'\"}" };
+    traceDeniedWebSearch(.{}, apostrophe, .user_denied);
     debug_trace.shutdown();
 
     var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
@@ -1832,6 +1834,8 @@ test "the denied web_search trace masks a key the query cut short" {
     try std.testing.expect(std.mem.find(u8, trace, "opaque") == null);
     try std.testing.expect(std.mem.find(u8, trace, "call_id=c3") != null);
     try std.testing.expect(std.mem.find(u8, trace, "quoted nested pass") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "call_id=c4") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "quoted json pass") == null);
 }
 
 test "the denied web_search trace parses the query on the leak-checked scratch allocator" {
