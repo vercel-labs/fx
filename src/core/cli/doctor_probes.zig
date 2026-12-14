@@ -281,9 +281,10 @@ pub const ProcessProbe = struct {
         // is the group's id, names no other process, and the group id stays
         // taken while any member lives, so this reaches only them. The child
         // is still listed, so a close's pass that comes first finds it.
-        _ = process_tree.waitUntilExitedUncollected(self.pid) catch |err| {
-            debug_trace.logf("doctor", "check {s}: could not wait for it to exit err={s}", .{ self.name, @errorName(err) });
-        };
+        // In steps, not one blocking waitid: macOS reports a stopped child to
+        // that call again at once. A cancel is the wait's only error, and
+        // the protection keeps it out.
+        process_tree.waitWhileRunning(io, self.pid) catch {};
         if (builtin.is_test) if (test_before_group_kill) |hook| hook(self.pid);
         // Only a child that exited and is not collected: one that the kernel
         // collected itself, under an inherited ignored SIGCHLD, leaves a pid

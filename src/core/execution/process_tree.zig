@@ -1877,6 +1877,8 @@ const wait_exited: c_int = 0x4; // WEXITED
 /// WNOWAIT: report the child and leave it uncollected.
 const wait_leave_waitable: c_int = if (builtin.target.os.tag == .linux) 0x1000000 else 0x20;
 const child_exited_code: i32 = 1; // CLD_EXITED
+const child_killed_code: i32 = 2; // CLD_KILLED
+const child_dumped_code: i32 = 3; // CLD_DUMPED
 
 /// Blocks until `pid`, a child of this process, has ended, and tells how. The
 /// child stays uncollected: it remains a process table entry, so its pid, its
@@ -2004,9 +2006,18 @@ fn peekChild(pid: std.posix.pid_t) ChildPeek {
         .linux => info.fields.common.first.piduid.pid,
         else => info.pid,
     };
-    if (reported == pid) return .exited;
     if (reported == 0) return .running;
-    return .none;
+    if (reported != pid) return .none;
+    // macOS also reports a child that only stopped, though only exits were
+    // asked for ("a stopped child still runs and is held, and is no exited one").
+    return if (reportsExit(info.code)) .exited else .running;
+}
+
+/// Whether a waitid report's code says the child ended: by exiting, or by
+/// a signal, with or without a core dump (CLD_EXITED, CLD_KILLED,
+/// CLD_DUMPED), and not that it stopped or went on.
+fn reportsExit(code: i32) bool {
+    return code == child_exited_code or code == child_killed_code or code == child_dumped_code;
 }
 
 test "Linux proc helpers treat missing process data as vanished" {
