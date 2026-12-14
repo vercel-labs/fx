@@ -32,8 +32,8 @@
    loaded hook guards goes ahead without that hook's answer).
 
    Modelling choices:
-   - Two hook files: "repo" (.fx/hooks.json, .claude/settings.json) and
-     "person" (the profile file, ~/.claude/settings.json). A file's state is a
+   - Two hook files: "repo" (.fx/hooks.json) and "person" (the profile
+     file, with its hooks for each workspace). A file's state is a
      version number; each Edit makes a new version, and a version stands for
      the hash of the file's hooks.
    - The trust file holds the folder flag and, per file, the version the person
