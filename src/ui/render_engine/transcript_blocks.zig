@@ -10383,6 +10383,21 @@ test "renderTableForTranscript puts a blank line between borderless rows once an
     );
 }
 
+test "renderTableForTranscript gives a borderless cell a line each side of a <br>" {
+    // Too wide for the boxed frame at 26 columns, so the grid is borderless,
+    // and a row with a break is a blank line apart from the next.
+    try expectPlainTable("| Step | Status | Notes |\n|---|---|---|\n| build | pass | ok<br>cached |\n| unit | pass | 710 of 710<br>passed |\n", 26,
+        \\Step   Status  Notes
+        \\─────  ──────  ──────────
+        \\build  pass    ok
+        \\               cached
+        \\
+        \\unit   pass    710 of 710
+        \\               passed
+        \\
+    );
+}
+
 /// The runs of `word` that may not break: it splits after a path mark that
 /// is not its first character and has more than closing punctuation after it.
 fn expectPiecesWhole(word: []const u8, shown: []const u8) !void {

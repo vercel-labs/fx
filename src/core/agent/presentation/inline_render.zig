@@ -1975,6 +1975,11 @@ test "a table cell breaks its line at each form of <br> and keeps the rest liter
     const want_code = try std.mem.concat(alloc, u8, &.{ ansi.inline_code_open, "a<br>b", ansi.inline_code_close });
     defer alloc.free(want_code);
     try std.testing.expectEqualStrings(want_code, code);
+    // A link label renders with table_cell off, so its <br> stays text and the link stays on one line.
+    const label = try renderCellMode(alloc, "[a<br>b](https://example.com)", false);
+    defer alloc.free(label);
+    try std.testing.expect(std.mem.find(u8, label, "a<br>b") != null);
+    try std.testing.expect(std.mem.findScalar(u8, label, payload.table_cell_line_break) == null);
 }
 
 test "a <br> outside a table cell stays literal" {
