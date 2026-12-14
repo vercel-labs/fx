@@ -412,6 +412,19 @@ pub const PendingUserPrompts = struct {
 /// What the exit counts of one worker (`WorkerRuntime.closeQueueForExit`): the prompts no request carried, queued
 /// or taken as steering (`recorded`, `unrecorded`), and apart from them the steering a request carried that may not
 /// have reached the provider, since no response byte came back (`unconfirmed`). Each steer is in one group only.
+/// The steering a turn took that the session it was taken in still owes (`WorkerRuntime.takeStrandedSteering`):
+/// what no request carried, and what a request carried with no response byte back, by whether the session log
+/// keeps it.
+pub const StrandedSteering = struct {
+    unsent: PendingUserPrompts = .{},
+    unconfirmed: PendingUserPrompts = .{},
+
+    pub fn add(self: *StrandedSteering, other: StrandedSteering) void {
+        self.unsent.add(other.unsent);
+        self.unconfirmed.add(other.unconfirmed);
+    }
+};
+
 pub const ExitQueueCount = struct {
     recorded: usize = 0,
     unrecorded: usize = 0,
@@ -440,6 +453,10 @@ pub const QueuedPrompt = struct {
     mail: agent_frame.MailKind = .none,
     /// Runtime-derived delivery state. The worker retains ownership in every state.
     delivery: PromptDelivery = .ordinary,
+    /// Steering that would have stopped the running turn as it came, but
+    /// waits for the step's tool calls; it stops the turn once their phase
+    /// ends (`endToolPhaseLocked`).
+    waits_for_tools: bool = false,
     prompt: []u8,
     images: []types.ImageAttachment,
     authorized_image_catalog: []types.ImageAttachment = &.{},
@@ -1876,8 +1893,8 @@ pub const WorkerRuntime = struct {
         var tool_transition = try self.prepareActiveToolTransitionLocked(alloc, event);
         errdefer tool_transition.deinit(alloc);
         self.worker_events.appendAssumeCapacity(event);
-        // A turn's phase is published from the provider's admission of its
-        // request on (`ProviderAdmission` in runtime/orchestrator.zig), so the
+        // A turn's phase is published from its first step's begin on
+        // (`processQueuedPromptLoop` in runtime/orchestrator.zig), so the
         // turn no longer waits to start.
         if (event == .turn_phase_update) self.turn_wait.settle();
         if (self.commit_gate and event == .finish_prompt) self.noteFinishPushedLocked();
@@ -2675,6 +2692,7 @@ pub const WorkerRuntime = struct {
             queued.delivery = .{ .active_turn = self.active_turn_id };
             interrupt_after_admission = !self.hasSteeringWaitBoundaryLocked();
             yields_running_tool = !interrupt_after_admission;
+            queued.waits_for_tools = self.hasActiveToolBoundaryLocked();
         } else if (steer_if_active and older_waits and sameTurnSteeringEligible(queued)) {
             queued.delivery = .continuation;
             debug_trace.eventf("worker", "steering_behind_waiting", .{ .turn_id = self.active_turn_id }, "queued_turn_id={d} queue_depth={d}", .{ queued.turn_id, self.queuedWorkCountLocked() });
@@ -2692,19 +2710,24 @@ pub const WorkerRuntime = struct {
         if (steer_if_active and self.worker_processing) {
             debug_trace.eventf("worker", "steering_admission", .{ .turn_id = self.active_turn_id }, "queued_turn_id={d} targeted={} plain={} tool_boundary={} compaction_active={} interrupt_model={}", .{ queued.turn_id, queued.delivery.activeTurnId() == self.active_turn_id, sameTurnSteeringEligible(queued), self.hasActiveToolBoundaryLocked(), self.compactionInFlightLocked(), interrupt_after_admission });
         }
-        if (interrupt_after_admission) {
-            const joins = sameTurnSteeringEligible(queued);
-            self.steering_cancel_turn_id = if (joins) self.active_turn_id else null;
-            // An image or `$skill` ends the turn so it can run next, and
-            // that turn says it starts. A steer that joins goes out with the
-            // turn's first request, so the turn still waits to start.
-            if (!joins) {
-                self.handed_off_turn_id = self.active_turn_id;
-                self.hand_off_prompt_turn_id = queued.turn_id;
-                self.turn_wait.cancel();
-            }
-            self.worker_cancel_requested.store(true, .seq_cst);
+        if (interrupt_after_admission) self.interruptForSteeringLocked(if (sameTurnSteeringEligible(queued)) null else queued.turn_id);
+    }
+
+    /// Stops the running turn for steering, as a steer does while the model
+    /// streams. Steering that joins goes out with the turn's next request;
+    /// with `hand_off_turn_id`, an image or `$skill` prompt, the turn ends so
+    /// that prompt runs next.
+    fn interruptForSteeringLocked(self: *WorkerRuntime, hand_off_turn_id: ?u64) void {
+        self.steering_cancel_turn_id = if (hand_off_turn_id == null) self.active_turn_id else null;
+        // The prompt the turn hands off to says it starts. A steer that joins
+        // goes out with the turn's first request, so the turn still waits to
+        // start.
+        if (hand_off_turn_id) |prompt_turn_id| {
+            self.handed_off_turn_id = self.active_turn_id;
+            self.hand_off_prompt_turn_id = prompt_turn_id;
+            self.turn_wait.cancel();
         }
+        self.worker_cancel_requested.store(true, .seq_cst);
     }
 
     fn withdrawUnadmittedInput(accepted_hooks: ?AcceptedInputHooks, maybe_id: ?u64) void {
@@ -3029,6 +3052,33 @@ pub const WorkerRuntime = struct {
         self.steering_in_flight = self.steering_unsent;
         self.steering_unsent = .{};
         return true;
+    }
+
+    /// Takes, for a session switch, the steering the session it leaves still owes, and clears it here: every
+    /// request after the switch carries the next session's history, which holds none of it, so no count of it
+    /// may stay for those requests to drop or the exit to name in the wrong session (R3.8). Call it once the
+    /// worker is idle, when no request of the session it leaves can still leave.
+    pub fn takeStrandedSteering(self: *WorkerRuntime) StrandedSteering {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        var stranded: StrandedSteering = .{ .unsent = self.steering_unsent, .unconfirmed = self.steering_in_flight };
+        stranded.unconfirmed.add(self.steering_unconfirmed);
+        self.steering_unsent = .{};
+        self.steering_in_flight = .{};
+        self.steering_unconfirmed = .{};
+        if (stranded.unsent.total() + stranded.unconfirmed.total() > 0) {
+            debug_trace.logf("worker", "steering taken for session switch unsent={d} unconfirmed={d}", .{ stranded.unsent.total(), stranded.unconfirmed.total() });
+        }
+        return stranded;
+    }
+
+    /// Gives back what `takeStrandedSteering` took, when the switch failed and the person stays in the session
+    /// that owes it: that session's next request carries it again.
+    pub fn giveBackStrandedSteering(self: *WorkerRuntime, stranded: StrandedSteering) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        self.steering_unsent.add(stranded.unsent);
+        self.steering_unconfirmed.add(stranded.unconfirmed);
     }
 
     /// A response byte of turn `turn_id`'s model request came back: the provider has the request, and with it
@@ -4094,13 +4144,40 @@ pub const WorkerRuntime = struct {
                 switch (update.phase) {
                     .running => self.tool_phase_step_id = update.step_id,
                     .waiting_for_subagent => {},
-                    .working, .thinking, .generating => if (self.tool_phase_step_id != update.step_id) {
-                        self.tool_phase_step_id = null;
-                    },
+                    // Working comes before the model does anything, or once
+                    // no tool call of the step runs here, whatever the step.
+                    .working => self.endToolPhaseLocked(),
+                    // Text after a tool call's arguments still ends in that
+                    // call, so only the next step's ends the phase (#5590).
+                    .thinking, .generating => if (self.tool_phase_step_id != update.step_id) self.endToolPhaseLocked(),
                 }
             },
             else => {},
         }
+    }
+
+    /// Ends the tools phase. Steering that waited for it, typed after the
+    /// turn last took its steering, stops the turn now, as it would have on
+    /// arrival with no tool call, unless a running tool or a compaction
+    /// still holds the turn, or a session switch holds the worker and takes
+    /// none of its queue into the turn, as libfx's `notePhase` does
+    /// (`tests/tla/sdk/DurableSteer.tla` NoSteerWaitsOnReply).
+    fn endToolPhaseLocked(self: *WorkerRuntime) void {
+        if (self.tool_phase_step_id == null) return;
+        self.tool_phase_step_id = null;
+        if (self.hasSteeringWaitBoundaryLocked() or self.worker_cancel_requested.load(.seq_cst)) return;
+        var waiting = false;
+        var hand_off_turn_id: ?u64 = null;
+        for (self.queued_prompts.items) |prompt| {
+            if (!prompt.waits_for_tools or !self.joinsActiveTurnLocked(prompt)) continue;
+            waiting = true;
+            if (hand_off_turn_id == null and !sameTurnSteeringEligible(prompt)) hand_off_turn_id = prompt.turn_id;
+        }
+        if (!waiting) return;
+        // No tool runs to yield for it now.
+        self.clearToolYieldLocked();
+        debug_trace.eventf("worker", "steering_after_tools", .{ .turn_id = self.active_turn_id }, "hand_off={}", .{hand_off_turn_id != null});
+        self.interruptForSteeringLocked(hand_off_turn_id);
     }
 
     fn hasActiveToolBoundaryLocked(self: *const WorkerRuntime) bool {
@@ -8746,6 +8823,53 @@ fn earlierUnjudged(combo: usize, index: usize, base: usize) bool {
     return false;
 }
 
+test "a switch takes the steering its session owes, and a failed switch gives it back for the exit to count" {
+    const alloc = std.testing.allocator;
+    var output = std.heap.ArenaAllocator.init(alloc);
+    defer output.deinit();
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(41));
+    try std.testing.expect(try runtime.admitActiveSteering(alloc, try makePrompt(alloc, "carried", "model")));
+    _ = try runtime.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+    try std.testing.expect(runtime.deliverModelRequest(41));
+    try std.testing.expect(try runtime.admitActiveSteering(alloc, try makePrompt(alloc, "not carried", "model")));
+    _ = try runtime.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+    runtime.finishProcessing();
+
+    const stranded = runtime.takeStrandedSteering();
+    try std.testing.expectEqual(@as(usize, 1), stranded.unsent.unrecorded);
+    try std.testing.expectEqual(@as(usize, 1), stranded.unconfirmed.unrecorded);
+    // The take leaves nothing behind: a second take finds none.
+    const again = runtime.takeStrandedSteering();
+    try std.testing.expectEqual(@as(usize, 0), again.unsent.total() + again.unconfirmed.total());
+    // The next session's first request carries none of it, so its response byte confirms nothing of it.
+    try std.testing.expect(runtime.deliverModelRequest(42));
+    runtime.confirmModelRequest(42);
+    try std.testing.expectEqual(@as(usize, 0), runtime.takeStrandedSteering().unsent.total());
+
+    // Nor does an exit right after a take count any of it.
+    var taken = WorkerRuntime{};
+    defer taken.deinit(alloc);
+    try std.testing.expect(taken.beginDirectProcessing(41));
+    try std.testing.expect(try taken.admitActiveSteering(alloc, try makePrompt(alloc, "carried", "model")));
+    _ = try taken.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+    try std.testing.expect(taken.deliverModelRequest(41));
+    try std.testing.expect(try taken.admitActiveSteering(alloc, try makePrompt(alloc, "not carried", "model")));
+    _ = try taken.takeSteeringBoundaryInto(alloc, output.allocator(), 41, .model);
+    taken.finishProcessing();
+    _ = taken.takeStrandedSteering();
+    const after_take = taken.closeQueueForExit();
+    try std.testing.expectEqual(@as(usize, 0), after_take.total());
+    try std.testing.expectEqual(@as(usize, 0), after_take.unconfirmed.total());
+
+    // A switch that failed leaves the person in the session that owes it: the exit counts it again.
+    runtime.giveBackStrandedSteering(stranded);
+    const counted = runtime.closeQueueForExit();
+    try std.testing.expectEqual(@as(usize, 1), counted.unrecorded);
+    try std.testing.expectEqual(@as(usize, 1), counted.unconfirmed.unrecorded);
+}
+
 test "a parent's steer that a boundary takes shows as feedback with its raw text" {
     const alloc = std.testing.allocator;
     var receipt = SteeringReceipt{};
@@ -9315,6 +9439,103 @@ test "steering during a tool-producing step asks the coming tool to yield" {
     try std.testing.expect(runtime.tool_yield_requested.load(.seq_cst));
     runtime.finishProcessing();
     try std.testing.expect(!runtime.tool_yield_requested.load(.seq_cst));
+}
+
+// From #6039's deep review (FXC-4659): a steer typed after the next step took its steering and before that step
+// left the tools phase waited for a tool that no longer ran, so it neither stopped the step's PreCompact hook nor
+// joined its request.
+test "steering that waited for a step's tools cuts the turn short once a phase ends the tools phase" {
+    const alloc = std.testing.allocator;
+    const Ending = struct { name: []const u8, step_id: u64, phase: types.TurnPhase };
+    const endings = [_]Ending{
+        .{ .name = "the next step begins", .step_id = 8, .phase = .working },
+        .{ .name = "the step's failed attempt is sent again", .step_id = 7, .phase = .working },
+    };
+    for (endings) |ending| {
+        errdefer std.debug.print("ending: {s}\n", .{ending.name});
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        runtime.worker_processing = true;
+        runtime.active_turn_id = 41;
+        try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .running } });
+
+        try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "steer while the tools phase holds", "model"));
+        try std.testing.expect(!runtime.isCancelRequested());
+        try std.testing.expect(runtime.tool_yield_requested.load(.seq_cst));
+
+        try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = ending.step_id, .phase = ending.phase } });
+        try std.testing.expectEqual(@as(?u64, null), runtime.tool_phase_step_id);
+        try std.testing.expect(runtime.isCancelRequested());
+        // No tool runs to yield, and the steer is committed to its interrupt, so it is no longer taken back.
+        try std.testing.expect(!runtime.tool_yield_requested.load(.seq_cst));
+        try std.testing.expectEqual(@as(?[]u8, null), try runtime.popQueuedSteerForEdit(alloc));
+        const guidance = try expectContinuedSteering(try runtime.takeSteeringBoundary(alloc, 41, .cancelled));
+        defer freeSteeringMessages(alloc, guidance);
+        try std.testing.expectEqual(@as(usize, 1), guidance.len);
+        try std.testing.expectEqualStrings("steer while the tools phase holds", guidance[0].text);
+        try std.testing.expect(!runtime.isCancelRequested());
+    }
+}
+
+test "an image steer that waited for a step's tools ends the turn to run next once the tools phase ends" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 41;
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .running } });
+
+    try runtime.admitInteractivePrompt(alloc, try makeImagePrompt(alloc, "look at this screenshot", "model"));
+    try std.testing.expect(!runtime.isCancelRequested());
+
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 8, .phase = .working } });
+    try std.testing.expect(runtime.isCancelRequested());
+    try std.testing.expect(!runtime.turnEndsByExplicitCancel(41));
+    try std.testing.expectEqual(SteeringBoundaryResult.interrupt, try runtime.takeSteeringBoundary(alloc, 41, .cancelled));
+    try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
+}
+
+test "steering that waited for a step's tools leaves a turn that a session switch holds going once the tools phase ends" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 41;
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .running } });
+    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "queued while the switch waits", "model"));
+
+    // The switch counts the held worker's queued prompts later, so none joins or stops the running turn.
+    runtime.session_transition_held = true;
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 8, .phase = .working } });
+    try std.testing.expectEqual(@as(?u64, null), runtime.tool_phase_step_id);
+    try std.testing.expect(!runtime.isCancelRequested());
+    try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
+}
+
+test "a phase that ends the tools phase leaves mail and a step's own text after its tool call waiting" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 41;
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .running } });
+
+    // Text the model writes after a tool call's arguments still ends in that call (#5590).
+    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "steer during the tool call", "model"));
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .generating } });
+    try std.testing.expectEqual(@as(?u64, 7), runtime.tool_phase_step_id);
+    try std.testing.expect(!runtime.isCancelRequested());
+    const taken = try expectContinuedSteering(try runtime.takeSteeringBoundary(alloc, 41, .model));
+    freeSteeringMessages(alloc, taken);
+
+    // Mail never cuts the model short, so the tools phase ending does not either.
+    var mail = try makePrompt(alloc, "a message from another agent", "model");
+    mail.author = .child;
+    mail.mail = .message;
+    try runtime.postMail(alloc, mail);
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 8, .phase = .working } });
+    try std.testing.expectEqual(@as(?u64, null), runtime.tool_phase_step_id);
+    try std.testing.expect(!runtime.isCancelRequested());
 }
 
 test "subagent wait phase preserves steering control and existing tool boundaries" {

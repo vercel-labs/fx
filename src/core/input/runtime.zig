@@ -125,6 +125,7 @@ pub const Runtime = struct {
     pub fn deinit(self: *Runtime, alloc: Allocator) void {
         input_reset.resetPendingTextScalarWithTrace(&self.text_scalar, "shutdown");
         self.paste.deinit(alloc);
+        if (self.late_paste.active()) _ = self.late_paste.end(.shutdown);
         self.info_panel.close();
         self.effort_menu.close(alloc);
         self.usage_menu.close();
@@ -468,6 +469,38 @@ test "runtime owns product input state without terminal mechanics" {
     try std.testing.expectEqualStrings("draft", runtime.edit_state.input.items);
     try std.testing.expect(!@hasField(Runtime, "terminal_action_decoder"));
     try std.testing.expect(!@hasField(Runtime, "terminal_cursor_probe"));
+}
+
+test "fx's exit traces the drop of a stalled paste's late rest that is still going on" {
+    const alloc = std.testing.allocator;
+    const io_mod = @import("../shared/io.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    {
+        var runtime: Runtime = .{};
+        defer runtime.deinit(alloc);
+        runtime.late_paste.begin(.composer, 0);
+        // `part2` was dropped, and one byte waits for the decoder.
+        for (0..5) |_| runtime.late_paste.noteByte(1);
+        runtime.late_paste.dropEvent();
+        runtime.late_paste.noteByte(2);
+    }
+
+    debug_trace.shutdown();
+    const zio = io_mod.getIo();
+    var trace_file = try std.Io.Dir.openFileAbsolute(zio, trace_path, .{});
+    defer trace_file.close(zio);
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 8192);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "composer paste late input dropped bytes=6 reason=shutdown"));
 }
 
 fn setDraftWithSeparatedImage(runtime: *Runtime, alloc: Allocator, before: []const u8, after: []const u8) !void {
