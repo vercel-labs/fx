@@ -10,6 +10,7 @@ const build_options = @import("build_options");
 // libfx's kernel loads no skills; its hosts send skills as instructions and host tools.
 const skills_built = !build_options.libfx_kernel;
 const agent_steps = @import("../../config/agent_steps.zig");
+const config_runtime = @import("../../config/config_runtime.zig");
 const context_limits = @import("../../config/context_limits.zig");
 const model_capabilities = @import("../../config/model_capabilities.zig");
 const model_provider = @import("../../config/model_provider.zig");
@@ -13124,8 +13125,11 @@ fn processQueuedPromptLoop(
                     stream_ctx.raw_text.items.len == 0 and
                     request_recovery.canAskUser();
                 var not_sent_words: [runtime_request_recovery.max_cause_text_bytes]u8 = undefined;
+                // A custom connection's own words name what to fix, as the
+                // turn's error notice did before.
+                const connection_words = if (not_sent) try config_runtime.configuredProviderMessage(arena, err) else null;
                 const failure_cause_text = if (not_sent)
-                    notSentCause(&cause_text_buf, failure_diagnostic.humanText(&not_sent_words))
+                    notSentCause(&cause_text_buf, connection_words orelse failure_diagnostic.humanText(&not_sent_words))
                 else
                     cause_text;
                 // Network failures wait and resend through the recovery
