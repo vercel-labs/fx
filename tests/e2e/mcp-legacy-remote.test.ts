@@ -550,7 +550,9 @@ describe("version-scoped legacy MCP remote transports", () => {
         expect(operationCalls()).toHaveLength(1);
         streamable.sendUrlCompletion("legacy-url-required-1");
         streamable.sendUrlCompletion("legacy-url-required-1");
-        await tui.waitForText("Legacy HTTP tools URL-required complete.", 20_000);
+        // The reply starts at the screen's top after the prompt (FXC-3850),
+        // so tmux's dead-pane line can scroll it off the pane.
+        await tui.waitForScrollbackText("Legacy HTTP tools URL-required complete.", 20_000);
         expect(readFileSync(openLog, "utf8").trim()).toBe(targetUrl);
         expect(targetRequests).toBe(0);
         const calls = streamable.requests.filter(

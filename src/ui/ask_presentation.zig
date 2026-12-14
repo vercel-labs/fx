@@ -161,6 +161,8 @@ const giveback = struct {
 /// resume (`giveback.suspending`), so a check of `resumed` after it sees
 /// every SIGCONT that woke the caller. The handler clears it right after the
 /// SIGCONT, and a handler on the caller's own thread runs to its end first.
+/// A signal handler can wake no condition, so the wait polls; while fx is
+/// stopped no thread runs, so it polls only the moments after the SIGCONT.
 fn waitOutSuspend() void {
     while (giveback.suspending.load(.acquire)) io_mod.sleep(suspend_poll_ns);
 }

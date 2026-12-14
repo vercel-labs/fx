@@ -21,7 +21,7 @@ async function start(name: string, mode: string, url: string) {
   // Keep HOME under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
   const home = realpathSync(mkdtempSync(join("/tmp", "fx-tla-mcp-")));
   let gateway: { baseUrl: string; chatUrl: string; stop: () => void } | undefined;
-  let tui: { kill: () => Promise<void>; capturePane: () => Promise<string>; waitForText: (text: string, ms: number) => Promise<unknown>; sendKeys: (...keys: string[]) => Promise<void>; waitForSessionEnd: (ms?: number) => Promise<unknown> } | undefined;
+  let tui: { kill: () => Promise<void>; capturePane: () => Promise<string>; waitForText: (text: string, ms: number) => Promise<unknown>; waitForScrollbackText: (text: string, ms: number) => Promise<unknown>; sendKeys: (...keys: string[]) => Promise<void>; waitForSessionEnd: (ms?: number) => Promise<unknown> } | undefined;
   try {
     const f = fixture(artifacts, name, { home });
     const wire = join(f.base, "wire.jsonl");
@@ -126,7 +126,9 @@ test("Two URLs: fx calls again only once the server completes both, ignoring the
     await waitFor("the second tools/call", () => calls() >= 2, 20_000);
     push("complete", { url: 2 });
     push("call", { n: 2 });
-    await tui.waitForText(DONE, 20_000);
+    // The reply starts at the screen's top after the prompt (FXC-3850), so
+    // tmux's dead-pane line can scroll it off the pane.
+    await tui.waitForScrollbackText(DONE, 20_000);
     push("result");
     push("end", { how: "result" });
     await snap("end");
@@ -157,7 +159,9 @@ test("One URL, then Cancel: the call ends with the server's error and is not sen
     await snap("waiting");
     await tui.sendText("2");
     push("cancel");
-    await tui.waitForText(DONE, 20_000);
+    // The reply starts at the screen's top after the prompt (FXC-3850), so
+    // tmux's dead-pane line can scroll it off the pane.
+    await tui.waitForScrollbackText(DONE, 20_000);
     await Bun.sleep(300);
     push("call", { n: calls() });
     push("end", { how: "cancelled" });

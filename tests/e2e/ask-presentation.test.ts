@@ -4440,7 +4440,7 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
     writeFileSync(ask.files.go, "");
     await ask.session.waitForText("Approve? [y/N]", TIMEOUT);
     await ask.session.sendText("y");
-    expect(await waitForCondition(() => ask.trace().includes("presentation restarts at the screen's top after an outside prompt"), TIMEOUT)).toBe(true);
+    expect(await waitForCondition(() => /presentation restarts .*outside prompt/.test(ask.trace()), TIMEOUT)).toBe(true);
     stoppedServers.push(ask.serverPid);
     await stopBusyReader(ask.serverPid, ask.trace, SCOPES);
     fillStoppedTerminal(tty);
