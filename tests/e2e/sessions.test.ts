@@ -3641,6 +3641,109 @@ test.skipIf(!tmuxAvailable())(forkBusyChildTest, async () => {
   }
 }, TIMEOUT * 4);
 
+/// The app on a chat whose subagent works on a held request, with /fork's
+/// question open on the row below the newest prompt (D119). With
+/// `holdReport`, the turn the subagent's report opens runs until
+/// `releaseReport`.
+async function openForkQuestionOverWorkingSubagent(prefix: string, holdReport: boolean) {
+  const fixture = createFixture(prefix);
+  const typed = ["Stands delegate prompt."];
+  let releaseChild = () => {};
+  let releaseReport = () => {};
+  let childHeld = false;
+  let reportStarted = false;
+  const gateway = startDynamicFakeGateway((body) => {
+    if (isAppChildRequest(body, typed)) {
+      childHeld = true;
+      return new Promise<Response>((resolve) => {
+        releaseChild = () => resolve(fakeGatewayFinalText("STANDS_CHILD_DONE"));
+      });
+    }
+    if (isReportTurn(body)) {
+      reportStarted = true;
+      if (!holdReport) return fakeGatewayFinalText("STANDS_REPORT_READ");
+      return new Promise<Response>((resolve) => {
+        releaseReport = () => resolve(fakeGatewayFinalText("STANDS_REPORT_READ"));
+      });
+    }
+    if (body.includes("stands-delegate")) return fakeGatewayFinalText("STANDS_PARENT_SENT");
+    if (body.includes("Stands delegate prompt.")) {
+      return fakeGatewayToolCall("stands-delegate", "subagent", { request: { action: "message", agent: "worker", message: "Work on STANDS_TASK." } });
+    }
+    return fakeGatewayFinalText("UNEXPECTED_REQUEST");
+  }, { classifierDecision: "clear" });
+  const app = await startApp(fixture, gateway, [], true, { FX_PERMISSION_MODE: "full-access" });
+  await app.session.sendText("Stands delegate prompt.");
+  await scrollbackContains(app.session, "STANDS_PARENT_SENT");
+  await app.session.waitForPane(turnSettled, TIMEOUT);
+  await app.session.waitForPane(() => childHeld, TIMEOUT);
+  await app.session.waitForStableComposer();
+  await app.session.sendText("/fork");
+  await app.session.waitForPane((pane) => pane.includes("enter fork"), TIMEOUT);
+  await app.session.sendKeys("Enter");
+  await app.session.waitForPane((pane) => FORK_QUESTION.test(pane), TIMEOUT);
+  return {
+    fixture,
+    gateway,
+    app,
+    source: rootSessionIds(fixture.home)[0]!,
+    releaseChild: () => releaseChild(),
+    releaseReport: () => releaseReport(),
+    reportStarted: () => reportStarted,
+  };
+}
+
+test.skipIf(!tmuxAvailable())("/fork's subagent question on the row below the newest prompt closes when a turn starts, so Esc then closes the menu (D119)", async () => {
+  const run = await openForkQuestionOverWorkingSubagent("fx-v2-app-fork-question-turn-", true);
+  try {
+    // The subagent finishes, and its report opens a turn in the chat.
+    run.releaseChild();
+    await run.app.session.waitForPane(() => run.reportStarted(), TIMEOUT);
+    // Esc answers the question; the turn runs, so the fork waits and the
+    // question closes, leaving the rows.
+    await run.app.session.sendKeys("Escape");
+    const waited = await run.app.session.waitForPane((pane) => pane.includes("/fork is available once the current turn finishes") && !FORK_QUESTION.test(pane), TIMEOUT);
+    expect(waited).toContain("enter fork");
+    await run.app.session.sendKeys("Escape");
+    await run.app.session.waitForPane((pane) => !pane.includes("enter fork"), TIMEOUT);
+    run.releaseReport();
+    await run.app.session.waitForReplyAndTurnEnd("STANDS_REPORT_READ", TIMEOUT);
+    expect(rootSessionIds(run.fixture.home)).toEqual([run.source]);
+    await quitApp(run.app);
+  } finally {
+    run.releaseChild();
+    run.releaseReport();
+    await run.app.session.kill();
+    run.gateway.stop();
+    rmSync(run.fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+test.skipIf(!tmuxAvailable())("/fork's row below the newest prompt forks the chat as it stood when Enter asked about its subagents, not as it grew while the question waited (D119)", async () => {
+  const run = await openForkQuestionOverWorkingSubagent("fx-v2-app-fork-question-grows-", false);
+  try {
+    // While the question waits, the subagent finishes and its report's turn
+    // runs and ends in the source.
+    run.releaseChild();
+    await waitForCommits(run.fixture, run.source, 2, TIMEOUT);
+    await run.app.session.sendKeys("y");
+    await run.app.session.waitForPane((pane) => pane.includes("session forked") && hasEmptyComposer(pane), TIMEOUT);
+    const fork = rootSessionIds(run.fixture.home).find((id) => id !== run.source)!;
+    // The fork holds the one turn there was when Enter asked, and its copy
+    // of the subagent is registered as that point showed it: still working,
+    // so cancelled where the copy ends.
+    expect(logLines(run.fixture.home, fork).filter((line) => line.kind === "turn_committed")).toHaveLength(1);
+    expect(ownChildLines(run.fixture.home, fork).filter((line) => line.kind === "child_finished").map((line) => line.outcome)).toEqual(["cancelled"]);
+    await quitApp(run.app);
+    for (const id of savedSessionIds(run.fixture.home)) expectWholeLog(run.fixture, id);
+  } finally {
+    run.releaseChild();
+    await run.app.session.kill();
+    run.gateway.stop();
+    rmSync(run.fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
 /// Starts the app on a session whose subagent's request never answers, for
 /// `switchAway` to leave while the subagent still works. `after` is typed in
 /// the session the switch opens, and its answer shows the app still runs.

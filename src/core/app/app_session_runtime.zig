@@ -3022,7 +3022,12 @@ pub fn Runtime(comptime App: type) type {
             // The fork is the choice, also while it asks about subagents.
             noteConversationChoice(app);
             const menu = &agent.session_persistence.fork_menu;
-            if (menu.target() == .now and agent.stream.active) {
+            if (menu.forksAsItStands() and agent.stream.active) {
+                // A turn started while the menu was open. A question it asked
+                // closes, so every key and a sign-in picker it covered work
+                // again, and Enter asks again once the turn ends.
+                menu.dropQuestion(app.alloc);
+                app.shell.render_requests.request(.footer);
                 try showForkWaitsForTurn(app);
                 return .menu_open;
             }
@@ -3039,6 +3044,10 @@ pub fn Runtime(comptime App: type) type {
                 return try forkAtSelection(app, agent, copies.items);
             }
             const source = agent.session_persistence.v2 orelse return error.SessionStoreUnavailable;
+            // The question, the preferences, and the fork all read the point
+            // pinned here, though the session grows while the question waits.
+            if (menu.forksAsItStands()) menu.pinned = (try source.pinNow()).pinned;
+            errdefer menu.pinned = null;
             const children = try source.forkChildren(app.alloc, menu.target());
             if (copyableCount(children) == 0) {
                 session_adapter.freeChildren(app.alloc, children);
@@ -3062,7 +3071,7 @@ pub fn Runtime(comptime App: type) type {
             const at = menu.target();
             const outcome: ForkMenuOutcome = switch (at) {
                 .before_turn => .{ .before_prompt = try app.alloc.dupe(u8, points[menu.selected].prompt) },
-                .now => .as_it_stands,
+                .now, .pinned => .as_it_stands,
             };
             errdefer if (outcome == .before_prompt) app.alloc.free(outcome.before_prompt);
             // `copies` borrow the question's children until the fork is made.
@@ -10729,6 +10738,117 @@ test "/fork's row below the newest prompt waits for a running turn, then forks e
     try std.testing.expectEqual(@as(usize, 2), history.len);
     try std.testing.expectEqualStrings("second", history[1].assistant.user.text);
     try std.testing.expectEqualStrings("the last reply", history[1].assistant.assistant);
+}
+
+const fork_test_kid = "1786460757753-kid";
+
+/// Starts `app`'s session with one turn that sent subagent `fork_test_kid`
+/// work it has not finished, as a fork finds a subagent still working (D97).
+fn startWithWorkingSubagent(app: *TestApp, workspace: []const u8) !void {
+    const v2 = app.agent().session_persistence.v2.?;
+    try v2.beginTurn();
+    try v2.appendChildLines(&.{.{ .spawned = .{ .child = fork_test_kid, .work_id = "w1" } }});
+    var model = "test-model".*;
+    const kid = try session_adapter.Session.openChild(app.alloc, v2.store, v2.id(), fork_test_kid, workspace, .{
+        .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    });
+    defer kid.close();
+    try kid.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("the task") },
+        .assistant = @constCast("working on it"),
+    } }, types.ConversationLanguage.default());
+    try v2.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("delegate") },
+        .assistant = @constCast("sent"),
+    } }, types.ConversationLanguage.default());
+}
+
+test "/fork's subagent question on the row below the newest prompt closes when a turn starts, so its keys and a sign-in picker under it work again (D119)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    try startWithWorkingSubagent(&app, paths.workspace);
+    const source_id = try alloc.dupe(u8, app.agent().session_persistence.v2.?.id());
+    defer alloc.free(source_id);
+    const menu = &app.agent().session_persistence.fork_menu;
+    try Runtime(TestApp).openForkMenu(&app, (&app).agent());
+    try std.testing.expect(try Runtime(TestApp).submitForkMenu(&app, (&app).agent(), null) == .menu_open);
+    try std.testing.expect(menu.asking());
+
+    // A turn starts while the question waits, such as one the subagent's
+    // report opens. Each answer, Esc's too, says the fork waits and closes
+    // the question, so it no longer holds the keys or covers a sign-in.
+    app.agent().stream.active = true;
+    for ([_]bool{ true, false }) |bring| {
+        try std.testing.expect(try Runtime(TestApp).submitForkMenu(&app, (&app).agent(), bring) == .menu_open);
+        try std.testing.expectEqualStrings("* session: /fork is available once the current turn finishes", app.notices.last().?);
+        try std.testing.expect(!menu.asking());
+        try std.testing.expect(menu.active());
+        try std.testing.expectEqualStrings(source_id, app.agent().session_persistence.v2.?.id());
+        // Enter asks again once the turn has ended.
+        app.agent().stream.active = false;
+        try std.testing.expect(try Runtime(TestApp).submitForkMenu(&app, (&app).agent(), null) == .menu_open);
+        try std.testing.expect(menu.asking());
+        app.agent().stream.active = true;
+    }
+}
+
+test "/fork's row below the newest prompt forks the session as it stood when Enter asked about its subagents, not as it grew while the question waited (D119)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    try startWithWorkingSubagent(&app, paths.workspace);
+    try Runtime(TestApp).openForkMenu(&app, (&app).agent());
+    try std.testing.expect(try Runtime(TestApp).submitForkMenu(&app, (&app).agent(), null) == .menu_open);
+    try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
+
+    // While the question waits, the subagent finishes and its report's turn
+    // ends: the session grows past the point the question showed.
+    const source = app.agent().session_persistence.v2.?;
+    try source.appendChildLines(&.{.{ .finished = .{ .child = fork_test_kid, .work_id = "w1", .outcome = .ok, .data = "{}" } }});
+    try source.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("the subagent's report") },
+        .assistant = @constCast("read it"),
+    } }, types.ConversationLanguage.default());
+
+    try std.testing.expect(try Runtime(TestApp).submitForkMenu(&app, (&app).agent(), true) == .as_it_stands);
+    const fork = app.agent().session_persistence.v2.?;
+    var restored = try fork.durableState(alloc, paths.workspace);
+    defer restored.deinit(alloc);
+    // The fork holds the one turn there was when Enter asked, and its copy
+    // of the subagent reads as that point showed it: still working, so
+    // cancelled where the copy ends.
+    try std.testing.expectEqual(@as(usize, 1), restored.state.history.len);
+    const copies = try fork.children(alloc);
+    defer session_adapter.freeChildren(alloc, copies);
+    try std.testing.expectEqual(@as(usize, 1), copies.len);
+    try std.testing.expectEqual(@as(?session_adapter.ChildOutcome, .cancelled), copies[0].outcome);
 }
 
 test "/fork on a session with a damaged line says why it can't list the prompts, and fx goes on (D39)" {
