@@ -683,11 +683,15 @@ test "a runtime reusing its projection memo matches a full render on seeded rand
 
 /// A command tool's start, its output, and its end, through the lifecycle.
 fn commandRun(alloc: Allocator, runtime: *TranscriptRuntime, metrics: *types.Metrics, call_id: []const u8, output: []const u8) !void {
+    return toolRun(alloc, runtime, metrics, "shell", call_id, output);
+}
+
+fn toolRun(alloc: Allocator, runtime: *TranscriptRuntime, metrics: *types.Metrics, tool_name: []const u8, call_id: []const u8, output: []const u8) !void {
     const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = call_id };
     _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
         .id = id,
         .reconciles_provisional_call_id = null,
-        .tool_name = "shell",
+        .tool_name = tool_name,
         .activity_kind = .command,
         .arguments_json = "{\"command\":\"make\"}",
     } });
@@ -723,6 +727,28 @@ test "output into the running command renders its own block, not the finished on
     try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, running, .stdout, "eight\n", true);
     try prepare(alloc, &runtime);
     try std.testing.expectEqual(@as(usize, 1), source_preparation.override_blocks_rendered_for_test - rendered);
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
+test "an entry after a first turn's hidden command row keeps the row's kept override" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    // A captured command's row shows a status override.
+    try toolRun(alloc, &runtime, &metrics, "run_command", "call-1", "line 1\nline 2\n");
+    // A hidden row stays as it is in the projection, so it points at the
+    // override the memo keeps.
+    const row = for (runtime.notebook.entries.items) |entry| {
+        if (entry == .raw_bytes and entry.raw_bytes.class == .tool_status) break entry.id();
+    } else return error.NoCommandRow;
+    try std.testing.expect(runtime.hideEntryInline(row));
+    try prepare(alloc, &runtime);
+    // No turn has ended, so the build starts at the first entry, and the
+    // overrides before the new entry still hold.
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "● Read notes.txt\n", .tool_status);
+    try prepare(alloc, &runtime);
+    try std.testing.expect(runtime.notebook.derived.memo.overrides.items.len > 0);
     _ = try expectSameAsFull(alloc, &runtime);
 }
 
