@@ -3034,4 +3034,122 @@ describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {
     expect(res.status).toBe(0);
     expect(res.stdout).toContain("fx-170-ok");
   }, TIMEOUT);
+
+  test("PR7: fx sandbox setup completes multi-step setup via --choice with no TTY and unlinked run names fx sandbox setup", () => {
+    const env = createProtocolEnv({ providerMode: "path", providerName: "acme" });
+    writeFileSync(env.providerFaults, JSON.stringify({ not_ready: true }));
+
+    // 1. Unlinked remote run refuses with exit 125 and names `fx sandbox setup` (not `vercel link`).
+    const unlinkedRun = spawnFxSync(["sandbox", "run", "--", "echo hi"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(unlinkedRun.status).toBe(125);
+    expect(unlinkedRun.stderr).toContain("fx sandbox setup");
+    expect(unlinkedRun.stderr).not.toContain("vercel link");
+
+    // 2. Step 1 (no TTY): list team choices in text and JSON, ending with exact Next command.
+    const step1Text = spawnFxSync(["sandbox", "setup"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(step1Text.status).toBe(0);
+    expect(step1Text.stdout).toContain("team_example_1");
+    expect(step1Text.stdout).toContain("Next: fx sandbox setup --choice team=");
+
+    const step1Json = spawnFxSync(["sandbox", "setup", "--json"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(step1Json.status).toBe(0);
+    const s1 = JSON.parse(step1Json.stdout) as {
+      applied: boolean;
+      done: boolean;
+      step: string;
+      options: Array<{ id: string }>;
+    };
+    expect(s1.applied).toBe(false);
+    expect(s1.done).toBe(false);
+    expect(s1.step).toBe("team");
+    expect(s1.options.length).toBe(2);
+
+    // 3. Step 2 (no TTY, single option): notes only option and gives concrete Next command.
+    const step2Text = spawnFxSync(["sandbox", "setup", "--choice", "team=team_example_1"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(step2Text.status).toBe(0);
+    expect(step2Text.stdout).toContain("fx-sandbox");
+    expect(step2Text.stdout).toMatch(/only option/i);
+    expect(step2Text.stdout).toContain("Next: fx sandbox setup --choice team=team_example_1 --choice project=fx-sandbox");
+
+    // 4. Final step (no TTY): applies setup via setup/apply and returns ready + destination + summary.
+    const applyRes = spawnFxSync(
+      ["sandbox", "setup", "--choice", "team=team_example_1", "--choice", "project=fx-sandbox", "--json"],
+      {
+        cwd: env.workspace,
+        env: env.buildProviderEnv(),
+        stdio: ["ignore", "pipe", "pipe"],
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      },
+    );
+    expect(applyRes.status).toBe(0);
+    const applied = JSON.parse(applyRes.stdout) as {
+      applied: boolean;
+      ready: boolean;
+      destination: string;
+      summary: string;
+    };
+    expect(applied.applied).toBe(true);
+    expect(applied.ready).toBe(true);
+    expect(applied.destination).toBe("team_example_1/fx-sandbox");
+    expect(applied.summary).toContain("team_example_1/fx-sandbox");
+
+    // 5. Subsequent run succeeds automatically.
+    const okRun = spawnFxSync(["sandbox", "run", "--", "echo setup-done"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(okRun.status).toBe(0);
+    expect(okRun.stdout).toContain("setup-done");
+
+    // 6. Malformed --choice exits 2.
+    const badChoice = spawnFxSync(["sandbox", "setup", "--choice", "missing-equals"], {
+      cwd: env.workspace,
+      env: env.buildProviderEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(badChoice.status).toBe(2);
+
+    // 7. Provider without `setup` feature falls back to provider's own hint (exit 125).
+    const noSetupEnv = createProtocolEnv({ providerMode: "path", providerName: "nosetup" });
+    writeFileSync(noSetupEnv.providerFaults, JSON.stringify({ no_setup: true, not_ready: true }));
+    const noSetupRes = spawnFxSync(["sandbox", "setup"], {
+      cwd: noSetupEnv.workspace,
+      env: noSetupEnv.buildProviderEnv(),
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(noSetupRes.status).toBe(125);
+    expect(noSetupRes.stderr).toContain("Configure nosetup team and project first.");
+  }, TIMEOUT);
 });

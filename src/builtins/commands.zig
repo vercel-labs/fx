@@ -510,6 +510,7 @@ const top_level_specs_src = [_]TopLevelSpec{
         .subcommands = &.{
             .{ .usage = "list [--all] [--json]", .description = "List this machine's sandboxes (alias: ls, or bare `fx sandbox`)" },
             .{ .usage = "status [--json]", .description = "Show provider, sign-in, team/project, copy config, and base snapshot" },
+            .{ .usage = "setup [--json] [--step <name>] [--choice <key>=<value>]...", .description = "List or apply non-interactive setup choices for the configured sandbox provider" },
             .{ .usage = "run [--force] [--no-copy] -- <command>", .description = "Copy this git worktree or plain folder (up to 200 MiB) to the sandbox and run a command there" },
             .{ .usage = "push [--force]", .description = "Copy this git worktree or plain folder (up to 200 MiB) to the sandbox without running a command" },
             .{ .usage = "diff", .description = "Print changes in the sandbox copy since the last copy as a git patch" },
@@ -922,6 +923,8 @@ const sandbox_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--all", .description = "Include all own-prefix sandboxes on the provider" },
     .{ .flag = "--gone", .description = "Remove own sandboxes whose owner or worktree is gone, or that stopped" },
     .{ .flag = "--json", .description = "Output machine-readable JSON" },
+    .{ .flag = "--step <name>", .description = "Setup step name to query with `fx sandbox setup`" },
+    .{ .flag = "--choice <key>=<value>", .description = "Setup choice pair for `fx sandbox setup` (repeatable)" },
 };
 
 const top_level_packed = command_specs.packCatalog(.{

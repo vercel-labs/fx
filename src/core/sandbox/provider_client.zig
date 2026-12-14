@@ -799,18 +799,71 @@ pub const Client = struct {
         };
     }
 
-    pub fn setupOptions(self: *Client, arena: Allocator) Allocator.Error!CallResult(wire.SetupOptionsResult) {
+    pub fn setupOptions(
+        self: *Client,
+        arena: Allocator,
+        step: ?[]const u8,
+        selected: []const wire.ConnectEnvPair,
+    ) Allocator.Error!CallResult(wire.SetupOptionsResult) {
         const id = self.allocId();
         var out: std.Io.Writer.Allocating = .init(arena);
         const w = &out.writer;
         wire.writeRequestPrefix(w, id, "setup/options") catch return error.OutOfMemory;
-        w.writeAll("{}}\n") catch return error.OutOfMemory;
+        w.writeAll("{") catch return error.OutOfMemory;
+        var has_field = false;
+        if (step) |st| {
+            if (st.len > 0) {
+                w.writeAll("\"step\":") catch return error.OutOfMemory;
+                text_utils.writeJsonCompact(st, w) catch return error.OutOfMemory;
+                has_field = true;
+            }
+        }
+        if (selected.len > 0) {
+            if (has_field) w.writeByte(',') catch return error.OutOfMemory;
+            w.writeAll("\"selected\":{") catch return error.OutOfMemory;
+            for (selected, 0..) |pair, i| {
+                if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
+                text_utils.writeJsonCompact(pair.key, w) catch return error.OutOfMemory;
+                w.writeByte(':') catch return error.OutOfMemory;
+                text_utils.writeJsonCompact(pair.value, w) catch return error.OutOfMemory;
+            }
+            w.writeByte('}') catch return error.OutOfMemory;
+        }
+        w.writeAll("}}\n") catch return error.OutOfMemory;
 
         self.sendFrame(out.written()) catch return .{ .err = .{ .crashed = "broken stdin pipe during setup/options" } };
         const resp = try self.waitResponse(arena, id, "setup/options", setup_timeout_ms);
         return switch (resp) {
             .ok => |val| .{ .ok = wire.decodeSetupOptionsResult(arena, val) catch |err| {
-                return .{ .err = .{ .protocol = @errorName(err) } };
+                return .{ .err = .{ .protocol = wire.parseErrorText(err) } };
+            } },
+            .err => |e| .{ .err = e },
+        };
+    }
+
+    pub fn setupApply(
+        self: *Client,
+        arena: Allocator,
+        selected: []const wire.ConnectEnvPair,
+    ) Allocator.Error!CallResult(wire.SetupApplyResult) {
+        const id = self.allocId();
+        var out: std.Io.Writer.Allocating = .init(arena);
+        const w = &out.writer;
+        wire.writeRequestPrefix(w, id, "setup/apply") catch return error.OutOfMemory;
+        w.writeAll("{\"selected\":{") catch return error.OutOfMemory;
+        for (selected, 0..) |pair, i| {
+            if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
+            text_utils.writeJsonCompact(pair.key, w) catch return error.OutOfMemory;
+            w.writeByte(':') catch return error.OutOfMemory;
+            text_utils.writeJsonCompact(pair.value, w) catch return error.OutOfMemory;
+        }
+        w.writeAll("}}}\n") catch return error.OutOfMemory;
+
+        self.sendFrame(out.written()) catch return .{ .err = .{ .crashed = "broken stdin pipe during setup/apply" } };
+        const resp = try self.waitResponse(arena, id, "setup/apply", setup_timeout_ms);
+        return switch (resp) {
+            .ok => |val| .{ .ok = wire.decodeSetupApplyResult(val) catch |err| {
+                return .{ .err = .{ .protocol = wire.parseErrorText(err) } };
             } },
             .err => |e| .{ .err = e },
         };

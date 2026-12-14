@@ -135,7 +135,7 @@ pub const Session = struct {
     pub fn features(self: *const Session) wire.FeatureSet {
         return switch (self.backend) {
             .protocol => |c| c.features,
-            .vercel_legacy => .{ .setup = true, .snapshot = true, .shell = true, .extend = true },
+            .vercel_legacy => .{ .setup = false, .snapshot = false, .shell = true, .extend = true },
         };
     }
 
@@ -466,6 +466,35 @@ pub const Session = struct {
         }
     }
 
+    pub fn setupOptions(
+        self: *Session,
+        arena: Allocator,
+        step: ?[]const u8,
+        selected: []const wire.ConnectEnvPair,
+    ) Allocator.Error!CallResult(wire.SetupOptionsResult) {
+        return switch (self.backend) {
+            .protocol => |c| c.setupOptions(arena, step, selected),
+            .vercel_legacy => .{ .err = .{ .rpc = .{
+                .code = wire.ErrorCode.unsupported_feature,
+                .message = "setup not supported by legacy bridge",
+            } } },
+        };
+    }
+
+    pub fn setupApply(
+        self: *Session,
+        arena: Allocator,
+        selected: []const wire.ConnectEnvPair,
+    ) Allocator.Error!CallResult(wire.SetupApplyResult) {
+        return switch (self.backend) {
+            .protocol => |c| c.setupApply(arena, selected),
+            .vercel_legacy => .{ .err = .{ .rpc = .{
+                .code = wire.ErrorCode.unsupported_feature,
+                .message = "setup not supported by legacy bridge",
+            } } },
+        };
+    }
+
     /// Runs a remote command via `sandbox/exec` and captures stdout/stderr.
     /// Caller owns returned `CapturedExec.stdout` and `.stderr` (via `self.gpa`).
     pub fn execCaptured(
@@ -746,7 +775,19 @@ pub fn checkReadyForAdmission(arena: Allocator, fx_home: []const u8) Allocator.E
     defer sess.close();
     const st = try sess.authStatus(arena, false);
     return switch (st) {
-        .ok => |a| if (a.ready) null else (a.setup_hint orelse a.login_hint orelse try arena.print("sandbox provider '{s}' is not ready.", .{sess.name()})),
+        .ok => |a| blk: {
+            if (a.ready) break :blk null;
+            if (!a.signed_in) {
+                break :blk a.login_hint orelse try arena.print("fx: sign in to sandbox provider '{s}' first.", .{sess.name()});
+            }
+            if (sess.hasFeature(.setup)) {
+                break :blk try arena.print(
+                    "fx did not run this command: sandbox provider '{s}' is not set up yet. Run `fx sandbox setup` to list choices, then `fx sandbox setup --choice <key>=<value>` to link it.",
+                    .{sess.name()},
+                );
+            }
+            break :blk a.setup_hint orelse a.login_hint orelse try arena.print("sandbox provider '{s}' is not ready.", .{sess.name()});
+        },
         .err => |ce| try ce.formatForUser(arena, sess.name()),
     };
 }

@@ -407,7 +407,7 @@ pub fn executeTest(
 
     // Optional: setup (`setup/options`)
     if (client.hasFeature(.setup)) {
-        switch (try client.setupOptions(arena)) {
+        switch (try client.setupOptions(arena, null, &.{})) {
             .ok => try checks.append(arena, .{ .name = "setup", .required = false, .status = .ok }),
             .err => |ce| try checks.append(arena, .{ .name = "setup", .required = false, .status = .fail, .detail = try ce.formatForUser(arena, client.name()) }),
         }
