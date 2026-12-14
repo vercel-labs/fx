@@ -17,7 +17,10 @@
 \*                   the tool-group projection with the command output
 \*                   overrides, and its floor)
 \*   Begin..Commit   one store mutation (`store.zig`): today a shadow copy of
-\*                   the notebook (`cloneMutationState`) that is swapped in
+\*                   the notebook (`cloneMutationState`) that is swapped in,
+\*                   but a command output write applies in place and puts
+\*                   back what it changed when an allocation fails
+\*                   (`command_output_runtime.zig`), as design a's does
 \*   work            what the last event cost: rows rebuilt (projected,
 \*                   formatted, rendered), rows scanned (hashed or compared),
 \*                   and rows copied
@@ -31,9 +34,10 @@
 \*              reserve, then apply in place.
 \*   "ashadow"  design a's floor and memo with today's shadow copies and
 \*              today's frozen prefix key, which still hashes every row: the
-\*              code now. A shadow notes into its own floor and reads its
-\*              source's memo without writing it; its commit hands over its
-\*              notes. A write that changes nothing notes nothing.
+\*              code now, but for command output writes, which apply in
+\*              place as design a's do. A shadow notes into its own floor and
+\*              reads its source's memo without writing it; its commit hands
+\*              over its notes. A write that changes nothing notes nothing.
 \*   "b"        each preparation keys every row by its content and reuses a
 \*              row whose key did not change. Mutations reserve, then apply
 \*              in place.

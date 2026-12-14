@@ -4,6 +4,7 @@ pub const frame_builder = @import("render_engine/frame_builder.zig");
 pub const frame_cell_match = @import("render_engine/frame_cell_match.zig");
 pub const frame_fixed_point = @import("render_engine/frame_fixed_point.zig");
 pub const frame_layout = @import("render_engine/frame_layout.zig");
+pub const frame_recolor = @import("render_engine/frame_recolor.zig");
 pub const frame_retention = @import("render_engine/frame_retention.zig");
 pub const frame_scroll_plan = @import("render_engine/frame_scroll_plan.zig");
 pub const frame_surface = @import("render_engine/frame_surface.zig");
@@ -22,6 +23,7 @@ comptime {
     _ = frame_cell_match;
     _ = frame_fixed_point;
     _ = frame_layout;
+    _ = frame_recolor;
     _ = frame_retention;
     _ = frame_scroll_plan;
 }

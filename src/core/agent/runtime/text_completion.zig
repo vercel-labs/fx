@@ -587,7 +587,8 @@ pub const CompactorCaller = struct {
                 {
                     return .updates_refused;
                 }
-                return .{ .reply = try providerFailed(alloc, .provider, "kind={s}", .{@tagName(failure.kind)}) };
+                const reason: compactor.FailureReason = if (agent_stream_provider.isContextOverflow(failure)) .overflow else .provider;
+                return .{ .reply = try providerFailed(alloc, reason, "kind={s}", .{@tagName(failure.kind)}) };
             },
             .completed => |completed| completed.completion,
         };
@@ -1330,6 +1331,66 @@ test "a provider compaction request whose effort updates a fallback refuses goes
                 defer testing.allocator.free(failure.detail);
                 try testing.expect(!case.block);
                 try testing.expectEqualStrings("kind=invalid_request", failure.detail);
+            },
+        }
+    }
+}
+
+test "a provider compaction refused as too long reads as overflow, and any other refusal as the provider's" {
+    const testing = std.testing;
+    const Fake = struct {
+        kind: agent_stream_provider.FailureKind,
+        detail: []const u8,
+
+        fn stream(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            return .{ .failed = .{ .kind = self.kind, .detail = try alloc.dupe(u8, self.detail), .ownership = .owned } };
+        }
+
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+
+        fn providerCompaction(_: []const u8) ?model_capabilities.ProviderCompaction {
+            return .openai;
+        }
+    };
+    const Case = struct { kind: agent_stream_provider.FailureKind, detail: []const u8, reason: compactor.FailureReason };
+    const cases = [_]Case{
+        .{ .kind = .request_too_large, .detail = "request entity too large", .reason = .overflow },
+        .{ .kind = .invalid_request, .detail = "{\"error\":{\"code\":\"context_length_exceeded\"}}", .reason = .overflow },
+        .{ .kind = .invalid_request, .detail = "{\"error\":{\"message\":\"bad input\"}}", .reason = .provider },
+        .{ .kind = .server_error, .detail = "upstream failed", .reason = .provider },
+    };
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "the agent's instructions" }};
+    const history = [_]types.ChatMessage{ .{ .role = .user, .content = "fix the build" }, .{ .role = .assistant, .content = "Fixed." } };
+    var cancel = std.atomic.Value(bool).init(false);
+    for (cases) |case| {
+        var fake: Fake = .{ .kind = case.kind, .detail = case.detail };
+        var summary_model: CompactorCaller = .{
+            .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream, .provider_compaction_fn = Fake.providerCompaction },
+            .provider = .gateway,
+            .model = "openai/gpt-6.3-astra",
+            .api_key = "key",
+            .retry_count = 0,
+            .capabilities_context = &fake,
+            .capabilities_fn = Fake.capabilities,
+            .conversation = .{ .model = "openai/gpt-6.3-astra", .instructions = &instructions, .messages = &history, .tools = .{ .advertised_names = &.{"shell"} }, .tool_choice = .auto, .provider_options = .{} },
+        };
+        defer summary_model.deinit();
+        const caller = summary_model.caller();
+        const reply = try caller.vtable.compact_with_provider.?(caller.context, testing.allocator, .{ .older = null, .cancel_flag = &cancel, .trace_ctx = .{} });
+        switch (reply) {
+            .block => |block| {
+                testing.allocator.free(block.provider);
+                testing.allocator.free(block.text);
+                testing.allocator.free(block.parts_json);
+                return error.TestUnexpectedResult;
+            },
+            .failed => |failure| {
+                defer testing.allocator.free(failure.detail);
+                try testing.expectEqual(case.reason, failure.reason);
             },
         }
     }

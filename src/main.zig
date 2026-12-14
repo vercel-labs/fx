@@ -87,6 +87,7 @@ const monitor_mod = @import("core/monitor/monitor.zig");
 const render_input = @import("ui/footer/render_input.zig");
 const app_profile_runtime = @import("core/app/app_profile_runtime.zig");
 const app_theme_runtime = @import("core/app/app_theme_runtime.zig");
+const app_theme_preview_runtime = @import("core/app/app_theme_preview_runtime.zig");
 const app_instances_runtime = @import("core/app/app_instances_runtime.zig");
 const app_control_runtime = @import("core/app/app_control_runtime.zig");
 const profiles = @import("core/profiles/profiles.zig");
@@ -606,8 +607,8 @@ const App = struct {
     }
 
     /// The worker's part of a cooperative pulse: drains the agent's events,
-    /// and while a compaction's save waits for a finished turn's commit
-    /// (`WorkerRuntime.compactionSaveHeld`), reveals paced text as the loop
+    /// and while a save on the turn's stack waits for a finished turn's
+    /// commit (`WorkerRuntime.saveHeld`), reveals paced text as the loop
     /// does between work items. That text's boundary can hold the commit,
     /// and only the loop reveals it otherwise, so the save would wait until
     /// a stop (`tests/tla/subagent/MainMail.tla` PacerAdvances). A prompt
@@ -619,7 +620,7 @@ const App = struct {
             agent,
             app_callbacks.Bindings(App).workerEventHandlers(agent),
         );
-        if (!agent.worker.compactionSaveHeld()) return;
+        if (!agent.worker.saveHeld()) return;
         const now_ns = io_mod.nanoTimestamp();
         if (app_callbacks.Bindings(App).pacerPausedByPrompt(self, agent)) {
             self.pacer.pause(now_ns);
@@ -881,6 +882,8 @@ const App = struct {
     theme_catalog: @import("core/themes/themes.zig").Live = .{},
     /// What the live check last saw of the profile's theme.
     theme_sync: app_theme_runtime.State = .{},
+    /// The theme the `/theme` list shows on screen while it moves.
+    theme_preview: app_theme_preview_runtime.State = .{},
     skills: skill_runtime.Runtime = .{},
     file_index: file_index_mod.FileIndex = .{},
     context_enabled: bool = true,
@@ -1788,6 +1791,7 @@ const App = struct {
         RenderAppRuntime.releaseAppliedThemes(self);
         self.launch_completion.deinit();
         self.theme_catalog.deinit(self.alloc);
+        self.theme_preview.deinit();
         self.skills.deinit(std.heap.c_allocator);
         main_agent.context_snapshot.deinit(self.alloc);
         self.main_agent.profile.deinit();
@@ -2448,7 +2452,7 @@ const App = struct {
         InstancesAppRuntime.restoreGroup(self);
     }
 
-    pub fn submitForkMenu(self: *App, agent: *agents.Agent, bring: ?bool) !?[]u8 {
+    pub fn submitForkMenu(self: *App, agent: *agents.Agent, bring: ?bool) !SessionAppRuntime.ForkMenuOutcome {
         return SessionAppRuntime.submitForkMenu(self, agent, bring);
     }
 
@@ -4772,7 +4776,7 @@ const App = struct {
 
     /// `/fork` while `from`'s turn waits for a sign-in: fork `fork_id` of
     /// `source_id` opens in another instance, in `from`'s profile, and shows
-    /// with the sign-in still open (`SessionAppRuntime.forkBeforeSelectedPrompt`).
+    /// with the sign-in still open (`SessionAppRuntime.forkAtSelection`).
     pub fn openForkInInstance(self: *App, from: *agents.Agent, fork_id: []const u8, source_id: []const u8) !void {
         const child = try InstancesAppRuntime.launchFork(self, from, fork_id, source_id, from.profile.profile.name);
         try AgentsAppRuntime.showKeepingSignIn(self, child);
@@ -11163,7 +11167,7 @@ test "a compaction held behind a finished turn is saved once the pulse reveals t
     try std.testing.expectEqual(@as(usize, 1), pulse_host.commits);
     try std.testing.expect(pulse_host.pulses <= Host.max_pulses);
     try std.testing.expect(!agent.worker.hasPendingEvents());
-    try std.testing.expect(!agent.worker.compactionSaveHeld());
+    try std.testing.expect(!agent.worker.saveHeld());
 }
 
 test "the shown tail stays until the committed text replaces it in the same tick" {
@@ -17330,7 +17334,7 @@ test "a report that missed a finished turn starts no turn until the loop commits
     for (points) |point| if (std.mem.eql(u8, point.prompt, "turn N")) {
         turn_n = point.turn;
     };
-    const offered = try tp.parent.forkChildren(alloc, turn_n.?);
+    const offered = try tp.parent.forkChildren(alloc, .{ .before_turn = turn_n.? });
     defer session_adapter.freeChildren(alloc, offered);
     try std.testing.expectEqual(@as(usize, 0), offered.len);
 }
@@ -21954,6 +21958,8 @@ test "a forked prompt that ends in a $ word opens its $ list in the composer" {
 
     try App.SessionAppRuntime.openForkMenu(&app, &app.main_agent);
     try std.testing.expect(persistence.fork_menu.active());
+    // Up from the row below the newest prompt (D119) to the prompt itself.
+    try sendTerminalBytes(&app, "\x1b[A");
     try sendTerminalBytes(&app, "\r");
     try std.testing.expect(!app.model_cache.fetch_in_flight);
     try std.testing.expect(app.model_cache.fetch == null);
@@ -21963,6 +21969,58 @@ test "a forked prompt that ends in a $ word opens its $ list in the composer" {
     try std.testing.expect(!std.mem.eql(u8, sid, persistence.v2.?.id()));
     try std.testing.expectEqualStrings("run $de", app.input_runtime.edit_state.input.items);
     try expectSkillListAt(&app, "run ".len);
+}
+
+test "Enter on /fork's row below the newest prompt forks every turn with its reply and leaves the composer empty (D119)" {
+    const alloc = std.testing.allocator;
+    const test_session_adapter = @import("core/session/session_adapter.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try test_session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    const sid = blk: {
+        var model = "test-model".*;
+        const writer = try test_session_adapter.Session.create(alloc, &store, home, .app, .{
+            .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+            .language = types.ConversationLanguage.default(),
+            .permission_state = .{},
+        });
+        defer writer.close();
+        try writer.commitTurn(.{ .assistant = .{
+            .user = .{ .text = @constCast("the last prompt") },
+            .assistant = @constCast("the last reply"),
+        } }, types.ConversationLanguage.default());
+        break :blk try alloc.dupe(u8, writer.id());
+    };
+    defer alloc.free(sid);
+
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.deinit();
+    app.workspace_root = try alloc.dupe(u8, home);
+    // As above: a catalog fetched just now, so the fork's warmup starts no fetch.
+    app.model_cache.state = .ready;
+    app.model_cache.requested_access = model_catalog.AccessMetadata.init(app.auth.modelCatalogAccess());
+    app.model_cache.last_attempt_ms = model_catalog.clockMs();
+    const persistence = &app.main_agent.session_persistence;
+    persistence.v2 = try test_session_adapter.Session.resumeSession(alloc, &store, .{ .id = sid }, home, .app);
+
+    try App.SessionAppRuntime.openForkMenu(&app, &app.main_agent);
+    try std.testing.expect(persistence.fork_menu.active());
+    try sendTerminalBytes(&app, "\r");
+
+    errdefer std.debug.print("composer=\"{s}\"\n", .{app.input_runtime.edit_state.input.items});
+    try std.testing.expect(!persistence.fork_menu.active());
+    const fork = persistence.v2.?;
+    try std.testing.expect(!std.mem.eql(u8, sid, fork.id()));
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    var restored = try fork.durableState(alloc, home);
+    defer restored.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), restored.state.history.len);
+    try std.testing.expectEqualStrings("the last reply", restored.state.history[0].assistant.assistant);
 }
 
 test "a failed prompt of the agent the agent list opened on stays with it while the list previews another agent" {
@@ -22592,6 +22650,54 @@ test "a hidden later instance's worker model picker after the first instance clo
     try std.testing.expectEqualStrings("openai/gpt-5", shown.agent.session_persistence.session_preferences.?.model);
     try std.testing.expect(app.model_choice_target == null);
     try expectScreenNotice(app, "fx 1 switched to openai/gpt-5-mini (effort: default, speed: normal)");
+}
+
+test "an instance's wait is its own: a model pick for a later instance continues nothing, as one for the first instance does not" {
+    const alloc = std.testing.allocator;
+    var fixture: WorkerPickFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit();
+    const app = &fixture.app;
+    try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
+    const later = try addTestInstanceAgent(app, "later");
+    try giveTestPreferences(alloc, later, "openai/gpt-5");
+    // Both instances' requests were refused and wait for the person: the
+    // first instance's on the screen, the later one's behind it.
+    const refused = testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc");
+    app.shell.worker_status_state().set_route_recovery(refused);
+    testLiveWait(app, later, refused);
+
+    // Neither is a subagent's wait, which a pick made for it continues.
+    try std.testing.expectEqual(false, app.requestWaitsForUser(&app.main_agent));
+    try std.testing.expectEqual(false, app.requestWaitsForUser(&later.agent));
+
+    try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(app, &later.agent, "openai/gpt-5-mini", .auto, false, false);
+
+    // The pick is the later instance's next turn: its refused request is not
+    // sent again, on the old model or any other.
+    try std.testing.expectEqualStrings("openai/gpt-5-mini", later.agent.session_persistence.session_preferences.?.model);
+    try std.testing.expectEqual(false, later.agent.worker.recoveryContinueRequested());
+    try std.testing.expect(later.agent.worker.takeContinueSelection() == null);
+}
+
+test "a subagent's wait still continues with the model a pick chose for it" {
+    const alloc = std.testing.allocator;
+    var fixture: WorkerPickFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit();
+    const app = &fixture.app;
+    try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
+    const helper = try addTestChildAgent(app, "helper");
+    try giveTestPreferences(alloc, helper, "openai/gpt-5");
+    testLiveWait(app, helper, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
+    try std.testing.expect(app.requestWaitsForUser(&helper.agent));
+
+    try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(app, &helper.agent, "openai/gpt-5-mini", .auto, false, false);
+
+    try std.testing.expectEqualStrings("openai/gpt-5-mini", helper.agent.session_persistence.session_preferences.?.model);
+    try std.testing.expect(helper.agent.worker.recoveryContinueRequested());
+    const selection = helper.agent.worker.takeContinueSelection() orelse return error.TestExpectedEqual;
+    try std.testing.expectEqualStrings("openai/gpt-5-mini", selection.modelText());
 }
 
 test "a subagent's worker model picker still changes that subagent's model, and the first instance's changes the app's selection" {

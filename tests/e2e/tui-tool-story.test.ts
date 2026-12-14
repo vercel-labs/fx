@@ -2048,6 +2048,29 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "a shell call the shell refuses for its action or its session fields names no command it would have run",
+  async () => {
+    // The shell refuses an action that is not "run", "interact", or "stop",
+    // and a call with no action whose command sits beside a session field
+    // (src/tools/shell/shell.zig inferAction), so none of these ran ls. Three
+    // refused shell calls in a row stop the turn, so fx's notice ends it.
+    const finalText = "Repeated shell validation failures stopped the tool loop.";
+    const { pane } = await runStory(
+      [
+        { at: 0, calls: [{ name: "shell", input: { action: 7, command: "ls" } }] },
+        { at: 1, calls: [{ name: "shell", input: { session_id: "shell-1", command: "ls" } }] },
+        { at: 2, calls: [{ name: "shell", input: { session_id: 7, command: "ls" } }] },
+      ],
+      { prompt: "send refused shell calls", finalText, width: 100 },
+    );
+    const rows = paneLines(pane).filter((line) => /^[●├└] /.test(line));
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.some((line) => /\bls\b/.test(line))).toBe(false);
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
   "a refused run with a null placeholder command and a monitor stop with a stray session_id name only what their tools read",
   async () => {
     // The shell drops a "null" command before it runs, and the monitor tool

@@ -10751,17 +10751,23 @@ fn compactWithProgress(
     return result;
 }
 
-/// What the person reads when the provider writes no compaction block: fx's
-/// own summary of every turn follows, which takes longer than the block.
-fn providerBlockFailedNotice(reason: compactor.FailureReason) []const u8 {
+/// What the person reads when the provider writes no compaction block for
+/// this compaction: fx's own summary of every turn follows, which takes
+/// longer than the block.
+fn ownSummaryNotice(reason: compactor.OwnSummaryReason) []const u8 {
     const after = "so fx is writing its own summary of every turn. This can take a few minutes.";
+    const too_long = "The conversation is too long for the provider to compact, " ++ after;
     return switch (reason) {
-        .transport => "The provider's compaction request failed, " ++ after,
-        .provider => "The provider wrote no compaction block, " ++ after,
-        .overflow => "The conversation is too long for the provider to compact, " ++ after,
-        .tool_call => "The provider answered the compaction request with a tool call, " ++ after,
-        .incomplete => "The provider's compaction reply stopped early, " ++ after,
-        .truncated => "The provider's compaction reply was not valid text, " ++ after,
+        .block_failed => |failure| switch (failure) {
+            .transport => "The provider's compaction request failed, " ++ after,
+            .provider => "The provider wrote no compaction block, " ++ after,
+            .overflow => too_long,
+            .tool_call => "The provider answered the compaction request with a tool call, " ++ after,
+            .incomplete => "The provider's compaction reply stopped early, " ++ after,
+            .truncated => "The provider's compaction reply was not valid text, " ++ after,
+        },
+        .overflow_recovery => too_long,
+        .no_request => "The provider compacts only right before a request, " ++ after,
     };
 }
 
@@ -10776,13 +10782,13 @@ const CompactionProgress = struct {
     before_summary: ?BeforeSummary,
 
     fn interface(self: *CompactionProgress) compactor.Progress {
-        return .{ .context = self, .report_fn = report, .written_fn = written, .asked_fn = asked, .provider_failed_fn = providerFailed };
+        return .{ .context = self, .report_fn = report, .written_fn = written, .asked_fn = asked, .own_summary_fn = ownSummary };
     }
 
-    fn providerFailed(context: *anyopaque, reason: compactor.FailureReason) void {
+    fn ownSummary(context: *anyopaque, reason: compactor.OwnSummaryReason) void {
         const self: *CompactionProgress = @ptrCast(@alignCast(context));
-        self.deps.pushWarningNotice(providerBlockFailedNotice(reason)) catch |err| {
-            debug_trace.logf("compaction", "provider block failure notice dropped: {s}", .{@errorName(err)});
+        self.deps.pushWarningNotice(ownSummaryNotice(reason)) catch |err| {
+            debug_trace.logf("compaction", "own summary notice dropped: {s}", .{@errorName(err)});
         };
     }
 

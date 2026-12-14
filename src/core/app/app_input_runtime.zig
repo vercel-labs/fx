@@ -2231,7 +2231,9 @@ pub fn Runtime(comptime App: type) type {
                             if (try bindSelectedSlashSkill(app, idx)) {
                                 app.shell.render_requests.request(.footer);
                             } else if (command_specs.nthSlashCompletion(app.slashRegistry(), prefix, idx)) |completion| {
-                                if (command_specs.slashCompletionHasArgs(app.slashRegistry(), completion)) {
+                                if (command_specs.keepsTypedArguments(app.slashRegistry(), prefix, completion)) {
+                                    // `/rename name` keeps its title, as on Enter.
+                                } else if (command_specs.slashCompletionHasArgs(app.slashRegistry(), completion)) {
                                     try typeCommandAwaitingArgument(app, completion);
                                 } else {
                                     try app.input_runtime.textReplacementState().replace(app.alloc, completion);
@@ -2873,9 +2875,11 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// Forks before the selected prompt and puts its text in the composer.
-        /// Enter on `/fork`'s prompts (`bring` null), or the answer to its
-        /// question whether the fork takes copies of the subagents (D97).
+        /// Forks at the selected row: before a prompt, which puts its text in
+        /// the composer, or as the session stands, which leaves the composer
+        /// as it is (D119). Enter on `/fork`'s rows (`bring` null), or the
+        /// answer to its question whether the fork takes copies of the
+        /// subagents (D97).
         fn submitForkMenuSelection(app: *App, agent: *AppAgent, bring: ?bool, max_input_len: usize) !bool {
             if (comptime !@hasDecl(App, "submitForkMenu")) return false;
             if (!forkMenuActive(agent)) return false;
@@ -2889,10 +2893,12 @@ pub fn Runtime(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
                 return true;
             };
-            // The menu asks its question first.
-            const prompt = forked orelse {
-                app.shell.render_requests.request(.footer);
-                return true;
+            const prompt = switch (forked) {
+                .before_prompt => |text| text,
+                .menu_open, .as_it_stands => {
+                    app.shell.render_requests.request(.footer);
+                    return true;
+                },
             };
             defer app.alloc.free(prompt);
             if (prompt.len > max_input_len) {
@@ -3944,7 +3950,7 @@ pub fn Runtime(comptime App: type) type {
                 // `/rename` typed in full waits for its title, as when it is
                 // picked from a prefix below. `/rename ` with nothing after
                 // it is sent on purpose, so it runs and says how to use it.
-                if (count == 0 or !exact.command.requires_args) return false;
+                if (count == 0 or !enterOpensArgumentList(exact.command)) return false;
                 if (std.mem.trimEnd(u8, prefix, " \t").len != prefix.len) return false;
                 try typeCommandAwaitingArgument(app, prefix);
                 return true;
@@ -3964,7 +3970,7 @@ pub fn Runtime(comptime App: type) type {
                     idx,
                 ) orelse return false;
                 const spec = app.slashRegistry().matchExact(selected) orelse return false;
-                if (spec.command.requires_args) {
+                if (enterOpensArgumentList(spec.command)) {
                     // Only while the name is still being typed: text after it
                     // is the argument, and Enter sends it as it is.
                     if (std.mem.findAny(u8, prefix, " \t") != null) return false;
@@ -3976,6 +3982,15 @@ pub fn Runtime(comptime App: type) type {
                 return true;
             }
             return try bindSelectedSlashSkill(app, idx);
+        }
+
+        /// Enter on the command in the slash list writes it with a space,
+        /// so it waits for its argument: a command that needs one, and
+        /// `/theme`, whose list then opens on the theme in use, as bare
+        /// `/model` opens the model list. Sent as typed, after Esc hid the
+        /// list, bare `/theme` names the theme in use and the choices.
+        fn enterOpensArgumentList(command: *const command_specs.PackedSlashSpec) bool {
+            return command.requires_args or command.kind == .theme;
         }
 
         /// Replaces the composer text with `command` and a space, so the
