@@ -2533,13 +2533,14 @@ fn streamGatewayCompletionCoreWithOptions(
             var err_buf: [4096]u8 = undefined;
             defer std.crypto.secureZero(u8, &err_buf);
             const err_reader = response.reader(&err_buf);
-            // A read that fails keeps what came before it.
+            // The status alone reports the failure, so a read that fails keeps
+            // what came before it, and a notice out of memory leaves no body.
             err_reader.appendRemaining(err_alloc, &err_body, .limited(max_gateway_error_body_bytes + 1)) catch |err| switch (err) {
                 error.StreamTooLong => {
                     err_body.clearAndFree(err_alloc);
                     err_body.appendSlice(err_alloc, oversized_gateway_error_body) catch {};
                 },
-                else => {},
+                error.ReadFailed, error.OutOfMemory => {},
             };
             if (cancel_flag.load(.seq_cst)) return error.Cancelled;
             if (retry_delay_ns) |delay_ns| {
