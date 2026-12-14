@@ -302,6 +302,18 @@ const Index = struct {
         }
     }
 
+    fn recoveredSummary(index: *const Index, arena: std.mem.Allocator, id: []const u8, log: *const session_mod.Summary) error{OutOfMemory}!?Summary {
+        if (!std.mem.eql(u8, id, log.identity.id)) return null;
+        var recovered = try summaryFrom(arena, log);
+        if (index.entries.getPtr(id)) |known| {
+            recovered.opened_ms = known.summary.opened_ms;
+        } else if (recovered.role == .root and (log.state.v1_source == null or log.identity.forked_from != null)) {
+            // A fork is host work even when it copies the source's conversion marker (D104).
+            recovered.opened_ms[@backingInt(recovered.host)] = recovered.created_ms;
+        }
+        return recovered;
+    }
+
     fn isDeleted(index: *const Index, id: []const u8) bool {
         const entry = index.entries.get(id) orelse return false;
         return entry.deleted;
@@ -515,6 +527,7 @@ pub const Catalog = struct {
         var listing = s.list(env.root);
         while (listing.next() catch |io_err| return storage.ioFault(io_err)) |entry| {
             if (entry.kind != .directory or !schema.validId(entry.name)) continue;
+            if (old.isDeleted(entry.name)) continue;
             const id = try arena.dupe(u8, entry.name);
             var summary = session_mod.readSummary(env, id) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -526,9 +539,7 @@ pub const Catalog = struct {
                 },
             };
             defer summary.deinit(gpa);
-            var derived = try summaryFrom(arena, &summary);
-            if (old.entries.get(id)) |known| derived.opened_ms = known.summary.opened_ms;
-            if (old.isDeleted(id)) continue;
+            const derived = try old.recoveredSummary(arena, id, &summary) orelse continue;
             try fresh.apply(.{ .put = derived });
             sessions += 1;
         }
@@ -714,15 +725,7 @@ pub const Catalog = struct {
                 else => continue,
             };
             defer summary.deinit(cat.env.gpa);
-            if (!std.mem.eql(u8, id, summary.identity.id)) continue;
-            var fixed = try summaryFrom(arena, &summary);
-            if (index.entries.getPtr(id)) |before| {
-                fixed.opened_ms = before.summary.opened_ms;
-            } else if (fixed.role == .root and summary.state.v1_source == null) {
-                // Only the creating host and time survive a lost index. A
-                // conversion is not work by the host that ran it (D104).
-                fixed.opened_ms[@backingInt(fixed.host)] = fixed.created_ms;
-            }
+            const fixed = try index.recoveredSummary(arena, id, &summary) orelse continue;
             try index.apply(.{ .put = fixed });
             // The listing already holds the repaired entry, so a store that
             // will not take the write, such as one whose index lock another
