@@ -5471,6 +5471,25 @@ async function waitForTraceLine(tracePath: string, needle: string, label: string
   if (!seen) throw new Error(`timed out waiting for ${label}: ${needle}`);
 }
 
+function traceLinesWith(tracePath: string, needle: string): string[] {
+  if (!existsSync(tracePath)) return [];
+  return readFileSync(tracePath, "utf8").split("\n").filter((line) => line.includes(needle));
+}
+
+/** Waits until the trace holds `count` lines with `needle`, and returns them. */
+async function waitForTraceCount(tracePath: string, needle: string, count: number, label: string): Promise<string[]> {
+  const seen = await waitForCondition(() => traceLinesWith(tracePath, needle).length >= count, TIMEOUT);
+  if (!seen) throw new Error(`timed out waiting for ${label}: ${count}x ${needle}`);
+  return traceLinesWith(tracePath, needle);
+}
+
+/** Resizes the pane and waits until fx has settled at the new size. */
+async function resizeAndSettle(ctx: { session: TmuxSession; tracePath: string }, cols: number, rows: number) {
+  const settled = traceLinesWith(ctx.tracePath, "settled_reset_committed").length;
+  await ctx.session.resizeWindow(cols, rows, 0);
+  await waitForTraceCount(ctx.tracePath, "settled_reset_committed", settled + 1, `settle at ${cols}x${rows}`);
+}
+
 function approvalAnswersIn(tracePath: string): string[] {
   return readFileSync(tracePath, "utf8")
     .split("\n")
@@ -5495,9 +5514,11 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
 
       if (key === "Enter") await ctx.session.sendKeys("Enter");
       else await ctx.session.sendLiteralText(key);
-      await Bun.sleep(1500);
+      const blocked = await waitForTraceCount(ctx.tracePath, "approval_answer_blocked", 1, "the blocked answer");
+      expect(blocked[0]).toContain("reason=not_shown");
       expect(existsSync(marker)).toBe(false);
       expect(approvalAnswersIn(ctx.tracePath)).toEqual([]);
+      expect(traceLinesWith(ctx.tracePath, "approval response submitted")).toEqual([]);
 
       await ctx.session.resizeWindow(120, 40, 0);
       const shown = await ctx.session.waitForText(APPROVAL_PROMPT, TIMEOUT);
@@ -5515,17 +5536,19 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
   // The person must see what a yes grants: the command's first row and the
   // whole label of the selected choice, whose words state the grant's scope.
   test("a command approval whose command is not on screen takes no yes, says why, and still takes No", async () => {
-    const ctx = await openApprovalPrompt("hidden command approval", { FX_TRACE_SCOPES: "input,permission" });
+    const ctx = await openApprovalPrompt("hidden command approval", { FX_TRACE_SCOPES: "input,permission,resize" });
     const marker = join(ctx.root.workspace, "generic-preview-accepted.txt");
-    await ctx.session.resizeWindow(30, 5, 0);
+    // Wait until fx has settled at 30x5, so only the hidden command can stop a yes.
+    await resizeAndSettle(ctx, 30, 5);
     const small = await ctx.session.waitForText("Widen to see the command", TIMEOUT);
     expect(small).not.toContain("touch");
     await ctx.session.sendKeys("Enter");
+    await waitForTraceCount(ctx.tracePath, "approval_answer_blocked", 1, "the blocked Enter");
     await ctx.session.sendLiteralText("1");
-    await Bun.sleep(1500);
+    const blocked = await waitForTraceCount(ctx.tracePath, "approval_answer_blocked", 2, "the blocked 1");
+    expect(blocked.every((line) => line.includes("reason=not_shown"))).toBe(true);
     expect(existsSync(marker)).toBe(false);
     expect(approvalAnswersIn(ctx.tracePath)).toEqual([]);
-    expect(readFileSync(ctx.tracePath, "utf8")).toContain("approval_answer_blocked");
 
     await ctx.session.sendLiteralText("3");
     await waitForTraceLine(ctx.tracePath, "event=permission_decision", "the denial");
@@ -5539,15 +5562,16 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
   }, 60_000);
 
   test("in a narrow pane a choice whose label is cut takes no Enter, and a whole one does", async () => {
-    const ctx = await openApprovalPrompt("narrow approval", { FX_TRACE_SCOPES: "input,permission" });
+    const ctx = await openApprovalPrompt("narrow approval", { FX_TRACE_SCOPES: "input,permission,resize" });
     const marker = join(ctx.root.workspace, "generic-preview-accepted.txt");
-    await ctx.session.resizeWindow(40, 8, 0);
+    await resizeAndSettle(ctx, 40, 8);
     await ctx.session.waitForPane((pane) => pane.includes("touch") && pane.includes("❯ 1. Yes"), TIMEOUT);
     await ctx.session.sendKeys("Down");
     const second = await ctx.session.waitForText("❯ 2. Yes, and", TIMEOUT);
     expect(second).not.toContain("this exact command");
     await ctx.session.sendKeys("Enter");
-    await Bun.sleep(1500);
+    const blocked = await waitForTraceCount(ctx.tracePath, "approval_answer_blocked", 1, "the blocked Enter");
+    expect(blocked[0]).toContain("decision=always");
     expect(existsSync(marker)).toBe(false);
     expect(approvalAnswersIn(ctx.tracePath)).toEqual([]);
 
@@ -5559,6 +5583,30 @@ describe.skipIf(SKIP)("an approval answer needs a frame that shows it", () => {
     const answers = approvalAnswersIn(ctx.tracePath);
     expect(answers).toHaveLength(1);
     expect(answers[0]).toContain("decision=once");
+  }, 60_000);
+
+  // The saved-session rule confirmation grants too, so its Confirm waits for
+  // a frame like any yes (it ran before the check on main).
+  test("a saved-session permission rule asked while the pane is too small is not saved until it shows", async () => {
+    // One turn first, so the session is saved and /permissions remember is allowed.
+    const ctx = await launchScenario([outerText("rule fixture saved")], "input,permission,resize");
+    await ctx.session.sendText("Save this session.");
+    await ctx.session.waitForText("rule fixture saved", TIMEOUT);
+    await ctx.session.sendLiteralText(`/permissions remember allow shell ${JSON.stringify({ action: "run", command: "echo rule-fixture" })}`);
+    await ctx.session.resizeWindow(120, 4, 0);
+    await waitForTraceLine(ctx.tracePath, "invalid_dimensions err=TerminalTooSmall", "too-small resize");
+    // The first Enter opens the confirmation with no frame; the second is its yes.
+    await ctx.session.sendKeys("Enter");
+    await waitForTraceLine(ctx.tracePath, "event=rule_management_prepare_done", "the confirmation");
+    await ctx.session.sendKeys("Enter");
+    const blocked = await waitForTraceCount(ctx.tracePath, "approval_answer_blocked", 1, "the blocked confirm");
+    expect(blocked[0]).toContain("reason=not_shown");
+
+    await ctx.session.resizeWindow(120, 40, 0);
+    const shown = await ctx.session.waitForText("Remember allow for this saved session", TIMEOUT);
+    expect(shown).not.toContain("saved-session permission rule updated");
+    await ctx.session.sendKeys("Enter");
+    await ctx.session.waitForText("saved-session permission rule updated", TIMEOUT);
   }, 60_000);
 
   test("a command approval at a normal size answers an Enter at once", async () => {

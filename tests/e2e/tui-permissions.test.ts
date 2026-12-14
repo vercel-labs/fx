@@ -3358,7 +3358,8 @@ describe.skipIf(!tmuxAvailable())("tui: unseen file approval", () => {
 
       if (key === "Enter") await session.sendKeys("Enter");
       else await session.sendLiteralText(key);
-      await new Promise((resolve) => setTimeout(resolve, 1500));
+      await waitTrace("approval_answer_blocked");
+      expect(readFileSync(tracePath, "utf8")).toContain("reason=not_shown");
       expect(existsSync(target)).toBe(false);
       expect(traceHas("event=permission_decision")).toBe(false);
 

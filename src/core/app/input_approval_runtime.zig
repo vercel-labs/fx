@@ -70,7 +70,7 @@ pub fn ApprovalRuntime(comptime App: type) type {
                     // first; a yes the gate drops leaves the choice the
                     // person saw.
                     const picked = agent.approval_prompt.decision.choice_index;
-                    if (try submitPermissionChoice(app, agent, decision, shown_choice, picked) == .blocked) {
+                    if (try submitPermissionChoice(app, agent, decision, shown_choice, picked, .keys) == .blocked) {
                         agent.approval_prompt.decision.choice_index = shown_choice;
                     }
                     return .consumed;
@@ -194,8 +194,14 @@ pub fn ApprovalRuntime(comptime App: type) type {
             requestActiveSurfaceFrame(app);
         }
 
-        pub fn submitExternalDecision(app: *App, agent: *AppAgent, decision: ToolPermissionDecision) !bool {
-            if (!agent.approval_prompt.isActive()) return false;
+        pub const ExternalOutcome = enum { applied, not_shown, no_active_approval };
+
+        /// An answer from the control channel, whose caller already proved
+        /// what its controller saw: the signed wait it answers matches the
+        /// open approval (`approvalMismatch`). A command needs no TUI frame on
+        /// top of that; a file still needs one, as before.
+        pub fn submitExternalDecision(app: *App, agent: *AppAgent, decision: ToolPermissionDecision) !ExternalOutcome {
+            if (!agent.approval_prompt.isActive()) return .no_active_approval;
             // An answer from another surface names its decision, not a key:
             // the choice it grants is the one whose label must have shown.
             const shown = agent.approval_prompt.decision.choice_index;
@@ -204,9 +210,16 @@ pub fn ApprovalRuntime(comptime App: type) type {
                 .always => 1,
                 else => shown,
             };
-            _ = try submitPermissionChoice(app, agent, decision, shown, picked);
-            return true;
+            return switch (try submitPermissionChoice(app, agent, decision, shown, picked, .signed_wait)) {
+                .submitted => .applied,
+                .blocked => .not_shown,
+            };
         }
+
+        /// Where an answer came from, which says what proves the person saw
+        /// the approval: a TUI frame for keys, the matched signed wait for the
+        /// control channel.
+        const AnswerSource = enum { keys, signed_wait };
 
         const ChoiceOutcome = enum { submitted, blocked };
 
@@ -239,13 +252,16 @@ pub fn ApprovalRuntime(comptime App: type) type {
             decision: ToolPermissionDecision,
             shown_choice: u8,
             picked_choice: u8,
+            source: AnswerSource,
         ) !ChoiceOutcome {
             const request_id = agent.approval_prompt.request.?.id;
+            const file_request = agent.approval_prompt.request.?.file != null;
             // An answer that grants needs the approval on screen, a saved
             // permission change's confirmation included; No, Esc, and Ctrl+C
             // go in the safe direction at any time.
             var affirmative_claimed = false;
-            if (decision == .once or decision == .always) {
+            const needs_frame = source == .keys or file_request;
+            if (needs_frame and (decision == .once or decision == .always)) {
                 admitPendingApprovalResize(app);
                 if (!approvalShownForAffirmative(app, agent.approval_prompt.projection().?, shown_choice, picked_choice)) {
                     requestActiveSurfaceFrame(app);

@@ -45,6 +45,9 @@ pub const ApprovalScreenCommit = struct {
 pub const ApprovalScreenState = struct {
     document_scroll_rows: usize = 0,
     screen_commit: ?ApprovalScreenCommit = null,
+    /// The request the facts seen earlier belong to; a commit for another
+    /// request starts them again.
+    observed_request_id: ?u64 = null,
     changed_or_notice_observed: bool = false,
     /// The size at which a frame showed this request's identity: a long
     /// command scrolled past its first row at that size still shows the
@@ -83,6 +86,11 @@ pub const ApprovalScreenState = struct {
         commit: ApprovalScreenCommit,
     ) void {
         if (request_id != commit.request_id) return;
+        if (self.observed_request_id != commit.request_id) {
+            self.observed_request_id = commit.request_id;
+            self.changed_or_notice_observed = false;
+            self.identity_observed_at = null;
+        }
         self.screen_commit = commit;
         self.changed_or_notice_observed = self.changed_or_notice_observed or
             commit.changed_or_notice_visible;

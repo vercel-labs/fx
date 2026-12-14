@@ -80,6 +80,7 @@ pub fn settledApproval(
 }
 
 fn identityObservedAt(screen_state: *const interaction_state.ApprovalScreenState, settled: SettledApproval) bool {
+    if (screen_state.observed_request_id != settled.request_id) return false;
     const size = screen_state.identity_observed_at orelse return false;
     return size[0] == settled.rows and size[1] == settled.cols;
 }
@@ -123,9 +124,9 @@ pub fn screenCommitSupportsAffirmative(
     if (settled.choice_index >= commit.choice_labels_whole.len) return false;
     if (!commit.choice_labels_whole[settled.choice_index]) return false;
     if (!settled.file) return commit.identity_visible or identityObservedAt(screen_state, settled);
-    return commit.identity_visible and
-        commit.all_decision_controls_visible and
-        (commit.changed_or_notice_visible or screen_state.changed_or_notice_observed);
+    const change_seen = commit.changed_or_notice_visible or
+        (screen_state.changed_or_notice_observed and screen_state.observed_request_id == settled.request_id);
+    return commit.identity_visible and commit.all_decision_controls_visible and change_seen;
 }
 
 fn commandCommitForTest(overrides: struct {
@@ -216,4 +217,23 @@ test "a file yes still needs its path in the frame, every choice whole, and its 
     commit.identity_visible = false;
     state.recordScreenCommit(7, commit);
     try std.testing.expect(!screenCommitSupportsAffirmative(settled, &state));
+}
+
+test "what a frame showed of one request says nothing about another with the same size" {
+    var state: interaction_state.ApprovalScreenState = .{};
+    // Request 7's command showed at 24x80, then request 8's did not.
+    state.recordScreenCommit(7, commandCommitForTest(.{}));
+    state.recordScreenCommit(8, commandCommitForTest(.{ .request_id = 8, .identity_visible = false }));
+    const settled: SettledApproval = .{ .request_id = 8, .file = false, .rows = 24, .cols = 80, .shown_choice = 0, .choice_index = 0 };
+    try std.testing.expect(!screenCommitSupportsAffirmative(settled, &state));
+
+    // A file's change seen for request 7 is not seen for request 8.
+    var file_state: interaction_state.ApprovalScreenState = .{};
+    var seen = commandCommitForTest(.{});
+    seen.changed_or_notice_visible = true;
+    file_state.recordScreenCommit(7, seen);
+    file_state.recordScreenCommit(8, commandCommitForTest(.{ .request_id = 8 }));
+    var file_settled = settled;
+    file_settled.file = true;
+    try std.testing.expect(!screenCommitSupportsAffirmative(file_settled, &file_state));
 }
