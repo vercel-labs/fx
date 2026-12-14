@@ -2507,10 +2507,7 @@ pub fn Runtime(comptime App: type) type {
                         try openModelBrowseCatalog(app);
                         return;
                     }
-                    if (provider_picker_rt.hasQuery(app)) {
-                        if (try app_auth_runtime.Runtime(App).reject_provider_picker_if_busy(app, agent)) return;
-                        if (try provider_picker_rt.submit(app)) return;
-                    }
+                    if (try provider_picker_rt.submit(app)) return;
                     if (completion_rt.hasModelQuery(app)) {
                         if (try completion_rt.submitModelPicker(app, agent)) return;
                     }
