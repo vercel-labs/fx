@@ -3222,7 +3222,7 @@ prompt back in the input box):
 Settled for the check plain fx runs at every start (2026-12-14, after it
 read the whole index and checked every session's log on the input path,
 about 280 ms of CPU at 60,000 sessions and 1 s at 200,000):
-- **D121 Decision (amends D107):** plain fx's check for an interrupted
+- **D122 Decision (amends D107):** plain fx's check for an interrupted
   turn (`session_adapter.hasInterruptedTurn`) finds the session `-c`
   opens from only the index's last 256 KiB (`Manager.lastOpenedRecently`,
   `Catalog.resolveRecent`), by `resolve`'s own rule for `.last_opened`. It
