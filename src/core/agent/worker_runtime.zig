@@ -9389,6 +9389,24 @@ test "steering that waited for a step's tools cuts the turn short once a phase e
     }
 }
 
+test "an image steer that waited for a step's tools ends the turn to run next once the tools phase ends" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    runtime.worker_processing = true;
+    runtime.active_turn_id = 41;
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .running } });
+
+    try runtime.admitInteractivePrompt(alloc, try makeImagePrompt(alloc, "look at this screenshot", "model"));
+    try std.testing.expect(!runtime.isCancelRequested());
+
+    try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 8, .phase = .working } });
+    try std.testing.expect(runtime.isCancelRequested());
+    try std.testing.expect(!runtime.turnEndsByExplicitCancel(41));
+    try std.testing.expectEqual(SteeringBoundaryResult.interrupt, try runtime.takeSteeringBoundary(alloc, 41, .cancelled));
+    try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
+}
+
 test "a phase that ends the tools phase leaves mail and a step's own text after its tool call waiting" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
