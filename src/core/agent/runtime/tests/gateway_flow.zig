@@ -6276,6 +6276,32 @@ test "steering that comes after a reply the step kept starts the next step" {
     try std.testing.expectEqual(@as(usize, 2), steps.highest);
 }
 
+test "FXC-4690: steering that comes after a reply the last allowed step kept stays queued for the next turn" {
+    const alloc = std.testing.allocator;
+    const steering = [_][]const u8{"STEER_AFTER_REPLY"};
+    const completions = [_]FakeCompletion{
+        .{ .chunks = &.{"FIRST_REPLY_DONE"}, .content = "FIRST_REPLY_DONE", .cancel_after_chunks = true },
+        .{ .content = "UNEXPECTED_REQUEST_AFTER_LIMIT" },
+    };
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var config = fixture.config();
+    config.agent_step_limit = 1;
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    // No step is left for the steering, so it stays queued for the next
+    // turn; taken here, the ending turn would drop it.
+    try std.testing.expectEqual(@as(usize, 0), hooks.immediate_steering_take_count);
+    try std.testing.expectEqual(@as(usize, 1), hooks.interrupted_history_count);
+}
+
 /// A host's instrumentation that sets the cancel as the first step starts,
 /// as steering sent just then does.
 const CancelAtFirstStep = struct {

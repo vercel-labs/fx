@@ -2102,6 +2102,52 @@ test "common Stop cancellation during dispatch persists interrupted candidate" {
     );
 }
 
+test "FXC-4690: steering that cancels the Stop hooks of the last allowed step's reply stays queued for the next turn" {
+    const alloc = std.testing.allocator;
+    // The reply ran a provider tool and stops, so the step's end delivers it.
+    const provider_calls = [_]ToolCall{.{
+        .id = "call_search",
+        .name = "perplexity_search",
+        .arguments_json = "{}",
+        .provider_result = "search result",
+        .provenance = .provider_executed,
+    }};
+    const Case = struct { name: []const u8, reply: FakeCompletion };
+    const cases = [_]Case{
+        .{ .name = "a reply", .reply = .{ .content = "candidate" } },
+        .{ .name = "a reply after a provider tool", .reply = .{ .chunks = &.{"candidate"}, .content = "candidate", .tool_calls = &provider_calls, .finish_reason = .stop } },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        const completions = [_]FakeCompletion{ case.reply, .{ .content = "UNEXPECTED_REQUEST_AFTER_LIMIT" } };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        var fixture = PromptFixture{};
+        const steering = [_][]const u8{"STEER_DURING_STOP"};
+        deps.immediate_steering_messages = &steering;
+        deps.immediate_steering_cancel_flag = &fixture.cancel_flag;
+        var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
+        defer lifecycle_runtime.deinit();
+        // Steering sets the cancel while the Stop hook runs.
+        var handler = StopTestHandler{ .alloc = alloc, .action = .cancel_allow, .cancel_flag = &fixture.cancel_flag };
+        defer handler.deinit();
+        const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+        var config = fixture.config();
+        config.agent_step_limit = 1;
+
+        try runFakePromptWithLifecycle(&gateway, &deps, config, fixture.job(), testLifecycleContext(view, alloc, fixture.workspace_root));
+
+        try std.testing.expectEqual(@as(usize, 1), handler.calls);
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+        // No step is left for the steering, so it stays queued for the next
+        // turn; taken here, the ending turn would drop it.
+        try std.testing.expectEqual(@as(usize, 0), deps.immediate_steering_take_count);
+        try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, deps.finalized_outcome.?);
+    }
+}
+
 test "common Stop pre-dispatch cancellation retains candidate without calling handler" {
     const alloc = std.testing.allocator;
     var gateway = FakeGateway.init(alloc, &.{
