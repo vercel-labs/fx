@@ -78,6 +78,12 @@ pub const LateRest = struct {
         self.* = .{ .owner = owner, .last_byte_ms = now_ms, .until_end_marker = owner == .decision_prompt };
     }
 
+    /// Whether a decision's paste is open: until its end marker's delivery,
+    /// no byte can be told from the person's typing, on any screen.
+    pub fn holdsDecisionPaste(self: *const LateRest) bool {
+        return self.active() and self.until_end_marker;
+    }
+
     /// The paste's late end marker came. Returns whether the drop ends now;
     /// a decision's drop goes on to the end of this delivery (`endsAtDelivery`).
     pub fn noteEndMarker(self: *LateRest) bool {

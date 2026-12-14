@@ -3020,7 +3020,8 @@ pub fn Runtime(comptime App: type) type {
 
         /// While `/fork` asks whether the fork takes copies of the session's
         /// subagents (D97), Enter or y answers yes and n answers no; Esc
-        /// also answers no (`answerForkQuestionOnEscape`). Typed text, Ctrl+V,
+        /// also answers no (`answerForkQuestionOnEscape`), except while a
+        /// paste over the question is open, when Esc only closes it. Typed text, Ctrl+V,
         /// Ctrl+D, Tab, Ctrl+J, and Ctrl+K are dropped with a trace line so they
         /// never edit the hidden composer, quit fx, or move a hidden picker;
         /// other control bytes pass so Ctrl+C still works.
@@ -3052,6 +3053,13 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
             if (!agent.session_persistence.fork_menu.asking()) return false;
+            // The question is a decision, so a paste over it can stall and
+            // send an Esc byte of its own. While that paste is open, Esc only
+            // closes the question and never forks (vercel-labs/fx/181).
+            if (app.input_runtime.late_paste.holdsDecisionPaste()) {
+                debug_trace.logf("input", "fork question closed reason=decision_paste_open", .{});
+                return cancelForkMenu(app, agent);
+            }
             return submitForkMenuSelection(app, agent, false, forkPromptLimit());
         }
 
