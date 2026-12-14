@@ -374,6 +374,9 @@ const FileMutationPreflightRequest = struct {
     hook_asks: bool = false,
     /// A user's PreToolUse hook approved the call: the change is prepared even when no prompter is present, so the approval can bind to it.
     hook_allows: bool = false,
+    /// A person, or a subagent's parent through its own check, answers this call's prompt. Without one, a change to a
+    /// control file stops before fx reads the file (`control_file_targets.zig`).
+    person_can_answer: bool = false,
 };
 
 const FileMutationPreparationRequest = struct {
@@ -706,6 +709,23 @@ fn preflightPreparedFileMutation(
         );
     const equality_prompt_required =
         read_requires_prompt and policy_targets.items[0].expected_identity != null;
+    // Where no one can answer, a change that may need the person stops before fx reads the file, so whether an edit
+    // matches cannot tell the agent anything about a file it may not read: a whole control file is refused, and a
+    // settings change whose read needs a prompt waits for a person, as any such change does.
+    if (control != .none and !request.person_can_answer and !request.prepare_permission_identity) {
+        if (whole_control_file) {
+            return .{ .tool_failure = try control_file_targets.noPersonRefusal(arena, policy_targets.canonical_target_path) };
+        }
+        if (read_requires_prompt) {
+            input_owned = false;
+            policy_targets_owned = false;
+            return .{ .permission_required = .{
+                .input = input,
+                .policy_targets = policy_targets,
+                .read_disclosure_required = equality_prompt_required,
+            } };
+        }
+    }
 
     var authorization: file_mutation_contract.FileExecutionAuthorization = .{
         .input = input,
@@ -730,7 +750,7 @@ fn preflightPreparedFileMutation(
         return .{ .allowed = authorization };
     }
     // A hook's answer still prepares the change before fx reports that no prompter is present.
-    if (!request.can_prompt and edit_prompt_required and equality_prompt_required and !request.hook_asks and !request.hook_allows and control == .none) {
+    if (!request.can_prompt and edit_prompt_required and equality_prompt_required and !request.hook_asks and !request.hook_allows) {
         input_owned = false;
         policy_targets_owned = false;
         return .{ .permission_required = authorization };
@@ -1750,7 +1770,14 @@ fn fileMutationPreflightRequest(
         .session_permission_state = input.session_permission_state,
         .hook_asks = hookPermissionOf(input) == .ask,
         .hook_allows = hookPermissionOf(input) == .allow,
+        .person_can_answer = personCanAnswer(input),
     };
+}
+
+/// Whether a person answers `input`'s prompts, or a subagent's parent does through its own check of the call.
+fn personCanAnswer(input: Input) bool {
+    const prompter = input.permission_prompter orelse return false;
+    return prompter.person_answers or prompter.parent_checks;
 }
 
 fn resolveFileMutationPreflightAdmission(
@@ -1772,8 +1799,7 @@ fn resolveFileMutationPreflightAdmission(
             // goes to its parent, whose own check of the call comes here again. Where no one can ask a person, the
             // change does not run.
             if (authorization.control_file) {
-                const may_ask = if (input.permission_prompter) |prompter| prompter.person_answers or prompter.parent_checks else false;
-                if (may_ask and authorization.prepared != null) break :blk .{ .prompt = .{ .authorization = authorization } };
+                if (personCanAnswer(input) and authorization.prepared != null) break :blk .{ .prompt = .{ .authorization = authorization } };
                 break :blk .{ .resolved = .{ .tool_failure = try control_file_targets.noPersonRefusal(
                     arena,
                     authorization.policy_targets.canonical_target_path,
@@ -11706,6 +11732,51 @@ test "a control file asks the person in full access too, and their Always allows
     const theme_outcome = try requestPermissionOutcome(input, arena, theme, .yolo, &.{});
     try std.testing.expectEqual(before_theme, person.calls);
     try std.testing.expect(theme_outcome.execution_authority != null);
+}
+
+test "/189: where no person answers, a control-file edit stops before fx reads the file, so a guess tells the agent nothing" {
+    const alloc = std.testing.allocator;
+    var fx: ControlFileFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    try fx.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/mcp.json", .data = "{\"token\":\"secret-value\"}" });
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = fx.workspace;
+    var rules = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = .deny }};
+    input.permission_rules = .{ .rules = &rules };
+
+    const Guess = struct { file: []const u8, old: []const u8 };
+    const guesses = [_]Guess{
+        .{ .file = "mcp.json", .old = "secret-value" },
+        .{ .file = "mcp.json", .old = "not-in-the-file" },
+        .{ .file = "settings.json", .old = "\"permission_mode\":\"auto\"" },
+        .{ .file = "settings.json", .old = "not-in-the-file" },
+    };
+    for (guesses) |guess| {
+        const path = try std.Io.Dir.path.join(arena, &.{ fx.home, ".fx", guess.file });
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try out.writer.writeAll("{\"path\":");
+        try std.json.Stringify.value(path, .{}, &out.writer);
+        try out.writer.writeAll(",\"old_string\":");
+        try std.json.Stringify.value(guess.old, .{}, &out.writer);
+        try out.writer.writeAll(",\"new_string\":\"x\"}");
+        const call: ToolCall = .{ .id = "cf-guess", .name = "edit_file", .arguments_json = out.written() };
+        const outcome = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+        try std.testing.expect(outcome.execution_authority == null);
+        if (std.mem.eql(u8, guess.file, "mcp.json")) {
+            const failure = outcome.tool_failure orelse return error.TestExpectedRefusal;
+            try std.testing.expect(std.mem.find(u8, failure, "is one of fx's control files") != null);
+        } else {
+            // The same answer whether the guess matches or not: no failure text that quotes or counts the file.
+            try std.testing.expect(outcome.tool_failure == null);
+            try std.testing.expectEqual(ToolPermissionDecision.permission_required, outcome.decision);
+        }
+    }
 }
 
 test "a subagent's change to a control file goes to its parent, and no reviewer answers it" {
