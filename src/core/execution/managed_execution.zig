@@ -147,6 +147,8 @@ pub const StartCapturedInput = struct {
     run_command: ?[]const u8 = null,
     /// Graceful stop budget after SIGTERM for a placed command.
     termination_grace_ms: ?i64 = null,
+    /// Live remote destination pinned for this launch (`vercel-labs/fx/212`).
+    expected_destination: []const u8 = "",
 };
 
 /// Tells the caller that a command has ended, so what the caller holds for
@@ -546,10 +548,14 @@ const Entry = struct {
         else
             null;
         const command_ctx = try entryCommandContext(owned, input, command, cwd, environment);
+        if (!admittedFingerprint(input.authority).matches(command_ctx)) {
+            return error.CommandAuthorityContextMismatch;
+        }
         const authority = rebindAuthority(input.authority, command_ctx);
         const launch: ?execution_router.RunnerLaunch = if (input.run_command) |cmd| .{
             .run_command = cmd,
             .termination_grace_ms = input.termination_grace_ms,
+            .expected_destination = command_ctx.placement_destination,
         } else null;
         var route = try execution_router.prepareAuthorizedRouteWithLaunch(
             owned,
@@ -2456,8 +2462,8 @@ fn entryCommandContext(
     }
     if (approved.placement == .local) return command_ctx;
     command_ctx.placement = approved.placement;
-    if (approved.placement_destination.len > 0) {
-        command_ctx.placement_destination = try owned.dupe(u8, approved.placement_destination);
+    if (input.expected_destination.len > 0) {
+        command_ctx.placement_destination = try owned.dupe(u8, input.expected_destination);
     }
     return command_ctx;
 }

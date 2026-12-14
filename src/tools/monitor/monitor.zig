@@ -11,10 +11,12 @@ const io_mod = @import("../../core/shared/io.zig");
 const monitor = @import("../../core/monitor/monitor.zig");
 const regex = @import("../../core/regex/regex.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const command_admission = @import("../../core/permissions/command_admission.zig");
 const managed_execution = @import("../../core/execution/managed_execution.zig");
 const shell_snapshot = @import("../../core/terminal/shell_snapshot.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const tool_admission = @import("../../core/tooling/tool_admission.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const result_commit = @import("../../core/tooling/result_commit.zig");
@@ -323,12 +325,33 @@ fn callStartScheduledCommand(ctx: tool_dispatch.DispatchContext, registry: *moni
         const policy = ctx.sandbox_policy orelse return .{
             .failure = try ctx.allocator.dupe(u8, "monitor scheduled command cannot run: sandbox placement unavailable."),
         };
-        const placed = policy.place(ctx.scratch_allocator, ctx.workspace_root, fp.command, null) catch |err| switch (err) {
+        var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
+        defer arena_state.deinit();
+        const check_ctx: command_admission.CommandContext = .{
+            .command = fp.command,
+            .resolved_cwd = fp.resolved_cwd,
+            .target_os = fp.target_os,
+            .environment = fp.environment,
+            .execution_mode = fp.execution_mode,
+            .placement = fp.placement,
+            .placement_destination = fp.placement_destination,
+            .monitor_kind = fp.monitor_kind,
+            .monitor_every = fp.monitor_every,
+        };
+        const approved = tool_admission.placementAsApproved(
+            policy,
+            arena_state.allocator(),
+            ctx.workspace_root,
+            fp,
+            check_ctx,
+            true,
+            null,
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return .{ .failure = try ctx.allocator.dupe(u8, "monitor scheduled command refused by sandbox policy.") },
         };
-        if (placed.placement != fp.placement) {
-            return .{ .failure = try ctx.allocator.dupe(u8, "monitor scheduled command refused: sandbox placement changed.") };
+        if (approved == null) {
+            return .{ .failure = try ctx.allocator.dupe(u8, "monitor scheduled command refused: sandbox placement or destination changed.") };
         }
     }
     const epoch = shell_snapshot.processOwner().approvalEpoch();
@@ -893,7 +916,6 @@ test "start returns actionable rewrite guidance for backreferences and common sy
 
 test "a quiet stop releases its own hold and leaves the caller's sink empty" {
     if (comptime @import("builtin").target.os.tag == .wasi) return;
-    const command_admission = @import("../../core/permissions/command_admission.zig");
     const alloc = std.testing.allocator;
     var runtime = managed_execution.Runtime.init(alloc);
     defer runtime.deinit();

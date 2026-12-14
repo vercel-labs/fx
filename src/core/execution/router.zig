@@ -24,6 +24,8 @@ pub fn foregroundResultComparisonLimit(
 pub const RunnerLaunch = struct {
     run_command: []const u8,
     termination_grace_ms: ?i64 = null,
+    /// Pinned remote destination bound from admission through execution (`vercel-labs/fx/212`).
+    expected_destination: []const u8 = "",
 };
 
 pub fn prepareAuthorizedRoute(
@@ -50,6 +52,11 @@ pub fn prepareAuthorizedRouteWithLaunch(
             .direct_only => return error.CommandAdmissionChanged,
             .shell_allowed => |shell| {
                 if (!shell.fingerprint.matches(command_ctx)) {
+                    return error.CommandAuthorityContextMismatch;
+                }
+                if (shell.fingerprint.placement_destination.len == 0 or
+                    !std.mem.eql(u8, runner.expected_destination, shell.fingerprint.placement_destination))
+                {
                     return error.CommandAuthorityContextMismatch;
                 }
                 return .{ .approved_shell = .{
@@ -308,8 +315,12 @@ test "router rejects shell fingerprint and target mismatches" {
 test "remote placement refuses direct_only authority and requires shell_allowed" {
     var remote_ctx = context("git status", false);
     remote_ctx.placement = .remote;
+    remote_ctx.placement_destination = "team_1/prj_1";
     remote_ctx.environment = .{ .clean = "/bin/zsh" };
-    const launch: RunnerLaunch = .{ .run_command = "fx sandbox run -- 'git status'" };
+    const launch: RunnerLaunch = .{
+        .run_command = "fx sandbox run -- 'git status'",
+        .expected_destination = "team_1/prj_1",
+    };
 
     try std.testing.expectError(
         error.CommandAdmissionChanged,
@@ -329,6 +340,49 @@ test "remote placement refuses direct_only authority and requires shell_allowed"
     );
     defer route.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings(launch.run_command, route.approved_shell.run_command.?);
+}
+
+test "remote runner launch requires expected_destination to match approved fingerprint (fx/212)" {
+    var remote_ctx = context("zig build", false);
+    remote_ctx.placement = .remote;
+    remote_ctx.placement_destination = "team_a/prj_a";
+    remote_ctx.environment = .{ .clean = "/bin/zsh" };
+    const auth = shellAuthority(remote_ctx, .auto_classifier);
+
+    // Mismatched launch destination must be refused.
+    try std.testing.expectError(
+        error.CommandAuthorityContextMismatch,
+        prepareAuthorizedRouteWithLaunch(
+            std.testing.allocator,
+            remote_ctx,
+            auth,
+            .{ .run_command = "fx sandbox run -- 'zig build'", .expected_destination = "team_b/prj_b" },
+        ),
+    );
+
+    // Empty launch destination must be refused.
+    try std.testing.expectError(
+        error.CommandAuthorityContextMismatch,
+        prepareAuthorizedRouteWithLaunch(
+            std.testing.allocator,
+            remote_ctx,
+            auth,
+            .{ .run_command = "fx sandbox run -- 'zig build'", .expected_destination = "" },
+        ),
+    );
+
+    // Empty approved destination must be refused even when launch destination is empty.
+    var empty_dest_ctx = remote_ctx;
+    empty_dest_ctx.placement_destination = "";
+    try std.testing.expectError(
+        error.CommandAuthorityContextMismatch,
+        prepareAuthorizedRouteWithLaunch(
+            std.testing.allocator,
+            empty_dest_ctx,
+            shellAuthority(empty_dest_ctx, .auto_classifier),
+            .{ .run_command = "fx sandbox run -- 'zig build'", .expected_destination = "" },
+        ),
+    );
 }
 
 test "router executes direct plan without consulting approved shell capacity" {
