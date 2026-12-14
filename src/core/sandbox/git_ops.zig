@@ -979,76 +979,281 @@ fn findDefaultRemoteRef(arena: Allocator, wt: WorktreeInfo, limits: safe_git.Lim
 /// linear O(N) pass with strict length bounds (`vercel-labs/fx/72`):
 /// - Rejects patches larger than `max_patch_bytes` and paths longer than `max_patch_path_bytes`.
 /// - Rejects any target path leaving the worktree (`..`, leading `/`, `.git`).
-/// Validates a unified git diff patch for pull safety (`vercel-labs/fx/197`).
-/// Refuses paths outside the worktree or inside `.git`, and unconditionally
-/// refuses any added or modified symlink (`120000`) rather than relying on
-/// lexical path arithmetic. Deleting an existing symlink remains allowed.
+/// Validates a unified git diff patch for pull safety (`vercel-labs/fx/197`, `vercel-labs/fx/222`).
+/// Refuses paths outside the worktree or inside `.git`, refuses rename/copy and
+/// non-git patch forms, refuses any added or modified symlink (`120000`), and
+/// inspects existing host paths without following symlinks so mode-free patches
+/// cannot modify an existing host symlink or write through a symlinked directory.
+/// Deleting an existing symlink remains allowed.
 /// Returns `null` when safe, or a short reason string when refused.
 pub fn validatePullPatch(patch_bytes: []const u8) ?[]const u8 {
     return validatePullPatchInWorktree(patch_bytes, null);
 }
 
-/// Validates a unified git diff patch for pull safety (`vercel-labs/fx/197`).
-pub fn validatePullPatchInWorktree(patch_bytes: []const u8, _: ?[]const u8) ?[]const u8 {
+/// Validates a unified git diff patch for pull safety (`vercel-labs/fx/197`, `vercel-labs/fx/222`).
+pub fn validatePullPatchInWorktree(patch_bytes: []const u8, worktree_root: ?[]const u8) ?[]const u8 {
     if (patch_bytes.len > max_patch_bytes) return "patch exceeds maximum size limit";
 
+    var seen_diff_header = false;
     var deleting_file = false;
     var in_hunk = false;
+    var saw_non_regular_mode = false;
+    var old_path_buf: [max_patch_path_bytes]u8 = undefined;
+    var old_path_len: usize = 0;
+    var new_path_buf: [max_patch_path_bytes]u8 = undefined;
+    var new_path_len: usize = 0;
 
     var it = std.mem.splitScalar(u8, patch_bytes, '\n');
     while (it.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
         if (std.mem.startsWith(u8, line, "diff --git ")) {
+            if (seen_diff_header) {
+                if (validateFinishedPatchEntry(
+                    worktree_root,
+                    old_path_buf[0..old_path_len],
+                    new_path_buf[0..new_path_len],
+                    deleting_file,
+                    saw_non_regular_mode,
+                )) |reason| return reason;
+            }
+            seen_diff_header = true;
             deleting_file = false;
             in_hunk = false;
+            saw_non_regular_mode = false;
+            old_path_len = 0;
+            new_path_len = 0;
             continue;
         }
-        if (std.mem.startsWith(u8, line, "+++ ")) {
-            const p = line[4..];
-            if (std.mem.eql(u8, p, "/dev/null")) {
-                deleting_file = true;
-            } else {
-                const rel = stripGitDiffPrefix(p, "b/");
-                if (!isSafeRelativePatchPath(rel)) return "patch targets an unsafe path outside the worktree or inside .git";
-            }
-            continue;
-        }
-        if (std.mem.startsWith(u8, line, "--- ")) {
-            const p = line[4..];
-            if (!std.mem.eql(u8, p, "/dev/null")) {
-                const rel = stripGitDiffPrefix(p, "a/");
-                if (!isSafeRelativePatchPath(rel)) return "patch references an unsafe path outside the worktree or inside .git";
-            }
-            continue;
+        if (!seen_diff_header) {
+            if (line.len == 0) continue;
+            return "patch contains unsupported non-git header lines";
         }
         if (!in_hunk) {
+            if (std.mem.startsWith(u8, line, "+++ ")) {
+                const p = line[4..];
+                if (std.mem.eql(u8, p, "/dev/null")) {
+                    deleting_file = true;
+                    new_path_len = 0;
+                } else {
+                    const rel = decodeGitDiffPath(p, "b/", &new_path_buf) orelse
+                        return "patch targets a malformed or overlong path";
+                    if (!isSafeRelativePatchPath(rel)) return "patch targets an unsafe path outside the worktree or inside .git";
+                    new_path_len = rel.len;
+                }
+                continue;
+            }
+            if (std.mem.startsWith(u8, line, "--- ")) {
+                const p = line[4..];
+                if (std.mem.eql(u8, p, "/dev/null")) {
+                    old_path_len = 0;
+                } else {
+                    const rel = decodeGitDiffPath(p, "a/", &old_path_buf) orelse
+                        return "patch references a malformed or overlong path";
+                    if (!isSafeRelativePatchPath(rel)) return "patch references an unsafe path outside the worktree or inside .git";
+                    old_path_len = rel.len;
+                }
+                continue;
+            }
+            if (std.mem.startsWith(u8, line, "rename from ") or
+                std.mem.startsWith(u8, line, "rename to ") or
+                std.mem.startsWith(u8, line, "copy from ") or
+                std.mem.startsWith(u8, line, "copy to ") or
+                std.mem.startsWith(u8, line, "similarity index ") or
+                std.mem.startsWith(u8, line, "dissimilarity index "))
+            {
+                return "patch uses rename or copy headers, which pull refuses for worktree safety";
+            }
             if (std.mem.startsWith(u8, line, "deleted file mode ")) {
                 deleting_file = true;
                 continue;
             }
-            if (!deleting_file and (std.mem.startsWith(u8, line, "new file mode 120000") or
-                std.mem.startsWith(u8, line, "new mode 120000") or
-                (std.mem.startsWith(u8, line, "index ") and std.mem.endsWith(u8, line, " 120000"))))
-            {
-                return "patch adds or modifies a symlink, which pull refuses for worktree safety";
+            if (std.mem.startsWith(u8, line, "new file mode ")) {
+                if (!isAllowedRegularMode(line["new file mode ".len..])) saw_non_regular_mode = true;
+                continue;
             }
-            if (std.mem.startsWith(u8, line, "@@ ")) {
+            if (std.mem.startsWith(u8, line, "new mode ")) {
+                if (!isAllowedRegularMode(line["new mode ".len..])) saw_non_regular_mode = true;
+                continue;
+            }
+            if (std.mem.startsWith(u8, line, "old mode ")) {
+                if (!isAllowedRegularMode(line["old mode ".len..])) saw_non_regular_mode = true;
+                continue;
+            }
+            if (std.mem.startsWith(u8, line, "index ")) {
+                if (std.mem.findScalarLast(u8, line, ' ')) |sp| {
+                    const tail = line[sp + 1 ..];
+                    if (tail.len == 6 and std.ascii.isDigit(tail[0]) and !isAllowedRegularMode(tail)) {
+                        saw_non_regular_mode = true;
+                    }
+                }
+                continue;
+            }
+            if (std.mem.startsWith(u8, line, "@@ ") or std.mem.startsWith(u8, line, "GIT binary patch")) {
                 in_hunk = true;
                 continue;
             }
         }
     }
+    if (seen_diff_header) {
+        if (validateFinishedPatchEntry(
+            worktree_root,
+            old_path_buf[0..old_path_len],
+            new_path_buf[0..new_path_len],
+            deleting_file,
+            saw_non_regular_mode,
+        )) |reason| return reason;
+    }
     return null;
 }
 
-fn stripGitDiffPrefix(raw: []const u8, prefix: []const u8) []const u8 {
-    // Strip optional quotes git adds around paths containing special characters.
-    var s = raw;
-    if (s.len >= 2 and s[0] == '"' and s[s.len - 1] == '"') {
-        s = s[1 .. s.len - 1];
+fn isAllowedRegularMode(mode: []const u8) bool {
+    return std.mem.eql(u8, mode, "100644") or std.mem.eql(u8, mode, "100755");
+}
+
+fn validateFinishedPatchEntry(
+    worktree_root: ?[]const u8,
+    old_path: []const u8,
+    new_path: []const u8,
+    deleting_file: bool,
+    saw_non_regular_mode: bool,
+) ?[]const u8 {
+    const is_deletion = deleting_file and new_path.len == 0;
+    if (!is_deletion and saw_non_regular_mode) {
+        return "patch adds or modifies a symlink or non-regular entry, which pull refuses for worktree safety";
     }
-    if (std.mem.startsWith(u8, s, prefix)) return s[prefix.len..];
-    return s;
+    if (worktree_root) |root| {
+        if (old_path.len > 0) {
+            if (checkHostPathForSymlinks(root, old_path, is_deletion)) |reason| return reason;
+        }
+        if (new_path.len > 0) {
+            if (checkHostPathForSymlinks(root, new_path, false)) |reason| return reason;
+        }
+    }
+    return null;
+}
+
+/// Checks every path component of `rel` inside `worktree_root` without following
+/// symlinks (`vercel-labs/fx/222`). Any symlinked parent directory is always
+/// refused; an existing symlink at the final component is refused unless
+/// `allow_final_symlink` is true (strict file deletion).
+fn checkHostPathForSymlinks(worktree_root: []const u8, rel: []const u8, allow_final_symlink: bool) ?[]const u8 {
+    const zio = io_mod.getIo();
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    if (worktree_root.len + 1 + rel.len >= path_buf.len) {
+        return "patch path exceeds host path limit";
+    }
+    @memcpy(path_buf[0..worktree_root.len], worktree_root);
+    var cur_len: usize = worktree_root.len;
+
+    var seg_it = std.mem.splitScalar(u8, rel, '/');
+    while (seg_it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
+        const is_final = seg_it.rest().len == 0;
+        path_buf[cur_len] = '/';
+        cur_len += 1;
+        @memcpy(path_buf[cur_len .. cur_len + seg.len], seg);
+        cur_len += seg.len;
+        const candidate = path_buf[0..cur_len];
+
+        if (std.Io.Dir.cwd().statFile(zio, candidate, .{ .follow_symlinks = false })) |st| {
+            if (st.kind == .sym_link) {
+                if (is_final and allow_final_symlink) continue;
+                return "patch targets or traverses an existing host symlink, which pull refuses for worktree safety";
+            }
+            if (!is_final and st.kind != .directory) {
+                return "patch traverses a non-directory host path";
+            }
+        } else |err| switch (err) {
+            error.FileNotFound, error.NotDir => return null,
+            else => return "could not verify host path safety for patch",
+        }
+    }
+    return null;
+}
+
+/// Decodes a Git diff path token (either plain `a/foo` or C-quoted `"a/foo\tbar"`)
+/// into `out_buf` and strips the expected `a/` or `b/` prefix (`vercel-labs/fx/222`).
+fn decodeGitDiffPath(raw: []const u8, prefix: []const u8, out_buf: *[max_patch_path_bytes]u8) ?[]const u8 {
+    var decoded_len: usize = 0;
+    if (raw.len >= 2 and raw[0] == '"') {
+        if (raw[raw.len - 1] != '"') return null;
+        const inner = raw[1 .. raw.len - 1];
+        var i: usize = 0;
+        while (i < inner.len) {
+            var ch = inner[i];
+            if (ch == '\\') {
+                if (i + 1 >= inner.len) return null;
+                const esc = inner[i + 1];
+                switch (esc) {
+                    '\\' => {
+                        ch = '\\';
+                        i += 2;
+                    },
+                    '"' => {
+                        ch = '"';
+                        i += 2;
+                    },
+                    't' => {
+                        ch = '\t';
+                        i += 2;
+                    },
+                    'n' => {
+                        ch = '\n';
+                        i += 2;
+                    },
+                    'r' => {
+                        ch = '\r';
+                        i += 2;
+                    },
+                    'a' => {
+                        ch = 0x07;
+                        i += 2;
+                    },
+                    'b' => {
+                        ch = 0x08;
+                        i += 2;
+                    },
+                    'f' => {
+                        ch = 0x0c;
+                        i += 2;
+                    },
+                    'v' => {
+                        ch = 0x0b;
+                        i += 2;
+                    },
+                    '0'...'3' => {
+                        if (i + 3 >= inner.len) return null;
+                        const d1 = inner[i + 2];
+                        const d2 = inner[i + 3];
+                        if (d1 < '0' or d1 > '7' or d2 < '0' or d2 > '7') return null;
+                        const val: u16 = (@as(u16, esc - '0') * 64) + (@as(u16, d1 - '0') * 8) + @as(u16, d2 - '0');
+                        if (val == 0 or val > 255) return null;
+                        ch = @intCast(val);
+                        i += 4;
+                    },
+                    else => return null,
+                }
+            } else {
+                i += 1;
+            }
+            if (decoded_len >= out_buf.len) return null;
+            out_buf[decoded_len] = ch;
+            decoded_len += 1;
+        }
+    } else {
+        // Git appends a trailing tab when an unquoted path contains spaces.
+        const trimmed = std.mem.trimEnd(u8, raw, "\t");
+        if (trimmed.len > out_buf.len) return null;
+        @memcpy(out_buf[0..trimmed.len], trimmed);
+        decoded_len = trimmed.len;
+    }
+    const full = out_buf[0..decoded_len];
+    if (std.mem.startsWith(u8, full, prefix)) {
+        const rel_len = decoded_len - prefix.len;
+        @memmove(out_buf[0..rel_len], full[prefix.len..]);
+        return out_buf[0..rel_len];
+    }
+    return full;
 }
 
 fn isSafeRelativePatchPath(rel: []const u8) bool {
@@ -1707,4 +1912,98 @@ test "authenticateGitPointer refuses symlinked .git/index and copyFileIfPresent 
     const dst_out = try std.Io.Dir.path.join(arena, &.{ repo_abs, "copied-index" });
     copyFileIfPresent(src_link, dst_out);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(zio, dst_out, .{}));
+}
+
+test "validatePullPatchInWorktree and applyPatchHardened reject mode-free symlink edits, symlinked dirs, C-quoted links, and renames (fx/222)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const zio = io_mod.getIo();
+
+    try tmp.dir.createDirPath(zio, "repo/real");
+    try tmp.dir.writeFile(zio, .{ .sub_path = "repo/README.md", .data = "hi\n" });
+    try tmp.dir.symLink(zio, "README.md", "repo/link", .{});
+    try tmp.dir.symLink(zio, "real", "repo/dirlink", .{ .is_directory = true });
+    try tmp.dir.symLink(zio, "README.md", "repo/tab\tlink", .{});
+
+    const repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
+
+    // 1. Mode-free patch modifying an existing host symlink must be rejected.
+    const mode_free_symlink_edit =
+        \\diff --git a/link b/link
+        \\--- a/link
+        \\+++ b/link
+        \\@@ -1 +1 @@
+        \\-README.md
+        \\+/etc/passwd
+        \\
+    ;
+    try std.testing.expect(validatePullPatchInWorktree(mode_free_symlink_edit, repo) != null);
+
+    // 2. Patch writing through an existing host symlinked directory must be rejected.
+    const through_symlink_dir =
+        \\diff --git a/dirlink/pwn.txt b/dirlink/pwn.txt
+        \\new file mode 100644
+        \\--- /dev/null
+        \\+++ b/dirlink/pwn.txt
+        \\@@ -0,0 +1 @@
+        \\+owned
+        \\
+    ;
+    try std.testing.expect(validatePullPatchInWorktree(through_symlink_dir, repo) != null);
+
+    // 3. C-quoted path targeting a host symlink must be decoded and rejected.
+    const c_quoted_link_edit =
+        \\diff --git "a/tab\tlink" "b/tab\tlink"
+        \\--- "a/tab\tlink"
+        \\+++ "b/tab\tlink"
+        \\@@ -1 +1 @@
+        \\-README.md
+        \\+/etc/passwd
+        \\
+    ;
+    try std.testing.expect(validatePullPatchInWorktree(c_quoted_link_edit, repo) != null);
+
+    // 4. Rename/copy headers must be rejected.
+    const rename_patch =
+        \\diff --git a/link b/moved
+        \\similarity index 100%
+        \\rename from link
+        \\rename to moved
+        \\
+    ;
+    try std.testing.expect(validatePullPatchInWorktree(rename_patch, repo) != null);
+
+    // 5. Raw non-git diff without `diff --git` header must be rejected.
+    const raw_diff =
+        \\--- a/link
+        \\+++ b/link
+        \\@@ -1 +1 @@
+        \\-README.md
+        \\+/etc/passwd
+        \\
+    ;
+    try std.testing.expect(validatePullPatchInWorktree(raw_diff, repo) != null);
+
+    // 6. Strict deletion of an existing host symlink remains allowed.
+    const delete_link =
+        \\diff --git a/link b/link
+        \\deleted file mode 120000
+        \\index 1111111..0000000
+        \\--- a/link
+        \\+++ /dev/null
+        \\@@ -1 +0,0 @@
+        \\-README.md
+        \\
+    ;
+    try std.testing.expectEqual(@as(?[]const u8, null), validatePullPatchInWorktree(delete_link, repo));
+
+    // 7. End-to-end applyPatchHardened refuses the mode-free symlink edit and leaves host link intact.
+    const apply_res = try applyPatchHardened(arena, repo, mode_free_symlink_edit);
+    try std.testing.expect(apply_res == .unsafe_patch);
+    var link_buf: [256]u8 = undefined;
+    const link_len = try tmp.dir.readLink(zio, "repo/link", &link_buf);
+    try std.testing.expectEqualStrings("README.md", link_buf[0..link_len]);
 }
