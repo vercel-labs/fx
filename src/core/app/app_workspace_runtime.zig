@@ -54,18 +54,18 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn reconcileDirectoryCompletion(app: *App, eligible: bool) void {
             if (comptime !runtime_profile.allows(App, .file_index)) return;
-            app.workspace.directory_completion.reconcile(std.heap.c_allocator, &app.input_runtime.picker.file_completion, eligible);
+            app.workspace.directory_completion.reconcile(std.heap.c_allocator, &app.input_runtime.picker.draft.file_completion, eligible);
         }
 
         pub fn prepareDirectoryCompletion(app: *App) void {
             if (comptime !runtime_profile.allows(App, .file_index)) return;
-            app.workspace.directory_completion.schedule(std.heap.c_allocator, app.alloc, &app.input_runtime.picker.file_completion, app.workspace_root, io_mod.homeDir());
+            app.workspace.directory_completion.schedule(std.heap.c_allocator, app.alloc, &app.input_runtime.picker.draft.file_completion, app.workspace_root, io_mod.homeDir());
             app.shell.render_requests.request(.footer);
         }
 
         pub fn harvestDirectoryCompletion(app: *App, eligible: bool) void {
             if (comptime !runtime_profile.allows(App, .file_index)) return;
-            if (app.workspace.directory_completion.harvest(std.heap.c_allocator, app.alloc, &app.input_runtime.picker.file_completion, eligible)) {
+            if (app.workspace.directory_completion.harvest(std.heap.c_allocator, app.alloc, &app.input_runtime.picker.draft.file_completion, eligible)) {
                 app.shell.render_requests.request(.footer);
             }
         }
@@ -101,7 +101,7 @@ pub fn Runtime(comptime App: type) type {
             app.workspace.scope_epoch +%= 1;
             requestStop(app);
             if (comptime @hasField(App, "input_runtime")) {
-                app.input_runtime.picker.file_completion.invalidate();
+                app.input_runtime.picker.draft.file_completion.invalidate();
             }
         }
 

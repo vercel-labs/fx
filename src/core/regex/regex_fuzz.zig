@@ -35,10 +35,16 @@ fn fuzzCompile(_: void, smith: *testing.Smith) !void {
     const pattern = pattern_buffer[0..@intCast(smith.slice(&pattern_buffer))];
     const text = text_buffer[0..@intCast(smith.slice(&text_buffer))];
 
+    const diag = regex.diagnose(pattern);
+
     var compiled = regex.compile(alloc, pattern) catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.InvalidPattern => {
             try testing.expect(pattern.len <= regex.max_pattern_bytes);
+            try testing.expect(diag != null);
+            const problem = diag.?;
+            try testing.expect(problem.offset <= pattern.len);
+            try testing.expect(problem.offset + problem.len <= pattern.len);
             return;
         },
         error.PatternTooLong => return,
@@ -46,6 +52,7 @@ fn fuzzCompile(_: void, smith: *testing.Smith) !void {
     defer compiled.deinit(alloc);
 
     try testing.expect(pattern.len <= regex.max_pattern_bytes);
+    try testing.expect(diag == null);
 
     const first = compiled.matches(text);
     const second = compiled.matches(text);

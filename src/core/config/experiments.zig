@@ -22,6 +22,13 @@ const profile_paths = @import("../shared/profile_paths.zig");
 pub const Experiment = enum {
     /// Installed mods, `fx mod`, and `/mods`.
     mods,
+    /// Images a tool returned, drawn in the transcript by a terminal that
+    /// takes Kitty graphics (`src/ui/terminal/inline_images.zig`).
+    inline_tool_images,
+    /// What a program that fx's agent starts learns about where it runs:
+    /// `FX_SESSION_ID`, `FX_AGENT`, `FX_PARENT_SESSION_ID`, and `FX_BIN`
+    /// (`src/core/child_env/child_env.zig` `Tell`), and `fx session current`.
+    child_cooperation,
 };
 
 const experiment_count = @typeInfo(Experiment).@"enum".field_names.len;

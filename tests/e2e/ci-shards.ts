@@ -54,6 +54,26 @@ export function shardUnits(entry: WeightEntry): Array<{ unit: string; weight: nu
   }));
 }
 
+// The manifest names each file once: every discovered file has a weight, and
+// no weight names a file that is not there.
+function checkCoverage(discovered: string[], manifest: WeightEntry[]): void {
+  const discoveredSet = new Set(discovered);
+  const weights = new Set(manifest.map((entry) => entry.file));
+  const missing = [...discovered].sort(compareFilenames).filter((file) => !weights.has(file));
+  if (missing.length > 0) throw new Error(`missing manifest entry: ${missing[0]}`);
+  const stale = manifest
+    .map((entry) => entry.file)
+    .filter((file) => !discoveredSet.has(file))
+    .sort(compareFilenames);
+  if (stale.length > 0) throw new Error(`stale manifest entry: ${stale[0]}`);
+}
+
+// A weight manifest such as macos-shard-weights.json covers every root E2E
+// file, so it is checked against all of them before a list narrows it.
+export function checkManifestCovers(discoveredFiles: string[], manifestValue: unknown): void {
+  checkCoverage(discoveredFiles, parseManifest(manifestValue));
+}
+
 export function buildShardPlan(
   discoveredFiles: string[],
   manifestValue: unknown,
@@ -74,15 +94,7 @@ export function buildShardPlan(
   }
 
   const manifest = parseManifest(manifestValue);
-  const discoveredSet = new Set(discovered);
-  const weights = new Map(manifest.map((entry) => [entry.file, entry.weight]));
-  const missing = discovered.filter((file) => !weights.has(file));
-  if (missing.length > 0) throw new Error(`missing manifest entry: ${missing[0]}`);
-  const stale = manifest
-    .map((entry) => entry.file)
-    .filter((file) => !discoveredSet.has(file))
-    .sort(compareFilenames);
-  if (stale.length > 0) throw new Error(`stale manifest entry: ${stale[0]}`);
+  checkCoverage(discovered, manifest);
 
   const units = manifest.flatMap(shardUnits);
   const ordered = [...units].sort((left, right) =>
@@ -215,9 +227,10 @@ function run(args: string[]): void {
     .map((entry) => entry.name);
   if (listPath !== undefined) {
     const list = JSON.parse(readFileSync(resolve(import.meta.dir, listPath), "utf8"));
+    checkManifestCovers(discovered, manifest);
     const restricted = restrictToFiles(discovered, manifest, list);
     discovered = restricted.files;
-    if (weightsPath === undefined) manifest = restricted.manifest;
+    manifest = restricted.manifest;
   }
   const plan = buildShardPlan(discovered, manifest, shardCount);
   const selected = selectShard(plan, shardIndex);

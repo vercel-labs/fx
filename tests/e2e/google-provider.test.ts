@@ -136,6 +136,15 @@ function thoughtAndToolCallResponse(params: {
   ]);
 }
 
+/** The first 4-byte piece of `key` that `text` holds, or null when it holds none. */
+function pieceOfKey(text: string, key: string): string | null {
+  for (let at = 0; at + 4 <= key.length; at++) {
+    const piece = key.slice(at, at + 4);
+    if (text.includes(piece)) return piece;
+  }
+  return null;
+}
+
 function isTitleGenerationRequest(body: any): boolean {
   return (
     body?.model === TITLE_MODEL &&
@@ -152,7 +161,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) cleanupIsolatedTestHome(root);
 });
 
-function createGeminiFixture(handler: FakeGeminiHandler, options: { modelList?: object; holdModelList?: Promise<void>; refuseModelList?: boolean } = {}) {
+function createGeminiFixture(handler: FakeGeminiHandler, options: { modelList?: object; holdModelList?: Promise<void>; modelListStatus?: number } = {}) {
   const root = realpathSync(createIsolatedTestHome());
   roots.push(root);
   const home = join(root, "home");
@@ -194,7 +203,7 @@ function createGeminiFixture(handler: FakeGeminiHandler, options: { modelList?: 
       if (request.method === "GET" && url.pathname === "/v1beta/models") {
         modelListRequests.push(recorded);
         if (options.holdModelList) await options.holdModelList;
-        if (options.refuseModelList) return Response.json({ error: { code: 500, message: "list down" } }, { status: 500 });
+        if (options.modelListStatus) return Response.json({ error: { code: options.modelListStatus, message: "list down" } }, { status: options.modelListStatus });
         return Response.json(options.modelList ?? FAKE_MODEL_LIST);
       }
       if (isTitleGenerationRequest(body)) {
@@ -302,6 +311,74 @@ async function startRefusingConnectProxy(targetPort: number) {
 }
 
 describe("Google provider (Gemini API key)", () => {
+  for (const status of [401, 403, 500]) {
+    test(`Google diagnostics do not verify a key from the fallback list after HTTP ${status}`, async () => {
+      const f = createGeminiFixture(() => textTurnResponse("unexpected"), { modelListStatus: status });
+      const opts = { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "google" }, timeoutMs: TIMEOUT };
+      const result = await runFx(["doctor", "auth", "--json"], opts);
+      expect(f.modelListRequests).toHaveLength(1);
+      expect(result.code).toBe(1);
+      expect(JSON.parse(result.stdout).checks).toContainEqual(expect.objectContaining({
+        name: status === 500 ? "provider" : "auth", status: "fail",
+      }));
+      expect(result.stdout).not.toContain("accepted the credential");
+      expect(result.stdout).not.toContain("is available");
+      const models = await runFx(["models", "ls", "--json"], opts);
+      expect(JSON.parse(models.stdout).ids).toContain(DEFAULT_MODEL);
+      expect(f.requests).toHaveLength(0);
+    });
+  }
+
+  test("direct Google rejects a Gateway model ID without sending a prompt", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("unexpected"));
+    const result = await runFx(["ask", "--provider", "google", "--model", "google/gemini-4-neon", "--no-save", "hello"], {
+      cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT,
+    });
+    expect(f.requests).toHaveLength(0);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("without the google/ prefix");
+  });
+
+  test("Google diagnostics confirm a key with a live list", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("unexpected"));
+    const result = await runFx(["doctor", "auth"], { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "google" }, timeoutMs: TIMEOUT });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("Google accepted the credential");
+    expect(f.modelListRequests).toHaveLength(1);
+    expect(f.requests).toHaveLength(0);
+  });
+
+  test("Google diagnostics and ask offer plan sign-in and both key options on first use", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("unexpected"));
+    const opts = { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "google", GEMINI_API_KEY: undefined }, timeoutMs: TIMEOUT };
+    const ask = await runFx(["ask", "--no-save", "hello"], opts);
+    const doctor = await runFx(["doctor", "auth", "--json"], opts);
+    expect(ask.code).toBe(1);
+    expect(doctor.code).toBe(1);
+    const check = JSON.parse(doctor.stdout).checks[0];
+    for (const text of [ask.stderr, check.detail, check.fix]) {
+      expect(text).toMatch(/fx login google(?! --api-key)/);
+      expect(text).toContain("fx login google --api-key");
+      expect(text).toContain("GEMINI_API_KEY");
+    }
+    expect(f.allRequests).toHaveLength(0);
+  });
+
+  test("Google saved alias survives provider selection and retains its reasoning levels", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("ALIAS_OK"), { modelListStatus: 500 });
+    const alias = "gemini-flash-lite-latest";
+    writeFileSync(join(f.fxHome, "settings.json"), JSON.stringify({ models: { google: alias } }));
+    const opts = { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT };
+    const selected = await runFx(["provider", "google"], opts);
+    expect(selected.code).toBe(0);
+    const status = await runFx(["status", "--json"], opts);
+    expect(JSON.parse(status.stdout).model).toBe(alias);
+    const reply = await runFx(["ask", "--effort", "minimal", "--no-save", "hello"], opts);
+    expect(reply.code).toBe(0);
+    expect(f.requests[0].body.model).toBe(alias);
+    expect(f.requests[0].body.generation_config.thinking_level).toBe("minimal");
+  });
+
   test("lists the live-only gemini-3.8-flash and asks it with no thinking level", async () => {
     const f = createGeminiFixture(() => textTurnResponse("Hello from 3.8 Flash!"));
 
@@ -571,6 +648,98 @@ describe("Google provider (Gemini API key)", () => {
     expect(combined.toLowerCase()).not.toContain("upgrade");
   }, TIMEOUT);
 
+  test("a refusal that quotes the API key across its detail's cut shows none of the key's bytes", async () => {
+    // fx shows the refusal's first 256 bytes. The key starts at byte 239, so
+    // the cut keeps its first 17 bytes.
+    const keyStart = 239;
+    const kept = 256 - keyStart;
+    const message = `${"x".repeat(keyStart - 1)} ${TEST_API_KEY} ${"y".repeat(40)}`;
+    const f = createGeminiFixture(() =>
+      Response.json({ error: { code: 403, message, status: "PERMISSION_DENIED" } }, { status: 403 }),
+    );
+
+    const result = await runFx(
+      ["ask", "--provider", "google", "--json", "--no-save", "Trigger the refusal"],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+
+    const combined = `${result.stdout}\n${result.stderr}`;
+    expect(result.code, combined).not.toBe(0);
+    expect(f.requests).toHaveLength(1);
+    expect(f.requests[0]!.headers.get("x-goog-api-key")).toBe(TEST_API_KEY);
+    // The cut shows the key's first bytes as asterisks, as a whole key's mask shows them.
+    expect(combined).toContain(`Google refused this Gemini API key (HTTP 403). x`);
+    expect(combined).toContain(`x ${"*".repeat(kept)}`);
+    expect(combined).not.toContain(TEST_API_KEY.slice(0, 8));
+  }, TIMEOUT);
+
+  test("a plain-text refusal that quotes the API key across its 8 KiB parse bound shows none of the key's bytes", async () => {
+    // fx parses the first 8192 bytes of a refusal. The key starts at byte
+    // 8185, so the bound splits it, and the spaces before it trim away.
+    const keyStart = 8192 - 7;
+    const f = createGeminiFixture(() =>
+      new Response(`${" ".repeat(keyStart)}${TEST_API_KEY}`, {
+        status: 403,
+        headers: { "content-type": "text/plain" },
+      }),
+    );
+
+    const result = await runFx(
+      ["ask", "--provider", "google", "--no-save", "Trigger the refusal"],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+
+    const combined = `${result.stdout}\n${result.stderr}`;
+    expect(result.code, combined).not.toBe(0);
+    expect(f.requests).toHaveLength(1);
+    expect(combined).toContain(`Google refused this Gemini API key (HTTP 403). ${"*".repeat(7)}`);
+    expect(combined).not.toContain(TEST_API_KEY.slice(0, 4));
+  }, TIMEOUT);
+
+  test("a refusal that quotes a key with a trailing space JSON-escaped shows none of the key's bytes", async () => {
+    // The escape hides the key from the mask of the raw body; the parse
+    // decodes it, trailing space and all, and the message is masked before
+    // its trim takes that space.
+    const key = "AIza-hostile-key-0123456789abcdef ";
+    const f = createGeminiFixture(() =>
+      new Response(`{"error":{"code":403,"message":"refused \\u0041Iza-hostile-key-0123456789abcdef ","status":"PERMISSION_DENIED"}}`, {
+        status: 403,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+
+    const result = await runFx(
+      ["ask", "--provider", "google", "--no-save", "Trigger the refusal"],
+      { cwd: f.workspace, env: { ...f.env, GEMINI_API_KEY: key }, timeoutMs: TIMEOUT },
+    );
+
+    const combined = `${result.stdout}\n${result.stderr}`;
+    expect(result.code, combined).not.toBe(0);
+    expect(f.requests).toHaveLength(1);
+    expect(combined).toContain(`Google refused this Gemini API key (HTTP 403). refused ${"*".repeat(key.length)}`);
+    expect(pieceOfKey(combined, key), combined).toBeNull();
+  }, TIMEOUT);
+
+  test("a daily-limit reply that quotes a key with a space shows none of the key's bytes", async () => {
+    // fx reads a model name out of the message, which ends at a space, so it
+    // would cut such a key in half; the body is masked first.
+    const key = "AIza-hostile kqx-0123456789abcdef";
+    const f = createGeminiFixture(() =>
+      Response.json({ error: { message: `You've reached today's limit for ${key}` } }, { status: 429 }),
+    );
+
+    const result = await runFx(
+      ["ask", "--provider", "google", "--no-save", "Trigger daily limit"],
+      { cwd: f.workspace, env: { ...f.env, GEMINI_API_KEY: key }, timeoutMs: TIMEOUT },
+    );
+
+    const combined = `${result.stdout}\n${result.stderr}`;
+    expect(result.code, combined).not.toBe(0);
+    expect(f.requests).toHaveLength(1);
+    expect(combined).toContain("Daily limit reached");
+    expect(pieceOfKey(combined, key), combined).toBeNull();
+  }, TIMEOUT);
+
   test("stream closing before interaction.completed fails without returning partial text as a final answer", async () => {
     const partialText = "PARTIAL_STREAM_TEXT_NOT_FINAL";
     const f = createGeminiFixture(() =>
@@ -767,6 +936,78 @@ describe("Google provider (Gemini API key)", () => {
       rmSync(caDir, { recursive: true, force: true });
     }
   }, TIMEOUT);
+
+  test.skipIf(!tmuxAvailable())("TUI a subagent at its daily limit goes on at once on the model the person picks", async () => {
+    // The limit resets in a day, so only the pick can send the request again
+    // before the test ends.
+    const dailyLimit = () => Response.json(
+      {
+        error: {
+          code: "too_many_requests",
+          message: "You've reached today's limit for gemini-4-hydrogen. Your daily limit refreshes in 24 hours. Until then, you can switch to other models.",
+          details: [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "86400s" }],
+        },
+      },
+      { status: 429 },
+    );
+    const payerModels: string[] = [];
+    let mainCalls = 0;
+    const f = createGeminiFixture((req) => {
+      if (req.rawBody.includes("You are the subagent") && req.rawBody.includes("payer")) {
+        payerModels.push(req.body.model);
+        return payerModels.length === 1 ? dailyLimit() : textTurnResponse("PAYER_DONE", { interactionId: "int_payer_done" });
+      }
+      mainCalls += 1;
+      if (mainCalls === 1) {
+        return functionCallReply({
+          model: MODEL,
+          id: "int_main_spawn",
+          callId: "call_payer",
+          name: "subagent",
+          signature: "sig-main-spawn",
+          args: { request: { action: "message", agent: "payer", message: "PAYER_TASK" } },
+        });
+      }
+      return textTurnResponse(`MAIN_DONE_${mainCalls}`, { interactionId: `int_main_${mainCalls}` });
+    });
+    const stderrPath = join(f.root, "subagent-daily-limit-stderr.log");
+    writeFileSync(stderrPath, "");
+    const session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      cwd: f.workspace,
+      env: { ...f.env, FX_PROVIDER: "google", FX_MODEL: MODEL, FX_PERMISSION_MODE: "full-access" },
+      stderrPath,
+      width: 120,
+      height: 40,
+    });
+    try {
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Start the payer.");
+      // The subagent's own daily-limit picker, lent to the screen.
+      const question = await session.waitForText("Switch to another model", TIMEOUT);
+      expect(payerModels).toEqual([MODEL]);
+      const digit = /(\d)\)\s+Switch to another model/.exec(question)?.[1];
+      expect(digit).toBeDefined();
+      await session.sendKeys(digit!);
+      await session.waitForText("gemini-4-carbon", TIMEOUT);
+      await session.sendLiteral("carbon");
+      await session.sendKeys("Enter");
+      // The picker's second stage: the effort, kept at its default.
+      await session.waitForPane((pane) => pane.includes("medium") && pane.includes("high"), TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForPane(() => payerModels.length >= 2, TIMEOUT);
+      // The pick sends the request at once, on the picked model, not at the
+      // reset on the model that hit the limit.
+      expect(payerModels).toEqual([MODEL, "gemini-4-carbon"]);
+      await session.waitForText("payer finished", TIMEOUT);
+    } catch (err) {
+      console.error(await session.captureFullScrollback());
+      throw err;
+    } finally {
+      await session.kill();
+    }
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  }, TIMEOUT * 3);
 
   test.skipIf(!tmuxAvailable())("TUI /model <name> typed before the model list loads waits for it off the input loop, then switches", async () => {
     let releaseList!: () => void;
@@ -1129,7 +1370,7 @@ describe("Google provider (Gemini API key)", () => {
   test.skipIf(!tmuxAvailable())("TUI /model <name> typed while Google's list fails resolves against the built-in list once the load ends", async () => {
     let releaseList!: () => void;
     const listHeld = new Promise<void>((resolve) => (releaseList = resolve));
-    const f = createGeminiFixture(() => textTurnResponse("CARBON_OK"), { holdModelList: listHeld, refuseModelList: true });
+    const f = createGeminiFixture(() => textTurnResponse("CARBON_OK"), { holdModelList: listHeld, modelListStatus: 500 });
     const stderrPath = join(f.root, "model-query-refused-stderr.log");
     writeFileSync(stderrPath, "");
     const session = await TmuxSession.create({

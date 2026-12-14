@@ -2,6 +2,7 @@ const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
+const self_exe = @import("../shared/self_exe.zig");
 const process_group = @import("../shared/process_group.zig");
 const testing_close_hold = @import("../shared/testing_close_hold.zig");
 const tls_roots = @import("../shared/tls_roots.zig");
@@ -773,17 +774,13 @@ pub const ExecutablePathError = error{
     PathTooLong,
 };
 
+/// The fx installed where this one started (`self_exe.installedPath`), which
+/// the update replaces and the restart starts.
 pub fn currentExecutablePath(out: []u8) ExecutablePathError![]const u8 {
-    const n = std.process.executablePath(io_mod.getIo(), out) catch |err| switch (err) {
+    return self_exe.installedPath(out) catch |err| switch (err) {
         error.NameTooLong => return error.PathTooLong,
         else => return error.SelfExeNotFound,
     };
-    const path = out[0..n];
-    const linux_deleted_suffix = " (deleted)";
-    if (builtin.target.os.tag == .linux and std.mem.endsWith(u8, path, linux_deleted_suffix)) {
-        return path[0 .. path.len - linux_deleted_suffix.len];
-    }
-    return path;
 }
 
 fn writeTempFile(dir: std.Io.Dir, name: []const u8, content: []const u8) !void {

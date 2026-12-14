@@ -460,10 +460,15 @@ Quit(p) ==
 -----------------------------------------------------------------------------
 (* fx's own steps.                                                         *)
 
-\* Optional rerun of a safe call before the continuation's first send.
-\* The continuation's count reaches the log in the first write before any
-\* rerun or send. Planted defect rerun_death_uncounted: the count reaches
-\* the log only with the first send, after the rerun.
+\* Optional rerun of a safe call before the continuation's first send: a
+\* call the libfx host asked to run again (prompt.zig rerun_step), or a
+\* question the stop left open, which the agent loop asks again in the
+\* terminal and ACP (orchestrator.zig askStoppedQuestionsAgain, D118 in
+\* session_manager/system-design.md). A death while it runs leaves the turn
+\* to resume and rerun again. The continuation's count reaches the log in
+\* the first write before any rerun or send, so a question that kills fx
+\* each time it shows meets the guard. Planted defect rerun_death_uncounted:
+\* the count reaches the log only with the first send, after the rerun.
 Rerun(p) ==
     /\ Proposed /\ ps[p].pc = "save" /\ ps[p].cont /\ Holds(p) /\ ~up.pending
     /\ turn.req = ps[p].req /\ turn.st \in {"crash", "closed"}
@@ -586,8 +591,10 @@ NeedFail(p) ==
 \* fix, such as a Google account without the plan or a refused key, which
 \* ends at once with no wait (orchestrator.zig needsUserFailureKind), or a
 \* failure on a host that cannot ask, or the user's choice at a wait that
-\* ends the turn, such as cancelling the out-of-credits card or switching
-\* models. The request is given up. Its turn ends in the log as failed, with
+\* ends the turn, such as cancelling the out-of-credits card, switching
+\* models, or switching providers, which fx allows while the request waits
+\* for the person since nothing is in flight (app_auth_runtime.zig
+\* turnBlocksProviderSwitch). The request is given up. Its turn ends in the log as failed, with
 \* the user's message, and its record goes with it (interruption.zig
 \* persistFailedTurnOnce). Planted defect fail_open: the turn stays open, as
 \* fx before this did, so a later launch reads it as interrupted.
