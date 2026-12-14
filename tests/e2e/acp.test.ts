@@ -2907,10 +2907,11 @@ test("ACP session/cancel stops a direct MCP call while its check that the tool e
 test("ACP session/cancel ends a prompt as cancelled while it waits on an always-loaded server's tools/list that never answers", async () => {
   const root = createIsolatedRoot("fx-acp-always-loaded-stall-");
   const wire = join(root.root, "wire.jsonl");
+  const traceLog = join(root.root, "trace.log");
   const gateway = startFakeGateway([finalText("Not asked.")]);
   let client: AcpClient | undefined;
   try {
-    client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+    client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: traceLog, FX_TRACE_SCOPES: "session" } });
     await client.request("initialize", { protocolVersion: 1 }, 1);
     const created = await client.request("session/new", {
       cwd: root.workspace,
@@ -2931,6 +2932,10 @@ test("ACP session/cancel ends a prompt as cancelled while it waits on an always-
     expect(responses.get(4)?.error).toBeUndefined();
     expect(responses.get(4)?.result?.stopReason).toBe("cancelled");
     expect(gateway.requests).toHaveLength(0);
+    // From the review of #6294: the fake gateway counts a title request apart from the turn's own. A title task
+    // that a cancel stops before it sends still writes that it started, and the prompt joins it before it answers.
+    expect(gateway.titleRequests).toHaveLength(0);
+    expect(existsSync(traceLog) ? readFileSync(traceLog, "utf8") : "").not.toContain("event=title_generation_started");
     expect(client.stderr).toBe("");
   } finally {
     await client?.close();
