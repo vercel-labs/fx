@@ -71,6 +71,7 @@ pub const StatusSnapshot = struct {
     config_error: ?[]const u8,
     base_snapshot: ?[]const u8,
     base_created_ms: ?i64,
+    base_size_bytes: ?u64 = null,
     host_prefix: ?[]const u8,
     local_sandbox_count: usize,
     notes: []const []const u8,
@@ -107,9 +108,12 @@ fn checkEnabledAndOpenSession(
         .ok => |s| s,
         .exit => |c| return .{ .exit = c },
     };
-    if (try sync.ensureProviderReady(arena, session, cb)) |code| {
-        session.close();
-        return .{ .exit = code };
+    switch (try sync.ensureProviderReady(arena, session, cb)) {
+        .ok => {},
+        .exit => |code| {
+            session.close();
+            return .{ .exit = code };
+        },
     }
     return .{ .ok = session };
 }
@@ -481,6 +485,10 @@ pub fn executeStatus(
     var project_id: ?[]const u8 = null;
     var project_name: ?[]const u8 = null;
 
+    var auth_destination: ?[]const u8 = null;
+    var auth_org_id: ?[]const u8 = null;
+    var auth_project_id: ?[]const u8 = null;
+
     switch (try provider.Session.open(alloc, arena, policy.provider(), fx_home, home, null)) {
         .ok => |session| {
             defer session.close();
@@ -499,6 +507,9 @@ pub fn executeStatus(
                     org_id = auth.org_id orelse auth.team;
                     project_id = auth.project_id orelse auth.destination;
                     project_name = auth.project;
+                    auth_destination = auth.destination;
+                    auth_org_id = auth.org_id;
+                    auth_project_id = auth.project_id;
                     for (auth.notes) |n| {
                         if (env_local_deleted and std.mem.find(u8, n, ".env.local") != null) continue;
                         try notes.append(arena, n);
@@ -515,12 +526,40 @@ pub fn executeStatus(
         .protocol_failed => |m| try notes.append(arena, m),
     }
 
-    // 3. Base snapshot (`~/.fx/sandbox/base.json`), host prefix, and local sandbox count.
-    const base_opt = try state.readBaseRecord(arena, fx_home);
-    const host_prefix: ?[]const u8 = if (state.readHostIdIfPresent(alloc, fx_home)) |hid| blk: {
+    // 3. Base snapshot (`~/.fx/sandbox/config.json` first, legacy `base.json` read-only fallback),
+    //    host prefix, and local sandbox count.
+    const host_id_opt = state.readHostIdIfPresent(alloc, fx_home);
+    const host_prefix: ?[]const u8 = if (host_id_opt) |hid| blk: {
         const p = state.hostPrefix(&hid);
         break :blk try arena.dupe(u8, &p);
     } else null;
+
+    var base_snapshot: ?[]const u8 = null;
+    var base_created_ms: ?i64 = null;
+    var base_size_bytes: ?u64 = null;
+    if (policy.snapshot()) |cfg_snap| {
+        const matches = if (host_id_opt) |hid|
+            cfg_snap.belongsTo(&hid, policy.provider(), auth_destination, auth_org_id, auth_project_id)
+        else
+            false;
+        if (matches) {
+            base_snapshot = try arena.dupe(u8, cfg_snap.id);
+            base_created_ms = cfg_snap.created_ms;
+            base_size_bytes = cfg_snap.size_bytes;
+        } else {
+            try notes.append(
+                arena,
+                try arena.print(
+                    "saved base snapshot {s} belongs to another host, provider, or project and is ignored",
+                    .{cfg_snap.id},
+                ),
+            );
+        }
+    } else if (try state.readBaseRecord(arena, fx_home)) |legacy_base| {
+        base_snapshot = legacy_base.snapshot;
+        base_created_ms = legacy_base.created_ms;
+    }
+
     const local_entries = state.listLocalStates(arena, fx_home) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StateDirUnsafe => blk: {
@@ -544,8 +583,9 @@ pub fn executeStatus(
         .vcpus = policy.vcpus(),
         .grace_ms = policy.graceMs(),
         .config_error = config_error,
-        .base_snapshot = if (base_opt) |b| b.snapshot else null,
-        .base_created_ms = if (base_opt) |b| b.created_ms else null,
+        .base_snapshot = base_snapshot,
+        .base_created_ms = base_created_ms,
+        .base_size_bytes = base_size_bytes,
         .host_prefix = host_prefix,
         .local_sandbox_count = local_entries.len,
         .notes = try notes.toOwnedSlice(arena),
@@ -592,6 +632,12 @@ pub fn renderStatusJson(w: *std.Io.Writer, snap: StatusSnapshot) !void {
     try text_utils.writeJsonCompact(snap.base_snapshot, w);
     try w.writeAll(",\"base_created_ms\":");
     try writeOptI64Json(w, snap.base_created_ms);
+    try w.writeAll(",\"base_size_bytes\":");
+    if (snap.base_size_bytes) |sz| {
+        try w.print("{d}", .{sz});
+    } else {
+        try w.writeAll("null");
+    }
     try w.writeAll(",\"host_prefix\":");
     try text_utils.writeJsonCompact(snap.host_prefix, w);
     try w.print(",\"local_sandbox_count\":{d},\"notes\":[", .{snap.local_sandbox_count});
@@ -1052,9 +1098,10 @@ pub fn executeShell(
         return 125;
     }
 
-    if (try sync.ensureProviderReady(arena, session, cb)) |code| {
-        return code;
-    }
+    const auth = switch (try sync.ensureProviderReady(arena, session, cb)) {
+        .ok => |a| a,
+        .exit => |code| return code,
+    };
 
     if (is_plain_candidate and plain.isRefusedRootResolved(arena, real_root, home, io_mod.getenv("TMPDIR"))) {
         sync.reportPlainInspectFailure(arena, cb, real_root, .refused_root);
@@ -1088,6 +1135,7 @@ pub fn executeShell(
         sync.writeErrFmt(arena, cb, "fx: could not initialize sandbox host-id: {s}\n", .{@errorName(err)});
         return 125;
     };
+    const base_snapshot_id = sync.resolveOwnedCreateSnapshot(arena, policy, false, &host_id, auth, cb);
     const own_prefix_arr = state.hostPrefix(&host_id);
     const own_prefix: []const u8 = &own_prefix_arr;
     const key = state.computeStateKey(&host_id, owner, real_root);
@@ -1117,7 +1165,7 @@ pub fn executeShell(
     var existing_box = try state.readBoxRecord(arena, &state_dir);
     var box_verified_live = false;
     if (existing_box == null) {
-        switch (try sync.prepareFreshBox(alloc, arena, session, fx_home, own_prefix, &state_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+        switch (try sync.prepareFreshBox(alloc, arena, session, fx_home, own_prefix, &state_dir, box_name, owner, real_root, base_snapshot_id, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
             .ok => {},
             .failed => return 125,
             .protocol_failed => return 255,
@@ -1129,7 +1177,7 @@ pub fn executeShell(
             .ok => {},
             .protocol_failed => return 255,
             .failed => {
-                switch (try sync.recreateFreshBox(alloc, arena, session, fx_home, own_prefix, &state_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+                switch (try sync.recreateFreshBox(alloc, arena, session, fx_home, own_prefix, &state_dir, box_name, owner, real_root, base_snapshot_id, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
                     .ok => {},
                     .failed => return 125,
                     .protocol_failed => return 255,
@@ -1153,7 +1201,7 @@ pub fn executeShell(
                 }
                 if (!needs_copy and !box_verified_live) {
                     if (sync.extendSandboxStatus(arena, session, box_name) == .not_found_or_stopped) {
-                        switch (try sync.recreateFreshBox(alloc, arena, session, fx_home, own_prefix, &state_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+                        switch (try sync.recreateFreshBox(alloc, arena, session, fx_home, own_prefix, &state_dir, box_name, owner, real_root, base_snapshot_id, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
                             .ok => {},
                             .failed => return 125,
                             .protocol_failed => return 255,
@@ -1171,7 +1219,7 @@ pub fn executeShell(
                             sync.writeErr(cb, "fx: sandbox copy has unpulled changes; opening shell without copying over them.\n");
                         },
                         .not_found_or_stopped => {
-                            switch (try sync.recreateFreshBox(alloc, arena, session, fx_home, own_prefix, &state_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+                            switch (try sync.recreateFreshBox(alloc, arena, session, fx_home, own_prefix, &state_dir, box_name, owner, real_root, base_snapshot_id, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
                                 .ok => {},
                                 .failed => return 125,
                                 .protocol_failed => return 255,
@@ -1230,7 +1278,7 @@ pub fn executeShell(
                 }
                 if (!needs_copy and !box_verified_live) {
                     if (sync.extendSandboxStatus(arena, session, box_name) == .not_found_or_stopped) {
-                        switch (try sync.recreateFreshBox(alloc, arena, session, fx_home, own_prefix, &state_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+                        switch (try sync.recreateFreshBox(alloc, arena, session, fx_home, own_prefix, &state_dir, box_name, owner, real_root, base_snapshot_id, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
                             .ok => {},
                             .failed => return 125,
                             .protocol_failed => return 255,
@@ -1248,7 +1296,7 @@ pub fn executeShell(
                             sync.writeErr(cb, "fx: sandbox copy has unpulled changes; opening shell without copying over them.\n");
                         },
                         .not_found_or_stopped => {
-                            switch (try sync.recreateFreshBox(alloc, arena, session, fx_home, own_prefix, &state_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+                            switch (try sync.recreateFreshBox(alloc, arena, session, fx_home, own_prefix, &state_dir, box_name, owner, real_root, base_snapshot_id, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
                                 .ok => {},
                                 .failed => return 125,
                                 .protocol_failed => return 255,

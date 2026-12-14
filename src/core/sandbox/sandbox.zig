@@ -7,7 +7,7 @@
 //!   shell tool runs through `fx sandbox run` (single code path, R1.4)
 //! - Process owner identity (`processOwnerId`) for `FX_SANDBOX_OWNER`
 const std = @import("std");
-const self_exe = @import("../shared/self_exe.zig");
+const io_mod = @import("../shared/io.zig");
 const archive_mod = @import("archive.zig");
 const git_ops_mod = @import("git_ops.zig");
 const list_parse_mod = @import("list_parse.zig");
@@ -17,10 +17,12 @@ const plain_mod = @import("plain.zig");
 const protocol_wire_mod = @import("protocol_wire.zig");
 const provider_client_mod = @import("provider_client.zig");
 const provider_mod = @import("provider.zig");
+const provider_new_mod = @import("provider_new.zig");
 const provider_resolve_mod = @import("provider_resolve.zig");
 const provider_serve_mod = @import("provider_serve.zig");
 const provider_test_mod = @import("provider_test.zig");
 const run_mod = @import("run.zig");
+const snapshot_mod = @import("snapshot.zig");
 const state_mod = @import("state.zig");
 const sweep_mod = @import("sweep.zig");
 const sync_mod = @import("sync.zig");
@@ -42,11 +44,24 @@ pub const RemoteLaunchOptions = struct {
     expected_destination: ?[]const u8 = null,
 };
 
+pub const RemoteLaunchError = error{
+    FxNotFound,
+    OutOfMemory,
+};
+
 /// Builds the `/bin/sh -c` launch string that runs `command` through
-/// `fx sandbox run`. Uses `self_exe.programPath()` when available, falling back
-/// to `fx` on `PATH` (for libfx Node addon hosts).
-pub fn buildRemoteLaunch(arena: Allocator, opts: RemoteLaunchOptions) Allocator.Error![]u8 {
-    const exe_path = resolveFxExecutable();
+/// `fx sandbox run`. Resolves `fx` to a verified absolute executable outside
+/// `opts.workspace_root` and fails closed with `error.FxNotFound` rather than
+/// falling back to a bare `"fx"` on host `PATH` (`vercel-labs/fx/191`, R4.4).
+pub fn buildRemoteLaunch(arena: Allocator, opts: RemoteLaunchOptions) RemoteLaunchError![]u8 {
+    const forbidden = try provider_resolve_mod.workspaceForbiddenRoots(arena, opts.workspace_root);
+    const exe_path = try provider_resolve_mod.resolveTrustedFxExecutable(
+        arena,
+        null,
+        io_mod.getenv("FX_BIN"),
+        io_mod.getenv("PATH"),
+        forbidden,
+    );
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
     if (opts.expected_destination) |dest| {
@@ -71,26 +86,18 @@ pub fn buildRemoteLaunch(arena: Allocator, opts: RemoteLaunchOptions) Allocator.
     return out.toOwnedSlice();
 }
 
-fn resolveFxExecutable() []const u8 {
-    if (self_exe.programPath()) |path| {
-        // Under libfx Node addon, executablePath resolves to `node`; fall back to `fx` on PATH.
-        const base = std.Io.Dir.path.basename(path);
-        if (!std.mem.eql(u8, base, "node") and !std.mem.eql(u8, base, "bun")) {
-            return path;
-        }
-    }
-    return "fx";
-}
-
 const usage_text =
     "usage: fx sandbox [list|ls] [--all] [--json]\n" ++
     "       fx sandbox status [--json]\n" ++
-    "       fx sandbox run [--force] [--no-copy] -- <command>\n" ++
+    "       fx sandbox run [--force] [--no-copy] [--no-snapshot] -- <command>\n" ++
     "       fx sandbox push [--force]\n" ++
     "       fx sandbox diff\n" ++
     "       fx sandbox pull [--force] [--to <dir>] [<path>...]\n" ++
     "       fx sandbox shell\n" ++
     "       fx sandbox remove|rm [<name>...] [--gone] [--all]\n" ++
+    "       fx sandbox snapshot save [--root <dir>]\n" ++
+    "       fx sandbox snapshot remove|rm\n" ++
+    "       fx sandbox provider new <name> [--force]\n" ++
     "       fx sandbox provider test <program> [--json]\n" ++
     "       fx sandbox provider serve <name>\n";
 
@@ -136,16 +143,53 @@ pub fn runCli(
     if (std.mem.eql(u8, sub, "pull")) {
         return sync_mod.executePull(alloc, fx_home, home, sandbox_execution_enabled, rest[1..], cb);
     }
+    if (std.mem.eql(u8, sub, "snapshot")) {
+        return dispatchSnapshot(alloc, fx_home, home, sandbox_execution_enabled, rest[1..], cb);
+    }
     if (std.mem.eql(u8, sub, "provider")) {
         return dispatchProvider(alloc, fx_home, home, sandbox_execution_enabled, rest[1..], cb);
     }
 
-    var buf: [768]u8 = undefined;
+    var buf: [1024]u8 = undefined;
     const msg = std.mem.print(
         &buf,
-        "fx sandbox: unknown subcommand '{s}' (available: list, status, setup, run, push, diff, pull, shell, remove, provider)\n" ++ usage_text,
+        "fx sandbox: unknown subcommand '{s}' (available: list, status, setup, run, push, diff, pull, shell, remove, snapshot, provider)\n" ++ usage_text,
         .{sub},
     ) catch "fx sandbox: unknown subcommand\n";
+    // Usage text on stderr is best-effort; exit code 2 still reports usage failure.
+    cb.write_stderr(cb.ctx, msg) catch {};
+    return 2;
+}
+
+fn dispatchSnapshot(
+    alloc: Allocator,
+    fx_home: []const u8,
+    home: []const u8,
+    sandbox_execution_enabled: bool,
+    rest: []const [:0]const u8,
+    cb: IoCallbacks,
+) !u8 {
+    if (rest.len == 0) {
+        // Usage text on stderr is best-effort; exit code 2 still reports usage failure.
+        cb.write_stderr(
+            cb.ctx,
+            "usage: fx sandbox snapshot save [--root <dir>]\n       fx sandbox snapshot remove|rm\n",
+        ) catch {};
+        return 2;
+    }
+    const verb: []const u8 = rest[0];
+    if (std.mem.eql(u8, verb, "save")) {
+        return snapshot_mod.executeSave(alloc, fx_home, home, sandbox_execution_enabled, rest[1..], cb);
+    }
+    if (std.mem.eql(u8, verb, "remove") or std.mem.eql(u8, verb, "rm")) {
+        return snapshot_mod.executeRemove(alloc, fx_home, home, sandbox_execution_enabled, rest[1..], cb);
+    }
+    var buf: [256]u8 = undefined;
+    const msg = std.mem.print(
+        &buf,
+        "fx sandbox snapshot: unknown subcommand '{s}' (available: save, remove)\nusage: fx sandbox snapshot save [--root <dir>]\n       fx sandbox snapshot remove|rm\n",
+        .{verb},
+    ) catch "fx sandbox snapshot: unknown subcommand\n";
     // Usage text on stderr is best-effort; exit code 2 still reports usage failure.
     cb.write_stderr(cb.ctx, msg) catch {};
     return 2;
@@ -163,11 +207,14 @@ fn dispatchProvider(
         // Usage text on stderr is best-effort; exit code 2 still reports usage failure.
         cb.write_stderr(
             cb.ctx,
-            "usage: fx sandbox provider test <program> [--json]\n       fx sandbox provider serve <name>\n",
+            "usage: fx sandbox provider new <name> [--force]\n       fx sandbox provider test <program> [--json]\n       fx sandbox provider serve <name>\n",
         ) catch {};
         return 2;
     }
     const verb: []const u8 = rest[0];
+    if (std.mem.eql(u8, verb, "new")) {
+        return provider_new_mod.executeNew(alloc, fx_home, sandbox_execution_enabled, rest[1..], cb);
+    }
     if (std.mem.eql(u8, verb, "test")) {
         return provider_test_mod.executeTest(alloc, fx_home, home, sandbox_execution_enabled, rest[1..], cb);
     }
@@ -190,10 +237,10 @@ fn dispatchProvider(
             .write_stderr = cb.write_stderr,
         });
     }
-    var buf: [256]u8 = undefined;
+    var buf: [320]u8 = undefined;
     const msg = std.mem.print(
         &buf,
-        "fx sandbox provider: unknown subcommand '{s}' (available: test, serve)\nusage: fx sandbox provider test <program> [--json]\n       fx sandbox provider serve <name>\n",
+        "fx sandbox provider: unknown subcommand '{s}' (available: new, test, serve)\nusage: fx sandbox provider new <name> [--force]\n       fx sandbox provider test <program> [--json]\n       fx sandbox provider serve <name>\n",
         .{verb},
     ) catch "fx sandbox provider: unknown subcommand\n";
     // Usage text on stderr is best-effort; exit code 2 still reports usage failure.
@@ -227,10 +274,12 @@ test {
     _ = protocol_wire_mod;
     _ = provider_client_mod;
     _ = provider_mod;
+    _ = provider_new_mod;
     _ = provider_resolve_mod;
     _ = provider_serve_mod;
     _ = provider_test_mod;
     _ = run_mod;
+    _ = snapshot_mod;
     _ = state_mod;
     _ = sweep_mod;
     _ = sync_mod;

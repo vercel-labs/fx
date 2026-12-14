@@ -970,13 +970,20 @@ fn callRun(
     const remote_run_command: ?[]const u8 = if (comptime !host_target.is_wasm) blk: {
         if (placed_ctx.placement != .remote) break :blk null;
         const policy = ctx.sandbox_policy orelse break :blk null;
-        break :blk try sandbox_mod.buildRemoteLaunch(request_arena, .{
+        break :blk sandbox_mod.buildRemoteLaunch(request_arena, .{
             .workspace_root = ctx.workspace_root,
             .cwd = cwd,
             .command = command,
             .env_names = policy.envNames(),
             .expected_destination = if (placed_ctx.placement_destination.len > 0) placed_ctx.placement_destination else null,
-        });
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.FxNotFound => {
+                const msg = "fx: could not locate a trusted fx executable outside the workspace to launch the sandbox command.";
+                tool_admission.traceRefusal("sandbox_fx_not_found", msg);
+                return .{ .failure = try ctx.allocator.dupe(u8, msg) };
+            },
+        };
     } else null;
     const remote_grace_ms: ?i64 = if (comptime !host_target.is_wasm) blk: {
         if (placed_ctx.placement != .remote) break :blk null;

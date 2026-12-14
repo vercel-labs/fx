@@ -268,7 +268,7 @@ if (sub === "create") {
   if (snapshot) {
     const snapFs = join(stateRoot!, "snapshots", snapshot, "fs");
     if (!existsSync(snapFs)) {
-      fail("Error: Snapshot not found.\nstatus code: 404 Not Found");
+      fail(`Error: Snapshot '${snapshot}' not found.\nstatus code: 404 Not Found`);
     }
   }
   const dir = boxDir(name);
@@ -463,6 +463,23 @@ if (sub === "remove" || sub === "rm") {
       join(stateRoot, "removed.jsonl"),
       `${JSON.stringify({ name: n, deleteOrphanSnapshots, hadSnapshot, orphanSnapshotLeft: hadSnapshot && !deleteOrphanSnapshots })}\n`,
     );
+    if (deleteOrphanSnapshots) {
+      const snapsRoot = join(stateRoot!, "snapshots");
+      if (existsSync(snapsRoot)) {
+        for (const sid of readdirSync(snapsRoot)) {
+          const sMetaPath = join(snapsRoot, sid, "meta.json");
+          if (!existsSync(sMetaPath)) continue;
+          try {
+            const sm = JSON.parse(readFileSync(sMetaPath, "utf8")) as Record<string, unknown>;
+            if (sm.sourceBox === n) {
+              rmSync(join(snapsRoot, sid), { recursive: true, force: true });
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
     rmSync(dir, { recursive: true, force: true });
   }
   if (missing.length > 0) {
@@ -671,6 +688,7 @@ if (sub === "snapshot") {
   const snapFs = join(stateRoot!, "snapshots", snapId, "fs");
   mkdirSync(snapFs, { recursive: true });
   cpSync(join(boxDir(boxName), "fs"), snapFs, { recursive: true });
+  writeFileSync(join(stateRoot!, "snapshots", snapId, "meta.json"), JSON.stringify({ id: snapId, sourceBox: boxName }));
   if (stopBox) {
     const metaPath = join(boxDir(boxName), "meta.json");
     if (existsSync(metaPath)) {
@@ -686,13 +704,21 @@ if (sub === "snapshot") {
 if (sub === "snapshots") {
   const snapSub = subArgs[0] ?? "";
   if (snapSub === "delete" || snapSub === "rm" || snapSub === "remove") {
+    let anyDeletedErr = false;
     for (const id of subArgs.slice(1)) {
       if (id.startsWith("-")) continue;
       const d = join(stateRoot!, "snapshots", id);
-      if (existsSync(d)) rmSync(d, { recursive: true, force: true });
-      process.stderr.write(`✔ Deleting snapshot ${id}\n`);
+      if (existsSync(d)) {
+        rmSync(d, { recursive: true, force: true });
+        process.stderr.write(`✔ Deleting snapshot ${id}\n`);
+      } else {
+        process.stderr.write(
+          `✖ Deleting snapshot ${id} [FAILED: Snapshot ${id} is in status "deleted" and cannot be deleted.]\n`,
+        );
+        anyDeletedErr = true;
+      }
     }
-    process.exit(0);
+    process.exit(anyDeletedErr ? 1 : 0);
   }
   fail(`Error: unsupported snapshots subcommand ${snapSub}`);
 }

@@ -27,7 +27,7 @@ pub const IoCallbacks = struct {
     write_stderr: *const fn (?*anyopaque, []const u8) anyerror!void,
 };
 
-pub const SandboxFlag = enum { force, no_copy, root, cwd, env, to, all, gone, json, step, choice };
+pub const SandboxFlag = enum { force, no_copy, no_snapshot, root, cwd, env, to, all, gone, json, step, choice };
 pub const sandbox_flag_ids = cli_flags.idTable(SandboxFlag, builtin_commands.sandbox_options);
 
 pub fn writeErr(cb: IoCallbacks, text: []const u8) void {
@@ -305,16 +305,22 @@ pub fn openProviderOrReport(
     };
 }
 
+pub const ReadyOutcome = union(enum) {
+    ok: wire.AuthStatusResult,
+    exit: u8,
+};
+
 /// Checks `auth/status` on `session` before any copy or sandbox call.
-/// Returns `null` when ready, or the exit code (125 unready, 255 protocol/crash).
+/// Returns `.ok` with the provider's auth status when ready, or `.exit`
+/// (`125` unready, `255` protocol/crash).
 pub fn ensureProviderReady(
     arena: Allocator,
     session: *provider.Session,
     cb: IoCallbacks,
-) Allocator.Error!?u8 {
+) Allocator.Error!ReadyOutcome {
     switch (try session.authStatus(arena, false)) {
         .ok => |st| {
-            if (st.ready) return null;
+            if (st.ready) return .{ .ok = st };
             const msg = if (!st.signed_in)
                 (st.login_hint orelse try arena.print("fx: sign in to sandbox provider '{s}' first.", .{session.name()}))
             else if (session.hasFeature(.setup))
@@ -329,14 +335,40 @@ pub fn ensureProviderReady(
                 ));
             writeErr(cb, msg);
             if (msg.len == 0 or msg[msg.len - 1] != '\n') writeErr(cb, "\n");
-            return 125;
+            return .{ .exit = 125 };
         },
         .err => |ce| {
             const msg = try ce.formatForUser(arena, session.name());
             writeErrFmt(arena, cb, "fx: {f}\n", .{text_utils.terminalSafe(msg)});
-            return if (ce.isProtocolOrCrash()) 255 else 125;
+            return .{ .exit = if (ce.isProtocolOrCrash()) 255 else 125 };
         },
     }
+}
+
+/// Resolves the saved base snapshot ID to pass to `sandbox/create`, enforcing
+/// host, provider, and destination/org/project ownership (`tests/tla/sandbox/SandboxBase.tla`
+/// NoForeignSnapshotCreate). Emits a diagnostic notice if a saved snapshot
+/// belongs to another host, provider, or project.
+pub fn resolveOwnedCreateSnapshot(
+    arena: Allocator,
+    policy: *const sandbox_policy.Policy,
+    no_snapshot: bool,
+    host_id: []const u8,
+    auth: wire.AuthStatusResult,
+    cb: IoCallbacks,
+) ?[]const u8 {
+    if (no_snapshot) return null;
+    const snap = policy.snapshot() orelse return null;
+    if (snap.belongsTo(host_id, policy.provider(), auth.destination, auth.org_id, auth.project_id)) {
+        return snap.id;
+    }
+    writeErrFmt(
+        arena,
+        cb,
+        "fx: saved base snapshot {f} belongs to another host, provider, or project; starting from default image.\n",
+        .{text_utils.terminalSafe(snap.id)},
+    );
+    return null;
 }
 
 pub const PrepareOutcome = enum {
@@ -355,6 +387,7 @@ pub fn prepareFreshBox(
     box_name: []const u8,
     owner: []const u8,
     real_root: []const u8,
+    snapshot_id: ?[]const u8,
     vcpus: ?u8,
     helper_script: []const u8,
     helper_sha: []const u8,
@@ -364,7 +397,7 @@ pub fn prepareFreshBox(
     // Run throttled pre-create cleanup sweep (at most every 10 minutes; never blocks create).
     sweep.maybeSweepBeforeCreate(alloc, arena, session, fx_home, own_prefix, box_name);
 
-    const create_res = try session.create(arena, box_name, null, 30, vcpus);
+    const create_res = try session.create(arena, box_name, snapshot_id, 30, vcpus);
     switch (create_res) {
         .ok => {},
         .err => |ce| {
@@ -376,11 +409,13 @@ pub fn prepareFreshBox(
             if (ce == .rpc and ce.rpc.code == wire.ErrorCode.already_exists) {
                 // Sandbox already exists on the provider; proceed to upload helper & record state.
             } else if (ce == .rpc and ce.rpc.code == wire.ErrorCode.snapshot_not_found) {
+                // Stop before any file copy (`tests/tla/sandbox/SandboxBase.tla` GoneBaseStopsBeforeCopy).
+                const missing_id = snapshot_id orelse ce.rpc.message;
                 writeErrFmt(
                     arena,
                     cb,
-                    "fx: your base snapshot is gone ({f}). Ask the agent to make a new one.\n",
-                    .{text_utils.terminalSafe(ce.rpc.message)},
+                    "fx: your base {f} is gone. Ask the agent to make a new one.\n",
+                    .{text_utils.terminalSafe(missing_id)},
                 );
                 return .failed;
             } else {
@@ -436,6 +471,7 @@ pub fn recreateFreshBox(
     box_name: []const u8,
     owner: []const u8,
     real_root: []const u8,
+    snapshot_id: ?[]const u8,
     vcpus: ?u8,
     helper_script: []const u8,
     helper_sha: []const u8,
@@ -443,7 +479,7 @@ pub fn recreateFreshBox(
     cb: IoCallbacks,
 ) !PrepareOutcome {
     removeSandboxBestEffort(arena, session, box_name);
-    return prepareFreshBox(alloc, arena, session, fx_home, own_prefix, state_dir, box_name, owner, real_root, vcpus, helper_script, helper_sha, remote_helper_path, cb);
+    return prepareFreshBox(alloc, arena, session, fx_home, own_prefix, state_dir, box_name, owner, real_root, snapshot_id, vcpus, helper_script, helper_sha, remote_helper_path, cb);
 }
 
 pub fn uploadHelper(
@@ -859,6 +895,7 @@ const CommandContext = struct {
     helper_script: []const u8,
     helper_sha: [12]u8,
     remote_helper_path: []const u8,
+    base_snapshot_id: ?[]const u8,
 
     fn deinit(self: CommandContext) void {
         self.session.close();
@@ -932,11 +969,14 @@ fn initCommandContext(
     };
     errdefer session.close();
 
-    if (try ensureProviderReady(arena, session, cb)) |code| {
-        session.close();
-        policy.destroy();
-        return .{ .exit = code };
-    }
+    const auth = switch (try ensureProviderReady(arena, session, cb)) {
+        .ok => |a| a,
+        .exit => |code| {
+            session.close();
+            policy.destroy();
+            return .{ .exit = code };
+        },
+    };
 
     // Refuse system / home / /tmp roots outside git before asking for copy consent (M12).
     if (require_copy_consent and git_top == null and !state.isGitWorktree(real_root)) {
@@ -991,6 +1031,7 @@ fn initCommandContext(
     const helper_script = cold_blob.sandbox_helper.slice(0);
     const helper_sha = state.helperSha12(helper_script);
     const remote_helper_path = try arena.print("/tmp/fx-sandbox/helper-{s}.sh", .{&helper_sha});
+    const base_snapshot_id = resolveOwnedCreateSnapshot(arena, policy, false, &host_id, auth, cb);
 
     return .{ .ok = .{
         .owner = owner,
@@ -1005,6 +1046,7 @@ fn initCommandContext(
         .helper_script = helper_script,
         .helper_sha = helper_sha,
         .remote_helper_path = remote_helper_path,
+        .base_snapshot_id = base_snapshot_id,
     } };
 }
 
@@ -1117,7 +1159,7 @@ pub fn executePush(
     const helper_sha: []const u8 = &ctx.helper_sha;
     var existing_box = try state.readBoxRecord(arena, &state_dir);
     if (existing_box == null) {
-        switch (try prepareFreshBox(alloc, arena, ctx.session, fx_home, own_prefix, &state_dir, box_name, ctx.owner, ctx.real_root, ctx.policy.vcpus(), ctx.helper_script, helper_sha, ctx.remote_helper_path, cb)) {
+        switch (try prepareFreshBox(alloc, arena, ctx.session, fx_home, own_prefix, &state_dir, box_name, ctx.owner, ctx.real_root, ctx.base_snapshot_id, ctx.policy.vcpus(), ctx.helper_script, helper_sha, ctx.remote_helper_path, cb)) {
             .ok => {},
             .failed => return 125,
             .protocol_failed => return 255,
@@ -1160,7 +1202,7 @@ pub fn executePush(
                 }
                 retried = true;
                 removeSandboxBestEffort(arena, ctx.session, box_name);
-                switch (try prepareFreshBox(alloc, arena, ctx.session, fx_home, own_prefix, &state_dir, box_name, ctx.owner, ctx.real_root, ctx.policy.vcpus(), ctx.helper_script, helper_sha, ctx.remote_helper_path, cb)) {
+                switch (try prepareFreshBox(alloc, arena, ctx.session, fx_home, own_prefix, &state_dir, box_name, ctx.owner, ctx.real_root, ctx.base_snapshot_id, ctx.policy.vcpus(), ctx.helper_script, helper_sha, ctx.remote_helper_path, cb)) {
                     .ok => {},
                     .failed => return 125,
                     .protocol_failed => return 255,

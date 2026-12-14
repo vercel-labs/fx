@@ -325,7 +325,9 @@ noinline fn handleAuthStatus(arena: Allocator, state: *ServerState, req: wire.In
 noinline fn handleCreate(arena: Allocator, state: *ServerState, req: wire.IncomingRequest, w: *std.Io.Writer) WriteErr!void {
     const name = getReqString(req.params, "name") orelse return wire.writeErrorFrame(w, req.id, wire.ErrorCode.invalid_params, "missing name");
     const vcpus: ?u8 = if (getOptU32(req.params, "vcpus")) |v| @intCast(@min(v, 255)) else null;
-    const argv = try vercel.createArgv(arena, state.vercel_dir, name, getOptString(req.params, "snapshot"), getOptU32(req.params, "timeoutMinutes") orelse 30, vcpus);
+    const snap_arg = getOptString(req.params, "snapshot");
+    const has_snapshot = snap_arg != null and snap_arg.?.len > 0;
+    const argv = try vercel.createArgv(arena, state.vercel_dir, name, snap_arg, getOptU32(req.params, "timeoutMinutes") orelse 30, vcpus);
     const res = (try runCliOrWriteSpawnErr(state, w, req.id, argv, vercel.create_timeout_ms, 256 * 1024, 256 * 1024)) orelse return;
     defer state.gpa.free(res.stdout);
     defer state.gpa.free(res.stderr);
@@ -336,7 +338,7 @@ noinline fn handleCreate(arena: Allocator, state: *ServerState, req: wire.Incomi
         return w.writeAll("}}\n");
     }
     if (isAlreadyExistsStderr(res.stderr)) return wire.writeErrorFrame(w, req.id, wire.ErrorCode.already_exists, firstNonEmptyLine(res.stderr) orelse "sandbox already exists");
-    if (isSnapshotNotFoundStderr(res.stderr)) return wire.writeErrorFrame(w, req.id, wire.ErrorCode.snapshot_not_found, firstNonEmptyLine(res.stderr) orelse "snapshot not found");
+    if (isSnapshotNotFoundStderr(res.stderr, has_snapshot)) return wire.writeErrorFrame(w, req.id, wire.ErrorCode.snapshot_not_found, firstNonEmptyLine(res.stderr) orelse "snapshot not found");
     return writeClassifiedCliErr(w, req.id, res.stderr, "sandbox create failed");
 }
 
@@ -486,7 +488,7 @@ noinline fn handleSnapshotRemove(arena: Allocator, state: *ServerState, req: wir
     const res = (try runCliOrWriteSpawnErr(state, w, req.id, argv, vercel.remove_timeout_ms, 64 * 1024, 64 * 1024)) orelse return;
     defer state.gpa.free(res.stdout);
     defer state.gpa.free(res.stderr);
-    if ((res.term == .exited and res.term.exited == 0) or isRemoveNotFound(res.stderr)) {
+    if ((res.term == .exited and res.term.exited == 0) or isSnapshotRemoveAlreadyGone(res.stderr)) {
         try wire.writeResultPrefix(w, req.id);
         return w.writeAll("{\"removed\":true}}\n");
     }
@@ -1104,13 +1106,53 @@ fn isAlreadyExistsStderr(s: []const u8) bool {
     return std.mem.find(u8, s, "already exists") != null or std.mem.find(u8, s, "Already exists") != null or std.mem.find(u8, s, "409") != null;
 }
 
-fn isSnapshotNotFoundStderr(s: []const u8) bool {
-    return std.mem.find(u8, s, "Snapshot not found") != null or std.mem.find(u8, s, "snapshot not found") != null;
+fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (haystack.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        var matched = true;
+        for (needle, 0..) |nc, j| {
+            if (std.ascii.toLower(haystack[i + j]) != std.ascii.toLower(nc)) {
+                matched = false;
+                break;
+            }
+        }
+        if (matched) return true;
+    }
+    return false;
+}
+
+/// Matches Vercel CLI snapshot-not-found stderr before generic 404 classification
+/// (e.g. `Error: Snapshot 'snap_...' not found.\nstatus code: 404 Not Found`).
+pub fn isSnapshotNotFoundStderr(s: []const u8, has_snapshot: bool) bool {
+    const mentions_snapshot = containsAsciiIgnoreCase(s, "snapshot");
+    if (mentions_snapshot and (containsAsciiIgnoreCase(s, "not found") or
+        containsAsciiIgnoreCase(s, "404") or
+        containsAsciiIgnoreCase(s, "does not exist") or
+        containsAsciiIgnoreCase(s, "deleted") or
+        containsAsciiIgnoreCase(s, "expired")))
+    {
+        return true;
+    }
+    if (has_snapshot and containsAsciiIgnoreCase(s, "404 Not Found") and !containsAsciiIgnoreCase(s, "named sandbox")) {
+        return true;
+    }
+    return false;
 }
 
 fn isRemoveNotFound(s: []const u8) bool {
     return std.mem.find(u8, s, "404") != null or std.mem.find(u8, s, "not found") != null or
         std.mem.find(u8, s, "Not Found") != null or std.mem.find(u8, s, "No sandbox") != null;
+}
+
+/// Matches Vercel CLI stderr when deleting a snapshot that is already deleted,
+/// expired, or missing (`status "deleted" and cannot be deleted`, `already deleted`, 404).
+pub fn isSnapshotRemoveAlreadyGone(s: []const u8) bool {
+    return isRemoveNotFound(s) or
+        containsAsciiIgnoreCase(s, "status \"deleted\"") or
+        containsAsciiIgnoreCase(s, "already deleted") or
+        containsAsciiIgnoreCase(s, "has expired");
 }
 
 noinline fn writeOptJsonField(w: *std.Io.Writer, key: []const u8, val: ?[]const u8) WriteErr!void {
@@ -1265,6 +1307,22 @@ test "provider serve initialize + auth/status reads linked project.json over JSO
     try std.testing.expectEqualStrings("team_test", auth.org_id.?);
     try std.testing.expectEqualStrings("prj_test", auth.project_id.?);
     try std.testing.expectEqualStrings("fx-sandbox", auth.project.?);
+}
+
+test "isSnapshotNotFoundStderr matches quoted and unquoted snapshot 404 before generic 404" {
+    try std.testing.expect(isSnapshotNotFoundStderr("Error: Snapshot 'snap_abc123' not found.\nstatus code: 404 Not Found", true));
+    try std.testing.expect(isSnapshotNotFoundStderr("Error: Snapshot not found.\nstatus code: 404 Not Found", true));
+    try std.testing.expect(isSnapshotNotFoundStderr("Error: snapshot snap_xyz has expired", true));
+    try std.testing.expect(isSnapshotNotFoundStderr("Error: 404 Not Found", true));
+    try std.testing.expect(!isSnapshotNotFoundStderr("Error: Named sandbox 'fxs-123' not found for this project.\nstatus code: 404 Not Found", true));
+    try std.testing.expect(!isSnapshotNotFoundStderr("Error: 404 Not Found", false));
+}
+
+test "isSnapshotRemoveAlreadyGone treats Vercel status deleted and 404 as already removed" {
+    try std.testing.expect(isSnapshotRemoveAlreadyGone("✖ Deleting snapshot snap_abc [FAILED: Snapshot snap_abc is in status \"deleted\" and cannot be deleted.]\n"));
+    try std.testing.expect(isSnapshotRemoveAlreadyGone("Error: Snapshot snap_abc is already deleted"));
+    try std.testing.expect(isSnapshotRemoveAlreadyGone("Error: Snapshot not found\nstatus code: 404 Not Found"));
+    try std.testing.expect(!isSnapshotRemoveAlreadyGone("Error: Not authorized\nstatus code: 403 Forbidden"));
 }
 
 test "applyForwardedEnvToHostChild preserves sanitized host PATH and blocks loader overrides (fx/203)" {

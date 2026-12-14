@@ -287,6 +287,44 @@ pub fn resolveTrustedExecutable(
     return error.FileNotFound;
 }
 
+/// Resolves a verified absolute `fx` executable outside `forbidden_roots`
+/// (`vercel-labs/fx/191`, R4.4). Under libfx Node/Bun hosts (`self_exe` is
+/// `node`/`bun`), looks up `FX_BIN` then `fx` on sanitized `PATH` and fails
+/// closed with `error.FxNotFound` instead of falling back to a bare `"fx"`.
+pub fn resolveTrustedFxExecutable(
+    arena: Allocator,
+    self_path_override: ?[]const u8,
+    fx_bin_env: ?[]const u8,
+    path_env: ?[]const u8,
+    forbidden_roots: []const []const u8,
+) error{ FxNotFound, OutOfMemory }![]const u8 {
+    // When already running inside the native `fx` binary (not Node/Bun),
+    // re-execing our own absolute executable path does not consult `PATH`.
+    const exe_candidate: ?[]const u8 = self_path_override orelse self_exe.programPath();
+    if (exe_candidate) |p| {
+        const base = std.Io.Dir.path.basename(p);
+        if (!std.mem.eql(u8, base, "node") and !std.mem.eql(u8, base, "bun") and p.len > 0 and p[0] == '/') {
+            return try arena.dupe(u8, p);
+        }
+    }
+    if (fx_bin_env) |env_bin| {
+        if (env_bin.len > 0) {
+            if (resolveTrustedExecutable(arena, env_bin, path_env, forbidden_roots)) |trusted| {
+                return trusted;
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {},
+            }
+        }
+    }
+    if (resolveTrustedExecutable(arena, "fx", path_env, forbidden_roots)) |trusted| {
+        return trusted;
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.FxNotFound,
+    }
+}
+
 /// Resolves the `fx` binary for Option A (`fx sandbox provider serve <name>`).
 /// Under libfx Node (`self_exe` is `node`/`bun`), looks up `FX_BIN` then `fx` on
 /// sanitized `PATH`. Returns `error.FxNotFound` instead of falling back silently.
@@ -298,36 +336,17 @@ pub fn resolveBuiltInServeArgv(
     path_env: ?[]const u8,
     forbidden_roots: []const []const u8,
 ) error{ FxNotFound, OutOfMemory }![]const []const u8 {
-    const exe_candidate: ?[]const u8 = self_path_override orelse self_exe.programPath();
-    if (exe_candidate) |p| {
-        const base = std.Io.Dir.path.basename(p);
-        if (!std.mem.eql(u8, base, "node") and !std.mem.eql(u8, base, "bun") and p.len > 0 and p[0] == '/') {
-            return try arena.dupe([]const u8, &.{ p, "sandbox", "provider", "serve", provider_name });
-        }
-    }
-    if (fx_bin_env) |env_bin| {
-        if (env_bin.len > 0) {
-            if (resolveTrustedExecutable(arena, env_bin, path_env, forbidden_roots)) |trusted| {
-                return try arena.dupe([]const u8, &.{ trusted, "sandbox", "provider", "serve", provider_name });
-            } else |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {},
-            }
-        }
-    }
-    if (resolveTrustedExecutable(arena, "fx", path_env, forbidden_roots)) |trusted| {
-        return try arena.dupe([]const u8, &.{ trusted, "sandbox", "provider", "serve", provider_name });
-    } else |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.FxNotFound,
-    }
+    const trusted = try resolveTrustedFxExecutable(arena, self_path_override, fx_bin_env, path_env, forbidden_roots);
+    return try arena.dupe([]const u8, &.{ trusted, "sandbox", "provider", "serve", provider_name });
 }
 
 /// Resolves a provider specification (`"vercel"`, short name `<name>`, or path)
-/// into a `ResolvedLaunch`.
+/// into a `ResolvedLaunch`. For short names, checks `<fx_home>/sandbox/providers/`
+/// before sanitized `PATH`, always refusing binaries inside `forbidden_roots`.
 pub fn resolveProvider(
     arena: Allocator,
     spec: []const u8,
+    fx_home: []const u8,
     home: []const u8,
     path_env: ?[]const u8,
     forbidden_roots: []const []const u8,
@@ -377,6 +396,23 @@ pub fn resolveProvider(
     }
 
     const bin_name = try arena.print("{s}{s}", .{ env_prefix, spec });
+    if (fx_home.len > 0 and fx_home[0] == '/') {
+        const profile_cand = try std.Io.Dir.path.join(arena, &.{ fx_home, "sandbox", "providers", bin_name });
+        if (resolveTrustedExecutable(arena, profile_cand, null, forbidden_roots)) |resolved| {
+            return .{ .external = .{
+                .display_name = try arena.dupe(u8, spec),
+                .argv = try arena.dupe([]const u8, &.{resolved}),
+            } };
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InWorkspace => return .{ .refused_in_workspace = try arena.print(
+                "refusing to run provider '{s}' from inside the workspace checkout",
+                .{bin_name},
+            ) },
+            error.FileNotFound => {},
+        }
+    }
+
     const resolved = resolveTrustedExecutable(arena, bin_name, path_env, forbidden_roots) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InWorkspace => return .{ .refused_in_workspace = try arena.print(
@@ -547,15 +583,32 @@ test "resolveProvider rejects workspace binaries and resolveBuiltInServeArgv ref
     const trusted_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "trusted");
     const good_path = try io_mod.dirRealpathAlloc(arena, tmp.dir, "trusted/fx-sandbox-good");
 
-    const r1 = try resolveProvider(arena, evil_path, "/Users/example", trusted_dir, &.{repo_dir});
+    const r1 = try resolveProvider(arena, evil_path, "", "/Users/example", trusted_dir, &.{repo_dir});
     try std.testing.expect(r1 == .refused_in_workspace);
 
-    const r2 = try resolveProvider(arena, "good", "/Users/example", try arena.print("{s}:{s}", .{ repo_dir, trusted_dir }), &.{repo_dir});
+    const r2 = try resolveProvider(arena, "good", "", "/Users/example", try arena.print("{s}:{s}", .{ repo_dir, trusted_dir }), &.{repo_dir});
     try std.testing.expect(r2 == .external);
     try std.testing.expectEqualStrings(good_path, r2.external.argv[0]);
 
-    const r3 = try resolveProvider(arena, "vercel", "/Users/example", trusted_dir, &.{repo_dir});
+    const r3 = try resolveProvider(arena, "vercel", "", "/Users/example", trusted_dir, &.{repo_dir});
     try std.testing.expect(r3 == .builtin_vercel);
+
+    // Discovers `<fx_home>/sandbox/providers/fx-sandbox-<name>` before PATH and still refuses workspace symlinks.
+    try tmp.dir.createDirPath(zio, "fxhome/sandbox/providers");
+    {
+        var f = try tmp.dir.createFile(zio, "fxhome/sandbox/providers/fx-sandbox-profile", .{ .permissions = .fromMode(0o700) });
+        f.close(zio);
+    }
+    const fx_home_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "fxhome");
+    const profile_bin = try io_mod.dirRealpathAlloc(arena, tmp.dir, "fxhome/sandbox/providers/fx-sandbox-profile");
+    const r4 = try resolveProvider(arena, "profile", fx_home_dir, "/Users/example", "", &.{repo_dir});
+    try std.testing.expect(r4 == .external);
+    try std.testing.expectEqualStrings(profile_bin, r4.external.argv[0]);
+
+    const sym_in_profile = try std.Io.Dir.path.join(arena, &.{ fx_home_dir, "sandbox", "providers", "fx-sandbox-sneaky" });
+    try std.Io.Dir.cwd().symLink(zio, evil_path, sym_in_profile, .{});
+    const r5 = try resolveProvider(arena, "sneaky", fx_home_dir, "/Users/example", trusted_dir, &.{repo_dir});
+    try std.testing.expect(r5 == .refused_in_workspace);
 
     // Under libfx Node with no FX_BIN and no `fx` on PATH -> refuses with error.FxNotFound (never falls back!).
     try std.testing.expectError(
@@ -568,4 +621,27 @@ test "resolveProvider rejects workspace binaries and resolveBuiltInServeArgv ref
     try std.testing.expectEqual(@as(usize, 5), serve_argv.len);
     try std.testing.expectEqualStrings("serve", serve_argv[3]);
     try std.testing.expectEqualStrings("vercel", serve_argv[4]);
+
+    // Regression (`vercel-labs/fx/191`): under Node/Bun, a checkout-local `fx` on PATH is rejected.
+    {
+        var ef = try tmp.dir.createFile(zio, "repo/fx", .{ .permissions = .fromMode(0o755) });
+        ef.close(zio);
+    }
+    try std.testing.expectError(
+        error.FxNotFound,
+        resolveTrustedFxExecutable(arena, "/usr/local/bin/node", null, repo_dir, &.{repo_dir}),
+    );
+    {
+        var tf = try tmp.dir.createFile(zio, "trusted/fx", .{ .permissions = .fromMode(0o755) });
+        tf.close(zio);
+    }
+    const trusted_fx = try io_mod.dirRealpathAlloc(arena, tmp.dir, "trusted/fx");
+    const resolved_fx = try resolveTrustedFxExecutable(
+        arena,
+        "/usr/local/bin/node",
+        null,
+        try arena.print("{s}:{s}", .{ repo_dir, trusted_dir }),
+        &.{repo_dir},
+    );
+    try std.testing.expectEqualStrings(trusted_fx, resolved_fx);
 }

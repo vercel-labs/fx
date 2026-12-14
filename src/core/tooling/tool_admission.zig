@@ -3784,7 +3784,7 @@ fn commandStateIdentity(
 }
 
 /// The team and project (`<orgId>/<projectId>`) a placed command's grant names,
-/// read from `~/.fx/sandbox/vercel/.vercel/project.json`. Changing the linked
+/// read from the active provider's `auth/status`. Changing the linked
 /// team or project changes this destination and resets remote "always" grants.
 fn placementDestination(
     arena: Allocator,

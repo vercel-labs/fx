@@ -47,7 +47,7 @@ pub const Session = struct {
     ) Allocator.Error!OpenResult {
         const forbidden = try resolve_mod.workspaceForbiddenRoots(arena, extra_forbidden_root);
         const path_env = io_mod.getenv("PATH");
-        const resolved = try resolve_mod.resolveProvider(arena, configured_name, home, path_env, forbidden);
+        const resolved = try resolve_mod.resolveProvider(arena, configured_name, fx_home, home, path_env, forbidden);
 
         const display_name: []const u8 = switch (resolved) {
             .builtin_vercel => "vercel",
@@ -332,6 +332,36 @@ pub const Session = struct {
         return self.client.connect(arena, box_name, workdir);
     }
 
+    pub noinline fn snapshotCreate(
+        self: *Session,
+        arena: Allocator,
+        box_name: []const u8,
+        stop: bool,
+        expiration: []const u8,
+    ) Allocator.Error!CallResult(wire.SnapshotCreateResult) {
+        if (!self.features().snapshot) {
+            return .{ .err = .{ .rpc = .{
+                .code = wire.ErrorCode.unsupported_feature,
+                .message = "provider does not support snapshots (missing 'snapshot' feature)",
+            } } };
+        }
+        return self.client.snapshotCreate(arena, box_name, stop, expiration);
+    }
+
+    pub noinline fn snapshotRemove(
+        self: *Session,
+        arena: Allocator,
+        snap_id: []const u8,
+    ) Allocator.Error!CallResult(bool) {
+        if (!self.features().snapshot) {
+            return .{ .err = .{ .rpc = .{
+                .code = wire.ErrorCode.unsupported_feature,
+                .message = "provider does not support snapshots (missing 'snapshot' feature)",
+            } } };
+        }
+        return self.client.snapshotRemove(arena, snap_id);
+    }
+
     pub noinline fn setupOptions(
         self: *Session,
         arena: Allocator,
@@ -375,6 +405,8 @@ pub const Session = struct {
 };
 
 /// Queries `auth/status` for the configured provider without running CLI version probes.
+/// Passes `workspace_root` as a forbidden root so ACP workspace rebinds cannot
+/// shadow a provider binary inside the bound checkout (`vercel-labs/fx/192`, R4.4).
 /// Under `builtin.is_test`, where `self_exe` is Zig's unit test runner instead of `fx`,
 /// runs the built-in vercel JSON-RPC frames in-process through `provider_serve.zig`.
 fn queryAdmissionAuth(

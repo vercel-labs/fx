@@ -585,13 +585,24 @@ pub noinline fn decodeRemoveResult(arena: Allocator, val: std.json.Value) ParseE
     };
 }
 
+fn isSafeWireSnapshotId(s: []const u8) bool {
+    if (s.len == 0 or s.len > 128) return false;
+    if (!std.ascii.isAlphanumeric(s[0])) return false;
+    if (std.mem.find(u8, s, "..") != null) return false;
+    for (s) |c| {
+        const ok = std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.' or c == ':';
+        if (!ok) return false;
+    }
+    return true;
+}
+
 pub fn decodeSnapshotCreateResult(val: std.json.Value) ParseError!SnapshotCreateResult {
     const obj = switch (val) {
         .object => |m| m,
         else => return error.InvalidProtocol,
     };
     const snap = switch (obj.get("snapshot") orelse return error.InvalidProtocol) {
-        .string => |s| if (s.len > 0) s else return error.InvalidProtocol,
+        .string => |s| if (isSafeWireSnapshotId(s)) s else return error.InvalidProtocol,
         else => return error.InvalidProtocol,
     };
     const size_bytes: ?u64 = if (obj.get("sizeBytes")) |sv| switch (sv) {
