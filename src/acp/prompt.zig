@@ -6002,11 +6002,12 @@ fn pushEvent(raw_ctx: *anyopaque, event: worker_runtime.WorkerEvent) !void {
         .clear_route_recovery_status => try ctx.clearModelRecoveryStatus(),
         // A libfx steer cuts a streaming reply short, as in the fx CLI, but
         // waits once the model streams a tool call's arguments.
-        .turn_phase_update => |update| if (ctx.state.cfg.minimalKernel()) {
-            server.noteSteeringPhase(ctx.state, update.step_id, switch (update.phase) {
-                .working, .thinking, .generating => .reply,
-                .running, .waiting_for_subagent => .tools,
-            });
+        .turn_phase_update => |update| if (ctx.state.cfg.minimalKernel()) switch (update.phase) {
+            // Working comes before the model does anything, or once no tool
+            // call of the step runs here, whatever the step.
+            .working => server.noteSteeringToolsPhaseEnded(ctx.state, update.step_id),
+            .thinking, .generating => server.noteSteeringPhase(ctx.state, update.step_id, .reply),
+            .running, .waiting_for_subagent => server.noteSteeringPhase(ctx.state, update.step_id, .tools),
         },
         else => {},
     }
@@ -7010,6 +7011,34 @@ test "a libfx steer cuts short a step that is Working, Thinking, or Generating, 
         session.steering.open(alloc);
         try session.steering.enqueue(alloc, "use tabs");
         var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = case[0] } });
+        try std.testing.expectEqual(case[1], session.cancel_flag.load(.seq_cst));
+    }
+}
+
+// From #6039's deep review (FXC-4659): a step whose failed attempt streamed a tool call stayed in the tools phase
+// through its resend, as the resend's Working came under the same step.
+test "a libfx steer waits for a step's tool call and cuts the step short once Working ends that phase in the same step" {
+    const cases = [_]struct { types.TurnPhase, bool }{
+        .{ .working, true },
+        .{ .thinking, false },
+        .{ .generating, false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed phase: {s}\n", .{@tagName(case[0])});
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const alloc = arena_state.allocator();
+        var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+        defer state.deinit();
+        state.writer = jsonrpc.Writer.initCallback(null, discardFrameForTest);
+        state.cfg.minimal_kernel = true;
+        const session = &state.active_session.?;
+        session.steering.open(alloc);
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = .running } });
+        try session.steering.enqueue(alloc, "use tabs");
+        try std.testing.expect(!session.steering.claimInterrupt(&session.cancel_flag));
         try pushEvent(@ptrCast(&ctx), .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = case[0] } });
         try std.testing.expectEqual(case[1], session.cancel_flag.load(.seq_cst));
     }
