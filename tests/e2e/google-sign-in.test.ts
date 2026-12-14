@@ -44,17 +44,26 @@ const tmuxTest = test.skipIf(!HAS_TMUX);
 /** The composer's row: the last row that starts like one, below the sent prompts'. */
 const composerRow = (pane: string) => pane.split("\n").filter(isComposerLine).at(-1)?.trim() ?? "";
 const TIMEOUT = 30_000;
-/** Resolves once `path`, which grows as fx writes, holds `text` at or after `fromByte`. The test's own timeout bounds the wait. */
-function fileHolds(path: string, text: string, fromByte = 0): Promise<void> {
-  const holds = () => readFileSync(path, "latin1").slice(fromByte).includes(text);
-  return new Promise((resolve) => {
+/**
+ * Resolves once `path`, which grows as fx writes, holds `text` at or after
+ * `fromByte`. Fails after `timeoutMs` with the end of the file and the OSC
+ * 7501 reports in it.
+ */
+function fileHolds(path: string, text: string, fromByte = 0, timeoutMs = TIMEOUT): Promise<void> {
+  const read = () => readFileSync(path, "latin1");
+  const holds = () => read().slice(fromByte).includes(text);
+  return new Promise((resolve, reject) => {
     let open = true;
-    const stop = () => {
-      if (!open) return;
+    const close = () => {
+      if (!open) return false;
       open = false;
       clearInterval(poll);
+      clearTimeout(deadline);
       watcher.close();
-      resolve();
+      return true;
+    };
+    const stop = () => {
+      if (close()) resolve();
     };
     const watcher = watch(path, () => {
       if (open && holds()) stop();
@@ -62,15 +71,23 @@ function fileHolds(path: string, text: string, fromByte = 0): Promise<void> {
     const poll = setInterval(() => {
       if (open && holds()) stop();
     }, 25);
+    const deadline = setTimeout(() => {
+      if (close()) reject(new Error(fileHoldsTimeout(read(), text, fromByte, timeoutMs)));
+    }, timeoutMs);
     cleanups.push(() => {
-      if (open) {
-        open = false;
-        clearInterval(poll);
-        watcher.close();
-      }
+      close();
     });
     if (holds()) stop();
   });
+}
+/** Why `fileHolds` gave up: what it waited for, the OSC 7501 reports in the file, and the file's end. */
+function fileHoldsTimeout(content: string, text: string, fromByte: number, timeoutMs: number): string {
+  const reports = [...content.matchAll(/\x1b\]7501;([^\x1b\x07]*)/g)].map((match) => `${match.index}:${match[1]}`);
+  return [
+    `${JSON.stringify(text)} not after byte ${fromByte} within ${timeoutMs} ms; the file has ${content.length} bytes`,
+    `OSC 7501 reports (byte:report): ${reports.join(" ") || "none"}`,
+    `last 2000 bytes: ${JSON.stringify(content.slice(-2000))}`,
+  ].join("\n");
 }
 /** The full transcript's footer, which shows only while it covers the screen. */
 const FULL_TRANSCRIPT_FOOTER = "esc close · pgup/pgdn scroll";
@@ -2095,8 +2112,8 @@ tmuxTest(
   60_000,
 );
 
-const KEY_FIELD_TYPING_NOTE = "typing not added while the key field is open";
-const KEY_FIELD_PASTE_NOTE = "paste not added while the key field is open; paste again";
+const KEY_FIELD_TYPING_NOTE = "typing not added while a sign-in field is open";
+const KEY_FIELD_PASTE_NOTE = "paste not added while a sign-in field is open; paste again";
 
 // The full transcript hides a key field whose line holds the composer, so
 // fx drops what is typed or pasted there and says so on the transcript's
