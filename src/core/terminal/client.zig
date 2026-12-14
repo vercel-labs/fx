@@ -567,6 +567,19 @@ pub const Runtime = struct {
         );
     }
 
+    /// The store of the backend that the first request opened, or null
+    /// before it. Reads the backend under `backend_mutex`, as `endStart`
+    /// does, so a test that learned of a start only from the terminal, such
+    /// as by its launch signal, still sees the store that the request's
+    /// thread made.
+    pub fn storeForTest(self: *Runtime) ?*terminal_store.ProfileStore {
+        const zio = io_mod.getIo();
+        self.backend_mutex.lockUncancelable(zio);
+        defer self.backend_mutex.unlock(zio);
+        const backend = self.backend orelse return null;
+        return &backend.store;
+    }
+
     pub fn deinit(self: *Runtime) void {
         self.closeOwnedTerminals();
         if (self.thread) |thread| thread.join();
@@ -1641,7 +1654,7 @@ test "in-process registry starts writes to and stops a real terminal" {
         "printf 'READY\\n'; IFS= read -r line; printf 'GOT:%s\\n' \"$line\"",
     );
     defer alloc.free(session_id);
-    try std.testing.expect(fixture.runtime.backend != null);
+    try std.testing.expect(fixture.runtime.storeForTest() != null);
 
     try fixture.write(session_id, .acquire, null);
     try fixture.write(session_id, .use, .{ .text = "hello\n" });
@@ -2055,7 +2068,7 @@ test "start in flight: a start keeps its mark for a caller that asks, until the 
             },
             .failure => return error.TestTerminalStartFailed,
         };
-        const store = &fixture.runtime.backend.?.store;
+        const store = fixture.runtime.storeForTest() orelse return error.TestNoBackend;
         // A caller that did not ask finds the id already visible.
         try std.testing.expectEqual(retain, store.is_starting(session_id));
         fixture.runtime.endStart(session_id);
@@ -2088,7 +2101,7 @@ test "start in flight: a cancelled start ends the mark it kept" {
     try launched.wait(15_000);
     const session_id = try fixture.waitForOnlyRecordedSession(15_000);
     defer alloc.free(session_id);
-    const store = &fixture.runtime.backend.?.store;
+    const store = fixture.runtime.storeForTest() orelse return error.TestNoBackend;
     try std.testing.expect(store.is_starting(session_id));
 
     try std.testing.expect(fixture.runtime.cancel(correlation_id));
@@ -2118,7 +2131,8 @@ test "start in flight: a start result the executor cannot copy ends the mark it 
     try launched.wait(15_000);
     const session_id = try fixture.waitForOnlyRecordedSession(15_000);
     defer alloc.free(session_id);
-    try std.testing.expect(!fixture.runtime.backend.?.store.is_starting(session_id));
+    const store = fixture.runtime.storeForTest() orelse return error.TestNoBackend;
+    try std.testing.expect(!store.is_starting(session_id));
 }
 
 test "zsh terminal commands keep words that start with = literal" {

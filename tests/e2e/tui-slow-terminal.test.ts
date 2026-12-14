@@ -115,6 +115,13 @@ function hexBytes(text: string): string[] {
 
 const PASTE_SUFFIX_DROPPED = "Input that arrived right after the paste was ignored.";
 
+/** Fails unless `text` shows on the pane's last row, the status line, and on no row above it, where the transcript is. */
+function expectOnStatusLineOnly(pane: string, text: string): void {
+  const rows = pane.trimEnd().split("\n");
+  expect(rows.at(-1) ?? "").toContain(text);
+  expect(rows.slice(0, -1).join("\n")).not.toContain(text);
+}
+
 // Starts fx on a terminal that sends `burst`, a paste a person made while fx
 // started, in one write with its answers to fx's launch queries, so fx's theme
 // probe reads them together. Returns once that write went: the terminal logs
@@ -315,6 +322,57 @@ describe("a terminal that answers fx's launch cursor query late", () => {
     TIMEOUT * 2,
   );
 
+  // From rauchg's report (fx 0.0.20, a URL pasted 1.7 s after launch): "Input that arrived right after the paste was
+  // ignored." showed though he typed nothing more. A terminal can write a paste and its answer to fx's color scheme
+  // query in one write, so the report follows the paste's end marker in the same read. fx still drops it, as every
+  // byte after an end marker in that read, but a terminal report is no input the person typed, so only the trace
+  // says so, and names it a terminal report.
+  test.skipIf(!tmuxAvailable())(
+    "a paste in the same write as the terminal's color scheme report keeps the paste and shows no notice",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-slow-terminal-paste-report-")));
+      const gateway = startFakeGateway([fakeGatewayFinalText("PASTE_REPORT_ANSWER")]);
+      let session: TmuxSession | null = null;
+      try {
+        const home = join(root, "home");
+        const workspace = join(root, "workspace");
+        const stderrPath = join(root, "stderr.log");
+        const tracePath = join(root, "trace.log");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(workspace);
+        writeFileSync(stderrPath, "");
+        const url = "https://example.com/tinyNeDO/";
+        session = await TmuxSession.create({
+          cmd: slowLaunch("", {
+            delayMs: 0,
+            typeAfter: [hexBytes("\x1b[?996n").join(""), hexBytes(`\x1b[200~${url}\x1b[201~\x1b[?997;1n`).join("")],
+          }),
+          cwd: workspace,
+          env: { ...gatewayEnv(home, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "input" },
+          stderrPath,
+          width: 100,
+          height: 40,
+          startupWaitMs: 0,
+        });
+        await session.waitForPane((p) => p.includes(url), TIMEOUT);
+        const dropped = await waitForCondition(() => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("paste suffix dropped"), TIMEOUT);
+        expect(dropped).toBe(true);
+        expect(readFileSync(tracePath, "utf8")).toContain("terminal_reports=1 report_bytes=9 other_bytes=0");
+        const pane = await session.waitForStableScrollback(() => true, TIMEOUT, 300);
+        expect(pane).not.toContain(PASTE_SUFFIX_DROPPED);
+        await session.sendKeys("Enter");
+        await session.waitForText("PASTE_REPORT_ANSWER", TIMEOUT);
+        expect(promptsSent(gateway)[0]!.slice(0, url.length)).toBe(url);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) await session.kill();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
   test.skipIf(!tmuxAvailable())(
     "keys typed after a paste that came in one burst with the terminal's answers arrive",
     async () => {
@@ -398,6 +456,7 @@ describe("a terminal that answers fx's launch cursor query late", () => {
           // The notice comes as the paste's delivery settles, after the Enter was handled.
           const pane = await session.waitForPane((p) => p.includes(PASTE_SUFFIX_DROPPED), TIMEOUT);
           expect(pane).toMatch(/┃ SAFE\s*$/m);
+          expectOnStatusLineOnly(pane, PASTE_SUFFIX_DROPPED);
           expect(pane).not.toContain("EVIL");
           expect(promptsSent(gateway)).toEqual([]);
           expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
@@ -422,6 +481,7 @@ describe("a terminal that answers fx's launch cursor query late", () => {
         session = launched.session;
         const pane = await session.waitForPane((p) => p.includes(PASTE_SUFFIX_DROPPED), TIMEOUT);
         expect(pane).toMatch(/┃ SAFE\s*$/m);
+        expectOnStatusLineOnly(pane, PASTE_SUFFIX_DROPPED);
         expect(pane).not.toContain("SAFEEVIL");
         expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
       } finally {

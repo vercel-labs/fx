@@ -49,6 +49,7 @@ trap 'rm -rf "$work"' EXIT
 extra_configs() {
     case "$1" in
         Catalog) echo "Catalog.mutants" ;;
+        Fork) echo "Fork.mutants" ;;
         *) ;;
     esac
 }

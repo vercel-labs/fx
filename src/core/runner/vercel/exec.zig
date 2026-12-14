@@ -1,5 +1,5 @@
 //! The exec of one remote command (V6, V7), the reattach after a quiet close (V8), the stop
-//! on SIGTERM (V10), and the session extension while a command streams (V12). The run thread
+//! on a stop signal (V10), and the session extension while a command streams (V12). The run thread
 //! reads the stream. A watch thread keeps the timers, the stop's kill steps, and the extension,
 //! and it never allocates from the run's arena.
 
@@ -13,6 +13,7 @@ const reply = @import("reply.zig");
 const sandbox = @import("sandbox.zig");
 const attempt = @import("attempt.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
+const error_words = @import("../../shared/error_words.zig");
 const stream = @import("stream.zig");
 const test_server = @import("test_server.zig");
 const transport = @import("transport.zig");
@@ -40,7 +41,7 @@ pub const stop_margin_ms: i64 = 200;
 /// V12: the extension cadence while a command streams (20 minutes).
 pub const extend_every_ms: i64 = 20 * 60 * 1000;
 const poll_ns: u64 = 10 * std.time.ns_per_ms;
-/// The longest detail N23 carries: an HTTP status or an error name.
+/// The longest detail N23 carries: an HTTP status or an error in words.
 const max_extend_detail_bytes: usize = 64;
 /// The longest command id the runner accepts. A longer one is outside bytes (R3.2).
 const max_id_bytes: usize = 256;
@@ -170,7 +171,7 @@ const Seen = struct {
 /// The state the run thread and the watch thread share. The run thread writes the id, and
 /// the watch thread reads it after the acquire load of `id_len`.
 const Shared = struct {
-    /// The stop flag: the runner's cancel, set by SIGTERM (V10).
+    /// The stop flag: the runner's cancel, set by a stop signal (V10).
     stop: *std.atomic.Value(bool),
     /// Cancels the exec, reattach and send reads. The watch sets it; the run thread reads.
     stream_cancel: std.atomic.Value(bool) = .init(false),
@@ -225,7 +226,9 @@ fn watchLoop(shared: *Shared, io: std.Io) error{Canceled}!void {
     var stage: StopStage = .none;
     var stage_at: i64 = 0;
     var next_extend: i64 = io_mod.milliTimestamp() + shared.limits.extend_every_ms;
-    while (!shared.done.load(.acquire)) {
+    while (true) {
+        // Read before the stop flag, so a stop that came before the run's end is seen on this pass.
+        const run_over = shared.done.load(.seq_cst);
         const now = io_mod.milliTimestamp();
         if (shared.sent.load(.acquire)) {
             if (sent_at == null) sent_at = now;
@@ -242,7 +245,9 @@ fn watchLoop(shared: *Shared, io: std.Io) error{Canceled}!void {
             if (!shared.sent.load(.acquire)) {
                 closeSendGate(shared);
             } else switch (stage) {
-                .wait_id => if (shared.knownId()) |id| {
+                .wait_id => if (commandEnded(shared)) {
+                    stage = .cancelled;
+                } else if (shared.knownId()) |id| {
                     sendKill(shared, id, 15, quarter);
                     stage = .end_after_15;
                     stage_at = io_mod.milliTimestamp();
@@ -265,10 +270,13 @@ fn watchLoop(shared: *Shared, io: std.Io) error{Canceled}!void {
                 },
                 .none, .cancelled => {},
             }
-        } else if (shared.knownId() != null and now >= next_extend) {
+        } else if (!run_over and shared.knownId() != null and now >= next_extend) {
             extendOnWatch(shared);
             next_extend = io_mod.milliTimestamp() + shared.limits.extend_every_ms;
         }
+        // Once the run has read its last stream, only a kill 9 still to send after kill 15 keeps the
+        // watch: no id can come then, and the wait after kill 9 is for a stream to bring the exit (V10).
+        if (run_over and stage != .end_after_15) return;
         // No event covers the cadence clock (V12) or the stop flag (V10), so the watch checks both every poll_ns.
         // The sleep is cancelable: a cancel of the watch task ends the loop at once.
         try io.sleep(.{ .nanoseconds = @intCast(poll_ns) }, .real);
@@ -276,8 +284,10 @@ fn watchLoop(shared: *Shared, io: std.Io) error{Canceled}!void {
 }
 
 /// The stop waits for the command to end (V10), and only its exit code says that. A stream that
-/// closes does not: after the exec stream closes, the run reattaches and can wait on logs or the
-/// exit code with no deadline, so the kill steps go on until the exit is seen or the run returns.
+/// closes does not, and neither does a run that stops reading: after a stream closes, the run
+/// reattaches and can wait on logs or the exit code with no deadline, and a reattach can fail. So the
+/// kill steps go on until the exit is seen or the stop budget ends (`tests/tla/runner/RemoteRun.tla`
+/// Kill, StopExitUnconfirmed).
 fn commandEnded(shared: *const Shared) bool {
     return shared.exit_seen.load(.seq_cst);
 }
@@ -296,9 +306,9 @@ fn pauseUnlessStopped(stop: *const std.atomic.Value(bool), ms: i64) void {
     while (!stop.load(.seq_cst) and io_mod.milliTimestamp() < deadline) io_mod.sleep(poll_ns);
 }
 
-/// One kill call (V10) on the watch thread. Its own arena and the page allocator, because the
-/// run's arena is not thread-safe. A failed kill is not retried here: the later stop steps
-/// and the stream's end report the outcome.
+/// One kill call (V10) on the watch thread, its connect included, within `total_ms`. Its own arena and
+/// the page allocator, because the run's arena is not thread-safe. A failed kill is not retried here:
+/// the later stop steps and the stream's end report the outcome.
 fn sendKill(shared: *Shared, id: []const u8, signal: u8, total_ms: i64) void {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
@@ -331,7 +341,8 @@ fn extendOnWatch(shared: *Shared) void {
     defer arena.deinit();
     var never = std.atomic.Value(bool).init(false);
     const status = sandbox.extendTime(arena.allocator(), &never, shared.base, shared.token, shared.trace, shared.team_id, shared.session_id) catch |err| {
-        noteExtendFailure(shared, @errorName(err));
+        var words_buffer: [max_extend_detail_bytes]u8 = undefined;
+        noteExtendFailure(shared, extendErrorWords(&words_buffer, err));
         return;
     };
     // The run thread is blocked in the stream, so it does not touch the record while this writes it (V3).
@@ -343,6 +354,14 @@ fn extendOnWatch(shared: *Shared) void {
         const text = fmt_rt.bufPrint(&detail, "HTTP {d}", .{status}) catch return noteExtendFailure(shared, "HTTP status");
         noteExtendFailure(shared, text);
     }
+}
+
+/// A failed extend call's error in words, in `buffer`. Words longer than the
+/// note's room are cut, as any detail is.
+fn extendErrorWords(buffer: *[max_extend_detail_bytes]u8, err: anyerror) []const u8 {
+    var words = std.Io.Writer.fixed(buffer);
+    error_words.write(&words, @errorName(err)) catch {};
+    return words.buffered();
 }
 
 /// Counts a failed extend and keeps the first one's detail for N23. Only the watch thread
@@ -386,7 +405,7 @@ pub fn runRecovering(ctx: *sandbox.Context, session: *sandbox.Session, request: 
 
 fn refusedBy(ctx: *const sandbox.Context, err: anyerror) Outcome {
     if (err == error.Refused) return .{ .sandbox_refused = ctx.failure };
-    return .{ .not_sent = @errorName(err) };
+    return .{ .not_sent = error_words.text(ctx.alloc, err) catch "fx ran out of memory" };
 }
 
 /// Runs the exec once (V6). `ctx.cancel` is the stop flag (V10). A failed start is an unknown start,
@@ -410,7 +429,7 @@ pub fn run(ctx: *sandbox.Context, session_id: []const u8, request: Request, sink
     var watch = io.concurrent(watchLoop, .{ &shared, io }) catch return .{ .not_sent = "a task could not start" };
     var seen: Seen = .{};
     const outcome = execOnce(ctx, path, body, &shared, sinks, &seen);
-    shared.done.store(true, .release);
+    shared.done.store(true, .seq_cst);
     watch.await(io) catch {};
     if (shared.extend_failures.load(.seq_cst) > 0) {
         writeExtendNote(sinks.stderr, shared.extend_detail[0..shared.extend_detail_len]);
@@ -459,7 +478,7 @@ fn sendAndRead(ctx: *sandbox.Context, path: []const u8, body: []const u8, shared
         .sent = &shared.sent,
         .send_gate = &shared.send_gate,
     }) catch |err| {
-        if (!shared.sent.load(.acquire)) return .{ .not_sent = @errorName(err) };
+        if (!shared.sent.load(.acquire)) return .{ .not_sent = error_words.text(ctx.alloc, err) catch "fx ran out of memory" };
         return .{ .unknown = idText(ctx.alloc, shared) };
     };
     defer line_stream.close();
@@ -475,7 +494,9 @@ fn sendAndRead(ctx: *sandbox.Context, path: []const u8, body: []const u8, shared
     _ = readLines(ctx.alloc, line_stream, shared, sinks, seen, .{});
     if (seen.code) |code| return exitOutcome(ctx.alloc, shared, code);
     if (shared.knownId() == null) return .{ .unknown = null };
-    if (ctx.cancel.load(.seq_cst)) return .{ .unknown = idText(ctx.alloc, shared) };
+    // A stop's kill steps go on until the exit is seen, and the reattach can still read it. Only the
+    // cut at the end of the stop budget ends the reading (V10).
+    if (shared.stream_cancel.load(.seq_cst)) return .{ .unknown = idText(ctx.alloc, shared) };
     return null;
 }
 
@@ -531,11 +552,13 @@ const Attempt = enum { done, gone, failed, pending };
 
 /// Reattach (V8): read the logs, skipping what this run wrote, then wait for the exit code.
 /// Attempts repeat while they connect. Three failed attempts in a row end the run as lost
-/// contact (N4). A sandbox that answers 404 or 410 is gone (N13).
+/// contact (N4). A sandbox that answers 404 or 410 is gone (N13). A stop does not end the
+/// attempts, because the exit they read confirms its kill: only the cut at the end of the stop
+/// budget does (V10).
 fn reattach(ctx: *sandbox.Context, shared: *Shared, sinks: Sinks, seen: *Seen) Outcome {
     const id = shared.knownId() orelse return .{ .unknown = null };
     var failures: u8 = 0;
-    while (!ctx.cancel.load(.seq_cst)) {
+    while (!shared.stream_cancel.load(.seq_cst)) {
         switch (reattachOnce(ctx, shared, sinks, seen, id)) {
             .done => return exitOutcome(ctx.alloc, shared, seen.code.?),
             .gone => return .gone,
@@ -1107,6 +1130,8 @@ test "a request that is not sent in full did not run: not_sent, never a second r
 
     const outcome = run(&ctx, "sess_1", testRequest(&.{}), sinks, test_limits);
     try testing.expect(std.meta.activeTag(outcome) == .not_sent);
+    // Its detail, which the run's note and the model read, is in words.
+    try error_words.expectNoErrorName(outcome.not_sent);
 }
 
 test "a stop before the request is sent exits 143 and sends nothing (V10)" {
@@ -1273,6 +1298,115 @@ test "a stop while the reattach waits on a stalled exit code sends kill 15, then
     try expectStopEndsStalledReattach(.wait);
 }
 
+/// The id line of an exec stream that `quietCloseAfterStop` ends.
+const quiet_close_id_line = "{\"command\":{\"id\":\"cmd_7\",\"exitCode\":null}}\n";
+
+/// The exec stream sends the id, then the stop comes and the stream ends quietly at once, before the
+/// watch can have sent a kill, as a close in the watch's poll gap does. The server's second reply
+/// answers every request after the exec: the reattach's and the kills. Runs one exec with a 1 s
+/// grace, a 200 ms quarter, and returns its outcome once the run and its watch have ended.
+fn quietCloseAfterStop(arena: Allocator, server: *test_server.Server, cancel: *std.atomic.Value(bool), state_dir: *io_mod.VerifiedDir) !Outcome {
+    try server.listen();
+    try server.start();
+    var buffer: [64]u8 = undefined;
+    const base = try baseFor(&buffer, server.port());
+    var capture: credentials.CaptureTrace = .{};
+    var ctx = execContext(arena, cancel, base, &capture, state_dir);
+    var out_stdout: std.Io.Writer.Allocating = .init(arena);
+    var out_stderr: std.Io.Writer.Allocating = .init(arena);
+    const sinks: Sinks = .{ .stdout = &out_stdout.writer, .stderr = &out_stderr.writer };
+    var request = testRequest(&.{});
+    request.grace_ms = 1_000;
+    return run(&ctx, "sess_1", request, sinks, test_limits);
+}
+
+/// The kill requests `server` read, of the requests it kept the head of.
+fn killsServed(server: *test_server.Server) usize {
+    var kills: usize = 0;
+    for (0..@min(server.servedCount(), test_server.max_recorded)) |index| {
+        if (std.mem.find(u8, server.head(index), "POST /v2/sandboxes/sessions/sess_1/cmd/cmd_7/kill?teamId=team_1 HTTP/1.1") != null) kills += 1;
+    }
+    return kills;
+}
+
+test "a stop whose exec stream closes before the exit reattaches, and the exit the reattach reads confirms the stop (V8, V10)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+
+    var cancel = std.atomic.Value(bool).init(false);
+    var server: test_server.Server = .{
+        .replies = &.{
+            .{ .mode = .lines_then_close, .body = quiet_close_id_line, .cancel = &cancel },
+            // The reattach's logs give the exit of the killed command. A kill gets the same answer.
+            .{ .body = "{\"command\":{\"id\":\"cmd_7\",\"exitCode\":143}}\n" },
+        },
+    };
+    defer server.close();
+    const outcome = try quietCloseAfterStop(arena, &server, &cancel, &state_dir);
+    try testing.expectEqualDeep(Outcome{ .stopped = true }, outcome);
+}
+
+test "a stop whose reattach loses contact still sends kill 9 after kill 15, within the grace (V8, V10, N4)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+
+    var cancel = std.atomic.Value(bool).init(false);
+    var server: test_server.Server = .{
+        .replies = &.{
+            .{ .mode = .lines_then_close, .body = quiet_close_id_line, .cancel = &cancel },
+            // Logs that hold no line of a command fail each reattach. A kill gets the same answer.
+            .{ .body = "{}" },
+        },
+    };
+    defer server.close();
+    const started_at = io_mod.milliTimestamp();
+    const outcome = try quietCloseAfterStop(arena, &server, &cancel, &state_dir);
+    const elapsed = io_mod.milliTimestamp() - started_at;
+    server.close();
+    try testing.expectEqualDeep(Outcome{ .stopped = false }, outcome);
+    try testing.expectEqual(@as(usize, 2), killsServed(&server));
+    try testing.expect(elapsed < 1_000);
+}
+
+test "a kill whose connect never completes gives up within its share of the stop budget, not the 10 s connect limit (V10, V11)" {
+    stream.connect_hold.begin();
+    defer stream.connect_hold.end();
+    var buffer: [64]u8 = undefined;
+    // Nothing listens here: the hold takes every connect before it reaches the address.
+    const base = try baseFor(&buffer, 9);
+    var stop = std.atomic.Value(bool).init(true);
+    var capture: credentials.CaptureTrace = .{};
+    var shared: Shared = .{
+        .stop = &stop,
+        .base = base,
+        .token = .{ .value = test_token },
+        .trace = capture.trace(),
+        .team_id = "team_1",
+        .session_id = "sess_1",
+        .stop_budget_ms = stopBudget(1_000),
+        .limits = test_limits,
+    };
+    const quarter = @divFloor(shared.stop_budget_ms, 4);
+    const started_at = io_mod.milliTimestamp();
+    sendKill(&shared, "cmd_7", 15, quarter);
+    const elapsed = io_mod.milliTimestamp() - started_at;
+    if (elapsed >= quarter + 2_000) {
+        std.debug.print("the kill gave up after {d} ms, past its {d} ms share and the slack\n", .{ elapsed, quarter });
+        return error.TestUnexpectedResult;
+    }
+    try testing.expect(std.mem.find(u8, capture.captured(), "step kill, failed ConnectTimeout") != null);
+}
+
 /// A grace of 200 ms leaves a stop budget of zero (V10), so a stop in these tests takes no time.
 const instant_stop_grace_ms: i64 = 200;
 
@@ -1361,6 +1495,42 @@ test "a failed extend is one N23 line with its detail, and the run continues (V1
         "fx: could not extend the sandbox time limit: HTTP 500; the run continued\n",
         out_stderr.written(),
     );
+}
+
+test "an extend that fails before any answer keeps its error in words, within the note's room (V12, N23)" {
+    // A port that was just closed refuses the extend's connection.
+    var closed: test_server.Server = .{ .replies = &.{} };
+    try closed.listen();
+    const port = closed.port();
+    closed.close();
+    var buffer: [64]u8 = undefined;
+    const base = try baseFor(&buffer, port);
+    var stop = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var shared: Shared = .{
+        .stop = &stop,
+        .base = base,
+        .token = .{ .value = test_token },
+        .trace = capture.trace(),
+        .team_id = "team_1",
+        .session_id = "sess_1",
+        .stop_budget_ms = 0,
+        .limits = test_limits,
+    };
+    extendOnWatch(&shared);
+    try testing.expectEqual(@as(usize, 1), shared.extend_failures.load(.seq_cst));
+    const detail = shared.extend_detail[0..shared.extend_detail_len];
+    try testing.expect(detail.len > 0 and detail.len <= max_extend_detail_bytes);
+    try testing.expect(!std.mem.startsWith(u8, detail, "HTTP"));
+    try error_words.expectNoErrorName(detail);
+}
+
+test "an extend error whose words pass the note's room is cut to fit" {
+    var buffer: [max_extend_detail_bytes]u8 = undefined;
+    const words = extendErrorWords(&buffer, error.ThisErrorHasAVeryLongNameWhoseWordsRunWellPastTheSixtyFourBytesANoteHolds);
+    try testing.expectEqual(max_extend_detail_bytes, words.len);
+    try testing.expect(std.mem.startsWith(u8, words, "this error has a very long name"));
+    try testing.expectEqualStrings("the connection was refused", extendErrorWords(&buffer, error.ConnectionRefused));
 }
 
 test "a 410 on the cadence extend marks the record at once, while the stream is still open (V12, V3)" {

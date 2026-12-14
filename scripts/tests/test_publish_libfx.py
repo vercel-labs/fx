@@ -11,13 +11,15 @@ import tempfile
 import textwrap
 import unittest
 
-from scripts.tests.workflow_text import has_line, header_line, step_end, top_level_block, workflow_job
+from scripts.tests.workflow_text import first_code_line, has_line, header_line, step_end, step_index, top_level_block, workflow_job
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "publish-libfx.yml"
 WAIT_STEP = "Wait for npm to show every published package"
 VERIFY_STEP = "Download and compare the immutable registry versions"
+WAIT_STEP_LINE = f"      - name: {WAIT_STEP}\n"
+VERIFY_STEP_LINE = f"      - name: {VERIFY_STEP}\n"
 VERSION = "1.2.3"
 # The wait step must read npm's answer as JSON, ask npm past its cache, give
 # up on one stalled request within its deadline, and ask the public registry.
@@ -154,9 +156,12 @@ def wait_step_sets_npm_config(workflow: str) -> bool:
     run: | can export one)."""
     top = top_level_block(workflow, "env") if header_line("", "env").search(workflow) else ""
     job = verify_job(workflow)
-    header = job[:job.index("\n    steps:\n")]
-    start = job.index(f"- name: {WAIT_STEP}\n")
-    step = job[start : step_end(job, start + len(f"- name: {WAIT_STEP}\n"))]
+    steps = header_line("    ", "steps").search(job)
+    if steps is None:
+        raise AssertionError("verify-published has no steps: line")
+    header = job[: steps.start()]
+    start = step_index(job, WAIT_STEP_LINE)
+    step = job[start : step_end(job, start + len(WAIT_STEP_LINE))]
     parts = (top, header, step)
     return any("npm_config_" in part.lower() for part in parts)
 
@@ -247,7 +252,7 @@ class WaitForPublishedPackagesTests(unittest.TestCase):
         return json.loads((self.root / "calls.json").read_text())
 
     def test_the_wait_runs_before_the_registry_comparison(self) -> None:
-        self.assertLess(self.job.index(f"- name: {WAIT_STEP}\n"), self.job.index(f"- name: {VERIFY_STEP}\n"))
+        self.assertLess(step_index(self.job, WAIT_STEP_LINE), step_index(self.job, VERIFY_STEP_LINE))
         self.assertRegex(self.script, r"\bdeadline_seconds=600\n")
 
     def test_passes_at_once_when_npm_shows_every_package(self) -> None:
@@ -335,8 +340,8 @@ class WaitForPublishedPackagesTests(unittest.TestCase):
     def test_the_wait_step_sets_no_npm_config_in_its_environment(self) -> None:
         workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
         self.assertFalse(wait_step_sets_npm_config(workflow))
-        start = workflow.index(f"- name: {WAIT_STEP}\n")
-        end = step_end(workflow, start + len(f"- name: {WAIT_STEP}\n"))
+        start = step_index(workflow, WAIT_STEP_LINE)
+        end = step_end(workflow, start + len(WAIT_STEP_LINE))
         setting = 'NPM_CONFIG_PREFER_OFFLINE: "true"\n'
         run_start = workflow.index("set -euo pipefail\n", start) + len("set -euo pipefail\n")
         planted = {
@@ -421,6 +426,16 @@ if __name__ == "__main__":
     unittest.main()
 
 
+RESOLVE_STEP = "      - name: Resolve channel and version\n"
+
+
+def checkout_reads_requested_tag(job: str) -> bool:
+    """Whether a line before the step that resolves the channel, and so in
+    the checkout, names `inputs.tag`. The step is read from its whole name
+    line, and a comment that names the input is not the checkout's ref."""
+    return first_code_line(job, "inputs.tag", 0, step_index(job, RESOLVE_STEP)) != -1
+
+
 class StableTagDispatchTests(unittest.TestCase):
     """A stable publish can run by hand from a release tag that is no longer
     main's newest commit, as when main moves on before libfx is published."""
@@ -457,7 +472,16 @@ class StableTagDispatchTests(unittest.TestCase):
         return subprocess.run(["bash", "-c", self.script], cwd=self.repo, env=env, capture_output=True, text=True)
 
     def test_the_checkout_uses_the_requested_tag(self) -> None:
-        self.assertIn("inputs.tag", self.job.split("Resolve channel and version")[0])
+        self.assertTrue(checkout_reads_requested_tag(self.job))
+
+    def test_a_comment_that_names_the_tag_is_not_the_checkout_ref(self) -> None:
+        # The deep review of #6122: the checkout's ref lost the input, and a
+        # comment before the step still named it.
+        resolve = step_index(self.job, RESOLVE_STEP)
+        before, after = self.job[:resolve], self.job[resolve:]
+        broken = before.replace("inputs.tag", "github.ref") + "      # The checkout reads inputs.tag.\n" + after
+        self.assertNotIn("inputs.tag", before.replace("inputs.tag", "github.ref"))
+        self.assertFalse(checkout_reads_requested_tag(broken))
 
     def test_a_stable_publish_from_its_own_tag_passes(self) -> None:
         result = self.run_script("stable", f"v{VERSION}")

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, plainEnv, runFx } from "../evals/eval-helpers";
 import { processGroupAlive } from "./process-alive";
 import { childExited, makeFifo, pidWritten, untilChange, untilWritersGone } from "./hooks-helpers";
@@ -66,6 +66,39 @@ function hook(root: Root, args: string[], env: Record<string, string | undefined
   return runFx(args, { cwd: root.workspace, env: { ...root.env, ...env }, timeoutMs: 20_000 });
 }
 
+// The words fx gives an error, read from error_words.zig, the one list that holds them, so a change of words there does
+// not break the tests that check a whole message.
+function errorWords(name: string): string {
+  const source = readFileSync(join(import.meta.dir, "..", "..", "src", "core", "shared", "error_words.zig"), "utf8");
+  const found = source.match(new RegExp(`\\.name = "${name}", \\.words = "([^"]*)"`));
+  if (!found) throw new Error(`error_words.zig has no words for ${name}`);
+  return found[1];
+}
+
+// Runs each of `cases` as text and as JSON, and checks the whole message of a failed save of the servers' trust.
+// `notice` is what fx prints first, before the command runs.
+async function expectMcpTrustNotSaved(root: Root, why: string, commands: string[], notice = "") {
+  const words: Record<string, { kind: string; words: string }> = {
+    trust: { kind: "hook_trust", words: `trusted the hooks, but could not trust the servers in .mcp.json: ${why}` },
+    untrust: { kind: "hook_untrust", words: `took back the hooks' trust, but could not take back the servers in .mcp.json: ${why}` },
+  };
+  const results = [];
+  for (const command of commands) {
+    const text = await hook(root, ["hook", command]);
+    const json = await hook(root, ["hook", command, "--json"]);
+    results.push({ command, code: text.code, stderr: text.stderr, jsonCode: json.code, json: JSON.parse(json.stdout) });
+  }
+  expect(results).toEqual(
+    commands.map((command) => ({
+      command,
+      code: 1,
+      stderr: `${notice}${words[command].words}\n`,
+      jsonCode: 1,
+      json: { kind: words[command].kind, error: words[command].words, code: "McpTrustNotSaved" },
+    })),
+  );
+}
+
 function testArgs(...extra: string[]): string[] {
   return ["hook", "test", "PreToolUse", "--match", "shell", "--input", SHELL_INPUT, ...extra];
 }
@@ -123,6 +156,21 @@ describe("fx hook", () => {
     const alias = await hook(root, ["hooks", "ls", "--json"]);
     expect(alias.code).toBe(0);
     expect(alias.stdout).toBe(listed.stdout);
+  });
+
+  test("list says a matcher that names capability_search or mcp_select_tool never runs for it, in text and in JSON", async () => {
+    // SessionStart's matcher tests the session's source, not a tool name, so it gets no such problem.
+    const root = createRoot({ hooks: {
+      PreToolUse: [{ matcher: "capability_search|mcp_select_tool|shell", hooks: [{ type: "command", command: "true", id: "old_names" }] }],
+      SessionStart: [{ matcher: "capability_search", hooks: [{ type: "command", command: "true", id: "non_tool" }] }],
+    } });
+    const message = (name: string) => `Hook old_names matches ${name}, which is never a tool's name, so that name never makes it run. Match toolbox, which hooks match for every search and open.`;
+    const text = await hook(root, ["hook", "list"]);
+    expect(text.code).toBe(0);
+    expect(text.stdout).toContain(`hooks.json: ${message("capability_search")}\n`);
+    expect(text.stdout).toContain(`hooks.json: ${message("mcp_select_tool")}\n`);
+    const listed = JSON.parse((await hook(root, ["hook", "list", "--json"])).stdout);
+    expect(listed.problems.map((problem: { message: string }) => problem.message)).toEqual([message("capability_search"), message("mcp_select_tool")]);
   });
 
   test("show gives one hook with its named files, and an unknown id fails", async () => {
@@ -525,6 +573,71 @@ describe("fx hook", () => {
     expect(limited.entries).toHaveLength(1);
   });
 
+  test("log and disable say what is wrong with a file in words, and the JSON code keeps the error's name", async () => {
+    const root = createRoot();
+    const profile = dirname(root.trustFile);
+    mkdirSync(join(profile, "logs", "hooks.jsonl"), { recursive: true });
+    const log = await hook(root, ["hook", "log"]);
+    expect([log.code, log.stderr]).toEqual([1, "could not read the run log: the path names a folder, not a file\n"]);
+    const logJson = await hook(root, ["hook", "log", "--json"]);
+    expect(logJson.code).toBe(1);
+    expect(JSON.parse(logJson.stdout)).toEqual({
+      kind: "hook_log",
+      error: "could not read the run log: the path names a folder, not a file",
+      code: "ReadFailed",
+    });
+
+    // A folder where the trust file's lock belongs. The trust file itself does not exist yet, so the words name the
+    // lock, the path that is wrong.
+    mkdirSync(`${root.trustFile}.lock`);
+    expect(existsSync(root.trustFile)).toBe(false);
+    const lockWords = `could not lock the trust file with ${root.trustFile}.lock: ${errorWords("DurablePathUnsafe")}`;
+    const disabled = await hook(root, ["hook", "disable", "guard"]);
+    expect([disabled.code, disabled.stderr]).toEqual([1, `${lockWords}\n`]);
+    const disabledJson = await hook(root, ["hook", "disable", "guard", "--json"]);
+    expect(disabledJson.code).toBe(1);
+    expect(JSON.parse(disabledJson.stdout)).toEqual({ kind: "hook_state", error: lockWords, code: "DurablePathUnsafe" });
+  });
+
+  // fx keeps the trust of the servers in .mcp.json in the profile's settings, never in .mcp.json, which is a regular file
+  // in each of these tests. So the words name the path of the settings save that failed.
+  test("trust and untrust name the settings file when it is what they cannot save", async () => {
+    const root = createRoot();
+    writeFileSync(join(root.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true" } } }));
+    const settingsFile = join(root.env.FX_HOME!, "settings.json");
+    rmSync(settingsFile, { force: true });
+    mkdirSync(settingsFile);
+    // Each run starts with fx's own notice that it ignores the settings file.
+    const notice = "fx: $FX_HOME/settings.json is ignored: it is not a regular file\n";
+    await expectMcpTrustNotSaved(root, `could not save ${settingsFile}: ${errorWords("DurablePathUnsafe")}`, ["trust", "untrust"], notice);
+  });
+
+  test("trust and untrust name the settings save's lock when it is what fails, and settings.json is a normal file", async () => {
+    const root = createRoot();
+    writeFileSync(join(root.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true" } } }));
+    const lock = join(root.env.FX_HOME!, "settings.lock");
+    mkdirSync(lock);
+    const why = `could not lock ${lock} to save the settings: ${errorWords("DurablePathUnsafe")}`;
+    await expectMcpTrustNotSaved(root, why, ["trust", "untrust"]);
+    expect(readFileSync(join(root.env.FX_HOME!, "settings.json"), "utf8")).toBe("{}");
+
+    // A link to nothing there is refused the same way.
+    rmSync(lock, { recursive: true });
+    symlinkSync(join(root.env.FX_HOME!, "nowhere"), lock);
+    await expectMcpTrustNotSaved(root, why, ["trust"]);
+  });
+
+  test("trust names fx's folder when the folder is what it cannot save in", async () => {
+    // No hook files, so the servers' trust is the only save. fx does not save its settings through a link to its folder.
+    const root = createRoot({ hooks: {} });
+    writeFileSync(join(root.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "true" } } }));
+    const link = join(dirname(root.env.FX_HOME!), "profile-link");
+    symlinkSync(root.env.FX_HOME!, link);
+    root.env.FX_HOME = link;
+    const notice = "fx: $FX_HOME/settings.json is ignored: it is not a regular file\n";
+    await expectMcpTrustNotSaved(root, `could not save the settings in ${link}: ${errorWords("DurablePathUnsafe")}`, ["trust"], notice);
+  });
+
   test("fx hook test runs a hook whose file changed after trust, and fx's own agent does not", async () => {
     const root = createRoot({
       hooks: { PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "guard", command: "exit 0" }] }] },
@@ -643,7 +756,48 @@ describe("fx hook", () => {
     expect(doc.hooks.map((entry: { id: string }) => entry.id)).toEqual(["p1"]);
     expect(doc.problems).toHaveLength(1);
     expect(doc.problems[0].file.endsWith(join(".fx", "hooks.json"))).toBe(true);
-    expect(doc.problems[0].message).toBe("not valid JSON: SyntaxError");
+    expect(doc.problems[0].message).toBe("not valid JSON: syntax error");
+  });
+
+  test("a hook file that is a loop of links is a problem said in words, in text and JSON", async () => {
+    const root = createRoot();
+    const file = join(root.workspace, ".fx", "hooks.json");
+    rmSync(file);
+    symlinkSync("hooks.json", file);
+
+    const listed = await hook(root, ["hook", "list", "--json"]);
+    expect(listed.code).toBe(0);
+    const doc = JSON.parse(listed.stdout);
+    expect(doc.problems).toHaveLength(1);
+    expect(doc.problems[0].file.endsWith(join(".fx", "hooks.json"))).toBe(true);
+    expect(doc.problems[0].message).toBe("could not read this file: the path loops through links");
+    const text = await hook(root, ["hook", "list"]);
+    expect(text.stdout).toContain(".fx/hooks.json: could not read this file: the path loops through links");
+    expect(text.stdout + text.stderr).not.toContain("SymLinkLoop");
+  });
+
+  test("a hook whose program does not exist says why in words, in its notice and its block reason", async () => {
+    const root = createRoot({
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: "shell",
+            hooks: [{ type: "command", id: "missingbin", command: ["/nonexistent/fx-hook-bin"], on_failure: "block" }],
+          },
+        ],
+      },
+    });
+    expect((await hook(root, ["hook", "trust"])).code).toBe(0);
+
+    const ran = await hook(root, testArgs("--json"));
+    expect(ran.code).toBe(0);
+    const doc = JSON.parse(ran.stdout);
+    const started = "could not start: /nonexistent/fx-hook-bin: the file was not found";
+    expect(doc).toMatchObject({ kind: "hook_test", ran: 1, decision: "deny", decided_by: "missingbin" });
+    expect(doc.reason).toBe(`missingbin failed and is set to block on failure: ${started}`);
+    const text = await hook(root, testArgs());
+    expect(text.stdout).toContain(started);
+    expect(text.stdout + text.stderr).not.toContain("FileNotFound");
   });
 
   test("an id used twice is skipped in the later file", async () => {

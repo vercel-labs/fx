@@ -5,6 +5,8 @@ const io_mod = @import("../../core/shared/io.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const types = @import("../../core/shared/types.zig");
+const session_child_store = @import("../../core/session/session_child_store.zig");
+const command_replay_store = @import("../../core/session/command_replay_store.zig");
 const command_output_content = @import("../../core/tooling/command_output_content.zig");
 const full_transcript_screen = @import("../full_transcript_screen.zig");
 const input_visual_layout = @import("../input/visual_layout.zig");
@@ -662,7 +664,7 @@ fn commitPreparedPartiallyForTest(
         .committed_cursor_row = cursor_row,
         .committed_cursor_col = cursor_col,
         .shadow_state = .terminal_partial_write,
-        .cut = scrollCutForTest(cursor_row, 0),
+        .cut = scrollCutForTest(),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
 }
@@ -971,7 +973,7 @@ fn enterRendererDerivedSemanticRecovery(
         .committed_cursor_row = attempt_prepared.cursor.cursor_row,
         .committed_cursor_col = attempt_prepared.cursor.cursor_col,
         .shadow_state = .terminal_partial_write,
-        .cut = scrollCutForTest(attempt_prepared.cursor.cursor_row, accepted_semantic_rows),
+        .cut = scrollCutForTest(),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     try std.testing.expectEqual(
@@ -1088,18 +1090,11 @@ fn testSelectionInArea(
 }
 
 /// The cut fx names for a frame the terminal took up to the scroll after
-/// its document append (`terminal_diff.FrameCut`): `scrolled_rows` rows
-/// moved up whole, and no row was written in part. Every partial write
-/// fx commits names a cut; only a shadow that failed to feed names none.
-fn scrollCutForTest(cursor_row: u16, scrolled_rows: u16) render_engine.terminal_diff.FrameCut {
-    return .{
-        .cursor_row = cursor_row,
-        .phase = .after_document_append,
-        .first_row_off_frame = 1,
-        .band_kept_by_paint = true,
-        .scrolled_rows = scrolled_rows,
-        .top_kept_by_frame = true,
-    };
+/// its document append (`terminal_diff.FrameCut`): the rows it scrolled
+/// moved up whole, and no row was written in part. Every partial write fx
+/// commits names a cut; only a shadow that failed to feed names none.
+fn scrollCutForTest() render_engine.terminal_diff.FrameCut {
+    return .after_document_append;
 }
 
 fn enterResizeReflowRecovery(
@@ -1184,7 +1179,7 @@ fn enterResizeReflowRecoveryWithAcceptedRows(
         .committed_cursor_row = 2,
         .committed_cursor_col = 1,
         .shadow_state = shadow_state,
-        .cut = if (shadow_state == .terminal_partial_write) scrollCutForTest(2, accepted_rows) else null,
+        .cut = if (shadow_state == .terminal_partial_write) scrollCutForTest() else null,
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     if (shadow_state == .committed) {
@@ -1277,7 +1272,7 @@ fn consumeRendererRecoveryAttempt(
         .committed_cursor_row = transition.cursor_row,
         .committed_cursor_col = transition.cursor_col,
         .shadow_state = shadow_state,
-        .cut = if (shadow_state == .terminal_partial_write) scrollCutForTest(transition.cursor_row, committed_inline_rows) else null,
+        .cut = if (shadow_state == .terminal_partial_write) scrollCutForTest() else null,
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     if (shadow_state == .committed) {
@@ -1308,6 +1303,35 @@ fn expectDocumentWireEqualsLogical(
         }
     }
     try std.testing.expectEqualStrings(logical, decoded.items);
+}
+
+/// Feeds an append's bytes to the committed screen, with the cursor where the
+/// stable anchor left it, and checks that `first_appended` lands alone on the
+/// row under `last_row`. No paint follows, as for rows that the append
+/// scrolls into history, so an append that does not first write the line end
+/// the cursor owes joins its first row to `last_row` (FXC-4077).
+fn expectAppendLandsUnderLastRow(
+    alloc: Allocator,
+    runtime: *TranscriptRuntime,
+    append: []const u8,
+    last_row: []const u8,
+    first_appended: []const u8,
+) !void {
+    const anchor = runtime.transcript_commit_state.stable;
+    const shadow = runtime.shadow_vt orelse return error.TestNoShadowScreen;
+    var row_text: std.ArrayList(u8) = .empty;
+    defer row_text.deinit(alloc);
+    try shadow.rowTextTrimmed(anchor.cursor_row, &row_text);
+    try std.testing.expectEqualStrings(last_row, row_text.items);
+    try std.testing.expectEqual(anchor.cursor_row, shadow.cursor_row);
+    try std.testing.expectEqual(anchor.cursor_col, shadow.cursor_col);
+    try shadow.feed(append);
+    row_text.clearRetainingCapacity();
+    try shadow.rowTextTrimmed(anchor.cursor_row, &row_text);
+    try std.testing.expectEqualStrings(last_row, row_text.items);
+    row_text.clearRetainingCapacity();
+    try shadow.rowTextTrimmed(anchor.cursor_row + 1, &row_text);
+    try std.testing.expectEqualStrings(first_appended, row_text.items);
 }
 
 fn expectRendererAppendRestored(
@@ -2282,7 +2306,7 @@ test "uncommitted stable-origin append retries from the materialized source endp
         .committed_cursor_row = stable_prepared.cursor.cursor_row,
         .committed_cursor_col = stable_prepared.cursor.cursor_col,
         .shadow_state = .terminal_partial_write,
-        .cut = scrollCutForTest(stable_prepared.cursor.cursor_row, 0),
+        .cut = scrollCutForTest(),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
 
@@ -2488,7 +2512,7 @@ test "stable origin projection rebase narrow to wide survives repeated partial a
         .committed_cursor_row = first_transition.cursor_row,
         .committed_cursor_col = first_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
-        .cut = scrollCutForTest(first_transition.cursor_row, 0),
+        .cut = scrollCutForTest(),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     var recovery = runtime.transcriptCommitDiagnostic();
@@ -2539,7 +2563,7 @@ test "stable origin projection rebase narrow to wide survives repeated partial a
         .committed_cursor_row = repeated_transition.cursor_row,
         .committed_cursor_col = repeated_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
-        .cut = scrollCutForTest(repeated_transition.cursor_row, 0),
+        .cut = scrollCutForTest(),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     recovery = runtime.transcriptCommitDiagnostic();
@@ -2595,6 +2619,7 @@ test "stable origin projection rebase narrow to wide survives repeated partial a
     const stable = runtime.stableTranscriptProjectionForFlow(flow) orelse
         return error.TestUnexpectedResult;
     try std.testing.expectEqual(wide_offset, stable.visual_offset);
+    try std.testing.expect(runtime.transcript_commit_state.stable.cursor_line_end_owed);
 
     var append_source = try testSource(alloc, grown_flow, runtime.layout.cols);
     defer append_source.deinit(alloc);
@@ -2624,11 +2649,15 @@ test "stable origin projection rebase narrow to wide survives repeated partial a
         append_scroll_plan,
     );
     defer append_transition.deinit(alloc);
+    // `five` is the transcript area's last row and ends with a line feed, so
+    // the cursor stays at the end of its text and still owes that line end:
+    // the append writes it first (FXC-4077).
     try expectDocumentWireEqualsLogical(
         alloc,
-        grown_flow[flow.len..],
+        grown_flow[flow.len - 1 ..],
         append_transition.document_append.bytes,
     );
+    try expectAppendLandsUnderLastRow(alloc, &runtime, append_transition.document_append.bytes, "five", "six");
 }
 
 test "stable origin projection rebase wide to narrow retains debt until exhausted" {
@@ -2687,7 +2716,7 @@ test "stable origin projection rebase wide to narrow retains debt until exhauste
         .committed_cursor_row = repeated_transition.cursor_row,
         .committed_cursor_col = repeated_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
-        .cut = scrollCutForTest(repeated_transition.cursor_row, 0),
+        .cut = scrollCutForTest(),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     var recovery = runtime.transcriptCommitDiagnostic();
@@ -2746,6 +2775,7 @@ test "stable origin projection rebase wide to narrow retains debt until exhauste
         recovery.state,
     );
     try std.testing.expectEqual(@as(u16, 0), recovery.remaining_inline_rows);
+    try std.testing.expect(runtime.transcript_commit_state.stable.cursor_line_end_owed);
 
     var append_source = try testSource(alloc, grown_flow, runtime.layout.cols);
     defer append_source.deinit(alloc);
@@ -2775,11 +2805,15 @@ test "stable origin projection rebase wide to narrow retains debt until exhauste
         append_scroll_plan,
     );
     defer append_transition.deinit(alloc);
+    // `base` is the transcript area's last row and ends with a line feed, so
+    // the cursor stays at the end of its text and still owes that line end:
+    // the append writes it first (FXC-4077).
     try expectDocumentWireEqualsLogical(
         alloc,
-        grown_flow[flow.len..],
+        grown_flow[flow.len - 1 ..],
         append_transition.document_append.bytes,
     );
+    try expectAppendLandsUnderLastRow(alloc, &runtime, append_transition.document_append.bytes, "base", "next");
 }
 
 test "overlay frame retains an exact-end measured history floor after reset" {
@@ -3054,7 +3088,10 @@ test "measured history origin matrix restores hard soft wide and folded sources"
     }
 }
 
-test "positive measured shrink retains split source origin without exact endpoint" {
+test "a split selection commits no stable anchor, so a measured shrink after it has no origin" {
+    // A split view shows rows that do not follow each other in the flow, so
+    // its commit leaves no anchor and the flow unwritten (FXC-4206); a
+    // resize after it has no committed view to measure from.
     const alloc = std.testing.allocator;
     const flow =
         "line 00 abcdefghij\n" ++
@@ -3095,6 +3132,8 @@ test "positive measured shrink retains split source origin without exact endpoin
         wide_prepared.cursor.cursor_col,
         705,
     );
+    try std.testing.expect(runtime.transcript_commit_state == .invalid);
+    try std.testing.expect(runtime.flow_unwritten);
 
     runtime.layout = transcriptTestLayout(12, 8, 4);
     runtime.resize_history_row_delta = 2;
@@ -3106,11 +3145,7 @@ test "positive measured shrink retains split source origin without exact endpoin
         &narrow_source,
     );
     defer narrow_prepared.deinit(alloc);
-    const origin = narrow_prepared.measured_history_origin orelse
-        return error.TestExpectedMeasuredHistoryOrigin;
-    try std.testing.expectEqual(@as(u16, 24), origin.source_cols);
-    try std.testing.expectEqual(source_origin, origin.source_visual_offset);
-    try std.testing.expect(origin.endpoint == null);
+    try std.testing.expect(narrow_prepared.measured_history_origin == null);
 }
 
 test "zero measured history controls do not consume a nonqualifying origin" {
@@ -4213,7 +4248,7 @@ test "invalid origin partial recovery rebases until complete repaint then append
         .committed_cursor_row = first_transition.cursor_row,
         .committed_cursor_col = first_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
-        .cut = scrollCutForTest(first_transition.cursor_row, 0),
+        .cut = scrollCutForTest(),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     var recovery = runtime.transcriptCommitDiagnostic();
@@ -4268,7 +4303,7 @@ test "invalid origin partial recovery rebases until complete repaint then append
         .committed_cursor_row = repeated_transition.cursor_row,
         .committed_cursor_col = repeated_transition.cursor_col,
         .shadow_state = .terminal_partial_write,
-        .cut = scrollCutForTest(repeated_transition.cursor_row, 0),
+        .cut = scrollCutForTest(),
         .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
     });
     recovery = runtime.transcriptCommitDiagnostic();
@@ -6909,11 +6944,12 @@ test "clearTranscript frees entries and command output blocks" {
     try runtime.writeCommandOutputChunk(alloc, &metrics, styles, .stdout, "hidden-command-line\n", true);
     try runtime.flushCommandOutputSummary(alloc, &metrics, styles, true);
 
-    runtime.installed_flow_unwritten = true;
+    runtime.flow_unwritten = true;
     runtime.clearTranscript(alloc);
 
-    // Every entry is gone, so no resumed row is owed any more.
-    try std.testing.expect(!runtime.installed_flow_unwritten);
+    // Every entry is gone: the notebook holds a fresh flow, and the terminal
+    // holds none of its rows.
+    try std.testing.expect(runtime.flow_unwritten);
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.entries.items.len);
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.folded_command_blocks.items.len);
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.command_output_blocks.items.len);
@@ -7551,7 +7587,7 @@ test "appendUserTurnOwnedWithSkillTokens stores selected skill metadata for refl
     const rendered = try renderEntriesToBytes(alloc, runtime.notebook.entries.items, 80);
     defer alloc.free(rendered);
     try std.testing.expect(std.mem.find(u8, rendered, "$review then ") != null);
-    try std.testing.expect(std.mem.find(u8, rendered, "\x1b[38;5;252mreview") != null);
+    try std.testing.expect(std.mem.find(u8, rendered, shared_theme.fx_dark.user_card_accent_style ++ "review") != null);
     try std.testing.expect(std.mem.find(u8, rendered, "$review then $review") == null);
 }
 
@@ -8703,13 +8739,238 @@ test "writeTranscriptClassified records raw entry class" {
     try std.testing.expectEqual(RawEntryClass.question_resolution, runtime.notebook.entries.items[0].raw_bytes.class);
 }
 
-test "Esc's Cancelling line becomes Cancelled in place once the cancel is saved, or is followed by it (D108)" {
+test "a pinned line takes no replaceable line's place, so a later trailing replace leaves it as it is" {
+    // #6146's deep review: the pinned line kept the replaceable state of the
+    // line before it, so the next trailing replace, such as a status line's,
+    // overwrote Esc's "Cancelling…".
+    const alloc = std.testing.allocator;
+    var runtime: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
+    defer runtime.deinit(alloc);
+    var metrics = Metrics{};
+    _ = try runtime.appendReplaceableTranscriptLine(alloc, &metrics, "STATUS_ONE\n");
+    const pinned = try runtime.appendPinnedLine(alloc, "PINNED_LINE\n", .turn_cancellation);
+    try std.testing.expect(!runtime.notebook.replaceable_last_line);
+    try std.testing.expect(!try runtime.replaceTrailingTranscriptLine(alloc, &metrics, "STATUS_TWO\n"));
+    try std.testing.expect(try runtime.settlePinnedLine(alloc, pinned, "SETTLED_LINE\n"));
+    try std.testing.expect(!try runtime.replaceTrailingTranscriptLine(alloc, &metrics, "STATUS_TWO\n"));
+    var source = try runtime.prepareTranscriptSource(alloc, null);
+    defer source.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "STATUS_ONE") != null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "SETTLED_LINE") != null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "STATUS_TWO") == null);
+}
+
+/// A runtime whose tail is a replaceable line, for the tests below of each
+/// write that changes the tail.
+fn runtimeWithReplaceableLine(alloc: std.mem.Allocator, metrics: *Metrics) !TranscriptRuntime {
+    var runtime: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
+    errdefer runtime.deinit(alloc);
+    _ = try runtime.appendReplaceableTranscriptLine(alloc, metrics, "STATUS_ONE\n");
+    try std.testing.expect(runtime.notebook.replaceable_last_line);
+    return runtime;
+}
+
+/// The next trailing replace writes nothing, and the transcript still shows
+/// `kept`.
+fn expectReplaceLeavesTail(runtime: *TranscriptRuntime, metrics: *Metrics, kept: []const u8) !void {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(!runtime.notebook.replaceable_last_line);
+    try std.testing.expect(runtime.replaceableEntryId() == null);
+    try std.testing.expect(!try runtime.replaceTrailingTranscriptLine(alloc, metrics, "STATUS_TWO\n"));
+    var source = try runtime.prepareTranscriptSource(alloc, null);
+    defer source.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, source.bytes, kept) != null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "STATUS_TWO") == null);
+}
+
+/// Runs `write` with each allocation refused in turn, on a runtime whose tail
+/// is a replaceable line and whose entries list has no spare room. A write
+/// that fails and leaves that line at the tail leaves it replaceable, as it
+/// was; one that moved the tail ends it.
+fn expectFailedWriteKeepsReplaceableLine(comptime write: fn (*TranscriptRuntime, std.mem.Allocator) anyerror!void) !void {
+    const alloc = testing_allocator.no_resize;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var metrics = Metrics{};
+        var runtime: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
+        defer runtime.deinit(alloc);
+        const line = try runtime.appendReplaceableTranscriptLine(alloc, &metrics, "STATUS_ONE\n");
+        const start = runtime.notebook.replaceable_start;
+        runtime.notebook.entries.shrinkAndFree(alloc, runtime.notebook.entries.items.len);
+
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        write(&runtime, failing.allocator()) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            const entries = runtime.notebook.entries.items;
+            if (entries[entries.len - 1].id() == line) {
+                try std.testing.expectEqual(line, runtime.replaceableEntryId().?);
+                try std.testing.expectEqual(start, runtime.notebook.replaceable_start);
+            } else try std.testing.expect(!runtime.notebook.replaceable_last_line);
+            continue;
+        };
+        // A write can swallow a failed allocation that is only a spare
+        // capacity's shrink, so success after the refusal still counts.
+        try std.testing.expect(runtime.replaceableEntryId() == null);
+        if (!failing.has_induced_failure) return;
+    }
+}
+
+test "a turn's summary that fails an allocation keeps the replaceable line before it" {
+    // #6290's deep review: each append ended the line before its own write
+    // could fail.
+    try expectFailedWriteKeepsReplaceableLine(struct {
+        fn write(runtime: *TranscriptRuntime, alloc: std.mem.Allocator) !void {
+            _ = try runtime.appendTurnSummaryEntry(alloc, .{ .turn_duration_ms = 61_000 });
+        }
+    }.write);
+}
+
+test "a user prompt that fails an allocation keeps the replaceable line before it" {
+    try expectFailedWriteKeepsReplaceableLine(struct {
+        fn write(runtime: *TranscriptRuntime, alloc: std.mem.Allocator) !void {
+            const text = try alloc.dupe(u8, "USER_PROMPT");
+            _ = try runtime.appendUserTurnOwned(alloc, .{ .text = text, .images = &.{} });
+        }
+    }.write);
+}
+
+test "a reply that fails an allocation keeps the replaceable line before it" {
+    try expectFailedWriteKeepsReplaceableLine(struct {
+        fn write(runtime: *TranscriptRuntime, alloc: std.mem.Allocator) !void {
+            _ = try runtime.appendAssistantTurnEntry(alloc);
+        }
+    }.write);
+}
+
+test "a raw line that fails an allocation keeps the replaceable line before it" {
+    try expectFailedWriteKeepsReplaceableLine(struct {
+        fn write(runtime: *TranscriptRuntime, alloc: std.mem.Allocator) !void {
+            _ = try transcript_store.appendRawTranscriptEntryClassified(runtime, alloc, "RAW_LINE\n", .question_resolution);
+        }
+    }.write);
+}
+
+test "a notice that fails an allocation keeps the replaceable line before it" {
+    try expectFailedWriteKeepsReplaceableLine(struct {
+        fn write(runtime: *TranscriptRuntime, alloc: std.mem.Allocator) !void {
+            _ = try runtime.appendSemanticNotice(alloc, .{ .topic = "", .tone = .neutral, .body = "NOTICE_LINE" });
+        }
+    }.write);
+}
+
+test "a rewrite of the replaceable line too long for the transcript is an error, and changes nothing" {
+    // #6290's deep review: the line's start was the transcript's length less
+    // the line's, which underflowed when the cap trimmed the transcript
+    // shorter than the line.
+    const alloc = std.testing.allocator;
+    var metrics = Metrics{};
+    var runtime = try runtimeWithReplaceableLine(alloc, &metrics);
+    defer runtime.deinit(alloc);
+    runtime.notebook.max_transcript_bytes = 32;
+    const line = runtime.replaceableEntryId().?;
+    const start = runtime.notebook.replaceable_start;
+    const long = text_utils.repeat("L", 64) ++ "\n";
+    try std.testing.expectError(error.ReplaceableLineTooLong, runtime.updateRawBytesEntry(alloc, line, long));
+    try std.testing.expectEqual(line, runtime.replaceableEntryId().?);
+    try std.testing.expectEqual(start, runtime.notebook.replaceable_start);
+    var source = try runtime.prepareTranscriptSource(alloc, null);
+    defer source.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "STATUS_ONE") != null);
+}
+
+test "a turn's summary ends the replaceable line, so a later trailing replace leaves it as it is" {
+    const alloc = std.testing.allocator;
+    var metrics = Metrics{};
+    var runtime = try runtimeWithReplaceableLine(alloc, &metrics);
+    defer runtime.deinit(alloc);
+    _ = try runtime.appendTurnSummaryEntry(alloc, .{ .turn_duration_ms = 61_000 });
+    try expectReplaceLeavesTail(&runtime, &metrics, "1m 1s");
+}
+
+test "a notice ends the replaceable line, so a later trailing replace leaves it as it is" {
+    const alloc = std.testing.allocator;
+    var metrics = Metrics{};
+    var runtime = try runtimeWithReplaceableLine(alloc, &metrics);
+    defer runtime.deinit(alloc);
+    _ = try runtime.appendSemanticNotice(alloc, .{ .topic = "", .tone = .neutral, .body = "NOTICE_LINE" });
+    try expectReplaceLeavesTail(&runtime, &metrics, "NOTICE_LINE");
+}
+
+test "a user prompt ends the replaceable line, so a later trailing replace leaves it as it is" {
+    const alloc = std.testing.allocator;
+    var metrics = Metrics{};
+    var runtime = try runtimeWithReplaceableLine(alloc, &metrics);
+    defer runtime.deinit(alloc);
+    _ = try runtime.appendUserTurnOwned(alloc, .{ .text = try alloc.dupe(u8, "USER_PROMPT"), .images = &.{} });
+    try expectReplaceLeavesTail(&runtime, &metrics, "USER_PROMPT");
+}
+
+test "a raw line inserted at the tail ends the replaceable line, so a later trailing replace leaves it as it is" {
+    const alloc = std.testing.allocator;
+    var metrics = Metrics{};
+    var runtime = try runtimeWithReplaceableLine(alloc, &metrics);
+    defer runtime.deinit(alloc);
+    const tail = runtime.replaceableEntryId().?;
+    _ = (try runtime.insertRawBytesEntryClassifiedAfter(alloc, tail, try alloc.dupe(u8, "INSERTED_LINE\n"), .question_resolution)).?;
+    try runtime.rebuildTranscriptCacheFromEntries(alloc, "test insert");
+    try expectReplaceLeavesTail(&runtime, &metrics, "INSERTED_LINE");
+}
+
+test "a pinned tool status moved to the tail ends the replaceable line, so a later trailing replace leaves it as it is" {
+    const alloc = std.testing.allocator;
+    var metrics = Metrics{};
+    var runtime: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
+    defer runtime.deinit(alloc);
+    const status = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, "● Read notes.txt\n");
+    _ = try runtime.appendReplaceableTranscriptLine(alloc, &metrics, "STATUS_ONE\n");
+    try std.testing.expect(try transcript_store.replacePinnedToolStatusAtEndAtomic(&runtime, alloc, status, "● Read notes.txt (2 lines)\n"));
+    try expectReplaceLeavesTail(&runtime, &metrics, "(2 lines)");
+}
+
+test "a rewrite of a tail line that the replace did not write keeps it out of the replace" {
+    // `updateRawBytesEntry` made any tail line replaceable, a pinned one too.
+    const alloc = std.testing.allocator;
+    var metrics = Metrics{};
+    var runtime = try runtimeWithReplaceableLine(alloc, &metrics);
+    defer runtime.deinit(alloc);
+    const pinned = try runtime.appendPinnedLine(alloc, "PINNED_LINE\n", .turn_cancellation);
+    try std.testing.expect(try runtime.updateRawBytesEntry(alloc, pinned, "REWRITTEN_LINE\n"));
+    try expectReplaceLeavesTail(&runtime, &metrics, "REWRITTEN_LINE");
+}
+
+test "a rewrite of the replaceable line keeps it replaceable" {
+    const alloc = std.testing.allocator;
+    var metrics = Metrics{};
+    var runtime = try runtimeWithReplaceableLine(alloc, &metrics);
+    defer runtime.deinit(alloc);
+    const line = runtime.replaceableEntryId().?;
+    try std.testing.expect(try runtime.updateRawBytesEntry(alloc, line, "STATUS_REWRITTEN\n"));
+    try std.testing.expectEqual(line, runtime.replaceableEntryId().?);
+    try std.testing.expect(try runtime.replaceTrailingTranscriptLine(alloc, &metrics, "STATUS_TWO\n"));
+    var source = try runtime.prepareTranscriptSource(alloc, null);
+    defer source.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "STATUS_TWO") != null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "STATUS_REWRITTEN") == null);
+}
+
+test "a drop of the replaceable line ends it, so a later trailing replace leaves the line before it as it is" {
+    const alloc = std.testing.allocator;
+    var metrics = Metrics{};
+    var runtime: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
+    defer runtime.deinit(alloc);
+    _ = try transcript_store.appendRawTranscriptEntryClassified(&runtime, alloc, "EARLIER_LINE\n", .question_resolution);
+    const line = try runtime.appendReplaceableTranscriptLine(alloc, &metrics, "STATUS_ONE\n");
+    try std.testing.expect(try transcript_store.dropEntriesAtomic(&runtime, alloc, &.{line}));
+    try expectReplaceLeavesTail(&runtime, &metrics, "EARLIER_LINE");
+}
+
+test "Esc's Cancelling line becomes Cancelled in place once the cancel is saved, wherever later lines put it (D108)" {
     const alloc = std.testing.allocator;
     var runtime: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
     defer runtime.deinit(alloc);
     var metrics = Metrics{};
     try runtime.writeTranscript(alloc, &metrics, "KEPT_PART\n", true);
-    try runtime.writeTurnCancelling(alloc, &metrics, .ask);
+    const line = try runtime.writeTurnCancelling(alloc, &metrics, .ask);
     {
         var source = try runtime.prepareTranscriptSource(alloc, null);
         defer source.deinit(alloc);
@@ -8718,7 +8979,7 @@ test "Esc's Cancelling line becomes Cancelled in place once the cancel is saved,
         try std.testing.expect(std.mem.find(u8, source.bytes, "Cancelling") != null);
         try std.testing.expect(std.mem.find(u8, source.bytes, "Cancelled") == null);
     }
-    try runtime.finishTurnCancelling(alloc, &metrics, .ask);
+    try runtime.finishTurnCancelling(alloc, &metrics, line, .ask);
     {
         var source = try runtime.prepareTranscriptSource(alloc, null);
         defer source.deinit(alloc);
@@ -8726,21 +8987,36 @@ test "Esc's Cancelling line becomes Cancelled in place once the cancel is saved,
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source.bytes, "Cancelled"));
     }
 
-    // A line that came after "Cancelling" stays, and "Cancelled" follows it.
+    // A line that came after "Cancelling" stays below it, and "Cancelled"
+    // takes the Cancelling line's own place.
     var later: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
     defer later.deinit(alloc);
     var later_metrics = Metrics{};
-    try later.writeTurnCancelling(alloc, &later_metrics, .ask);
+    const later_line = try later.writeTurnCancelling(alloc, &later_metrics, .ask);
     try later.writeTranscript(alloc, &later_metrics, "LATER_LINE\n", true);
-    try later.finishTurnCancelling(alloc, &later_metrics, .ask);
+    try later.finishTurnCancelling(alloc, &later_metrics, later_line, .ask);
     var source = try later.prepareTranscriptSource(alloc, null);
     defer source.deinit(alloc);
     const later_at = std.mem.find(u8, source.bytes, "LATER_LINE").?;
     const cancelled_at = std.mem.find(u8, source.bytes, "Cancelled").?;
-    try std.testing.expect(later_at < cancelled_at);
-    // One cancel asks what fx can do differently once, on its first line.
+    try std.testing.expect(cancelled_at < later_at);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "Cancelling") == null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source.bytes, "Cancelled"));
+    // One cancel asks what fx can do differently once, on its own line.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source.bytes, "What can fx do differently?"));
     try std.testing.expect(std.mem.find(u8, source.bytes, "What can fx do differently?").? < later_at);
+
+    // When the line is gone, as after a clear, "Cancelled" goes below.
+    var cleared: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
+    defer cleared.deinit(alloc);
+    var cleared_metrics = Metrics{};
+    const cleared_line = try cleared.writeTurnCancelling(alloc, &cleared_metrics, .ask);
+    cleared.clearTranscript(alloc);
+    try cleared.finishTurnCancelling(alloc, &cleared_metrics, cleared_line, .ask);
+    var cleared_source = try cleared.prepareTranscriptSource(alloc, null);
+    defer cleared_source.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, cleared_source.bytes, "Cancelled"));
+    try std.testing.expect(std.mem.find(u8, cleared_source.bytes, "Cancelling") == null);
 }
 
 test "a call's Ctrl+O line that comes after the turn's Cancelled line goes above it, and the inline rows stay" {
@@ -10309,9 +10585,9 @@ test "current compact projection groups tool rows without mutating entries" {
     try std.testing.expect(std.mem.find(
         u8,
         compact.bytes,
-        "\x1b[38;5;255m●\x1b[0m \x1b[38;5;245mRead a file\x1b[0m\n" ++
-            "\x1b[38;5;245m├ Read file\x1b[0m\n" ++
-            "\x1b[38;5;245m└ \x1b[38;5;245mEdit failed\x1b[0m\x1b[38;5;245m\x1b[0m",
+        shared_theme.fx_dark.user_card_marker_style ++ "●\x1b[0m " ++ shared_theme.fx_dark.statusline_style ++ "Read a file\x1b[0m\n" ++
+            shared_theme.fx_dark.statusline_style ++ "├ Read file\x1b[0m\n" ++
+            shared_theme.fx_dark.statusline_style ++ "└ " ++ shared_theme.fx_dark.dim_style ++ "Edit failed\x1b[0m" ++ shared_theme.fx_dark.statusline_style ++ "\x1b[0m",
     ) != null);
     try std.testing.expectEqual(entry_count, runtime.notebook.entries.items.len);
 }
@@ -11612,7 +11888,7 @@ test "completed tool status projection keeps lifecycle styling without activity 
     try expectRawEntryBytes(
         &runtime,
         runtime.notebook.entries.items[0].raw_bytes.id,
-        "\x1b[38;5;250m●\x1b[0m Ran pwd\x1b[0m \x1b[38;5;245mpwd\x1b[0m\n",
+        shared_theme.fx_dark.system_notice_text_style ++ "●\x1b[0m Ran pwd\x1b[0m \x1b[38;5;245mpwd\x1b[0m\n",
     );
     try std.testing.expect(runtime.activityProjection() == .none);
     try std.testing.expectEqual(@as(usize, 0), runtime.toolActivityRecordCount());
@@ -13793,7 +14069,7 @@ test "a rewrite inside rows owed behind the live view still gets every row writt
     defer runtime.deinit(alloc);
     // A resumed flow's first frame paints the live view and owes every row
     // above it.
-    runtime.installed_flow_unwritten = true;
+    runtime.flow_unwritten = true;
     try commitRecoveredFrameForTest(&runtime, alloc, recovered_grown_flow);
     const first = runtime.transcript_commit_state.stable;
     try std.testing.expectEqual(@as(u32, 0), first.history_visual_offset);
@@ -14609,8 +14885,8 @@ test "grouped completed command rows shell-highlight quoted strings over the row
     // The action label keeps the row's ambient style; the command verb and
     // quoted string pick up syntax palette colors and return to the row base
     // after their closes.
-    try std.testing.expect(std.mem.find(u8, source.bytes, "Ran \x1b[38;5;245m\x1b[38;5;252mprintf\x1b[39m\x1b[38;5;245m") != null);
-    try std.testing.expect(std.mem.find(u8, source.bytes, "\x1b[38;5;250m'hello world'\x1b[39m\x1b[38;5;245m") != null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "Ran " ++ shared_theme.fx_dark.statusline_style ++ shared_theme.fx_dark.syntax.function_style ++ "printf\x1b[39m" ++ shared_theme.fx_dark.statusline_style) != null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, shared_theme.fx_dark.syntax.string_style ++ "'hello world'\x1b[39m" ++ shared_theme.fx_dark.statusline_style) != null);
 }
 
 test "multi-word command labels stay intact when a syntax token follows" {
@@ -14640,10 +14916,10 @@ test "multi-word command labels stay intact when a syntax token follows" {
 
     // A first-space split would open the base style between "Timed" and
     // "out"; the recorded label keeps both words ahead of the base open.
-    try std.testing.expect(std.mem.find(u8, source.bytes, "Timed out \x1b[38;5;245m") != null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "Timed out " ++ shared_theme.fx_dark.statusline_style) != null);
     // The command word colors; the bare number argument stays plain.
-    try std.testing.expect(std.mem.find(u8, source.bytes, "\x1b[38;5;252msleep\x1b[39m") != null);
-    try std.testing.expect(std.mem.find(u8, source.bytes, "\x1b[38;5;250m5\x1b[39m") == null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, shared_theme.fx_dark.syntax.function_style ++ "sleep\x1b[39m") != null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, shared_theme.fx_dark.syntax.number_style ++ "5\x1b[39m") == null);
 }
 
 test "retint rewrites custom theme colors on a variant flip" {
@@ -14941,4 +15217,95 @@ test "rewrite publication keeps the frozen prefix when a finished turn holds a h
     var resumed = try source_preparation.prepareTranscriptSource(&runtime, alloc, null);
     resumed.deinit(alloc);
     try std.testing.expectEqual(misses, runtime.frozen_prefix.misses);
+}
+
+fn isTrimmedPlaceholder(entry: transcript_blocks.TranscriptEntry) bool {
+    return entry == .raw_bytes and entry.raw_bytes.class == .command_output and
+        entry.raw_bytes.tail_trimmed and entry.raw_bytes.bytes.len == 0;
+}
+
+fn holdsEntry(runtime: *const TranscriptRuntime, entry_id: u32) bool {
+    for (runtime.notebook.entries.items) |entry| if (entry.id() == entry_id) return true;
+    return false;
+}
+
+test "compacting trimmed command output past a page keeps the Ctrl+O anchor and a pinned row" {
+    // From #6159's deep review: no test reached either guard past a page.
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io_mod.getIo(), "session", std.Io.File.Permissions.fromMode(0o700));
+    var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{ .iterate = true, .follow_symlinks = false });
+    defer session_dir.close(io_mod.getIo());
+    const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
+    defer alloc.free(session_path);
+    var capability = try session_child_store.SessionChildCapability.initForTesting(alloc, session_dir, session_path, .writable, .{});
+    defer capability.deinit();
+
+    const line_count = 700;
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(alloc);
+    for (1..line_count + 1) |line| {
+        var buffer: [32]u8 = undefined;
+        try output.appendSlice(alloc, try std.mem.print(&buffer, "ROW_{d:03}\n", .{line}));
+    }
+    var capture_arena = std.heap.ArenaAllocator.init(alloc);
+    defer capture_arena.deinit();
+    var capture = try command_replay_store.Capture.create(capture_arena.allocator(), 8, &capability);
+    capture.appendAccepted(capture_arena.allocator(), .stdout, output.items);
+    const replay = capture.retain(capture_arena.allocator()) orelse return error.TestExpectedReplay;
+    const descriptor = switch (replay) {
+        .available => |value| value,
+        .unavailable => return error.TestExpectedAvailableReplay,
+    };
+    // Best-effort artifact cleanup; `tmp.cleanup()` removes the directory.
+    defer capability.delete(.command_artifacts, descriptor.handle) catch {};
+
+    var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(80, 24, 20) };
+    defer runtime.deinit(alloc);
+    var metrics: Metrics = .{};
+    const styles: Styles = .{ .system_notice_label_style = "", .system_notice_text_style = "", .reset_style = "", .dim_style = "", .red_style = "" };
+    const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "cmd-700" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf\"}",
+    } });
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, styles, id, .stdout, output.items, true);
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = id,
+        .outcome = .{ .kind = .completed, .summary = "Ran printf" },
+        .result_memory = .{ .command_output_replay = replay },
+    } });
+
+    // Two trimmed rows, each more than a page into its own run.
+    var run_position: usize = 0;
+    var anchor_id: ?u32 = null;
+    var pinned_id: ?u32 = null;
+    var placeholders_before: usize = 0;
+    for (runtime.notebook.entries.items) |*entry| {
+        if (!isTrimmedPlaceholder(entry.*)) continue;
+        placeholders_before += 1;
+        run_position += 1;
+        if (run_position == 300) anchor_id = entry.id();
+        if (run_position == 600) {
+            entry.raw_bytes.lifecycle_pinned = true;
+            pinned_id = entry.id();
+        }
+    }
+    try std.testing.expect(placeholders_before > 600);
+    runtime.full_transcript.anchor_entry_id = anchor_id.?;
+
+    try runtime.flushCommandOutputSummaryForLifecycle(alloc, &metrics, styles, id, true);
+
+    var placeholders_after: usize = 0;
+    for (runtime.notebook.entries.items) |entry| {
+        if (isTrimmedPlaceholder(entry)) placeholders_after += 1;
+    }
+    try std.testing.expect(placeholders_after < placeholders_before);
+    try std.testing.expect(holdsEntry(&runtime, anchor_id.?));
+    try std.testing.expect(holdsEntry(&runtime, pinned_id.?));
+    try std.testing.expectEqual(anchor_id, runtime.fullTranscriptAnchorEntryId());
 }

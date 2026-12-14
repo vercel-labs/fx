@@ -10,6 +10,9 @@ import { collectFiles, runGit, waitForCondition } from "./fixtures/shared-helper
 import { PtySession } from "./pty-session";
 import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, processRuns, shellQuote, startFakeGateway, TmuxSession, tmuxAvailable, answeredToolRun } from "./tmux-helpers";
 import { bunSpawnFx } from "./fx-spawn";
+import { acceptedLineCounts, onlySessionId } from "./saved-sessions";
+import { bearer, fxLoginPath, startFakeIssuer, storedFxLoginToken, writeFxLogin } from "./fx-login-fakes";
+import { runTrace } from "./trace-report";
 
 const TIMEOUT_MS = 30_000;
 const MODEL = "glm-model";
@@ -674,6 +677,30 @@ describe("fx mod add", () => {
 
       const listed = await listJson(f);
       expect(listed.mods[0]).toMatchObject({ name: "glm", pinned: false, commit: head(repo) });
+    } finally { f.close(); }
+  }, 60000);
+
+  test("git gets none of the fx mcp call access an outer fx's command gave this fx", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const repo = makeRepo(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      // A git first on PATH that notes what it was given, then runs the real git.
+      const found = spawnSync("/bin/sh", ["-c", "command -v git"], { encoding: "utf8" });
+      expect(found.status).toBe(0);
+      const realGit = found.stdout.trim();
+      const bin = join(f.home, "bin");
+      const seenPath = join(f.home, "git-seen.txt");
+      writeFile(bin, "git", `#!/bin/sh\nprintf 'socket=%s token=%s prompt=%s\\n' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN" "$GIT_TERMINAL_PROMPT" >> '${seenPath}'\nexec '${realGit}' "$@"\n`, true);
+      // An outer fx's command started this fx, so fx's own environment holds that command's access to the outer chat.
+      const outer = { FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "ab".repeat(32) };
+      const added = await runFx(["mod", "add", "--yes", `file://${repo}`], {
+        cwd: f.workspace, env: { ...f.env, ...outer, PATH: `${bin}:${process.env.PATH ?? ""}` }, timeoutMs: 20000,
+      });
+      expect(added.code, added.stderr).toBe(0);
+      const seen = readFileSync(seenPath, "utf8").trim().split("\n");
+      expect(seen.length).toBeGreaterThan(0);
+      // Each git fx ran still got the rest of what fx gives it, such as its prompts turned off.
+      for (const line of seen) expect(line).toBe("socket= token= prompt=0");
     } finally { f.close(); }
   }, 60000);
 
@@ -1991,6 +2018,8 @@ describe("mods change a running fx", () => {
       expect(pane).not.toMatch(/^┃ \/trace/m);
       expect(readFileSync(tracePath, "utf8")).toMatch(/event=pending_prompt_local_command_routed turn_id=\d+ phase=adopted/);
 
+      // With the pins free the skill refresh ends, and the waiting prompt goes out.
+      held.locks.release();
       await held.session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
     } finally {
       held?.locks.release();
@@ -2277,6 +2306,8 @@ describe("mods change a running fx", () => {
       expect(f.requests.length).toBe(first);
       expect(readFileSync(tracePath, "utf8")).toMatch(/event=prompt_held_for_pending turn_id=\d+ phase=adopted held=1/);
 
+      // With the pins free the skill refresh ends, and the first prompt goes out with the second behind it.
+      held.locks.release();
       await held.session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
       // A plain held prompt joins the first prompt's turn: one request carries
       // both, the second after the first as the person's steering.
@@ -2451,6 +2482,190 @@ describe("mods change a running fx", () => {
     }
   }, 90000);
 
+  test.skipIf(!tmuxAvailable())("a prompt that waits for a skill refresh keeps its credential from /provider vercel oauth: the Vercel sign-in waits, and opens once Ctrl+C withdrew the prompt", async () => {
+    // The prompt passed its credential check for the configured connection `local`. With no Vercel login saved,
+    // /provider vercel oauth signs in to Vercel, which would change the credential under the prompt, so it waits
+    // (`src/core/app/app_auth_runtime.zig` refuseCredentialChange). Once Ctrl+C withdrew the prompt, nothing holds
+    // the credential, and the same command opens the sign-in (R4.8).
+    const f = fixture();
+    const tracePath = join(f.home, "fx-trace.log");
+    // A device-flow issuer whose code is never approved, so an opened sign-in waits for authorization.
+    const deviceRequests: string[] = [];
+    const issuer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const url = new URL(request.url);
+        const base = `http://127.0.0.1:${issuer.port}`;
+        switch (url.pathname) {
+          case "/.well-known/openid-configuration":
+            return Response.json({ issuer: base, device_authorization_endpoint: `${base}/oauth/device`, token_endpoint: `${base}/oauth/token`, revocation_endpoint: `${base}/oauth/revoke` });
+          case "/oauth/device":
+            deviceRequests.push(url.pathname);
+            return Response.json({ device_code: "device-code", user_code: "TEST-CODE", verification_uri: `${base}/verify`, verification_uri_complete: `${base}/verify?code=TEST-CODE`, expires_in: 60, interval: 1 });
+          case "/oauth/token":
+            return Response.json({ error: "authorization_pending" }, { status: 400 });
+          default:
+            return new Response("not found", { status: 404 });
+        }
+      },
+    });
+    const signInOpened = (pane: string) => pane.includes("Sign in with Vercel");
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath, {
+        env: { FX_NO_OPEN_BROWSER: "1", FX_DISABLE_KEYCHAIN: "1", FX_TEST_OAUTH_ISSUER_URL: `http://127.0.0.1:${issuer.port}` },
+      });
+      const session = held.session;
+      await sendAndWaitForAdoption(session, tracePath, "configured prompt waits");
+      expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
+
+      const signInWaits = "Vercel sign-in is unavailable until active and queued work finishes.";
+      await session.sendText("/provider vercel oauth");
+      expect(await waitForPane(session, p => p.includes(signInWaits) || signInOpened(p))).toContain(signInWaits);
+      expect(signInOpened(await session.capturePane())).toBe(false);
+      expect(deviceRequests).toHaveLength(0);
+      expect(f.requests.filter(request => request.path === "/v1/chat/completions")).toHaveLength(0);
+
+      // Ctrl+C withdraws the waiting prompt, so nothing holds the credential now: the sign-in opens.
+      await session.sendKeys("C-c");
+      expect(await waitForPane(session, p => !p.includes("Loading skills"))).not.toContain("Loading skills");
+      await session.sendText("/provider vercel oauth");
+      expect(signInOpened(await waitForPane(session, p => signInOpened(p) || p.split(signInWaits).length > 2))).toBe(true);
+      expect(await waitForCondition(() => deviceRequests.length > 0, TIMEOUT_MS)).toBe(true);
+      await session.sendKeys("Escape");
+      expect(await waitForPane(session, p => !signInOpened(p))).not.toContain("Sign in with Vercel");
+      expect(f.requests.filter(request => request.path === "/v1/chat/completions")).toHaveLength(0);
+      expect(readFileSync(tracePath, "utf8")).not.toContain("ConfiguredProviderCredentialRequired");
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      issuer.stop(true);
+      f.close();
+    }
+  }, 90000);
+
+  /** The Vercel provider for `f`, with the saved fx login as its credential (no `AI_GATEWAY_API_KEY`). */
+  function useVercelLogin(f: Fixture, issuerUrl: string, gateway: ReturnType<typeof startFakeGateway>): Record<string, string | undefined> {
+    delete (f.settings as Record<string, unknown>).provider;
+    f.save();
+    writeFxLogin(f.home, issuerUrl, "launch-token");
+    return {
+      AI_GATEWAY_API_KEY: undefined, FX_DISABLE_KEYCHAIN: "1", FX_MODEL: FAKE_GATEWAY_MODEL, FX_NO_OPEN_BROWSER: "1",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_TEST_OAUTH_ISSUER_URL: issuerUrl, FX_OAUTH_CLIENT_ID: "test-client",
+    };
+  }
+
+  const signOutWaits = "Sign out is unavailable until active and queued work finishes.";
+
+  test.skipIf(!tmuxAvailable())("a prompt that waits for a skill refresh keeps its fx login from /logout: the sign-out waits, the login file stays, and the prompt goes out with the same bearer", async () => {
+    // The prompt passed its credential check on the saved fx login. /logout would delete that login under it, so it
+    // waits (`src/core/app/app_auth_runtime.zig` refuseCredentialChange, `.sign_out`, R4.8).
+    const f = fixture();
+    const tracePath = join(f.home, "fx-trace.log");
+    const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
+    const gateway = startFakeGateway([fakeGatewayFinalText("vercel reply after the refused sign-out")]);
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath, { env: useVercelLogin(f, issuer.issuerUrl, gateway) });
+      const session = held.session;
+      await sendAndWaitForAdoption(session, tracePath, "vercel prompt waits");
+      expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
+
+      await session.sendText("/logout");
+      expect(await waitForPane(session, p => p.includes(signOutWaits) || p.includes("Signed out of fx"))).toContain(signOutWaits);
+      expect(existsSync(fxLoginPath(f.home))).toBe(true);
+      expect(storedFxLoginToken(f.home)).toBe("launch-token");
+
+      // With the pins free the skill refresh ends, and the prompt goes out with the login its check chose.
+      held.locks.release();
+      await session.waitForReplyAndTurnEnd("vercel reply after the refused sign-out", TIMEOUT_MS);
+      const sent = gateway.requests.filter(request => request.body.includes("vercel prompt waits"));
+      expect(sent.length).toBeGreaterThan(0);
+      expect(sent.map(request => bearer(request.headers))).toEqual(sent.map(() => "launch-token"));
+      expect(issuer.refreshes).toHaveLength(0);
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      gateway.stop();
+      issuer.stop();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("while a prompt waits for a skill refresh, /logout codex still runs and the Vercel /logout waits, and once the prompt went out /logout signs out of fx", async () => {
+    // Only a sign-out of the selected provider changes the credential the prompt would use; a Codex sign-out leaves
+    // it as it is, and once the prompt went out nothing holds the fx login.
+    const f = fixture();
+    const tracePath = join(f.home, "fx-trace.log");
+    const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
+    const gateway = startFakeGateway([fakeGatewayFinalText("vercel reply before the sign-out")]);
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath, { env: useVercelLogin(f, issuer.issuerUrl, gateway) });
+      const session = held.session;
+      await sendAndWaitForAdoption(session, tracePath, "vercel prompt waits");
+      expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
+
+      await session.sendText("/logout codex");
+      expect(await waitForPane(session, p => p.includes("No Codex login session found.") || p.includes(signOutWaits))).toContain("No Codex login session found.");
+      await session.sendText("/logout");
+      expect(await waitForPane(session, p => p.includes(signOutWaits) || p.includes("Signed out of fx"))).toContain(signOutWaits);
+      expect(existsSync(fxLoginPath(f.home))).toBe(true);
+
+      held.locks.release();
+      await session.waitForReplyAndTurnEnd("vercel reply before the sign-out", TIMEOUT_MS);
+      await session.sendText("/logout");
+      expect(await waitForPane(session, p => p.includes("Signed out of fx"))).toContain("Signed out of fx");
+      expect(existsSync(fxLoginPath(f.home))).toBe(false);
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      gateway.stop();
+      issuer.stop();
+      f.close();
+    }
+  }, 90000);
+
+  test.skipIf(!tmuxAvailable())("a Vercel sign-in refused while a prompt waits for a skill refresh says in /trace why it waited, with no token", async () => {
+    // The refusal writes one sign-in trace line with its reason (`src/core/app/app_auth_runtime.zig`
+    // noteSignInRefused), which /trace keeps after the prompt went out.
+    const f = fixture(body => completion(body.model, "configured reply after the refused sign-in"));
+    const tracePath = join(f.home, "fx-trace.log");
+    const reports = join(f.home, "tmp");
+    mkdirSync(reports, { recursive: true });
+    const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
+    let held: Awaited<ReturnType<typeof launchWithHeldSkillRefresh>> | null = null;
+    try {
+      held = await launchWithHeldSkillRefresh(f, tracePath, {
+        env: { FX_NO_OPEN_BROWSER: "1", FX_DISABLE_KEYCHAIN: "1", FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl, TMPDIR: reports },
+      });
+      const session = held.session;
+      await sendAndWaitForAdoption(session, tracePath, "configured prompt waits");
+      expect(await waitForPane(session, p => p.includes("Loading skills"))).toContain("Loading skills");
+
+      const signInWaits = "Vercel sign-in is unavailable until active and queued work finishes.";
+      await session.sendText("/provider vercel oauth");
+      expect(await waitForPane(session, p => p.includes(signInWaits) || p.includes("Sign in with Vercel"))).toContain(signInWaits);
+      held.locks.release();
+      await session.waitForReplyAndTurnEnd("configured reply after the refused sign-in", TIMEOUT_MS);
+
+      const report = await runTrace(session, reports);
+      const refused = report.all("sign_in_event").filter(event => event.event === "sign_in_start");
+      expect(refused.map(event => ({ detail: event.detail, failed: event.failed }))).toEqual([
+        { detail: "outcome=refused provider=gateway reason=prompt_waits", failed: false },
+      ]);
+      for (const token of [f.env.AI_GATEWAY_API_KEY, f.env.FX_TEST_PROVIDER_TOKEN]) expect(report.text).not.toContain(token);
+    } finally {
+      held?.locks.release();
+      if (held) await held.session.kill();
+      issuer.stop();
+      f.close();
+    }
+  }, 90000);
+
   test.skipIf(!tmuxAvailable())("Ctrl+C on a prompt that waits for a skill refresh lets the prompt held behind it go", async () => {
     // The first held prompt takes the cancelled one's place, with its
     // turn-start hold (`src/core/app/input_submit_runtime.zig` cancelPendingSubmission).
@@ -2472,6 +2687,12 @@ describe("mods change a running fx", () => {
       const sent = sentSince(f, first);
       expect(sent).toContain("second while the first waits");
       expect(sent).not.toContain("first under locked pins");
+      // FXC-4084: each prompt was recorded when it left the composer. The cancelled one's record is withdrawn, so
+      // no resume gives it back, and the one that took its place keeps its own until its turn delivers it.
+      expect(acceptedLineCounts(f.home, onlySessionId(f.home))).toMatchObject({
+        "first under locked pins": { accepted: 1, delivered: 0, withdrawn: 1 },
+        "second while the first waits": { accepted: 1, delivered: 1, withdrawn: 0 },
+      });
     } finally {
       held?.locks.release();
       if (held) await held.session.kill();
@@ -2721,8 +2942,8 @@ describe("mod threats in the installed store", () => {
   // store would, and check the loader's own defense.
 
   test.skipIf(!tmuxAvailable())("a skill folder that links outside the mod does not load", async () => {
-    // Defense: the mod root is strict like the managed root, so `collectSkillEntries`
-    // skips a linked entry (`allow_linked` is false) in `skill_runtime.zig`.
+    // Defense: the mod root is strict like the managed root, so `appendSkillCandidate`
+    // in `skill_runtime.zig` follows no linked entry and reports `link_not_followed`.
     const f = fixture(() => completion("glm-model", "reply"));
     let session: TmuxSession | null = null;
     try {

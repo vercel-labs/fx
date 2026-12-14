@@ -200,7 +200,7 @@ function historyBatch(batch: number, config: Config): Response {
       toolName: "read_file",
       input: {
         path: "resume-tool-payload.txt",
-        line_start: (tool * 73) % 600,
+        start_line: (tool * 73) % 600,
         line_count: 200,
       },
     });

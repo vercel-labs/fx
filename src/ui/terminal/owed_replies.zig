@@ -9,6 +9,12 @@
 //! counts bytes: it never gives one back, ends a delivery, or lets the paste
 //! go on, so a reply shaped like one of these in a clipboard changes nothing
 //! but the notice.
+//!
+//! fx ask's probe owes the same replies when it gives up before the terminal
+//! answers: the background reply and its fence, then the answer to its plain
+//! cursor query, which it asks last. `ask_presentation.zig` reads them when
+//! they come, so the pty never echoes them into fx's output and the shell
+//! never reads them (FXC-4035).
 
 const std = @import("std");
 const cursor_probe = @import("cursor_probe.zig");
@@ -32,6 +38,10 @@ pub const Owed = struct {
     /// terminal's last reply to that query, so it ends the background reply
     /// too.
     fence: bool = false,
+    /// The answer to fx ask's plain cursor query (`ESC [ 6 n`), one
+    /// `ESC [ row ; col R`. fx ask asks it after every other query, so the
+    /// terminal answers it last, and it ends every reply before it.
+    plain_answer: bool = false,
     /// Matches the answer as the cursor wait matches it.
     answer_match: cursor_probe.Parser = .{},
     /// The bytes since the escape that may start a background reply or the
@@ -40,7 +50,13 @@ pub const Owed = struct {
     sequence_len: u8 = 0,
 
     pub fn any(self: *const Owed) bool {
-        return self.answer or self.background_reply or self.fence;
+        return self.answer or self.background_reply or self.fence or self.plain_answer;
+    }
+
+    /// fx ask's cursor wait ended before the answer came, so it waits in the
+    /// terminal behind any other reply still owed.
+    pub fn owePlainAnswer(self: *Owed) void {
+        self.plain_answer = true;
     }
 
     /// The cursor wait stopped at a full hold, so the answer waits in the
@@ -83,8 +99,8 @@ pub const Owed = struct {
                 return kept + 1;
             }
         }
-        if (!self.background_reply and !self.fence) return 0;
-        return self.takeBackgroundByte(byte);
+        if (!self.background_reply and !self.fence and !self.plain_answer) return 0;
+        return self.takeSequenceByte(byte);
     }
 
     fn restartAnswerMatch(self: *Owed) void {
@@ -94,7 +110,7 @@ pub const Owed = struct {
         self.answer_match.begin(.ansi_tagged, std.math.maxInt(i64)) catch unreachable;
     }
 
-    fn takeBackgroundByte(self: *Owed, byte: u8) usize {
+    fn takeSequenceByte(self: *Owed, byte: u8) usize {
         if (self.sequence_len == 0 and byte != 0x1b) return 0;
         // A sequence this long is no reply; a new one can start with this byte.
         if (self.sequence_len == self.sequence.len) {
@@ -118,18 +134,31 @@ pub const Owed = struct {
                     self.sequence_len = 0;
                     return sequence.len;
                 },
+                .plain_answer => {
+                    // The last answer: no reply before it can still come.
+                    self.background_reply = false;
+                    self.fence = false;
+                    self.plain_answer = false;
+                    self.sequence_len = 0;
+                    return sequence.len;
+                },
                 .other => self.dropToNextEscape(),
             }
         }
         return 0;
     }
 
-    const Class = enum { prefix, background_reply, fence, other };
+    const Class = enum { prefix, background_reply, fence, plain_answer, other };
 
     fn classify(self: *const Owed, sequence: []const u8) Class {
         if (self.fence) switch (theme_protocol.classifyPrimaryDeviceAttributes(sequence)) {
             .complete => return .fence,
             .pending => return .prefix,
+            .invalid => {},
+        };
+        if (self.plain_answer) switch (classifyPlainAnswer(sequence)) {
+            .complete => return .plain_answer,
+            .prefix => return .prefix,
             .invalid => {},
         };
         if (!self.background_reply) return .other;
@@ -158,10 +187,49 @@ pub const Owed = struct {
     }
 };
 
+const PlainAnswer = enum { prefix, complete, invalid };
+
+/// Whether `sequence`, which starts at an escape, is the answer to a plain
+/// cursor query, `ESC [ row ; col R`, or can still become one.
+fn classifyPlainAnswer(sequence: []const u8) PlainAnswer {
+    const max_digits = 5;
+    if (sequence.len == 0 or sequence[0] != 0x1b) return .invalid;
+    if (sequence.len == 1) return .prefix;
+    if (sequence[1] != '[') return .invalid;
+    var digits: usize = 0;
+    var row_done = false;
+    const body = sequence[2..];
+    for (body, 0..) |byte, index| {
+        switch (byte) {
+            '0'...'9' => {
+                digits += 1;
+                if (digits > max_digits) return .invalid;
+            },
+            ';' => {
+                if (row_done or digits == 0) return .invalid;
+                row_done = true;
+                digits = 0;
+            },
+            // The answer ends at its `R`: any byte after it makes the slice
+            // no answer, for a caller that reads a whole slice.
+            'R' => return if (row_done and digits > 0 and index + 1 == body.len) .complete else .invalid,
+            else => return .invalid,
+        }
+    }
+    return .prefix;
+}
+
 // --- tests ---
 
 const testing = std.testing;
 const answer_row_3 = "\x1b[3;1R\x1b[3;2R";
+
+test "a plain cursor answer is complete only when it ends at its R" {
+    try testing.expectEqual(PlainAnswer.complete, classifyPlainAnswer("\x1b[12;1R"));
+    try testing.expectEqual(PlainAnswer.invalid, classifyPlainAnswer("\x1b[12;1Rx"));
+    try testing.expectEqual(PlainAnswer.invalid, classifyPlainAnswer("\x1b[12;1R\x1b[3;1R"));
+    try testing.expectEqual(PlainAnswer.prefix, classifyPlainAnswer("\x1b[12;1"));
+}
 const light_reply = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\";
 const fence = "\x1b[?62;22c";
 
@@ -170,6 +238,38 @@ fn takeAll(owed: *Owed, bytes: []const u8) usize {
     var taken: usize = 0;
     for (bytes) |byte| taken += owed.take(byte);
     return taken;
+}
+
+test "fx ask's owed plain cursor answer is matched whole, once, and ends the replies before it" {
+    const plain = "\x1b[12;1R";
+    var owed: Owed = .{};
+    owed.oweBackground(true);
+    owed.owePlainAnswer();
+    try testing.expect(owed.any());
+    // A key, the background reply, a key between the answers, the fence, then the cursor answer.
+    try testing.expectEqual(light_reply.len + fence.len + plain.len, takeAll(&owed, "k" ++ light_reply ++ "x" ++ fence ++ plain));
+    try testing.expect(!owed.any());
+    // The terminal answers once, so a second answer is not owed.
+    try testing.expectEqual(@as(usize, 0), takeAll(&owed, plain));
+
+    // A terminal that never answers the background query still answers the cursor last.
+    var no_background: Owed = .{};
+    no_background.oweBackground(true);
+    no_background.owePlainAnswer();
+    try testing.expectEqual(plain.len, takeAll(&no_background, plain));
+    try testing.expect(!no_background.any());
+}
+
+test "bytes shaped only in part like a plain cursor answer are no answer" {
+    var owed: Owed = .{};
+    owed.owePlainAnswer();
+    for ([_][]const u8{ "\x1b[12R", "\x1b[;1R", "\x1b[1;R", "\x1b[1;2;3R", "\x1b[123456;1R", "\x1b[?1;2c", "\x1b[1;2H" }) |bytes| {
+        try testing.expectEqual(@as(usize, 0), takeAll(&owed, bytes));
+        try testing.expect(owed.plain_answer);
+    }
+    // A cut answer then a whole one: only the whole one counts.
+    try testing.expectEqual(@as(usize, 7), takeAll(&owed, "\x1b[3;" ++ "\x1b[12;1R"));
+    try testing.expect(!owed.any());
 }
 
 test "nothing is owed until a launch read stops at a full hold" {
@@ -278,6 +378,8 @@ test "the owed reply match counts each owed reply at most once and only whole, i
             // A reply cut by a paste's end is two pastes' bytes, so no reply.
             "\x06\x1b]11;rgb:ff\x00\x00ff\x1b\\" ++ fence,
             "\x06\x9b3;1R\x9b3;2R\x1b]11;\x07\x1b[?1c",
+            // fx ask's late answers: a key, the background reply, a key, the fence, the cursor answer, then keys.
+            "\x0ek" ++ light_reply ++ "x" ++ fence ++ "\x1b[12;1Rzq",
         }) ++ @import("fuzz_corpus").owed_replies.*),
     });
 }
@@ -290,7 +392,8 @@ test "every saved input of the owed_replies fuzz target starts with the length o
 const owed_replies_input_bytes = 4096;
 
 /// One input: its first byte says what the terminal owes, bit 0 the answer, bit 1 the fence, and bit 2 the
-/// background reply too. Each byte after it came after a paste's end marker, except a 0 byte, which makes the byte
+/// background reply too, and bit 3 fx ask's plain cursor answer in place of the answer, as fx ask asks no tagged
+/// query. Each byte after it came after a paste's end marker, except a 0 byte, which makes the byte
 /// after it a step: 0 another paste's end marker came (`restart`), 1 the delivery the hold left open is over
 /// (`end`), and 2 a 0 byte the terminal sent.
 fn fuzzOwedReplies(_: void, smith: *std.testing.Smith) !void {
@@ -298,9 +401,10 @@ fn fuzzOwedReplies(_: void, smith: *std.testing.Smith) !void {
     const len: usize = smith.slice(&input);
     if (len == 0) return;
     var owed: Owed = .{};
-    if (input[0] & 1 != 0) owed.oweAnswer();
+    if (input[0] & 8 != 0) owed.owePlainAnswer() else if (input[0] & 1 != 0) owed.oweAnswer();
     if (input[0] & 2 != 0) owed.oweBackground(input[0] & 4 != 0);
     const owed_answer = owed.answer;
+    const owed_plain_answer = owed.plain_answer;
     const owed_background_reply = owed.background_reply;
     const owed_fence = owed.fence;
     owed.restart();
@@ -315,6 +419,7 @@ fn fuzzOwedReplies(_: void, smith: *std.testing.Smith) !void {
     var answers: usize = 0;
     var background_replies: usize = 0;
     var fences: usize = 0;
+    var plain_answers: usize = 0;
     var ended = false;
     var at: usize = 1;
     while (at < len) {
@@ -346,8 +451,9 @@ fn fuzzOwedReplies(_: void, smith: *std.testing.Smith) !void {
         suffix_len += 1;
         const taken = owed.take(byte);
         if (taken == 0) continue;
-        // Nothing counts once the delivery the hold left open is over.
-        try testing.expect(!ended);
+        // Nothing counts once the delivery the hold left open is over, or after the plain cursor answer, the
+        // last one fx ask asks for.
+        try testing.expect(!ended and plain_answers == 0);
         // A reply is made of bytes after the last one counted, in this suffix only, so no byte counts twice.
         try testing.expect(taken <= suffix_len - counted_end);
         const start = suffix_len - taken;
@@ -366,13 +472,17 @@ fn fuzzOwedReplies(_: void, smith: *std.testing.Smith) !void {
                 try testing.expect(owed_fence);
                 fences += 1;
             },
+            .plain_answer => {
+                try testing.expect(owed_plain_answer);
+                plain_answers += 1;
+            },
         }
         counted_end = suffix_len;
         counted += taken;
     }
     try expectSuffixCounted(suffix_len, counted, gapless);
     // Each owed reply counts at most once.
-    try testing.expect(answers <= 1 and background_replies <= 1 and fences <= 1);
+    try testing.expect(answers <= 1 and background_replies <= 1 and fences <= 1 and plain_answers <= 1);
 }
 
 /// A suffix whose every byte counted is made only of owed replies, one after another.
@@ -381,13 +491,14 @@ fn expectSuffixCounted(suffix_len: usize, counted: usize, gapless: bool) !void {
     if (counted == suffix_len) try testing.expect(gapless);
 }
 
-const ReplyKind = enum { answer, background_reply, fence };
+const ReplyKind = enum { answer, background_reply, fence, plain_answer };
 
 /// Which owed reply `bytes` is whole, read on its own, not through `Owed`: the cursor answer at columns 1 and 2 of
 /// one row, a background reply that ends at its first BEL or `ESC \`, or a device attributes fence. Null for any
 /// other bytes.
 fn replyKind(bytes: []const u8) ?ReplyKind {
     if (isCursorAnswer(bytes)) return .answer;
+    if (classifyPlainAnswer(bytes) == .complete) return .plain_answer;
     if (std.mem.startsWith(u8, bytes, background_reply_prefix)) {
         const body = bytes[background_reply_prefix.len..];
         const terminator_len: usize = if (std.mem.endsWith(u8, body, "\x07")) 1 else if (std.mem.endsWith(u8, body, "\x1b\\")) 2 else return null;

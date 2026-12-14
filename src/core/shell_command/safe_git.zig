@@ -13,6 +13,7 @@ const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const process_group = @import("../shared/process_group.zig");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const indexer = @import("../indexer/indexer.zig");
 const packed_words = @import("../shared/packed_words.zig");
@@ -372,6 +373,10 @@ fn sameRepository(arena: Allocator, ready: Ready, cwd: []const u8, expected: ?[]
 /// failed. Memory belongs to `arena`.
 fn runCaptured(arena: Allocator, argv: []const []const u8, cwd: []const u8, output_limit: usize) Allocator.Error!?[]const u8 {
     var env = try environment(arena);
+    // N1008: a scheduled monitor's git command is planned on the input loop,
+    // and its plan runs these checks there.
+    const known = input_loop_guard.beginKnownWait(.safe_git_check, &.{.process_run_child});
+    defer known.end();
     const result = process_group.runChild(arena, io_mod.getIo(), .{
         .argv = argv,
         .cwd = .{ .path = cwd },
@@ -1776,6 +1781,26 @@ test "safe git blocks a repository fsmonitor" {
     try repo.plain(repo.repo, &.{ "config", "core.fsmonitor", repo.sentinel });
     try repo.write("repo/a.txt", "one\n");
     try repo.expectBlocked(repo.repo, .status, &.{"--short"}, &.{ "status", "--short" });
+}
+
+test "safe git's own checks on the input loop stay inside their listed wait" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try SentinelRepo.init(arena_state.allocator(), tmp.dir);
+
+    // As a scheduled monitor's `git status` is planned at its launch (N1008).
+    input_loop_guard.enter();
+    const reports = input_loop_guard.reportCountForTest();
+    const stale = input_loop_guard.staleReportCountForTest();
+    const prepared = prepare(arena_state.allocator(), repo.repo);
+    const reports_after = input_loop_guard.reportCountForTest();
+    const stale_after = input_loop_guard.staleReportCountForTest();
+    input_loop_guard.leave();
+    try std.testing.expect((try prepared) == .ready);
+    try std.testing.expectEqual(reports, reports_after);
+    try std.testing.expectEqual(stale, stale_after);
 }
 
 test "safe git blocks repository hooks" {
