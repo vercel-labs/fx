@@ -8077,8 +8077,28 @@ fn providerFailureReplaySafe(
         streamReplaySafe(stream_ctx);
 }
 
-fn routeFailureDetail(completion: types.ModelCompletion) []const u8 {
-    return if (completion.provider_failure_detail) |detail| debug_trace.preview(detail, 240) else "";
+/// The provider's words for a route failure's trace line. Only the request's
+/// own key is masked before here, and the trace masks nothing, so any key the
+/// provider quotes, whole or cut short, is masked before the cut (R4.8). The
+/// result is in `arena`.
+fn routeFailureDetail(arena: Allocator, completion: types.ModelCompletion) []const u8 {
+    const detail = completion.provider_failure_detail orelse return "";
+    const masked = text_utils.maskSecretsCutShort(arena, detail) catch return "[not traced: out of memory]";
+    return debug_trace.preview(masked, 240);
+}
+
+test "a route failure's trace detail masks a key the provider quotes, whole or cut short" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const quoted = [_][]const u8{
+        "Key ghp_SplitSecret123456... was rejected.",
+        "Key ghp_" ++ text_utils.repeat("a", 36) ++ " was rejected.",
+    };
+    for (quoted) |detail| {
+        const traced = routeFailureDetail(arena_state.allocator(), .{ .provider_failure_detail = detail });
+        try std.testing.expect(std.mem.find(u8, traced, "ghp_") == null);
+        try std.testing.expect(std.mem.find(u8, traced, "[redacted]") != null);
+    }
 }
 
 fn isTerminalProviderExecutedCompletion(completion: types.ModelCompletion) bool {
@@ -8723,8 +8743,11 @@ fn prepareExternalFailureDiagnostic(
         null;
     defer if (owned_source) |source| alloc.free(source);
     const source = owned_source orelse if (trimmed.len > 0) trimmed else fallback;
-    const masked = try text_utils.maskSecrets(alloc, source);
-    defer if (masked.ptr != source.ptr) alloc.free(masked);
+    // A provider can quote a key it cut short, which `maskSecrets` finds
+    // only whole; the cut below could also drop its `...` (R4.8).
+    var mask_arena = std.heap.ArenaAllocator.init(alloc);
+    defer mask_arena.deinit();
+    const masked = try text_utils.maskSecretsCutShort(mask_arena.allocator(), source);
 
     var encoded = try text_utils.encodeTerminalSafe(
         alloc,
@@ -8747,6 +8770,17 @@ fn hasDiagnosticIdentifier(text: []const u8) bool {
     return text.len > 0;
 }
 
+test "a provider failure detail masks a key the provider cut short before its cut" {
+    // The key starts a few bytes before the diagnostic's limit, so a cut
+    // after it would keep its start and lose the `...` that marks it.
+    const raw = text_utils.repeat("x", 232) ++ " ghp_SplitSecret123456... tail";
+    const diagnostic = try prepareExternalFailureDiagnostic(std.testing.allocator, raw, "provider failed");
+    try std.testing.expect(std.mem.find(u8, diagnostic.view(), "ghp") == null);
+    const short = try prepareExternalFailureDiagnostic(std.testing.allocator, "Key ghp_SplitSecret123456... was rejected.", "provider failed");
+    try std.testing.expect(std.mem.find(u8, short.view(), "ghp_Sp") == null);
+    try std.testing.expect(std.mem.find(u8, short.view(), "[redacted]") != null);
+}
+
 fn providerCompletionDiagnostic(
     alloc: Allocator,
     completion: types.ModelCompletion,
@@ -8760,6 +8794,7 @@ fn providerCompletionDiagnostic(
 }
 
 fn traceRouteFailure(
+    arena: Allocator,
     step_ctx: TraceContext,
     selected_model: []const u8,
     route_model: []const u8,
@@ -8790,7 +8825,7 @@ fn traceRouteFailure(
             if (stream_ctx.saw_visible_text or completionContentBytes(completion) > 0) "true" else "false",
             if (stream_ctx.saw_tool_start) "true" else "false",
             if (retry) "true" else "false",
-            routeFailureDetail(completion),
+            routeFailureDetail(arena, completion),
         },
     );
 }
@@ -13934,6 +13969,7 @@ fn processQueuedPromptLoop(
                     !(content_filtered and retries))
                 {
                     traceRouteFailure(
+                        arena,
                         step_ctx,
                         job.model,
                         gateway_model,
@@ -14047,6 +14083,7 @@ fn processQueuedPromptLoop(
                     // every other failure here waits.
                     const resend_now = try request_recovery.failed(.{ .kind = failure_kind.? }) != null;
                     if (content_filtered) traceRouteFailure(
+                        arena,
                         step_ctx,
                         job.model,
                         gateway_model,
