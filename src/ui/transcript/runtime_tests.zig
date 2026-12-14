@@ -8783,6 +8783,162 @@ fn expectReplaceLeavesTail(runtime: *TranscriptRuntime, metrics: *Metrics, kept:
     try std.testing.expect(std.mem.find(u8, source.bytes, "STATUS_TWO") == null);
 }
 
+/// What a failed write must leave as it was.
+const WriteState = struct {
+    entries_len: usize,
+    tail_id: u32,
+    next_entry_id: u32,
+    transcript: []u8,
+    replaceable_last_line: bool,
+    replaceable_start: usize,
+    assistant_tail_len: usize,
+
+    fn of(runtime: *const TranscriptRuntime) !WriteState {
+        const entries = runtime.notebook.entries.items;
+        return .{
+            .entries_len = entries.len,
+            .tail_id = entries[entries.len - 1].id(),
+            .next_entry_id = runtime.notebook.next_entry_id,
+            .transcript = try std.testing.allocator.dupe(u8, runtime.notebook.transcript.items),
+            .replaceable_last_line = runtime.notebook.replaceable_last_line,
+            .replaceable_start = runtime.notebook.replaceable_start,
+            .assistant_tail_len = runtime.assistant_tail.items.len,
+        };
+    }
+
+    fn deinit(self: WriteState) void {
+        std.testing.allocator.free(self.transcript);
+    }
+};
+
+/// Runs `write` with each allocation refused in turn, on a runtime with a
+/// replaceable tail line, a shown assistant tail, and no spare room in its
+/// entries or transcript. A write that fails before its entry lands leaves
+/// the entries, the next id, the transcript, the replaceable line, and the
+/// assistant tail as they were.
+fn expectFailedWriteChangesNothing(comptime write: fn (*TranscriptRuntime, std.mem.Allocator) anyerror!void) !void {
+    const alloc = testing_allocator.no_resize;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var metrics = Metrics{};
+        var runtime: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
+        defer runtime.deinit(alloc);
+        _ = try transcript_store.appendRawTranscriptEntryClassified(&runtime, alloc, "EARLIER_LINE\n", .question_resolution);
+        _ = try runtime.appendReplaceableTranscriptLine(alloc, &metrics, "STATUS_ONE\n");
+        const tail = try alloc.alloc(transcript_blocks.TranscriptEntry, 1);
+        tail[0] = .{ .assistant_turn = .{ .id = runtime.notebook.next_entry_id + 100, .segments = .{} } };
+        transcript_store.setAssistantTail(&runtime, alloc, tail);
+        runtime.notebook.entries.shrinkAndFree(alloc, runtime.notebook.entries.items.len);
+        runtime.notebook.transcript.shrinkAndFree(alloc, runtime.notebook.transcript.items.len);
+        const before = try WriteState.of(&runtime);
+        defer before.deinit();
+
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        write(&runtime, failing.allocator()) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            const after = try WriteState.of(&runtime);
+            defer after.deinit();
+            if (after.entries_len == before.entries_len and after.tail_id == before.tail_id) {
+                try std.testing.expectEqual(before.next_entry_id, after.next_entry_id);
+                try std.testing.expectEqualStrings(before.transcript, after.transcript);
+                try std.testing.expectEqual(before.replaceable_last_line, after.replaceable_last_line);
+                try std.testing.expectEqual(before.replaceable_start, after.replaceable_start);
+                try std.testing.expectEqual(before.assistant_tail_len, after.assistant_tail_len);
+            }
+            continue;
+        };
+        if (!failing.has_induced_failure) return;
+    }
+}
+
+test "a raw entry append that fails an allocation changes nothing" {
+    // #6343's deep review: the store's appends took the next id, dropped the
+    // shown assistant tail, or trimmed the transcript before the step that
+    // can fail.
+    try expectFailedWriteChangesNothing(struct {
+        fn write(runtime: *TranscriptRuntime, alloc: std.mem.Allocator) !void {
+            const bytes = try alloc.dupe(u8, "RAW_LINE\n");
+            errdefer alloc.free(bytes);
+            _ = try transcript_store.appendRawBytesEntryClassified(runtime, alloc, bytes, .question_resolution);
+        }
+    }.write);
+}
+
+test "a raw entry insert at the tail that fails an allocation changes nothing" {
+    try expectFailedWriteChangesNothing(struct {
+        fn write(runtime: *TranscriptRuntime, alloc: std.mem.Allocator) !void {
+            const entries = runtime.notebook.entries.items;
+            const bytes = try alloc.dupe(u8, "INSERTED_LINE\n");
+            errdefer alloc.free(bytes);
+            _ = try transcript_store.insertRawBytesEntryClassifiedAfter(runtime, alloc, entries[entries.len - 1].id(), bytes, .question_resolution);
+        }
+    }.write);
+}
+
+test "a raw transcript line that fails an allocation changes nothing" {
+    try expectFailedWriteChangesNothing(struct {
+        fn write(runtime: *TranscriptRuntime, alloc: std.mem.Allocator) !void {
+            _ = try transcript_store.appendRawTranscriptEntryClassified(runtime, alloc, "RAW_LINE\n", .question_resolution);
+        }
+    }.write);
+}
+
+test "a user prompt append that fails an allocation changes nothing" {
+    try expectFailedWriteChangesNothing(struct {
+        fn write(runtime: *TranscriptRuntime, alloc: std.mem.Allocator) !void {
+            const text = try alloc.dupe(u8, "USER_PROMPT");
+            _ = try runtime.appendUserTurnOwned(alloc, .{ .text = text, .images = &.{} });
+        }
+    }.write);
+}
+
+test "a reply append that fails an allocation changes nothing" {
+    try expectFailedWriteChangesNothing(struct {
+        fn write(runtime: *TranscriptRuntime, alloc: std.mem.Allocator) !void {
+            _ = try runtime.appendAssistantTurnEntry(alloc);
+        }
+    }.write);
+}
+
+test "a replaceable line append that fails an allocation changes nothing" {
+    try expectFailedWriteChangesNothing(struct {
+        fn write(runtime: *TranscriptRuntime, alloc: std.mem.Allocator) !void {
+            _ = try transcript_store.appendReplaceableTranscriptLineSilent(runtime, alloc, "STATUS_TWO\n");
+        }
+    }.write);
+}
+
+test "a trailing replace that fails an allocation keeps the transcript and its line in step" {
+    // A replace changes no entry, and its last step, after the line is
+    // rewritten, can fail too; so the rule is that the transcript and the
+    // tail entry show the same line, the old one or the new one.
+    const alloc = testing_allocator.no_resize;
+    const old_line = "STATUS_ONE\n";
+    const new_line = "STATUS_TWO_LONGER\n";
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var metrics = Metrics{};
+        var runtime: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
+        defer runtime.deinit(alloc);
+        _ = try transcript_store.appendRawTranscriptEntryClassified(&runtime, alloc, "EARLIER_LINE\n", .question_resolution);
+        const line = try runtime.appendReplaceableTranscriptLine(alloc, &metrics, old_line);
+        runtime.notebook.transcript.shrinkAndFree(alloc, runtime.notebook.transcript.items.len);
+
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        const replaced = transcript_store.replaceTrailingTranscriptLineSilent(&runtime, failing.allocator(), new_line) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(line, runtime.replaceableEntryId().?);
+            const entries = runtime.notebook.entries.items;
+            const shown = entries[entries.len - 1].raw_bytes.bytes;
+            try std.testing.expect(std.mem.eql(u8, shown, old_line) or std.mem.eql(u8, shown, new_line));
+            try std.testing.expect(std.mem.endsWith(u8, runtime.notebook.transcript.items, shown));
+            continue;
+        };
+        try std.testing.expect(replaced);
+        if (!failing.has_induced_failure) return;
+    }
+}
+
 /// Runs `write` with each allocation refused in turn, on a runtime whose tail
 /// is a replaceable line and whose entries list has no spare room. A write
 /// that fails and leaves that line at the tail leaves it replaceable, as it
@@ -8856,6 +9012,25 @@ test "a notice that fails an allocation keeps the replaceable line before it" {
             _ = try runtime.appendSemanticNotice(alloc, .{ .topic = "", .tone = .neutral, .body = "NOTICE_LINE" });
         }
     }.write);
+}
+
+test "a rewrite of a hidden replaceable line, which the transcript does not hold, ends the line" {
+    // #6343's deep review: the check at the subtraction had no test. The
+    // render ends every entry with a line break, so the cap never cuts into
+    // a line no longer than itself; a line hidden from the inline transcript
+    // is one the transcript holds none of.
+    const alloc = std.testing.allocator;
+    var metrics = Metrics{};
+    var runtime: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
+    defer runtime.deinit(alloc);
+    _ = try transcript_store.appendRawTranscriptEntryClassified(&runtime, alloc, "EE\n", .question_resolution);
+    const line = try runtime.appendReplaceableTranscriptLine(alloc, &metrics, "STATUS_ONE\n");
+    try std.testing.expect(transcript_store.hideEntryInline(&runtime, line));
+    const rewritten = "A REWRITTEN STATUS LINE\n";
+    try std.testing.expect(try runtime.updateRawBytesEntry(alloc, line, rewritten));
+    try std.testing.expect(runtime.notebook.transcript.items.len < rewritten.len);
+    try std.testing.expect(!runtime.notebook.replaceable_last_line);
+    try std.testing.expect(runtime.replaceableEntryId() == null);
 }
 
 test "a rewrite of the replaceable line too long for the transcript is an error, and changes nothing" {
@@ -15300,11 +15475,18 @@ test "compacting trimmed command output past a page keeps the Ctrl+O anchor and 
 
     try runtime.flushCommandOutputSummaryForLifecycle(alloc, &metrics, styles, id, true);
 
+    // Each run keeps its first row, which stands for the run's rows: three
+    // runs around the anchor and the pinned row, which stay as they are.
     var placeholders_after: usize = 0;
+    var rows_after: usize = 0;
     for (runtime.notebook.entries.items) |entry| {
-        if (isTrimmedPlaceholder(entry)) placeholders_after += 1;
+        if (!isTrimmedPlaceholder(entry)) continue;
+        placeholders_after += 1;
+        rows_after += entry.raw_bytes.trimmed_rows;
     }
     try std.testing.expect(placeholders_after < placeholders_before);
+    try std.testing.expectEqual(@as(usize, 5), placeholders_after);
+    try std.testing.expectEqual(placeholders_before, rows_after);
     try std.testing.expect(holdsEntry(&runtime, anchor_id.?));
     try std.testing.expect(holdsEntry(&runtime, pinned_id.?));
     try std.testing.expectEqual(anchor_id, runtime.fullTranscriptAnchorEntryId());

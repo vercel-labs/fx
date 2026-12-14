@@ -98,21 +98,18 @@ fn preparedDiffPayloadWithFullAllocator(
     );
 }
 
-const out_of_credits_options = [_]types.QuestionOption{
-    .{ .label = "I added credits, retry", .description = "Send the request again." },
-    .{ .label = "Switch to another model", .description = "Open the model picker with your message back in the composer." },
-    .{ .label = "Switch provider", .description = "Open /provider. Your message comes back after a switch." },
-    .{ .label = "Cancel this turn", .description = "Stop this request." },
-};
+const credits_retry: types.QuestionOption = .{ .label = "I added credits, retry", .description = "Send the request again." };
+const credits_switch_model: types.QuestionOption = .{ .label = "Switch to another model", .description = "Open the model picker with your message back in the composer." };
+/// Shared by the out-of-credits and daily-limit pickers.
+const switch_provider: types.QuestionOption = .{ .label = "Switch provider", .description = "Open /provider. Your message comes back after a switch." };
+const credits_cancel: types.QuestionOption = .{ .label = "Cancel this turn", .description = "Stop this request." };
+
+const out_of_credits_options = [_]types.QuestionOption{ credits_retry, credits_switch_model, switch_provider, credits_cancel };
 
 /// A subagent's wait continues on its own pick, and no provider switch ends
 /// it (`app_auth_runtime.zig` requestWaitsForAnswer), so its picker leaves
 /// out "Switch provider".
-const subagent_out_of_credits_options = [_]types.QuestionOption{
-    out_of_credits_options[0],
-    out_of_credits_options[1],
-    out_of_credits_options[3],
-};
+const subagent_out_of_credits_options = [_]types.QuestionOption{ credits_retry, credits_switch_model, credits_cancel };
 
 fn outOfCreditsOptions(subagent: bool) []const types.QuestionOption {
     return if (subagent) &subagent_out_of_credits_options else &out_of_credits_options;
@@ -139,8 +136,8 @@ const daily_limit_cancel: types.QuestionOption = .{ .label = "Cancel this turn",
 /// The Google AI Ultra plan's monthly allowance covers every Gemini model, so
 /// its picker offers a Gemini API key, not another model. Another provider
 /// works on either route; a subagent's picker leaves it out, as for credits.
-const plan_daily_limit_options = [_]types.QuestionOption{ daily_limit_api_key, out_of_credits_options[2], daily_limit_cancel };
-const key_daily_limit_options = [_]types.QuestionOption{ daily_limit_switch_model, out_of_credits_options[2], daily_limit_cancel };
+const plan_daily_limit_options = [_]types.QuestionOption{ daily_limit_api_key, switch_provider, daily_limit_cancel };
+const key_daily_limit_options = [_]types.QuestionOption{ daily_limit_switch_model, switch_provider, daily_limit_cancel };
 const subagent_plan_daily_limit_options = [_]types.QuestionOption{ daily_limit_api_key, daily_limit_cancel };
 const subagent_key_daily_limit_options = [_]types.QuestionOption{ daily_limit_switch_model, daily_limit_cancel };
 
@@ -156,7 +153,7 @@ fn dailyLimitChoice(on_google_plan: bool, subagent: bool, label: []const u8) age
         if (!std.mem.eql(u8, option.label, label)) continue;
         if (std.mem.eql(u8, label, daily_limit_switch_model.label)) return .switch_model;
         if (std.mem.eql(u8, label, daily_limit_api_key.label)) return .use_api_key;
-        if (std.mem.eql(u8, label, out_of_credits_options[2].label)) return .switch_provider;
+        if (std.mem.eql(u8, label, switch_provider.label)) return .switch_provider;
     }
     return .cancel;
 }
@@ -184,15 +181,19 @@ test "the daily-limit picker offers another provider to the main conversation on
     try std.testing.expectEqual(agent_runtime.DailyLimitChoice.cancel, dailyLimitChoice(true, false, ""));
 }
 
-/// The out-of-credits picker's choice for `label`, the option picked. Only a
-/// retry goes on with the turn, so only it marks `worker`'s work for Herdr.
-fn outOfCreditsChoice(worker: anytype, label: []const u8) agent_runtime.OutOfCreditsChoice {
-    if (std.mem.eql(u8, label, out_of_credits_options[0].label)) {
-        worker.markBeganWork();
-        return .retry;
+/// The out-of-credits picker's choice for `label`, the option picked; a
+/// label the picker did not offer, or Esc, cancels. Only a retry goes on
+/// with the turn, so only it marks `worker`'s work for Herdr.
+fn outOfCreditsChoice(worker: anytype, subagent: bool, label: []const u8) agent_runtime.OutOfCreditsChoice {
+    for (outOfCreditsOptions(subagent)) |option| {
+        if (!std.mem.eql(u8, option.label, label)) continue;
+        if (std.mem.eql(u8, label, credits_retry.label)) {
+            worker.markBeganWork();
+            return .retry;
+        }
+        if (std.mem.eql(u8, label, credits_switch_model.label)) return .switch_model;
+        if (std.mem.eql(u8, label, switch_provider.label)) return .switch_provider;
     }
-    if (std.mem.eql(u8, label, out_of_credits_options[1].label)) return .switch_model;
-    if (std.mem.eql(u8, label, out_of_credits_options[2].label)) return .switch_provider;
     return .cancel;
 }
 
@@ -205,14 +206,18 @@ test "only the out-of-credits retry marks the turn as working" {
     for (out_of_credits_options, expected) |option, choice| {
         var worker = worker_runtime.WorkerRuntime{};
         defer worker.deinit(alloc);
-        try std.testing.expectEqual(choice, outOfCreditsChoice(&worker, option.label));
+        try std.testing.expectEqual(choice, outOfCreditsChoice(&worker, false, option.label));
         try std.testing.expectEqual(choice == .retry, worker.takeBeganWork());
     }
     // Esc on the picker answers nothing, which cancels.
     var worker = worker_runtime.WorkerRuntime{};
     defer worker.deinit(alloc);
-    try std.testing.expectEqual(agent_runtime.OutOfCreditsChoice.cancel, outOfCreditsChoice(&worker, ""));
+    try std.testing.expectEqual(agent_runtime.OutOfCreditsChoice.cancel, outOfCreditsChoice(&worker, false, ""));
     try std.testing.expect(!worker.takeBeganWork());
+    // A label the picker did not offer cancels too: a subagent's picker
+    // has no provider switch, as the daily-limit picker reads its own.
+    try std.testing.expectEqual(agent_runtime.OutOfCreditsChoice.cancel, outOfCreditsChoice(&worker, true, "Switch provider"));
+    try std.testing.expectEqual(agent_runtime.OutOfCreditsChoice.switch_model, outOfCreditsChoice(&worker, true, "Switch to another model"));
 }
 
 test "prepared preview formatter preserves context and informative elision" {
@@ -671,8 +676,10 @@ pub fn Bindings(comptime App: type) type {
             const worker_token = try alloc.dupe(u8, refreshed.token);
             errdefer secret.zeroAndFree(alloc, worker_token);
             // The selection is on another provider, such as the fork on
-            // screen's: only this request sends the login, and the selection
-            // stays as it is. Such a login names no team.
+            // screen's, or there is none, such as after a sign-out there:
+            // only this request sends the login, and the selection stays as
+            // it is. Such a login has the request's own account and names no
+            // team, so the request keeps its own team.
             if (decision == .worker_only) return .{ .token = worker_token };
             // The login matches the app's current choice, which can be a team
             // the user picked after the request started, so the request sends
@@ -1783,7 +1790,7 @@ pub fn Bindings(comptime App: type) type {
                 std.heap.c_allocator.free(owned);
             };
             const label = if (answers) |owned| (if (owned.len > 0) owned[0] else "") else "";
-            return outOfCreditsChoice(&agent.worker, label);
+            return outOfCreditsChoice(&agent.worker, subagent, label);
         }
 
         fn agentStoredSignInResumed(ctx: *anyopaque) void {
@@ -2033,26 +2040,36 @@ pub fn Bindings(comptime App: type) type {
             try app.writeDomainNotice(notice, true);
         }
 
+        /// Applies a worker's refreshed credential event, and says whether
+        /// the app took it or dropped it as stale, so a dropped one closes
+        /// no sign-in.
         fn workerBridgeCredentialRefreshed(
             ctx: *anyopaque,
             credential: credentials.Credential,
-        ) !void {
-            if (comptime !@hasField(App, "auth")) return;
+        ) !app_worker_runtime.CredentialEvent {
+            if (comptime !@hasField(App, "auth")) return .taken;
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             var owned = try credential.clone(app.alloc);
             defer owned.deinit(app.alloc);
             switch (app.auth.adoptWorkerRefresh(app.alloc, &owned)) {
-                .adopted => {},
+                .adopted => return .taken,
                 // The selection moved to another provider after the worker
                 // read it, such as a switch that applied since; the request
                 // already sends its own login.
-                .other_provider => debug_trace.logf("auth", "refreshed login kept by its request only source={t} reason=selection_on_another_provider", .{owned.source}),
-                // The person signed out or chose another team or source on
-                // the same provider after the worker read the selection. The
-                // event is stale: the selection stays as the person left it,
-                // and the event loop goes on (R3.1).
-                .authority_changed => debug_trace.logf("auth", "refreshed login dropped source={t} reason=selection_changed", .{owned.source}),
+                .other_provider => {
+                    debug_trace.logf("auth", "refreshed login kept by its request only source={t} reason=selection_on_another_provider", .{owned.source});
+                    return .taken;
+                },
+                // The person signed out, which left no selection, or chose
+                // another team or source on the same provider after the
+                // worker read the selection. The event is stale: the
+                // selection stays as the person left it, a sign-in the person
+                // opened since stays open, and the event loop goes on (R3.1).
+                .authority_changed => {
+                    debug_trace.logf("auth", "refreshed login dropped source={t} reason=selection_changed", .{owned.source});
+                    return .dropped;
+                },
             }
         }
 
@@ -2914,7 +2931,7 @@ test "worker credential publication adopts secret rotation on the app owner" {
         .refresh_after_ms = std.math.maxInt(i64),
     };
     defer refreshed.deinit(alloc);
-    try Bindings(CredentialRefreshApp).workerBridgeCredentialRefreshed((&app).agent(), refreshed);
+    try std.testing.expectEqual(app_worker_runtime.CredentialEvent.taken, try Bindings(CredentialRefreshApp).workerBridgeCredentialRefreshed((&app).agent(), refreshed));
 
     try std.testing.expectEqualStrings("fresh-token", app.auth.apiKey().?);
     try std.testing.expectEqualStrings("team_123", app.auth.gatewayTeam().?);
@@ -2947,7 +2964,10 @@ test "a worker credential event the selection no longer takes is dropped, and th
         defer refreshed.deinit(alloc);
 
         // The drain calls this with `try`, so no error is the loop going on.
-        try Bindings(CredentialRefreshApp).workerBridgeCredentialRefreshed((&app).agent(), refreshed);
+        // A stale event says it was dropped, so the drain closes no sign-in;
+        // one the request keeps for itself was taken.
+        const expected: app_worker_runtime.CredentialEvent = if (case == .other_provider) .taken else .dropped;
+        try std.testing.expectEqual(expected, try Bindings(CredentialRefreshApp).workerBridgeCredentialRefreshed((&app).agent(), refreshed));
 
         switch (case) {
             .signed_out => try std.testing.expect(app.auth.selected_credential == null),

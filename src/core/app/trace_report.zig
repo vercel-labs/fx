@@ -8978,7 +8978,7 @@ test "trace skills records list each skill with its source and each load problem
     };
     const problems = [_]skill_runtime.SkillDiagnostic{
         .{ .path = "/Users/example/w/.agents/skills/broken/SKILL.md", .source = .workspace_agents, .scope = .candidate, .cause = .{ .invalid_metadata = .missing_name } },
-        .{ .path = "/Users/example/w/.claude/skills", .source = .workspace_claude, .scope = .root, .cause = .unreadable },
+        .{ .path = "/Users/example/w/.agents/skills", .source = .workspace_agents, .scope = .root, .cause = .unreadable },
     };
     const w = try TestWriter.create();
     defer w.destroy();

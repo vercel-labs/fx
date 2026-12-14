@@ -126,6 +126,10 @@ pub const ChildAgent = struct {
     /// (`App.prompt_order`), stamped once when the wait begins, so a view's
     /// copy of it can tell the wait it holds from a newer one. Main loop only.
     wait_asked: u64 = 0,
+    /// The `approval_asked` stamp of the approval its parent was to answer
+    /// that the person last heard waits on them, or 0
+    /// (`announceUnansweredApprovals`). Main loop only.
+    announced_approval: u64 = 0,
     /// How its last turn ended, which its row and its footer name once none
     /// is going (`LastEnd`). Main loop only.
     last_end: LastEnd = .done,
@@ -1850,7 +1854,7 @@ pub fn Runtime(comptime App: type) type {
         /// Whether `agent`'s own status row waits for the person's answer to
         /// a failure other than an expired sign-in, read as
         /// `agentWaitsForSignIn` reads it.
-        pub fn agentWaitsForAnswer(app: *App, agent: *AppAgent) bool {
+        pub fn agentWaitsForAnswer(app: *App, agent: *const AppAgent) bool {
             if (agent == agents.screenAgentOf(app)) {
                 if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
                 return app.shell.worker_status_state().waitsForAnswer();
@@ -3553,6 +3557,41 @@ pub fn Runtime(comptime App: type) type {
             return run.turn != null and run.startedByParent();
         }
 
+        /// Whether `agent`'s approval waits on the person as it opens: an
+        /// instance's always does, and a subagent's unless its parent is to
+        /// answer it (`parentRoutedApproval`); `announceUnansweredApprovals`
+        /// covers a parent that does not.
+        pub fn approvalWaitsOnPerson(app: *App, agent: *const agents.Agent) bool {
+            for (app.child_agents.items) |child| {
+                if (&child.agent == agent) return !parentRoutedApproval(app, child);
+            }
+            return true;
+        }
+
+        /// Sends the attention signal, once, for each subagent approval its
+        /// parent was to answer but no longer can: the parent has no turn
+        /// going or waiting, no event left to apply, and no delivery on its
+        /// way, so only the person can answer it now. Main loop only.
+        pub fn announceUnansweredApprovals(app: *App) void {
+            for (app.child_agents.items) |child| {
+                // Each approval has its own stamp, so one that opens right
+                // after another closed is announced too.
+                if (!child.agent.approval_prompt.isActive() or child.announced_approval == child.approval_asked) continue;
+                if (!parentRoutedApproval(app, child)) continue;
+                if (parentMayAnswer(app, child)) continue;
+                child.announced_approval = child.approval_asked;
+                if (comptime @hasDecl(App, "dispatchAttentionRequired")) {
+                    app.dispatchAttentionRequired(&child.agent, child.agent.worker.activeTurnId(), .permission);
+                }
+            }
+        }
+
+        fn parentMayAnswer(app: *App, child: *ChildAgent) bool {
+            const host = hostOf(app, child);
+            const parent = ownerOf(app, host) orelse return false;
+            return turnInFlight(parent) or parent.worker.hasPendingEvents() or deliveriesPending(app, host);
+        }
+
         /// A subagent's approval or question is lent to an instance's screen
         /// only when that instance's tree holds it: an instance's are its
         /// own, and a subagent of another instance belongs to that one.
@@ -4595,6 +4634,7 @@ pub fn Runtime(comptime App: type) type {
         pub fn closeFirstInstance(app: *App) !void {
             const next = instanceAfterFirst(app) orelse return error.LastInstance;
             const first = &app.main_agent;
+            const first_screen = first.screen_id;
             var dropped = try closeTree(app, first, null, next, "first");
             dropResumeHandoffOnClose(first, "first");
             letGoOfModelPickerFor(app, first);
@@ -4612,7 +4652,7 @@ pub fn Runtime(comptime App: type) type {
             app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
             app.instances.first_open = false;
             app.permission_state.authority_mutex.unlock(io_mod.getIo());
-            forgetAgent(app, first);
+            forgetAgent(app, first, first_screen);
             app_session_runtime.Runtime(App).noteDroppedPrompts(app, dropped);
         }
 
@@ -4826,9 +4866,13 @@ pub fn Runtime(comptime App: type) type {
         /// it, and a hook check it started stops, so its answer is dropped and
         /// no view waits on it any more (`tests/tla/subagent/ViewWaits.tla`
         /// HeldOnlyWhileOpen).
-        fn forgetAgent(app: *App, agent: *AppAgent) void {
+        /// `screen_id` is the agent's own, taken before its teardown reset it.
+        fn forgetAgent(app: *App, agent: *AppAgent, screen_id: u64) void {
             if (comptime @hasField(App, "clipboard_read")) app.clipboard_read.forget(agent);
             if (comptime @hasField(App, "hook_gate")) app.hook_gate.forgetAgent(@intFromPtr(agent));
+            // Its transcript closed with it, so no frame can show the notices it still owed, and its session keeps no
+            // such notice: they stay owed for the exit alone (`app_lifecycle.OwedNotices.closed`).
+            if (comptime @hasField(App, "owed_notices")) app.owed_notices.closed(screen_id);
         }
 
         /// The open agent at address `key`: the first instance's while it is
@@ -4850,6 +4894,8 @@ pub fn Runtime(comptime App: type) type {
         /// agent freed. Its session closes either way. Returns the prompts it
         /// dropped before they started, for its caller's one notice.
         pub fn dropHosted(app: *App, child: *ChildAgent) DroppedPrompts {
+            // Its teardown below resets the agent, its screen with it.
+            const screen_id = child.agent.screen_id;
             child.agent.worker.requestShutdown();
             // Its commands' requests stop waiting for this thread first, so the stop below never waits on them.
             if (comptime agents.hasAgentField(App, "mcp_call")) child.agent.mcp_call.end();
@@ -4881,7 +4927,7 @@ pub fn Runtime(comptime App: type) type {
                 if (menu.highlight == .agent and menu.highlight.agent == child) menu.highlight = .on_screen;
                 if (menu.origin == .agent and menu.origin.agent == child) menu.origin = .on_screen;
             }
-            forgetAgent(app, &child.agent);
+            forgetAgent(app, &child.agent, screen_id);
             if (!released) return dropped;
             child.screen.deinit(app.alloc);
             if (child.name.len > 0) app.alloc.free(child.name);
