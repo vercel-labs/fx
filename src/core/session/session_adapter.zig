@@ -12371,13 +12371,11 @@ fn bigConvertedFamily(t: *TestHome, v1: *V1Home) ![]const []const u8 {
     const title = try testing.allocator.alloc(u8, big_title_bytes);
     defer testing.allocator.free(title);
     @memset(title, 't');
-    const encoded = try jsonString(testing.allocator, title);
-    defer testing.allocator.free(encoded);
-    for (family[1..]) |child| {
-        const handle = try t.store.manager.openResume(.{ .target = .{ .id = child }, .workspace = v1.workspace, .host = .child, .parent = family[0] });
-        defer handle.release();
-        _ = try handle.append(&.{.{ .set = .{ .key = .title, .value = encoded } }});
-        try handle.close();
+    var model = "m".*;
+    for (family[1..]) |id| {
+        const child = try Session.openChild(testing.allocator, &t.store, family[0], id, v1.workspace, testSeed(&model));
+        defer child.close();
+        try child.rename(title);
     }
     for (family) |id| try testing.expect(V1Home.exists(t, id));
     return family;
