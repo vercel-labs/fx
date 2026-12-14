@@ -808,6 +808,7 @@ class StaleWorkflowRulesTests(unittest.TestCase):
                 "pull_request": [
                     "scripts/pgso/**",
                     "scripts/child_process.py",
+                    "scripts/clean_git.py",
                     "scripts/release_dry_run.py",
                     "scripts/smoke-binary.sh",
                     "scripts/zig_imports.py",
