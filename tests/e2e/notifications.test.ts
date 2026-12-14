@@ -29,6 +29,7 @@ const COMMAND_APPROVAL_PROMPT = "Would you like to run the following command?";
 
 function createNotificationRoot(
   sound = { turn_end: true, attention_required: true },
+  settings: object = {},
 ) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-notifications-")));
   const home = join(root, "home");
@@ -43,6 +44,7 @@ function createNotificationRoot(
     JSON.stringify({
       permission_mode: "ask",
       sound,
+      ...settings,
     }),
     { mode: 0o600 },
   );
@@ -447,10 +449,15 @@ function heldReply() {
 // `respond`, and the notification and program status traces kept.
 async function withSubagentRun(
   respond: (body: string) => Response | Promise<Response>,
-  run: (session: TmuxSession, trace: () => string) => Promise<void>,
-  options: { permissionMode?: string; gateway?: Parameters<typeof startDynamicFakeGateway>[1] } = {},
+  run: (session: TmuxSession, trace: () => string, workspace: string) => Promise<void>,
+  options: {
+    permissionMode?: string;
+    gateway?: Parameters<typeof startDynamicFakeGateway>[1];
+    settings?: object;
+    env?: Record<string, string>;
+  } = {},
 ) {
-  const fixture = createNotificationRoot();
+  const fixture = createNotificationRoot(undefined, options.settings);
   const gateway = startDynamicFakeGateway(respond, options.gateway);
   const tracePath = join(fixture.root, "trace.log");
   const stderrPath = join(fixture.root, "stderr.log");
@@ -465,13 +472,14 @@ async function withSubagentRun(
         ...notificationEnv(fixture.home, gateway, tracePath),
         FX_PERMISSION_MODE: options.permissionMode ?? "full-access",
         FX_TRACE_SCOPES: "notifications,program_status",
+        ...options.env,
       },
       stderrPath,
       width: 120,
       height: 40,
     });
     await session.waitForComposer(TIMEOUT);
-    await run(session, trace);
+    await run(session, trace, fixture.workspace);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   } finally {
     if (session) await session.kill();
@@ -614,6 +622,44 @@ test.skipIf(!tmuxAvailable())(
     }, {
       permissionMode: "auto",
       gateway: { classifierResponses: Array.from({ length: 8 }, () => () => reviewerRefuses()) },
+    });
+  },
+  TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a monitor event plays no turn-end sound while its monitor runs, and its last event does",
+  async () => {
+    // Each step of the command waits for a file the test writes, so each
+    // event starts a turn of its own once the turn before it has ended.
+    const command = "while [ ! -e go1 ]; do sleep 0.1; done; echo tick-1; while [ ! -e go2 ]; do sleep 0.1; done; exit 0";
+    await withSubagentRun((body) => {
+      const latest = latestUserText(body);
+      if (latest.includes("RUN_USER again")) return sseText(`main_again_${body.length}`, "MAIN_AGAIN");
+      if (latest.includes("exited with code 0")) return sseText(`main_end_${body.length}`, "MAIN_SAW_END");
+      if (latest.includes("tick-1")) return sseText(`main_tick_${body.length}`, "MAIN_SAW_TICK");
+      if (!body.includes('"main_watch"')) {
+        return sseToolCalls([{ id: "main_watch", tool: "monitor", input: { action: "start", command, label: "steps" } }]);
+      }
+      return sseText(`main_watching_${body.length}`, "MAIN_WATCHING");
+    }, async (session, trace, workspace) => {
+      await session.sendText("RUN_USER watch");
+      await session.waitForReplyAndTurnEnd("MAIN_WATCHING", TIMEOUT);
+      // The person's own turn ends with a sound, the monitor still running.
+      await waitForTraceText(trace, (value) => traceLines(value, TURN_END_SOUND).length >= 1);
+      writeFileSync(join(workspace, "go1"), "");
+      await session.waitForReplyAndTurnEnd("MAIN_SAW_TICK", TIMEOUT);
+      writeFileSync(join(workspace, "go2"), "");
+      await session.waitForReplyAndTurnEnd("MAIN_SAW_END", TIMEOUT);
+      await waitForTraceText(trace, (value) => traceLines(value, TURN_END_SOUND).length >= 2);
+      await session.waitForComposer(TIMEOUT);
+      const final = await endOneMoreTurn(session, trace);
+      // The person's turn, the turn of the monitor's last event, and the turn
+      // after it: the event that came while the monitor ran stayed silent.
+      expect(traceLines(final, TURN_END_SOUND)).toHaveLength(3);
+    }, {
+      settings: { experimental: { monitor: true } },
+      env: { FX_TEST_MONITOR_GAP_MS: "100" },
     });
   },
   TIMEOUT * 4,
