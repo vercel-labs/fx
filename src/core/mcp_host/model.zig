@@ -848,9 +848,6 @@ pub const Catalog = struct {
             break :found .{ c.servers[i], c.lists[i].token };
         };
         if (server.held != null) return;
-        // The runtime's tools wait starts the list before it reads its
-        // cancel, so a list cancelled before it is asked for is not asked for.
-        if (cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
         var scratch: std.heap.ArenaAllocator = .init(c.gpa);
         defer scratch.deinit();
         // Read first: a change that comes while the list is on its way

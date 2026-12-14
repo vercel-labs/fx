@@ -1465,14 +1465,23 @@ pub const Runtime = struct {
     /// After a hang-up nothing asks the terminal again, so the call ends
     /// without waiting on the server or on the dead terminal.
     fn submit(r: *Runtime, req: *Request, cancel: ?*const std.atomic.Value(bool)) Error!void {
-        // A call cancelled before it is queued is never sent: the owner would
-        // send it before it reads the cancel. It ends as a call that a cancel
-        // takes from the queue does. Other requests keep their cancel's own
-        // meaning: a logout still signs out and stops waiting for its
-        // revocation, and a tools wait still starts the list.
-        if (req.kind == .call) if (cancel) |flag| if (flag.load(.acquire)) {
-            req.result = .{ .call = .{ .ended = .{ .outcome = .cancelled, .maybe_ran = false, .timed_out = false } } };
-            return;
+        // A call or a tools wait cancelled before it is queued is never
+        // queued: the owner would send the call, or start the server for its
+        // list, before it reads the cancel. Each ends as one that a cancel
+        // takes from the queue does. A logout keeps its cancel's own meaning:
+        // it still signs out and stops waiting for its revocation. A tools
+        // wait cancelled once queued still starts the list; only its wait
+        // ends.
+        if (cancel) |flag| if (flag.load(.acquire)) switch (req.kind) {
+            .call => {
+                req.result = .{ .call = .{ .ended = .{ .outcome = .cancelled, .maybe_ran = false, .timed_out = false } } };
+                return;
+            },
+            .tools => {
+                req.result = .{ .failed = error.Cancelled };
+                return;
+            },
+            else => {},
         };
         input_loop_guard.noteBlockingWork(.mcp_owner_request);
         _ = r.active.fetchAdd(1, .acq_rel);
@@ -5127,6 +5136,37 @@ test "a call cancelled before it is queued never reaches its server, and ends ca
     const after = try r.call(arena.allocator(), "fake", "echo", "{\"text\":\"after\"}", null, null);
     try testing.expect(std.mem.find(u8, after.result.content, "hi") != null);
     try testing.expectEqual(@as(usize, 0), f.slowCalls());
+}
+
+// From the review of #5644: `fx mcp show` and `fx mcp add` ask for a list
+// with the host's closing flag or the terminal's hang-up, past the catalog.
+test "a tools wait cancelled before it is queued starts no server and ends cancelled" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{
+        .{ .name = "fake", .command = f.server },
+        .{ .name = "other", .command = f.server },
+    };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var cancel: std.atomic.Value(bool) = .init(true);
+    try testing.expectError(error.Cancelled, r.tools(a, "fake", &cancel));
+    // The owner takes its requests in turn, so once a later one is answered,
+    // a start asked for before it shows in the statuses.
+    _ = try r.tools(a, "other", null);
+    var seen: usize = 0;
+    for (try r.statusesNow(a)) |status| {
+        if (!std.mem.eql(u8, status.name, "fake")) continue;
+        seen += 1;
+        try testing.expectEqual(State.idle, status.state);
+    }
+    try testing.expectEqual(@as(usize, 1), seen);
 }
 
 test "retiredGoneWithin is true when no runtime is counted, and false at its limit while one still is" {
