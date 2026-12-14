@@ -147,6 +147,7 @@ const subagent_reports = @import("core/subagent/reports.zig");
 const agent_frame = @import("core/shared/agent_frame.zig");
 const subagent_tool_host = @import("core/subagent/tool_host.zig");
 const types = @import("core/shared/types.zig");
+const toolbox = @import("core/tooling/toolbox.zig");
 const text_utils = @import("core/shared/text_utils.zig");
 const image_attachments = @import("core/images/image_attachments.zig");
 const experiments = @import("core/config/experiments.zig");
@@ -1389,12 +1390,12 @@ const App = struct {
         return AgentsAppRuntime.anyTurnRunning(self);
     }
 
-    pub fn screenSubagentsWorking(self: *App) bool {
-        return AgentsAppRuntime.screenSubagentsWorking(self);
+    pub fn runWorkBesidesScreen(self: *App) bool {
+        return AgentsAppRuntime.runWorkBesidesScreen(self);
     }
 
-    pub fn screenWorkGoing(self: *App) bool {
-        return AgentsAppRuntime.screenWorkGoing(self);
+    pub fn runWorkGoing(self: *App) bool {
+        return AgentsAppRuntime.runWorkGoing(self);
     }
 
     /// Logs the queued work fx drops as it exits for an upgrade's restart.
@@ -1881,6 +1882,15 @@ const App = struct {
 
     pub fn flushBeforeBlockingExternalWork(self: *App) !void {
         try self.flushRequestedFrame();
+    }
+
+    /// fx painted the whole screen again, as after Ctrl+L or a resize. A
+    /// terminal that attached again, as by dtach, holds none of fx's status
+    /// records, so the next reports go out again. A result the user already
+    /// saw goes out as idle, so a resize never notifies again.
+    pub fn noteScreenRepainted(self: *App) void {
+        self.program_status.invalidate();
+        AgentsAppRuntime.resendSubagentStatus(self);
     }
 
     pub fn suspendToJobControl(self: *App) !void {
@@ -2979,6 +2989,13 @@ const App = struct {
 
     pub fn mcpServerNames(self: *App, alloc: Allocator) ![]const []const u8 {
         return self.mcp.serverNames(alloc);
+    }
+
+    pub fn mcpMenuTools(self: *App, arena: Allocator, servers: []const []const u8, rules: types.PermissionRuleSet) []const toolbox.ServerTools {
+        // The browser terminal runs no MCP servers, so it holds no tool list,
+        // and wasm32 cannot read the runtime's 64-bit list counters.
+        if (comptime host_target.is_wasm) return &.{};
+        return self.mcp.menuTools(arena, servers, rules);
     }
 
     fn effectiveToolSet(self: *const App, agent: *const agents.Agent) tool_set_contract.ToolSet {
@@ -8558,9 +8575,9 @@ test "the screen's subagents count as working until their host is quiet" {
     app.main_agent.session_persistence.subagent_host = &busy_host;
     defer app.main_agent.session_persistence.subagent_host = null;
 
-    try std.testing.expect(app.screenSubagentsWorking());
+    try std.testing.expect(app.runWorkBesidesScreen());
     alloc.free(busy_host.busy.swapRemove(0));
-    try std.testing.expect(!app.screenSubagentsWorking());
+    try std.testing.expect(!app.runWorkBesidesScreen());
 }
 
 test "a closed window closes as a hang-up for a turn on any agent, not for an ended turn the main loop has not applied" {
@@ -13173,6 +13190,47 @@ test "a handoff that gives way before it pushed any row only redraws" {
     try app_session_runtime.Runtime(App).settlePendingLiveSessionTransition(&app, (&app).screenAgent());
     try std.testing.expect(!app.shell.sessionScrollbackHandoffPending());
     try std.testing.expect(!app.shell.terminal_reset_pending);
+}
+
+test "Ctrl+L under an open question or approval draws the screen again and keeps the prompt" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |approval| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{
+            .alloc = alloc,
+            .shell = .{ .stdout_file = sink, .layout = .{
+                .rows = 24,
+                .cols = 80,
+                .content_bottom = 21,
+                .divider_top_row = 22,
+                .input_row = 23,
+                .divider_bottom_row = 24,
+                .hint_row = 22,
+            } },
+        };
+        defer app.deinit();
+        try app.shell.initBacking(alloc);
+        try app.shell.enableShadowVt(alloc);
+        try app.shell.writeTranscript(alloc, &app.metrics, "before the prompt\n", true);
+        app.shell.has_committed_frame = true;
+        if (approval) {
+            try std.testing.expect(try app.main_agent.approval_prompt.syncRequest(alloc, .{ .label = "shell.run npm test" }));
+        } else {
+            const options = [_]types.QuestionOption{ .{ .label = "Alpha", .description = null }, .{ .label = "Beta", .description = null } };
+            const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick one?", .options = &options }};
+            try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+        }
+        try app.input_runtime.textReplacementState().replace(alloc, "draft");
+
+        try App.InputAppRuntime.handleTerminalByteWithLimits(&app, 0x0c, App.input_limits, max_prompt_history);
+
+        // A terminal attached again, as by dtach, sends Ctrl+L to have fx
+        // draw the open prompt and the footer on its blank screen.
+        try std.testing.expect(app.shell.terminal_reset_pending);
+        try std.testing.expect(app.main_agent.question_prompt.isActive() or app.main_agent.approval_prompt.isActive());
+        try std.testing.expectEqualStrings("draft", app.input_runtime.edit_state.input.items);
+    }
 }
 
 test "a subagent its parent closes during a pending handoff is dropped once the handoff ends" {

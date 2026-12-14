@@ -111,7 +111,8 @@ pub const Updated = union(enum) {
     refused: Refusal,
 };
 
-/// Why an edit isn't made. Both carry bounded text only, never an entry's URL or headers.
+/// Why an edit isn't made. None carries an entry's URL or headers: each holds
+/// bounded text, or nothing.
 pub const Refusal = union(enum) {
     /// The reader would skip the new entry.
     entry: project_config.EntryProblem,
@@ -748,10 +749,11 @@ test "update edits a file of exactly max_read_bytes, and refuses an edit that wo
     try testing.expect(smaller.len < max_read_bytes);
 
     // Written back indented, a compact file under the limit grows past it, so
-    // even a remove is refused and writes nothing.
+    // even a remove is refused and writes nothing. The entry has a URL, so the
+    // refusal frees the URL the remove took out.
     var compact: std.ArrayList(u8) = .empty;
     defer compact.deinit(alloc);
-    try compact.appendSlice(alloc, "{\"mcpServers\":{\"a\":{\"command\":\"x\"},\"b\":{\"command\":\"x\"}},\"pad\":[0");
+    try compact.appendSlice(alloc, "{\"mcpServers\":{\"a\":{\"type\":\"http\",\"url\":\"https://a.example/mcp\"},\"b\":{\"command\":\"x\"}},\"pad\":[0");
     while (compact.items.len < max_read_bytes / 2) try compact.appendSlice(alloc, ",0");
     try compact.appendSlice(alloc, "]}");
     try tmp.dir.writeFile(io, .{ .sub_path = ".mcp.json", .data = compact.items });
@@ -760,6 +762,44 @@ test "update edits a file of exactly max_read_bytes, and refuses an edit that wo
     const unchanged = (try read(alloc, project)).?;
     defer alloc.free(unchanged);
     try testing.expectEqualStrings(compact.items, unchanged);
+}
+
+test "update writes an add whose result is exactly max_read_bytes, and refuses one a byte larger" {
+    const alloc = testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const profile = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", "mcp.json" });
+    defer alloc.free(profile);
+    const project = try std.Io.Dir.path.join(alloc, &.{ home, ".mcp.json" });
+    defer alloc.free(project);
+
+    // The written file grows byte for byte with the pad, so one dry render
+    // finds the pad whose add lands exactly on the limit.
+    const head = "{\"mcpServers\":{},\"pad\":\"";
+    const probe = try add(alloc, .project, head ++ "\"}", "web", good_entry);
+    defer alloc.free(probe);
+    const pad = max_read_bytes - probe.len;
+    for ([_]usize{ pad, pad + 1 }) |size| {
+        const text = try alloc.alloc(u8, head.len + size + 2);
+        defer alloc.free(text);
+        @memcpy(text[0..head.len], head);
+        @memset(text[head.len .. text.len - 2], 'x');
+        @memcpy(text[text.len - 2 ..], "\"}");
+        try tmp.dir.writeFile(io, .{ .sub_path = ".mcp.json", .data = text });
+        const updated = try update(alloc, profile, .project, project, .{ .add = .{ .name = "web", .entry = good_entry } });
+        const after = (try read(alloc, project)).?;
+        defer alloc.free(after);
+        if (size == pad) {
+            try testing.expect(updated == .added);
+            try testing.expectEqual(max_read_bytes, after.len);
+        } else {
+            try testing.expect(updated == .refused and updated.refused == .too_large);
+            try testing.expectEqualStrings(text, after);
+        }
+    }
 }
 
 test "update never rewrites a profile whose servers key looks misspelled, and reads every key to find it" {

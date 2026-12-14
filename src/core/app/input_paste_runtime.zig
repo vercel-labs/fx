@@ -245,7 +245,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
         ///   free text);
         /// - a question prompt on a choice (its free-text answer is text);
         /// - `/fork`'s question whether the fork takes the subagents;
-        /// - the session picker's folder question;
+        /// - the session picker's folder question and its busy row;
         /// - a subagent's wait card, unless a sign-in code entry covers it;
         /// - `/mcp`'s confirmation: approve, remove, or reject a server.
         pub fn decisionShows(app: *App, agent: *AppAgent) bool {
@@ -253,7 +253,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
             const prompt_shows = !composer_menu.Menus(App).isOpen(app, agent, .agents);
             if (prompt_shows and agent.question_prompt.isActive()) return !agent.question_prompt.isFreeformSelected();
             if (prompt_shows and agent.approval_prompt.isActive() and !agent.approval_prompt.isAmending()) return true;
-            if (forkMenuAsking(agent) or folderQuestionShows(agent)) return true;
+            if (forkMenuAsking(agent) or pickerRowAsks(agent)) return true;
             const code_entry_covers = composer_menu.Menus(App).signInPlace(app, agent) != .hidden and authCodeEntryActive(app);
             if (prompt_shows and waitCardActive(agent) and !code_entry_covers) return true;
             return mcpConfirmationShows(app);
@@ -278,12 +278,13 @@ pub fn PasteEditRuntime(comptime App: type) type {
             return agent.session_persistence.fork_menu.asking();
         }
 
-        /// The session picker's folder question (D112) takes no text, so a
-        /// paste never reaches the search behind it.
-        fn folderQuestionShows(agent: *const AppAgent) bool {
+        /// The session picker's folder question (D112) and its busy row take
+        /// no text, so a paste never reaches the search behind them.
+        fn pickerRowAsks(agent: *const AppAgent) bool {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return false;
             if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
-            return agent.session_persistence.session_picker_open.question != null;
+            return agent.session_persistence.session_picker_open.question != null or
+                agent.session_persistence.session_picker.offersFork();
         }
 
         fn captureTargetForOwner(
