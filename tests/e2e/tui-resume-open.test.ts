@@ -2233,7 +2233,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("/resume");
       await active.waitForPane((pane) => pane.includes(NEWER) && pane.includes(OLDER), TIMEOUT);
       await active.sendKeys("Enter");
-      await waitForFile(`${finalizeHeld}.1`);
+      await waitForPath(`${finalizeHeld}.1`, TIMEOUT, 10);
       // Esc gives the open up while its worker finalizes, which does not stop midway.
       await active.sendKeys("Escape");
       await waitForTrace(fixture.tracePath, "event=picker_open_cancelled reason=escape stage=finalize");
