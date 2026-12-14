@@ -51,6 +51,13 @@ pub fn build(b: *std.Build) void {
         "sanitize-thread",
         "Build fx and its tests with ThreadSanitizer",
     ) orelse false;
+    // Binary Size's symbol attribution builds with -Dstrip=false
+    // (scripts/binary_size_attribution.py).
+    const strip = b.option(
+        bool,
+        "strip",
+        "Strip the fx executable's symbols (default: on outside Debug and ThreadSanitizer builds)",
+    ) orelse (optimize != .debug and !sanitize_thread);
 
     const git_commit = readGitCommit(b);
     const build_number = readBuildNumber(b);
@@ -109,7 +116,7 @@ pub fn build(b: *std.Build) void {
             .omit_frame_pointer = !sanitize_thread,
             .unwind_tables = .none,
             .error_tracing = false,
-            .strip = optimize != .debug and !sanitize_thread,
+            .strip = strip,
             .sanitize_thread = sanitize_thread,
         }),
     });
