@@ -22,6 +22,10 @@ pub const Input = struct {
     }
 };
 
+/// The fields edit_file takes, in the order its schema advertises them
+/// (`src/builtins/tools.zig` pins the two lists equal).
+pub const fields = [_][]const u8{ "path", "old_string", "new_string" };
+
 /// Decodes edit_file JSON into an owned Input released by ToolInput.deinit.
 pub fn decode(
     ctx: tool_dispatch.DispatchContext,
@@ -30,6 +34,7 @@ pub fn decode(
     var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "edit_file" };
     var parsed = args.parse(args_json) catch |err| return .{ .failure = try args.takeFailure(err) };
     defer parsed.deinit();
+    args.onlyFields(parsed.value.object, &fields) catch |err| return .{ .failure = try args.takeFailure(err) };
     const path = args.requiredString(parsed.value.object, "path") catch |err| return .{ .failure = try args.takeFailure(err) };
     const old = args.requiredString(parsed.value.object, "old_string") catch |err| return .{ .failure = try args.takeFailure(err) };
     const new = args.requiredString(parsed.value.object, "new_string") catch |err| return .{ .failure = try args.takeFailure(err) };
@@ -119,7 +124,8 @@ pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
 fn noopInputDeinit(_: *anyopaque, _: Allocator) void {}
 
 test "edit_file decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
-    const arguments = "{\"path\":\"notes.txt\",\"old_string\":\"old\",\"new_string\":\"new\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    // The null field's escaped name decodes to 8 KiB, which only the parse holds.
+    const arguments = "{\"path\":\"notes.txt\",\"old_string\":\"old\",\"new_string\":\"new\",\"" ++ text_utils.repeat("\\u0070", 8 * 1024) ++ "\":null}";
     var turn: testing_allocator.TurnArena = .init();
     defer turn.deinit();
     const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
