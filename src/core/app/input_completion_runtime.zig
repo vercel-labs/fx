@@ -6,6 +6,7 @@ const file_picker_path = @import("../input/file_picker_path.zig");
 const file_completion_state = @import("../input/file_completion_state.zig");
 const horizontal_navigation = @import("../input/horizontal_navigation.zig");
 const picker_state = @import("../input/picker_state.zig");
+const composer_text_replacement = @import("../input/composer_text_replacement.zig");
 const recent_files = @import("../input/recent_files.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
 const picker_columns = @import("../input/picker_columns.zig");
@@ -1518,6 +1519,12 @@ pub fn CompletionRuntime(comptime App: type) type {
 
         const navigatePickerOptions = list_window.advanceSelectionWithin;
 
+        fn prepareModelComposerText(app: *App, comptime fmt: []const u8, args: anytype) !composer_text_replacement.Prepared {
+            const text = try app.alloc.print(fmt, args);
+            defer app.alloc.free(text);
+            return app.input_runtime.textReplacementState().prepare(app.alloc, text);
+        }
+
         fn setModelComposerText(app: *App, comptime fmt: []const u8, args: anytype) !void {
             const text = try app.alloc.print(fmt, args);
             defer app.alloc.free(text);
@@ -1796,7 +1803,12 @@ pub fn CompletionRuntime(comptime App: type) type {
         fn beginModelPickerOptions(app: *App, agent: *AppAgent, model: []const u8) !void {
             const raw = model_capabilities.resolveForApp(App, app, model);
             if (try openModelOptionColumn(app, model, raw)) return;
+            try applyModelPickWithoutOptions(app, agent, model, raw);
+        }
 
+        /// Applies a pick of `model`, which has no level and no speed to
+        /// pick, with `raw`, its capabilities.
+        pub fn applyModelPickWithoutOptions(app: *App, agent: *AppAgent, model: []const u8, raw: model_capabilities.Capabilities) !void {
             // The query text leaves the composer first, so the choice can
             // give the person's draft back in its place.
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
@@ -1808,18 +1820,35 @@ pub fn CompletionRuntime(comptime App: type) type {
         /// column, from `raw`, the model's capabilities. Returns false, and
         /// writes nothing, when the model has no level and no speed to pick.
         fn openModelOptionColumn(app: *App, model: []const u8, raw: model_capabilities.Capabilities) !bool {
+            var prepared = (try prepareModelOptionColumn(app, model, raw)) orelse return false;
+            defer prepared.deinit(app.alloc);
+            commitModelOptionColumn(app, &prepared);
+            return true;
+        }
+
+        /// Stages the text that opens `model`'s first column after the model
+        /// column without changing the composer, or returns null when the
+        /// model has no level and no speed to pick. The caller owns the
+        /// result and frees it with `deinit`.
+        fn prepareModelOptionColumn(app: *App, model: []const u8, raw: model_capabilities.Capabilities) !?composer_text_replacement.Prepared {
             const capabilities = pickerCapabilitiesFrom(model, raw);
             if (capabilities.reasoning_efforts.len > 0) {
-                try setModelComposerText(app, "/model {s} ", .{model});
-            } else if (capabilities.supports_fast_mode or capabilities.supports_ultrafast_mode) {
+                return try prepareModelComposerText(app, "/model {s} ", .{model});
+            }
+            if (capabilities.supports_fast_mode or capabilities.supports_ultrafast_mode) {
                 // A model without levels runs at its default, so the text
                 // names it and the speed column opens at once.
                 const default_level: types.ReasoningEffort = .auto;
-                try setModelComposerText(app, "/model {s} {s} ", .{ model, default_level.displayLabel() });
-            } else return false;
+                return try prepareModelComposerText(app, "/model {s} {s} ", .{ model, default_level.displayLabel() });
+            }
+            return null;
+        }
+
+        /// Puts the staged option column text in the composer. It cannot fail.
+        pub fn commitModelOptionColumn(app: *App, prepared: *composer_text_replacement.Prepared) void {
+            app.input_runtime.textReplacementState().commit(app.alloc, prepared);
             // The next column starts on the level or speed in use, so Enter keeps it.
             app.shell.render_requests.request(.footer);
-            return true;
         }
 
         /// The capabilities the model picker offers for `model`, from
@@ -1868,8 +1897,29 @@ pub fn CompletionRuntime(comptime App: type) type {
             return session_commands.Commands(App).fastModeOf(app, pickerTarget(app, agent));
         }
 
-        pub fn beginExactModelSelection(app: *App, agent: *AppAgent, model: []const u8) !void {
-            try beginModelPickerOptions(app, agent, model);
+        /// What a pick of `model` in the model menu does next, read and
+        /// staged before anything changes, so the menu can stay open with
+        /// its query when the pick cannot allocate.
+        pub const ExactModelPick = union(enum) {
+            /// The text that opens the model's first option column, not yet
+            /// in the composer (`commitModelOptionColumn`).
+            option_column: composer_text_replacement.Prepared,
+            /// The model has no level and no speed to pick, so the pick
+            /// applies with these capabilities (`applyModelPickWithoutOptions`).
+            apply: model_capabilities.Capabilities,
+
+            pub fn deinit(self: *ExactModelPick, alloc: std.mem.Allocator) void {
+                switch (self.*) {
+                    .option_column => |*prepared| prepared.deinit(alloc),
+                    .apply => {},
+                }
+            }
+        };
+
+        pub fn prepareExactModelPick(app: *App, model: []const u8) !ExactModelPick {
+            const raw = model_capabilities.resolveForApp(App, app, model);
+            if (try prepareModelOptionColumn(app, model, raw)) |prepared| return .{ .option_column = prepared };
+            return .{ .apply = raw };
         }
 
         pub fn stepBackModelPicker(app: *App, _: *AppAgent) !bool {
