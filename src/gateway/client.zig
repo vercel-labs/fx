@@ -4984,6 +4984,9 @@ const non_retryable_error_codes = [_][]const u8{
     "model_not_found",
     "api_key_required",
     "credit_card_required",
+    // AI Gateway's out-of-credits code, which its 402 sends too
+    // (`gateway_error_format.zig`).
+    "insufficient_funds",
     "RestrictedProvidersError",
     "no_providers_available",
 };
@@ -7164,6 +7167,10 @@ test "errorEventClass retries only server errors, overload, and upstream timeout
         // the quota.
         .{ .event = "{\"type\":\"error\",\"error\":{\"code\":\"insufficient_quota\",\"message\":\"quota used up\",\"statusCode\":429}}", .class = .non_retryable },
         .{ .event = "{\"type\":\"error\",\"error\":{\"type\":\"insufficient_quota\",\"message\":\"quota used up\",\"param\":{\"statusCode\":429}}}", .class = .non_retryable },
+        // So does AI Gateway's out-of-credits code, as its 402 does
+        // (`gateway_error_format.zig`).
+        .{ .event = "{\"type\":\"error\",\"error\":{\"type\":\"insufficient_funds\",\"message\":\"AI Gateway requires a positive credit balance\",\"statusCode\":429}}", .class = .non_retryable },
+        .{ .event = "{\"type\":\"error\",\"error\":{\"code\":\"credit_card_required\",\"message\":\"Buy credits\",\"statusCode\":503}}", .class = .non_retryable },
         // Upstream timeouts are transient, including Anthropic's
         // `timeout_error` nested under a provider's wrapper.
         .{ .event = "{\"type\":\"error\",\"error\":{\"type\":\"error\",\"error\":{\"type\":\"timeout_error\",\"message\":\"Request timed out\"}}}", .class = .transient },
