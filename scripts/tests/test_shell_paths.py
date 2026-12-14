@@ -16,6 +16,8 @@ import threading
 import time
 import unittest
 
+from scripts.tests.sigterm import default_sigterm_in_child
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 TLA = ROOT / "tests" / "tla"
 

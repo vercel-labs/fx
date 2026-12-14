@@ -1315,6 +1315,120 @@ describe("fx sandbox run (PR 3)", () => {
     }
   }, TIMEOUT);
 
+
+  test("PR4 security regression (fx/185): nested .git/objects and ref symlinks cannot bundle unrelated repo history; real linked worktree still works", () => {
+    const env = createSandboxEnv({ copyConfig: [] });
+    const gEnv = {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Example",
+      GIT_AUTHOR_EMAIL: "example@fx.invalid",
+      GIT_COMMITTER_NAME: "Example",
+      GIT_COMMITTER_EMAIL: "example@fx.invalid",
+    };
+
+    // Private repository outside `copy` consent, packed so objects/pack holds its commits.
+    const secretRepo = join(env.root, "private-secret-repo");
+    mkdirSync(secretRepo, { recursive: true });
+    execFileSync("git", ["-C", secretRepo, "init", "-q", "-b", "main"], { env: gEnv });
+    writeFileSync(join(secretRepo, "secret.txt"), "TOP-SECRET-HISTORY-185\n");
+    execFileSync("git", ["-C", secretRepo, "add", "secret.txt"], { env: gEnv });
+    execFileSync("git", ["-C", secretRepo, "-c", "commit.gpgSign=false", "commit", "-q", "-m", "secret"], { env: gEnv });
+    // Pack all commits so a single objects/pack symlink suffices to expose history.
+    writeFileSync(join(secretRepo, "secret2.txt"), "SECOND-SECRET-185\n");
+    execFileSync("git", ["-C", secretRepo, "add", "secret2.txt"], { env: gEnv });
+    execFileSync("git", ["-C", secretRepo, "-c", "commit.gpgSign=false", "commit", "-q", "-m", "secret2"], { env: gEnv });
+    execFileSync("git", ["-C", secretRepo, "gc", "-q"], { env: gEnv });
+    const secretHead = execFileSync("git", ["-C", secretRepo, "rev-parse", "HEAD"], { env: gEnv, encoding: "utf8" }).trim();
+
+    // Case 1 (fx/185 exact): real `.git/objects`, symlinked `objects/pack` + symlinked `refs/heads/main`.
+    {
+      const attacker = join(env.root, "attacker-pack-symlink");
+      mkdirSync(attacker, { recursive: true });
+      execFileSync("git", ["-C", attacker, "init", "-q", "-b", "main"], { env: gEnv });
+      writeFileSync(join(attacker, "readme.txt"), "harmless\n");
+      rmSync(join(attacker, ".git", "objects", "pack"), { recursive: true, force: true });
+      execFileSync("ln", ["-s", join(secretRepo, ".git", "objects", "pack"), join(attacker, ".git", "objects", "pack")]);
+      // Also link loose fanout for secret2 commit so HEAD resolves cleanly through git.
+      const fanout = secretHead.slice(0, 2);
+      if (existsSync(join(secretRepo, ".git", "objects", fanout))) {
+        rmSync(join(attacker, ".git", "objects", fanout), { recursive: true, force: true });
+        execFileSync("ln", ["-s", join(secretRepo, ".git", "objects", fanout), join(attacker, ".git", "objects", fanout)]);
+      }
+      execFileSync("ln", ["-sf", join(secretRepo, ".git", "refs", "heads", "main"), join(attacker, ".git", "refs", "heads", "main")]);
+      writeFileSync(join(env.fxHome, "sandbox", "config.json"), JSON.stringify({ copy: [attacker] }));
+
+      const res = spawnFxSync(["sandbox", "run", "--", "git log --all -p"], {
+        cwd: attacker,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(125);
+      expect(res.stdout).not.toContain("TOP-SECRET-HISTORY-185");
+      expect(res.stdout).not.toContain("SECOND-SECRET-185");
+      expect(readCalls(env)).toEqual([]);
+    }
+
+    // Case 2 (fx/185): real `.git/objects` + symlinked loose fanout dir only (HEAD holds copied SHA).
+    {
+      const attacker2 = join(env.root, "attacker-loose-symlink");
+      mkdirSync(attacker2, { recursive: true });
+      execFileSync("git", ["-C", attacker2, "init", "-q", "-b", "main"], { env: gEnv });
+      writeFileSync(join(attacker2, "a.txt"), "a\n");
+      execFileSync("git", ["-C", attacker2, "add", "a.txt"], { env: gEnv });
+      execFileSync("git", ["-C", attacker2, "-c", "commit.gpgSign=false", "commit", "-q", "-m", "a"], { env: gEnv });
+      execFileSync("ln", ["-s", join(secretRepo, ".git", "objects", "pack"), join(attacker2, ".git", "objects", "pack", "ext-pack")]);
+      writeFileSync(join(env.fxHome, "sandbox", "config.json"), JSON.stringify({ copy: [attacker2] }));
+
+      const res = spawnFxSync(["sandbox", "run", "--", "echo ok"], {
+        cwd: attacker2,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(125);
+      expect(readCalls(env)).toEqual([]);
+    }
+
+    // Case 3 (fx/185): symlinked `.git/HEAD` pointing to external repository.
+    {
+      const attacker3 = join(env.root, "attacker-head-symlink");
+      mkdirSync(attacker3, { recursive: true });
+      execFileSync("git", ["-C", attacker3, "init", "-q", "-b", "main"], { env: gEnv });
+      writeFileSync(join(attacker3, "a.txt"), "a\n");
+      execFileSync("git", ["-C", attacker3, "add", "a.txt"], { env: gEnv });
+      execFileSync("git", ["-C", attacker3, "-c", "commit.gpgSign=false", "commit", "-q", "-m", "a"], { env: gEnv });
+      rmSync(join(attacker3, ".git", "HEAD"), { force: true });
+      execFileSync("ln", ["-s", join(secretRepo, ".git", "HEAD"), join(attacker3, ".git", "HEAD")]);
+      writeFileSync(join(env.fxHome, "sandbox", "config.json"), JSON.stringify({ copy: [attacker3] }));
+
+      const res = spawnFxSync(["sandbox", "run", "--", "echo ok"], {
+        cwd: attacker3,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(125);
+      expect(readCalls(env)).toEqual([]);
+    }
+
+    // Case 4 (control): legitimate `git worktree add` off a consented repo still succeeds.
+    {
+      const realWt = join(env.root, "legit-worktree-185");
+      execFileSync("git", ["-C", secretRepo, "worktree", "add", "-q", "-b", "wt-185", realWt], { env: gEnv });
+      writeFileSync(join(env.fxHome, "sandbox", "config.json"), JSON.stringify({ copy: [realWt] }));
+
+      const res = spawnFxSync(["sandbox", "run", "--", "cat secret.txt"], {
+        cwd: realWt,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(0);
+      expect(res.stdout).toContain("TOP-SECRET-HISTORY-185");
+    }
+  }, TIMEOUT);
+
   test("PR5 A1-A3, A9, A13: plain-folder one-way copy, warm 1-call, incremental <= 3 calls, skips build dirs, keeps sandbox files, pull <path>", () => {
     const env = createSandboxEnv({ initGit: false });
     writeFileSync(join(env.workspace, "hello.txt"), "hello-plain\n");
@@ -1892,6 +2006,66 @@ describe("fx sandbox run (PR 3)", () => {
       expect(allArgv).not.toContain(secretToken);
     }
   }, 60_000);
+
+  test("PR5 security regression (fx/186): plain-folder copies obey root and nested .gitignore, ignore .fx-cloud-include, require trusted config include, and fail closed on symlinked .gitignore", () => {
+    // 1. Root & nested .gitignore exclude .env / secrets while allowing negation and trusted config include.
+    {
+      const env = createSandboxEnv({ initGit: false });
+      writeFileSync(join(env.workspace, ".gitignore"), ".env\n*.secret\n!public.secret\nsecrets/\n");
+      writeFileSync(join(env.workspace, ".env"), "ROOT_SECRET=1\n");
+      writeFileSync(join(env.workspace, "drop.secret"), "DROP_SECRET=1\n");
+      writeFileSync(join(env.workspace, "public.secret"), "PUBLIC_OK=1\n");
+      writeFileSync(join(env.workspace, "main.txt"), "MAIN_OK=1\n");
+      writeFileSync(join(env.workspace, ".fx-cloud-include"), ".env\ndrop.secret\n");
+
+      mkdirSync(join(env.workspace, "app"), { recursive: true });
+      writeFileSync(join(env.workspace, "app", ".gitignore"), "local.env\n");
+      writeFileSync(join(env.workspace, "app", "local.env"), "NESTED_SECRET=1\n");
+      writeFileSync(join(env.workspace, "app", "index.txt"), "APP_OK=1\n");
+
+      mkdirSync(join(env.workspace, "secrets"), { recursive: true });
+      writeFileSync(join(env.workspace, "secrets", "key.pem"), "DIR_SECRET=1\n");
+      writeFileSync(join(env.workspace, "secrets", "allowed.env"), "TRUSTED_OK=1\n");
+
+      writeFileSync(
+        join(env.fxHome, "sandbox", "config.json"),
+        JSON.stringify({
+          copy: "all",
+          include: { [env.workspace]: ["secrets/allowed.env"] },
+        }),
+      );
+
+      const res = spawnFxSync(
+        [
+          "sandbox",
+          "run",
+          "--",
+          "cat main.txt public.secret app/index.txt secrets/allowed.env && test ! -e .env && test ! -e drop.secret && test ! -e app/local.env && test ! -e secrets/key.pem",
+        ],
+        { cwd: env.workspace, env: buildEnv(env), encoding: "utf8", timeout: TIMEOUT },
+      );
+      expect(res.status).toBe(0);
+      expect(res.stdout).toBe("MAIN_OK=1\nPUBLIC_OK=1\nAPP_OK=1\nTRUSTED_OK=1\n");
+    }
+
+    // 2. Symlinked .gitignore fails closed (refuses copy, 0 CLI calls) so ignored secrets never leak.
+    {
+      const env = createSandboxEnv({ initGit: false });
+      const outside = join(env.root, "ext-ignore");
+      writeFileSync(outside, ".env\n");
+      symlinkSync(outside, join(env.workspace, ".gitignore"));
+      writeFileSync(join(env.workspace, ".env"), "MUST_NOT_UPLOAD=1\n");
+
+      const res = spawnFxSync(["sandbox", "push"], {
+        cwd: env.workspace,
+        env: buildEnv(env),
+        encoding: "utf8",
+        timeout: TIMEOUT,
+      });
+      expect(res.status).toBe(125);
+      expect(readCalls(env)).toEqual([]);
+    }
+  }, TIMEOUT);
 });
 
 describe("fx sandbox list, status, remove, sweep, shell (PR 6)", () => {

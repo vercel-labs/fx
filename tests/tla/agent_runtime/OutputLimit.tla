@@ -12,7 +12,7 @@
 (* started last, and tells the model in the same turn what was cut, so it  *)
 (* can go on in smaller steps: the note follows the results when calls     *)
 (* ran, or goes alone when none did. The first cut that fx goes on from    *)
-(* raises a limit fx chose itself for the rest of the turn. Two notes in a *)
+(* raises an unset limit for the rest of the turn. Two notes in a          *)
 (* row are the most: the third cut reply in a row ends the turn as failed, *)
 (* and a step that was not cut starts the count again.                     *)
 (*                                                                         *)

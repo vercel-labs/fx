@@ -1,14 +1,67 @@
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
+const bounded_process = @import("../shared/bounded_process.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host = @import("host.zig");
 const io_mod = @import("../shared/io.zig");
 const process_group = @import("../shared/process_group.zig");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const testing_close_hold = @import("../shared/testing_close_hold.zig");
 const select_watch = @import("../shared/select_watch.zig");
 const secret = @import("../auth/secret.zig");
 const text_utils = @import("../shared/text_utils.zig");
+
+/// Every Keychain child starts through a `KeychainChild`, which holds the
+/// listed wait for a Keychain child on the input loop
+/// (`input_loop_guard.KnownWait.keychain_child`, N964) from `begin` to
+/// `end`: the start, which reports itself, and on the store path the
+/// cancel of the write and wait it gives up on (`group_cancel`). A start
+/// takes a begun `KeychainChild`, and the test "every Keychain child starts
+/// through KeychainChild" refuses a process door call anywhere else in this
+/// file, so no Keychain child starts outside the listed wait.
+const KeychainChild = struct {
+    scope: input_loop_guard.KnownWaitScope,
+
+    fn begin() KeychainChild {
+        return .{ .scope = input_loop_guard.beginKnownWait(.keychain_child, &.{ .process_run, .process_run_child, .process_spawn, .group_cancel }) };
+    }
+
+    fn end(self: KeychainChild) void {
+        self.scope.end();
+    }
+
+    fn spawn(_: *const KeychainChild, options: std.process.SpawnOptions) process_group.SpawnError!process_group.Spawned {
+        var started = options;
+        started.argv = childArgv(options.argv);
+        return process_group.spawn(io_mod.getIo(), started, .{});
+    }
+
+    fn runChild(_: *const KeychainChild, alloc: std.mem.Allocator, options: std.process.RunOptions) (std.process.RunError || error{TooManyChildren})!std.process.RunResult {
+        var started = options;
+        started.argv = childArgv(options.argv);
+        return process_group.runChild(alloc, io_mod.getIo(), started);
+    }
+
+    fn boundedRun(_: *const KeychainChild, alloc: std.mem.Allocator, options: bounded_process.Options) bounded_process.Outcome {
+        var started = options;
+        started.argv = childArgv(options.argv);
+        return bounded_process.run(alloc, io_mod.getIo(), started);
+    }
+};
+
+/// Tests only: the child every Keychain call starts in place of `security`
+/// or `osascript`. While it is set, the platform check passes, so a test on
+/// any platform runs the store, read, and delete paths without the real
+/// Keychain.
+var test_child_argv: if (builtin.is_test) ?[]const []const u8 else void = if (builtin.is_test) null else {};
+
+fn childArgv(argv: []const []const u8) []const []const u8 {
+    if (comptime builtin.is_test) {
+        if (test_child_argv) |fake| return fake;
+    }
+    return argv;
+}
 
 const err_sec_success: i32 = 0;
 const err_sec_item_not_found: i32 = -25300;
@@ -36,6 +89,8 @@ pub const google_session_service_name = "FX_GOOGLE_SESSION_V1";
 /// The fx login's sign-outs that its issuer did not confirm, kept to revoke
 /// later (`auth/pending_revocation.zig`).
 pub const oauth_pending_revocations_service_name = "FX_OAUTH_PENDING_REVOCATIONS_V1";
+/// Google logins' sign-outs that Google did not confirm, kept the same way.
+pub const google_pending_revocations_service_name = "FX_GOOGLE_PENDING_REVOCATIONS_V1";
 /// MCP logins' sign-outs that their server did not confirm, kept the same way.
 pub const mcp_pending_revocations_service_name = "FX_MCP_PENDING_REVOCATIONS_V1";
 
@@ -58,16 +113,44 @@ pub const keychain_process_timeout: std.Io.Timeout = .{
     },
 };
 
+/// Largest value `security add-generic-password -w` accepts via its prompt.
+/// Apple `SecurityTool/macOS/keychain_add.c` calls `getpass(3)`, and Apple
+/// `Libc/gen/FreeBSD/readpassphrase.c` allocates `_PASSWORD_LEN + 1` bytes
+/// (`128 + 1` in macOS `<pwd.h>`), keeping at most 128 bytes before NUL and
+/// stopping at CR or LF.
+pub const max_prompt_value_bytes: usize = 128;
+/// Largest stored API key read back from a Keychain item, matching the 8 KiB
+/// profile-file cap in `native_secret_store` and `gemini_api_key`.
+pub const max_stored_key_bytes: usize = 8 * 1024;
+/// Largest stdout accepted from `security find-generic-password -w`: the
+/// largest stored value plus its trailing newline.
+pub const max_key_reply_bytes: usize = max_stored_key_bytes + 2;
+const max_key_stderr_bytes: usize = 4 * 1024;
+
 pub const Error = error{
     Cancelled,
     UnsupportedPlatform,
     KeychainDisabled,
+    KeychainValueUnsupported,
+    KeychainReadTimedOut,
+    KeychainReplyTooLarge,
     UserNotSet,
     KeychainItemNotFound,
     KeychainReadFailed,
     KeychainWriteFailed,
     KeychainDeleteFailed,
 };
+
+/// Pure check for the `security add-generic-password -w` prompt transport:
+/// empty values fail the write, while values longer than `max_prompt_value_bytes`
+/// or containing CR, LF, or NUL are refused before any process starts.
+pub fn validatePromptValue(value: []const u8) Error!void {
+    if (value.len == 0) return error.KeychainWriteFailed;
+    if (value.len > max_prompt_value_bytes) return error.KeychainValueUnsupported;
+    for (value) |byte| {
+        if (byte == '\r' or byte == '\n' or byte == 0) return error.KeychainValueUnsupported;
+    }
+}
 
 /// Pure decision: whether a raw `FX_DISABLE_KEYCHAIN` value turns off Keychain use.
 pub fn switchDisablesKeychain(env_value: ?[]const u8) bool {
@@ -87,6 +170,9 @@ pub fn mayUseKeychain() bool {
 }
 
 fn requireKeychainAllowed() Error!void {
+    if (comptime builtin.is_test) {
+        if (test_child_argv != null) return;
+    }
     if (mayUseKeychain()) return;
     if (switchDisablesKeychain(io_mod.getenv("FX_DISABLE_KEYCHAIN"))) return error.KeychainDisabled;
     return error.UnsupportedPlatform;
@@ -271,21 +357,52 @@ fn loadFromService(alloc: std.mem.Allocator, service: []const u8) !?[]u8 {
 }
 
 /// Runs `argv`, a Keychain read that prints the secret, and returns its
-/// output without the trailing newline. The caller owns the result and frees
-/// it with `secret.zeroAndFree` and `alloc`. Public for
+/// output without the trailing newline. Enforces `keychain_call_ms` and
+/// `max_key_reply_bytes` via `bounded_process.run`. The caller owns the result
+/// and frees it with `secret.zeroAndFree` and `alloc`. Public for
 /// `native_keychain_reply_tests.zig`, which runs a fake child in its place.
 pub fn loadFromChild(alloc: std.mem.Allocator, argv: []const []const u8) !?[]u8 {
-    // The reply buffer grows by realloc as the child prints, and every block it
-    // outgrows holds the secret, so it grows through an allocator that wipes
-    // the blocks it gives back. Its blocks come straight from `alloc`.
+    return loadFromChildWithTimeout(alloc, argv, @intCast(keychain_call_ms));
+}
+
+/// Same as `loadFromChild` with an explicit timeout in milliseconds so tests
+/// can exercise the deadline without waiting the full `keychain_call_ms`.
+pub fn loadFromChildWithTimeout(alloc: std.mem.Allocator, argv: []const []const u8, timeout_ms: u64) !?[]u8 {
+    // The reply buffer grows by realloc as the child prints, and on timeout or
+    // output-cap refusal it is freed unread, so every block goes through an
+    // allocator that wipes what it releases. Its blocks come straight from `alloc`.
     var wiping: secret.Wiping = .init(alloc);
-    const result = process_group.runChild(wiping.allocator(), io_mod.getIo(), .{
+    const keychain = KeychainChild.begin();
+    const outcome = keychain.boundedRun(wiping.allocator(), .{
         .argv = argv,
-    }) catch |err| {
-        debug_trace.logf("keychain", "load failed step=spawn err={s}", .{@errorName(err)});
-        return error.KeychainReadFailed;
+        .stdout_limit = max_key_reply_bytes,
+        .stderr_limit = max_key_stderr_bytes,
+        .timeout_ms = timeout_ms,
+        .scrub_abandoned_stdout = true,
+    });
+    keychain.end();
+    const result = switch (outcome) {
+        .finished => |finished| finished catch |err| switch (err) {
+            error.Timeout => {
+                debug_trace.logf("keychain", "load failed step=read err=KeychainReadTimedOut", .{});
+                return error.KeychainReadTimedOut;
+            },
+            error.StreamTooLong => {
+                debug_trace.logf("keychain", "load failed step=read err=KeychainReplyTooLarge", .{});
+                return error.KeychainReplyTooLarge;
+            },
+            else => {
+                debug_trace.logf("keychain", "load failed step=spawn err={s}", .{@errorName(err)});
+                return error.KeychainReadFailed;
+            },
+        },
+        .cancelled => return error.Cancelled,
+        .unavailable => |err| {
+            debug_trace.logf("keychain", "load failed step=spawn err={s}", .{@errorName(err)});
+            return error.KeychainReadFailed;
+        },
     };
-    defer alloc.free(result.stderr);
+    defer secret.zeroAndFree(alloc, result.stderr);
     if (result.term != .exited or result.term.exited != 0) {
         secret.zeroAndFree(alloc, result.stdout);
         if (std.mem.find(u8, result.stderr, "could not be found") != null) {
@@ -300,6 +417,11 @@ pub fn loadFromChild(alloc: std.mem.Allocator, argv: []const []const u8) !?[]u8 
     if (trimmed.len == 0) {
         secret.zeroAndFree(alloc, result.stdout);
         return null;
+    }
+    if (trimmed.len > max_stored_key_bytes) {
+        secret.zeroAndFree(alloc, result.stdout);
+        debug_trace.logf("keychain", "load failed step=read err=KeychainReplyTooLarge", .{});
+        return error.KeychainReplyTooLarge;
     }
     if (trimmed.len == result.stdout.len) return result.stdout;
 
@@ -430,12 +552,14 @@ fn geminiStoreArgv(account: []const u8) [8][]const u8 {
 }
 
 fn runInteractiveStore(argv: [8][]const u8) Error!void {
-    const spawned = process_group.spawn(io_mod.getIo(), .{
+    const keychain = KeychainChild.begin();
+    defer keychain.end();
+    const spawned = keychain.spawn(.{
         .argv = &argv,
         .stdin = .inherit,
         .stdout = .inherit,
         .stderr = .inherit,
-    }, .{}) catch |err| return writeFailed("interactive_spawn", err);
+    }) catch |err| return writeFailed("interactive_spawn", err);
     var child = spawned.child;
     defer process_group.release(spawned.slot);
     const term = child.wait(io_mod.getIo()) catch |err| return writeFailed("interactive_wait", err);
@@ -444,7 +568,7 @@ fn runInteractiveStore(argv: [8][]const u8) Error!void {
 
 pub fn storeValue(value: []const u8) Error!void {
     try requireKeychainAllowed();
-    if (value.len == 0) return error.KeychainWriteFailed;
+    try validatePromptValue(value);
 
     if (comptime builtin.target.os.tag == .macos) return storeValueMac(effectiveServiceName(service_name), value);
     return error.UnsupportedPlatform;
@@ -452,7 +576,7 @@ pub fn storeValue(value: []const u8) Error!void {
 
 pub fn storeGeminiApiKey(value: []const u8) Error!void {
     try requireKeychainAllowed();
-    if (value.len == 0) return error.KeychainWriteFailed;
+    try validatePromptValue(value);
 
     if (comptime builtin.target.os.tag == .macos) return storeValueMac(effectiveServiceName(gemini_api_key_service_name), value);
     return error.UnsupportedPlatform;
@@ -508,6 +632,28 @@ pub fn deleteOAuthPendingRevocations(alloc: std.mem.Allocator) Error!bool {
     return error.UnsupportedPlatform;
 }
 
+/// Returns error.KeychainItemNotFound when no Google sign-out is kept.
+pub fn loadGooglePendingRevocations(alloc: std.mem.Allocator) Error!?[]u8 {
+    try requireKeychainAllowed();
+    if (comptime builtin.target.os.tag == .macos) return loadMcpValueMacControlled(alloc, effectiveServiceName(google_pending_revocations_service_name), null);
+    return error.UnsupportedPlatform;
+}
+
+pub fn storeGooglePendingRevocations(value: []const u8) Error!void {
+    try requireKeychainAllowed();
+    if (value.len == 0 or value.len > max_oauth_pending_revocations_bytes) {
+        return error.KeychainWriteFailed;
+    }
+    if (comptime builtin.target.os.tag == .macos) return storeMcpValueMac(effectiveServiceName(google_pending_revocations_service_name), value);
+    return error.UnsupportedPlatform;
+}
+
+pub fn deleteGooglePendingRevocations(alloc: std.mem.Allocator) Error!bool {
+    try requireKeychainAllowed();
+    if (comptime builtin.target.os.tag == .macos) return deleteMcpValueMac(alloc, effectiveServiceName(google_pending_revocations_service_name));
+    return error.UnsupportedPlatform;
+}
+
 /// Returns error.KeychainItemNotFound when no MCP sign-out is kept.
 pub fn loadMcpPendingRevocations(alloc: std.mem.Allocator) Error!?[]u8 {
     try requireKeychainAllowed();
@@ -558,15 +704,18 @@ fn writeFailedTerm(step: []const u8, term: std.process.Child.Term) Error {
 
 fn storeValueMac(service: []const u8, value: []const u8) Error!void {
     try requireKeychainAllowed();
+    try validatePromptValue(value);
     var account_buf: AccountBuffer = undefined;
     const account = try accountName(&account_buf);
     const argv = storeValueArgv();
-    const spawned = process_group.spawn(io_mod.getIo(), .{
+    const keychain = KeychainChild.begin();
+    defer keychain.end();
+    const spawned = keychain.spawn(.{
         .argv = &argv,
         .stdin = .pipe,
         .stdout = .ignore,
         .stderr = .ignore,
-    }, .{}) catch |err| return writeFailed("spawn", err);
+    }) catch |err| return writeFailed("spawn", err);
     var child = spawned.child;
     defer child.kill(io_mod.getIo());
     defer process_group.release(spawned.slot);
@@ -672,7 +821,9 @@ fn runMcpKeychainChild(
     // through an allocator that wipes the blocks it gives back (see
     // `loadFromChild`). The result's blocks come straight from `context.alloc`.
     var wiping: secret.Wiping = .init(context.alloc);
-    return process_group.runChild(wiping.allocator(), io_mod.getIo(), .{
+    const keychain = KeychainChild.begin();
+    defer keychain.end();
+    return keychain.runChild(wiping.allocator(), .{
         .argv = context.argv,
         .stdout_limit = context.stdout_limit,
         .stderr_limit = .limited(4096),
@@ -917,12 +1068,15 @@ fn storeMcpValueMacControlled(
     const argv = mcpScriptArgv("store", account, service);
     // One deadline for the call: writing the value and waiting for the child.
     const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), keychain_process_timeout.duration);
-    const spawned = process_group.spawn(io_mod.getIo(), .{
+    // Through the write and the wait, whose give-up cancels them.
+    const keychain = KeychainChild.begin();
+    defer keychain.end();
+    const spawned = keychain.spawn(.{
         .argv = &argv,
         .stdin = .pipe,
         .stdout = .ignore,
         .stderr = .ignore,
-    }, .{}) catch |err| return writeFailed("native_spawn", err);
+    }) catch |err| return writeFailed("native_spawn", err);
     var child = spawned.child;
     defer child.kill(io_mod.getIo());
     defer process_group.release(spawned.slot);
@@ -950,12 +1104,15 @@ fn deleteMcpValueMac(
     var account_buf: AccountBuffer = undefined;
     const account = try accountName(&account_buf);
     const argv = mcpScriptArgv("delete", account, service);
-    const result = process_group.runChild(alloc, io_mod.getIo(), .{
+    const keychain = KeychainChild.begin();
+    const started = keychain.runChild(alloc, .{
         .argv = &argv,
         .stdout_limit = .limited(16),
         .stderr_limit = .limited(4096),
         .timeout = keychain_process_timeout,
-    }) catch |err| {
+    });
+    keychain.end();
+    const result = started catch |err| {
         debug_trace.logf("keychain", "delete failed step=native err={s}", .{@errorName(err)});
         return error.KeychainDeleteFailed;
     };
@@ -979,7 +1136,8 @@ fn deleteServiceItem(
 
     var account_buf: AccountBuffer = undefined;
     const account = try accountName(&account_buf);
-    const result = process_group.runChild(alloc, io_mod.getIo(), .{
+    const keychain = KeychainChild.begin();
+    const started = keychain.runChild(alloc, .{
         .argv = &.{
             "/usr/bin/security",
             "delete-generic-password",
@@ -988,7 +1146,9 @@ fn deleteServiceItem(
             "-s",
             service,
         },
-    }) catch |err| {
+    });
+    keychain.end();
+    const result = started catch |err| {
         debug_trace.logf("keychain", "delete failed step=spawn err={s}", .{@errorName(err)});
         return error.KeychainDeleteFailed;
     };
@@ -1022,6 +1182,7 @@ fn expectEveryKeychainOperationRefuses(alloc: std.mem.Allocator, expected: Error
     try std.testing.expectError(expected, loadOAuthSession(alloc));
     try std.testing.expectError(expected, loadGoogleSession(alloc));
     try std.testing.expectError(expected, loadOAuthPendingRevocations(alloc));
+    try std.testing.expectError(expected, loadGooglePendingRevocations(alloc));
     try std.testing.expectError(expected, loadMcpPendingRevocations(alloc));
     try std.testing.expectError(expected, loadMcpHostCredentials(alloc));
     try std.testing.expectError(expected, storeInteractiveArgv(&account_buf));
@@ -1036,6 +1197,8 @@ fn expectEveryKeychainOperationRefuses(alloc: std.mem.Allocator, expected: Error
     try std.testing.expectError(expected, deleteGoogleSession(alloc));
     try std.testing.expectError(expected, storeOAuthPendingRevocations("fxsentinel-k1-refuse"));
     try std.testing.expectError(expected, deleteOAuthPendingRevocations(alloc));
+    try std.testing.expectError(expected, storeGooglePendingRevocations("fxsentinel-k1-refuse"));
+    try std.testing.expectError(expected, deleteGooglePendingRevocations(alloc));
     try std.testing.expectError(expected, storeMcpPendingRevocations("fxsentinel-k1-refuse"));
     try std.testing.expectError(expected, deleteMcpPendingRevocations(alloc));
     try std.testing.expectError(expected, storeMcpHostCredentials("fxsentinel-k1-refuse"));
@@ -1078,6 +1241,7 @@ test "all Keychain public operations refuse with KeychainDisabled when FX_DISABL
     try std.testing.expectEqualStrings(test_mcp_service, effectiveServiceName(oauth_session_service_name));
     try std.testing.expectEqualStrings(test_mcp_service, effectiveServiceName(google_session_service_name));
     try std.testing.expectEqualStrings(test_mcp_service, effectiveServiceName(oauth_pending_revocations_service_name));
+    try std.testing.expectEqualStrings(test_mcp_service, effectiveServiceName(google_pending_revocations_service_name));
     try std.testing.expectEqualStrings(test_mcp_service, effectiveServiceName(mcp_pending_revocations_service_name));
     try std.testing.expectEqualStrings(test_mcp_service, effectiveServiceName(mcp_host_credentials_service_name));
 
@@ -1116,6 +1280,48 @@ test "account name resolves from the operating system when USER is unset" {
     const account = try accountName(&buf);
     try std.testing.expect(account.len > 0);
     try std.testing.expectEqual(@intFromPtr(&buf), @intFromPtr(account.ptr));
+}
+
+test "validatePromptValue enforces the security -w prompt limit and rejects control breaks" {
+    try std.testing.expectEqual(@as(usize, 128), max_prompt_value_bytes);
+    try std.testing.expectError(error.KeychainWriteFailed, validatePromptValue(""));
+
+    const at_limit: [max_prompt_value_bytes]u8 = @splat('a');
+    try validatePromptValue(&at_limit);
+
+    const past_limit: [max_prompt_value_bytes + 1]u8 = @splat('a');
+    try std.testing.expectError(error.KeychainValueUnsupported, validatePromptValue(&past_limit));
+
+    try std.testing.expectError(error.KeychainValueUnsupported, validatePromptValue("abc\rdef"));
+    try std.testing.expectError(error.KeychainValueUnsupported, validatePromptValue("abc\ndef"));
+    try std.testing.expectError(error.KeychainValueUnsupported, validatePromptValue("abc\x00def"));
+    try std.testing.expectError(error.KeychainValueUnsupported, validatePromptValue("\r"));
+    try std.testing.expectError(error.KeychainValueUnsupported, validatePromptValue("\n"));
+    try std.testing.expectError(error.KeychainValueUnsupported, validatePromptValue("\x00"));
+}
+
+test "macOS Keychain value store round-trips at max_prompt_value_bytes and refuses one byte more" {
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
+    if (!mayUseKeychain()) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const too_long: [max_prompt_value_bytes + 1]u8 = @splat('k');
+    // Refused before any account lookup or subprocess spawn.
+    try std.testing.expectError(error.KeychainValueUnsupported, storeValue(&too_long));
+    try std.testing.expectError(error.KeychainValueUnsupported, storeGeminiApiKey(&too_long));
+    try std.testing.expectError(error.KeychainValueUnsupported, storeValueMac(test_service_name, &too_long));
+    try std.testing.expectError(error.KeychainValueUnsupported, storeValueMac(test_service_name, "line1\nline2"));
+    try std.testing.expectError(error.KeychainValueUnsupported, storeValueMac(test_service_name, "line1\rline2"));
+    try std.testing.expectError(error.KeychainValueUnsupported, storeValueMac(test_service_name, "nul\x00byte"));
+
+    const at_limit: [max_prompt_value_bytes]u8 = @splat('k');
+    storeValueMac(test_service_name, &at_limit) catch return error.SkipZigTest;
+    defer deleteTestServiceItem(alloc);
+
+    const read_back = (try loadFromService(alloc, test_service_name)) orelse
+        return error.KeychainItemNotFound;
+    defer secret.zeroAndFree(alloc, read_back);
+    try std.testing.expectEqualStrings(&at_limit, read_back);
 }
 
 test "stored key round-trips byte-identically with USER unset" {
@@ -1158,6 +1364,27 @@ test "MCP Keychain storage round-trips values beyond the security prompt limit" 
     try std.testing.expectError(
         error.KeychainItemNotFound,
         loadMcpValueMac(alloc, test_mcp_service),
+    );
+}
+
+test "macOS Google pending revocations round-trip through the Keychain on the test service name" {
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
+    if (!mayUseKeychain()) return error.SkipZigTest;
+
+    const alloc = std.testing.allocator;
+    const written = "{\"version\":1,\"entries\":[{\"saved_at_ms\":1,\"refresh_token\":\"1//fxsentinel-k8-macos-roundtrip\"}]}\n";
+
+    storeGooglePendingRevocations(written) catch return error.SkipZigTest;
+    defer _ = deleteGooglePendingRevocations(alloc) catch false;
+
+    const read_back = (try loadGooglePendingRevocations(alloc)) orelse
+        return error.KeychainItemNotFound;
+    defer secret.zeroAndFree(alloc, read_back);
+    try std.testing.expectEqualStrings(written, read_back);
+    try std.testing.expect(try deleteGooglePendingRevocations(alloc));
+    try std.testing.expectError(
+        error.KeychainItemNotFound,
+        loadGooglePendingRevocations(alloc),
     );
 }
 
@@ -1326,4 +1553,58 @@ test "the keychain helpers hold at the process door once a close saved" {
     try std.testing.expect(try testing_close_hold.heldAfterSave(Load.run, .{}));
     try std.testing.expect(try testing_close_hold.heldAfterSave(McpRun.run, .{}));
     try std.testing.expect(try testing_close_hold.heldAfterSave(InteractiveStore.run, .{}));
+}
+
+test "every Keychain child starts through KeychainChild" {
+    const source = @embedFile("native_keychain.zig");
+    // Split, so these words are not themselves calls in this file.
+    const doors = [_]struct { call: []const u8, sites: usize }{
+        .{ .call = "process_group" ++ ".spawn(", .sites = 1 },
+        .{ .call = "process_group" ++ ".runChild(", .sites = 1 },
+        .{ .call = "bounded_process" ++ ".run(", .sites = 1 },
+        .{ .call = "process_group" ++ ".run(", .sites = 0 },
+        .{ .call = "process_group" ++ ".spawnOutliving(", .sites = 0 },
+    };
+    const helper_start = std.mem.find(u8, source, "const KeychainChild = struct {").?;
+    const helper_end = helper_start + std.mem.find(u8, source[helper_start..], "\n};\n").?;
+    for (doors) |door| {
+        try std.testing.expectEqual(door.sites, std.mem.count(u8, source, door.call));
+        if (door.sites == 0) continue;
+        const at = std.mem.find(u8, source, door.call).?;
+        try std.testing.expect(at > helper_start and at < helper_end);
+    }
+}
+
+test "Keychain store, read, and delete on the input loop stay inside the listed wait for a Keychain child" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("USER", "fx-keychain-test");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    // Takes any input, then prints a value, as each of these calls expects.
+    test_child_argv = &.{ "/bin/sh", "-c", "cat >/dev/null; printf 1" };
+    defer test_child_argv = null;
+
+    input_loop_guard.enter();
+    defer input_loop_guard.leave();
+    const reports = input_loop_guard.reportCountForTest();
+    const stale = input_loop_guard.staleReportCountForTest();
+
+    // `/logout` and `/logout google` keep and delete sessions this way.
+    try storeOAuthSession("fx-session");
+    const session = (try loadOAuthSession(alloc)).?;
+    secret.zeroAndFree(alloc, session);
+    try std.testing.expect(try deleteOAuthSession(alloc));
+    try storeGoogleSession("fx-google-session");
+    try std.testing.expect(try deleteGoogleSession(alloc));
+    // The API key item.
+    try storeValueMac(test_service_name, "fxsentinel-n964");
+    const key = (try loadFromService(alloc, test_service_name)).?;
+    secret.zeroAndFree(alloc, key);
+    try std.testing.expect(try deleteServiceItem(alloc, test_service_name));
+
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expectEqual(stale, input_loop_guard.staleReportCountForTest());
 }
