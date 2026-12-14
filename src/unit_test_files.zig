@@ -456,6 +456,7 @@ test {
     _ = @import("core/sandbox/markers.zig");
     _ = @import("core/sandbox/plain.zig");
     _ = @import("core/sandbox/protocol_wire.zig");
+    _ = @import("core/sandbox/provider_new.zig");
     _ = @import("core/sandbox/provider_resolve.zig");
     _ = @import("core/sandbox/provider_serve.zig");
     _ = @import("core/sandbox/provider_test.zig");

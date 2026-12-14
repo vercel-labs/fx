@@ -45,7 +45,7 @@ pub const Session = struct {
     ) Allocator.Error!OpenResult {
         const forbidden = try resolve_mod.workspaceForbiddenRoots(arena, extra_forbidden_root);
         const path_env = io_mod.getenv("PATH");
-        const resolved = try resolve_mod.resolveProvider(arena, configured_name, home, path_env, forbidden);
+        const resolved = try resolve_mod.resolveProvider(arena, configured_name, fx_home, home, path_env, forbidden);
 
         const display_name: []const u8 = switch (resolved) {
             .builtin_vercel => "vercel",

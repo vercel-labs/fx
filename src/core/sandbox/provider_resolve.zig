@@ -235,10 +235,12 @@ pub fn resolveBuiltInServeArgv(
 }
 
 /// Resolves a provider specification (`"vercel"`, short name `<name>`, or path)
-/// into a `ResolvedLaunch`.
+/// into a `ResolvedLaunch`. For short names, checks `<fx_home>/sandbox/providers/`
+/// before sanitized `PATH`, always refusing binaries inside `forbidden_roots`.
 pub fn resolveProvider(
     arena: Allocator,
     spec: []const u8,
+    fx_home: []const u8,
     home: []const u8,
     path_env: ?[]const u8,
     forbidden_roots: []const []const u8,
@@ -288,6 +290,23 @@ pub fn resolveProvider(
     }
 
     const bin_name = try arena.print("{s}{s}", .{ env_prefix, spec });
+    if (fx_home.len > 0 and fx_home[0] == '/') {
+        const profile_cand = try std.Io.Dir.path.join(arena, &.{ fx_home, "sandbox", "providers", bin_name });
+        if (resolveTrustedExecutable(arena, profile_cand, null, forbidden_roots)) |resolved| {
+            return .{ .external = .{
+                .display_name = try arena.dupe(u8, spec),
+                .argv = try arena.dupe([]const u8, &.{resolved}),
+            } };
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InWorkspace => return .{ .refused_in_workspace = try arena.print(
+                "refusing to run provider '{s}' from inside the workspace checkout",
+                .{bin_name},
+            ) },
+            error.FileNotFound => {},
+        }
+    }
+
     const resolved = resolveTrustedExecutable(arena, bin_name, path_env, forbidden_roots) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InWorkspace => return .{ .refused_in_workspace = try arena.print(
@@ -440,15 +459,32 @@ test "resolveProvider rejects workspace binaries and resolveBuiltInServeArgv ref
     const trusted_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "trusted");
     const good_path = try io_mod.dirRealpathAlloc(arena, tmp.dir, "trusted/fx-sandbox-good");
 
-    const r1 = try resolveProvider(arena, evil_path, "/Users/example", trusted_dir, &.{repo_dir});
+    const r1 = try resolveProvider(arena, evil_path, "", "/Users/example", trusted_dir, &.{repo_dir});
     try std.testing.expect(r1 == .refused_in_workspace);
 
-    const r2 = try resolveProvider(arena, "good", "/Users/example", try arena.print("{s}:{s}", .{ repo_dir, trusted_dir }), &.{repo_dir});
+    const r2 = try resolveProvider(arena, "good", "", "/Users/example", try arena.print("{s}:{s}", .{ repo_dir, trusted_dir }), &.{repo_dir});
     try std.testing.expect(r2 == .external);
     try std.testing.expectEqualStrings(good_path, r2.external.argv[0]);
 
-    const r3 = try resolveProvider(arena, "vercel", "/Users/example", trusted_dir, &.{repo_dir});
+    const r3 = try resolveProvider(arena, "vercel", "", "/Users/example", trusted_dir, &.{repo_dir});
     try std.testing.expect(r3 == .builtin_vercel);
+
+    // Discovers `<fx_home>/sandbox/providers/fx-sandbox-<name>` before PATH and still refuses workspace symlinks.
+    try tmp.dir.createDirPath(zio, "fxhome/sandbox/providers");
+    {
+        var f = try tmp.dir.createFile(zio, "fxhome/sandbox/providers/fx-sandbox-profile", .{ .permissions = .fromMode(0o700) });
+        f.close(zio);
+    }
+    const fx_home_dir = try io_mod.dirRealpathAlloc(arena, tmp.dir, "fxhome");
+    const profile_bin = try io_mod.dirRealpathAlloc(arena, tmp.dir, "fxhome/sandbox/providers/fx-sandbox-profile");
+    const r4 = try resolveProvider(arena, "profile", fx_home_dir, "/Users/example", "", &.{repo_dir});
+    try std.testing.expect(r4 == .external);
+    try std.testing.expectEqualStrings(profile_bin, r4.external.argv[0]);
+
+    const sym_in_profile = try std.Io.Dir.path.join(arena, &.{ fx_home_dir, "sandbox", "providers", "fx-sandbox-sneaky" });
+    try std.Io.Dir.cwd().symLink(zio, evil_path, sym_in_profile, .{});
+    const r5 = try resolveProvider(arena, "sneaky", fx_home_dir, "/Users/example", trusted_dir, &.{repo_dir});
+    try std.testing.expect(r5 == .refused_in_workspace);
 
     // Under libfx Node with no FX_BIN and no `fx` on PATH -> refuses with error.FxNotFound (never falls back!).
     try std.testing.expectError(

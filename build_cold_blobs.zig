@@ -46,6 +46,9 @@ pub fn addModule(b: *std.Build) *std.Build.Module {
     emitPack(b, wf, w, "sandbox_helper", &.{
         "src/core/sandbox/helper.sh",
     });
+    emitPack(b, wf, w, "sandbox_provider_template", &.{
+        "src/core/sandbox/provider_template.sh",
+    });
 
     const root_file = wf.add("cold_blobs.zig", generated.written());
     return b.createModule(.{

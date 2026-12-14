@@ -17,6 +17,7 @@ const plain_mod = @import("plain.zig");
 const protocol_wire_mod = @import("protocol_wire.zig");
 const provider_client_mod = @import("provider_client.zig");
 const provider_mod = @import("provider.zig");
+const provider_new_mod = @import("provider_new.zig");
 const provider_resolve_mod = @import("provider_resolve.zig");
 const provider_serve_mod = @import("provider_serve.zig");
 const provider_test_mod = @import("provider_test.zig");
@@ -81,6 +82,7 @@ const usage_text =
     "       fx sandbox pull [--force] [--to <dir>] [<path>...]\n" ++
     "       fx sandbox shell\n" ++
     "       fx sandbox remove|rm [<name>...] [--gone] [--all]\n" ++
+    "       fx sandbox provider new <name> [--force]\n" ++
     "       fx sandbox provider test <program> [--json]\n" ++
     "       fx sandbox provider serve <name>\n";
 
@@ -150,11 +152,14 @@ fn dispatchProvider(
         // Usage text on stderr is best-effort; exit code 2 still reports usage failure.
         cb.write_stderr(
             cb.ctx,
-            "usage: fx sandbox provider test <program> [--json]\n       fx sandbox provider serve <name>\n",
+            "usage: fx sandbox provider new <name> [--force]\n       fx sandbox provider test <program> [--json]\n       fx sandbox provider serve <name>\n",
         ) catch {};
         return 2;
     }
     const verb: []const u8 = rest[0];
+    if (std.mem.eql(u8, verb, "new")) {
+        return provider_new_mod.executeNew(alloc, fx_home, sandbox_execution_enabled, rest[1..], cb);
+    }
     if (std.mem.eql(u8, verb, "test")) {
         return provider_test_mod.executeTest(alloc, fx_home, home, sandbox_execution_enabled, rest[1..], cb);
     }
@@ -177,10 +182,10 @@ fn dispatchProvider(
             .write_stderr = cb.write_stderr,
         });
     }
-    var buf: [256]u8 = undefined;
+    var buf: [320]u8 = undefined;
     const msg = std.mem.print(
         &buf,
-        "fx sandbox provider: unknown subcommand '{s}' (available: test, serve)\nusage: fx sandbox provider test <program> [--json]\n       fx sandbox provider serve <name>\n",
+        "fx sandbox provider: unknown subcommand '{s}' (available: new, test, serve)\nusage: fx sandbox provider new <name> [--force]\n       fx sandbox provider test <program> [--json]\n       fx sandbox provider serve <name>\n",
         .{verb},
     ) catch "fx sandbox provider: unknown subcommand\n";
     // Usage text on stderr is best-effort; exit code 2 still reports usage failure.
@@ -214,6 +219,7 @@ test {
     _ = protocol_wire_mod;
     _ = provider_client_mod;
     _ = provider_mod;
+    _ = provider_new_mod;
     _ = provider_resolve_mod;
     _ = provider_serve_mod;
     _ = provider_test_mod;
