@@ -3344,8 +3344,9 @@ const inline_token_shapes = [_]TokenShape{
     // `vca_` and `ya29.` start the access tokens of fx's sign-ins with Vercel
     // and Google.
     .{ .prefix = "vca_", .body = .random, .min_bytes = 16 },
-    // Google API keys: `AIza` and exactly 35 bytes.
-    .{ .prefix = "AIza", .body = .random, .min_bytes = 39, .max_bytes = 39 },
+    // Google API keys: `AIza` and 35 bytes, or fewer when a provider quotes
+    // part of one. A longer run is another word.
+    .{ .prefix = "AIza", .body = .random, .min_bytes = 16, .max_bytes = 39 },
     // Google OAuth access tokens, which can hold dots, as `ya29.c.` ones do.
     .{ .prefix = "ya29.", .body = .dotted_random, .min_bytes = 16, .min_piece_bytes = 16 },
     // Google OAuth refresh tokens start `1//0`, never `1//` and a letter, so
@@ -5186,7 +5187,6 @@ test "maskSecrets keeps names, URL segments, host names, and numbers that only s
         "connect to ya29.internal-cluster.example.com.local:443",
         "x = 1//0.0000000000000000000000000001",
         "AIzaConfigurationLoaderForTheWholeApplicationStack",
-        "AIzaSyShortButStillThirtyBytes0",
         "AIza.config.loader.module.settings.value",
     };
     for (kept) |text| {
@@ -5206,6 +5206,9 @@ test "maskSecrets masks Vercel and Google tokens in their real formats, and keep
         .{ .input = "key vca_WE6v05tg7Z5jXlNPAK_XEPcHzfjsqrpsQE-BdrxHCH92lITZzOK8pMcG ok", .masked = "key [redacted] ok" },
         // A Google API key is `AIza` and 35 bytes.
         .{ .input = "load AIzaSyD-fake0fake1fake2fake3fake4fake56 now", .masked = "load [redacted] now" },
+        // A shorter run with a capital or a digit is part of a key, as a
+        // provider's error text can quote one.
+        .{ .input = "load AIzaSyShortButStillThirtyBytes0 now", .masked = "load [redacted] now" },
         // A service account's access token holds dots.
         .{ .input = "auth ya29.c.b0Aaek" ++ repeat("Fk0_Fk1-", 12) ++ " done", .masked = "auth [redacted] done" },
         .{ .input = "token ya29.a0AfB_fakeAccessToken0123456789abcdef. Next", .masked = "token [redacted]. Next" },
