@@ -52,19 +52,23 @@ pub const Derived = struct {
     pub fn floor(self: *const Derived) usize {
         return self.floors.projection;
     }
-
-    /// The notes so far, for a write that may have to take back its own.
-    pub fn notes(self: *const Derived) Notes {
-        return self.floors;
-    }
-
-    /// Puts back the notes from before a write that changed nothing in the end.
-    pub fn restoreNotes(self: *Derived, saved: Notes) void {
-        self.floors = saved;
-    }
 };
 
 pub const Notes = floors.Floors;
+
+/// The notes on `notebook` so far, for a write that may have to take back
+/// its own (`tests/tla/incremental_transcript/IncrementalTranscript.tla`
+/// `Fail`). A notebook without derived state keeps none.
+pub fn savedNotes(notebook: anytype) Notes {
+    if (comptime !@hasField(@TypeOf(notebook.*), "derived")) return .{};
+    return notebook.derived.floors;
+}
+
+/// Puts back the notes from before a write that changed nothing in the end.
+pub fn restoreNotes(notebook: anytype, saved: Notes) void {
+    if (comptime !@hasField(@TypeOf(notebook.*), "derived")) return;
+    notebook.derived.floors = saved;
+}
 
 /// Notes on `notebook` that a write changed its entry at `index`, or the
 /// entries from it on. A notebook without derived state, such as a test's

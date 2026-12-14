@@ -90,6 +90,8 @@ fn readBackgroundReplyUntilDeadline(
     const reply = backgroundReply(bytes);
     if (launch) |owner| {
         handOn(owner, &read, reply);
+        // The fence came after every byte handed on, an answer included.
+        if (reply.fence_start != null) owner.noteFence();
         // The probe stopped at its fence or its buffer while bytes waited: the launch cursor holds them now, so the
         // held delivery ends where the terminal has none, not where the probe stopped reading.
         if (read.continues) {
@@ -289,6 +291,25 @@ test "the background probe finds its reply after the launch cursor answer, and h
     try std.testing.expectEqualStrings("kjz", launch.heldBytes());
     var rest: [8]u8 = undefined;
     try std.testing.expect(std.c.read(stdin_pipe[0], &rest, rest.len) <= 0);
+}
+
+test "a terminal that answers the theme probe but not the cursor query ends the launch wait at the fence" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (stdin_pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    // A key, the background reply, and the fence; no cursor answer.
+    const bytes = "k\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c";
+    try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(stdin_pipe[1], bytes, bytes.len));
+    var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
+    var launch: launch_cursor.LaunchCursor = .{};
+    launch.noteAsked(io_mod.milliTimestamp());
+
+    _ = readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + 10_000, &launch) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!launch.waiting());
+    try std.testing.expectEqual(launch_cursor.Miss.fence_first, launch.miss.?);
+    try std.testing.expectEqualStrings("k", launch.heldBytes());
 }
 
 test "a background probe takes a key that waited as the type-ahead's paste ended into the paste, and its reply and fence out" {
