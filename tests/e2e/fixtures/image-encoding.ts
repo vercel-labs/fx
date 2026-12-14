@@ -37,6 +37,44 @@ export function solidPng(width: number, height: number): Buffer {
   ]);
 }
 
+// A Retina-size RGBA screenshot stored without compression, as some
+// clipboard exports are: a window of text-like rows on a gradient. At
+// 3024x1964 it is over 20 MiB.
+export function storedScreenshotPng(width: number, height: number): Buffer {
+  const stride = width * 4 + 1;
+  const pixels = Buffer.alloc(stride * height);
+  for (let y = 0; y < height; y++) {
+    const row = y * stride;
+    pixels[row] = 0;
+    for (let x = 0; x < width; x++) {
+      const text = y % 24 < 14 && x % 9 < 6 && (x * 7 + y * 3) % 13 < 9;
+      const value = text ? 30 : 200 + Math.floor((x / width) * 40);
+      pixels.set([value, value, text ? 40 : 230, 255], row + 1 + x * 4);
+    }
+  }
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0); header.writeUInt32BE(height, 4);
+  header[8] = 8; header[9] = 6;
+  return Buffer.concat([
+    Buffer.from("89504e470d0a1a0a", "hex"),
+    pngChunk("IHDR", header), pngChunk("IDAT", deflateSync(pixels, { level: 0 })), pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+// Pixel size of a baseline JPEG, read from its SOF0 frame header.
+export function jpegPixelSize(jpeg: Buffer): { width: number; height: number } {
+  assert.ok(jpeg[0] === 0xff && jpeg[1] === 0xd8, "expected a JPEG");
+  let offset = 2;
+  while (offset + 4 <= jpeg.length) {
+    assert.equal(jpeg[offset], 0xff, "expected a JPEG marker");
+    const marker = jpeg[offset + 1]!;
+    const length = jpeg.readUInt16BE(offset + 2);
+    if (marker === 0xc0) return { width: jpeg.readUInt16BE(offset + 7), height: jpeg.readUInt16BE(offset + 5) };
+    offset += 2 + length;
+  }
+  throw new Error("no JPEG frame header");
+}
+
 // A JPEG signature and frame header: enough for type and pixel-size checks.
 export function jpegHeader(width: number, height: number): Buffer {
   const header = Buffer.from("ffd8ffc0001108000000000301220002110103110100", "hex");

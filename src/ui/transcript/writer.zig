@@ -14,6 +14,7 @@ const debug_trace = @import("../../core/shared/debug_trace.zig");
 const types = @import("../../core/shared/types.zig");
 const render_engine = @import("../render_engine.zig");
 const transcript_store = @import("store.zig");
+const replaceable_line = @import("replaceable_line.zig");
 
 const Allocator = std.mem.Allocator;
 const Metrics = types.Metrics;
@@ -90,8 +91,7 @@ fn writeTranscriptBytesInternal(
         if (self.notebook.replaceable_last_line) {
             debug_trace.logf("transcript.replaceable_flip", "writeTranscriptBytes appended non-replaceable, text_bytes={d}", .{text.len});
         }
-        self.notebook.replaceable_last_line = false;
-        self.notebook.replaceable_start = 0;
+        replaceable_line.end(&self.notebook);
     }
 
     // Cursor tracking stays so the pre-paint heuristics in main.zig

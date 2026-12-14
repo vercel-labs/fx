@@ -73,7 +73,10 @@ pub fn save(alloc: Allocator, value: []const u8) host.SecretStoreWriteError!void
     const key = std.mem.trim(u8, value, " \t\r\n");
     if (key.len == 0 or key.len > max_key_file_bytes) return error.StoredKeyWriteFailed;
     if (usesKeychain()) {
-        native_keychain.storeGeminiApiKey(key) catch |err| return writeFailed("keychain", err);
+        native_keychain.storeGeminiApiKey(key) catch |err| return switch (err) {
+            error.KeychainValueUnsupported => writeUnsupported("keychain", err),
+            else => writeFailed("keychain", err),
+        };
         return;
     }
     return storeInProfile(alloc, key);
@@ -161,7 +164,10 @@ fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) host.SecretStoreLoadError!
         return error.StoredKeyInsecure;
     }
 
-    const bytes = io_mod.readFileToEnd(alloc, &current.file, max_key_file_bytes + 1) catch |err| switch (err) {
+    // The read buffer shrinks around the key, and is freed when the file is
+    // too large. Its result comes straight from `alloc`.
+    var wiping: secret.Wiping = .init(alloc);
+    const bytes = io_mod.readFileToEnd(wiping.allocator(), &current.file, max_key_file_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             debug_trace.logf("gemini_api_key", "load failed step=read err={t}", .{err});
@@ -234,6 +240,11 @@ fn deleteFromProfile() host.SecretStoreWriteError!bool {
 fn writeFailed(step: []const u8, err: anyerror) host.SecretStoreWriteError {
     debug_trace.logf("gemini_api_key", "store failed step={s} err={s}", .{ step, @errorName(err) });
     return error.StoredKeyWriteFailed;
+}
+
+fn writeUnsupported(step: []const u8, err: anyerror) host.SecretStoreWriteError {
+    debug_trace.logf("gemini_api_key", "store refused step={s} err={s}", .{ step, @errorName(err) });
+    return error.StoredKeyUnsupportedForKeychain;
 }
 
 const TestEnv = struct {
@@ -458,4 +469,28 @@ test "gemini key accepts and loads an exact max_key_file_bytes 0600 key file" {
     });
     try std.testing.expectEqual(host.SecretStorePresence.unavailable, presence());
     try std.testing.expectError(error.StoredKeyUnreadable, load(alloc));
+}
+
+test "loading the Gemini key file gives back no block that still holds the key, also when the file is too large" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const key = "SECRET_MARK" ++ @as([max_key_file_bytes - 64]u8, @splat('k'));
+    // A key as saved, and one with the spaces a hand edit leaves, which the
+    // load trims into a copy.
+    for ([_][]const u8{ key, "  " ++ key ++ "\n" }) |text| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = profile_paths.gemini_api_key_file_name, .data = text, .flags = .{ .permissions = .fromMode(0o600) } });
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        const loaded = (try loadFromDir(alloc, &tmp.dir)) orelse return error.TestUnexpectedMissingGeminiKey;
+        try std.testing.expectEqualStrings(key, loaded);
+        secret.zeroAndFree(alloc, loaded);
+        try scan.expectWiped();
+    }
+
+    const over = key ++ @as([128]u8, @splat('k'));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = profile_paths.gemini_api_key_file_name, .data = over, .flags = .{ .permissions = .fromMode(0o600) } });
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    try std.testing.expectError(error.StoredKeyUnreadable, loadFromDir(scan.allocator(), &tmp.dir));
+    try scan.expectWiped();
 }

@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin_commands = @import("../../builtins/commands.zig");
 const command_lex = @import("command_lex.zig");
 const env_settings = @import("../config/env_settings.zig");
+const experiments = @import("../config/experiments.zig");
 const packed_words = @import("../shared/packed_words.zig");
 const safe_git = @import("safe_git.zig");
 
@@ -125,8 +126,11 @@ fn reversibleAutoStage(raw_tokens: []const command_lex.ArgvToken) bool {
 
 /// `fx session current`, with `--json` and `--tail` counts from 1 to
 /// `session_tail_max_turns` in any order: it reads the session the command
-/// runs in and changes nothing.
+/// runs in and changes nothing. While the `child_cooperation` experiment is
+/// off, `fx session` reads `current` as a session id, so the command gets the
+/// review that any other `fx session` read gets.
 fn readsCurrentSession(words: []const command_lex.ArgvToken) bool {
+    if (!experiments.on(.child_cooperation)) return false;
     if (words.len < 2 or
         !std.mem.eql(u8, words[0].value, "session") or
         !std.mem.eql(u8, words[1].value, "current"))
@@ -472,6 +476,14 @@ test "fx session current runs in auto mode without review, and no other fx comma
     }
     // A command run in the background is never review-free.
     try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, "fx session current", true));
+}
+
+test "fx session current gets a review while the child_cooperation experiment is off" {
+    experiments.forceForTest(.child_cooperation, false);
+    defer experiments.forceForTest(.child_cooperation, true);
+    for ([_][]const u8{ "fx session current", "fx session current --json --tail 3" }) |command| {
+        try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, command, false));
+    }
 }
 
 const LsSymlinkSemantics = enum {

@@ -42,6 +42,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from scripts import child_process
+from scripts.clean_git import clean_git_environment, git_command
 from scripts.zig_imports import WHITESPACE, display, string_value
 
 ROOT_DIR = "src"
@@ -232,9 +233,10 @@ def unused_in(path: str, source: str) -> list[UnusedImport]:
 def tracked_zig_files(root: Path) -> list[str]:
     try:
         listed = child_process.run(
-            ["git", "ls-files", "-z", "--", f"{ROOT_DIR}/*.zig"],
+            git_command(root, "ls-files", "-z", "--", f"{ROOT_DIR}/*.zig"),
             timeout_s=GIT_SECONDS,
             cwd=root,
+            env=clean_git_environment(),
             check=True,
         ).stdout.decode("utf-8", errors="surrogateescape")
     except subprocess.TimeoutExpired:

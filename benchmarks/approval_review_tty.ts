@@ -15,7 +15,7 @@ import {
   startDynamicFakeGateway,
   TmuxSession,
 } from "../tests/e2e/tmux-helpers";
-import { readTapeFrames, type TapeFrame } from "../tests/e2e/render-lab/tape";
+import { readWholeTape, type TapeFrame } from "../tests/e2e/render-lab/tape";
 
 const SEED = "0xf17ed1ff20260805";
 // Transcript scaling is covered by approval_review.zig. Keep the assembled
@@ -243,20 +243,6 @@ function tapeLatencyToLastOutput(
   };
 }
 
-// fx writes each tape frame after handing its bytes to the terminal, so a read
-// can catch the final frame half-written. Re-read until the tape parses.
-async function readCompleteTape(path: string): Promise<TapeFrame[]> {
-  const started = performance.now();
-  while (true) {
-    try {
-      return readTapeFrames(path);
-    } catch (error) {
-      if (performance.now() - started >= TAPE_READ_TIMEOUT_MS) throw error;
-    }
-    await Bun.sleep(5);
-  }
-}
-
 async function waitForGatewayRequests(
   gateway: { readonly requests: readonly unknown[] },
   expected: number,
@@ -275,12 +261,16 @@ async function waitForTapeLatency(
   outputNeedle: string | undefined,
   timeoutMs: number,
 ): Promise<ReturnType<typeof tapeLatency>> {
-  const started = performance.now();
-  while (performance.now() - started < timeoutMs) {
-    try {
-      const frames = readTapeFrames(path);
+  const deadline = performance.now() + timeoutMs;
+  while (true) {
+    // fx is still writing the tape: a frame cut short waits within the limit,
+    // and any other tape error throws at once.
+    const frames = await readWholeTape(path, Math.max(0, deadline - performance.now()));
+    const trigger = findFrame(frames, start, triggerKind);
+    if (trigger >= 0 && findFrame(frames, trigger + 1, 1, outputNeedle) >= 0) {
       return tapeLatency(frames, start, triggerKind, outputNeedle);
-    } catch {}
+    }
+    if (performance.now() >= deadline) break;
     await Bun.sleep(25);
   }
   throw new Error(`timed out waiting for tape output ${JSON.stringify(outputNeedle)}`);
@@ -528,7 +518,7 @@ try {
     appendJson(resourcesPath, { phase: "before_open", run: cycle, ...expectedBefore });
     const desiredKind = planned[cycle]!;
     const desiredContent = contentByKind[desiredKind];
-    const frameStart = (await readCompleteTape(tapePath)).length;
+    const frameStart = (await readWholeTape(tapePath, TAPE_READ_TIMEOUT_MS)).length;
     const openStarted = performance.now();
     await session.sendText(`approval-cycle-${cycle}`);
     const approvalPane = await waitForPane(
@@ -574,7 +564,7 @@ try {
       write_calls: ready.write_calls,
     });
 
-    const navStart = (await readCompleteTape(tapePath)).length;
+    const navStart = (await readWholeTape(tapePath, TAPE_READ_TIMEOUT_MS)).length;
     const navWallStarted = performance.now();
     const navBefore = await session.capturePane();
     const wheelBytes = Array.from({ length: cycle % 10 === 0 ? 8 : 1 }, () => WHEEL_UP).flat();
@@ -598,7 +588,7 @@ try {
     });
 
     const geometry = geometries[cycle % geometries.length]!;
-    const resizeStart = (await readCompleteTape(tapePath)).length;
+    const resizeStart = (await readWholeTape(tapePath, TAPE_READ_TIMEOUT_MS)).length;
     const resizeWallStarted = performance.now();
     const resizeBefore = await session.capturePane();
     await session.resizeWindow(geometry.cols, geometry.rows);
@@ -627,7 +617,7 @@ try {
     });
 
     if (geometry.cols !== 120 || geometry.rows !== 40) {
-      const restoreStart = (await readCompleteTape(tapePath)).length;
+      const restoreStart = (await readWholeTape(tapePath, TAPE_READ_TIMEOUT_MS)).length;
       const restoreWallStarted = performance.now();
       await session.resizeWindow(120, 40);
       const restore = await waitForTapeLatency(
@@ -649,7 +639,7 @@ try {
       });
     }
 
-    const tailStart = (await readCompleteTape(tapePath)).length;
+    const tailStart = (await readWholeTape(tapePath, TAPE_READ_TIMEOUT_MS)).length;
     const tailWallStarted = performance.now();
     const tailBefore = await session.capturePane();
     const downBytes = Array.from({ length: cycle % 10 === 0 ? 8 : 1 }, () => WHEEL_DOWN).flat();
@@ -679,7 +669,7 @@ try {
     });
 
     const choice = cycle % 2 === 0 ? 1 : 3;
-    const decisionStart = (await readCompleteTape(tapePath)).length;
+    const decisionStart = (await readWholeTape(tapePath, TAPE_READ_TIMEOUT_MS)).length;
     const decisionWallStarted = performance.now();
     await session.sendKeys(String(choice));
     await waitForPane(
@@ -698,7 +688,7 @@ try {
       TIMEOUT_MS,
     );
     const completion = tapeLatencyToLastOutput(
-      await readCompleteTape(tapePath),
+      await readWholeTape(tapePath, TAPE_READ_TIMEOUT_MS),
       decisionStart,
       2,
     );
@@ -751,7 +741,7 @@ try {
       TIMEOUT_MS,
       `${key} approval review`,
     );
-    const frameStart = (await readCompleteTape(tapePath)).length;
+    const frameStart = (await readWholeTape(tapePath, TAPE_READ_TIMEOUT_MS)).length;
     const started = performance.now();
     await session.sendKeys(key);
     await waitForPane(session, hasEmptyComposer, TIMEOUT_MS, "composer");

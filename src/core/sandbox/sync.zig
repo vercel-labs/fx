@@ -1097,7 +1097,7 @@ pub fn executePush(
                 );
                 return 125;
             }
-            const plain_res = try plain.inspectPlainDir(alloc, arena, ctx.real_root, home, &state_dir);
+            const plain_res = try plain.inspectPlainDir(alloc, arena, ctx.real_root, home, include_specs, &state_dir);
             switch (plain_res) {
                 .ok => |snap| plain_opt = snap,
                 else => {

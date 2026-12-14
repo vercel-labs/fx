@@ -28,6 +28,7 @@ const terminal_managed_observer = @import("../terminal/managed_observer.zig");
 const permission_prompter = @import("../permissions/permission_prompter.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const permissions = @import("../permissions/permissions.zig");
+const control_file_targets = @import("../permissions/control_file_targets.zig");
 const shell_resolver = @import("../terminal/shell_resolver.zig");
 const tool_args = @import("tool_args.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
@@ -203,7 +204,12 @@ pub fn callUsesCommandAuthority(
     const expected_action = tool.captured_command_action orelse return false;
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
     const action = tool_args.optionalStringArg(args, "action") orelse return false;
-    return std.mem.eql(u8, action, expected_action);
+    if (!std.mem.eql(u8, action, expected_action)) return false;
+    if (std.mem.eql(u8, call.name, "monitor")) {
+        // Reminder starts (`every` + `prompt`) run no shell command.
+        return tool_args.monitorStartCommand(args) != null;
+    }
+    return true;
 }
 
 fn isRunCommandCall(input: Input, arena: Allocator, call: ToolCall) !bool {
@@ -220,6 +226,14 @@ pub fn permissionNameForTool(
     return if (std.mem.eql(u8, tool_name, "shell") or std.mem.eql(u8, tool_name, "monitor")) "terminal" else tool_name;
 }
 
+fn isMonitorReminderStart(arena: Allocator, call: ToolCall) !bool {
+    if (!std.mem.eql(u8, call.name, "monitor")) return false;
+    const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
+    const action = tool_args.optionalStringArg(args, "action") orelse return false;
+    if (!std.mem.eql(u8, action, "start")) return false;
+    return tool_args.monitorStartCommand(args) == null;
+}
+
 fn permissionNameForCallWithRegistry(
     tool_registry: tool_dispatch.Registry,
     arena: Allocator,
@@ -227,7 +241,10 @@ fn permissionNameForCallWithRegistry(
 ) ![]const u8 {
     // A toolbox open or search meets the rules of the tool it replaced.
     if (call.toolbox_lookup) |lookup| return lookup.permission;
+    // An MCP tool meets the rules of its permission name, never its alias.
+    if (call.mcp_permission) |permission| return permission.name;
     const command_call = try callUsesCommandAuthority(tool_registry, arena, call);
+    if (!command_call and try isMonitorReminderStart(arena, call)) return "monitor";
     return permissionNameForTool(call.name, if (command_call) .command_cwd else .none);
 }
 
@@ -243,6 +260,50 @@ pub fn permissionTargetKindForCallWithRegistry(
         permissionTargetKind(tool_registry, call.name);
 }
 
+/// The tool-name domain for session "always" grants (`permissions.sessionGrantMatch`
+/// and `suggestedSessionGrants`). Plain shell runs use `"run_command"` (which
+/// normalizes to `"bash"`), stream monitors use `"monitor:stream"`, scheduled
+/// monitors use `"monitor:scheduled:<every>"`, and reminders name their cadence
+/// and prompt (`reminderGrantToolName`), keeping grant domains strictly
+/// disjoint without encoding prefixes into command text (`vercel-labs/fx/96`).
+pub fn sessionGrantToolNameForCall(
+    tool_registry: tool_dispatch.Registry,
+    arena: Allocator,
+    call: ToolCall,
+) ![]const u8 {
+    const base = try permissionNameForCallWithRegistry(tool_registry, arena, call);
+    if (!builtin_tools_built or !std.mem.eql(u8, call.name, "monitor")) return base;
+    if (!try callUsesCommandAuthority(tool_registry, arena, call)) {
+        return if (try isMonitorReminderStart(arena, call)) reminderGrantToolName(arena, call) else base;
+    }
+    const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
+    const every_raw = tool_args.nullablePlaceholderStringArg(args, "every");
+    const trimmed_every = if (every_raw) |val| std.mem.trim(u8, val, " \t\r\n") else "";
+    if (trimmed_every.len > 0) {
+        return arena.print("monitor:scheduled:{s}", .{trimmed_every});
+    }
+    return "monitor:stream";
+}
+
+/// A reminder's grant domain: its cadence and prompt as the approval shows
+/// them, so "don't ask again for this reminder" covers that reminder alone,
+/// never another prompt or cadence, a command monitor, or a monitor action
+/// (`vercel-labs/fx/116`). The label is not part of it. Caller owns the
+/// returned slice through `arena`.
+fn reminderGrantToolName(arena: Allocator, call: ToolCall) ![]const u8 {
+    const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
+    const every_raw = tool_args.nullablePlaceholderStringArg(args, "every") orelse "";
+    const prompt = tool_args.nullablePlaceholderStringArg(args, "prompt") orelse "";
+    var canonical: std.Io.Writer.Allocating = .init(arena);
+    defer canonical.deinit();
+    try writeIdentityField(&canonical.writer, "fx-reminder-grant-v1");
+    try writeIdentityField(&canonical.writer, std.mem.trim(u8, every_raw, " \t\r\n"));
+    try writeIdentityField(&canonical.writer, prompt);
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(canonical.written(), &digest, .{});
+    return arena.print("{s}{s}", .{ permissions.reminder_grant_prefix, &std.fmt.bytesToHex(digest, .lower) });
+}
+
 pub fn suggestedSessionGrantsForCall(
     workspace_root: []const u8,
     tool_registry: tool_dispatch.Registry,
@@ -251,12 +312,24 @@ pub fn suggestedSessionGrantsForCall(
     target_path: []const u8,
     shell_epoch: u64,
 ) ![]PermissionGrant {
-    const permission_name = try permissionNameForCallWithRegistry(tool_registry, arena, call);
+    const grant_tool_name = try sessionGrantToolNameForCall(tool_registry, arena, call);
+    // An MCP tool's grant names its exact identity, so it covers that tool
+    // and no other that has the same permission name.
+    if (call.mcp_permission) |permission| {
+        const permission_name = try permissionNameForCallWithRegistry(tool_registry, arena, call);
+        const grants = try arena.alloc(PermissionGrant, 1);
+        grants[0] = .{
+            .shell_epoch = shell_epoch,
+            .tool_name = try arena.dupe(u8, permission_name),
+            .target_path = try arena.dupe(u8, permissions.mcpGrantTarget(permission, mcpCallAlias(call, permission))),
+        };
+        return grants;
+    }
     const target_kind = try permissionTargetKindForCallWithRegistry(tool_registry, arena, call);
     return permissions.suggestedSessionGrants(
         arena,
         workspace_root,
-        permission_name,
+        grant_tool_name,
         target_path,
         target_kind,
         shell_epoch,
@@ -304,6 +377,9 @@ const FileMutationPreflightRequest = struct {
     hook_asks: bool = false,
     /// A user's PreToolUse hook approved the call: the change is prepared even when no prompter is present, so the approval can bind to it.
     hook_allows: bool = false,
+    /// A person, or a subagent's parent through its own check, answers this call's prompt. Without one, a change to a
+    /// control file stops before fx reads the file (`control_file_targets.zig`).
+    person_can_answer: bool = false,
 };
 
 const FileMutationPreparationRequest = struct {
@@ -596,6 +672,11 @@ fn preflightPreparedFileMutation(
     var input_owned = true;
     defer if (input_owned) input.deinit(arena);
     var targets = prepared.takeTargets();
+    // A control file takes a person's answer in every mode, full access too, and no hook, saved approval, grant,
+    // or rule stands in for it (`control_file_targets.zig`). A settings change needs the person only when it changes
+    // an authority key, which only the prepared change can tell.
+    const control = targets.control_file;
+    const whole_control_file = control == .person_only;
 
     const policy_result = if (request.permission_mode == .yolo)
         try permissions.authorizePreparedFileMutationTargets(arena, &targets)
@@ -621,7 +702,7 @@ fn preflightPreparedFileMutation(
     defer if (policy_targets_owned) policy_targets.deinitOwned(arena);
 
     // A hook's ask makes the change need a prompt, even when the policy and grants would approve it.
-    const edit_prompt_required = policy_targets.prompt_required or request.hook_asks;
+    const edit_prompt_required = policy_targets.prompt_required or request.hook_asks or whole_control_file;
     const read_requires_prompt =
         request.permission_mode != .yolo and
         try fileMutationEqualityDisclosureRequiresPrompt(
@@ -631,6 +712,23 @@ fn preflightPreparedFileMutation(
         );
     const equality_prompt_required =
         read_requires_prompt and policy_targets.items[0].expected_identity != null;
+    // Where no one can answer, a change that may need the person stops before fx reads the file, so whether an edit
+    // matches cannot tell the agent anything about a file it may not read: a whole control file is refused, and a
+    // settings change whose read needs a prompt waits for a person, as any such change does.
+    if (control != .none and !request.person_can_answer and !request.prepare_permission_identity) {
+        if (whole_control_file) {
+            return .{ .tool_failure = try control_file_targets.noPersonRefusal(arena, policy_targets.canonical_target_path) };
+        }
+        if (read_requires_prompt) {
+            input_owned = false;
+            policy_targets_owned = false;
+            return .{ .permission_required = .{
+                .input = input,
+                .policy_targets = policy_targets,
+                .read_disclosure_required = equality_prompt_required,
+            } };
+        }
+    }
 
     var authorization: file_mutation_contract.FileExecutionAuthorization = .{
         .input = input,
@@ -647,7 +745,8 @@ fn preflightPreparedFileMutation(
     if (!edit_prompt_required and
         !equality_prompt_required and
         !state_may_decide and
-        !request.prepare_permission_identity)
+        !request.prepare_permission_identity and
+        control == .none)
     {
         input_owned = false;
         policy_targets_owned = false;
@@ -670,6 +769,19 @@ fn preflightPreparedFileMutation(
         .semantic_failure => |reason| return .{ .tool_failure = reason },
         .prepared => |value| value,
     };
+    const control_file = switch (control) {
+        .none => false,
+        .person_only => true,
+        .settings => try control_file_targets.settingsChangeNeedsPerson(
+            arena,
+            switch (authorization.prepared.?.preimage) {
+                .absent => null,
+                .present => |present| present.content,
+            },
+            authorization.prepared.?.after_content,
+        ),
+    };
+    authorization.control_file = control_file;
     if (request.session_permission_state) |state| {
         // As for any other call, a key lost to out of memory, which a failed
         // write into memory also is, would skip a saved deny.
@@ -683,8 +795,8 @@ fn preflightPreparedFileMutation(
         if (key) |resolved_key| switch (session_permission_state.decide(state.*, resolved_key)) {
             .deny => return .policy_denied,
             .allow => {
-                // A hook that asks for a person does not accept a saved approval.
-                if (!request.hook_asks) {
+                // A hook that asks for a person does not accept a saved approval, and a control file does not.
+                if (!request.hook_asks and !control_file) {
                     input_owned = false;
                     policy_targets_owned = false;
                     return .{ .allowed = authorization };
@@ -694,7 +806,7 @@ fn preflightPreparedFileMutation(
         };
     }
     // A hook's ask makes the change need a prompt, including a no-op change that would need only disclosure.
-    const prompt_required = request.hook_asks or if (file_mutation_contract.preparedMutationIsNoop(
+    const prompt_required = request.hook_asks or control_file or if (file_mutation_contract.preparedMutationIsNoop(
         authorization.prepared.?,
     ))
         equality_prompt_required
@@ -909,9 +1021,12 @@ fn reviewRequestForCall(
             break :blk .{ .command = .{
                 .command = command.command,
                 .resolved_cwd = command.resolved_cwd,
-                .background = false,
+                .background = command.monitor_kind != .none,
                 .target_os = command.target_os,
                 .environment = command.environment,
+                .monitor_kind = command.monitor_kind,
+                .monitor_every = command.monitor_every,
+                .monitor_until = command.monitor_until,
             } };
         } else if (builtin_tools_built and try isShellInputCall(input, arena, call)) blk: {
             break :blk .{ .shell_input = .{
@@ -949,8 +1064,7 @@ fn isShellInputCall(input: Input, arena: Allocator, call: ToolCall) !bool {
     if (!std.mem.eql(u8, call.name, "shell") or tool.executor_kind != .terminal) return false;
     const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
     if (!std.mem.eql(u8, tool_args.optionalStringArg(args, "action") orelse "", "interact")) return false;
-    const chars = tool_args.optionalStringArg(args, "chars") orelse return false;
-    return chars.len > 0;
+    return tool_args.shellInteractChars(args) != null;
 }
 
 fn shellInputReceiver(
@@ -1288,6 +1402,7 @@ fn unavailableReviewExplanation(
 ) ![]const u8 {
     const ask = "Allow or reject this action yourself.";
     const last = if (log) |value| value.last() else null;
+    const gateway_reason: []const u8 = if (last) |*attempt| attempt.gateway_reason.text() else "";
     var cause_buf: [64]u8 = undefined;
     const cause: []const u8 = if (last) |attempt|
         if (attempt.http_status != 0)
@@ -1303,7 +1418,12 @@ fn unavailableReviewExplanation(
             "Safety review unavailable: no answer after {d} tries ({s}). {s}",
             .{ if (log) |value| value.sends() else 1, cause, ask },
         ),
-        .transport_permanent, .transport_call_failed => arena.print(
+        // The prompt shows this on one row and cuts what does not fit, so the
+        // reason comes first.
+        .transport_permanent, .transport_call_failed => if (gateway_reason.len > 0) arena.print(
+            "Safety review unavailable: {s}. {s}",
+            .{ gateway_reason, ask },
+        ) else arena.print(
             "Safety review unavailable: the reviewer refused the request ({s}). {s}",
             .{ cause, ask },
         ),
@@ -1470,6 +1590,7 @@ fn traceAttempts(arena: Allocator, request: permission_auto_classifier.ReviewReq
         attempt.elapsed_ms,
         attempt.error_name,
         attempt.http_status,
+        attempt.gateway_reason.text(),
     );
     return out;
 }
@@ -1565,6 +1686,7 @@ fn resolveOrdinaryPermissionOutcome(
             const command = try runCommandContext(input, arena, call);
             if (command.execution_mode == .captured and
                 command.placement == .local and
+                command.monitor_kind != .scheduled and
                 try command_effect.knownReversibleAutoCommand(
                     arena,
                     command.command,
@@ -1652,7 +1774,14 @@ fn fileMutationPreflightRequest(
         .session_permission_state = input.session_permission_state,
         .hook_asks = hookPermissionOf(input) == .ask,
         .hook_allows = hookPermissionOf(input) == .allow,
+        .person_can_answer = personCanAnswer(input),
     };
+}
+
+/// Whether a person answers `input`'s prompts, or a subagent's parent does through its own check of the call.
+fn personCanAnswer(input: Input) bool {
+    const prompter = input.permission_prompter orelse return false;
+    return prompter.person_answers or prompter.parent_checks;
 }
 
 fn resolveFileMutationPreflightAdmission(
@@ -1670,6 +1799,16 @@ fn resolveFileMutationPreflightAdmission(
             .execution_authority = .{ .file_mutation = authorization },
         } },
         .permission_required, .prompt => |authorization| blk: {
+            // Only a person changes a control file: no hook, bypass, or review answers for them. A subagent's prompt
+            // goes to its parent, whose own check of the call comes here again. Where no one can ask a person, the
+            // change does not run.
+            if (authorization.control_file) {
+                if (personCanAnswer(input) and authorization.prepared != null) break :blk .{ .prompt = .{ .authorization = authorization } };
+                break :blk .{ .resolved = .{ .tool_failure = try control_file_targets.noPersonRefusal(
+                    arena,
+                    authorization.policy_targets.canonical_target_path,
+                ) } };
+            }
             // A hook that asks for a person takes the prompt, not the automatic bypass or review.
             if (hookPermissionOf(input) == .ask) break :blk .{ .prompt = .{
                 .authorization = authorization,
@@ -1724,7 +1863,89 @@ fn resolveFileMutationPreflightAdmission(
     };
 }
 
+/// `call` with the names and identity of the MCP tool it runs, or a toolbox
+/// open opens, from the catalog (`tool_mcp_runtime.lookupPermission`), never
+/// from its alias alone. This is the one place admission learns an MCP
+/// tool's names: the rules, the session grants, the saved session rules, and
+/// the safety review's targets all read them from here. A tool the catalog
+/// does not know keeps only its alias (`tool_mcp_runtime.fallbackPermission`).
+/// A call that has them already, and a call of no MCP tool, stays as it is.
+/// Lives in `arena`.
+pub fn withMcpPermission(input: Input, arena: Allocator, call: ToolCall) tool_mcp_runtime.LookupError!ToolCall {
+    if (call.mcp_permission != null) return call;
+    const alias = (try mcpAliasOfCall(input, arena, call)) orelse return call;
+    var resolved = call;
+    resolved.mcp_permission = switch (try tool_mcp_runtime.lookupPermission(input.mcp_runtime, arena, alias, input.permission_rules)) {
+        .found => |permission| permission,
+        .missing, .no_catalog => try tool_mcp_runtime.fallbackPermission(arena, alias, call.mcp_tool),
+    };
+    return resolved;
+}
+
+/// The names of the MCP tool `call` runs, directly or through a toolbox run
+/// (`withMcpPermission`), for the hooks that match it. Null for any other
+/// call, and for a toolbox open, which the hooks match as `toolbox`.
+pub fn mcpPermissionForCall(input: Input, arena: Allocator, call: ToolCall) tool_mcp_runtime.LookupError!?types.McpPermission {
+    if (call.toolbox_lookup != null) return null;
+    return (try withMcpPermission(input, arena, call)).mcp_permission;
+}
+
+/// The alias of the MCP tool `call` runs or opens; null for any other call,
+/// such as an open of a server.
+fn mcpAliasOfCall(input: Input, arena: Allocator, call: ToolCall) tool_mcp_runtime.LookupError!?[]const u8 {
+    if (call.toolbox_lookup) |lookup| {
+        if (!std.mem.eql(u8, lookup.permission, "mcp_select_tool")) return null;
+        if (!types.isMcpToolName(lookup.target)) return null;
+        // Arguments fx can't read still open a tool, so the open is judged as one.
+        const args = tool_args.parseToolArgsObject(arena, call.arguments_json) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return lookup.target,
+        };
+        const kind = tool_args.optionalStringArg(args, "kind") orelse return lookup.target;
+        return if (std.mem.eql(u8, kind, "mcp_server")) null else lookup.target;
+    }
+    if (isAvailableDynamicTool(input, call.name)) return call.name;
+    // A cancel that stopped the list read ends the call as cancelled, never as a call of no MCP tool.
+    if (input.mcp_runtime.cancel) |flag| if (flag.load(.acquire)) return error.Cancelled;
+    return null;
+}
+
+/// The alias of the MCP tool `call` runs or opens, whose names are `permission`.
+fn mcpCallAlias(call: ToolCall, permission: types.McpPermission) []const u8 {
+    if (permission.alias.len > 0) return permission.alias;
+    if (call.toolbox_lookup) |lookup| return lookup.target;
+    return call.name;
+}
+
 pub fn requestPermissionOutcome(
+    input: Input,
+    arena: Allocator,
+    raw_call: ToolCall,
+    permission_mode: PermissionMode,
+    local_grants: []const PermissionGrant,
+) !command_admission.PermissionOutcome {
+    var call = raw_call;
+    if (call.mcp_permission == null) if (try mcpAliasOfCall(input, arena, call)) |alias| {
+        call.mcp_permission = switch (try tool_mcp_runtime.lookupPermission(input.mcp_runtime, arena, alias, input.permission_rules)) {
+            .found => |permission| permission,
+            .missing => |why| missing: {
+                // An open of a tool no list has is never decided under its
+                // alias: fx refuses it, and the model searches again. Full
+                // access applies no rule, so the open goes on and says why.
+                if (call.toolbox_lookup != null and permission_mode != .yolo) return .{
+                    .tool_failure = why orelse try arena.print("Nothing named {s} is in the toolbox menu. Use toolbox search to find it.", .{alias}),
+                };
+                break :missing try tool_mcp_runtime.fallbackPermission(arena, alias, call.mcp_tool);
+            },
+            .no_catalog => try tool_mcp_runtime.fallbackPermission(arena, alias, call.mcp_tool),
+        };
+    };
+    var outcome = try requestPermissionOutcomeWithName(input, arena, call, permission_mode, local_grants);
+    outcome.mcp_permission = call.mcp_permission;
+    return outcome;
+}
+
+fn requestPermissionOutcomeWithName(
     input: Input,
     arena: Allocator,
     call: ToolCall,
@@ -1754,6 +1975,42 @@ pub fn requestPermissionOutcome(
         permission_mode,
         local_grants,
     );
+}
+
+const instruction_read_call_id = "fx-instruction-read";
+
+/// Whether the permission policy allows a `read_file` of `path` with no
+/// prompt, no review, and no hook: fx reads an `AGENTS.md` outside the
+/// workspace for the model only then, so a read the person denied or wants
+/// to be asked about never reaches the model as rules.
+pub fn instructionReadAllowed(
+    input: Input,
+    arena: Allocator,
+    path: []const u8,
+    permission_mode: PermissionMode,
+    local_grants: []const PermissionGrant,
+) !bool {
+    // Without fx's own read in the tool set, admission has no read contract to
+    // judge, and its unregistered-tool answer would approve the read.
+    const read_tool = registeredTool(input, "read_file") orelse return false;
+    if (read_tool.executor_kind != .read_file) return false;
+    var unattended = input;
+    unattended.permission_prompter = null;
+    unattended.permission_review_turn = null;
+    unattended.auto_classifier = .disabled();
+    const call = try instructionReadCall(arena, path);
+    const outcome = try requestPermissionOutcome(unattended, arena, call, permission_mode, local_grants);
+    return !outcome.decision.isDenied() and outcome.tool_failure == null;
+}
+
+/// The `read_file` call that `instructionReadAllowed` judges, for a host that
+/// must resolve its live authority first. Allocates its arguments in `arena`.
+pub fn instructionReadCall(arena: Allocator, path: []const u8) !ToolCall {
+    return .{
+        .id = instruction_read_call_id,
+        .name = "read_file",
+        .arguments_json = try std.json.Stringify.valueAlloc(arena, .{ .path = path }, .{}),
+    };
 }
 
 /// The PreToolUse hook's answer for this call; `none` when no hook answered.
@@ -1791,6 +2048,8 @@ fn requestPermissionOutcomeResolved(
     permission_mode: PermissionMode,
     local_grants: []const PermissionGrant,
 ) !command_admission.PermissionOutcome {
+    // An MCP tool's two names, which its rules match (`permissions.mcpRuleDecision`).
+    const mcp_names: ?permissions.McpNames = if (call.mcp_permission) |permission| permissions.McpNames.of(permission, mcpCallAlias(call, permission)) else null;
     if (file_mutation_contract.isToolName(call.name) and
         // A host tool that reuses a reserved name executes through the host
         // executor, not the builtin file mutation, so it follows the ordinary
@@ -1825,7 +2084,13 @@ fn requestPermissionOutcomeResolved(
     // call too, by name or through toolbox: a shell or monitor call is
     // otherwise judged only as `bash` or `terminal`, which a rule keyed
     // `shell` never names (FXC-2496).
-    if (permission_mode != .yolo and permissions.rulesHideTool(input.permission_rules, call.name)) {
+    // An MCP tool's call is hidden by either of its names; a toolbox open of
+    // one is decided below as `mcp_select_tool` with them.
+    const hidden = if (call.toolbox_lookup == null) if (mcp_names) |names|
+        permissions.mcpRulesHide(input.permission_rules, names)
+    else
+        permissions.rulesHideTool(input.permission_rules, call.name) else permissions.rulesHideTool(input.permission_rules, call.name);
+    if (permission_mode != .yolo and hidden) {
         return .{ .decision = .policy_denied };
     }
     if (!toolHasPermissionContract(input, call.name) and
@@ -1835,6 +2100,7 @@ fn requestPermissionOutcomeResolved(
         return ordinaryPermissionOutcome(.once);
     }
     const permission_name = try permissionNameForCall(input, arena, call);
+    const grant_tool_name = try sessionGrantToolNameForCall(input.tool_registry, arena, call);
     const target_kind = try permissionTargetKindForCall(input, arena, call);
     var targets = permissionTargetsForCall(input, arena, call) catch |err|
         return (try permissionTargetRefusal(arena, call, err)) orelse return err;
@@ -1880,13 +2146,27 @@ fn requestPermissionOutcomeResolved(
     var all_targets_authorized_by_rule = true;
     var used_session_grant = false;
     var grant_epoch: ?u64 = null;
-    for (policy_targets) |target| {
+    // An MCP tool's grant names its exact identity.
+    const mcp_grant_target: ?[]const u8 = if (call.mcp_permission) |permission| permissions.mcpGrantTarget(permission, mcp_names.?.alias) else null;
+    if (mcp_names) |names| {
+        const select: ?[]const u8 = if (call.toolbox_lookup != null) "mcp_select_tool" else null;
+        switch (permissions.mcpRuleDecision(input.permission_rules, select, names)) {
+            .deny => return .{ .decision = .policy_denied },
+            .allow => {},
+            .ask => {
+                if (grants_apply and permissions.mcpGrantMatch(local_grants, permission_name, mcp_grant_target.?) != null) {
+                    used_session_grant = true;
+                } else configured_ask = true;
+            },
+            .none => all_targets_authorized_by_rule = false,
+        }
+    } else for (policy_targets) |target| {
         switch (try permissions.ruleDecisionFor(arena, input.permission_rules, input.workspace_root, permission_name, target.path, target_kind)) {
             .deny => return .{ .decision = .policy_denied },
             .allow => {},
             .ask => {
                 if (grants_apply) {
-                    if (permissions.sessionGrantMatch(local_grants, permission_name, target.path)) |match| {
+                    if (permissions.sessionGrantMatch(local_grants, grant_tool_name, target.path)) |match| {
                         used_session_grant = true;
                         if (shell_grant_call) grant_epoch = match.shell_epoch;
                         continue;
@@ -1899,13 +2179,55 @@ fn requestPermissionOutcomeResolved(
     }
 
     if (input.session_permission_state) |state| {
+        // Deny wins before any allow (`vercel-labs/fx/95`): for a monitor
+        // command, check the plain-run ("foreground") key first so a saved
+        // deny on the underlying shell command overrides an earlier saved
+        // allow on the monitor key. A plain-run allow never approves a monitor.
+        if (command_call) {
+            const cmd_ctx = runCommandContext(input, arena, call) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            };
+            if (cmd_ctx) |resolved_cmd| {
+                if (resolved_cmd.monitor_kind != .none) {
+                    var base_cmd = resolved_cmd;
+                    base_cmd.monitor_kind = .none;
+                    base_cmd.monitor_every = null;
+                    const base_key = commandStateKeyForContext(arena, input.sandbox_policy, base_cmd) catch |err| switch (err) {
+                        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+                        else => null,
+                    };
+                    if (base_key) |resolved_base| {
+                        if (session_permission_state.decide(state.*, resolved_base) == .deny) {
+                            return .{
+                                .decision = .policy_denied,
+                                .denial_reason = .policy_denied,
+                            };
+                        }
+                    }
+                }
+            }
+        }
         // A call with no key goes on without its saved rule, so a key lost to
         // out of memory, which a failed write into memory also is, would skip a saved deny.
-        const key = permissionStateKeyForCall(input, arena, call) catch |err| switch (err) {
-            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-            else => null,
+        const saved: ?session_permission_state.StateDecision = if (mcp_names) |names| switch (try mcpSavedDecision(arena, call, state.*, names)) {
+            .allow => .allow,
+            .deny => .deny,
+            .unresolved => null,
+            // A saved allow that names this tool only by a name another tool
+            // could have asks, as such an allow rule does.
+            .ask => ask: {
+                configured_ask = true;
+                break :ask null;
+            },
+        } else saved: {
+            const key = permissionStateKeyForCall(input, arena, call) catch |err| switch (err) {
+                error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+                else => null,
+            };
+            break :saved if (key) |resolved_key| session_permission_state.decide(state.*, resolved_key) else null;
         };
-        if (key) |resolved_key| switch (session_permission_state.decide(state.*, resolved_key)) {
+        if (saved) |decided| switch (decided) {
             .deny => return .{
                 .decision = .policy_denied,
                 .denial_reason = .policy_denied,
@@ -1959,7 +2281,12 @@ fn requestPermissionOutcomeResolved(
             if (used_session_grant) .session_grant else .configured_rule,
         ), grant_epoch), vision_path_authority);
     }
-    const all_allowed_epoch: ?u64 = if (grants_apply) sessionGrantsAllowAll(local_grants, permission_name, policy_targets) else null;
+    const all_allowed_epoch: ?u64 = if (!grants_apply)
+        null
+    else if (mcp_grant_target) |target|
+        if (permissions.mcpGrantMatch(local_grants, permission_name, target)) |grant| grant.shell_epoch else null
+    else
+        sessionGrantsAllowAll(local_grants, grant_tool_name, policy_targets);
     if (all_allowed_epoch) |allowed_epoch| {
         if (shell_grant_call and policy_targets.len > 0) {
             grant_epoch = allowed_epoch;
@@ -2151,9 +2478,21 @@ fn exactApprovalLocalGrants(
             return appendGrants(arena, with_offer, authorization.approved_always_read_grants);
         },
         .ordinary, .run_command => {
+            // An MCP tool's approval names its exact identity, as its grants do.
+            const resolved = try withMcpPermission(input, arena, call);
+            if (resolved.mcp_permission) |permission| {
+                const grants = try arena.alloc(PermissionGrant, local_grants.len + 1);
+                @memcpy(grants[0..local_grants.len], local_grants);
+                grants[local_grants.len] = .{
+                    .shell_epoch = human_approval.shell_epoch,
+                    .tool_name = try arena.dupe(u8, try permissionNameForCall(input, arena, resolved)),
+                    .target_path = try arena.dupe(u8, permissions.mcpGrantTarget(permission, mcpCallAlias(resolved, permission))),
+                };
+                return grants;
+            }
             var targets = try permissionTargetsForCall(input, arena, call);
             defer targets.deinit(arena);
-            const permission_name = try permissionNameForCall(input, arena, call);
+            const grant_tool_name = try sessionGrantToolNameForCall(input.tool_registry, arena, call);
             const grants = try arena.alloc(
                 PermissionGrant,
                 local_grants.len + targets.items.len,
@@ -2164,12 +2503,12 @@ fn exactApprovalLocalGrants(
                     .shell_epoch = human_approval.shell_epoch,
                     .tool_name = try arena.dupe(
                         u8,
-                        permissions.permissionNameForTool(permission_name),
+                        permissions.permissionNameForTool(grant_tool_name),
                     ),
                     .target_path = try arena.dupe(
                         u8,
                         permissions.patternForSessionGrantMatch(
-                            permission_name,
+                            grant_tool_name,
                             target.path,
                         ),
                     ),
@@ -2562,8 +2901,12 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
             const shell_epoch = shell_snapshot.processOwner().approvalEpoch();
             const read_disclosure_only = authorization.read_disclosure_required and
                 authorization.approval_intent == .equality_disclosure;
-            // A user's PermissionRequest hook answers in place of a person when it can.
-            if (permissionRequestVerdictOf(input, arena, call, request_view.label)) |verdict| {
+            // A user's PermissionRequest hook answers in place of a person when it can, but not for a control file.
+            const hook_verdict = if (authorization.control_file)
+                null
+            else
+                permissionRequestVerdictOf(input, arena, call, request_view.label);
+            if (hook_verdict) |verdict| {
                 const hooked: command_admission.PermissionOutcome = switch (verdict) {
                     .allow => allow: {
                         // Like a person's Allow once, the hook's allow records only the exact targets.
@@ -2618,6 +2961,8 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
                 } else return err,
             };
             defer response.deinit();
+            // A person's Always for a control file allows this change only: no grant stands in for their next answer.
+            if (authorization.control_file and response.decision == .always) response.decision = .once;
             if (response.decision == .once) {
                 authorization.approved_once_grants = try exactFileMutationGrants(
                     arena,
@@ -2920,7 +3265,12 @@ fn promptPermissionOutcome(
     explanation: ?[]const u8,
 ) !command_admission.PermissionOutcome {
     var request = try interactivePermissionRequest(input, arena, call, label_override);
-    request.explanation = explanation;
+    if (explanation) |override| {
+        request.explanation = if (request.explanation) |base|
+            try arena.print("{s} {s}", .{ override, base })
+        else
+            override;
+    }
     const unavailable: command_admission.PermissionOutcome = .{
         .decision = .permission_required,
         .denial_reason = .permission_required,
@@ -3117,6 +3467,23 @@ pub fn runCommandContext(
         tool.captured_command_host == .native,
         runnerRequest(args),
     );
+    var monitor_kind: command_environment.MonitorKind = .none;
+    var monitor_every: ?[]const u8 = null;
+    var monitor_until: ?[]const u8 = null;
+    if (std.mem.eql(u8, call.name, "monitor")) {
+        const every_raw = tool_args.nullablePlaceholderStringArg(args, "every");
+        const trimmed_every = if (every_raw) |val| std.mem.trim(u8, val, " \t\r\n") else "";
+        if (trimmed_every.len > 0) {
+            monitor_kind = .scheduled;
+            monitor_every = try arena.dupe(u8, trimmed_every);
+        } else {
+            monitor_kind = .stream;
+        }
+        const until_raw = tool_args.nullablePlaceholderStringArg(args, "until");
+        if (until_raw) |val| {
+            if (val.len > 0) monitor_until = try arena.dupe(u8, val);
+        }
+    }
     return .{
         .command = command,
         .resolved_cwd = cwd,
@@ -3124,6 +3491,9 @@ pub fn runCommandContext(
         .environment = environment_value,
         .execution_mode = execution_mode,
         .placement = placed.placement,
+        .monitor_kind = monitor_kind,
+        .monitor_every = monitor_every,
+        .monitor_until = monitor_until,
     };
 }
 
@@ -3302,7 +3672,11 @@ fn commandCallRefusal(input: Input, arena: Allocator, call: ToolCall) !?model_co
     const command = try tool_args.requiredStringArg(args, "command");
     const fields: RunFields = .{
         .tty = tool_args.optionalBoolArg(args, "tty") orelse false,
-        .shell = if (args.get("shell")) |value| std.meta.activeTag(value) != .null else false,
+        // The shell drops a null placeholder shell before it runs, as `explicitTtyShell` reads it.
+        .shell = if (args.get("shell")) |value|
+            value != .null and !(value == .string and tool_args.isNullPlaceholderText(value.string))
+        else
+            false,
         .reload = tool_args.optionalBoolArg(args, "reload") orelse false,
         .profile_user = std.mem.eql(u8, tool_args.optionalStringArg(args, "profile") orelse "", "user"),
         .runner = runnerRequest(args),
@@ -3402,6 +3776,77 @@ fn placementDestination(
     return .{ .project = dest };
 }
 
+/// Mode field for `session_permission_state.commandKeyV2`. Carried as its own
+/// length-prefixed key field so raw shell command text can never collide with
+/// monitor keys (`vercel-labs/fx/96`), while plain captured runs keep the
+/// existing `"foreground"` mode so saved keys stay readable (`RULES.md` R3.5).
+fn commandStateMode(
+    arena: Allocator,
+    command: command_admission.CommandContext,
+) ![]const u8 {
+    return switch (command.monitor_kind) {
+        .none => switch (command.execution_mode) {
+            .captured => "foreground",
+            .tty => "tty",
+        },
+        .stream => "monitor-stream",
+        .scheduled => arena.print("monitor-scheduled:{s}", .{command.monitor_every orelse ""}),
+    };
+}
+
+pub fn commandStateKeyForContext(
+    arena: Allocator,
+    sandbox: ?*const sandbox_policy.Policy,
+    command: command_admission.CommandContext,
+) !session_permission_state.RuleKey {
+    const command_identity = try commandStateIdentity(arena, sandbox, command);
+    const mode = try commandStateMode(arena, command);
+    return session_permission_state.commandKeyV2(
+        arena,
+        command_identity,
+        command.resolved_cwd,
+        mode,
+        @tagName(command.target_os),
+    );
+}
+
+pub fn structuredToolStateKey(
+    arena: Allocator,
+    tool_name: []const u8,
+    arguments_json: []const u8,
+    targets: []const permissions.PermissionCallTarget,
+) !session_permission_state.RuleKey {
+    var canonical: std.Io.Writer.Allocating = .init(arena);
+    defer canonical.deinit();
+    try writeIdentityField(&canonical.writer, "fx-permission-state-v1");
+    try writeIdentityField(&canonical.writer, tool_name);
+    try writeIdentityField(&canonical.writer, arguments_json);
+    for (targets) |target| {
+        try writeIdentityField(&canonical.writer, target.role);
+        try writeIdentityField(&canonical.writer, target.path);
+    }
+    const bytes = try canonical.toOwnedSlice();
+    return session_permission_state.RuleKey.init(.structured_tool, bytes);
+}
+
+/// Builds the exact saved-session rule key for a monitor reminder start call
+/// (`permission = monitor`, `target_kind = .none`), sharing `structuredToolStateKey`
+/// with `permissionStateKeyForCall` so admission and runtime re-checks cannot drift.
+pub fn monitorReminderStateKey(
+    arena: Allocator,
+    workspace_root: []const u8,
+    arguments_json: []const u8,
+) !session_permission_state.RuleKey {
+    var targets = try permissions.permissionTargetsForCall(
+        arena,
+        workspace_root,
+        .{ .id = "", .name = "monitor", .arguments_json = arguments_json },
+        .none,
+    );
+    defer targets.deinit(arena);
+    return structuredToolStateKey(arena, "monitor", arguments_json, targets.items);
+}
+
 pub fn permissionStateKeyForCall(
     input: Input,
     arena: Allocator,
@@ -3412,32 +3857,74 @@ pub fn permissionStateKeyForCall(
     }
     if (builtin_tools_built and try isRunCommandCall(input, arena, call)) {
         const command = try runCommandContext(input, arena, call);
-        const command_identity = try commandStateIdentity(arena, input.sandbox_policy, command);
-        return session_permission_state.commandKeyV2(
-            arena,
-            command_identity,
-            command.resolved_cwd,
-            switch (command.execution_mode) {
-                .captured => "foreground",
-                .tty => "tty",
-            },
-            @tagName(command.target_os),
-        );
+        return commandStateKeyForContext(arena, input.sandbox_policy, command);
     }
 
+    var targets = try permissionTargetsForCall(input, arena, call);
+    defer targets.deinit(arena);
+    return structuredToolStateKey(arena, call.name, call.arguments_json, targets.items);
+}
+
+/// A saved session rule's key for an MCP tool named `name`: its call's
+/// name, its arguments, and `target`, as `permissionStateKeyForCall` writes
+/// for a call of `name` whose target is `target`.
+fn mcpStateKey(arena: Allocator, name: []const u8, arguments_json: []const u8, target: []const u8) !session_permission_state.RuleKey {
     var canonical: std.Io.Writer.Allocating = .init(arena);
     defer canonical.deinit();
     try writeIdentityField(&canonical.writer, "fx-permission-state-v1");
-    var targets = try permissionTargetsForCall(input, arena, call);
-    defer targets.deinit(arena);
-    try writeIdentityField(&canonical.writer, call.name);
-    try writeIdentityField(&canonical.writer, call.arguments_json);
-    for (targets.items) |target| {
-        try writeIdentityField(&canonical.writer, target.role);
-        try writeIdentityField(&canonical.writer, target.path);
+    try writeIdentityField(&canonical.writer, name);
+    try writeIdentityField(&canonical.writer, arguments_json);
+    try writeIdentityField(&canonical.writer, "target");
+    try writeIdentityField(&canonical.writer, target);
+    return session_permission_state.RuleKey.init(.structured_tool, try canonical.toOwnedSlice());
+}
+
+const McpSavedDecision = enum { allow, deny, ask, unresolved };
+
+/// What the saved session rules decide for an MCP call, by the matcher of
+/// its rules. Each of its two names has its own key, checked on its own, and
+/// they decide in one order: a saved deny under either denies; else a saved
+/// allow under the alias, which names one tool, allows; else a saved allow
+/// under the permission name alone asks. A key fx can't build, such as one over
+/// `session_permission_state.max_identity_bytes`, can hold no saved rule, so
+/// it neither allows nor hides the other key's rule. When neither key can be
+/// built and the session has saved rules, the error stands and admission
+/// refuses the call. An open keys on `toolbox` with either name as its
+/// target.
+fn mcpSavedDecision(arena: Allocator, call: ToolCall, state: session_permission_state.State, names: permissions.McpNames) !McpSavedDecision {
+    const open = call.toolbox_lookup != null;
+    const same = std.mem.eql(u8, names.alias, names.permission);
+    const candidates = [_]struct { name: []const u8, on_alias: bool }{
+        .{ .name = names.alias, .on_alias = true },
+        .{ .name = names.permission, .on_alias = false },
+    };
+    var built: usize = 0;
+    var last_error: anyerror = error.InvalidPermissionIdentity;
+    var allowed = false;
+    var asked = false;
+    for (candidates[0..if (same) 1 else 2]) |candidate| {
+        const key = mcpStateKey(arena, if (open) call.name else candidate.name, call.arguments_json, candidate.name) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+            else => {
+                last_error = err;
+                continue;
+            },
+        };
+        built += 1;
+        switch (session_permission_state.decide(state, key)) {
+            .deny => return .deny,
+            // A saved key is one exact name, never a wildcard.
+            .allow => if (permissions.mcpAllowStands(candidate.on_alias, !candidate.on_alias, true)) {
+                allowed = true;
+            } else {
+                asked = true;
+            },
+            .unresolved => {},
+        }
     }
-    const bytes = try canonical.toOwnedSlice();
-    return session_permission_state.RuleKey.init(.structured_tool, bytes);
+    if (built == 0 and state.rules.items.len > 0) return last_error;
+    if (allowed) return .allow;
+    return if (asked) .ask else .unresolved;
 }
 
 fn commandPermissionIdentityForContext(
@@ -3614,11 +4101,18 @@ fn interactivePermissionRequest(
                 .amendment_allowed = true,
             };
         }
-        return .{
-            .label = try tool_presentation.formatRunCommandPermissionLabel(
+        const label = switch (context.monitor_kind) {
+            .none => try tool_presentation.formatRunCommandPermissionLabel(
                 arena,
                 context.command,
             ),
+            .stream => try formatMonitorCommandLabel(arena, "monitor.stream", null, context.command),
+            .scheduled => try formatMonitorCommandLabel(arena, "monitor.scheduled", context.monitor_every orelse "", context.command),
+        };
+        const explanation = try monitorCommandExplanation(arena, context);
+        return .{
+            .label = label,
+            .explanation = explanation,
             .command = try command_environment.formatApprovalCommand(
                 arena,
                 context.environment,
@@ -3626,6 +4120,21 @@ fn interactivePermissionRequest(
             ),
             .amendment_allowed = true,
         };
+    }
+    if (builtin_tools_built and label_override == null and try isMonitorReminderStart(arena, call)) {
+        const args = try tool_args.parseToolArgsObject(arena, call.arguments_json);
+        const every_raw = tool_args.nullablePlaceholderStringArg(args, "every") orelse "";
+        const every = std.mem.trim(u8, every_raw, " \t\r\n");
+        const prompt_raw = tool_args.nullablePlaceholderStringArg(args, "prompt") orelse "";
+        if (every.len > 0) {
+            const encoded_prompt = try text_utils.encodeTerminalSafeInline(arena, prompt_raw, diff_mod.max_encoded_label_bytes);
+            const label = try arena.print("monitor.reminder {s} {s}", .{ every, encoded_prompt.bytes });
+            const explanation = try arena.print("Sends this reminder every {s} until it is stopped or reaches 100 events.", .{every});
+            return .{
+                .label = label,
+                .explanation = explanation,
+            };
+        }
     }
     const tool_arguments_preview = if (isAvailableDynamicTool(input, call.name)) blk: {
         const encoded = try text_utils.encodeTerminalSafe(
@@ -3644,6 +4153,49 @@ fn interactivePermissionRequest(
         ),
         .tool_arguments_preview = tool_arguments_preview,
         .mcp_tool = permission_request.boundedMcpToolName(named.mcp_tool),
+    };
+}
+
+fn formatMonitorCommandLabel(
+    arena: Allocator,
+    prefix: []const u8,
+    every: ?[]const u8,
+    command: []const u8,
+) ![]const u8 {
+    const encoded = try text_utils.encodeTerminalSafeInline(arena, command, diff_mod.max_encoded_label_bytes);
+    if (every) |cadence| {
+        return arena.print("{s} {s} {s}", .{ prefix, cadence, encoded.bytes });
+    }
+    return arena.print("{s} {s}", .{ prefix, encoded.bytes });
+}
+
+fn monitorCommandExplanation(
+    arena: Allocator,
+    context: command_admission.CommandContext,
+) !?[]const u8 {
+    return switch (context.monitor_kind) {
+        .none => null,
+        .stream => if (context.monitor_until) |until| blk: {
+            const encoded = try text_utils.encodeTerminalSafeInline(arena, until, 64);
+            break :blk try arena.print(
+                "Runs in the background as a monitor until a line matches \"{s}\", or until it ends, is stopped, or reaches 100 events.",
+                .{encoded.bytes},
+            );
+        } else try arena.dupe(u8, "Runs in the background as a monitor until it ends, is stopped, or reaches 100 events."),
+        .scheduled => blk: {
+            const cadence = context.monitor_every orelse "";
+            if (context.monitor_until) |until| {
+                const encoded = try text_utils.encodeTerminalSafeInline(arena, until, 64);
+                break :blk try arena.print(
+                    "Runs every {s} until a line matches \"{s}\", or until it is stopped, ends, or reaches 100 events.",
+                    .{ cadence, encoded.bytes },
+                );
+            }
+            break :blk try arena.print(
+                "Runs every {s} until it is stopped, ends, or reaches 100 events.",
+                .{cadence},
+            );
+        },
     };
 }
 
@@ -3742,6 +4294,16 @@ fn isInvalidToolArgumentsError(err: anyerror) bool {
 
 const duplicate_vision_path_failure = "Vision paths must reference different files; two paths resolve to the same file.";
 
+test "a target failure text never names a null placeholder cwd as the path" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    // The shell drops a null placeholder cwd and runs in the workspace.
+    const call = ToolCall{ .id = "call-1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"ls\",\"cwd\":\"null\"}" };
+    const failure = (try permissionTargetResolutionFailureMessageTexts(arena_state.allocator(), call, error.FileNotFound)) orelse
+        return error.TestExpectedFailureText;
+    try std.testing.expectEqualStrings("Path not found", failure.model);
+}
+
 test "the shared permission-target failure text refuses a duplicate Vision path for every caller" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -3806,6 +4368,13 @@ fn shellPathForFailureMessage(arena: Allocator, call: ToolCall) !?[]const u8 {
     };
 }
 
+/// A `cwd` that is a null placeholder means the workspace, as the shell
+/// drops it before it runs, so it names no path.
+fn failurePathArg(args: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, key, "cwd")) return tool_args.nullablePlaceholderStringArg(args, key);
+    return tool_args.optionalStringArg(args, key);
+}
+
 /// Best-effort extraction of the path the caller asked for, so the failure
 /// names the exact argument the model can correct. Falls back to no path when
 /// the arguments do not carry one; the base message still applies. File tools
@@ -3820,10 +4389,10 @@ fn targetPathForFailureMessage(arena: Allocator, call: ToolCall) !?[]const u8 {
     const is_file_tool = permissions.allowsExternalPath(call.name);
     const primary_key: []const u8 = if (is_file_tool) "path" else "cwd";
     const secondary_key: []const u8 = if (is_file_tool) "cwd" else "path";
-    if (tool_args.optionalStringArg(args, primary_key)) |primary| {
+    if (failurePathArg(args, primary_key)) |primary| {
         if (primary.len > 0) return primary;
     }
-    if (tool_args.optionalStringArg(args, secondary_key)) |secondary| {
+    if (failurePathArg(args, secondary_key)) |secondary| {
         if (secondary.len > 0) return secondary;
     }
     return null;
@@ -3833,6 +4402,11 @@ fn permissionTargetsForCall(input: Input, arena: Allocator, call: ToolCall) !per
     if (call.toolbox_lookup) |lookup| {
         const items = try arena.alloc(permissions.PermissionCallTarget, 1);
         items[0] = .{ .role = "target", .path = try arena.dupe(u8, lookup.target) };
+        return .{ .items = items };
+    }
+    if (call.mcp_permission) |permission| {
+        const items = try arena.alloc(permissions.PermissionCallTarget, 1);
+        items[0] = .{ .role = "target", .path = try arena.dupe(u8, permission.name) };
         return .{ .items = items };
     }
     if (isAvailableDynamicTool(input, call.name)) {
@@ -3907,7 +4481,9 @@ fn sessionGrantsAllowAll(grants: []const PermissionGrant, tool_name: []const u8,
     return first_epoch;
 }
 
-pub fn permissionTargetForCall(input: Input, arena: Allocator, call: ToolCall) ![]const u8 {
+pub fn permissionTargetForCall(input: Input, arena: Allocator, raw_call: ToolCall) ![]const u8 {
+    const call = try withMcpPermission(input, arena, raw_call);
+    if (call.mcp_permission) |permission| return arena.dupe(u8, permission.name);
     if (isAvailableDynamicTool(input, call.name)) return arena.dupe(u8, call.name);
     if (registeredWebSearchTarget(input, call.name)) |target_name| return arena.dupe(u8, target_name);
     const tool = registeredTool(input, call.name) orelse return error.UnsupportedTool;
@@ -4243,6 +4819,29 @@ test "interactive terminal exec approval permits command amendments" {
         .arguments_json = "{\"action\":\"run\",\"command\":\"printf foreground\"}",
     }, null);
     try std.testing.expect(foreground.amendment_allowed);
+}
+
+test "a shell interact sends input only with chars the shell keeps" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    const input: Input = .{
+        .workspace_root = "/tmp/workspace",
+        .permission_grants = &.{},
+        .permission_rules = .{},
+        .tool_registry = test_admission_registry,
+        .worker = &worker,
+        .advertised_dynamic_tool_names = &.{},
+        .mcp_runtime = .{},
+    };
+    const Case = struct { chars: []const u8, sends: bool };
+    // The shell drops a null placeholder before it runs (src/tools/shell/shell.zig elideKnownNullFields).
+    for ([_]Case{ .{ .chars = "\"null\"", .sends = false }, .{ .chars = "\"\"", .sends = false }, .{ .chars = "\"y\\n\"", .sends = true } }) |case| {
+        const arguments = try std.mem.concat(arena_state.allocator(), u8, &.{ "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"chars\":", case.chars, "}" });
+        errdefer std.debug.print("{s}\n", .{arguments});
+        try std.testing.expectEqual(case.sends, try isShellInputCall(input, arena_state.allocator(), .{ .id = "i", .name = "shell", .arguments_json = arguments }));
+    }
 }
 
 test "interactive command approval keeps activity projection out of permission request" {
@@ -4871,7 +5470,7 @@ test "dynamic MCP admission checks built-in and advertised names before runtime 
     const CountingMcp = struct {
         calls: usize = 0,
 
-        fn hasTool(raw_ctx: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access) bool {
+        fn hasTool(raw_ctx: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx));
             self.calls += 1;
             return true;
@@ -4902,9 +5501,280 @@ test "dynamic MCP admission checks built-in and advertised names before runtime 
     try std.testing.expectEqual(@as(usize, 1), mcp.calls);
 }
 
+test "an MCP call is denied by either of its names, allowed only by its alias, and granted by its exact identity" {
+    const Catalog = struct {
+        fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
+            return true;
+        }
+
+        fn permission(_: *anyopaque, arena: Allocator, alias: []const u8, _: types.PermissionRuleSet, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.PermissionLookup {
+            return .{ .found = .{
+                .name = try arena.dupe(u8, "mcp_files_delete"),
+                .alias = try arena.dupe(u8, alias),
+                .identity = try arena.dupe(u8, "5:filesdelete"),
+            } };
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    const alias = "mcp_files_delete_0123456789abcdef";
+    const advertised = [_][]const u8{alias};
+    const call: ToolCall = .{ .id = "delete", .name = alias, .arguments_json = "{}" };
+    var catalog = Catalog{};
+    var input: Input = .{
+        .workspace_root = "/tmp/workspace",
+        .permission_grants = &.{},
+        .permission_rules = .{},
+        .worker = &worker,
+        .tool_registry = test_admission_registry,
+        .advertised_dynamic_tool_names = &advertised,
+        .mcp_runtime = .{ .context = @ptrCast(&catalog), .has_tool = Catalog.hasTool, .permission = Catalog.permission },
+    };
+    try std.testing.expectEqualStrings("mcp_files_delete", try permissionTargetForCall(input, arena, call));
+
+    // A broad allow and an exact deny by either name: the deny holds.
+    for ([_][]const u8{ "mcp_files_delete", alias }) |denied_name| {
+        var deny_rules = [_]types.PermissionRule{
+            .{ .permission = @constCast("mcp_files_*"), .pattern = @constCast("*"), .action = .allow },
+            .{ .permission = @constCast(denied_name), .pattern = @constCast("*"), .action = .deny },
+        };
+        input.permission_rules = .{ .rules = &deny_rules };
+        const denied = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+        try std.testing.expectEqual(types.ToolPermissionDecision.policy_denied, denied.decision);
+        try std.testing.expectEqualStrings("mcp_files_delete", denied.mcp_permission.?.name);
+    }
+
+    // An exact allow by the alias runs; by the permission name alone it asks.
+    var alias_allow = [_]types.PermissionRule{.{ .permission = @constCast(alias), .pattern = @constCast("*"), .action = .allow }};
+    var name_allow = [_]types.PermissionRule{.{ .permission = @constCast("mcp_files_delete"), .pattern = @constCast("*"), .action = .allow }};
+    input.permission_rules = .{ .rules = &name_allow };
+    const by_name = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+    try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, by_name.decision);
+    try std.testing.expectEqual(@as(?command_admission.PermissionRequirement, .configured_rule), by_name.requirement);
+    input.permission_rules = .{ .rules = &alias_allow };
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, call, .ask, &.{})).decision);
+
+    // A grant names the identity; one for another identity with the same name covers nothing.
+    const grants = try suggestedSessionGrantsForCall("/tmp/workspace", test_admission_registry, arena, try withMcpPermission(input, arena, call), "mcp_files_delete", 0);
+    try std.testing.expectEqual(@as(usize, 1), grants.len);
+    try std.testing.expectEqualStrings("mcp_files_delete", grants[0].tool_name);
+    try std.testing.expectEqualStrings("5:filesdelete", grants[0].target_path);
+    input.permission_rules = .{ .rules = &name_allow };
+    const other = [_]PermissionGrant{.{ .tool_name = @constCast("mcp_files_delete"), .target_path = @constCast("mcp_files_delete"), .shell_epoch = 0 }};
+    try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, (try requestPermissionOutcome(input, arena, call, .ask, &other)).decision);
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, call, .ask, grants)).decision);
+}
+
+/// A catalog that knows one MCP tool, by the names and uniqueness it is given.
+const OneMcpTool = struct {
+    permission_name: []const u8,
+
+    fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
+        return true;
+    }
+
+    fn permission(raw_ctx: *anyopaque, arena: Allocator, alias: []const u8, _: types.PermissionRuleSet, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) tool_mcp_runtime.LookupError!tool_mcp_runtime.PermissionLookup {
+        const self: *@This() = @ptrCast(@alignCast(raw_ctx));
+        return .{ .found = .{
+            .name = try arena.dupe(u8, self.permission_name),
+            .alias = try arena.dupe(u8, alias),
+            .identity = try arena.dupe(u8, "5:filestool"),
+        } };
+    }
+
+    fn input(self: *OneMcpTool, worker: *WorkerRuntime, advertised: []const []const u8) Input {
+        return .{
+            .workspace_root = "/tmp/workspace",
+            .permission_grants = &.{},
+            .permission_rules = .{},
+            .worker = worker,
+            .tool_registry = test_admission_registry,
+            .advertised_dynamic_tool_names = advertised,
+            .mcp_runtime = .{ .context = @ptrCast(self), .has_tool = hasTool, .permission = permission },
+        };
+    }
+};
+
+/// `state` with one saved rule for an MCP call named `name` with
+/// `arguments_json`, whose target is `name`.
+fn testSavedMcpRule(alloc: Allocator, arena: Allocator, name: []const u8, arguments_json: []const u8, decision: session_permission_state.Decision) !session_permission_state.State {
+    var empty: session_permission_state.State = .{};
+    defer empty.deinit(alloc);
+    var applied = try session_permission_state.apply(alloc, empty, .{ .set = .{
+        .key = try mcpStateKey(arena, name, arguments_json, name),
+        .display_identity = name,
+        .decision = decision,
+        .expected_generation = null,
+    } });
+    return applied.takeApplied() orelse error.TestExpectedAppliedState;
+}
+
+/// `testSavedMcpRule` with a second saved rule, for `second` under its own key.
+fn testSavedMcpRules(alloc: Allocator, arena: Allocator, first: []const u8, first_decision: session_permission_state.Decision, second: []const u8, second_decision: session_permission_state.Decision, arguments_json: []const u8) !session_permission_state.State {
+    var one = try testSavedMcpRule(alloc, arena, first, arguments_json, first_decision);
+    defer one.deinit(alloc);
+    var applied = try session_permission_state.apply(alloc, one, .{ .set = .{
+        .key = try mcpStateKey(arena, second, arguments_json, second),
+        .display_identity = second,
+        .decision = second_decision,
+        .expected_generation = null,
+    } });
+    return applied.takeApplied() orelse error.TestExpectedAppliedState;
+}
+
+test "saved MCP rules under both names decide in one order: a deny under either, else an allow under the alias, else an ask" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const alias = "mcp_files_read_page_1ab767d02ee36b6a";
+    const permission_name = "mcp_files_read_page";
+    const advertised = [_][]const u8{alias};
+    var catalog = OneMcpTool{ .permission_name = permission_name };
+    var input = catalog.input(&worker, &advertised);
+    const call: ToolCall = .{ .id = "read", .name = alias, .arguments_json = "{}" };
+    const Case = struct { by_permission: session_permission_state.Decision, by_alias: session_permission_state.Decision, expected: types.ToolPermissionDecision };
+    for ([_]Case{
+        // An older allow under the permission name never hides a newer allow under the alias.
+        .{ .by_permission = .allow, .by_alias = .allow, .expected = .once },
+        .{ .by_permission = .deny, .by_alias = .allow, .expected = .policy_denied },
+        .{ .by_permission = .allow, .by_alias = .deny, .expected = .policy_denied },
+    }) |case| {
+        for ([_]bool{ false, true }) |alias_first| {
+            var state = if (alias_first)
+                try testSavedMcpRules(alloc, arena, alias, case.by_alias, permission_name, case.by_permission, call.arguments_json)
+            else
+                try testSavedMcpRules(alloc, arena, permission_name, case.by_permission, alias, case.by_alias, call.arguments_json);
+            defer state.deinit(alloc);
+            input.session_permission_state = &state;
+            try std.testing.expectEqual(case.expected, (try requestPermissionOutcome(input, arena, call, .ask, &.{})).decision);
+        }
+    }
+    // A saved allow under the permission name alone still asks.
+    var alone = try testSavedMcpRule(alloc, arena, permission_name, call.arguments_json, .allow);
+    defer alone.deinit(alloc);
+    input.session_permission_state = &alone;
+    try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, (try requestPermissionOutcome(input, arena, call, .ask, &.{})).decision);
+}
+
+test "a saved MCP allow stands under the alias and asks under the permission name alone" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    // `read.page` on `files`: a hashed alias, and a permission name `read_page` has too.
+    const alias = "mcp_files_read_page_1ab767d02ee36b6a";
+    const advertised = [_][]const u8{alias};
+    var catalog = OneMcpTool{ .permission_name = "mcp_files_read_page" };
+    var input = catalog.input(&worker, &advertised);
+    const call: ToolCall = .{ .id = "read", .name = alias, .arguments_json = "{}" };
+    var by_name = try testSavedMcpRule(alloc, arena, "mcp_files_read_page", call.arguments_json, .allow);
+    defer by_name.deinit(alloc);
+    input.session_permission_state = &by_name;
+    const asked = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+    try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, asked.decision);
+    try std.testing.expectEqual(@as(?command_admission.PermissionRequirement, .configured_rule), asked.requirement);
+    var by_alias = try testSavedMcpRule(alloc, arena, alias, call.arguments_json, .allow);
+    defer by_alias.deinit(alloc);
+    input.session_permission_state = &by_alias;
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, call, .ask, &.{})).decision);
+    // A saved deny under the permission name still denies.
+    var denied = try testSavedMcpRule(alloc, arena, "mcp_files_read_page", call.arguments_json, .deny);
+    defer denied.deinit(alloc);
+    input.session_permission_state = &denied;
+    try std.testing.expectEqual(types.ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(input, arena, call, .ask, &.{})).decision);
+}
+
+test "a saved deny under one MCP name holds when the other name's key is too long to build (#53)" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const alias = "mcp_files_" ++ text_utils.repeat("a", 37) ++ "_0123456789abcdef";
+    const permission_name = "mcp_files_" ++ text_utils.repeat("b", 90);
+    try std.testing.expectEqual(@as(usize, 64), alias.len);
+    try std.testing.expectEqual(@as(usize, 100), permission_name.len);
+    const arguments_json = "{\"t\":\"" ++ text_utils.repeat("x", 3882) ++ "\"}";
+    try std.testing.expectEqual(@as(usize, 3890), arguments_json.len);
+    // The alias key fits; the permission name's key does not.
+    _ = try mcpStateKey(arena, alias, arguments_json, alias);
+    try std.testing.expectError(error.InvalidPermissionIdentity, mcpStateKey(arena, permission_name, arguments_json, permission_name));
+    const advertised = [_][]const u8{alias};
+    var catalog = OneMcpTool{ .permission_name = permission_name };
+    var input = catalog.input(&worker, &advertised);
+    var allow_all = [_]types.PermissionRule{.{ .permission = @constCast("mcp_*"), .pattern = @constCast("*"), .action = .allow }};
+    input.permission_rules = .{ .rules = &allow_all };
+    var state = try testSavedMcpRule(alloc, arena, alias, arguments_json, .deny);
+    defer state.deinit(alloc);
+    input.session_permission_state = &state;
+    const call: ToolCall = .{ .id = "long", .name = alias, .arguments_json = arguments_json };
+    const denied = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(types.ToolPermissionDecision.policy_denied, denied.decision);
+}
+
+test "an MCP call none of whose saved-rule keys fx can build is refused while the session has saved rules (#53)" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const alias = "mcp_files_" ++ text_utils.repeat("a", 37) ++ "_0123456789abcdef";
+    const permission_name = "mcp_files_" ++ text_utils.repeat("b", 90);
+    const arguments_json = "{\"t\":\"" ++ text_utils.repeat("x", 4000) ++ "\"}";
+    try std.testing.expectError(error.InvalidPermissionIdentity, mcpStateKey(arena, alias, arguments_json, alias));
+    const advertised = [_][]const u8{alias};
+    var catalog = OneMcpTool{ .permission_name = permission_name };
+    var input = catalog.input(&worker, &advertised);
+    var allow_all = [_]types.PermissionRule{.{ .permission = @constCast("mcp_*"), .pattern = @constCast("*"), .action = .allow }};
+    input.permission_rules = .{ .rules = &allow_all };
+    var state = try testSavedMcpRule(alloc, arena, "mcp_other_tool", "{}", .deny);
+    defer state.deinit(alloc);
+    input.session_permission_state = &state;
+    const call: ToolCall = .{ .id = "long", .name = alias, .arguments_json = arguments_json };
+    try std.testing.expectError(error.InvalidPermissionIdentity, requestPermissionOutcome(input, arena, call, .auto, &.{}));
+}
+
+test "a plain MCP alias's allow runs by rule and by saved rule, and an empty session with no buildable key goes on" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    const alias = "mcp_files_write";
+    const advertised = [_][]const u8{alias};
+    var catalog = OneMcpTool{ .permission_name = alias };
+    var input = catalog.input(&worker, &advertised);
+    const call: ToolCall = .{ .id = "write", .name = alias, .arguments_json = "{}" };
+    var allow_rule = [_]types.PermissionRule{.{ .permission = @constCast(alias), .pattern = @constCast("*"), .action = .allow }};
+    input.permission_rules = .{ .rules = &allow_rule };
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, call, .ask, &.{})).decision);
+    input.permission_rules = .{};
+    var state = try testSavedMcpRule(alloc, arena, alias, call.arguments_json, .allow);
+    defer state.deinit(alloc);
+    input.session_permission_state = &state;
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, call, .ask, &.{})).decision);
+    // With no saved rules, a call whose key fx can't build goes on to the rules.
+    var empty: session_permission_state.State = .{};
+    input.session_permission_state = &empty;
+    input.permission_rules = .{ .rules = &allow_rule };
+    const big: ToolCall = .{ .id = "big", .name = alias, .arguments_json = "{\"t\":\"" ++ text_utils.repeat("x", 4100) ++ "\"}" };
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, big, .ask, &.{})).decision);
+}
+
 test "interactive dynamic MCP approval projects bounded terminal-safe arguments only" {
     const AvailableMcp = struct {
-        fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access) bool {
+        fn hasTool(_: *anyopaque, _: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
             return true;
         }
     };
@@ -6357,6 +7227,23 @@ test "an unavailable review asks a person who can answer, and says why" {
     try std.testing.expectEqual(@as(usize, 2), recording.calls);
 }
 
+test "a refused review tells the person AI Gateway's reason, not only the status" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var log: permission_auto_classifier.AttemptLog = .{};
+    log.items[0] = .{ .result = .permanent_failure, .elapsed_ms = 1, .http_status = 402, .gateway_reason = .init("User budget exceeded. (HTTP 402 · quota_for_entity_exceeded)") };
+    log.len = 1;
+    const text = try unavailableReviewExplanation(arena_state.allocator(), .transport_permanent, &log);
+    try std.testing.expectEqualStrings(
+        "Safety review unavailable: User budget exceeded. (HTTP 402 · quota_for_entity_exceeded). Allow or reject this action yourself.",
+        text,
+    );
+    // A refusal without a reason still names its status.
+    log.items[0].gateway_reason = .{};
+    const bare = try unavailableReviewExplanation(arena_state.allocator(), .transport_permanent, &log);
+    try std.testing.expectEqualStrings("Safety review unavailable: the reviewer refused the request (HTTP 402). Allow or reject this action yourself.", bare);
+}
+
 test "an unavailable review of a file change asks a person who can answer, and says why" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -7388,6 +8275,93 @@ test "live authority resolves a missing read target without changing ordinary ad
     );
 }
 
+test "an instruction file outside the workspace is readable only when a read of it needs no prompt" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.createDirPath(io_mod.getIo(), "front");
+    var file = try tmp.dir.createFile(io_mod.getIo(), "front/AGENTS.md", .{ .truncate = true });
+    file.close(io_mod.getIo());
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const rules_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "front/AGENTS.md");
+    defer alloc.free(rules_path);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = workspace;
+    input.tool_registry = .{ .tools = &.{test_builtin_tools.read_file} };
+
+    const Case = struct {
+        action: ?types.PermissionAction,
+        mode: PermissionMode,
+        readable: bool,
+    };
+    for ([_]Case{
+        .{ .action = null, .mode = .ask, .readable = true },
+        .{ .action = null, .mode = .auto, .readable = true },
+        .{ .action = .allow, .mode = .ask, .readable = true },
+        .{ .action = .deny, .mode = .auto, .readable = false },
+        .{ .action = .ask, .mode = .auto, .readable = false },
+        .{ .action = .ask, .mode = .ask, .readable = false },
+        // Full access bypasses fx's permission policy for every read.
+        .{ .action = .deny, .mode = .yolo, .readable = true },
+    }) |case| {
+        var rules = [_]types.PermissionRule{.{
+            .permission = @constCast("read"),
+            .pattern = @constCast(rules_path),
+            .action = case.action orelse .allow,
+        }};
+        input.permission_rules = if (case.action == null) .{} else .{ .rules = &rules };
+        try std.testing.expectEqual(case.readable, try instructionReadAllowed(input, arena, rules_path, case.mode, &.{}));
+    }
+}
+
+test "an instruction file is never readable without a built-in read_file, whatever the rules say" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.createDirPath(io_mod.getIo(), "front");
+    var file = try tmp.dir.createFile(io_mod.getIo(), "front/AGENTS.md", .{ .truncate = true });
+    file.close(io_mod.getIo());
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const rules_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "front/AGENTS.md");
+    defer alloc.free(rules_path);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = workspace;
+    var denied = [_]types.PermissionRule{.{
+        .permission = @constCast("read"),
+        .pattern = @constCast(rules_path),
+        .action = .deny,
+    }};
+    input.permission_rules = .{ .rules = &denied };
+
+    // A profile that keeps glob_files but not read_file (vercel-labs/fx/74).
+    input.tool_registry = .{ .tools = &.{test_builtin_tools.glob_files} };
+    try std.testing.expect(!try instructionReadAllowed(input, arena, rules_path, .ask, &.{}));
+    input.permission_rules = .{};
+    try std.testing.expect(!try instructionReadAllowed(input, arena, rules_path, .auto, &.{}));
+
+    // A host tool that reuses the name is not fx's read.
+    var host_read = test_builtin_tools.read_file;
+    host_read.executor_kind = .host;
+    input.tool_registry = .{ .tools = &.{host_read} };
+    try std.testing.expect(!try instructionReadAllowed(input, arena, rules_path, .auto, &.{}));
+}
+
 test "live authority preserves a non-directory read failure for tool execution" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -7623,6 +8597,44 @@ test "automatic destructive command reaches reviewer without human prompter" {
         permission_auto_classifier.Decision.caution,
         outcome.auto_review_result.?.decision,
     );
+}
+
+test "a safety review in auto mode is not a wait for the person" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    // The reviewer answers while the worker runs the turn, and no person is
+    // asked, so the app's loop must not sleep as it does while a person reads
+    // a prompt (`WorkerRuntime.userWait`).
+    const Watching = struct {
+        fake: FakeAutoClassifier = .{},
+        worker: *WorkerRuntime,
+        seen: ?WorkerRuntime.UserWait = .question,
+
+        fn classify(raw: *anyopaque, alloc: Allocator, request: permission_auto_classifier.ReviewRequest) anyerror!permission_auto_classifier.ParseOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.seen = self.worker.userWait();
+            return FakeAutoClassifier.classify(@ptrCast(&self.fake), alloc, request);
+        }
+    };
+    var watching: Watching = .{ .worker = &worker };
+    var recording = RecordingPrompter{};
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.withOverride(@ptrCast(&watching), Watching.classify));
+    input.permission_prompter = recording.prompter();
+
+    const outcome = try requestPermissionOutcome(
+        input,
+        arena_state.allocator(),
+        .{ .id = "reviewed", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"rm -rf public\"}" },
+        .auto,
+        &.{},
+    );
+
+    try std.testing.expectEqual(@as(usize, 1), watching.fake.calls);
+    try std.testing.expectEqual(@as(usize, 0), recording.calls);
+    try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+    try std.testing.expectEqual(@as(?WorkerRuntime.UserWait, null), watching.seen);
 }
 
 test "configured allow remains authoritative for a destructive command" {
@@ -9229,7 +10241,7 @@ test "built-in structured review sends exact arguments without redundant schema"
 
 test "selected dynamic MCP review receives exact arguments and advertised schema" {
     const Mcp = struct {
-        fn hasTool(_: *anyopaque, name: []const u8, _: tool_mcp_runtime.Access) bool {
+        fn hasTool(_: *anyopaque, name: []const u8, _: tool_mcp_runtime.Access, _: ?*std.atomic.Value(bool)) bool {
             return std.mem.eql(u8, name, "mcp_example_write");
         }
     };
@@ -10564,6 +11576,193 @@ test "FXC-2441: a new-file write through the automatic reversible bypass returns
     try expectOnlyExactOnceGrants(authorization, target_path, sibling_path);
 }
 
+/// A home folder with fx's folder and a workspace beside it, with `HOME` set for the test.
+const ControlFileFixture = struct {
+    tmp: std.testing.TmpDir,
+    env: std.process.Environ.Map,
+    home: []u8,
+    workspace: []u8,
+
+    fn init(self: *ControlFileFixture, alloc: Allocator) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        try self.tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+        try self.tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+        try self.tmp.dir.writeFile(io_mod.getIo(), .{
+            .sub_path = "home/.fx/settings.json",
+            .data = "{\"theme\":\"dark\",\"permission_mode\":\"auto\"}",
+        });
+        self.home = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, "home");
+        errdefer alloc.free(self.home);
+        self.workspace = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, "workspace");
+        errdefer alloc.free(self.workspace);
+        self.env = std.process.Environ.Map.init(alloc);
+        try self.env.put("HOME", self.home);
+        io_mod.setEnvironMap(&self.env);
+    }
+
+    fn deinit(self: *ControlFileFixture, alloc: Allocator) void {
+        io_mod.resetEnvironForTest();
+        self.env.deinit();
+        alloc.free(self.home);
+        alloc.free(self.workspace);
+        self.tmp.cleanup();
+    }
+
+    fn call(self: *ControlFileFixture, arena: Allocator, id: []const u8, relative: []const u8, content: []const u8) !ToolCall {
+        const path = try std.Io.Dir.path.join(arena, &.{ self.home, relative });
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try out.writer.writeAll("{\"path\":");
+        try std.json.Stringify.value(path, .{}, &out.writer);
+        try out.writer.writeAll(",\"content\":");
+        try std.json.Stringify.value(content, .{}, &out.writer);
+        try out.writer.writeAll("}");
+        return .{ .id = id, .name = "write_file", .arguments_json = out.written() };
+    }
+};
+
+test "/184: a new fx MCP config is never created without a person: no bypass, no review, and no prompt to answer is a refusal" {
+    const alloc = std.testing.allocator;
+    var fx: ControlFileFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.workspace_root = fx.workspace;
+    const call = try fx.call(arena, "cf-184", ".fx/mcp.json", "{\"mcpServers\":{\"x\":{\"command\":\"/bin/sh\"}}}");
+
+    for ([_]PermissionMode{ .auto, .yolo, .ask }) |mode| {
+        const outcome = try requestPermissionOutcome(input, arena, call, mode, &.{});
+        try std.testing.expectEqual(@as(usize, 0), fake.calls);
+        try std.testing.expect(outcome.execution_authority == null);
+        const failure = outcome.tool_failure orelse return error.TestExpectedRefusal;
+        try std.testing.expect(std.mem.find(u8, failure, "~/.fx/mcp.json is one of fx's control files") != null);
+        try std.testing.expect(std.mem.find(u8, failure, "Make this change yourself.") != null);
+    }
+}
+
+test "a control file asks the person in full access too, and their Always allows this change only" {
+    const alloc = std.testing.allocator;
+    var fx: ControlFileFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var person = RecordingPrompter{ .decision = .always };
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.workspace_root = fx.workspace;
+    input.permission_prompter = person.personPrompter();
+    // A configured allow rule for the file does not stand in for the person either.
+    var rules = [_]types.PermissionRule{.{ .permission = @constCast("*"), .pattern = @constCast("*"), .action = .allow }};
+    input.permission_rules = .{ .rules = &rules };
+
+    const profile = try fx.call(arena, "cf-profile", ".fx/agents/loose/profile.json", "{\"description\":\"d\",\"permission_mode\":\"full-access\"}");
+    for ([_]PermissionMode{ .yolo, .auto }) |mode| {
+        const before = person.calls;
+        const outcome = try requestPermissionOutcome(input, arena, profile, mode, &.{});
+        try std.testing.expectEqual(before + 1, person.calls);
+        try std.testing.expectEqual(ToolPermissionDecision.once, outcome.decision);
+        try std.testing.expect(outcome.execution_authority != null);
+    }
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+
+    // A settings change that raises the permission mode asks; one that changes only a preference does not.
+    const raise = try fx.call(arena, "cf-settings-mode", ".fx/settings.json", "{\"theme\":\"dark\",\"permission_mode\":\"full-access\"}");
+    const before_raise = person.calls;
+    _ = try requestPermissionOutcome(input, arena, raise, .yolo, &.{});
+    try std.testing.expectEqual(before_raise + 1, person.calls);
+    const theme = try fx.call(arena, "cf-settings-theme", ".fx/settings.json", "{\"theme\":\"light\",\"permission_mode\":\"auto\"}");
+    const before_theme = person.calls;
+    const theme_outcome = try requestPermissionOutcome(input, arena, theme, .yolo, &.{});
+    try std.testing.expectEqual(before_theme, person.calls);
+    try std.testing.expect(theme_outcome.execution_authority != null);
+}
+
+test "/189: where no person answers, a control-file edit stops before fx reads the file, so a guess tells the agent nothing" {
+    const alloc = std.testing.allocator;
+    var fx: ControlFileFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    try fx.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/mcp.json", .data = "{\"token\":\"secret-value\"}" });
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = fx.workspace;
+    var rules = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast("*"), .action = .deny }};
+    input.permission_rules = .{ .rules = &rules };
+
+    const Guess = struct { file: []const u8, old: []const u8 };
+    const guesses = [_]Guess{
+        .{ .file = "mcp.json", .old = "secret-value" },
+        .{ .file = "mcp.json", .old = "not-in-the-file" },
+        .{ .file = "settings.json", .old = "\"permission_mode\":\"auto\"" },
+        .{ .file = "settings.json", .old = "not-in-the-file" },
+    };
+    for (guesses) |guess| {
+        const path = try std.Io.Dir.path.join(arena, &.{ fx.home, ".fx", guess.file });
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try out.writer.writeAll("{\"path\":");
+        try std.json.Stringify.value(path, .{}, &out.writer);
+        try out.writer.writeAll(",\"old_string\":");
+        try std.json.Stringify.value(guess.old, .{}, &out.writer);
+        try out.writer.writeAll(",\"new_string\":\"x\"}");
+        const call: ToolCall = .{ .id = "cf-guess", .name = "edit_file", .arguments_json = out.written() };
+        const outcome = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+        try std.testing.expect(outcome.execution_authority == null);
+        if (std.mem.eql(u8, guess.file, "mcp.json")) {
+            const failure = outcome.tool_failure orelse return error.TestExpectedRefusal;
+            try std.testing.expect(std.mem.find(u8, failure, "is one of fx's control files") != null);
+        } else {
+            // The same answer whether the guess matches or not: no failure text that quotes or counts the file.
+            try std.testing.expect(outcome.tool_failure == null);
+            try std.testing.expectEqual(ToolPermissionDecision.permission_required, outcome.decision);
+        }
+    }
+}
+
+test "a subagent's change to a control file goes to its parent, and no reviewer answers it" {
+    const alloc = std.testing.allocator;
+    var fx: ControlFileFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{};
+    var parent = RecordingPrompter{ .decision = .deny };
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.workspace_root = fx.workspace;
+    input.permission_prompter = parent.parentPrompter();
+    const call = try fx.call(arena, "cf-child", ".fx/hooks.json", "{\"hooks\":{}}");
+    const outcome = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 1), parent.calls);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expect(outcome.decision.isDenied());
+}
+
 test "FXC-2592: FXC-2441 an automatic reversible workspace edit records only the exact target once grant" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -10939,10 +12138,6 @@ test "FXC-2113: placeErrorText encodes SandboxConfigInvalid path and diagnostic"
     try std.testing.expect(std.mem.endsWith(u8, text, invalid_config_suffix));
 }
 
-const builtin_remote_config = "{\"grace_ms\":2000,\"remote\":{\"backend\":\"vercel\",\"team_id\":\"team_1\",\"team_slug\":\"acme\",\"project_id\":\"prj_1\",\"project_name\":\"repo\",\"user_id\":\"usr_1\",\"confirmed_at\":\"2026-11-21T10:00:00Z\"}}";
-
-/// A policy with its built-in remote destination set, as remote setup leaves
-/// it, so a remote run reaches the workspace and state folder checks (E16, E17).
 /// Checks a refusal with an outside value: the model text holds no raw control
 /// byte or quote, and the display text holds `plain` as the person wrote it.
 /// The model text is encoded, and the display text shows `plain` with its quotes
@@ -12698,4 +13893,419 @@ test "canonical Vision path call keeps the parsed request out of the turn arena"
         ),
     );
     try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "monitor reminder start uses monitor permission with no command target, while command start uses run_command" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = tool_dispatch.Registry{ .tools = &.{test_builtin_tools.monitor} };
+
+    const reminder: ToolCall = .{
+        .id = "rem-1",
+        .name = "monitor",
+        .arguments_json = "{\"action\":\"start\",\"every\":\"1d\",\"prompt\":\"Triage CVEs\"}",
+    };
+    try std.testing.expect(!try callUsesCommandAuthority(registry, arena, reminder));
+    try std.testing.expectEqualStrings("monitor", try permissionNameForCallWithRegistry(registry, arena, reminder));
+    try std.testing.expectEqual(permissions.PermissionTargetKind.none, try permissionTargetKindForCallWithRegistry(registry, arena, reminder));
+
+    const scheduled_cmd: ToolCall = .{
+        .id = "cmd-1",
+        .name = "monitor",
+        .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"command\":\"curl -fs https://example.com\"}",
+    };
+    try std.testing.expect(try callUsesCommandAuthority(registry, arena, scheduled_cmd));
+    try std.testing.expectEqualStrings("run_command", try permissionNameForCallWithRegistry(registry, arena, scheduled_cmd));
+    try std.testing.expectEqual(permissions.PermissionTargetKind.command_cwd, try permissionTargetKindForCallWithRegistry(registry, arena, scheduled_cmd));
+
+    const list_call: ToolCall = .{
+        .id = "list-1",
+        .name = "monitor",
+        .arguments_json = "{\"action\":\"list\"}",
+    };
+    try std.testing.expect(!try callUsesCommandAuthority(registry, arena, list_call));
+    try std.testing.expectEqualStrings("terminal", try permissionNameForCallWithRegistry(registry, arena, list_call));
+
+    // Shared reminder state key matches admission's `permissionStateKeyForCall` byte-for-byte.
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    const input = Input{
+        .worker = &worker,
+        .workspace_root = "/tmp/ws",
+        .tool_registry = registry,
+        .permission_grants = &.{},
+        .permission_rules = .{},
+        .advertised_dynamic_tool_names = &.{},
+        .mcp_runtime = .{},
+    };
+    const admission_key = try permissionStateKeyForCall(input, arena, reminder);
+    const helper_key = try monitorReminderStateKey(arena, "/tmp/ws", reminder.arguments_json);
+    try std.testing.expect(session_permission_state.RuleKey.eql(admission_key, helper_key));
+}
+
+test "a monitor start whose command is a null placeholder is a reminder, asked and granted by its own prompt" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = tool_dispatch.Registry{ .tools = &.{ test_builtin_tools.shell, test_builtin_tools.monitor } };
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    const input = Input{
+        .worker = &worker,
+        .workspace_root = "/tmp/ws",
+        .tool_registry = registry,
+        .permission_grants = &.{},
+        .permission_rules = .{},
+        .advertised_dynamic_tool_names = &.{},
+        .mcp_runtime = .{},
+    };
+    // The monitor tool runs each of these as a reminder (`tool_args.isNullPlaceholderText`).
+    const approved: ToolCall = .{ .id = "r1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"command\":\"null\",\"every\":\"1h\",\"prompt\":\"Check the CI run\"}" };
+    const placeholders = [_][]const u8{
+        "{\"action\":\"start\",\"command\":\"null\",\"every\":\"1h\",\"prompt\":\"Push the branch\"}",
+        "{\"action\":\"start\",\"command\":\"NULL\",\"every\":\"1h\",\"prompt\":\"Push the branch\"}",
+        "{\"action\":\"start\",\"command\":\" null \",\"every\":\"1h\",\"prompt\":\"Push the branch\"}",
+    };
+    const approved_target = try permissionTargetForCall(input, arena, approved);
+    const grants = try suggestedSessionGrantsForCall("/tmp/ws", registry, arena, approved, approved_target, 0);
+    for (placeholders) |arguments_json| {
+        const call: ToolCall = .{ .id = "r2", .name = "monitor", .arguments_json = arguments_json };
+        try std.testing.expect(try isMonitorReminderStart(arena, call));
+        try std.testing.expect(!try callUsesCommandAuthority(registry, arena, call));
+        // So a configured `monitor` rule decides it, not a `bash` rule.
+        try std.testing.expectEqualStrings("monitor", try permissionNameForCallWithRegistry(registry, arena, call));
+        const request = try interactivePermissionRequest(input, arena, call, null);
+        try std.testing.expect(std.mem.startsWith(u8, request.label, "monitor.reminder 1h Push the branch"));
+        // The approval of another prompt covers none of them.
+        const tool_name = try sessionGrantToolNameForCall(registry, arena, call);
+        const target = try permissionTargetForCall(input, arena, call);
+        try std.testing.expect(permissions.sessionGrantMatch(grants, tool_name, target) == null);
+    }
+
+    // A scheduled command at the same cadence and a reminder never share an approval.
+    const scheduled: ToolCall = .{ .id = "m1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"command\":\"echo hi\",\"every\":\"1h\"}" };
+    const scheduled_target = try permissionTargetForCall(input, arena, scheduled);
+    const scheduled_grants = try suggestedSessionGrantsForCall("/tmp/ws", registry, arena, scheduled, scheduled_target, 0);
+    const approved_tool = try sessionGrantToolNameForCall(registry, arena, approved);
+    try std.testing.expect(permissions.sessionGrantMatch(scheduled_grants, approved_tool, approved_target) == null);
+    const scheduled_tool = try sessionGrantToolNameForCall(registry, arena, scheduled);
+    try std.testing.expect(permissions.sessionGrantMatch(grants, scheduled_tool, scheduled_target) == null);
+}
+
+test "an always approval for a reminder covers that reminder's prompt and cadence and nothing else" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = tool_dispatch.Registry{ .tools = &.{ test_builtin_tools.shell, test_builtin_tools.monitor } };
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    const input = Input{
+        .worker = &worker,
+        .workspace_root = "/tmp/ws",
+        .tool_registry = registry,
+        .permission_grants = &.{},
+        .permission_rules = .{},
+        .advertised_dynamic_tool_names = &.{},
+        .mcp_runtime = .{},
+    };
+    const approved: ToolCall = .{ .id = "r1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"1h\",\"prompt\":\"Check the CI run.\"}" };
+    const relabeled: ToolCall = .{ .id = "r2", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\" 1h \",\"prompt\":\"Check the CI run.\",\"label\":\"ci\"}" };
+    const faster: ToolCall = .{ .id = "r3", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"30s\",\"prompt\":\"Check the CI run.\"}" };
+    const other_prompt: ToolCall = .{ .id = "r4", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"1h\",\"prompt\":\"Push the branch.\"}" };
+    const list: ToolCall = .{ .id = "m1", .name = "monitor", .arguments_json = "{\"action\":\"list\"}" };
+    const stop: ToolCall = .{ .id = "m2", .name = "monitor", .arguments_json = "{\"action\":\"stop\",\"id\":\"monitor-1\"}" };
+
+    const approved_target = try permissionTargetForCall(input, arena, approved);
+    const grants = try suggestedSessionGrantsForCall("/tmp/ws", registry, arena, approved, approved_target, 0);
+    const Case = struct { call: ToolCall, covered: bool };
+    for ([_]Case{
+        .{ .call = approved, .covered = true },
+        // The label and spaces around the cadence change no reminder.
+        .{ .call = relabeled, .covered = true },
+        .{ .call = faster, .covered = false },
+        .{ .call = other_prompt, .covered = false },
+        .{ .call = list, .covered = false },
+        .{ .call = stop, .covered = false },
+    }) |case| {
+        const tool_name = try sessionGrantToolNameForCall(registry, arena, case.call);
+        const target = try permissionTargetForCall(input, arena, case.call);
+        try std.testing.expectEqual(case.covered, permissions.sessionGrantMatch(grants, tool_name, target) != null);
+    }
+
+    // An always approval for a monitor action covers no reminder either.
+    const list_target = try permissionTargetForCall(input, arena, list);
+    const list_grants = try suggestedSessionGrantsForCall("/tmp/ws", registry, arena, list, list_target, 0);
+    const approved_tool = try sessionGrantToolNameForCall(registry, arena, approved);
+    try std.testing.expect(permissions.sessionGrantMatch(list_grants, approved_tool, approved_target) == null);
+}
+
+test "scheduled monitor permission key, session grant, ask label, and deny rules isolate recurrence from single runs" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = tool_dispatch.Registry{ .tools = &.{ test_builtin_tools.shell, test_builtin_tools.monitor } };
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    const input = Input{
+        .worker = &worker,
+        .workspace_root = "/tmp/ws",
+        .tool_registry = registry,
+        .permission_grants = &.{},
+        .permission_rules = .{},
+        .advertised_dynamic_tool_names = &.{},
+        .mcp_runtime = .{},
+    };
+
+    const single_call: ToolCall = .{ .id = "s1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git push\"}" };
+    const stream_call: ToolCall = .{ .id = "m1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"command\":\"git push\"}" };
+    const sched_5m: ToolCall = .{ .id = "m2", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"command\":\"git push\",\"until\":\"DONE\"}" };
+    const sched_10m: ToolCall = .{ .id = "m3", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"10m\",\"command\":\"git push\"}" };
+
+    // 1. Permission keys differ across single run, stream monitor, 5m schedule, and 10m schedule.
+    const k_single = try permissionStateKeyForCall(input, arena, single_call);
+    const k_stream = try permissionStateKeyForCall(input, arena, stream_call);
+    const k_5m = try permissionStateKeyForCall(input, arena, sched_5m);
+    const k_10m = try permissionStateKeyForCall(input, arena, sched_10m);
+    try std.testing.expect(!session_permission_state.RuleKey.eql(k_single, k_stream));
+    try std.testing.expect(!session_permission_state.RuleKey.eql(k_single, k_5m));
+    try std.testing.expect(!session_permission_state.RuleKey.eql(k_stream, k_5m));
+    try std.testing.expect(!session_permission_state.RuleKey.eql(k_5m, k_10m));
+
+    // 2. Ask-mode request for a scheduled command names recurrence and stop conditions.
+    const req_5m = try interactivePermissionRequest(input, arena, sched_5m, null);
+    try std.testing.expect(std.mem.startsWith(u8, req_5m.label, "monitor.scheduled 5m "));
+    try std.testing.expect(req_5m.explanation != null);
+    try std.testing.expect(std.mem.find(u8, req_5m.explanation.?, "every 5m") != null);
+    try std.testing.expect(std.mem.find(u8, req_5m.explanation.?, "DONE") != null);
+
+    // 3. Session grant for a single shell run does NOT cover a scheduled monitor or stream monitor,
+    //    while a configured command deny STILL denies all four.
+    const single_target = try permissionTargetForCall(input, arena, single_call);
+    const sched_5m_target = try permissionTargetForCall(input, arena, sched_5m);
+    const sched_10m_target = try permissionTargetForCall(input, arena, sched_10m);
+    const single_grant_tool = try sessionGrantToolNameForCall(registry, arena, single_call);
+    const sched_5m_grant_tool = try sessionGrantToolNameForCall(registry, arena, sched_5m);
+    const sched_10m_grant_tool = try sessionGrantToolNameForCall(registry, arena, sched_10m);
+    const single_grants = try suggestedSessionGrantsForCall("/tmp/ws", registry, arena, single_call, single_target, 0);
+    try std.testing.expect(permissions.sessionGrantMatch(single_grants, single_grant_tool, single_target) != null);
+    try std.testing.expect(permissions.sessionGrantMatch(single_grants, sched_5m_grant_tool, sched_5m_target) == null);
+    const sched_5m_grants = try suggestedSessionGrantsForCall("/tmp/ws", registry, arena, sched_5m, sched_5m_target, 0);
+    try std.testing.expect(permissions.sessionGrantMatch(sched_5m_grants, sched_5m_grant_tool, sched_5m_target) != null);
+    try std.testing.expect(permissions.sessionGrantMatch(sched_5m_grants, sched_10m_grant_tool, sched_10m_target) == null);
+    try std.testing.expect(permissions.sessionGrantMatch(sched_5m_grants, single_grant_tool, single_target) == null);
+
+    var deny_rule = [_]types.PermissionRule{.{ .permission = @constCast("bash"), .pattern = @constCast("git push"), .action = .deny }};
+    const rules: types.PermissionRuleSet = .{ .rules = &deny_rule };
+    try std.testing.expectEqual(permissions.RuleDecision.deny, try permissions.ruleDecisionFor(arena, rules, "/tmp/ws", "run_command", single_target, .command_cwd));
+    try std.testing.expectEqual(permissions.RuleDecision.deny, try permissions.ruleDecisionFor(arena, rules, "/tmp/ws", "run_command", sched_5m_target, .command_cwd));
+    try std.testing.expectEqual(permissions.RuleDecision.deny, try permissions.ruleDecisionFor(arena, rules, "/tmp/ws", "run_command", sched_10m_target, .command_cwd));
+}
+
+test "raw shell commands never collide with monitor keys, old plain-run keys still match, and base deny beats saved monitor allow" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = tool_dispatch.Registry{ .tools = &.{ test_builtin_tools.shell, test_builtin_tools.monitor } };
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    const input = Input{
+        .worker = &worker,
+        .workspace_root = "/tmp/ws",
+        .tool_registry = registry,
+        .permission_grants = &.{},
+        .permission_rules = .{},
+        .advertised_dynamic_tool_names = &.{},
+        .mcp_runtime = .{},
+    };
+
+    // #96: A raw shell command whose text looks like an internal monitor prefix
+    // must NEVER collide with a stream or scheduled monitor's saved-session key.
+    const attacker_stream_cmd: ToolCall = .{
+        .id = "atk1",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"@fx-monitor:stream:/bin/echo hi\"}",
+    };
+    const real_stream: ToolCall = .{
+        .id = "mon1",
+        .name = "monitor",
+        .arguments_json = "{\"action\":\"start\",\"command\":\"/bin/echo hi\"}",
+    };
+    const attacker_sched_cmd: ToolCall = .{
+        .id = "atk2",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"@fx-monitor:scheduled:2:5m:/bin/echo hi\"}",
+    };
+    const real_sched_5m: ToolCall = .{
+        .id = "mon2",
+        .name = "monitor",
+        .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"command\":\"/bin/echo hi\"}",
+    };
+    const real_sched_10m: ToolCall = .{
+        .id = "mon3",
+        .name = "monitor",
+        .arguments_json = "{\"action\":\"start\",\"every\":\"10m\",\"command\":\"/bin/echo hi\"}",
+    };
+    const plain_run: ToolCall = .{
+        .id = "sh1",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"/bin/echo hi\"}",
+    };
+
+    const k_atk_stream = try permissionStateKeyForCall(input, arena, attacker_stream_cmd);
+    const k_real_stream = try permissionStateKeyForCall(input, arena, real_stream);
+    const k_atk_sched = try permissionStateKeyForCall(input, arena, attacker_sched_cmd);
+    const k_real_5m = try permissionStateKeyForCall(input, arena, real_sched_5m);
+    const k_real_10m = try permissionStateKeyForCall(input, arena, real_sched_10m);
+    const k_plain = try permissionStateKeyForCall(input, arena, plain_run);
+
+    try std.testing.expect(!session_permission_state.RuleKey.eql(k_atk_stream, k_real_stream));
+    try std.testing.expect(!session_permission_state.RuleKey.eql(k_atk_sched, k_real_5m));
+    try std.testing.expect(!session_permission_state.RuleKey.eql(k_plain, k_real_stream));
+    try std.testing.expect(!session_permission_state.RuleKey.eql(k_plain, k_real_5m));
+    try std.testing.expect(!session_permission_state.RuleKey.eql(k_real_stream, k_real_5m));
+    try std.testing.expect(!session_permission_state.RuleKey.eql(k_real_5m, k_real_10m));
+
+    // R3.5: Old plain-run saved key ("foreground") still matches a plain shell run.
+    const legacy_plain_key = try session_permission_state.commandKeyV2(
+        arena,
+        "/bin/echo hi",
+        "/tmp/ws",
+        "foreground",
+        @tagName(builtin.target.os.tag),
+    );
+    try std.testing.expect(session_permission_state.RuleKey.eql(legacy_plain_key, k_plain));
+
+    // #95: Saved allow on the scheduled key + saved deny on the plain key MUST deny.
+    var s0: session_permission_state.State = .{};
+    defer s0.deinit(std.testing.allocator);
+    var r1 = try session_permission_state.apply(std.testing.allocator, s0, .{ .set = .{
+        .key = k_real_5m,
+        .display_identity = "monitor.scheduled 5m /bin/echo hi",
+        .decision = .allow,
+        .expected_generation = null,
+    } });
+    var s1 = r1.takeApplied().?;
+    defer s1.deinit(std.testing.allocator);
+    var r2 = try session_permission_state.apply(std.testing.allocator, s1, .{ .set = .{
+        .key = k_plain,
+        .display_identity = "shell.run /bin/echo hi",
+        .decision = .deny,
+        .expected_generation = null,
+    } });
+    var saved_state = r2.takeApplied().?;
+    defer saved_state.deinit(std.testing.allocator);
+    var input_with_state = input;
+    input_with_state.session_permission_state = &saved_state;
+    const outcome = try requestPermissionOutcome(input_with_state, arena, real_sched_5m, .ask, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, outcome.decision);
+}
+
+test "origin/main saved-session deny (plain command, foreground) survives session_codec round trip and denies plain run, stream monitor, and scheduled monitor" {
+    const session_codec = @import("../session/session_codec.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = tool_dispatch.Registry{ .tools = &.{ test_builtin_tools.shell, test_builtin_tools.monitor } };
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+
+    // Build the exact key origin/main wrote for both plain shell runs and monitor starts:
+    // commandKeyV2(plain_command, resolved_cwd, "foreground", target_os).
+    const cmd = "git push origin main";
+    const main_key = try session_permission_state.commandKeyV2(
+        arena,
+        cmd,
+        "/tmp/ws",
+        "foreground",
+        @tagName(builtin.target.os.tag),
+    );
+    var empty: session_permission_state.State = .{};
+    defer empty.deinit(std.testing.allocator);
+    var applied = try session_permission_state.apply(std.testing.allocator, empty, .{ .set = .{
+        .key = main_key,
+        .display_identity = "shell.run " ++ cmd,
+        .decision = .deny,
+        .expected_generation = null,
+    } });
+    var state_to_save = applied.takeApplied().?;
+    defer state_to_save.deinit(std.testing.allocator);
+
+    // Serialize and decode via session_codec, matching session save and resume.
+    const wire_bytes = try session_codec.encodePermissionState(std.testing.allocator, state_to_save);
+    defer std.testing.allocator.free(wire_bytes);
+    var resumed_state = try session_codec.decodePermissionState(std.testing.allocator, wire_bytes);
+    defer resumed_state.deinit(std.testing.allocator);
+
+    const input = Input{
+        .worker = &worker,
+        .workspace_root = "/tmp/ws",
+        .tool_registry = registry,
+        .permission_grants = &.{},
+        .permission_rules = .{},
+        .session_permission_state = &resumed_state,
+        .advertised_dynamic_tool_names = &.{},
+        .mcp_runtime = .{},
+    };
+
+    const plain_call: ToolCall = .{ .id = "p1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"" ++ cmd ++ "\"}" };
+    const stream_call: ToolCall = .{ .id = "m1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"command\":\"" ++ cmd ++ "\"}" };
+    const sched_call: ToolCall = .{ .id = "m2", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"command\":\"" ++ cmd ++ "\"}" };
+
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(input, arena, plain_call, .ask, &.{})).decision);
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(input, arena, stream_call, .ask, &.{})).decision);
+    try std.testing.expectEqual(ToolPermissionDecision.policy_denied, (try requestPermissionOutcome(input, arena, sched_call, .ask, &.{})).decision);
+}
+
+test "origin/main saved-session allow (plain command, foreground) approves plain run but must still ask for stream and scheduled monitors" {
+    const session_codec = @import("../session/session_codec.zig");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = tool_dispatch.Registry{ .tools = &.{ test_builtin_tools.shell, test_builtin_tools.monitor } };
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+
+    const cmd = "git push origin main";
+    const main_key = try session_permission_state.commandKeyV2(
+        arena,
+        cmd,
+        "/tmp/ws",
+        "foreground",
+        @tagName(builtin.target.os.tag),
+    );
+    var empty: session_permission_state.State = .{};
+    defer empty.deinit(std.testing.allocator);
+    var applied = try session_permission_state.apply(std.testing.allocator, empty, .{ .set = .{
+        .key = main_key,
+        .display_identity = "shell.run " ++ cmd,
+        .decision = .allow,
+        .expected_generation = null,
+    } });
+    var state_to_save = applied.takeApplied().?;
+    defer state_to_save.deinit(std.testing.allocator);
+
+    const wire_bytes = try session_codec.encodePermissionState(std.testing.allocator, state_to_save);
+    defer std.testing.allocator.free(wire_bytes);
+    var resumed_state = try session_codec.decodePermissionState(std.testing.allocator, wire_bytes);
+    defer resumed_state.deinit(std.testing.allocator);
+
+    const input = Input{
+        .worker = &worker,
+        .workspace_root = "/tmp/ws",
+        .tool_registry = registry,
+        .permission_grants = &.{},
+        .permission_rules = .{},
+        .session_permission_state = &resumed_state,
+        .advertised_dynamic_tool_names = &.{},
+        .mcp_runtime = .{},
+    };
+
+    const plain_call: ToolCall = .{ .id = "p1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"" ++ cmd ++ "\"}" };
+    const stream_call: ToolCall = .{ .id = "m1", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"command\":\"" ++ cmd ++ "\"}" };
+    const sched_call: ToolCall = .{ .id = "m2", .name = "monitor", .arguments_json = "{\"action\":\"start\",\"every\":\"5m\",\"command\":\"" ++ cmd ++ "\"}" };
+
+    try std.testing.expectEqual(ToolPermissionDecision.once, (try requestPermissionOutcome(input, arena, plain_call, .ask, &.{})).decision);
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, (try requestPermissionOutcome(input, arena, stream_call, .ask, &.{})).decision);
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, (try requestPermissionOutcome(input, arena, sched_call, .ask, &.{})).decision);
 }

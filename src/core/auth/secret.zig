@@ -1,10 +1,13 @@
 const std = @import("std");
 
 /// Overwrite an owned secret before returning its allocation to the allocator.
+/// It is released with `rawFree`, not `free`: in safe builds `free` first
+/// overwrites the bytes with `undefined`, which would hide the zeroing from
+/// the allocator, and so from a test that checks it.
 pub noinline fn zeroAndFree(alloc: std.mem.Allocator, value: []u8) void {
     if (value.len == 0) return;
     std.crypto.secureZero(u8, @volatileCast(value));
-    alloc.free(value);
+    alloc.rawFree(value, .of(u8), @returnAddress());
 }
 
 /// `Allocator.print` for text that holds a secret, such as a bearer header.

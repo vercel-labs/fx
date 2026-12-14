@@ -23,6 +23,7 @@ import {
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
+import { withoutCallDetails } from "./ask-tool-calls";
 
 const TIMEOUT = 120_000;
 
@@ -146,7 +147,7 @@ async function runTtyPromptPermissionsCase(
     if (outputMode === "json") {
       const json = JSON.parse(stdout) as FxJson;
       expect(json.exit_code).toBe(0);
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({
           name: "shell",
           status: decision === "approve" ? "success" : "error",
@@ -251,7 +252,7 @@ describe("generic permission typed errors", () => {
           timeoutMs: TIMEOUT,
         });
         const json = parseFxJson(result);
-        expect(json.tool_calls).toContainEqual({
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({
           name: "shell",
           status: "error",
           action: "run",
@@ -320,7 +321,7 @@ describe("generic permission typed errors", () => {
         });
         const json = parseFxJson(result);
         expect(result.stderr).toBe('Running touch "./denied-marker.txt"\n');
-        expect(json.tool_calls).toContainEqual({
+        expect(withoutCallDetails(json.tool_calls)).toContainEqual({
           name: "shell",
           status: "error",
           action: "run",
@@ -474,7 +475,8 @@ describe("generic permission typed errors", () => {
 
           expect(result.timedOut).toBe(false);
           expect(result.code).toBe(1);
-          expect(result.stderr).toContain("noninteractive_permission_prompt_unavailable");
+          expect(result.stderr).toContain("fx ask: this action needs your approval, and fx ask can't ask you\n");
+          expect(result.stderr).not.toContain("reason=");
           expect(result.stderr).not.toContain("Approve? [y/N]");
           if (testCase.mode === "json") {
             const json = JSON.parse(result.stdout) as FxJson & {
