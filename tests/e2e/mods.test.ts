@@ -784,6 +784,41 @@ describe("fx mod add on a live terminal", () => {
     }
   }, 60_000);
 
+  // A forged end marker in a paste's text closes the paste tracker while
+  // the paste's line goes on; the question reads that line to its end, so
+  // nothing of it reaches the shell (vercel-labs/fx/228).
+  test("a paste with a forged end marker and no newline while fx mod add fetches leaves nothing of its line for the shell", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const repo = makeRepo(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      const git = slowGit(f);
+      const dir = join(f.home, "live");
+      mkdirSync(dir, { recursive: true });
+      const left = 'old=$(stty -g); stty -icanon -echo min 0 time 5; left=$(dd bs=256 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n"); stty "$old"';
+      const script = `export PATH="$2:/usr/bin:/bin"; "$0" mod add "$1"; status=$?; ${left}; printf '\\n__LEFT_[%s]__ __STATUS_[%s]__\\n' "$left" "$status"`;
+      const session = await PtySession.launch({ bin: "/bin/sh", args: ["-c", script, FX_BIN, `file://${repo}`, git.bin], env: definedEnv(f.env), cwd: f.workspace, dir });
+      try {
+        expect(await waitForCondition(() => existsSync(git.started), 20_000)).toBe(true);
+        expect(session.output()).toContain("\x1b[?2004h");
+        // The paste's text holds a forged end marker and no newline.
+        session.write("\x1b[200~nope\x1b[201~");
+        writeFileSync(git.go, "");
+        expect(await waitForInstallQuestion(session)).toBe(true);
+        session.write("; echo PWNED\r\x1b[201~");
+        expect(await session.waitForOutput((output) => /__STATUS_\[\d+\]__/.test(output), 45_000)).toBe(true);
+        const output = session.output();
+        expect({ status: output.match(/__STATUS_\[(\d+)\]__/)?.[1], left: output.match(/__LEFT_\[([0-9a-f]*)\]__/)?.[1] }).toEqual({ status: "1", left: "" });
+        expect(output).not.toMatch(/^PWNED/m);
+        expect(isModLink(f, "glm")).toBe(false);
+        expect(session.stderr()).toContain("counts as no. Press Enter to go on.");
+      } finally {
+        await session.dispose();
+      }
+    } finally {
+      f.close();
+    }
+  }, 60_000);
+
   // A command that ends before it asks reads none of the input that waited:
   // a paste that started before it keeps its start marker for the shell,
   // which then takes it as a paste, as before (vercel-labs/fx/214).

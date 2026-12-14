@@ -208,8 +208,11 @@ pub const OneShot = struct {
     from_paste: bool = false,
     /// Whether a paste that input started has not ended yet.
     open_paste: bool = false,
-    /// Whether a drop read part of a line with no markers whose rest no read
-    /// took yet; `settle` reads it to its end.
+    /// Whether a drop read part of a line whose rest no read took yet,
+    /// outside an open paste, wherever its bytes came from: a forged end
+    /// marker can close the tracker while the paste's line goes on
+    /// (vercel-labs/fx/228). The question's read and `settle` read it to
+    /// its end.
     line_open: bool = false,
     /// The terminal the prompt reads, for `settle`.
     fd: std.posix.fd_t = std.posix.STDIN_FILENO,
@@ -259,8 +262,8 @@ pub const OneShot = struct {
     /// paste they opened, or a typed line they read part of (`settle`).
     pub fn noteRead(self: *OneShot, bytes: []const u8) void {
         for (bytes) |byte| switch (self.marks.feed(byte)) {
-            .marker, .pasted => {},
-            .typed => self.line_open = byte != '\n' and byte != '\r',
+            .marker => {},
+            .pasted, .typed => self.line_open = byte != '\n' and byte != '\r',
         };
     }
 
@@ -274,7 +277,7 @@ pub const OneShot = struct {
         self.open_paste = self.marks.inside;
         self.tainted = self.from_paste or drop.text_bytes > 0;
         self.open_line = drop.ends_open_line;
-        self.line_open = drop.ends_open_line and !self.from_paste;
+        self.line_open = drop.ends_open_line and !self.open_paste;
     }
 
     fn turnPasteModeOn(self: *OneShot) void {
@@ -289,8 +292,9 @@ pub const OneShot = struct {
     /// as no, or null.
     pub fn notice(self: *const OneShot) ?[]const u8 {
         if (!self.tainted) return null;
-        if (self.from_paste) return tainted_notice;
-        return if (self.open_line) one_shot_open_line_notice else one_shot_tainted_notice;
+        // A line the input left open is read to its end first.
+        if (self.line_open) return one_shot_open_line_notice;
+        return if (self.from_paste) tainted_notice else one_shot_tainted_notice;
     }
 
     /// Whether the person typed one of `yes_words`, any case, as the whole
@@ -550,6 +554,16 @@ test "in a command's paste mode, a paste still open at the question counts as no
     try std.testing.expectEqualStrings(tainted_notice, question.notice().?);
 }
 
+test "in a command's paste mode, a paste closed by a forged end marker with its line still open counts as no, and its line is read to its end (vercel-labs/fx/228)" {
+    var question: OneShot = .{ .span = true };
+    _ = question.marks.feedAll("\x1b[200~nope\x1b[201~");
+    question.takeDrop(.{ .text_bytes = 4, .tainted = true, .ends_open_line = true });
+    try std.testing.expect(question.tainted);
+    try std.testing.expect(!question.open_paste);
+    try std.testing.expect(question.line_open);
+    try std.testing.expectEqualStrings(one_shot_open_line_notice, question.notice().?);
+}
+
 test "in a command's paste mode, a whole paste before the question counts as no with nothing left to read" {
     var question: OneShot = .{ .span = true };
     _ = question.marks.feedAll("\x1b[200~y\n\x1b[201~");
@@ -604,6 +618,12 @@ test "bytes another reader in the span took count for its end: a paste start ope
     span.noteRead("\x1b[200~echo A\n");
     try std.testing.expect(span.marks.inside);
     try std.testing.expect(!span.line_open);
+    // A forged end marker closes the tracker; the line it left open is
+    // still open (vercel-labs/fx/228).
+    var forged: OneShot = .{ .span = true };
+    forged.noteRead("\x1b[200~nope\x1b[201~");
+    try std.testing.expect(!forged.marks.inside);
+    try std.testing.expect(forged.line_open);
     span.noteRead("echo PWNED\n\x1b[201~");
     try std.testing.expect(!span.marks.inside);
     span.noteRead("ab");
