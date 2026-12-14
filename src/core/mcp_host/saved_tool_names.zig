@@ -30,16 +30,17 @@ const StoredFile = struct {
     names: []const []const u8,
 };
 
-/// The key of the server that `launch` starts in `start_dir`: its launch
-/// config, as `share_key` hashes it, and for a server that runs a process the
-/// folder it runs in, since a local server's tools can depend on it.
-pub fn keyOf(launch: share_key.Key, start_dir: ?[]const u8) Key {
+/// The key of the server that `launch` starts, listing its tools for `scope`:
+/// its launch config, as `share_key` hashes it, and what its tools can depend
+/// on beyond it: the folder a server that runs a process runs in, or the
+/// workspace whose own login an HTTP server uses. Null is none.
+pub fn keyOf(launch: share_key.Key, scope: ?[]const u8) Key {
     var hasher = Sha256.init(.{});
     hasher.update("fx mcp tool names\x00");
     hasher.update(&launch);
-    if (start_dir) |dir| {
+    if (scope) |text| {
         hasher.update(&.{1});
-        hasher.update(dir);
+        hasher.update(text);
     } else hasher.update(&.{0});
     return std.fmt.bytesToHex(hasher.finalResult(), .lower);
 }
@@ -93,6 +94,16 @@ pub fn decode(alloc: Allocator, bytes: []const u8) (Allocator.Error || ReadError
         copied += 1;
     }
     return out;
+}
+
+/// Removes the names kept in the absolute folder `dir` for `key`, if any.
+pub fn remove(dir: []const u8, key: Key) !void {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try filePath(&buf, dir, key);
+    std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => return err,
+    };
 }
 
 pub fn freeNames(alloc: Allocator, names: []const []u8) void {
@@ -201,6 +212,10 @@ test "written names are private and read back, and a file others can read is ref
     defer freeNames(alloc, names);
     try testing.expectEqual(@as(usize, 2), names.len);
     try testing.expectEqualStrings("search", names[1]);
+    try remove(dir, key);
+    try testing.expect((try read(alloc, dir, key)) == null);
+    try remove(dir, key);
+    try write(alloc, dir, key, &.{ "echo", "search" });
 
     const io = io_mod.getIo();
     var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;

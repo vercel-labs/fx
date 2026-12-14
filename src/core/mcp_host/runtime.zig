@@ -1743,6 +1743,17 @@ pub const Runtime = struct {
         return names != null;
     }
 
+    /// Removes the names fx kept of server `i`'s tools, and writes them again with the next list it accepts.
+    fn forgetToolNames(r: *Runtime, i: usize) void {
+        r.flags[i].names_kept = null;
+        if (comptime host_target.is_wasm) return;
+        const dir = r.options.tool_names_dir orelse return;
+        const key = r.resolved.servers[i].list_key orelse return;
+        saved_tool_names.remove(dir, key) catch |err| {
+            debug_trace.logf("mcp", "MCP saved tool names not removed server={s} err={s}", .{ r.resolved.servers[i].name, @errorName(err) });
+        };
+    }
+
     /// Writes the names of the tools of `list` that the host's reading keeps, as `copyTools` lists them.
     fn writeToolNames(r: *Runtime, dir: []const u8, key: saved_tool_names.Key, list: *const mcp.tools.List) !void {
         var scratch: std.heap.ArenaAllocator = .init(r.gpa);
@@ -2015,6 +2026,9 @@ pub const Runtime = struct {
                 const i = r.engineServer(name) orelse return r.finish(req, .{ .failed = error.UnknownServer });
                 const s = r.resolved.servers[i];
                 if (s.transport != .http) return r.finish(req, .{ .failed = error.NotHttp });
+                // The names its tools had for this login go with it, so the next login, maybe of another account,
+                // shows none of them before its own list comes.
+                r.forgetToolNames(i);
                 // The saved login is the one every other fx uses, and another fx
                 // may have saved it after this one took its own: it's revoked
                 // too, or it would stay valid at the server
@@ -6789,6 +6803,25 @@ test "held servers say why, and unknown names and stdio logins are refused" {
     try testing.expectError(error.Held, r.call(a, "off", "echo", null, null, null));
     try testing.expectError(error.NotHttp, r.login("fake", false, null));
     try testing.expectError(error.UnknownServer, r.logout("nope", .hold, null));
+}
+
+test "a sign-out removes the tool names fx kept for the server, so the next login shows none of them" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const dir = try std.Io.Dir.path.join(testing.allocator, &.{ f.home, "mcp-tools" });
+    defer testing.allocator.free(dir);
+    var options = f.options();
+    options.tool_names_dir = dir;
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "web", .transport = .http, .url = "http://127.0.0.1:1/mcp" }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, options);
+    defer r.deinit();
+    const key = r.servers()[0].list_key.?;
+    try saved_tool_names.write(testing.allocator, dir, key, &.{"search"});
+
+    _ = try r.logout("web", .hold, null);
+    try testing.expect((try saved_tool_names.read(testing.allocator, dir, key)) == null);
 }
 
 /// The record of the sign-outs kept under `home` by a file store, or null

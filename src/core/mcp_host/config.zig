@@ -227,12 +227,14 @@ pub fn resolve(
         timeouts.idle_ms = c.operation_timeout_ms;
         timeouts.hard_ms = @max(timeouts.hard_ms, c.operation_timeout_ms);
         const engine_config: mcp.engine.Config = .{ .name = s.name, .transport = transport, .auth = auth, .timeouts = timeouts };
-        // A process runs where its config says, else in fx's own folder, which is the workspace's.
-        const runs_in: ?[]const u8 = switch (transport) {
+        // A process lists tools for the folder it runs in: where its config says, else fx's own, the
+        // workspace's. An HTTP server lists them for the login it has, which a project server keeps for its
+        // workspace alone (`credentialKey`).
+        const scope: ?[]const u8 = switch (transport) {
             .stdio => |p| p.cwd orelse workspace_root,
-            .http => null,
+            .http => s.workspace,
         };
-        s.list_key = saved_tool_names.keyOf(share_key.ofMod(engine_config, s.mod_name), runs_in);
+        s.list_key = saved_tool_names.keyOf(share_key.ofMod(engine_config, s.mod_name), scope);
         try engine.append(arena, engine_config);
         try engine_server.append(arena, i);
     }
@@ -445,7 +447,7 @@ test "stdio and HTTP servers become engine configs; the rest are held back with 
     try testing.expectEqualStrings("NOT_SET", r.servers[7].missing.?);
 }
 
-test "a server's saved tool names are keyed by its launch config and the folder it runs in, and a held server has none" {
+test "a server's saved tool names are keyed by its launch config and the folder or login it lists them for, and a held server has none" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -458,6 +460,7 @@ test "a server's saved tool names are keyed by its launch config and the folder 
         .{ .name = "docs", .transport = .http, .url = "https://docs.example/mcp" },
         .{ .name = "kit", .command = "kit" },
         .{ .name = "off", .command = "x", .enabled = false },
+        .{ .name = "team", .transport = .http, .url = "https://docs.example/mcp", .source = .workspace, .scope = .workspace, .workspace_admission = .approved },
     };
     const here = try resolve(arena, &configs, &inherited, "/Users/example/repo", "/Users/example");
     const there = try resolve(arena, &configs, &inherited, "/Users/example/other", "/Users/example");
@@ -472,6 +475,10 @@ test "a server's saved tool names are keyed by its launch config and the folder 
     // user's home, are the same in every workspace.
     try testing.expect(here.shared[4]);
     for ([_]usize{ 2, 3, 4 }) |k| try testing.expectEqualStrings(&here.servers[k].list_key.?, &there.servers[k].list_key.?);
+    // A project HTTP server signs in for its workspace alone, so each workspace has its own names, and none are the
+    // profile server's at the same address.
+    try testing.expect(!std.mem.eql(u8, &here.servers[6].list_key.?, &there.servers[6].list_key.?));
+    try testing.expect(!std.mem.eql(u8, &here.servers[6].list_key.?, &here.servers[3].list_key.?));
 }
 
 test "Slack signs in as fx's Slack app on port 3118 with the app's scopes, unless the config names its own app or port; no other server does" {
