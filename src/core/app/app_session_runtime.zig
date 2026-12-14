@@ -1737,6 +1737,8 @@ pub fn Runtime(comptime App: type) type {
         /// they typed, saved session or not.
         fn closeSessionForSwitch(app: *App, agent: *AppAgent) void {
             agent.session_persistence.switch_left_session = true;
+            // Every app's `Persistence` has a writable session; only a test app's notice state has none to close.
+            if (comptime !@hasField(@TypeOf(agent.session_persistence), "v2")) return;
             closeWritableSession(app, agent);
         }
 
@@ -1771,6 +1773,15 @@ pub fn Runtime(comptime App: type) type {
                 !@hasField(@TypeOf(agent.session_persistence), "switch_recorded_input_ids") or
                 !@hasField(@TypeOf(agent.session_persistence), "v2"))
             {
+                // A host that keeps no session log, such as fx-term.wasm, withdraws nothing, but a switch there
+                // that failed after it cleared the conversation has still left it.
+                if (comptime agents.hasAgentField(App, "session_persistence") and
+                    @hasField(@TypeOf(agent.session_persistence), "switch_left_session"))
+                {
+                    const left = agent.session_persistence.switch_left_session;
+                    agent.session_persistence.switch_left_session = false;
+                    return .{ .stayed = !left };
+                }
                 return .{ .stayed = true };
             }
             const persistence = &agent.session_persistence;
@@ -19796,6 +19807,7 @@ fn QueuedNoticeApp(comptime profile: runtime_profile.Profile) type {
                 switch_dropped_unstarted_prompts: usize = 0,
                 switch_dropped_queued_prompts: usize = 0,
                 switch_stranded_steering: worker_runtime.StrandedSteering = .{},
+                switch_left_session: bool = false,
             } = .{},
         } = .{},
         pacer: @import("../../ui/assistant/pacer.zig").AssistantPacer = .{},
@@ -19893,15 +19905,15 @@ fn strandedSteerPrompt(alloc: Allocator, input_id: ?u64) !worker_runtime.QueuedP
 /// Leaves in the worker what a cancelled turn strands: a steer whose request left with no response byte, and one no
 /// request carried, then runs the switch: its cancellation, its take once the worker is idle, and its notice.
 fn expectSwitchStrandedSteeringNotice(input_id: ?u64, expected: ?[]const u8) !void {
-    return expectStrandedSteeringSwitchEnd(input_id, .opened, expected);
+    return expectStrandedSteeringSwitchEnd(runtime_profile.native, input_id, .opened, expected);
 }
 
-const StrandedSwitchEnd = enum { opened, failed_in_place };
+const StrandedSwitchEnd = enum { opened, failed_in_place, failed_after_wipe };
 
 /// As `expectSwitchStrandedSteeringNotice`, ending the switch as it opened a session or as it failed while the
 /// person stayed in the session that owes the steering.
-fn expectStrandedSteeringSwitchEnd(input_id: ?u64, end: StrandedSwitchEnd, expected: ?[]const u8) !void {
-    const App = QueuedNoticeApp(runtime_profile.native);
+fn expectStrandedSteeringSwitchEnd(comptime profile: runtime_profile.Profile, input_id: ?u64, end: StrandedSwitchEnd, expected: ?[]const u8) !void {
+    const App = QueuedNoticeApp(profile);
     const alloc = std.heap.c_allocator;
     var app: App = .{};
     defer app.pacer.deinit(app.alloc);
@@ -19927,6 +19939,10 @@ fn expectStrandedSteeringSwitchEnd(input_id: ?u64, end: StrandedSwitchEnd, expec
     switch (end) {
         .opened => Runtime(App).noteSwitchDroppedPrompts(&app, app.agent()),
         .failed_in_place => Runtime(App).noteSwitchLosses(&app, app.agent()),
+        .failed_after_wipe => {
+            Runtime(App).closeSessionForSwitch(&app, app.agent());
+            Runtime(App).noteSwitchLosses(&app, app.agent());
+        },
     }
 
     if (expected) |text| {
@@ -19935,11 +19951,13 @@ fn expectStrandedSteeringSwitchEnd(input_id: ?u64, end: StrandedSwitchEnd, expec
     } else {
         try std.testing.expectEqual(@as(usize, 0), app.notices.items.len);
     }
+    // No switch keeps a note that it left for the next one to read.
+    try std.testing.expect(!app.agent().session_persistence.switch_left_session);
     const left = worker.closeQueueForExit();
     switch (end) {
         // Nothing of the left session's steering stays for the next session's requests to drop, or its exit to
         // name.
-        .opened => {
+        .opened, .failed_after_wipe => {
             try std.testing.expectEqual(@as(usize, 0), left.total());
             try std.testing.expectEqual(@as(usize, 0), left.unconfirmed.total());
         },
@@ -19952,7 +19970,16 @@ fn expectStrandedSteeringSwitchEnd(input_id: ?u64, end: StrandedSwitchEnd, expec
 }
 
 test "a switch that fails while the person stays gives the steering back, unnamed, for that session's exit" {
-    try expectStrandedSteeringSwitchEnd(null, .failed_in_place, null);
+    try expectStrandedSteeringSwitchEnd(runtime_profile.native, null, .failed_in_place, null);
+}
+
+test "on a host with no saved sessions, a switch that fails after it cleared the conversation names the steering it stranded" {
+    // As fx-term.wasm, where a fresh session's start can fail after the clear (`beginFreshJsHostSession`).
+    try expectStrandedSteeringSwitchEnd(runtime_profile.wasm, null, .failed_after_wipe, "1 queued prompt was not sent. It was not saved, so it cannot come back. 1 prompt may not have reached the model. It was not saved, so it cannot come back.");
+}
+
+test "on a host with no saved sessions, a switch that fails before it cleared the conversation gives the steering back" {
+    try expectStrandedSteeringSwitchEnd(runtime_profile.wasm, null, .failed_in_place, null);
 }
 
 test "a switch names the steering an unsaved session's cancelled turn left, and leaves none for the next session" {
