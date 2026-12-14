@@ -21147,6 +21147,117 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "a deleted outside rule file that a read rule denies by name gets no note",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-denied-rule-delete-");
+      const outsideRules = join(root.external, "AGENTS.md");
+      const marker = "ACP_DENIED_OUTSIDE_RULE_SENTINEL";
+      mkdirSync(join(root.external, ".git"), { recursive: true });
+      writeFileSync(join(root.external, ".git", "HEAD"), "ref: refs/heads/main\n");
+      writeFileSync(outsideRules, `${marker}\n`);
+      writeFileSync(join(root.external, "app.ts"), "export const app = 1;\n");
+      // The rule names the file alone, so its folder stays readable. Full
+      // access reads past it on the first turn; ask mode applies it after.
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({ permission: { read: { [outsideRules]: "deny" } } }),
+      );
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("denied_rule_read", "read_file", { path: join(root.external, "app.ts") }),
+        finalText("first turn complete"),
+        finalText("second turn complete"),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        await client.request("session/new", { mcpServers: [] }, 2);
+        await client.readLine(); // consume session/update notification
+        await client.request("session/set_mode", { modeId: "full-access" }, 3);
+        const first = await runPrompt(client, "Read the app file in the other checkout.", TIMEOUT);
+        expect(first.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests[1]!.body).toContain(marker);
+
+        rmSync(outsideRules);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        const second = await runPrompt(client, "Run the second probe.", TIMEOUT);
+        expect(second.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(3);
+        expect(gateway.requests[2]!.body).not.toContain("deleted or emptied");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a rule file the total limit left out is never sent as a diff later",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-dropped-rule-diff-");
+      const body = (name: string) =>
+        `${name}_RULE_SENTINEL\nline two\n` + "padding line for the rule file\n".repeat(46);
+      for (const name of ["sub", "two"]) {
+        mkdirSync(join(root.workspace, name), { recursive: true });
+        writeFileSync(join(root.workspace, name, "AGENTS.md"), body(name.toUpperCase()));
+        writeFileSync(join(root.workspace, name, "file.txt"), `${name} file\n`);
+      }
+      const gateway = startFakeGateway([
+        finalText("first turn complete"),
+        finalText("second turn complete"),
+        finalText("third turn complete"),
+      ]);
+      const attach = (name: string) => ({
+        type: "resource",
+        resource: {
+          uri: pathToFileURL(join(root.workspace, name, "file.txt")).href,
+          mimeType: "text/plain",
+          text: `${name} file`,
+        },
+      });
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+          args: ["--context-limit", "project_instructions_total_bytes=2000", "acp"],
+        });
+        await startAutoSession(client);
+        const first = await runPromptBlocks(client, [
+          { type: "text", text: "Inspect both attached files." },
+          attach("sub"),
+          attach("two"),
+        ], TIMEOUT);
+        expect(first.promptResult.result.stopReason).toBe("end_turn");
+        // The limit keeps one folder file and leaves the other out.
+        const firstBody = gateway.requests[0]!.body;
+        const sent = ["SUB", "TWO"].filter((name) => firstBody.includes(`${name}_RULE_SENTINEL`));
+        expect(sent).toHaveLength(1);
+        const dropped = sent[0] === "SUB" ? "two" : "sub";
+
+        await runPrompt(client, "Run the second probe.", TIMEOUT);
+        writeFileSync(
+          join(root.workspace, dropped, "AGENTS.md"),
+          body(dropped.toUpperCase()).replace("line two", "line TWO EDITED"),
+        );
+        const third = await runPrompt(client, "Run the third probe.", TIMEOUT);
+        expect(third.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(3);
+        const thirdBody = gateway.requests[2]!.body;
+        expect(thirdBody).not.toContain("+line TWO EDITED");
+        expect(thirdBody).not.toContain(`project-rules-update from=\\"${dropped}/AGENTS.md\\"`);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "session/prompt applies scoped instructions from a local resource target",
     async () => {
       const root = createIsolatedRoot("fx-acp-resource-context-");
