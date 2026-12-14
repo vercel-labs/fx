@@ -4047,6 +4047,77 @@ test "missing command artifact uses the retained tool result sidecar" {
     try std.testing.expect(std.mem.find(u8, source, "Full saved result unavailable.") == null);
 }
 
+/// A command result's reader over a copy of `content`, read from memory. The
+/// reader owns the copy.
+fn testCommandResultReader(alloc: Allocator, content: []const u8) !StoredResultReader {
+    return .{ .command_result = .{
+        .size = content.len,
+        .source = .{ .bytes = .{ .alloc = alloc, .data = try alloc.dupe(u8, content) } },
+    } };
+}
+
+// From #6100's review (FXC-4361): the scan of a command result's envelope
+// read it one byte at a time. It reads a window at a time now, so a tag can
+// start in one window, or page, and end in the next.
+test "a Ctrl+O cursor finds a tag that crosses a window's or a page's end, as a search of the whole text does" {
+    const alloc = std.testing.allocator;
+    const tag = "\n</stdout>\n";
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(alloc);
+    // Starts around the first window's end, the first page's end, and the
+    // second page's end, which a step that crosses the first one moves back
+    // by the tag's length, less one.
+    const work = build_checkpoint.work_quota;
+    const page = result_store.full_read_chunk_bytes;
+    const second_page_end = 2 * page - (tag.len - 1);
+    for ([_]usize{ work, page, second_page_end }) |edge| for (edge - tag.len - 2..edge + 3) |start| {
+        errdefer std.debug.print("tag at {d}\n", .{start});
+        content.clearRetainingCapacity();
+        try content.appendNTimes(alloc, 'a', start);
+        // A start of the tag that does not finish it, just before the edge.
+        content.items[start - 4] = '\n';
+        content.items[start - 3] = '<';
+        try content.appendSlice(alloc, tag);
+        try content.appendNTimes(alloc, 'b', 100);
+        var reader = try testCommandResultReader(alloc, content.items);
+        defer reader.deinit();
+        var cursor = PagedReaderCursor{ .reader = &reader, .checkpoint = null };
+        defer cursor.deinit(alloc);
+        const expected = std.mem.find(u8, content.items, tag);
+        try std.testing.expectEqual(expected, try cursor.findFrom(alloc, 0, tag));
+        try std.testing.expectEqual(@as(?usize, null), try cursor.findFrom(alloc, start + 1, tag));
+    };
+}
+
+// FXC-4361: a byte at a time, the scan of a command result took a step and
+// a page check for each byte of its bodies.
+test "a Ctrl+O scan of a command result's envelope steps over it a window at a time" {
+    const alloc = std.testing.allocator;
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(alloc);
+    try content.appendSlice(alloc, "exit_code=0\n<stdout>\n");
+    try content.appendNTimes(alloc, 'o', 512 * 1024);
+    try content.appendSlice(alloc, "\n</stdout>\n<stderr>\n");
+    try content.appendNTimes(alloc, 'e', 512 * 1024);
+    try content.appendSlice(alloc, "\n</stderr>\n");
+    var reader = try testCommandResultReader(alloc, content.items);
+    defer reader.deinit();
+
+    const before = test_cursor_find_steps;
+    const ranges = try commandResultBodyRanges(alloc, &reader, null);
+    const steps = test_cursor_find_steps - before;
+    errdefer std.debug.print("{d} steps for {d} bytes\n", .{ steps, content.items.len });
+    try std.testing.expectEqual(@as(usize, 2), ranges.len);
+    const stdout_start = "exit_code=0\n<stdout>\n".len;
+    const stdout_end = stdout_start + 512 * 1024;
+    const stderr_start = stdout_end + "\n</stdout>\n<stderr>\n".len;
+    try std.testing.expectEqual(CommandBodyRange{ .stream = .stdout, .start = stdout_start, .end = stdout_end }, ranges.items[0]);
+    try std.testing.expectEqual(CommandBodyRange{ .stream = .stderr, .start = stderr_start, .end = stderr_start + 512 * 1024 }, ranges.items[1]);
+    // A step reads a window of `build_checkpoint.work_quota` bytes, less a
+    // tag's length where it moves on.
+    try std.testing.expect(steps <= content.items.len / (build_checkpoint.work_quota / 2) + 8);
+}
+
 test "paged command result removes an envelope split across source pages" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -5117,6 +5188,11 @@ const CommandBodyRange = struct {
     end: usize,
 };
 
+/// How many steps `PagedReaderCursor.findFrom` took in tests, so a test can
+/// pin that it reads a window at a time, not a byte, without reading a clock
+/// (`RULES.md` R7.3).
+threadlocal var test_cursor_find_steps: usize = 0;
+
 const PagedReaderCursor = struct {
     reader: *StoredResultReader,
     checkpoint: ?*BuildCheckpoint,
@@ -5148,6 +5224,12 @@ const PagedReaderCursor = struct {
         return true;
     }
 
+    /// The offset of the first `needle` at or after `start`, or null. Each
+    /// step looks through a window of at most `build_checkpoint.work_quota`
+    /// bytes of the page, and the bytes it steps over count as work, so a
+    /// pending key stops it (R2.1). A needle can start in a window's last
+    /// bytes and end past it, so the next step starts there, in a page that
+    /// holds the whole needle.
     fn findFrom(
         self: *PagedReaderCursor,
         alloc: Allocator,
@@ -5155,10 +5237,30 @@ const PagedReaderCursor = struct {
         needle: []const u8,
     ) !?usize {
         if (needle.len == 0) return start;
+        const size = self.reader.size();
+        const window_bytes = @max(build_checkpoint.work_quota, needle.len);
         var offset = start;
-        while (offset < self.reader.size()) : (offset += 1) {
-            try build_checkpoint.tick(self.checkpoint);
-            if (try self.startsWithAt(alloc, offset, needle)) return offset;
+        while (offset < size) {
+            if (builtin.is_test) test_cursor_find_steps += 1;
+            try self.ensurePage(alloc, offset);
+            const page_end = self.page_start + self.page.?.len;
+            if (page_end - offset < needle.len and page_end < size) try self.loadPage(alloc, offset);
+            const page = self.page.?;
+            const local = offset - self.page_start;
+            const window = page[local..@min(page.len, local + window_bytes)];
+            if (std.mem.find(u8, window, needle)) |found| {
+                try build_checkpoint.consume(self.checkpoint, found + 1);
+                return offset + found;
+            }
+            if (offset + window.len == size) {
+                try build_checkpoint.consume(self.checkpoint, window.len);
+                return null;
+            }
+            // Only a page cut short by the reader ends before the needle fits.
+            if (window.len < needle.len) return error.UnexpectedEndOfResult;
+            const next = offset + window.len - (needle.len - 1);
+            try build_checkpoint.consume(self.checkpoint, next - offset);
+            offset = next;
         }
         return null;
     }
@@ -5166,6 +5268,13 @@ const PagedReaderCursor = struct {
     fn ensurePage(self: *PagedReaderCursor, alloc: Allocator, offset: usize) !void {
         if (self.page) |page| {
             if (offset >= self.page_start and offset < self.page_start + page.len) return;
+        }
+        try self.loadPage(alloc, offset);
+    }
+
+    /// Reads the page that starts at `offset`, in place of the one it holds.
+    fn loadPage(self: *PagedReaderCursor, alloc: Allocator, offset: usize) !void {
+        if (self.page) |page| {
             alloc.free(page);
             self.page = null;
         }
@@ -7105,7 +7214,7 @@ const TaggedCommandRun = struct {
 
 /// The most bytes a reader decodes between two takes, so the bytes it takes
 /// count as work at least once for each checkpoint quota (R2.1).
-const command_record_piece_bytes: usize = 4096;
+const command_record_piece_bytes: usize = build_checkpoint.work_quota;
 
 /// The first bytes of `run` that one decode takes: through its first line
 /// end, since a record ends only there, and at most
@@ -7765,6 +7874,44 @@ test "the Ctrl+O command readers draw a cut escape at a record's end" {
 // FXC-4309: the readers take runs now, and a record still ends where it ended
 // when they took one byte at a time: at a line end, in the stream it is in,
 // whether a replay page, a stored result's page, or a frame cuts it.
+// From #6100's review (FXC-4361): a piece of control bytes decodes to text
+// four to eight times its size, more than the projection sink holds, which it
+// hands on in parts. Nothing tested that it loses none of it.
+test "a Ctrl+O command reader hands on all of a piece that decodes to more text than its sink holds" {
+    const alloc = std.testing.allocator;
+    // A NUL draws as `\x00`, a C1 control as `\u{0085}`, and a byte that is
+    // no UTF-8 as `\xff`: 2,000 bytes in one piece draw about 8,000.
+    var line: std.ArrayList(u8) = .empty;
+    defer line.deinit(alloc);
+    for (0..1500) |index| try line.appendSlice(alloc, switch (index % 3) {
+        0 => "\x00",
+        1 => "\xc2\x85",
+        else => "\xff",
+    });
+    try line.appendSlice(alloc, "\nnext line\n");
+    try std.testing.expect(line.items.len <= command_record_piece_bytes);
+    const chunks = [_]CommandReaderFixture.Chunk{.{ .stream = .stdout, .bytes = line.items }};
+    const fixture = try CommandReaderFixture.init(alloc, &chunks);
+    defer fixture.deinit(alloc);
+    for (std.enums.values(CommandReaderFixture.Source)) |which| for ([_]u16{ 7, 80 }) |cols| {
+        errdefer std.debug.print("source {t}, {d} columns\n", .{ which, cols });
+        const capability, const stored = fixture.source(which);
+        var merged = ProjectionRowWalker.initWindow(alloc, cols, 0, std.math.maxInt(u16), null);
+        defer merged.deinit();
+        _ = try appendMergedCommandSource(alloc, &merged, capability, .{}, stored);
+        // The bounded source decodes the record whole, past any sink.
+        var bounded = ProjectionRowWalker.initWindow(alloc, cols, 0, std.math.maxInt(u16), null);
+        defer bounded.deinit();
+        try std.testing.expect((try appendBoundedCommandSource(alloc, &bounded, capability, .{}, stored)) != null);
+        const merged_rows = try merged.toOwnedSlice();
+        defer alloc.free(merged_rows);
+        const bounded_rows = try bounded.toOwnedSlice();
+        defer alloc.free(bounded_rows);
+        try std.testing.expect(bounded_rows.len > command_record_piece_bytes);
+        try std.testing.expectEqualStrings(bounded_rows, merged_rows);
+    };
+}
+
 test "the Ctrl+O command readers draw the same rows from runs as from one byte at a time" {
     const alloc = std.testing.allocator;
     defer test_command_reader_one_byte = false;
