@@ -1020,59 +1020,150 @@ fn emitTokens(
     link_id: *u32,
 ) !void {
     var depth = depth_start;
+    // A run with a base, the link style in a label or the heading color in a
+    // heading, draws its styles through `drawn`, so its escapes are the same
+    // in every theme and close in order (`block_render.zig` "a live switch
+    // retints a heading or a link drawn with inline styles as a render in
+    // the new theme draws it"). Other runs keep their own escapes.
+    const base = options.restore_after_close;
+    var drawn: DrawnStyles = .{};
     for (tokens) |token| switch (token) {
         .text => |slice| try out.appendSlice(alloc, slice),
         .entity => |entity| try out.appendSlice(alloc, entity.utf8[0..entity.len]),
         .code => |content| switch (options.nesting) {
-            .top => try emitCodeSpan(alloc, out, content, options, link_id),
+            .top => {
+                try emitCodeSpan(alloc, out, content, link_id);
+                try drawn.redrawBase(alloc, out, base);
+            },
             .link_label => {
                 try out.appendSlice(alloc, ansi.inline_code_open);
                 try out.appendSlice(alloc, content);
                 try out.appendSlice(alloc, ansi.inline_code_close);
-                try out.appendSlice(alloc, options.restore_after_close);
+                try drawn.redrawBase(alloc, out, base);
             },
             .image_description => try out.appendSlice(alloc, content),
         },
         .link => |item| switch (options.nesting) {
             .top => {
                 try emitInlineLink(alloc, out, item.link, options, item.visible_prefix, depth, link_id);
-                try out.appendSlice(alloc, options.restore_after_close);
+                try drawn.redrawBase(alloc, out, base);
             },
             .link_label, .image_description => try appendLinkText(alloc, out, item.link),
         },
         .footnote => |number| try writeFootnoteMarker(alloc, out, number),
-        .line_break => try emitLineBreak(alloc, out, depth, options),
+        .line_break => if (base.len == 0) {
+            try emitLineBreak(alloc, out, depth, options);
+        } else {
+            try drawn.lineBreak(alloc, out, base);
+        },
         .delimiter => |delimiter| {
             var close = delimiter.close_head;
-            var closed_any = false;
             while (close) |index| : (close = matched.matches[index].next_close) {
-                try emitStyle(alloc, out, matched.matches[index].style, false, &depth, options);
-                closed_any = true;
+                if (base.len == 0) {
+                    try emitStyle(alloc, out, matched.matches[index].style, false, &depth, options);
+                } else {
+                    depth[@backingInt(matched.matches[index].style)] -= 1;
+                }
             }
-            // A close also ends the bold, italic, or color of the link or
-            // heading the run sits in, so that style is drawn again once no
-            // inner span is open. It is a theme token, so a live theme switch
-            // rewrites it and closes it with its span (`block_render.zig`
-            // "a live switch retints a heading or a link drawn with inline styles as a render in the new theme draws it").
-            if (closed_any and std.mem.eql(usize, &depth, &depth_start)) {
-                try out.appendSlice(alloc, options.restore_after_close);
-            }
+            if (base.len != 0) try drawn.draw(alloc, out, wantedStyles(depth, depth_start, options), base);
             if (!hidesFinalRun(delimiter, matched.end, options.mode)) {
                 try out.appendSlice(alloc, text[delimiter.start .. delimiter.start + delimiter.remaining]);
             }
             var open = delimiter.open_head;
             while (open) |index| : (open = matched.matches[index].next_open) {
-                try emitStyle(alloc, out, matched.matches[index].style, true, &depth, options);
+                if (base.len == 0) {
+                    try emitStyle(alloc, out, matched.matches[index].style, true, &depth, options);
+                } else {
+                    depth[@backingInt(matched.matches[index].style)] += 1;
+                }
             }
+            if (base.len != 0) try drawn.draw(alloc, out, wantedStyles(depth, depth_start, options), base);
         },
     };
-    for (matched.end_closes) |index| {
-        try emitStyle(alloc, out, matched.matches[index].style, false, &depth, options);
+    if (base.len == 0) {
+        for (matched.end_closes) |index| {
+            try emitStyle(alloc, out, matched.matches[index].style, false, &depth, options);
+        }
+    } else {
+        try drawn.closeAll(alloc, out);
     }
 }
 
+const all_styles = [_]Style{ .bold, .italic, .strike };
+
+/// The inner styles a run with a base should show: those its own spans open
+/// and draw. A style the spans around the run opened is already on.
+fn wantedStyles(depth: [3]usize, depth_start: [3]usize, options: InlineOptions) [3]bool {
+    var wanted: [3]bool = @splat(false);
+    for (all_styles) |style| {
+        const slot = @backingInt(style);
+        wanted[slot] = styleVisible(style, options) and depth[slot] > 0 and depth_start[slot] == 0;
+    }
+    return wanted;
+}
+
+/// The inner styles a run has drawn on top of its base, in the order drawn,
+/// so they close in reverse order and a live theme switch closes each with
+/// its own span.
+const DrawnStyles = struct {
+    styles: [all_styles.len]Style = undefined,
+    len: usize = 0,
+
+    fn has(self: *const DrawnStyles, style: Style) bool {
+        return std.mem.findScalar(Style, self.styles[0..self.len], style) != null;
+    }
+
+    fn open(self: *DrawnStyles, alloc: Allocator, out: *std.ArrayList(u8), style: Style) !void {
+        try out.appendSlice(alloc, styleOpen(style));
+        self.styles[self.len] = style;
+        self.len += 1;
+    }
+
+    fn closeAll(self: *DrawnStyles, alloc: Allocator, out: *std.ArrayList(u8)) !void {
+        while (self.len > 0) {
+            self.len -= 1;
+            try out.appendSlice(alloc, styleClose(self.styles[self.len]));
+        }
+    }
+
+    /// Draws `wanted`. A style that turns off closes every drawn style,
+    /// since its close also ends the base's own bold or italic, then draws
+    /// the base again and opens the styles that stay.
+    fn draw(self: *DrawnStyles, alloc: Allocator, out: *std.ArrayList(u8), wanted: [3]bool, base: []const u8) !void {
+        for (self.styles[0..self.len]) |style| {
+            if (wanted[@backingInt(style)]) continue;
+            try self.closeAll(alloc, out);
+            try out.appendSlice(alloc, base);
+            break;
+        }
+        for (all_styles) |style| {
+            if (wanted[@backingInt(style)] and !self.has(style)) try self.open(alloc, out, style);
+        }
+    }
+
+    /// Draws the base again after a code span or link reset its color, with
+    /// the drawn styles closed before it and opened again after it, so the
+    /// base stays right under them.
+    fn redrawBase(self: *DrawnStyles, alloc: Allocator, out: *std.ArrayList(u8), base: []const u8) !void {
+        const kept = self.*;
+        try self.closeAll(alloc, out);
+        try out.appendSlice(alloc, base);
+        for (kept.styles[0..kept.len]) |style| try self.open(alloc, out, style);
+    }
+
+    /// A table cell's line break, with every style closed before it and the
+    /// base and styles drawn again after it, so each line stands on its own.
+    fn lineBreak(self: *DrawnStyles, alloc: Allocator, out: *std.ArrayList(u8), base: []const u8) !void {
+        const kept = self.*;
+        try self.closeAll(alloc, out);
+        try out.append(alloc, payload.table_cell_line_break);
+        try out.appendSlice(alloc, base);
+        for (kept.styles[0..kept.len]) |style| try self.open(alloc, out, style);
+    }
+};
+
 /// A code span at the top level, linked when it holds only a URL.
-fn emitCodeSpan(alloc: Allocator, out: *std.ArrayList(u8), content: []const u8, options: InlineOptions, link_id: *u32) !void {
+fn emitCodeSpan(alloc: Allocator, out: *std.ArrayList(u8), content: []const u8, link_id: *u32) !void {
     try out.appendSlice(alloc, ansi.inline_code_open);
     if (codeSpanUrlEnd(content)) |url_end| {
         const id = link_id.*;
@@ -1089,7 +1180,6 @@ fn emitCodeSpan(alloc: Allocator, out: *std.ArrayList(u8), content: []const u8, 
         try out.appendSlice(alloc, content);
     }
     try out.appendSlice(alloc, ansi.inline_code_close);
-    try out.appendSlice(alloc, options.restore_after_close);
 }
 
 /// A link inside a link label or an image description, as the text it shows.
@@ -1813,7 +1903,9 @@ test "closing a bold span inside a link label keeps the bold span around the lin
     const shown = try shownTextForTest(alloc, out);
     defer alloc.free(shown);
     try std.testing.expectEqualStrings("a b c", shown);
-    try std.testing.expect(std.mem.find(u8, out, "b" ++ ansi.bold_close ++ ansi.bold_open) != null);
+    // Bold ends only once, after " c": the label's own bold span changes nothing while the outer one is open.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, out, ansi.bold_close));
+    try std.testing.expect(std.mem.endsWith(u8, out, " c" ++ ansi.bold_close));
 }
 
 test "a URL inside a link label opens no second link" {
