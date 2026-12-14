@@ -2283,28 +2283,26 @@ fn taskMarkerWidth(restores: *MarkerRestores, start: usize) ?usize {
     // Recognize both builtin variants plus whatever the active theme set, so
     // completed markers keep measuring correctly under custom themes.
     const completed_opens = [_][]const u8{ shared_theme.fx_dark.task_completed_open, shared_theme.fx_light.task_completed_open, shared_theme.current().task_completed_open };
-    const completed_close = "\x1b[39m";
     const completed = "\xe2\x9c\x93";
 
     if (std.mem.startsWith(u8, text[start..], dim_open)) {
         return dimTaskMarkerWidth(restores, start + dim_open.len);
     }
 
-    var i = start;
-    const open_len = for (completed_opens) |open| {
-        if (std.mem.startsWith(u8, text[i..], open)) break open.len;
+    const open = for (completed_opens) |candidate| {
+        if (candidate.len != 0 and std.mem.startsWith(u8, text[start..], candidate)) break candidate;
     } else return null;
-    i += open_len;
+    // The writer closes the open with every SGR it needs, and puts the box's
+    // separator after that close (`block_render.zig` `writeTaskListMarker`).
+    // The pacer's restores can come after the open, inside the close, and
+    // before the separator, as in a list marker (FXC-4336).
+    var i = restores.skip(start + open.len);
     if (!std.mem.startsWith(u8, text[i..], completed)) return null;
-    i += completed.len;
-    if (!std.mem.startsWith(u8, text[i..], completed_close)) return null;
-    i += completed_close.len;
+    i = markerCloseEnd(restores, i + completed.len, shared_theme.closingFor(open)) orelse return null;
 
     var width: usize = 1;
-    if (i < text.len and text[i] == ' ') {
-        i += 1;
-        width += 1;
-    }
+    const after_close = restores.skip(i);
+    if (after_close < text.len and text[after_close] == ' ') width += 1;
     return width;
 }
 
@@ -3054,6 +3052,25 @@ test "wrapAssistantText recognizes paced list and quote markers in a theme's col
     const blockquote = try wrapAssistantText(alloc, rail ++ "abcdefghij", 7);
     defer alloc.free(blockquote);
     try std.testing.expectEqualStrings(rail ++ "abcde\n\x1b[38;2;240;240;240m\xe2\x94\x82 \x1b[39mfghij", blockquote);
+}
+
+// From #6084's deep review (FXC-4336): the wrap took `ESC[39m` for a
+// completed box's close, but a theme's open closes with every SGR it needs,
+// and the box's separator comes after them, so the box measured one column
+// and its rows went on under it, not under its text.
+test "a completed task box in a theme's colors keeps its rows under its text" {
+    const alloc = std.testing.allocator;
+    var theme = shared_theme.fx_dark;
+    theme.task_completed_open = "\x1b[1;3;38;5;2m";
+    shared_theme.activate(theme);
+    defer shared_theme.activate(shared_theme.fx_dark);
+    const done = "\x1b[1;3;38;5;2m\xe2\x9c\x93\x1b[39m\x1b[22m\x1b[23m";
+    const unordered = try wrapAssistantText(alloc, done ++ " task alpha beta gamma", 12);
+    defer alloc.free(unordered);
+    try std.testing.expectEqualStrings(done ++ " task alpha\n  beta gamma", unordered);
+    const ordered = try wrapAssistantText(alloc, "\x1b[2m1.\x1b[22m " ++ done ++ " task alpha beta gamma", 15);
+    defer alloc.free(ordered);
+    try std.testing.expectEqualStrings("\x1b[2m1.\x1b[22m " ++ done ++ " task alpha\n     beta gamma", ordered);
 }
 
 test "wrapAssistantText finds a theme's close of several SGRs after a restore it cannot read" {

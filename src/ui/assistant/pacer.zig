@@ -3458,6 +3458,7 @@ test "a paced reply draws the rows of the text it paces in every marker style wh
         var theme = shared_theme.fx_dark;
         theme.quote_open = open;
         theme.list_marker_open = open;
+        if (open.len != 0) theme.task_completed_open = open;
         shared_theme.activate(theme);
         defer shared_theme.activate(shared_theme.fx_dark);
         const marker_open = if (open.len == 0) "\x1b[2m" else open;
@@ -3467,7 +3468,21 @@ test "a paced reply draws the rows of the text it paces in every marker style wh
         const bullet = try std.mem.concat(alloc, u8, &.{ marker_open, "\xe2\x80\xa2 ", marker_close });
         defer alloc.free(bullet);
         const box = "\x1b[2m\xe2\x98\x90 \x1b[22m";
+        // A completed box takes the theme's color, closed with every SGR it
+        // needs, and its separator comes after that close
+        // (`block_render.zig` `writeTaskListMarker`, FXC-4336).
+        const done = try std.mem.concat(alloc, u8, &.{ theme.task_completed_open, "\xe2\x9c\x93", shared_theme.closingFor(theme.task_completed_open), " " });
+        defer alloc.free(done);
         const text = try std.mem.concat(alloc, u8, &.{
+            done,
+            "done alpha beta gamma\n",
+            rail,
+            marker_open,
+            "2.",
+            marker_close,
+            " ",
+            done,
+            "done alpha beta gamma\n",
             rail,
             bullet,
             "first item alpha beta gamma\n",
