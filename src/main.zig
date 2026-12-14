@@ -19115,6 +19115,38 @@ test "wait card: the sign-in wait is read for the subagent, not the screen" {
     try std.testing.expect(App.AgentsAppRuntime.agentWaitsForSignIn(&app, &app.main_agent));
 }
 
+test "Right, Space, and Enter on /provider refuse while a request waits for an answer with a prompt queued, and open the next column with none" {
+    const alloc = std.testing.allocator;
+    const busy = "Provider switching is unavailable until active and queued work finishes.";
+    for ([_][]const u8{ "\x1b[C", " ", "\r" }) |key| {
+        for ([_]bool{ false, true }) |queued| {
+            errdefer std.debug.print("key={any} queued={}\n", .{ key, queued });
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            app.main_agent.stream.active = true;
+            defer app.main_agent.stream.active = false;
+            app.shell.worker_status_state().set_route_recovery(.{ .kind = .need_user });
+            defer _ = app.shell.worker_status_state().clear();
+            if (queued) try queueTestPrompt(&app.main_agent, "queued prompt");
+            defer app.main_agent.worker.clearQueuedPrompts(std.heap.c_allocator, &.{});
+
+            try sendTerminalBytes(&app, "/provider vercel");
+            try sendTerminalBytes(&app, key);
+
+            if (queued) {
+                try std.testing.expectEqualStrings("/provider vercel", app.input_runtime.edit_state.input.items);
+                try std.testing.expectEqualStrings(busy, app.status_note.text(io_mod.milliTimestamp()));
+            } else {
+                try std.testing.expectEqualStrings("/provider vercel ", app.input_runtime.edit_state.input.items);
+            }
+        }
+    }
+}
+
 test "Enter on a composer that sends nothing answers a request that waits for the user, and clears the blanks and a stray image" {
     const alloc = std.testing.allocator;
     const pasted = @import("core/input/pasted_blocks.zig");
