@@ -20,6 +20,7 @@ const debug_trace = @import("../../core/shared/debug_trace.zig");
 const net_proxy = @import("../../core/shared/net_proxy.zig");
 const gateway_client = @import("../../gateway/client.zig");
 const model_capabilities = @import("../../core/config/model_capabilities.zig");
+const refusal_reason = @import("refusal_reason.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -448,7 +449,9 @@ fn sendReview(
 
     const status_code: u16 = @backingInt(result.status);
     if (result.status != .ok) {
-        const failure = permission_auto_classifier.TransportFailure.ofHttpStatus(status_code, null);
+        var failure = permission_auto_classifier.TransportFailure.ofHttpStatus(status_code, null);
+        // Only AI Gateway's words are a gateway reason; TypeSafe's own server keeps the status alone.
+        if (config.via_gateway) failure.gateway_reason = try refusal_reason.of(alloc, result.status, out.buffered(), config.api_key);
         debug_trace.logf("permission", "event=auto_review_typesafe_transport result=failed kind={s} http_status={d}", .{ @tagName(failure.kind), status_code });
         return .{ .failed = failure };
     }
@@ -740,6 +743,41 @@ test "the permission reviewer wipes a refusal body that quotes its key" {
     try scan.expectWiped();
 }
 
+test "a review AI Gateway refuses keeps its reason, with the key masked" {
+    var cancel = std.atomic.Value(bool).init(false);
+    const deadline: std.Io.Clock.Timestamp = .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(5000) });
+
+    var budget = try FakeJevServer.initWithPath(.budget_refused, "/v4/ai/evaluation-model");
+    defer budget.deinit();
+    try budget.start();
+    var budget_config = Config{ .api_key = "gw-key", .endpoint = budget.url, .via_gateway = true };
+    const spent = try sendReview(@ptrCast(&budget_config), std.testing.allocator, gateway_model_id, "{}", deadline, &cancel);
+    try std.testing.expectEqual(@as(u16, 402), spent.failed.http_status);
+    try std.testing.expectEqualStrings("User budget exceeded. (HTTP 402 · quota_for_entity_exceeded)", spent.failed.gateway_reason.text());
+
+    var echoing = try FakeJevServer.initWithPath(.echoing_unauthorized, "/v4/ai/evaluation-model");
+    defer echoing.deinit();
+    try echoing.start();
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var echoing_config = Config{ .api_key = "SECRET_MARK", .endpoint = echoing.url, .via_gateway = true };
+    const refused = try sendReview(@ptrCast(&echoing_config), scan.allocator(), gateway_model_id, "{}", deadline, &cancel);
+    const reason = refused.failed.gateway_reason.text();
+    try std.testing.expect(std.mem.startsWith(u8, reason, "refused *********** x"));
+    try std.testing.expect(std.mem.find(u8, reason, "SECRET_MARK") == null);
+    try scan.expectWiped();
+}
+
+test "a review that TypeSafe's own server refuses keeps no gateway reason" {
+    var server = try FakeJevServer.init(.budget_refused);
+    defer server.deinit();
+    try server.start();
+    var cancel = std.atomic.Value(bool).init(false);
+    var config = Config{ .api_key = "test-key", .endpoint = server.url };
+    const refused = try sendReview(@ptrCast(&config), std.testing.allocator, "jev-latest", "{}", .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(5000) }), &cancel);
+    try std.testing.expectEqual(@as(u16, 402), refused.failed.http_status);
+    try std.testing.expectEqualStrings("", refused.failed.gateway_reason.text());
+}
+
 test "the fake jev server stops when no client connects" {
     var server = try FakeJevServer.init(.ok);
     defer server.deinit();
@@ -753,7 +791,7 @@ test "the fake jev server stops when no client connects" {
 const FakeJevServer = struct {
     /// `padded_ok`: `ok_body` and then spaces, `padded_len` bytes in all,
     /// sent in chunks when `chunked` is set.
-    const Mode = enum { ok, internal_error, echoing_unauthorized, padded_ok };
+    const Mode = enum { ok, internal_error, echoing_unauthorized, padded_ok, budget_refused };
     /// The largest chunk of a chunked `padded_ok` answer.
     const chunk_bytes = 64 * 1024;
     const ok_body =
@@ -762,6 +800,10 @@ const FakeJevServer = struct {
     /// A refusal that quotes the key the test sends, padded by `echoing_body_pad` bytes.
     const echoing_body_head = "{\"error\":{\"message\":\"refused SECRET_MARK ";
     const echoing_body_pad = 8 * 1024;
+    /// AI Gateway's answer once the key's user budget is spent.
+    const budget_body =
+        \\{"error":{"code":"quota_for_entity_exceeded","message":"User budget exceeded."}}
+    ;
 
     io_backend: std.Io.Threaded = .init_single_threaded,
     server: std.Io.net.Server,
@@ -850,17 +892,19 @@ const FakeJevServer = struct {
             .ok, .padded_ok => ok_body,
             .internal_error => "internal error",
             .echoing_unauthorized => echoing_body_head,
+            .budget_refused => budget_body,
         };
         const status: []const u8 = switch (self.mode) {
             .ok, .padded_ok => "200 OK",
             .internal_error => "500 Internal Server Error",
             .echoing_unauthorized => "401 Unauthorized",
+            .budget_refused => "402 Payment Required",
         };
         // The echoing body is long, so the client's buffer grows while it reads it.
         const pad: usize = switch (self.mode) {
             .echoing_unauthorized => echoing_body_pad,
             .padded_ok => self.padded_len - ok_body.len,
-            .ok, .internal_error => 0,
+            .ok, .internal_error, .budget_refused => 0,
         };
         const body_end: []const u8 = if (self.mode == .echoing_unauthorized) "\"}}" else "";
         var write_buffer: [4096]u8 = undefined;
