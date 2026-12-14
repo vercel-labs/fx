@@ -19,6 +19,10 @@ pub const CommandContext = struct {
     execution_mode: CommandExecutionMode = .captured,
     /// Where the command runs. Settings decide it before admission.
     placement: command_environment.Placement = .local,
+    /// Pinned remote destination (such as `orgId/projectId` or `provider:dest`)
+    /// bound into admission authority so a concurrent relink after approval
+    /// cannot divert execution to another destination (`vercel-labs/fx/212`).
+    placement_destination: []const u8 = "",
     /// The call's timeout. Null when the call sets none. It is configuration, so
     /// `AdmissionFingerprint` leaves it out.
     timeout_ms: ?usize = null,
@@ -37,6 +41,7 @@ pub const AdmissionFingerprint = struct {
     environment: command_environment.Environment = .legacy,
     execution_mode: CommandExecutionMode = .captured,
     placement: command_environment.Placement = .local,
+    placement_destination: []const u8 = "",
     monitor_kind: command_environment.MonitorKind = .none,
     monitor_every: ?[]const u8 = null,
 
@@ -48,6 +53,7 @@ pub const AdmissionFingerprint = struct {
             .environment = ctx.environment,
             .execution_mode = ctx.execution_mode,
             .placement = ctx.placement,
+            .placement_destination = ctx.placement_destination,
             .monitor_kind = ctx.monitor_kind,
             .monitor_every = ctx.monitor_every,
         };
@@ -60,6 +66,7 @@ pub const AdmissionFingerprint = struct {
             self.environment.eql(ctx.environment) and
             self.execution_mode == ctx.execution_mode and
             self.placement == ctx.placement and
+            std.mem.eql(u8, self.placement_destination, ctx.placement_destination) and
             self.monitor_kind == ctx.monitor_kind and
             sameOptionalSlice(self.monitor_every, ctx.monitor_every);
     }
@@ -72,6 +79,7 @@ pub const AdmissionFingerprint = struct {
             .environment = other.environment,
             .execution_mode = other.execution_mode,
             .placement = other.placement,
+            .placement_destination = other.placement_destination,
             .monitor_kind = other.monitor_kind,
             .monitor_every = other.monitor_every,
         });
@@ -310,4 +318,20 @@ test "remote placement never receives direct_only authority even for read-only c
             }
         }
     }
+}
+
+test "AdmissionFingerprint binds remote placement_destination against concurrent relink (fx/212)" {
+    const ctx_a: CommandContext = .{
+        .command = "zig build",
+        .resolved_cwd = "/workspace",
+        .target_os = .macos,
+        .placement = .remote,
+        .placement_destination = "team_a/prj_a",
+    };
+    const fp = AdmissionFingerprint.init(ctx_a);
+    try std.testing.expect(fp.matches(ctx_a));
+
+    var ctx_b = ctx_a;
+    ctx_b.placement_destination = "team_b/prj_b";
+    try std.testing.expect(!fp.matches(ctx_b));
 }

@@ -422,8 +422,9 @@ fn rangesOverlap(a_offset: u32, a_len: u32, b_offset: u32, b_len: u32) bool {
     return @as(u64, a_offset) < b_end and @as(u64, b_offset) < a_end;
 }
 
+/// Never negative; the widest gap between two i64 clocks still fits u64.
 fn elapsedMs(started_ms: i64, ended_ms: i64) u64 {
-    return @intCast(@max(ended_ms - started_ms, 0));
+    return @intCast(@max(@as(i128, ended_ms) - started_ms, 0));
 }
 
 fn copyPath(storage: *[max_info_bytes]u8, offset: *usize, path: []const u8) ?PathSpan {
@@ -480,6 +481,12 @@ const FakeInfoHost = struct {
         return -2;
     }
 };
+
+test "workspace elapsed time never overflows on clocks at the ends of i64" {
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), elapsedMs(std.math.minInt(i64), std.math.maxInt(i64)));
+    try std.testing.expectEqual(@as(u64, 0), elapsedMs(std.math.maxInt(i64), std.math.minInt(i64)));
+    try std.testing.expectEqual(@as(u64, 5), elapsedMs(10, 15));
+}
 
 test "workspace info is unavailable when the host adapter is absent" {
     FakeInfoHost.available_result = 0;

@@ -1080,6 +1080,8 @@ pub const WorkerRuntime = struct {
     /// it, so a turn's workspace captures, which watch it, stop only when the
     /// turn is cancelled (D98). Cleared as each turn starts.
     turn_cancel_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// fx is exiting (`exitFlag`).
+    exit_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// The turns whose cancel their log keeps, and the turns that can never
     /// resume, by turn id. The worker asks for a turn's mark only for the
     /// person's cancel of that turn, or a parent's stop of the work it is,
@@ -1470,8 +1472,19 @@ pub const WorkerRuntime = struct {
         debug_trace.logf("worker", "shutdown requested processing={s} queued={d}", .{ processing, self.queuedWorkCountLocked() });
         // The stop first: a worker that a step below wakes finds it set.
         self.worker_stop_requested = true;
+        // Before the cancel, so a turn the cancel wakes in a wait to resend
+        // sees that fx is exiting and leaves the turn for the next launch.
+        self.exit_requested.store(true, .seq_cst);
         self.markExplicitCancellationLocked();
         self.requestStopLocked();
+    }
+
+    /// Set once fx exits (`requestShutdown`). A turn whose request waits to
+    /// be sent again then leaves its turn open for the next launch rather
+    /// than ending it as cancelled (`Config.exit_flag`,
+    /// `tests/tla/recovery/Resume.tla` QuitKeepsWait).
+    pub fn exitFlag(self: *const WorkerRuntime) *const std.atomic.Value(bool) {
+        return &self.exit_requested;
     }
 
     /// Cancels the turn in flight without stopping the worker, which goes on
@@ -5579,6 +5592,20 @@ test "an answer to a waiting request stays unread until the next recovery status
     try std.testing.expect(runtime.recoveryAnswerUnread());
 }
 
+test "a copied tool start keeps whether its arguments read" {
+    const alloc = std.testing.allocator;
+    const copy = try dupeToolLifecycleEvent(alloc, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .call_id = "call_1" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+        .arguments_json = "{}",
+        .argument_integrity = .malformed_json,
+    } });
+    defer freeToolLifecycleEvent(alloc, copy);
+    try std.testing.expectEqual(types.ToolArgumentIntegrity.malformed_json, copy.authoritative_started.argument_integrity);
+}
+
 test "a queued worker event takes at most 64 bytes, whatever its kind" {
     // A turn can queue tens of thousands of text and output events, and each
     // takes the size of the largest kind, so large payloads stay boxed.
@@ -7899,6 +7926,7 @@ pub fn dupeToolLifecycleEvent(
                 .tool_name = tool_name,
                 .activity_kind = started.activity_kind,
                 .arguments_json = arguments_json,
+                .argument_integrity = started.argument_integrity,
                 .own_arguments_json = own_arguments_json,
                 .place_after_current_transcript = started.place_after_current_transcript,
                 .mcp_tool = try dupeMcpToolName(alloc, started.mcp_tool),
