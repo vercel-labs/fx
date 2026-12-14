@@ -3348,7 +3348,8 @@ const inline_token_shapes = [_]TokenShape{
     // part of one. A longer run is another word.
     .{ .prefix = "AIza", .body = .random, .min_bytes = 16, .max_bytes = 39 },
     // Google OAuth access tokens, which can hold dots, as `ya29.c.` ones do.
-    .{ .prefix = "ya29.", .body = .dotted_random, .min_bytes = 16, .min_piece_bytes = 16 },
+    // A piece as long as the shortest body, so a token at the floor matches.
+    .{ .prefix = "ya29.", .body = .dotted_random, .min_bytes = 16, .min_piece_bytes = 16 - "ya29.".len },
     // Google OAuth refresh tokens start `1//0`, never `1//` and a letter, so
     // Python's `1//name` stays unmasked, and hold no dot, so `1//0.5` does.
     .{ .prefix = "1//0", .body = .random, .min_bytes = 30 },
@@ -5174,6 +5175,42 @@ test "maskSecrets keeps text that only starts like a Vercel or Google token" {
     for (kept) |text| {
         try std.testing.expectEqualStrings(text, try maskSecrets(arena_state.allocator(), text));
         try std.testing.expect(!hasSecretToken(text));
+    }
+}
+
+test "maskSecrets masks each Vercel and Google token shape from its whole-token floor, and keeps one byte less" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Floor = struct { prefix: []const u8, floor: usize };
+    const floors = [_]Floor{
+        .{ .prefix = "vck_", .floor = 16 },
+        .{ .prefix = "vca_", .floor = 16 },
+        .{ .prefix = "AIza", .floor = 16 },
+        .{ .prefix = "xai-", .floor = 16 },
+        .{ .prefix = "ya29.", .floor = 16 },
+        .{ .prefix = "1//0", .floor = 30 },
+    };
+    // A random body, as a key has: capitals and digits.
+    const body = "AbCdEf1234567890GhIjKl5678MnOp";
+    for (floors) |shape| {
+        for ([_]usize{ shape.floor, shape.floor + 1 }) |len| {
+            const token = try std.mem.concat(arena, u8, &.{ shape.prefix, body[0 .. len - shape.prefix.len] });
+            const text = try arena.print("rejected {s} now", .{token});
+            try std.testing.expectEqualStrings("rejected [redacted] now", try maskSecrets(arena, text));
+            try std.testing.expect(hasSecretToken(token));
+        }
+        const short = try std.mem.concat(arena, u8, &.{ shape.prefix, body[0 .. shape.floor - 1 - shape.prefix.len] });
+        const text = try arena.print("rejected {s} now", .{short});
+        try std.testing.expectEqualStrings(text, try maskSecrets(arena, text));
+    }
+    for ([_][]const u8{ "ya29.AbCdEf123456", "ya29.AbCdEf1234567" }) |token| {
+        const text = try arena.print("token {s} expired", .{token});
+        try std.testing.expectEqualStrings("token [redacted] expired", try maskSecrets(arena, text));
+    }
+    // A host name's labels are shorter than a token's body, and hold no capital.
+    for ([_][]const u8{ "ya29.internal-cluster.example.com.local", "ya29.ab1.cd2.ef3.gh4.ij5" }) |text| {
+        try std.testing.expectEqualStrings(text, try maskSecrets(arena, text));
     }
 }
 
