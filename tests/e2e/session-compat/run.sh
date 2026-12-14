@@ -7,7 +7,7 @@
 #   FX_STABLE_TAG  the release to download instead of the latest one
 #   FX_STABLE_BIN  a stable binary already on disk, which skips the download
 set -euo pipefail
-cd "$(dirname "$0")/.."
+CDPATH='' cd -- "$(dirname -- "$0")/.."
 
 if [ -z "${FX_STABLE_BIN:-}" ]; then
   case "$(uname -s)-$(uname -m)" in
@@ -23,9 +23,9 @@ if [ -z "${FX_STABLE_BIN:-}" ]; then
   gh release download "$tag" --repo vercel-labs/fx --dir "$dir" \
     --pattern "$asset.tar.gz" --pattern "$asset.tar.gz.sha256"
   if command -v sha256sum >/dev/null; then
-    (cd "$dir" && sha256sum -c "$asset.tar.gz.sha256")
+    (CDPATH='' cd -- "$dir" && sha256sum -c "$asset.tar.gz.sha256")
   else
-    (cd "$dir" && shasum -a 256 -c "$asset.tar.gz.sha256")
+    (CDPATH='' cd -- "$dir" && shasum -a 256 -c "$asset.tar.gz.sha256")
   fi
   tar -xzf "$dir/$asset.tar.gz" -C "$dir" fx
   FX_STABLE_BIN="$dir/fx"
