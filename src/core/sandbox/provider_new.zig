@@ -206,6 +206,7 @@ fn writeProviderScript(
         }
         try file.writeStreamingAll(zio, contents);
         try file.setPermissions(zio, .fromMode(0o700));
+        // Best-effort fsync; contents and 0700 permissions are already written.
         file.sync(zio) catch {};
         keep = true;
         return .written;
@@ -226,6 +227,7 @@ fn writeProviderScript(
         defer tmp_file.close(zio);
         try tmp_file.writeStreamingAll(zio, contents);
         try tmp_file.setPermissions(zio, .fromMode(0o700));
+        // Best-effort fsync of temp file before atomic rename.
         tmp_file.sync(zio) catch {};
     }
 

@@ -3616,4 +3616,148 @@ exit 1
     expect(body).toMatch(/never.*API key|API key.*never/i);
     expect(body).toMatch(/ask.*before|only after.*yes|person says yes/i);
   }, TIMEOUT);
+
+  test("PR10 regressions (test-review-1): stdin EOF teardown, SIGTERM exit, large >128 KiB output lines, and strict JSON-RPC errors", async () => {
+    const env = createSandboxEnv({ sandboxExecution: true });
+    const fakeCliState = join(env.root, "fake-reg-state");
+    const fakeCli = writeFakeProviderCli(env.fakeBin, fakeCliState);
+
+    const newRes = spawnFxSync(["sandbox", "provider", "new", "reg"], {
+      cwd: env.workspace,
+      env: buildEnv(env),
+      encoding: "utf8",
+      timeout: TIMEOUT,
+    });
+    expect(newRes.status, newRes.stderr).toBe(0);
+    const provPath = join(env.fxHome, "sandbox", "providers", "fx-sandbox-reg");
+
+    const provEnv = {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      HOME: env.home,
+      FX_SANDBOX_PROVIDER_CLI: fakeCli,
+    };
+
+    // 1. Strict JSON-RPC errors: lone surrogate, NUL (-32602), missing id (-32600), leading-zero id, string id, >1 MiB frame.
+    const badFrames = [
+      { req: '{"jsonrpc":"2.0","id":1,"method":"sandbox/create","params":{"name":"\\ud83d"}}', code: -32700 },
+      { req: '{"jsonrpc":"2.0","id":2,"method":"sandbox/create","params":{"name":"a\\u0000b"}}', code: -32602 },
+      { req: '{"jsonrpc":"2.0","method":"initialize","params":{}}', code: -32600 },
+      { req: '{"jsonrpc":"2.0","id":01,"method":"initialize","params":{}}', code: -32700 },
+      { req: '{"jsonrpc":"2.0","id":"1","method":"initialize","params":{}}', code: -32600 },
+      { req: `{"jsonrpc":"2.0","id":3,"method":"sandbox/create","params":{"name":"${"a".repeat(1_050_000)}"}}`, code: -32600 },
+    ];
+    const strictProc = Bun.spawn([provPath], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: provEnv,
+    });
+    for (const c of badFrames) strictProc.stdin.write(`${c.req}\n`);
+    strictProc.stdin.end();
+    const strictOut = await new Response(strictProc.stdout).text();
+    expect(await strictProc.exited).toBe(0);
+    const strictLines = strictOut.trim().split("\n").map((l) => JSON.parse(l) as { error?: { code: number } });
+    expect(strictLines.length).toBe(badFrames.length);
+    for (let i = 0; i < badFrames.length; i++) {
+      expect(strictLines[i]!.error?.code).toBe(badFrames[i]!.code);
+    }
+
+    // 2. Large (>128 KiB Linux MAX_ARG_STRLEN) output line streams byte-exact without drops.
+    const bigProc = Bun.spawn([provPath], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: provEnv,
+    });
+    bigProc.stdin.write('{"jsonrpc":"2.0","id":1,"method":"sandbox/create","params":{"name":"bigbox"}}\n');
+    bigProc.stdin.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "sandbox/exec",
+        params: {
+          sandbox: "bigbox",
+          argv: ["sh", "-c", `awk 'BEGIN { s = ""; for (i = 0; i < 2000; i++) s = s "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789"; print s }'`],
+        },
+      })}\n`,
+    );
+    const bigReader = bigProc.stdout.getReader();
+    const dec = new TextDecoder();
+    let bigBuf = "";
+    let bigPayload = "";
+    let bigExit: number | null = null;
+    while (bigExit === null) {
+      const { value, done } = await bigReader.read();
+      if (done) break;
+      bigBuf += dec.decode(value, { stream: true });
+      for (;;) {
+        const nl = bigBuf.indexOf("\n");
+        if (nl < 0) break;
+        const line = bigBuf.slice(0, nl);
+        bigBuf = bigBuf.slice(nl + 1);
+        if (!line) continue;
+        const frame = JSON.parse(line) as { id?: number; method?: string; params?: { data: string }; result?: { exitCode: number } };
+        if (frame.method === "exec/output") bigPayload += frame.params!.data;
+        if (frame.id === 2 && frame.result) bigExit = frame.result.exitCode;
+      }
+    }
+    bigProc.stdin.end();
+    await bigProc.exited;
+    expect(bigExit).toBe(0);
+    expect(bigPayload.length).toBe(200_001);
+
+    // 3. Stdin EOF during active exec tears down background child immediately.
+    const pidFile = join(env.root, "eof-orphan.pid");
+    const eofProc = Bun.spawn([provPath], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: provEnv,
+    });
+    eofProc.stdin.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "sandbox/exec",
+        params: { sandbox: "bigbox", argv: ["sh", "-c", `sleep 60 & echo $! > "${pidFile}"; echo EOF_READY; wait`] },
+      })}\n`,
+    );
+    const eofReader = eofProc.stdout.getReader();
+    let eofBuf = "";
+    while (!eofBuf.includes("EOF_READY")) {
+      const { value, done } = await eofReader.read();
+      if (done) break;
+      eofBuf += dec.decode(value, { stream: true });
+    }
+    const orphanPid = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
+    expect(orphanPid).toBeGreaterThan(1);
+    eofProc.stdin.end();
+    expect(await eofProc.exited).toBe(0);
+    let orphanAlive = true;
+    try {
+      process.kill(orphanPid, 0);
+    } catch {
+      orphanAlive = false;
+    }
+    expect(orphanAlive).toBe(false);
+
+    // 4. SIGTERM exits the provider cleanly (exit 143) without hanging.
+    const sigProc = Bun.spawn([provPath], {
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+      env: provEnv,
+    });
+    sigProc.stdin.write('{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}\n');
+    const sigReader = sigProc.stdout.getReader();
+    let sigBuf = "";
+    while (!sigBuf.includes("\n")) {
+      const { value, done } = await sigReader.read();
+      if (done) break;
+      sigBuf += dec.decode(value, { stream: true });
+    }
+    sigProc.kill("SIGTERM");
+    const sigExit = await sigProc.exited;
+    expect(sigExit).toBe(143);
+  }, TIMEOUT);
 });

@@ -62,6 +62,8 @@ PROVIDER_FEATURES=""
 # Request variables populated per JSON-RPC frame by parse_request_to_file.
 REQ_ID=""
 REQ_METHOD=""
+PARSE_CODE=""
+PARSE_ERR=""
 P_SANDBOX=""
 P_NAME=""
 P_CWD=""
@@ -178,40 +180,66 @@ provider_exec() {
 }
 
 # 4. sandbox/kill
-# Args: $1=box_name $2=exec_id $3=local_pgid $4=grace_ms
+# Args: $1=box_name $2=exec_id $3=target_spec ("pgrp:<id>" or "pid:<id>") $4=grace_ms
 # Terminate the running command and every process it spawned.
 # Return 0 only when termination is confirmed.
 provider_kill() {
   box_name="$1"
   exec_id="$2"
-  pgid="$3"
+  target_spec="$3"
   grace_ms="$4"
   : "$box_name" "$exec_id"
 
   # TODO: If your remote CLI does not stop the remote process when the local
   # CLI process receives SIGTERM, also invoke your CLI's remote kill command here.
-  if [ -z "$pgid" ] || [ "$pgid" -le 1 ] 2>/dev/null; then
+  if [ -z "$target_spec" ]; then
     return 0
   fi
-  kill -TERM -"$pgid" 2>/dev/null || true
+  case "$target_spec" in
+    pgrp:*)
+      kind="pgrp"
+      tid="${target_spec#pgrp:}"
+      ;;
+    pid:*)
+      kind="pid"
+      tid="${target_spec#pid:}"
+      ;;
+    *)
+      kind="pgrp"
+      tid="$target_spec"
+      ;;
+  esac
+  if [ -z "$tid" ] || [ "$tid" -le 1 ] 2>/dev/null; then
+    return 0
+  fi
+  if [ "$kind" = "pgrp" ]; then
+    kill_target="-$tid"
+  else
+    kill_target="$tid"
+  fi
+  kill -TERM "$kill_target" 2>/dev/null || true
 
   waited=0
   limit="${grace_ms:-3000}"
   if [ "$limit" -gt 3000 ] 2>/dev/null; then
     limit=3000
   fi
-  while kill -0 -"$pgid" 2>/dev/null; do
+  while kill -0 "$kill_target" 2>/dev/null; do
     if [ "$waited" -ge "$limit" ]; then
       break
     fi
     sleep 0.05 2>/dev/null || sleep 1
     waited=$((waited + 50))
   done
-  if kill -0 -"$pgid" 2>/dev/null; then
-    kill -KILL -"$pgid" 2>/dev/null || true
+  if kill -0 "$kill_target" 2>/dev/null; then
+    kill -KILL "$kill_target" 2>/dev/null || true
     sleep 0.05 2>/dev/null || sleep 1
   fi
-  if kill -0 -"$pgid" 2>/dev/null; then
+  if kill -0 "$kill_target" 2>/dev/null; then
+    return 1
+  fi
+  # Without setsid/perl, only the direct child was signaled; cannot confirm grandchildren died.
+  if [ "$kind" = "pid" ]; then
     return 1
   fi
   return 0
@@ -291,27 +319,54 @@ LOCK_DIR="$TMP_ROOT/stdout.lock"
 RUNS_DIR="$TMP_ROOT/runs"
 mkdir -p "$RUNS_DIR"
 
-NL='
-'
 CR=$(printf '\r')
 CTRL_BYTES=$(printf '\001\002\003\004\005\006\007\010\011\012\013\014\015\016\017\020\021\022\023\024\025\026\027\030\031\032\033\034\035\036\037')
+CLEANED_UP=0
 
 cleanup_all() {
+  [ "$CLEANED_UP" -eq 1 ] && return 0
+  CLEANED_UP=1
   for pf in "$RUNS_DIR"/*.pgid; do
     [ -f "$pf" ] || continue
-    p=$(cat "$pf" 2>/dev/null)
-    if [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null; then
-      kill -TERM -"$p" 2>/dev/null || true
-      kill -KILL -"$p" 2>/dev/null || true
+    spec=$(cat "$pf" 2>/dev/null)
+    case "$spec" in
+      pgrp:*)
+        p="${spec#pgrp:}"
+        if [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null; then
+          kill -TERM -"$p" 2>/dev/null || true
+          kill -KILL -"$p" 2>/dev/null || true
+        fi
+        ;;
+      pid:*)
+        p="${spec#pid:}"
+        if [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null; then
+          kill -TERM "$p" 2>/dev/null || true
+          kill -KILL "$p" 2>/dev/null || true
+        fi
+        ;;
+    esac
+  done
+  for wf in "$RUNS_DIR"/*.wpid; do
+    [ -f "$wf" ] || continue
+    w=$(cat "$wf" 2>/dev/null)
+    if [ -n "$w" ] && [ "$w" -gt 1 ] 2>/dev/null; then
+      kill -TERM "$w" 2>/dev/null || true
+      kill -KILL "$w" 2>/dev/null || true
     fi
   done
   rm -rf -- "$TMP_ROOT"
 }
 
-trap cleanup_all EXIT HUP INT TERM
+trap cleanup_all EXIT
+trap 'cleanup_all; exit 143' HUP INT TERM
 
 write_frame() {
   frame="$1"
+  # POSIX guarantees pipe writes <= PIPE_BUF (4096 B) are atomic without external lock forks.
+  if [ "${#frame}" -le 3800 ]; then
+    printf '%s\n' "$frame"
+    return
+  fi
   tries=0
   while ! mkdir "$LOCK_DIR" 2>/dev/null; do
     tries=$((tries + 1))
@@ -324,34 +379,52 @@ write_frame() {
   rmdir "$LOCK_DIR" 2>/dev/null || true
 }
 
+# JSON-escapes a short string via fast ASCII path or stdin-fed POSIX awk (no ARGV E2BIG).
 json_quote() {
   s="$1"
-  # Fast path: safe ASCII subset without quotes, backslashes, or control bytes (zero forks).
   case "$s" in
     ""|*[!A-Za-z0-9_./:@+=,\ -]*)
-      LC_ALL=C awk 'BEGIN {
-        s = ARGV[1]
-        ctrl = ARGV[2]
-        out = "\""
-        n = length(s)
+      printf '%s' "$s" | LC_ALL=C awk '
+      function escape_str(str,    out, n, i, start, c, code) {
+        out = ""
+        n = length(str)
+        start = 1
         for (i = 1; i <= n; i++) {
-          c = substr(s, i, 1)
-          if (c == "\"") out = out "\\\""
-          else if (c == "\\") out = out "\\\\"
-          else if (c == "\n") out = out "\\n"
-          else if (c == "\r") out = out "\\r"
-          else if (c == "\t") out = out "\\t"
-          else if (c == "\b") out = out "\\b"
-          else if (c == "\f") out = out "\\f"
-          else {
-            code = index(ctrl, c)
-            if (code > 0) out = out sprintf("\\u%04x", code)
-            else out = out c
+          c = substr(str, i, 1)
+          if (c == "\"" || c == "\\" || index(ctrl, c) > 0) {
+            if (i > start) out = out substr(str, start, i - start)
+            if (c == "\"") out = out "\\\""
+            else if (c == "\\") out = out "\\\\"
+            else if (c == "\n") out = out "\\n"
+            else if (c == "\r") out = out "\\r"
+            else if (c == "\t") out = out "\\t"
+            else if (c == "\b") out = out "\\b"
+            else if (c == "\f") out = out "\\f"
+            else {
+              code = index(ctrl, c)
+              out = out sprintf("\\u%04x", code)
+            }
+            start = i + 1
           }
         }
-        printf "%s\"", out
-        exit 0
-      }' "$s" "$CTRL_BYTES"
+        if (start <= n) out = out substr(str, start)
+        return out
+      }
+      BEGIN {
+        ctrl = ARGV[1]
+        ARGV[1] = ""
+        ARGC = 1
+        buf = ""
+        first = 1
+      }
+      {
+        if (!first) buf = buf "\n"
+        buf = buf $0
+        first = 0
+      }
+      END {
+        printf "\"%s\"", escape_str(buf)
+      }' "$CTRL_BYTES"
       ;;
     *)
       printf '"%s"' "$s"
@@ -373,33 +446,113 @@ send_error() {
   write_frame "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${code},\"message\":${qmsg}}}"
 }
 
-emit_output_chunk() {
+emit_output_line() {
   id="$1"
   stream="$2"
   chunk="$3"
-  qdata=$(json_quote "$chunk")
-  write_frame "{\"jsonrpc\":\"2.0\",\"method\":\"exec/output\",\"params\":{\"id\":${id},\"stream\":\"${stream}\",\"data\":${qdata}}}"
+  nl_esc="$4"
+  # Fast path: short safe ASCII line emits with zero forks and atomic PIPE_BUF write.
+  if [ "${#chunk}" -le 1500 ]; then
+    case "$chunk" in
+      "")
+        if [ -n "$nl_esc" ]; then
+          printf '{"jsonrpc":"2.0","method":"exec/output","params":{"id":%s,"stream":"%s","data":"%s"}}\n' "$id" "$stream" "$nl_esc"
+        fi
+        return
+        ;;
+      *[!A-Za-z0-9_./:@+=,\ -]*)
+        ;;
+      *)
+        printf '{"jsonrpc":"2.0","method":"exec/output","params":{"id":%s,"stream":"%s","data":"%s%s"}}\n' "$id" "$stream" "$chunk" "$nl_esc"
+        return
+        ;;
+    esac
+  fi
+  # Slow / large-line path: read chunk from stdin in awk (avoids Linux 128 KiB MAX_ARG_STRLEN)
+  # and emit <= 3500-byte JSON frames (< 4096 B PIPE_BUF so each frame is atomic on POSIX pipes).
+  printf '%s' "$chunk" | LC_ALL=C awk '
+  function escape_chunk(str,    out, n, i, start, c, code) {
+    out = ""
+    n = length(str)
+    start = 1
+    for (i = 1; i <= n; i++) {
+      c = substr(str, i, 1)
+      if (c == "\"" || c == "\\" || index(ctrl, c) > 0) {
+        if (i > start) out = out substr(str, start, i - start)
+        if (c == "\"") out = out "\\\""
+        else if (c == "\\") out = out "\\\\"
+        else if (c == "\n") out = out "\\n"
+        else if (c == "\r") out = out "\\r"
+        else if (c == "\t") out = out "\\t"
+        else if (c == "\b") out = out "\\b"
+        else if (c == "\f") out = out "\\f"
+        else {
+          code = index(ctrl, c)
+          out = out sprintf("\\u%04x", code)
+        }
+        start = i + 1
+      }
+    }
+    if (start <= n) out = out substr(str, start)
+    return out
+  }
+  BEGIN {
+    id = ARGV[1]
+    stream = ARGV[2]
+    nl_esc = ARGV[3]
+    ctrl = ARGV[4]
+    ARGV[1] = ""; ARGV[2] = ""; ARGV[3] = ""; ARGV[4] = ""
+    ARGC = 1
+    buf = ""
+    first = 1
+  }
+  {
+    if (!first) buf = buf "\n"
+    buf = buf $0
+    first = 0
+  }
+  END {
+    # 512 raw bytes * 6 worst-case (\u00XX) = 3072 B + ~100 B envelope < 4096 B PIPE_BUF.
+    step = 512
+    n = length(buf)
+    if (n == 0) {
+      if (nl_esc != "") {
+        printf "{\"jsonrpc\":\"2.0\",\"method\":\"exec/output\",\"params\":{\"id\":%s,\"stream\":\"%s\",\"data\":\"%s\"}}\n", id, stream, nl_esc
+      }
+      exit 0
+    }
+    for (p = 1; p <= n; p += step) {
+      part = substr(buf, p, step)
+      tail = (p + step > n) ? nl_esc : ""
+      printf "{\"jsonrpc\":\"2.0\",\"method\":\"exec/output\",\"params\":{\"id\":%s,\"stream\":\"%s\",\"data\":\"%s%s\"}}\n", id, stream, escape_chunk(part), tail
+    }
+  }' "$id" "$stream" "$nl_esc" "$CTRL_BYTES"
 }
 
 stream_pipe() {
   id="$1"
   stream="$2"
   while IFS= read -r chunk; do
-    emit_output_chunk "$id" "$stream" "${chunk}${NL}"
+    emit_output_line "$id" "$stream" "$chunk" '\n'
   done
   if [ -n "$chunk" ]; then
-    emit_output_chunk "$id" "$stream" "$chunk"
+    emit_output_line "$id" "$stream" "$chunk" ''
   fi
 }
 
 # Strict POSIX awk recursive-descent JSON-RPC 2.0 request parser.
-# Writes strictly single-quoted allowlisted shell assignments to $1.
+# Reads the JSON frame from stdin (no 128 KiB MAX_ARG_STRLEN cap on Linux),
+# enforces the 1 MiB frame limit, parses in O(N) time, and writes strictly
+# single-quoted allowlisted shell assignments to $1.
 parse_request_to_file() {
   out_file="$1"
   raw_line="$2"
-  LC_ALL=C awk '
-  function fail(msg) {
-    if (err == "") err = msg
+  printf '%s\n' "$raw_line" | LC_ALL=C awk '
+  function fail(code, msg) {
+    if (err == "") {
+      err_code = code
+      err = msg
+    }
   }
   function skip_ws() {
     while (pos <= slen) {
@@ -429,16 +582,26 @@ parse_request_to_file() {
     if (cp < 65536) return sprintf("%c%c%c", 224 + int(cp / 4096), 128 + (int(cp / 64) % 64), 128 + (cp % 64))
     return sprintf("%c%c%c%c", 240 + int(cp / 262144), 128 + (int(cp / 4096) % 64), 128 + (int(cp / 64) % 64), 128 + (cp % 64))
   }
-  function parse_string(    res, c, cp, cp2) {
-    if (substr(s, pos, 1) != "\"") { fail("expected string"); return "" }
+  function parse_string(    res, run_start, c, cp, cp2) {
+    if (substr(s, pos, 1) != "\"") { fail(-32700, "expected string"); return "" }
     pos++
     res = ""
+    run_start = pos
     while (pos <= slen) {
       c = substr(s, pos, 1)
-      pos++
-      if (c == "\"") return res
+      if (c == "\"") {
+        if (pos > run_start) res = res substr(s, run_start, pos - run_start)
+        pos++
+        return res
+      }
+      if (index(ctrl, c) > 0) {
+        fail(-32700, "unescaped control character in string")
+        return ""
+      }
       if (c == "\\") {
-        if (pos > slen) { fail("unterminated escape"); return "" }
+        if (pos > run_start) res = res substr(s, run_start, pos - run_start)
+        pos++
+        if (pos > slen) { fail(-32700, "unterminated escape"); return "" }
         c = substr(s, pos, 1)
         pos++
         if (c == "\"") res = res "\""
@@ -451,47 +614,70 @@ parse_request_to_file() {
         else if (c == "t") res = res "\t"
         else if (c == "u") {
           cp = hex4(pos)
-          if (cp < 0) { fail("invalid unicode escape"); return "" }
+          if (cp < 0) { fail(-32700, "invalid unicode escape"); return "" }
           pos += 4
-          if (cp == 0) { fail("NUL byte not supported in shell string"); return "" }
-          if (cp >= 55296 && cp <= 56319 && substr(s, pos, 2) == "\\u") {
+          if (cp == 0) { fail(-32602, "NUL byte not supported in shell string"); return "" }
+          if (cp >= 55296 && cp <= 56319) {
+            if (substr(s, pos, 2) != "\\u") { fail(-32700, "lone high surrogate"); return "" }
             cp2 = hex4(pos + 2)
-            if (cp2 >= 56320 && cp2 <= 57343) {
-              pos += 6
-              cp = 65536 + (cp - 55296) * 1024 + (cp2 - 56320)
-            }
+            if (cp2 < 56320 || cp2 > 57343) { fail(-32700, "invalid low surrogate"); return "" }
+            pos += 6
+            cp = 65536 + (cp - 55296) * 1024 + (cp2 - 56320)
+          } else if (cp >= 56320 && cp <= 57343) {
+            fail(-32700, "lone low surrogate")
+            return ""
           }
           res = res utf8_encode(cp)
         } else {
-          fail("bad escape")
+          fail(-32700, "bad escape")
           return ""
         }
+        run_start = pos
       } else {
-        res = res c
+        pos++
       }
     }
-    fail("unterminated string")
+    fail(-32700, "unterminated string")
     return ""
   }
-  function parse_number(    start, c) {
+  function parse_number(    start, num) {
     start = pos
     if (substr(s, pos, 1) == "-") pos++
-    while (pos <= slen) {
-      c = substr(s, pos, 1)
-      if (index("0123456789.eE+-", c) > 0) pos++
-      else break
+    if (pos > slen) { fail(-32700, "expected digit"); return "" }
+    if (substr(s, pos, 1) == "0") {
+      pos++
+      if (pos <= slen && substr(s, pos, 1) ~ /[0-9]/) {
+        fail(-32700, "leading zero in number")
+        return ""
+      }
+    } else if (substr(s, pos, 1) ~ /[1-9]/) {
+      while (pos <= slen && substr(s, pos, 1) ~ /[0-9]/) pos++
+    } else {
+      fail(-32700, "invalid number")
+      return ""
     }
-    if (pos == start) { fail("expected number"); return "" }
-    return substr(s, start, pos - start)
+    if (pos <= slen && substr(s, pos, 1) == ".") {
+      pos++
+      if (pos > slen || substr(s, pos, 1) !~ /[0-9]/) { fail(-32700, "invalid fraction"); return "" }
+      while (pos <= slen && substr(s, pos, 1) ~ /[0-9]/) pos++
+    }
+    if (pos <= slen && substr(s, pos, 1) ~ /[eE]/) {
+      pos++
+      if (pos <= slen && substr(s, pos, 1) ~ /[+-]/) pos++
+      if (pos > slen || substr(s, pos, 1) !~ /[0-9]/) { fail(-32700, "invalid exponent"); return "" }
+      while (pos <= slen && substr(s, pos, 1) ~ /[0-9]/) pos++
+    }
+    num = substr(s, start, pos - start)
+    return num
   }
   function parse_value(path,    c, v, k, idx) {
     if (err != "") return
     skip_ws()
-    if (pos > slen) { fail("unexpected end"); return }
+    if (pos > slen) { fail(-32700, "unexpected end"); return }
     c = substr(s, pos, 1)
     if (c == "\"") {
       v = parse_string()
-      store_scalar(path, v)
+      store_scalar(path, v, "string")
       return
     }
     if (c == "{") {
@@ -503,12 +689,13 @@ parse_request_to_file() {
         k = parse_string()
         if (err != "") return
         skip_ws()
-        if (substr(s, pos, 1) != ":") { fail("expected :"); return }
+        if (substr(s, pos, 1) != ":") { fail(-32700, "expected :"); return }
         pos++
         if (path == "params.env") {
           skip_ws()
           if (substr(s, pos, 1) == "\"") {
             v = parse_string()
+            if (err != "") return
             if (k ~ /^[A-Za-z_][A-Za-z0-9_]*$/) {
               env_k[env_n] = k
               env_v[env_n] = v
@@ -525,7 +712,7 @@ parse_request_to_file() {
         c = substr(s, pos, 1)
         if (c == ",") { pos++; continue }
         if (c == "}") { pos++; return }
-        fail("expected , or }")
+        fail(-32700, "expected , or }")
         return
       }
       return
@@ -554,23 +741,24 @@ parse_request_to_file() {
         c = substr(s, pos, 1)
         if (c == ",") { pos++; continue }
         if (c == "]") { pos++; return }
-        fail("expected , or ]")
+        fail(-32700, "expected , or ]")
         return
       }
       return
     }
-    if (substr(s, pos, 4) == "true") { pos += 4; store_scalar(path, "true"); return }
-    if (substr(s, pos, 5) == "false") { pos += 5; store_scalar(path, "false"); return }
-    if (substr(s, pos, 4) == "null") { pos += 4; return }
+    if (substr(s, pos, 4) == "true") { pos += 4; store_scalar(path, "true", "bool"); return }
+    if (substr(s, pos, 5) == "false") { pos += 5; store_scalar(path, "false", "bool"); return }
+    if (substr(s, pos, 4) == "null") { pos += 4; store_scalar(path, "", "null"); return }
     if (c == "-" || (c >= "0" && c <= "9")) {
       v = parse_number()
-      store_scalar(path, v)
+      store_scalar(path, v, "number")
       return
     }
-    fail("unexpected token")
+    fail(-32700, "unexpected token")
   }
-  function store_scalar(path, v) {
+  function store_scalar(path, v, t) {
     vals[path] = v
+    types[path] = t
   }
   function shq(v) {
     gsub(/\047/, "\047\\\047\047", v)
@@ -580,24 +768,63 @@ parse_request_to_file() {
     printf "%s=%s\n", name, shq((key in vals) ? vals[key] : "")
   }
   BEGIN {
-    s = ARGV[1]
+    ctrl = ARGV[1]
+    ARGV[1] = ""
+    ARGC = 1
+    s = ""
+  }
+  NR == 1 { s = $0 }
+  END {
     slen = length(s)
     pos = 1
     err = ""
+    err_code = -32700
     argv_n = 0
     name_n = 0
     env_n = 0
-    parse_value("")
+    if (slen > 1048576) {
+      printf "PARSE_CODE=-32600\n"
+      printf "PARSE_ERR=%s\n", shq("frame too large")
+      printf "REQ_ID=null\n"
+      exit 1
+    }
     skip_ws()
-    if (err == "" && pos <= slen) fail("trailing characters")
+    if (substr(s, pos, 1) != "{") {
+      fail(-32700, "expected JSON object")
+    } else {
+      parse_value("")
+      skip_ws()
+      if (err == "" && pos <= slen) fail(-32700, "trailing characters")
+    }
     if (err != "") {
+      id_out = "null"
+      if (("id" in vals) && types["id"] == "number" && vals["id"] ~ /^-?(0|[1-9][0-9]*)$/) {
+        id_out = vals["id"]
+      }
+      printf "PARSE_CODE=%d\n", err_code
       printf "PARSE_ERR=%s\n", shq(err)
+      printf "REQ_ID=%s\n", id_out
       exit 1
     }
-    if (!(("id" in vals) && vals["id"] ~ /^-?[0-9]+$/)) {
-      printf "PARSE_ERR=%s\n", shq("missing integer id")
+    if (!(("jsonrpc" in vals) && types["jsonrpc"] == "string" && vals["jsonrpc"] == "2.0")) {
+      printf "PARSE_CODE=-32600\n"
+      printf "PARSE_ERR=%s\n", shq("invalid request: jsonrpc must be 2.0")
+      printf "REQ_ID=null\n"
       exit 1
     }
+    if (!(("id" in vals) && types["id"] == "number" && vals["id"] ~ /^-?(0|[1-9][0-9]*)$/)) {
+      printf "PARSE_CODE=-32600\n"
+      printf "PARSE_ERR=%s\n", shq("invalid request: missing integer id")
+      printf "REQ_ID=null\n"
+      exit 1
+    }
+    if (!(("method" in vals) && types["method"] == "string" && length(vals["method"]) > 0)) {
+      printf "PARSE_CODE=-32600\n"
+      printf "PARSE_ERR=%s\n", shq("invalid request: missing method")
+      printf "REQ_ID=%s\n", vals["id"]
+      exit 1
+    }
+    printf "PARSE_CODE=0\n"
     printf "PARSE_ERR=\047\047\n"
     printf "REQ_ID=%s\n", vals["id"]
     emit_var("REQ_METHOD", "method")
@@ -637,7 +864,7 @@ parse_request_to_file() {
     }
     printf "\n"
     exit 0
-  }' "$raw_line" > "$out_file"
+  }' "$CTRL_BYTES" > "$out_file"
 }
 
 features_json() {
@@ -706,6 +933,8 @@ handle_create() {
 handle_exec_bg() {
   req_id="$1"
   run_dir="$2"
+  # Subshell owns only its own exec, not the provider's shared TMP_ROOT.
+  trap - EXIT HUP INT TERM
   out_fifo="$run_dir/out.fifo"
   err_fifo="$run_dir/err.fifo"
   mkfifo "$out_fifo" "$err_fifo" || {
@@ -721,19 +950,23 @@ handle_exec_bg() {
 
   if command -v setsid >/dev/null 2>&1; then
     setsid "$0" --fx-exec-child "$run_dir" > "$out_fifo" 2> "$err_fifo" &
+    child_pgid=$!
+    printf 'pgrp:%s\n' "$child_pgid" > "$RUNS_DIR/${req_id}.pgid"
   elif command -v perl >/dev/null 2>&1; then
     perl -MPOSIX -e 'POSIX::setsid() > 0 or die; exec @ARGV' -- "$0" --fx-exec-child "$run_dir" > "$out_fifo" 2> "$err_fifo" &
+    child_pgid=$!
+    printf 'pgrp:%s\n' "$child_pgid" > "$RUNS_DIR/${req_id}.pgid"
   else
     "$0" --fx-exec-child "$run_dir" > "$out_fifo" 2> "$err_fifo" &
+    child_pgid=$!
+    printf 'pid:%s\n' "$child_pgid" > "$RUNS_DIR/${req_id}.pgid"
   fi
-  child_pgid=$!
-  printf '%s\n' "$child_pgid" > "$RUNS_DIR/${req_id}.pgid"
 
   wait "$child_pgid" 2>/dev/null
   rc=$?
   # Wait for both stream readers so every exec/output notification flushes before result.
   wait "$out_pid" "$err_pid" 2>/dev/null || true
-  rm -f -- "$RUNS_DIR/${req_id}.pgid"
+  rm -f -- "$RUNS_DIR/${req_id}.pgid" "$RUNS_DIR/${req_id}.wpid"
   rm -rf -- "$run_dir"
 
   if [ "$rc" -lt 0 ] || [ "$rc" -gt 255 ]; then
@@ -743,17 +976,17 @@ handle_exec_bg() {
 }
 
 handle_kill() {
-  pgid=""
+  target_spec=""
   tries=0
   while [ "$tries" -lt 20 ]; do
     if [ -f "$RUNS_DIR/${P_EXEC_ID}.pgid" ]; then
-      pgid=$(cat "$RUNS_DIR/${P_EXEC_ID}.pgid" 2>/dev/null)
-      [ -n "$pgid" ] && break
+      target_spec=$(cat "$RUNS_DIR/${P_EXEC_ID}.pgid" 2>/dev/null)
+      [ -n "$target_spec" ] && break
     fi
     tries=$((tries + 1))
     sleep 0.01 2>/dev/null || break
   done
-  if provider_kill "$P_SANDBOX" "$P_EXEC_ID" "$pgid" "${P_GRACE_MS:-5000}"; then
+  if provider_kill "$P_SANDBOX" "$P_EXEC_ID" "$target_spec" "${P_GRACE_MS:-5000}"; then
     send_result "$REQ_ID" "{\"killed\":true}"
   else
     send_result "$REQ_ID" "{\"killed\":false}"
@@ -852,8 +1085,10 @@ while IFS= read -r line; do
   req_seq=$((req_seq + 1))
   req_file="$TMP_ROOT/req.${req_seq}.sh"
   if ! parse_request_to_file "$req_file" "$line"; then
+    # shellcheck disable=SC1090
+    [ -f "$req_file" ] && . "$req_file"
     rm -f -- "$req_file"
-    send_error 0 -32700 "invalid JSON-RPC request"
+    send_error "${REQ_ID:-null}" "${PARSE_CODE:--32700}" "${PARSE_ERR:-invalid JSON-RPC request}"
     continue
   fi
   # shellcheck disable=SC1090
@@ -877,6 +1112,7 @@ while IFS= read -r line; do
       mkdir -p "$run_dir"
       mv -- "$req_file" "$run_dir/req.sh"
       handle_exec_bg "$REQ_ID" "$run_dir" &
+      printf '%s\n' "$!" > "$RUNS_DIR/${REQ_ID}.wpid"
       ;;
     sandbox/kill)
       rm -f -- "$req_file"
@@ -909,4 +1145,6 @@ while IFS= read -r line; do
   esac
 done
 
-wait 2>/dev/null || true
+# Stdin EOF: tear down any in-flight exec process groups immediately so no orphans survive.
+cleanup_all
+exit 0
