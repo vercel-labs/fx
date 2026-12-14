@@ -391,6 +391,30 @@ pub fn execute(
     if (expected_dest) |exp| {
         if (!try verifyExpectedDestination(arena, session, exp, cb)) return 125;
     }
+    // For the built-in Vercel backend, snapshot the verified `.vercel/project.json`
+    // into an immutable per-launch directory inside `state_dir` so a concurrent
+    // relink after the lock check cannot divert uploads or commands (`vercel-labs/fx/216`).
+    var pinned_snap: provider.Session.PinnedSnapshot = .{};
+    defer pinned_snap.deinit();
+    if (expected_dest != null or is_agent) {
+        switch (try session.pinDestinationSnapshot(arena, &state_dir, expected_dest)) {
+            .ok => |snap| pinned_snap = snap,
+            .mismatch => |actual| {
+                sync.writeErrFmt(
+                    arena,
+                    cb,
+                    "fx: sandbox destination changed after approval (expected {f}, found {f}); re-run to approve the new project.\n",
+                    .{ text_utils.terminalSafe(expected_dest.?), text_utils.terminalSafe(actual) },
+                );
+                return 125;
+            },
+            .failed => |msg| {
+                sync.writeErr(cb, msg);
+                if (msg.len == 0 or msg[msg.len - 1] != '\n') sync.writeErr(cb, "\n");
+                return 125;
+            },
+        }
+    }
 
     const include_specs = if (!args.no_copy) try policy.includeFor(arena, effective_root) else &.{};
     var wt_opt: ?git_ops.WorktreeInfo = null;

@@ -11,6 +11,7 @@
 //! `fx sandbox provider serve vercel` and removes the legacy bridge.
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const process_group = @import("../shared/process_group.zig");
 const sandbox_policy = @import("../runner/policy.zig");
 const link = @import("link.zig");
@@ -119,6 +120,103 @@ pub const Session = struct {
             },
         }
         self.gpa.destroy(self);
+    }
+
+    /// Replaces the mutable `~/.fx/sandbox/vercel` directory with an immutable
+    /// per-launch snapshot directory so concurrent relinking cannot divert
+    /// approved uploads or commands (`vercel-labs/fx/216`).
+    pub const PinnedSnapshot = struct {
+        state_dir: ?*io_mod.VerifiedDir = null,
+        sub_name: []const u8 = "",
+
+        pub fn deinit(self: *PinnedSnapshot) void {
+            if (self.state_dir) |sd| {
+                sd.dir.deleteTree(io_mod.getIo(), self.sub_name) catch {};
+            }
+            self.state_dir = null;
+        }
+    };
+
+    pub const PinOutcome = union(enum) {
+        ok: PinnedSnapshot,
+        mismatch: []const u8,
+        failed: []const u8,
+    };
+
+    var pinned_launch_seq: std.atomic.Value(u64) = .init(0);
+
+    pub fn pinDestinationSnapshot(
+        self: *Session,
+        arena: Allocator,
+        state_dir: *io_mod.VerifiedDir,
+        expected_dest: ?[]const u8,
+    ) Allocator.Error!PinOutcome {
+        switch (self.backend) {
+            .protocol => return .{ .ok = .{} },
+            .vercel_legacy => |*vl| {
+                const locked_link = (try link.readLink(arena, vl.fx_home)) orelse {
+                    return .{ .failed = try link.unlinkedAgentMessage(arena, vl.fx_home) };
+                };
+                if (expected_dest) |exp| {
+                    const actual = try arena.print("{s}/{s}", .{ locked_link.org_id, locked_link.project_id });
+                    if (!std.mem.eql(u8, exp, actual)) {
+                        return .{ .mismatch = actual };
+                    }
+                }
+                const zio = io_mod.getIo();
+                const seq = pinned_launch_seq.fetchAdd(1, .monotonic);
+                const sub_name = try arena.print("launch-{d}-{d}", .{ std.c.getpid(), seq });
+                const dot_vercel = try arena.print("{s}/.vercel", .{sub_name});
+                state_dir.dir.createDirPath(zio, dot_vercel) catch |err| {
+                    return .{ .failed = try arena.print("fx: could not pin sandbox destination: {s}", .{@errorName(err)}) };
+                };
+                errdefer state_dir.dir.deleteTree(zio, sub_name) catch {};
+
+                var out: std.Io.Writer.Allocating = .init(arena);
+                const w = &out.writer;
+                w.writeAll("{\"orgId\":") catch return error.OutOfMemory;
+                text_utils.writeJsonString(w, locked_link.org_id) catch return error.OutOfMemory;
+                w.writeAll(",\"projectId\":") catch return error.OutOfMemory;
+                text_utils.writeJsonString(w, locked_link.project_id) catch return error.OutOfMemory;
+                if (locked_link.project_name.len > 0) {
+                    w.writeAll(",\"projectName\":") catch return error.OutOfMemory;
+                    text_utils.writeJsonString(w, locked_link.project_name) catch return error.OutOfMemory;
+                }
+                w.writeAll("}\n") catch return error.OutOfMemory;
+
+                const proj_sub = try arena.print("{s}/.vercel/project.json", .{sub_name});
+                {
+                    var f = state_dir.dir.createFile(zio, proj_sub, .{ .truncate = true, .permissions = .fromMode(0o600) }) catch |err| {
+                        state_dir.dir.deleteTree(zio, sub_name) catch {};
+                        return .{ .failed = try arena.print("fx: could not pin sandbox destination: {s}", .{@errorName(err)}) };
+                    };
+                    defer f.close(zio);
+                    f.writeStreamingAll(zio, out.written()) catch |err| {
+                        state_dir.dir.deleteTree(zio, sub_name) catch {};
+                        return .{ .failed = try arena.print("fx: could not pin sandbox destination: {s}", .{@errorName(err)}) };
+                    };
+                }
+                const abs_path = io_mod.dirRealpathAlloc(arena, state_dir.dir, sub_name) catch |err| {
+                    state_dir.dir.deleteTree(zio, sub_name) catch {};
+                    return .{ .failed = try arena.print("fx: could not pin sandbox destination: {s}", .{@errorName(err)}) };
+                };
+                const copy = try self.gpa.dupe(u8, abs_path);
+                self.gpa.free(vl.vercel_dir);
+                vl.vercel_dir = copy;
+                return .{ .ok = .{ .state_dir = state_dir, .sub_name = sub_name } };
+            },
+        }
+    }
+
+    pub fn pinVercelDir(self: *Session, pinned_path: []const u8) Allocator.Error!void {
+        switch (self.backend) {
+            .vercel_legacy => |*vl| {
+                const copy = try self.gpa.dupe(u8, pinned_path);
+                self.gpa.free(vl.vercel_dir);
+                vl.vercel_dir = copy;
+            },
+            .protocol => {},
+        }
     }
 
     pub fn name(self: *const Session) []const u8 {
@@ -833,4 +931,30 @@ test "checkReadyForAdmission and readDestinationForAdmission reject provider ins
     try std.testing.expect(std.mem.startsWith(u8, dest, "provider:"));
     // The checkout-local provider must never have executed.
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(zio, canary, .{}));
+}
+
+test "Session.pinVercelDir replaces mutable sandbox/vercel with per-launch snapshot (fx/216)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const zio = io_mod.getIo();
+
+    try tmp.dir.createDirPath(zio, "fxhome/sandbox/vercel/.vercel");
+    try tmp.dir.createDirPath(zio, "pinned/.vercel");
+    const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "fxhome");
+    const pinned = try io_mod.dirRealpathAlloc(arena, tmp.dir, "pinned");
+
+    const opened = try Session.open(std.testing.allocator, arena, "vercel", fx_home, fx_home, null);
+    const sess = switch (opened) {
+        .ok => |s| s,
+        else => return error.TestUnexpectedResult,
+    };
+    defer sess.close();
+    try sess.pinVercelDir(pinned);
+    switch (sess.backend) {
+        .vercel_legacy => |vl| try std.testing.expectEqualStrings(pinned, vl.vercel_dir),
+        .protocol => return error.TestUnexpectedResult,
+    }
 }
