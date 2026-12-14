@@ -2998,6 +2998,39 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
     TIMEOUT,
   );
 
+  // After a pause in the next block of a decision's paste, only a cancel
+  // whose own bytes begin after the pause acts. A Kitty Ctrl+C right behind
+  // an unfinished sequence came with it, so it denies nothing.
+  test(
+    "a Kitty Ctrl+C right behind an unfinished sequence after a pause in the next block of a paste over an approval denies nothing",
+    async () => {
+      const ctx = await openApprovalPrompt("paused block cancel");
+      const accepted = join(ctx.root.workspace, "generic-preview-accepted.txt");
+
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("part1")));
+      await waitForInputTrace(ctx.tracePath, "decision prompt paste dropped bytes=5 reason=stalled");
+      await ctx.session.sendHexBytes(concatHex(textHex("tail1"), PASTE_END, PASTE_START, textHex("X")));
+      // The pause is the input: longer than a stall.
+      await sleep(1500);
+      await ctx.session.sendHexBytes(concatHex(textHex("\x1b[12"), textHex("\x1b[99;5u")));
+      await ctx.session.sendHexBytes(PASTE_END);
+      // `tail1`, `X`, and the 11 bytes after the pause.
+      await waitForInputTrace(
+        ctx.tracePath,
+        "decision prompt paste late input dropped bytes=17 reason=late_end_marker",
+      );
+      expect(await ctx.session.capturePane()).toContain(APPROVAL_PROMPT);
+      expect(ctx.gateway.requests).toHaveLength(1);
+      expect(existsSync(accepted)).toBe(false);
+
+      await resolveApprovalWithDeny(ctx.session);
+      await ctx.session.waitForText("paused block cancel handled", TIMEOUT);
+      expect(existsSync(accepted)).toBe(false);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
   // A paste can pause in transit for any length of time, so no timer can
   // tell a paused paste from an ended one. A paste over an approval stays a
   // paste until its end marker, and a digit it sends after a long pause
