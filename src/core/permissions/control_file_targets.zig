@@ -43,12 +43,23 @@ const person_only_files = [_][]const []const u8{
 /// The files of an agent profile, `agents/<name>/<file>` in fx's folder.
 const profile_files = [_][]const u8{ "profile.json", "prompt.md" };
 
-/// What `target`, a canonical path from the file tools' resolver, is. fx's folder resolves the way a new file's target
-/// does, so a symlinked parent cannot hide a control file, and names compare without case, because on macOS a name
-/// that differs only in case can be the same file. A project's `.fx/hooks.json` is a control file in any folder,
-/// since any folder can be the workspace of a later run. A process with no home folder has no fx folder; only the
-/// project hooks file is then a control file.
-pub fn classify(alloc: std.mem.Allocator, target: []const u8) !Control {
+/// The most agent folders whose files `classify` resolves one by one. fx reads far fewer profiles than this.
+const max_listed_agents: usize = 1024;
+
+/// What `target`, a canonical path from the file tools' resolver, is. A control file is named in two forms, and
+/// either one makes `target` a control file:
+///
+/// - its place under fx's folder, with the folder resolved: the target of a change through a symlinked control file
+///   keeps the link's own name as its last part;
+/// - its location resolved as the resolver resolves a target, through every symlink in it and through a dangling
+///   symlink to the place it names: a control file or folder that is a symlink, as in a dotfiles setup, is the file
+///   it points to, and a change to that file is a change to the control file.
+///
+/// Names compare without case, because on macOS a name that differs only in case can be the same file. A project's
+/// `.fx/hooks.json` is a control file in any folder, since any folder can be the workspace of a later run, and so is
+/// the file `workspace_root`'s hooks file resolves to. A process with no home folder has no fx folder; only the
+/// project hooks files are then control files. Each call resolves a few paths, one file-tool call at a time.
+pub fn classify(alloc: std.mem.Allocator, workspace_root: []const u8, target: []const u8) !Control {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -61,9 +72,57 @@ pub fn classify(alloc: std.mem.Allocator, target: []const u8) !Control {
             if (partsEqual(rest, &.{"settings.json"})) return .settings;
             if (isProfileFile(rest)) return .person_only;
         }
+        for (person_only_files) |parts| {
+            if (try resolvesTo(arena, root, parts, target)) return .person_only;
+        }
+        if (try resolvesTo(arena, root, &.{"settings.json"}, target)) return .settings;
+        if (try isResolvedProfileFile(arena, root, target)) return .person_only;
     }
     if (isProjectHooksFile(target)) return .person_only;
+    if (workspace_root.len > 0 and try resolvesTo(arena, workspace_root, &.{ ".fx", "hooks.json" }, target)) return .person_only;
     return .none;
+}
+
+/// Whether `base` joined with `parts`, resolved as a target is, names `target`.
+fn resolvesTo(arena: std.mem.Allocator, base: []const u8, parts: []const []const u8, target: []const u8) !bool {
+    var all: [4][]const u8 = undefined;
+    all[0] = base;
+    for (parts, 1..) |part, index| all[index] = part;
+    const path = try std.Io.Dir.path.join(arena, all[0 .. parts.len + 1]);
+    return std.ascii.eqlIgnoreCase(try resolvedPath(arena, path), target);
+}
+
+/// `path` resolved through every symlink in it, as the file tools resolve a target, or as written when it does not
+/// resolve, such as a link loop the resolver refuses too. Out of memory is returned: the unresolved path would not
+/// name a target that resolves through a symlink, so the change would pass.
+fn resolvedPath(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+    const value = pathing.resolveAbsoluteCreateTargetPath(arena, path, 0) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return path,
+    };
+    return std.mem.trimEnd(u8, value, "/");
+}
+
+/// Whether `target` is a profile file reached through a symlinked `agents` folder, or through an agent's folder or
+/// file that is itself a symlink: inside the resolved `agents` folder as `<name>/<file>`, or the resolved location of
+/// an existing agent's file.
+fn isResolvedProfileFile(arena: std.mem.Allocator, root: []const u8, target: []const u8) !bool {
+    const agents_path = try std.Io.Dir.path.join(arena, &.{ root, "agents" });
+    const agents = try resolvedPath(arena, agents_path);
+    if (isInside(agents, target) and isProfileRest(target[agents.len + 1 ..])) return true;
+    const io = io_mod.getIo();
+    var dir = std.Io.Dir.openDirAbsolute(io, agents, .{ .iterate = true }) catch return false;
+    defer dir.close(io);
+    var it = dir.iterate();
+    var listed: usize = 0;
+    while (it.next(io) catch return false) |entry| {
+        listed += 1;
+        if (listed > max_listed_agents) return false;
+        for (profile_files) |file| {
+            if (try resolvesTo(arena, agents_path, &.{ entry.name, file }, target)) return true;
+        }
+    }
+    return false;
 }
 
 /// fx's folder, resolved through its nearest folder that exists, or null with no home folder. Out of memory is
@@ -80,9 +139,14 @@ fn fxFolder(arena: std.mem.Allocator) !?[]const u8 {
 
 /// Whether `rest`, a path relative to fx's folder, is `agents/<name>/profile.json` or `agents/<name>/prompt.md`.
 fn isProfileFile(rest: []const u8) bool {
+    const slash = std.mem.findScalar(u8, rest, '/') orelse return false;
+    if (!std.ascii.eqlIgnoreCase(rest[0..slash], "agents")) return false;
+    return isProfileRest(rest[slash + 1 ..]);
+}
+
+/// Whether `rest`, a path relative to the `agents` folder, is `<name>/profile.json` or `<name>/prompt.md`.
+fn isProfileRest(rest: []const u8) bool {
     var parts = std.mem.splitScalar(u8, rest, '/');
-    const first = parts.next() orelse return false;
-    if (!std.ascii.eqlIgnoreCase(first, "agents")) return false;
     const name = parts.next() orelse return false;
     if (name.len == 0) return false;
     const file = parts.next() orelse return false;
@@ -310,4 +374,134 @@ test "profile files and project hooks files are named by their place" {
     try std.testing.expect(isProjectHooksFile("/Users/example/repo/.FX/Hooks.json"));
     try std.testing.expect(!isProjectHooksFile("/Users/example/repo/hooks.json"));
     try std.testing.expect(!isProjectHooksFile("/Users/example/repo/.fx/hooks.json.bak"));
+}
+
+/// A home folder with fx's folder, a dotfiles folder beside it, and a workspace, with `HOME` set for the test.
+const SymlinkFixture = struct {
+    tmp: std.testing.TmpDir,
+    env: std.process.Environ.Map,
+    top: []u8,
+
+    fn init(self: *SymlinkFixture, alloc: std.mem.Allocator) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        const io = io_mod.getIo();
+        for ([_][]const u8{ "home/.fx", "home/dotfiles", "workspace" }) |dir| try self.tmp.dir.createDirPath(io, dir);
+        self.top = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, ".");
+        errdefer alloc.free(self.top);
+        self.env = std.process.Environ.Map.init(alloc);
+        const home = try std.Io.Dir.path.join(alloc, &.{ self.top, "home" });
+        defer alloc.free(home);
+        try self.env.put("HOME", home);
+        io_mod.setEnvironMap(&self.env);
+    }
+
+    fn deinit(self: *SymlinkFixture, alloc: std.mem.Allocator) void {
+        io_mod.resetEnvironForTest();
+        self.env.deinit();
+        alloc.free(self.top);
+        self.tmp.cleanup();
+    }
+
+    /// Makes `link`, relative to the top folder, a symlink to `target`, also relative to it.
+    fn link(self: *SymlinkFixture, alloc: std.mem.Allocator, target: []const u8, link_path: []const u8, is_directory: bool) !void {
+        const absolute = try std.Io.Dir.path.join(alloc, &.{ self.top, target });
+        defer alloc.free(absolute);
+        try self.tmp.dir.symLink(io_mod.getIo(), absolute, link_path, .{ .is_directory = is_directory });
+    }
+
+    fn write(self: *SymlinkFixture, path: []const u8) !void {
+        try self.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = path, .data = "{}" });
+    }
+
+    fn classifyAt(self: *SymlinkFixture, alloc: std.mem.Allocator, relative: []const u8) !Control {
+        const target = try std.Io.Dir.path.join(alloc, &.{ self.top, relative });
+        defer alloc.free(target);
+        const workspace = try std.Io.Dir.path.join(alloc, &.{ self.top, "workspace" });
+        defer alloc.free(workspace);
+        return classify(alloc, workspace, target);
+    }
+};
+
+test "a control file or folder that is a symlink is the file it points to" {
+    const alloc = std.testing.allocator;
+    var fx: SymlinkFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    const io = io_mod.getIo();
+
+    // A symlinked agents folder, reached through a chain of two links.
+    try fx.tmp.dir.createDirPath(io, "home/dotfiles/agents-real");
+    try fx.link(alloc, "home/dotfiles/agents-real", "home/dotfiles/agents-hop", true);
+    try fx.link(alloc, "home/dotfiles/agents-hop", "home/.fx/agents", true);
+    // One agent's folder and one agent's file that are symlinks themselves.
+    try fx.tmp.dir.createDirPath(io, "home/dotfiles/helper");
+    try fx.link(alloc, "home/dotfiles/helper", "home/dotfiles/agents-real/helper", true);
+    try fx.tmp.dir.createDirPath(io, "home/dotfiles/agents-real/writer");
+    try fx.write("home/dotfiles/writer-prompt.md");
+    try fx.link(alloc, "home/dotfiles/writer-prompt.md", "home/dotfiles/agents-real/writer/prompt.md", false);
+    // Symlinked files, a symlinked sandbox folder, and a dangling symlink at mcp.json.
+    try fx.write("home/dotfiles/hooks-real.json");
+    try fx.link(alloc, "home/dotfiles/hooks-real.json", "home/.fx/hooks.json", false);
+    try fx.write("home/dotfiles/settings-real.json");
+    try fx.link(alloc, "home/dotfiles/settings-real.json", "home/.fx/settings.json", false);
+    try fx.tmp.dir.createDirPath(io, "home/dotfiles/sandbox-real");
+    try fx.link(alloc, "home/dotfiles/sandbox-real", "home/.fx/sandbox", true);
+    try fx.link(alloc, "home/dotfiles/mcp-not-yet.json", "home/.fx/mcp.json", false);
+    // A project whose .fx folder is a symlink.
+    try fx.tmp.dir.createDirPath(io, "home/dotfiles/project-fx");
+    try fx.link(alloc, "home/dotfiles/project-fx", "workspace/.fx", true);
+
+    const Case = struct { path: []const u8, control: Control };
+    const cases = [_]Case{
+        .{ .path = "home/dotfiles/agents-real/evil/profile.json", .control = .person_only },
+        .{ .path = "home/dotfiles/agents-real/Evil/PROFILE.json", .control = .person_only },
+        .{ .path = "home/dotfiles/helper/profile.json", .control = .person_only },
+        .{ .path = "home/dotfiles/writer-prompt.md", .control = .person_only },
+        .{ .path = "home/dotfiles/hooks-real.json", .control = .person_only },
+        .{ .path = "home/dotfiles/settings-real.json", .control = .settings },
+        .{ .path = "home/dotfiles/sandbox-real/config.json", .control = .person_only },
+        .{ .path = "home/dotfiles/mcp-not-yet.json", .control = .person_only },
+        .{ .path = "home/dotfiles/project-fx/hooks.json", .control = .person_only },
+        // The places under fx's folder still count, as before.
+        .{ .path = "home/.fx/mcp.json", .control = .person_only },
+        .{ .path = "home/.fx/settings.json", .control = .settings },
+    };
+    for (cases) |case| {
+        std.testing.expectEqual(case.control, try fx.classifyAt(alloc, case.path)) catch |err| {
+            std.debug.print("path {s}\n", .{case.path});
+            return err;
+        };
+    }
+}
+
+test "a file in the same dotfiles folder that no control file points to is not a control file" {
+    const alloc = std.testing.allocator;
+    var fx: SymlinkFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    const io = io_mod.getIo();
+    try fx.tmp.dir.createDirPath(io, "home/dotfiles/agents");
+    try fx.link(alloc, "home/dotfiles/agents", "home/.fx/agents", true);
+    try fx.write("home/dotfiles/hooks-real.json");
+    try fx.link(alloc, "home/dotfiles/hooks-real.json", "home/.fx/hooks.json", false);
+    try fx.tmp.dir.createDirPath(io, "home/dotfiles/sandbox");
+    try fx.link(alloc, "home/dotfiles/sandbox", "home/.fx/sandbox", true);
+
+    for ([_][]const u8{
+        "home/dotfiles/notes.md",
+        "home/dotfiles/mcp.json",
+        "home/dotfiles/settings.json",
+        "home/dotfiles/hooks.json",
+        "home/dotfiles/agents/README.md",
+        "home/dotfiles/agents/reviewer/notes.md",
+        "home/dotfiles/agents/profile.json",
+        "home/dotfiles/sandbox/other.json",
+        "workspace/notes.md",
+    }) |path| {
+        std.testing.expectEqual(Control.none, try fx.classifyAt(alloc, path)) catch |err| {
+            std.debug.print("path {s}\n", .{path});
+            return err;
+        };
+    }
 }
