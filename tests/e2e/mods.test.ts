@@ -1837,8 +1837,8 @@ describe("mods change a running fx", () => {
       await session.waitForText("live reply 2", TIMEOUT_MS);
       await session.waitForComposer(TIMEOUT_MS);
       await session.sendText("/skills list");
-      // "Workspace" is a filter label of the menu, so the menu has drawn before the list is checked.
-      const pane = await waitForPane(session, p => p.includes("Workspace"));
+      // The title shows the "< All >" tab, so the menu has drawn before the list is checked.
+      const pane = await waitForPane(session, p => p.includes("< All >"));
       expect(pane).not.toContain("live-check");
     } finally {
       if (session) await session.kill();

@@ -29,6 +29,7 @@ import { rotateFxLogin, startFakeIssuer, storedFxLoginToken, writeFxLogin } from
 import { anyFxLoginStored, fxLoginCredentialPath, fxLoginStoreSnapshot, signInKeyedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
 import { parseCompleteJsonlLines, rootSessionIds, savedText, sessionDir } from "./saved-sessions";
 import {
+  composerContains,
   FAKE_GATEWAY_MODEL,
   type FakeGatewayResponse,
   fakeGatewayFinalText,
@@ -591,6 +592,9 @@ function startFakeOAuth(
      * authorization_pending until this approves the code, as a person does
      * in the browser. */
     approveDeviceCode?: (code: string) => boolean;
+    /** Holds every device code token answer until it settles, as a token
+     * request already on the wire. */
+    tokenGate?: Promise<void>;
   } = {},
 ) {
   const providerDetail = `provider rejected ${LOGIN_TOKEN}, ${ENV_TOKEN}, and seeded-refresh-token`;
@@ -658,6 +662,9 @@ function startFakeOAuth(
           recordedRequest.grantType = typeof grantType === "string" ? grantType : undefined;
           if (grantType === "refresh_token") {
             await options.beforeRefreshResponse?.();
+          }
+          if (options.tokenGate && grantType === "urn:ietf:params:oauth:grant-type:device_code") {
+            await options.tokenGate;
           }
           if (options.expireDeviceCode && grantType === "urn:ietf:params:oauth:grant-type:device_code") {
             return Response.json({ error: "expired_token" }, { status: 400 });
@@ -6193,6 +6200,67 @@ tmuxTest(
     const closed = await session.waitForPane((pane) => !pane.includes("Vercel team · Search:") && pane.includes("fx 2/2"), TIMEOUT);
     expect(closed).toContain("session forked");
     expect(readFileSync(tracePath, "utf8")).not.toContain("signed in; continuing the waiting request");
+    expect(completionRequestsWith("FORK_SIGN_IN_CHILD_DONE")).toHaveLength(1);
+    expect(session.isAlive()).toBe(true);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+// The deep review of #6142: a turn of the original session waits, hidden, for
+// a Vercel sign-in. The fork on screen signs out of its fx login, which leaves
+// no selection, and another fx session then saves another Vercel account's
+// login before its team is chosen. That login names no team, and nothing ties
+// it to the hidden turn, so the turn never sends it with its own team.
+tmuxTest(
+  "a hidden turn waiting for a Vercel sign-in never sends another account's login that names no team, after the fork on screen signed out",
+  async () => {
+    const tracePath = await openForkQuestionOverSignInWait("fx-tui-fork-teamless-login-", {
+      env: { FX_TRACE_SCOPES: "input,auth,host,recovery,gateway" },
+    });
+    await session.sendKeys("n");
+    await session.waitForPane((pane) => pane.includes("session forked") && pane.includes("Vercel team · Search:"), TIMEOUT);
+    await waitForTrace(tracePath, "instance_launched");
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => !pane.includes("Vercel team · Search:") && pane.includes("fx 2/2"), TIMEOUT);
+    await session.sendKeys("C-u");
+    await session.sendText("/logout vercel");
+    await session.waitForText("Signed out of fx.", TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+
+    // Another fx session signs in to another Vercel account and saves the
+    // login before the person chooses a team there.
+    const otherToken = "other-account-teamless-token";
+    const authPath = join(home!, ".fx", "auth.json");
+    const traceBeforeSave = readFileSync(tracePath, "utf8").length;
+    writeFileSync(
+      authPath,
+      JSON.stringify({
+        version: 1,
+        issuer: oauth!.issuerUrl,
+        client_id: "test-client",
+        access_token: otherToken,
+        refresh_token: "other-account-refresh-token",
+        expires_at_ms: Date.now() + 60 * 60 * 1000,
+        scope: "openid",
+        token_type: "Bearer",
+      }) + "\n",
+      { mode: 0o600 },
+    );
+    chmodSync(authPath, 0o600);
+
+    // The hidden turn's watch reads the saved login about once a second.
+    // It either refuses it or sends it; both end the wait.
+    const traceSinceSave = () => readFileSync(tracePath, "utf8").slice(traceBeforeSave);
+    const sentOtherToken = () =>
+      gateway!.requests
+        .filter((request) => request.headers.get("authorization") === `Bearer ${otherToken}`)
+        .map((request) => ({ team: request.headers.get("x-vercel-ai-gateway-team"), waitedTurn: request.body.includes("FORK_SIGN_IN_CHILD_DONE") }));
+    const refused = /event=credential_refresh_failed .*source=fx_login mode=stored err=CredentialAuthorityChanged/;
+    await waitUntil(() => refused.test(traceSinceSave()) || sentOtherToken().length > 0, "the hidden turn's check of the saved login");
+    expect(sentOtherToken()).toEqual([]);
+    expect(traceSinceSave()).toMatch(refused);
+    expect(traceSinceSave()).not.toContain("signed in; continuing the waiting request");
     expect(completionRequestsWith("FORK_SIGN_IN_CHILD_DONE")).toHaveLength(1);
     expect(session.isAlive()).toBe(true);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -16741,6 +16809,49 @@ tmuxTest("Esc after Vercel granted a /login revokes the new login", async () => 
     await session.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
     await session.sendKeys("Enter");
     await cancelGrantedSignIn(() => { approved = true; }, null, release);
+  } finally {
+    release();
+  }
+}, 60_000);
+
+tmuxTest("Esc while the /login token request is on the wire ends the sign-in at once and saves nothing", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-tui-login-cancel-held-poll-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  gateway = startFakeGateway([]);
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
+    teams: [SAVED_TEAM],
+    tokenGate: held,
+  });
+  try {
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl);
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("/login");
+    await session.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"), TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
+    await session.sendKeys("Enter");
+    await session.waitForText("TEST-CODE", TIMEOUT);
+    await session.waitForPane(() => oauth!.requests.some((request) => request.path === "/oauth/token"), TIMEOUT);
+
+    // The cancel never waits for the poll; the strict input loop guard ends
+    // fx on a wait there.
+    await session.sendKeys("Escape");
+    await session.waitForPane((pane) => !pane.includes("TEST-CODE"), TIMEOUT);
+    await session.waitForComposer(TIMEOUT);
+
+    // The cancel stopped the request on the wire, so the answer Vercel sends
+    // now reaches nothing, and fx asks no more.
+    release();
+    await session.sendText("/status");
+    await session.waitForText("Auth", TIMEOUT);
+    expect(oauth.requests.filter((request) => request.path === "/oauth/token")).toHaveLength(1);
+    expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
+    const transcript = collapsedText(await session.captureFullScrollback());
+    expect(transcript).not.toContain("Signed in to Vercel.");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
   } finally {
     release();
   }

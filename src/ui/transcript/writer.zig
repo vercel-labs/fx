@@ -79,7 +79,6 @@ fn writeTranscriptBytesInternal(
     // preparation sees the same pending layout as recorded writes.
     if (record) {
         try self.assertCanMutateTranscript();
-        self.notebook.transcript_cache_origin_untrimmed = false;
         _ = try transcript_store.appendCappedWithinCapacity(
             &self.notebook.transcript,
             alloc,
@@ -88,6 +87,7 @@ fn writeTranscriptBytesInternal(
             &self.notebook.replaceable_last_line,
             &self.notebook.replaceable_start,
         );
+        self.notebook.transcript_cache_origin_untrimmed = false;
         if (self.notebook.replaceable_last_line) {
             debug_trace.logf("transcript.replaceable_flip", "writeTranscriptBytes appended non-replaceable, text_bytes={d}", .{text.len});
         }

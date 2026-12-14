@@ -16,6 +16,7 @@ const process_provider_mod = @import(
 const process_tree = @import("../execution/process_tree.zig");
 const io_mod = @import("../shared/io.zig");
 const child_env = @import("../child_env/child_env.zig");
+const env_secrets = @import("../config/env_secrets.zig");
 const env_settings = @import("../config/env_settings.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -1897,10 +1898,12 @@ const Session = struct {
         // The launcher and the shell it starts take this environment. The
         // user's startup files run in that shell before the bootstrap, so it
         // never gets the `fx mcp call` access an outer fx's command gave this
-        // fx (`child_env.removeBridgeNames`).
+        // fx (`child_env.removeBridgeNames`), nor fx's secrets under the
+        // agent's rule; a startup file can still set one again.
         var environment = try io_mod.cloneEnvironMap(self.alloc);
         defer environment.deinit();
         child_env.removeBridgeNames(&environment);
+        _ = env_secrets.removeFrom(&environment);
         // The launcher makes its own session; the door lists it as a
         // terminal's launcher until `reapLauncher` or `deinit` collects it.
         // No signal from fx reaches it: a close ends the terminal by its own

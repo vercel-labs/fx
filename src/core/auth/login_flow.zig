@@ -716,6 +716,9 @@ pub const SignInRuntimeDeps = struct {
     /// that team's sign-in, such as its SAML single sign-on. Borrowed from
     /// `ctx`, which outlives the flow.
     device_team_id: ?[]const u8 = null,
+    /// Where the attempt writes the address of its own cancel flag before
+    /// its worker starts, for a `ctx` that checks it.
+    cancel_slot: ?**std.atomic.Value(bool) = null,
 };
 
 /// What a team sign-in needs besides the sign-in itself.
@@ -841,19 +844,139 @@ pub const DiscardedSignIn = struct {
     }
 };
 
+/// Tokens a retired sign-in attempt dropped after its provider granted them,
+/// with the source that attempt signed in to, so the caller revokes them as
+/// that source even after a newer sign-in started (`SignInRuntime.takeLate`).
+pub const LateSignIn = struct {
+    tokens: DiscardedSignIn,
+    source: credentials.Source,
+};
+
+/// One sign-in attempt, from its start to its end, with everything its worker
+/// uses: its flow, its deps and their context, its own cancel flag, and the
+/// tokens it drops. The worker reaches the runtime only to publish, under the
+/// runtime's mutex, while the attempt is still the current one, so a cancel
+/// retires an attempt at once and never waits for its poll (R2.1).
+const Attempt = struct {
+    alloc: Allocator,
+    deps: SignInRuntimeDeps,
+    flow: ?PreparedLogin,
+    poll_state: ?LoginPollState,
+    /// The source the attempt signs in to, for revoking what it drops.
+    source: credentials.Source,
+    cancel: std.atomic.Value(bool) = .init(false),
+    /// A token the poll got after the cancel (`LoginPollDeps.granted_after_cancel`).
+    /// Only the worker writes it.
+    granted_after_cancel: ?oauth.TokenSet = null,
+    /// The tokens the attempt dropped after its provider granted them. Only
+    /// the worker writes it, until the attempt ended.
+    discarded: ?DiscardedSignIn = null,
+    /// Whether the attempt saved its sign-in, for `deps.finish`.
+    saved: bool = false,
+    finish_told: bool = false,
+    /// Set as the worker's last step; a cooperative attempt sets it when it
+    /// ends.
+    done: std.Io.Event = .unset,
+    future: ?std.Io.Future(void) = null,
+    /// The next attempt on `SignInRuntime.retired`.
+    next: ?*Attempt = null,
+
+    /// Any thread that frees an attempt may reap it.
+    const struct_alloc = std.heap.c_allocator;
+
+    fn create(alloc: Allocator, prepared: ?PreparedLogin, deps: SignInRuntimeDeps, poll_state: ?LoginPollState, source: credentials.Source) Allocator.Error!*Attempt {
+        const attempt = try struct_alloc.create(Attempt);
+        attempt.* = .{ .alloc = alloc, .deps = deps, .flow = prepared, .poll_state = poll_state, .source = source };
+        attempt.deps.poll.cancel_flag = &attempt.cancel;
+        attempt.deps.poll.granted_after_cancel = &attempt.granted_after_cancel;
+        if (attempt.deps.cancel_slot) |slot| slot.* = &attempt.cancel;
+        return attempt;
+    }
+
+    fn cancelled(self: *const Attempt) bool {
+        return self.cancel.load(.seq_cst);
+    }
+
+    /// Tells `deps.finish` once how the attempt ended, outside the runtime's
+    /// lock. A disconnected browser cannot turn a committed credential into a
+    /// failed sign-in.
+    fn tellFinish(self: *Attempt) void {
+        if (self.finish_told) return;
+        self.finish_told = true;
+        const finish = self.deps.finish orelse return;
+        finish(self.deps.ctx, self.alloc, self.saved);
+    }
+
+    /// Keeps a copy of a token set's secrets that a cancel or a failed
+    /// completion dropped, for the caller to revoke. On the worker.
+    fn keepDiscardedToken(self: *Attempt, token: *const oauth.TokenSet) void {
+        const flow = if (self.flow) |*prepared| prepared else return;
+        if (self.discarded != null or token.access_token.len == 0) return;
+        self.discarded = DiscardedSignIn.copy(self.alloc, token.access_token, token.refresh_token, flow.metadata.issuer, flow.client_id) catch {
+            debug_trace.logf("auth", "sign-in dropped granted tokens it did not save reason=out_of_memory", .{});
+            return;
+        };
+        debug_trace.logf("auth", "sign-in kept granted tokens it did not save to revoke them", .{});
+    }
+
+    /// `keepDiscardedToken` for a completion, which holds the tokens once
+    /// the provider's completion took them out of the token set.
+    fn keepDiscardedCompletion(self: *Attempt, completion: *const SignInCompletion) void {
+        if (self.discarded != null) return;
+        self.discarded = DiscardedSignIn.ofCompletion(self.alloc, completion) catch {
+            debug_trace.logf("auth", "sign-in dropped granted tokens after cancel reason=out_of_memory", .{});
+            return;
+        };
+        if (self.discarded != null) debug_trace.logf("auth", "sign-in kept granted tokens after cancel to revoke them", .{});
+    }
+
+    /// Moves the token the poll got after a cancel into `discarded`.
+    fn keepGrantedAfterCancel(self: *Attempt) void {
+        var token = self.granted_after_cancel orelse return;
+        self.granted_after_cancel = null;
+        defer token.deinit(self.alloc);
+        self.keepDiscardedToken(&token);
+    }
+
+    /// Frees the attempt once it ended, and returns the tokens it dropped,
+    /// which the caller now owns.
+    fn destroy(self: *Attempt) ?DiscardedSignIn {
+        self.tellFinish();
+        self.keepGrantedAfterCancel();
+        const discarded = self.discarded;
+        if (self.flow) |*prepared| prepared.deinit(self.alloc);
+        if (self.deps.deinit_ctx) |deinit_ctx| deinit_ctx(self.deps.ctx, self.alloc);
+        struct_alloc.destroy(self);
+        return discarded;
+    }
+
+    /// Awaits the ended worker, as a finished wait, then frees the attempt.
+    fn reap(self: *Attempt) ?DiscardedSignIn {
+        if (self.future) |*future| {
+            const finished_wait = input_loop_guard.beginFinishedWait(self.done.isSet());
+            future.await(io_mod.getIo());
+            finished_wait.end();
+        }
+        return self.destroy();
+    }
+};
+
 pub const SignInRuntime = struct {
     const Self = @This();
 
     mutex: std.Io.Mutex = .init,
     state_changed: std.Io.Condition = .init,
-    thread: ?std.Thread = null,
-    cancel_requested: std.atomic.Value(bool) = .init(false),
     state: SignInState = .idle,
-    flow: ?PreparedLogin = null,
     completion: ?SignInCompletion = null,
     failure: ?anyerror = null,
-    poll_state: ?LoginPollState = null,
-    deps: SignInRuntimeDeps = .{},
+    /// The running attempt. Guarded by `mutex`.
+    attempt: ?*Attempt = null,
+    /// Attempts a cancel stopped, which may still run. Each is freed once it
+    /// ended (`reapRetired`), and its late tokens go to `late`.
+    retired: ?*Attempt = null,
+    /// The source the next attempt signs in to; the caller sets it before a
+    /// start, so a retired attempt's late tokens are revoked as that source.
+    source: credentials.Source = .fx_login,
     /// Set once when a device code requested on the worker becomes ready, so
     /// the input loop can open the browser for it.
     browser_pending: bool = false,
@@ -861,13 +984,12 @@ pub const SignInRuntime = struct {
     /// that waits for this sign-in can tell the login it saved, before its
     /// team is chosen, from one another fx process saved. Guarded by `mutex`.
     saved_token_digest: ?[std.crypto.hash.sha2.Sha256.digest_length]u8 = null,
-    /// A token the poll got after a cancel (`LoginPollDeps.granted_after_cancel`).
-    /// Only the worker writes it, until `cancel` joins the worker.
-    granted_after_cancel: ?oauth.TokenSet = null,
-    /// The tokens of the sign-in that a cancel or a failed completion
-    /// dropped, until `takeDiscarded`. Only the worker writes it, until
-    /// `cancel` or `pollTransition` joins the worker.
+    /// The tokens of the sign-in that a failed completion dropped, until
+    /// `takeDiscarded`. Set when its attempt ended (`pollTransition`).
     discarded: ?DiscardedSignIn = null,
+    /// The tokens retired attempts dropped, each with its source, until
+    /// `takeLate`.
+    late: std.ArrayList(LateSignIn) = .empty,
 
     /// Starts an fx login sign-in. On native hosts the issuer discovery and
     /// device-code request run on the sign-in worker, so the input loop never
@@ -916,7 +1038,8 @@ pub const SignInRuntime = struct {
             .team_id = team_id,
             .checker = options.checker,
             .checker_deinit = options.checker_deinit,
-            .cancel_flag = &self.cancel_requested,
+            // The attempt's own flag, through `cancel_slot`.
+            .cancel_flag = undefined,
         };
         // From here the deps own the context: every path frees it.
         return self.startPreparedWithMode(alloc, null, .{
@@ -926,6 +1049,7 @@ pub const SignInRuntime = struct {
             .complete = completeTeamSignIn,
             .save = saveTeamSignIn,
             .device_team_id = context.team_id,
+            .cancel_slot = &context.cancel_flag,
         }, false);
     }
 
@@ -974,6 +1098,7 @@ pub const SignInRuntime = struct {
         deps: SignInRuntimeDeps,
         comptime cooperative: bool,
     ) !bool {
+        self.reapRetired();
         const poll_state = if (cooperative) poll: {
             const device = if (prepared) |value| value.device else return error.LoginFlowMissing;
             break :poll LoginPollState.init(deps.poll, device) catch |err| {
@@ -982,85 +1107,167 @@ pub const SignInRuntime = struct {
                 return err;
             };
         } else null;
-        self.mutex.lockUncancelable(io_mod.getIo());
-        if (self.thread != null or self.state == .polling or self.completion != null) {
-            self.mutex.unlock(io_mod.getIo());
+        const attempt = Attempt.create(alloc, prepared, deps, poll_state, self.source) catch |err| {
             releasePrepared(alloc, prepared);
             if (deps.deinit_ctx) |deinit_ctx| deinit_ctx(deps.ctx, alloc);
+            return err;
+        };
+        self.mutex.lockUncancelable(io_mod.getIo());
+        if (self.attempt != null or self.state == .polling or self.completion != null) {
+            self.mutex.unlock(io_mod.getIo());
+            // It never ran, so it has nothing to tell `deps.finish`.
+            attempt.finish_told = true;
+            _ = attempt.destroy();
             return false;
         }
         self.dropDiscarded(alloc);
         self.state = .polling;
         self.failure = null;
-        self.flow = prepared;
+        self.attempt = attempt;
         self.browser_pending = false;
         self.saved_token_digest = null;
-        self.poll_state = poll_state;
-        self.deps = deps;
-        self.deps.poll.cancel_flag = &self.cancel_requested;
-        self.deps.poll.granted_after_cancel = &self.granted_after_cancel;
-        self.cancel_requested.store(false, .seq_cst);
         self.mutex.unlock(io_mod.getIo());
 
         if (cooperative) return true;
-        self.thread = std.Thread.spawn(.{}, workerMain, .{ self, alloc }) catch |err| {
+        attempt.future = io_mod.getIo().concurrent(run, .{ self, attempt }) catch |err| {
             self.mutex.lockUncancelable(io_mod.getIo());
+            self.attempt = null;
             self.state = .idle;
             self.mutex.unlock(io_mod.getIo());
-            self.clearFlow(alloc);
+            attempt.finish_told = true;
+            if (attempt.destroy()) |dropped| {
+                var tokens = dropped;
+                tokens.deinit(alloc);
+            }
             return err;
         };
         return true;
     }
 
+    /// Stops the running sign-in and returns at once: its attempt goes on
+    /// `retired` and its worker ends on its own (R2.1). Whatever it gets
+    /// after this is dropped, and any tokens its provider grants it reach
+    /// `takeLate` once it ended, for the caller to revoke.
     pub fn cancel(self: *Self, alloc: Allocator) bool {
-        self.cancel_requested.store(true, .seq_cst);
         self.mutex.lockUncancelable(io_mod.getIo());
+        const attempt = self.attempt;
+        self.attempt = null;
+        if (attempt) |running| running.cancel.store(true, .seq_cst);
         const cancelled = self.state == .polling;
         if (cancelled) {
             self.state = .cancelled;
             self.state_changed.broadcast(io_mod.getIo());
         }
-        const thread = self.thread;
-        self.thread = null;
+        self.browser_pending = false;
         self.mutex.unlock(io_mod.getIo());
 
-        if (comptime !host_target.is_wasm) {
-            if (thread) |handle| {
-                const known = input_loop_guard.beginKnownWait(.sign_in_cancel_join, &.{.thread_join});
-                defer known.end();
-                input_loop_guard.noteBlockingWork(.thread_join);
-                handle.join();
+        if (attempt) |running| {
+            if (running.future == null) {
+                // A cooperative attempt runs only on this thread, so it
+                // ended; its tokens stay for `takeDiscarded`.
+                if (running.destroy()) |dropped| self.keepDropped(alloc, dropped);
+            } else {
+                running.next = self.retired;
+                self.retired = running;
             }
         }
-        self.clearFlow(alloc);
+        self.reapRetired();
         return cancelled;
     }
 
+    /// For the owner's end, off the input loop: stops the sign-in, awaits
+    /// every attempt, and drops the tokens nobody took.
     pub fn deinit(self: *Self, alloc: Allocator) void {
         _ = self.cancel(alloc);
+        self.awaitRetired(null);
         if (self.completion) |*selection| selection.deinit(alloc);
         self.completion = null;
         self.dropDiscarded(alloc);
+        for (self.late.items) |*late| {
+            debug_trace.logf("auth", "sign-in dropped granted tokens reason=not_taken", .{});
+            late.tokens.deinit(alloc);
+        }
+        self.late.deinit(std.heap.c_allocator);
+        self.late = .empty;
         self.failure = null;
         self.state = .idle;
     }
 
-    /// Hands over the tokens of the sign-in that a cancel or a failed
-    /// completion dropped, for the caller to revoke. Call it after `cancel`,
-    /// which ends the worker.
+    /// Frees each retired attempt that ended, and keeps its late tokens for
+    /// `takeLate`. Its await finds it done.
+    fn reapRetired(self: *Self) void {
+        var link = &self.retired;
+        while (link.*) |attempt| {
+            if (!attempt.done.isSet()) {
+                link = &attempt.next;
+                continue;
+            }
+            link.* = attempt.next;
+            const source = attempt.source;
+            const alloc = attempt.alloc;
+            const dropped = attempt.reap() orelse continue;
+            self.late.append(std.heap.c_allocator, .{ .tokens = dropped, .source = source }) catch {
+                debug_trace.logf("auth", "sign-in dropped late granted tokens reason=out_of_memory", .{});
+                var tokens = dropped;
+                tokens.deinit(alloc);
+            };
+        }
+    }
+
+    /// Waits for every retired attempt to end, until the awake-clock time
+    /// `deadline_ms` when one is given, and frees each one that did. Off the
+    /// input loop: for the owner's end, the process's exit, and the CLI.
+    pub fn awaitRetired(self: *Self, deadline_ms: ?i64) void {
+        const io = io_mod.getIo();
+        var attempt = self.retired;
+        while (attempt) |waiting| : (attempt = waiting.next) {
+            if (deadline_ms) |limit| {
+                while (!waiting.done.isSet()) {
+                    const left_ms = limit - io_mod.awakeMilliTimestamp();
+                    if (left_ms <= 0) break;
+                    const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromMilliseconds(left_ms), .clock = .awake });
+                    // A spurious wakeup also reports a timeout, so the clock decides.
+                    waiting.done.waitTimeout(io, .{ .deadline = deadline }) catch |err| switch (err) {
+                        error.Timeout => {},
+                        error.Canceled => break,
+                    };
+                }
+                if (!waiting.done.isSet()) debug_trace.logf("auth", "sign-in attempt left running reason=exit_deadline", .{});
+            } else {
+                waiting.done.waitUncancelable(io);
+            }
+        }
+        self.reapRetired();
+    }
+
+    /// Hands over the tokens of the sign-in that a failed completion dropped,
+    /// for the caller to revoke.
     pub fn takeDiscarded(self: *Self) ?DiscardedSignIn {
         const discarded = self.discarded;
         self.discarded = null;
         return discarded;
     }
 
-    /// Keeps the tokens of the sign-in that a cancel or a failed completion
+    /// Hands over the tokens one retired attempt dropped, with the source it
+    /// signed in to, once it ended. The caller revokes them.
+    pub fn takeLate(self: *Self) ?LateSignIn {
+        self.reapRetired();
+        return self.late.pop();
+    }
+
+    /// Keeps the tokens of every sign-in that a cancel or a failed completion
     /// dropped, without a lease, so the next `fx login`, `fx logout`, or TUI
     /// start revokes them. For a caller that exits next, such as a CLI
-    /// sign-in. Call it after `cancel`.
+    /// sign-in: it waits for every retired attempt first. Call it after
+    /// `cancel`.
     pub fn keepDiscarded(self: *Self, alloc: Allocator, source: pending_revocation.Source) void {
-        var discarded = self.takeDiscarded() orelse return;
+        self.awaitRetired(null);
+        if (self.takeDiscarded()) |dropped| keepUnleasedTokens(alloc, source, dropped);
+        while (self.late.pop()) |late| keepUnleasedTokens(alloc, source, late.tokens);
+    }
+
+    fn keepUnleasedTokens(alloc: Allocator, source: pending_revocation.Source, dropped: DiscardedSignIn) void {
+        var discarded = dropped;
         defer discarded.deinit(alloc);
         if (comptime host_target.is_wasm) return;
         const tokens = discarded.keptTokens(source) orelse {
@@ -1072,8 +1279,6 @@ pub const SignInRuntime = struct {
     }
 
     fn dropDiscarded(self: *Self, alloc: Allocator) void {
-        if (self.granted_after_cancel) |*token| token.deinit(alloc);
-        self.granted_after_cancel = null;
         if (self.discarded) |*discarded| {
             debug_trace.logf("auth", "sign-in dropped granted tokens reason=not_taken", .{});
             discarded.deinit(alloc);
@@ -1081,41 +1286,23 @@ pub const SignInRuntime = struct {
         self.discarded = null;
     }
 
-    /// Keeps a copy of a token set's secrets that a cancel or a failed
-    /// completion dropped, for the caller to revoke. On the worker.
-    fn keepDiscardedToken(self: *Self, alloc: Allocator, flow: *const PreparedLogin, token: *const oauth.TokenSet) void {
-        if (self.discarded != null or token.access_token.len == 0) return;
-        self.discarded = DiscardedSignIn.copy(alloc, token.access_token, token.refresh_token, flow.metadata.issuer, flow.client_id) catch {
-            debug_trace.logf("auth", "sign-in dropped granted tokens it did not save reason=out_of_memory", .{});
+    /// Keeps `dropped`, the tokens of an attempt that ended while current,
+    /// for `takeDiscarded`.
+    fn keepDropped(self: *Self, alloc: Allocator, dropped: DiscardedSignIn) void {
+        if (self.discarded == null) {
+            self.discarded = dropped;
             return;
-        };
-        debug_trace.logf("auth", "sign-in kept granted tokens it did not save to revoke them", .{});
-    }
-
-    /// `keepDiscardedToken` for a completion, which holds the tokens once
-    /// the provider's completion took them out of the token set.
-    fn keepDiscardedCompletion(self: *Self, alloc: Allocator, completion: *const SignInCompletion) void {
-        if (self.discarded != null) return;
-        self.discarded = DiscardedSignIn.ofCompletion(alloc, completion) catch {
-            debug_trace.logf("auth", "sign-in dropped granted tokens after cancel reason=out_of_memory", .{});
-            return;
-        };
-        if (self.discarded != null) debug_trace.logf("auth", "sign-in kept granted tokens after cancel to revoke them", .{});
-    }
-
-    /// Moves the token the poll got after a cancel into `discarded`.
-    fn keepGrantedAfterCancel(self: *Self, alloc: Allocator, flow: *const PreparedLogin) void {
-        var token = self.granted_after_cancel orelse return;
-        self.granted_after_cancel = null;
-        defer token.deinit(alloc);
-        self.keepDiscardedToken(alloc, flow, &token);
+        }
+        var extra = dropped;
+        extra.deinit(alloc);
     }
 
     pub fn snapshot(self: *const Self) SignInSnapshot {
         const mutable = @constCast(self);
         mutable.mutex.lockUncancelable(io_mod.getIo());
         defer mutable.mutex.unlock(io_mod.getIo());
-        const flow = self.flow orelse return .{
+        const attempt = self.attempt;
+        const flow = (if (attempt) |running| running.flow else null) orelse return .{
             .state = self.state,
             .preparing = self.state == .polling,
         };
@@ -1124,7 +1311,7 @@ pub const SignInRuntime = struct {
             .verification_uri = flow.device.verification_uri,
             .verification_uri_complete = flow.device.verification_uri_complete,
             .user_code = flow.device.user_code,
-            .accepts_manual_code = self.deps.submit_manual_code != null,
+            .accepts_manual_code = attempt.?.deps.submit_manual_code != null,
         };
     }
 
@@ -1132,34 +1319,45 @@ pub const SignInRuntime = struct {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         if (self.state != .polling) return false;
-        const submit = self.deps.submit_manual_code orelse return false;
-        try submit(self.deps.ctx, alloc, code);
+        const attempt = self.attempt orelse return false;
+        const submit = attempt.deps.submit_manual_code orelse return false;
+        try submit(attempt.deps.ctx, alloc, code);
         return true;
     }
 
     pub fn browserUrlAlloc(self: *Self, alloc: Allocator) !?[]u8 {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        const flow = self.flow orelse return null;
+        const attempt = self.attempt orelse return null;
+        const flow = attempt.flow orelse return null;
         const url = flow.device.verification_uri_complete orelse flow.device.verification_uri;
         return try alloc.dupe(u8, url);
     }
 
+    /// Takes the sign-in's end once its attempt ended, and frees each retired
+    /// attempt that ended.
     pub fn pollTransition(self: *Self, alloc: Allocator) SignInTransition {
+        self.reapRetired();
         self.mutex.lockUncancelable(io_mod.getIo());
         const terminal = switch (self.state) {
             .succeeded, .failed, .cancelled => true,
             .idle, .polling => false,
         };
-        const thread = if (terminal) self.thread else null;
-        if (terminal) self.thread = null;
+        // The attempt that ended is freed once its worker returned; a
+        // cancelled one is already retired.
+        const ended = if (terminal) self.attempt else null;
+        if (ended) |attempt| {
+            if (!attempt.done.isSet()) {
+                self.mutex.unlock(io_mod.getIo());
+                return .none;
+            }
+            self.attempt = null;
+        }
         self.mutex.unlock(io_mod.getIo());
         if (!terminal) return .none;
-
-        if (comptime !host_target.is_wasm) {
-            if (thread) |handle| handle.join();
+        if (ended) |attempt| {
+            if (attempt.reap()) |dropped| self.keepDropped(alloc, dropped);
         }
-        self.clearFlow(alloc);
 
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -1197,6 +1395,7 @@ pub const SignInRuntime = struct {
                 self.mutex.unlock(io);
                 return error.TimedOut;
             }
+            const ending = if (self.state != .polling) self.attempt else null;
             const wait_err: ?anyerror = while (self.state == .polling) {
                 const now = std.Io.Clock.Timestamp.now(io, .awake);
                 const remaining = now.durationTo(deadline);
@@ -1208,57 +1407,67 @@ pub const SignInRuntime = struct {
             } else null;
             self.mutex.unlock(io);
             if (wait_err) |err| return err;
+            // An attempt that published its end returns next.
+            if (ending) |attempt| attempt.done.waitUncancelable(io);
         }
+    }
+
+    /// The attempt is still the one the runtime runs. Under `mutex`.
+    fn currentLocked(self: *const Self, attempt: *const Attempt) bool {
+        return self.attempt == attempt and !attempt.cancelled() and self.state == .polling;
     }
 
     /// Requests the device code for a flow started without one, through a
     /// transport `cancel` can stop. Returns whether the flow can poll.
-    fn prepareFlow(self: *Self, alloc: Allocator) bool {
-        var transport: oauth_transport.Cancellable = .{ .inner = self.deps.oauth_transport, .cancel_flag = &self.cancel_requested };
+    fn prepareFlow(self: *Self, attempt: *Attempt) bool {
+        const alloc = attempt.alloc;
+        var transport: oauth_transport.Cancellable = .{ .inner = attempt.deps.oauth_transport, .cancel_flag = &attempt.cancel };
         var prepared = prepareLogin(alloc, transport.provider()) catch |err| {
-            self.publishFailure(err);
+            self.publishFailure(attempt, err);
             return false;
         };
-        if (self.deps.device_team_id) |team_id| addTeamToDevice(alloc, &prepared.device, team_id) catch |err| {
+        if (attempt.deps.device_team_id) |team_id| addTeamToDevice(alloc, &prepared.device, team_id) catch |err| {
             prepared.deinit(alloc);
-            self.publishFailure(err);
+            self.publishFailure(attempt, err);
             return false;
         };
         self.mutex.lockUncancelable(io_mod.getIo());
-        if (self.state != .polling or self.cancel_requested.load(.seq_cst)) {
+        if (!self.currentLocked(attempt)) {
             self.mutex.unlock(io_mod.getIo());
             debug_trace.logf("auth", "sign-in dropped prepared device code reason=cancelled", .{});
             var discarded = prepared;
             discarded.deinit(alloc);
             return false;
         }
-        self.flow = prepared;
+        attempt.flow = prepared;
         self.browser_pending = true;
         self.mutex.unlock(io_mod.getIo());
         return true;
     }
 
-    fn workerMain(self: *Self, alloc: Allocator) void {
-        defer self.finishAttempt(alloc);
-        if (self.flow == null and !self.prepareFlow(alloc)) return;
-        const flow = if (self.flow) |*prepared| prepared else return;
+    fn run(self: *Self, attempt: *Attempt) void {
+        defer attempt.done.set(io_mod.getIo());
+        defer attempt.tellFinish();
+        const alloc = attempt.alloc;
+        if (attempt.flow == null and !self.prepareFlow(attempt)) return;
+        const flow = if (attempt.flow) |*prepared| prepared else return;
         var prompt = BrowserOpenPrompt{ .url = flow.device.verification_uri };
         var token = pollForTokenWithDeps(
             alloc,
-            self.deps.oauth_transport,
+            attempt.deps.oauth_transport,
             flow.metadata,
             flow.client_id,
             flow.device,
             &prompt,
-            self.deps.poll,
+            attempt.deps.poll,
         ) catch |err| {
-            self.keepGrantedAfterCancel(alloc, flow);
-            self.publishFailure(err);
+            attempt.keepGrantedAfterCancel();
+            self.publishFailure(attempt, err);
             return;
         };
         defer token.deinit(alloc);
 
-        self.completeToken(alloc, &token);
+        self.completeToken(attempt, &token);
     }
 
     pub fn pulse(self: *Self, alloc: Allocator) void {
@@ -1268,23 +1477,27 @@ pub const SignInRuntime = struct {
 
     fn pulseCooperative(self: *Self, alloc: Allocator) void {
         if (self.state != .polling) return;
-        defer self.finishAttempt(alloc);
-        const flow = if (self.flow) |*prepared| prepared else return;
-        const poll_state = if (self.poll_state) |*state| state else {
-            self.publishFailure(error.LoginPollStateMissing);
+        const attempt = self.attempt orelse return;
+        defer if (self.state != .polling) {
+            attempt.tellFinish();
+            attempt.done.set(io_mod.getIo());
+        };
+        const flow = if (attempt.flow) |*prepared| prepared else return;
+        const poll_state = if (attempt.poll_state) |*state| state else {
+            self.publishFailure(attempt, error.LoginPollStateMissing);
             return;
         };
         const step = pollTokenStep(
             alloc,
-            self.deps.oauth_transport,
+            attempt.deps.oauth_transport,
             flow.metadata,
             flow.client_id,
             flow.device,
-            self.deps.poll,
+            attempt.deps.poll,
             poll_state,
         ) catch |err| {
-            self.keepGrantedAfterCancel(alloc, flow);
-            self.publishFailure(err);
+            attempt.keepGrantedAfterCancel();
+            self.publishFailure(attempt, err);
             return;
         };
         switch (step) {
@@ -1292,24 +1505,25 @@ pub const SignInRuntime = struct {
             .succeeded => |token| {
                 var owned = token;
                 defer owned.deinit(alloc);
-                self.completeToken(alloc, &owned);
+                self.completeToken(attempt, &owned);
             },
         }
     }
 
-    fn completeToken(self: *Self, alloc: Allocator, token: *oauth.TokenSet) void {
-        const flow = if (self.flow) |*prepared| prepared else {
-            self.publishFailure(error.LoginFlowMissing);
+    fn completeToken(self: *Self, attempt: *Attempt, token: *oauth.TokenSet) void {
+        const alloc = attempt.alloc;
+        const flow = if (attempt.flow) |*prepared| prepared else {
+            self.publishFailure(attempt, error.LoginFlowMissing);
             return;
         };
-        if (self.cancel_requested.load(.seq_cst)) {
+        if (attempt.cancelled()) {
             debug_trace.logf("auth", "sign-in discarded token after cancel", .{});
-            self.keepDiscardedToken(alloc, flow, token);
+            attempt.keepDiscardedToken(token);
             return;
         }
-        var transport: oauth_transport.Cancellable = .{ .inner = self.deps.oauth_transport, .cancel_flag = &self.cancel_requested };
-        var completion = self.deps.complete(
-            self.deps.ctx,
+        var transport: oauth_transport.Cancellable = .{ .inner = attempt.deps.oauth_transport, .cancel_flag = &attempt.cancel };
+        var completion = attempt.deps.complete(
+            attempt.deps.ctx,
             alloc,
             transport.provider(),
             flow.metadata.issuer,
@@ -1320,20 +1534,20 @@ pub const SignInRuntime = struct {
             // team list or an account lookup that fails or a cancel stops,
             // leaves the granted tokens in `token`: nothing saves them, so
             // they are kept for the caller to revoke.
-            self.keepDiscardedToken(alloc, flow, token);
-            self.publishFailure(err);
+            attempt.keepDiscardedToken(token);
+            self.publishFailure(attempt, err);
             return;
         };
         defer completion.deinit(alloc);
 
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        if (self.state != .polling or self.cancel_requested.load(.seq_cst)) {
+        if (!self.currentLocked(attempt)) {
             debug_trace.logf("auth", "sign-in discarded session after cancel state={t}", .{self.state});
-            self.keepDiscardedCompletion(alloc, &completion);
+            attempt.keepDiscardedCompletion(&completion);
             return;
         }
-        self.deps.save(self.deps.ctx, alloc, completion) catch |err| {
+        attempt.deps.save(attempt.deps.ctx, alloc, completion) catch |err| {
             debug_trace.logf("auth", "sign-in session save failed err={s}", .{@errorName(err)});
             self.failure = signInPersistenceError(err);
             self.state = .failed;
@@ -1341,15 +1555,16 @@ pub const SignInRuntime = struct {
             return;
         };
         if (completionAccessToken(&completion)) |access_token| self.saved_token_digest = tokenDigest(access_token);
+        attempt.saved = true;
         self.completion = completion.take();
         self.state = .succeeded;
         self.state_changed.broadcast(io_mod.getIo());
     }
 
-    fn publishFailure(self: *Self, err: anyerror) void {
+    fn publishFailure(self: *Self, attempt: *Attempt, err: anyerror) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        if (self.state != .polling or self.cancel_requested.load(.seq_cst)) {
+        if (!self.currentLocked(attempt)) {
             debug_trace.logf(
                 "auth",
                 "sign-in suppressed post-cancel failure err={s} state={t}",
@@ -1365,36 +1580,6 @@ pub const SignInRuntime = struct {
         self.failure = err;
         self.state = .failed;
         self.state_changed.broadcast(io_mod.getIo());
-    }
-
-    fn clearFlow(self: *Self, alloc: Allocator) void {
-        self.finishAttempt(alloc);
-        self.mutex.lockUncancelable(io_mod.getIo());
-        var flow = self.flow;
-        const deps = self.deps;
-        self.flow = null;
-        self.poll_state = null;
-        self.deps = .{};
-        self.browser_pending = false;
-        self.mutex.unlock(io_mod.getIo());
-        if (flow) |*prepared| prepared.deinit(alloc);
-        if (deps.deinit_ctx) |deinit_ctx| deinit_ctx(deps.ctx, alloc);
-    }
-
-    // Notify once after persistence, outside the state lock. A disconnected
-    // browser cannot turn a committed credential into a failed sign-in.
-    fn finishAttempt(self: *Self, alloc: Allocator) void {
-        self.mutex.lockUncancelable(io_mod.getIo());
-        if (self.state == .polling) {
-            self.mutex.unlock(io_mod.getIo());
-            return;
-        }
-        const finish = self.deps.finish;
-        self.deps.finish = null;
-        const ctx = self.deps.ctx;
-        const saved = self.state == .succeeded;
-        self.mutex.unlock(io_mod.getIo());
-        if (finish) |notify| notify(ctx, alloc, saved);
     }
 };
 
@@ -4582,15 +4767,15 @@ test "cooperative sign-in polls once per pulse and shares pending and slow_down 
 
     runtime.pulseCooperative(alloc);
     try std.testing.expectEqual(@as(usize, 1), state.poll.poll_index);
-    try std.testing.expectEqual(@as(i64, 1000), runtime.poll_state.?.next_poll_at_ms);
+    try std.testing.expectEqual(@as(i64, 1000), runtime.attempt.?.poll_state.?.next_poll_at_ms);
     runtime.pulseCooperative(alloc);
     try std.testing.expectEqual(@as(usize, 1), state.poll.poll_index);
 
     state.poll.now_ms = 1000;
     runtime.pulseCooperative(alloc);
     try std.testing.expectEqual(@as(usize, 2), state.poll.poll_index);
-    try std.testing.expectEqual(@as(u64, 6000), runtime.poll_state.?.interval_ms);
-    try std.testing.expectEqual(@as(i64, 7000), runtime.poll_state.?.next_poll_at_ms);
+    try std.testing.expectEqual(@as(u64, 6000), runtime.attempt.?.poll_state.?.interval_ms);
+    try std.testing.expectEqual(@as(i64, 7000), runtime.attempt.?.poll_state.?.next_poll_at_ms);
     state.poll.now_ms = 6999;
     runtime.pulseCooperative(alloc);
     try std.testing.expectEqual(@as(usize, 2), state.poll.poll_index);
@@ -4683,6 +4868,135 @@ test "cooperative sign-in store failure is traced and becomes a recoverable tran
     try std.testing.expect(std.mem.find(u8, trace, "refresh") == null);
 }
 
+/// A provider that grants `access` only once released, however the poll is
+/// cancelled, as a token request already on the wire does.
+const HeldGrant = struct {
+    access: []const u8,
+    started: std.atomic.Value(bool) = .init(false),
+    released: std.atomic.Value(bool) = .init(false),
+    save_count: std.atomic.Value(usize) = .init(0),
+
+    fn of(raw: ?*anyopaque) *HeldGrant {
+        return @ptrCast(@alignCast(raw.?));
+    }
+
+    fn deps(self: *HeldGrant) SignInRuntimeDeps {
+        return .{
+            .ctx = self,
+            .poll = .{ .ctx = self, .poll_device_token = poll },
+            .complete = complete,
+            .save = save,
+        };
+    }
+
+    fn poll(raw: ?*anyopaque, poll_alloc: Allocator, _: oauth_transport.Provider, _: oauth.Metadata, _: []const u8, _: []const u8, _: *std.atomic.Value(bool), _: std.Io.Clock.Timestamp) !oauth.PollResult {
+        const self = of(raw);
+        self.started.store(true, .seq_cst);
+        // A failed yield only spins once more.
+        while (!self.released.load(.seq_cst)) std.Thread.yield() catch {};
+        var token = try testTokenSet(poll_alloc);
+        poll_alloc.free(token.access_token);
+        token.access_token = try poll_alloc.dupe(u8, self.access);
+        return .{ .success = token };
+    }
+
+    fn complete(_: ?*anyopaque, complete_alloc: Allocator, _: oauth_transport.Provider, issuer_url: []const u8, client_id: []const u8, token: *oauth.TokenSet) !SignInCompletion {
+        return .{ .vercel = .{ .session = try take_login_session(complete_alloc, issuer_url, client_id, token, null, 0) } };
+    }
+
+    fn save(raw: ?*anyopaque, _: Allocator, _: SignInCompletion) !void {
+        _ = of(raw).save_count.fetchAdd(1, .seq_cst);
+    }
+
+    /// Releases the grant after `give_up_ms`, or once `stop` is set, so a
+    /// build whose cancel waits for the poll returns, late. For a thread of
+    /// its own.
+    fn releaseLater(self: *HeldGrant, stop: *const std.atomic.Value(bool), give_up_ms: i64) void {
+        const deadline_ms = io_mod.awakeMilliTimestamp() + give_up_ms;
+        // A failed yield only spins once more.
+        while (!stop.load(.seq_cst) and io_mod.awakeMilliTimestamp() < deadline_ms) std.Thread.yield() catch {};
+        self.released.store(true, .seq_cst);
+    }
+};
+
+test "a sign-in cancelled on the input loop returns while its poll is held" {
+    if (builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var held: HeldGrant = .{ .access = "late-access" };
+    var runtime: SignInRuntime = .{};
+    defer runtime.deinit(alloc);
+    var stop = std.atomic.Value(bool).init(false);
+    const releaser = try std.Thread.spawn(.{}, HeldGrant.releaseLater, .{ &held, &stop, 2_000 });
+    defer releaser.join();
+    defer stop.store(true, .seq_cst);
+
+    try std.testing.expect(try runtime.startPrepared(alloc, try makeTestPreparedLogin(alloc), held.deps()));
+    try std.testing.expect(waitForAtomic(&held.started, 2_000));
+    const reports = input_loop_guard.reportCountForTest();
+    input_loop_guard.enter();
+    const cancelled = runtime.cancel(alloc);
+    input_loop_guard.leave();
+    try std.testing.expect(cancelled);
+    try std.testing.expect(!held.released.load(.seq_cst));
+    try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
+    try std.testing.expectEqual(SignInTransition.cancelled, runtime.pollTransition(alloc));
+}
+
+test "a grant that arrives after a cancel is handed over once, as its own source, and never reaches the newer sign-in" {
+    if (builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var late_grant: HeldGrant = .{ .access = "late-access" };
+    var newer: HeldGrant = .{ .access = "new-access" };
+    var runtime: SignInRuntime = .{};
+    defer runtime.deinit(alloc);
+    defer newer.released.store(true, .seq_cst);
+    var stop = std.atomic.Value(bool).init(false);
+    const releaser = try std.Thread.spawn(.{}, HeldGrant.releaseLater, .{ &late_grant, &stop, 2_000 });
+    defer releaser.join();
+    defer stop.store(true, .seq_cst);
+
+    // A Codex sign-in, cancelled on the input loop while its token request
+    // is on the wire.
+    runtime.source = .chatgpt_subscription;
+    try std.testing.expect(try runtime.startPrepared(alloc, try makeTestPreparedLogin(alloc), late_grant.deps()));
+    try std.testing.expect(waitForAtomic(&late_grant.started, 2_000));
+    input_loop_guard.enter();
+    _ = runtime.cancel(alloc);
+    input_loop_guard.leave();
+    try std.testing.expect(!late_grant.released.load(.seq_cst));
+    try std.testing.expectEqual(SignInTransition.cancelled, runtime.pollTransition(alloc));
+
+    // A newer fx login sign-in polls while the old poll still waits.
+    runtime.source = .fx_login;
+    try std.testing.expect(try runtime.startPrepared(alloc, try makeTestPreparedLogin(alloc), newer.deps()));
+    try std.testing.expect(waitForAtomic(&newer.started, 2_000));
+
+    // The old provider grants after the cancel, and the old attempt ends
+    // while the newer one polls: nothing of it reaches the newer sign-in.
+    stop.store(true, .seq_cst);
+    runtime.awaitRetired(null);
+    newer.released.store(true, .seq_cst);
+    switch (waitForSignInTransition(&runtime, alloc, 2_000)) {
+        .succeeded => |completed| {
+            var selection = completed;
+            defer selection.deinit(alloc);
+            try std.testing.expectEqualStrings("new-access", selection.vercel.session.?.access_token);
+        },
+        else => return error.TestExpectedNewerSignIn,
+    }
+
+    // The old tokens come back once, as the Codex sign-in's, and nothing
+    // saves them.
+    var late = runtime.takeLate() orelse return error.TestExpectedLateTokens;
+    defer late.tokens.deinit(alloc);
+    try std.testing.expectEqual(credentials.Source.chatgpt_subscription, late.source);
+    try std.testing.expectEqualStrings("late-access", late.tokens.access_token);
+    try std.testing.expect(runtime.takeLate() == null);
+    try std.testing.expect(runtime.takeDiscarded() == null);
+    try std.testing.expectEqual(@as(usize, 0), late_grant.save_count.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 1), newer.save_count.load(.seq_cst));
+}
+
 test "VT-8(b) cancelling sign-in during the inter-poll wait publishes and saves nothing" {
     const alloc = std.testing.allocator;
     var runtime: SignInRuntime = .{};
@@ -4698,10 +5012,12 @@ test "VT-8(b) cancelling sign-in during the inter-poll wait publishes and saves 
     try std.testing.expect(runtime.cancel(alloc));
 
     try std.testing.expectEqual(SignInTransition.cancelled, runtime.pollTransition(alloc));
+    try std.testing.expect(runtime.attempt == null);
+    // The retired worker ends on its own and still publishes nothing.
+    runtime.awaitRetired(null);
+    try std.testing.expect(runtime.retired == null);
     try std.testing.expectEqual(@as(usize, 0), state.complete_count.load(.seq_cst));
     try std.testing.expectEqual(@as(usize, 0), state.save_count.load(.seq_cst));
-    try std.testing.expect(runtime.thread == null);
-    try std.testing.expect(runtime.flow == null);
 }
 
 test "VT-8(b) cancelling sign-in during an in-flight poll publishes and saves nothing" {
@@ -4719,10 +5035,12 @@ test "VT-8(b) cancelling sign-in during an in-flight poll publishes and saves no
     try std.testing.expect(runtime.cancel(alloc));
 
     try std.testing.expectEqual(SignInTransition.cancelled, runtime.pollTransition(alloc));
+    try std.testing.expect(runtime.attempt == null);
+    // The retired worker ends on its own and still publishes nothing.
+    runtime.awaitRetired(null);
+    try std.testing.expect(runtime.retired == null);
     try std.testing.expectEqual(@as(usize, 0), state.complete_count.load(.seq_cst));
     try std.testing.expectEqual(@as(usize, 0), state.save_count.load(.seq_cst));
-    try std.testing.expect(runtime.thread == null);
-    try std.testing.expect(runtime.flow == null);
 }
 
 test "a sign-in cancelled after the provider granted its tokens hands them over to revoke" {
@@ -4730,7 +5048,8 @@ test "a sign-in cancelled after the provider granted its tokens hands them over 
     const Where = enum { poll, completion_stopped, after_completion };
     const Cancels = struct {
         where: Where,
-        cancel: *std.atomic.Value(bool),
+        /// The attempt's own flag, through `cancel_slot`.
+        cancel: *std.atomic.Value(bool) = undefined,
         done: std.atomic.Value(bool) = .init(false),
         save_count: std.atomic.Value(usize) = .init(0),
 
@@ -4763,22 +5082,28 @@ test "a sign-in cancelled after the provider granted its tokens hands them over 
     for ([_]Where{ .poll, .completion_stopped, .after_completion }) |where| {
         var runtime: SignInRuntime = .{};
         defer runtime.deinit(alloc);
-        var cancels: Cancels = .{ .where = where, .cancel = &runtime.cancel_requested };
+        var cancels: Cancels = .{ .where = where };
         try std.testing.expect(try runtime.startPrepared(alloc, try makeTestPreparedLogin(alloc), .{
             .ctx = &cancels,
+            .cancel_slot = &cancels.cancel,
             .poll = .{ .ctx = &cancels, .poll_device_token = Cancels.poll },
             .complete = Cancels.complete,
             .save = Cancels.save,
         }));
         try std.testing.expect(waitForAtomic(&cancels.done, 2000));
         _ = runtime.cancel(alloc);
+        // The cancelled attempt hands its tokens over once its worker ended.
+        runtime.awaitRetired(null);
 
-        var discarded = runtime.takeDiscarded() orelse return error.TestExpectedDiscardedTokens;
+        const late = runtime.takeLate() orelse return error.TestExpectedDiscardedTokens;
+        try std.testing.expectEqual(credentials.Source.fx_login, late.source);
+        var discarded = late.tokens;
         defer discarded.deinit(alloc);
         try std.testing.expectEqualStrings("access", discarded.access_token);
         try std.testing.expectEqualStrings("refresh", discarded.refresh_token.?);
         try std.testing.expectEqualStrings("https://vercel.test", discarded.issuer);
         try std.testing.expectEqualStrings("client", discarded.client_id);
+        try std.testing.expect(runtime.takeLate() == null);
         try std.testing.expect(runtime.takeDiscarded() == null);
         try std.testing.expectEqual(@as(usize, 0), cancels.save_count.load(.seq_cst));
     }
@@ -4885,8 +5210,10 @@ test "VT-8(c) cancelled sign-in is reaped before a second flow completes" {
     try std.testing.expect(waitForAtomic(&state.poll_started, 500));
     try std.testing.expect(runtime.cancel(alloc));
     try std.testing.expectEqual(SignInTransition.cancelled, runtime.pollTransition(alloc));
-    try std.testing.expect(runtime.thread == null);
+    try std.testing.expect(runtime.attempt == null);
 
+    // The cancelled worker may still read `state.mode`: await it first.
+    runtime.awaitRetired(null);
     state.mode = .success;
     state.poll_started.store(false, .seq_cst);
     try std.testing.expect(try runtime.startPrepared(
@@ -4904,7 +5231,7 @@ test "VT-8(c) cancelled sign-in is reaped before a second flow completes" {
     }
     try std.testing.expectEqual(@as(usize, 1), state.complete_count.load(.seq_cst));
     try std.testing.expectEqual(@as(usize, 1), state.save_count.load(.seq_cst));
-    try std.testing.expect(runtime.thread == null);
+    try std.testing.expect(runtime.attempt == null);
 }
 
 test "VT-8(d) sign-in deinit cancels and joins a live worker" {
@@ -4920,8 +5247,8 @@ test "VT-8(d) sign-in deinit cancels and joins a live worker" {
     try std.testing.expect(waitForAtomic(&state.poll_started, 500));
     runtime.deinit(alloc);
 
-    try std.testing.expect(runtime.thread == null);
-    try std.testing.expect(runtime.flow == null);
+    try std.testing.expect(runtime.attempt == null);
+    try std.testing.expect(runtime.retired == null);
     try std.testing.expectEqual(SignInState.idle, runtime.state);
     try std.testing.expectEqual(@as(usize, 0), state.complete_count.load(.seq_cst));
     try std.testing.expectEqual(@as(usize, 0), state.save_count.load(.seq_cst));
@@ -5012,8 +5339,8 @@ test "VT-8(e) withheld token HTTP poll has bounded timeout cancel restart and de
     const deinit_started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
     deinit_runtime.deinit(alloc);
     try std.testing.expect(elapsedAwakeMs(deinit_started) < 500);
-    try std.testing.expect(deinit_runtime.thread == null);
-    try std.testing.expect(deinit_runtime.flow == null);
+    try std.testing.expect(deinit_runtime.attempt == null);
+    try std.testing.expect(deinit_runtime.retired == null);
     deinit_fixture.deinit();
     if (deinit_fixture.failure) |err| return err;
 }

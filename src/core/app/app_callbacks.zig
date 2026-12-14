@@ -710,8 +710,10 @@ pub fn Bindings(comptime App: type) type {
             const worker_token = try alloc.dupe(u8, refreshed.token);
             errdefer secret.zeroAndFree(alloc, worker_token);
             // The selection is on another provider, such as the fork on
-            // screen's: only this request sends the login, and the selection
-            // stays as it is. Such a login names no team.
+            // screen's, or there is none, such as after a sign-out there:
+            // only this request sends the login, and the selection stays as
+            // it is. Such a login has the request's own account and names no
+            // team, so the request keeps its own team.
             if (decision == .worker_only) return .{ .token = worker_token };
             // The login matches the app's current choice, which can be a team
             // the user picked after the request started, so the request sends
@@ -2072,11 +2074,14 @@ pub fn Bindings(comptime App: type) type {
             try app.writeDomainNotice(notice, true);
         }
 
+        /// Applies a worker's refreshed credential event, and says whether
+        /// the app took it or dropped it as stale, so a dropped one closes
+        /// no sign-in.
         fn workerBridgeCredentialRefreshed(
             ctx: *anyopaque,
             credential: credentials.Credential,
-        ) !void {
-            if (comptime !@hasField(App, "auth")) return;
+        ) !app_worker_runtime.CredentialEvent {
+            if (comptime !@hasField(App, "auth")) return .taken;
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             var owned = try credential.clone(app.alloc);
@@ -2085,16 +2090,23 @@ pub fn Bindings(comptime App: type) type {
             const focus = enterChatLogin(app, agent);
             defer leaveChatLogin(app, focus);
             switch (app.auth.adoptWorkerRefresh(app.alloc, &owned)) {
-                .adopted => {},
+                .adopted => return .taken,
                 // The selection moved to another provider after the worker
                 // read it, such as a switch that applied since; the request
                 // already sends its own login.
-                .other_provider => debug_trace.logf("auth", "refreshed login kept by its request only source={t} reason=selection_on_another_provider", .{owned.source}),
-                // The person signed out or chose another team or source on
-                // the same provider after the worker read the selection. The
-                // event is stale: the selection stays as the person left it,
-                // and the event loop goes on (R3.1).
-                .authority_changed => debug_trace.logf("auth", "refreshed login dropped source={t} reason=selection_changed", .{owned.source}),
+                .other_provider => {
+                    debug_trace.logf("auth", "refreshed login kept by its request only source={t} reason=selection_on_another_provider", .{owned.source});
+                    return .taken;
+                },
+                // The person signed out, which left no selection, or chose
+                // another team or source on the same provider after the
+                // worker read the selection. The event is stale: the
+                // selection stays as the person left it, a sign-in the person
+                // opened since stays open, and the event loop goes on (R3.1).
+                .authority_changed => {
+                    debug_trace.logf("auth", "refreshed login dropped source={t} reason=selection_changed", .{owned.source});
+                    return .dropped;
+                },
             }
         }
 
@@ -2956,7 +2968,7 @@ test "worker credential publication adopts secret rotation on the app owner" {
         .refresh_after_ms = std.math.maxInt(i64),
     };
     defer refreshed.deinit(alloc);
-    try Bindings(CredentialRefreshApp).workerBridgeCredentialRefreshed((&app).agent(), refreshed);
+    try std.testing.expectEqual(app_worker_runtime.CredentialEvent.taken, try Bindings(CredentialRefreshApp).workerBridgeCredentialRefreshed((&app).agent(), refreshed));
 
     try std.testing.expectEqualStrings("fresh-token", app.auth.apiKey().?);
     try std.testing.expectEqualStrings("team_123", app.auth.gatewayTeam().?);
@@ -2989,7 +3001,10 @@ test "a worker credential event the selection no longer takes is dropped, and th
         defer refreshed.deinit(alloc);
 
         // The drain calls this with `try`, so no error is the loop going on.
-        try Bindings(CredentialRefreshApp).workerBridgeCredentialRefreshed((&app).agent(), refreshed);
+        // A stale event says it was dropped, so the drain closes no sign-in;
+        // one the request keeps for itself was taken.
+        const expected: app_worker_runtime.CredentialEvent = if (case == .other_provider) .taken else .dropped;
+        try std.testing.expectEqual(expected, try Bindings(CredentialRefreshApp).workerBridgeCredentialRefreshed((&app).agent(), refreshed));
 
         switch (case) {
             .signed_out => try std.testing.expect(app.auth.selected_credential == null),
