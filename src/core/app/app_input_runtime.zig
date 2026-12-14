@@ -3549,6 +3549,10 @@ pub fn Runtime(comptime App: type) type {
             // the query's place. When the menu set a draft aside, the draft
             // comes back first and the skill goes at its end.
             const draft_back = !origin.isMention() and app_commands.Handlers(App).giveBackQueryMenuDraft(app, "skill_chosen");
+            // The draft is back in the composer, so the menu that set it aside
+            // closes now: left open after a failure, its close would clear
+            // the composer as its query and take the draft with it.
+            if (draft_back) app.skills.closeMenu();
             var blank_added = draft_back and try appendBlankAfterDraft(app);
             const draft_end = app.input_runtime.edit_state.input.items.len;
             // A skill that cannot join the draft leaves it as it came back.
@@ -6216,12 +6220,19 @@ test "app_input_runtime help menu leaves the draft and the menu when an argument
     }
 }
 
-fn checkModelMenuPickIsAtomic(failing: *std.testing.FailingAllocator) !void {
+/// A model with levels opens the effort column; a model with only a speed
+/// opens the speed column at its default level.
+const ModelPickColumn = enum { effort, speed };
+
+fn checkModelMenuPickIsAtomic(failing: *std.testing.FailingAllocator, column: ModelPickColumn) !void {
     const alloc = failing.allocator();
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
     const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
-    app.setGatewayControls("alpha/one", &efforts, false);
+    switch (column) {
+        .effort => app.setGatewayControls("alpha/one", &efforts, false),
+        .speed => app.setGatewayControls("alpha/one", &.{}, true),
+    }
     try openRoutingModelMenu(&app, &.{"alpha/one"});
     try app.input_runtime.textReplacementState().replace(alloc, "alpha");
 
@@ -6231,24 +6242,30 @@ fn checkModelMenuPickIsAtomic(failing: *std.testing.FailingAllocator) !void {
         return err;
     };
     try std.testing.expect(!app.model_cache.menu.active);
-    try std.testing.expectEqualStrings("/model alpha/one ", app.input_runtime.edit_state.input.items);
+    const expected = switch (column) {
+        .effort => "/model alpha/one ",
+        .speed => "/model alpha/one default ",
+    };
+    try std.testing.expectEqualStrings(expected, app.input_runtime.edit_state.input.items);
 }
 
 test "app_input_runtime model menu leaves the query and the menu when a pick cannot allocate" {
-    var probe = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
-    try checkModelMenuPickIsAtomic(&probe);
-    const allocation_count = probe.alloc_index;
+    for ([_]ModelPickColumn{ .effort, .speed }) |column| {
+        var probe = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+        try checkModelMenuPickIsAtomic(&probe, column);
+        const allocation_count = probe.alloc_index;
 
-    var failures: usize = 0;
-    for (0..allocation_count) |fail_index| {
-        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
-        checkModelMenuPickIsAtomic(&failing) catch |err| {
-            try std.testing.expectEqual(error.OutOfMemory, err);
-            failures += 1;
-        };
-        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        var failures: usize = 0;
+        for (0..allocation_count) |fail_index| {
+            var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+            checkModelMenuPickIsAtomic(&failing, column) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                failures += 1;
+            };
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        }
+        try std.testing.expect(failures > 0);
     }
-    try std.testing.expect(failures > 0);
 }
 
 test "app_input_runtime help menu submits an exact slash command on first Enter" {
@@ -6864,6 +6881,15 @@ test "a skill picked from a typed /skills over a draft goes after the draft" {
     }
 }
 
+/// The draft is back in the composer, so the `/skills` menu that set it
+/// aside is closed, and a later Esc keeps the draft.
+fn expectSkillsMenuGaveDraftBack(app: *RoutingFakeApp, failing: *std.testing.FailingAllocator) !void {
+    try std.testing.expect(!app.skills.menu.active);
+    failing.fail_index = std.math.maxInt(usize);
+    try Runtime(RoutingFakeApp).resolveEscape(app, app.agent(), false, 1);
+    try std.testing.expectEqualStrings("keep this", app.input_runtime.edit_state.input.items);
+}
+
 fn checkSkillPickOverDraftIsAtomic(failing: *std.testing.FailingAllocator) !void {
     const alloc = failing.allocator();
     const skills = [_]skill_runtime.Skill{.{ .name = "review", .description = "", .path = "/tmp/review/SKILL.md", .source = .global_fx }};
@@ -6880,6 +6906,7 @@ fn checkSkillPickOverDraftIsAtomic(failing: *std.testing.FailingAllocator) !void
         // it, so the draft is as the person left it, with no blank added.
         try std.testing.expectEqualStrings("keep this", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.skill_tokens.items.len);
+        try expectSkillsMenuGaveDraftBack(&app, failing);
         return err;
     };
     try std.testing.expectEqualStrings("keep this $review ", app.input_runtime.edit_state.input.items);
@@ -6901,6 +6928,7 @@ fn checkSkillOverDraftPastTheLimitIsAtomic(failing: *std.testing.FailingAllocato
     Runtime(RoutingFakeApp).handleByte(&app, '\r', 12, 100) catch |err| {
         try std.testing.expectEqualStrings("keep this", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.skill_tokens.items.len);
+        try expectSkillsMenuGaveDraftBack(&app, failing);
         return err;
     };
     try std.testing.expectEqualStrings("keep this", app.input_runtime.edit_state.input.items);
