@@ -45,6 +45,23 @@ const yielded_notice: types.SemanticNotice = .{
     .body = "stopped between steps for the update; this turn goes on after fx restarts",
 };
 
+/// What the exit says of a turn whose request waited to be sent again when
+/// fx quit: the turn stays open, and the next launch goes on with it.
+const kept_for_resume_notice: types.SemanticNotice = .{
+    .topic = "session",
+    .tone = .neutral,
+    .body = "this turn's request was waiting to be sent again; fx goes on with it when you resume this session",
+};
+
+/// The notice for a turn left open for the next launch: by an update's
+/// restart, or by the exit while its request waited.
+fn turnLeftNotice(agent: anytype) *const types.SemanticNotice {
+    if (comptime @hasDecl(@TypeOf(agent.worker), "exitFlag")) {
+        if (agent.worker.exitFlag().load(.seq_cst)) return &kept_for_resume_notice;
+    }
+    return &yielded_notice;
+}
+
 /// What the transcript says when a turn held for an upgrade's restart could
 /// not save its next request again after the restart was cancelled
 /// (`RequestRecovery.reopenAfterYield`).
@@ -66,8 +83,8 @@ pub fn Runtime(comptime App: type) type {
         /// The main loop commits each finished turn of a threaded agent
         /// (`app_session_runtime.zig` appendFinishedPrompt) and says so, so
         /// the agent's next turn from mail waits for that commit
-        /// (`WorkerRuntime.enableCommitGate`). A cooperative host starts no
-        /// thread here and keeps the old order.
+        /// (`WorkerRuntime.enableCommitGate`). A cooperative host turns it on
+        /// as it takes work (`takeCooperativeWork`).
         fn enableCommitGate(agent: anytype) void {
             if (comptime @hasField(@TypeOf(agent.*), "worker") and
                 @hasDecl(@TypeOf(agent.worker), "enableCommitGate"))
@@ -93,13 +110,23 @@ pub fn Runtime(comptime App: type) type {
             event_handlers: app_worker_runtime.WorkerEventHandlers,
             flush_frame: *const fn (*App) anyerror!void,
         ) !void {
-            const work = (try agent.worker.tryTakeNextWork(std.heap.c_allocator)) orelse return;
+            const work = (try takeCooperativeWork(agent)) orelse return;
             defer worker_runtime.freeWorkItem(std.heap.c_allocator, work);
             defer agent.worker.finishProcessing();
             processCooperativeWork(app, agent, event_handlers, flush_frame, work) catch |err| {
                 settleCompactionWorkFailure(&agent.worker, work, err);
                 return err;
             };
+        }
+
+        /// The next work of `agent` on a one-thread host, or null while none
+        /// may start. Its loop commits each finished turn a pass after the
+        /// turn pushed it, as a threaded host's does, so the commit gate is
+        /// on here too, with the same limit, before the first turn is taken;
+        /// turning it on again changes nothing.
+        fn takeCooperativeWork(agent: anytype) !?worker_runtime.WorkItem {
+            enableCommitGate(agent);
+            return agent.worker.tryTakeNextWork(std.heap.c_allocator);
         }
 
         fn processCooperativeWork(
@@ -122,7 +149,7 @@ pub fn Runtime(comptime App: type) type {
                 if (compactionErrorHandled(work, failure_provenance, err)) {
                     compactor.traceLog(true, "interactive error retained err={s}", .{@errorName(err)});
                 } else if (err == error.TurnYielded) {
-                    try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &yielded_notice });
+                    try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = turnLeftNotice(agent) });
                 } else if (!isNoticeOnlyError(err)) {
                     const body = try formatErrorBody(std.heap.c_allocator, "Request failed", err);
                     defer std.heap.c_allocator.free(body);
@@ -245,7 +272,7 @@ pub fn Runtime(comptime App: type) type {
                     if (compactionErrorHandled(work, failure_provenance, err)) {
                         compactor.traceLog(true, "interactive error retained err={s}", .{@errorName(err)});
                     } else if (err == error.TurnYielded) {
-                        try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &yielded_notice });
+                        try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = turnLeftNotice(agent) });
                     } else if (!isNoticeOnlyError(err)) {
                         const body = try formatErrorBody(std.heap.c_allocator, "Request failed", err);
                         defer std.heap.c_allocator.free(body);
@@ -579,6 +606,28 @@ test "worker continues after project context selector failures" {
         };
         try std.testing.expectEqual(@as(usize, 1), error_count);
     }
+}
+
+test "on a one-thread host, a prompt typed after a turn finished waits for that turn's commit" {
+    // The browser terminal: its loop commits each finish a pass after the
+    // turn pushed it. A turn that started first saved its first piece while
+    // the finished turn was still open, and the late commit cleared it
+    // (`tests/tla/subagent/MainMail.tla` CommitBeforeNextTurn, Cooperative).
+    var app = TestWorkerApp{};
+    defer app.deinit();
+    const worker = &app.agent().worker;
+    try std.testing.expect((try Runtime(TestWorkerApp).takeCooperativeWork(app.agent())) == null);
+
+    const turn: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("first") }, .assistant = @constCast("answer") } };
+    try worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = &.{ .turn = turn, .turn_id = 41 } });
+    try queuePrompt(&app, "typed after the finish");
+    try std.testing.expect((try Runtime(TestWorkerApp).takeCooperativeWork(app.agent())) == null);
+
+    worker.acknowledgeFinishCommitted();
+    const work = (try Runtime(TestWorkerApp).takeCooperativeWork(app.agent())) orelse return error.TestExpectedWork;
+    defer worker_runtime.freeWorkItem(std.heap.c_allocator, work);
+    defer worker.finishProcessing();
+    try std.testing.expectEqualStrings("typed after the finish", work.prompt.prompt);
 }
 
 test "a turn that yielded ends with a neutral update notice" {

@@ -20,7 +20,7 @@ import unittest
 
 from scripts import delete_stale_caches as stale
 from scripts.tests.test_delete_stale_caches import FAKE_GH, api_line
-from scripts.tests.workflow_text import WORKFLOWS, has_line, top_level_block, workflow_job, workflow_jobs
+from scripts.tests.workflow_text import WORKFLOWS, has_line, step_index, top_level_block, workflow_job, workflow_jobs
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKFLOW = WORKFLOWS / "zig-cache-prune.yml"
@@ -147,6 +147,18 @@ def build_hash_line(text: str) -> str:
     return lines[0]
 
 
+CHECKOUT_STEP = "      - uses: actions/checkout@v4\n"
+BUILD_HASH_ENV = "          BUILD_HASH: "
+
+
+def checkout_comes_first(job: str) -> bool:
+    """Whether the job's checkout step comes before the step env that
+    computes BUILD_HASH from the checked-out files. Both are read as whole
+    lines at their indent, so a comment or a deeper copy of either is not
+    the real line, and a missing one raises."""
+    return step_index(job, CHECKOUT_STEP) < step_index(job, BUILD_HASH_ENV)
+
+
 class WorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.workflow = WORKFLOW.read_text(encoding="utf-8")
@@ -170,7 +182,14 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("--hash-keys", self.job)
         self.assertIn("--max-age-hours 6\n", self.job)
         # hashFiles reads the checked-out files, so checkout comes first.
-        self.assertLess(self.job.index("- uses: actions/checkout@v4"), self.job.index("BUILD_HASH:"))
+        self.assertTrue(checkout_comes_first(self.job))
+
+    def test_a_comment_left_where_checkout_was_is_not_checkout(self) -> None:
+        # Checkout moved after the hash, with a comment of its line left in
+        # its place.
+        moved = self.job.replace(CHECKOUT_STEP, "      # - uses: actions/checkout@v4\n", 1) + CHECKOUT_STEP
+        self.assertNotEqual(self.job + CHECKOUT_STEP, moved)
+        self.assertFalse(checkout_comes_first(moved))
 
     def test_it_runs_on_a_schedule_or_on_request_and_only_on_main(self) -> None:
         on = re.sub(r"(?m)^\s*(#.*)?\n", "", top_level_block(self.workflow, "on"))

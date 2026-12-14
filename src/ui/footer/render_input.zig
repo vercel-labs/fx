@@ -482,6 +482,13 @@ pub fn modelMenuProjection(cache: *const model_cache_runtime.Runtime, query: []c
 
 pub const max_static_status_activity_rows: u16 = 3;
 
+/// The work that runs for the person while the screen shows other things:
+/// hidden subagents that work and the monitors of the agent on screen.
+pub const BackgroundWork = struct {
+    working_subagents: usize = 0,
+    monitors: usize = 0,
+};
+
 pub const RenderContext = struct {
     slash_registry: command_specs.SlashRegistry = .{},
     stream: StreamState,
@@ -535,9 +542,12 @@ pub const RenderContext = struct {
     file_completions_loading: bool = false,
     file_completions_failed: bool = false,
     inline_completion_suffix: []const u8 = "",
-    /// A request waits for the sign-in fx opened for it, so the auth picker
-    /// shows while the turn is active.
+    /// A request waits for the sign-in fx opened for it, or for the person's
+    /// answer, so the auth picker shows while the turn is active.
     auth_picker_during_turn: bool = false,
+    /// A request waits for the person's answer, which a provider switch
+    /// ends, so the provider picker shows while the turn is active.
+    provider_picker_during_turn: bool = false,
     auth_picker: auth_runtime.PickerView = .{
         .active = false,
         .available_sources = .empty,
@@ -579,9 +589,9 @@ pub const RenderContext = struct {
     status_note_warns: bool = false,
     /// A setting change that waits for its hooks, such as "Checking hooks for the permission mode… Esc twice stops it".
     gate_status: []const u8 = "",
-    /// Hidden subagents working, such as "1 subagent working", shown on the
-    /// right after the status above it; it gives way first when the row is short.
-    working_note: []const u8 = "",
+    /// What runs out of sight, such as "1 subagent working · 2 monitors",
+    /// shown on the right after the status above it (`input_presentation.composeHintRow`).
+    background: BackgroundWork = .{},
     /// The activity row while the agent on screen is idle and its own
     /// subagents still work, such as "• waiting on 3 subagents · ↓ to view".
     subagent_wait: []const u8 = "",
@@ -1327,11 +1337,11 @@ pub fn activityProjectionLabel(projection: ActivityProjection) ?[]const u8 {
 test "skillsMenuProjection mirrors runtime menu state" {
     var skills = [_]skill_runtime.Skill{
         .{ .name = "managed", .description = "managed desc", .path = "/tmp/managed/SKILL.md", .source = .global_fx },
-        .{ .name = "workspace", .description = "workspace desc", .path = "/tmp/workspace/SKILL.md", .source = .workspace_shared },
+        .{ .name = "workspace", .description = "workspace desc", .path = "/tmp/workspace/SKILL.md", .source = .workspace_fx },
     };
     var runtime: skill_runtime.Runtime = .{ .items = &skills };
     runtime.menu.active = true;
-    runtime.menu.source_filter = .workspace;
+    runtime.menu.source_filter = .fx;
     runtime.menu.selected_index = 1;
     runtime.menu.window_start = 1;
 
@@ -1339,7 +1349,7 @@ test "skillsMenuProjection mirrors runtime menu state" {
 
     try std.testing.expect(projection.active);
     try std.testing.expectEqual(@as(usize, skills.len), projection.items.len);
-    try std.testing.expectEqual(skill_runtime.SkillMenuSourceFilter.workspace, projection.source_filter);
+    try std.testing.expectEqual(skill_runtime.SkillMenuSourceFilter.fx, projection.source_filter);
     try std.testing.expectEqual(@as(usize, 1), projection.selected_index);
     try std.testing.expectEqual(@as(usize, 1), projection.window_start);
     try std.testing.expectEqualStrings("work", projection.query);

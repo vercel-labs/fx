@@ -591,9 +591,22 @@ const HandlerTrace = struct {
     }
 
     fn durationMs(self: HandlerTrace) i64 {
-        return @max(io_mod.milliTimestamp() - self.started_ms, 0);
+        return elapsedSince(self.started_ms, io_mod.milliTimestamp());
     }
 };
+
+/// Milliseconds from `started_ms` to `now_ms`: never negative, and saturated
+/// rather than overflow on a clock at the ends of i64.
+fn elapsedSince(started_ms: i64, now_ms: i64) i64 {
+    if (now_ms <= started_ms) return 0;
+    return std.math.sub(i64, now_ms, started_ms) catch std.math.maxInt(i64);
+}
+
+test "a hook's duration never overflows on clocks at the ends of i64" {
+    try std.testing.expectEqual(@as(i64, std.math.maxInt(i64)), elapsedSince(std.math.minInt(i64), std.math.maxInt(i64)));
+    try std.testing.expectEqual(@as(i64, 0), elapsedSince(std.math.maxInt(i64), std.math.minInt(i64)));
+    try std.testing.expectEqual(@as(i64, 5), elapsedSince(10, 15));
+}
 
 fn traceContext(invocation: definitions.Invocation) debug_trace.TraceContext {
     return .{

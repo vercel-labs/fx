@@ -909,6 +909,9 @@ pub const FakeAgentRuntimeDeps = struct {
     /// from it and publishes its events and tool lifecycle to it. Its queue,
     /// events, and taken steering use `alloc`.
     steering_worker: ?*worker_runtime.WorkerRuntime = null,
+    /// Whether `steering_worker` read the turn as working on a step's tools as each model request was admitted.
+    tools_phase_at_admit: [4]?bool = @splat(null),
+    admitted_by_worker: usize = 0,
     /// Closes `steering_worker`'s queue for the exit as the first model request is about to leave, as an
     /// exit that begins then does, and keeps its count in `exit_count` and what was still queued in
     /// `exit_queue_left`.
@@ -1300,6 +1303,10 @@ pub const FakeAgentRuntimeDeps = struct {
     fn admitWorkerModelRequest(raw: *anyopaque, turn_id: u64) bool {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         const worker = self.steering_worker.?;
+        if (self.admitted_by_worker < self.tools_phase_at_admit.len) {
+            self.tools_phase_at_admit[self.admitted_by_worker] = worker.tool_phase_step_id != null;
+        }
+        self.admitted_by_worker += 1;
         if (self.exit_closes_queue_before_admit and self.exit_queue_left == null) {
             self.exit_queue_left = worker.queuedPromptCount();
             self.exit_count = worker.closeQueueForExit();
@@ -2183,6 +2190,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .turn_phase_update => |update| try self.turn_phases.append(self.alloc, update.phase),
             .open_model_picker => try self.record("event:open_model_picker", .{}),
             .open_google_api_key_picker => try self.record("event:open_google_api_key_picker", .{}),
+            .open_provider_picker => try self.record("event:open_provider_picker", .{}),
             .clear_route_recovery_status => {
                 self.route_recovery_clear_count += 1;
                 try self.record("event:clear_route_recovery_status", .{});

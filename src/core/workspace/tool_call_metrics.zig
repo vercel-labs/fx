@@ -146,7 +146,7 @@ pub const KeptText = struct {
 
     /// Copies the head and tail that `kept` found. It reads no more than
     /// those bytes, so it may run under the rings' lock.
-    pub fn set(self: *KeptText, kept: KeptCut) void {
+    fn set(self: *KeptText, kept: KeptCut) void {
         const value = kept.value;
         const cut = kept.cut;
         @memcpy(self.buf[0..cut.head_len], value[0..cut.head_len]);
@@ -296,6 +296,10 @@ var mutex: std.Io.Mutex = .init;
 /// value, so a recorder must make it before it locks (R2.1).
 threadlocal var holds_lock_for_test = false;
 threadlocal var cut_bytes_under_lock_for_test: usize = 0;
+/// Test builds: the failed calls that this thread wrote into the failure
+/// ring while `mutex` was free. A snapshot copies a slot under the lock, so
+/// a slot filled without it can be copied half written.
+threadlocal var failure_writes_unlocked_for_test: usize = 0;
 // All-zero so the rings land in .bss instead of initialized data in the
 // binary. At-rest slots are never observed: snapshots are bounded by their
 // `stored` counts and records overwrite whole slots.
@@ -376,6 +380,7 @@ fn recordFailureLocked(input: ToolCallRecord, duration_ms: u32, payloads: ?Failu
         slot.args.clear();
         slot.result.clear();
     }
+    if (builtin.is_test and mutex.state.load(.monotonic) == .unlocked) failure_writes_unlocked_for_test += 1;
 }
 
 pub fn lifetimeStats() LifetimeStats {
@@ -703,6 +708,21 @@ test "a failed call's cuts read none of its arguments or output under the rings'
     }
 }
 
+test "a failed call is written into the failure ring under the rings' lock" {
+    resetForTest();
+    defer resetForTest();
+    failure_writes_unlocked_for_test = 0;
+    recordTestCall("shell", .command_failed, "call_failed", "{\"command\":\"exit 2\"}", "exit 2");
+    try std.testing.expectEqual(@as(usize, 0), failure_writes_unlocked_for_test);
+    var kept: [1]FailedToolCall = undefined;
+    try std.testing.expectEqual(@as(usize, 1), snapshotFailures(&kept));
+
+    // The count sees a write made with the lock free, as a recorder that
+    // dropped the lock before the failure ring would make.
+    recordFailureLocked(.{ .name = "shell", .arguments_json = "{}", .model_output = "", .outcome = .command_failed, .started_at_ms = 0 }, 0, null);
+    try std.testing.expectEqual(@as(usize, 1), failure_writes_unlocked_for_test);
+}
+
 test "a session reset clears the failure ring" {
     resetForTest();
     defer resetForTest();
@@ -879,20 +899,27 @@ test "records from many threads keep both rings bounded and in order" {
     // 1,072 failed calls fill the failure ring 33 times, and 3,200 calls
     // fill the window 50 times.
     const per_thread = 400;
-    // Each thread records its own letter, in a value twice as long as the
-    // part of it a kept failure holds, so every failed call copies a head and
-    // a tail, and a reader can tell a slot that two calls wrote from a whole one.
+    // Each call records its own word (`callWord`) and a space, over and over,
+    // in a value twice as long as the part of it a kept failure holds. A cut
+    // ends at a space, so every failed call copies a head and a tail, and a
+    // reader can tell a slot that two calls wrote, also two calls of one
+    // thread, from a whole one.
     const value_len = 2 * max_failure_field_len;
     const values = try std.testing.allocator.alloc([value_len]u8, thread_count);
     defer std.testing.allocator.free(values);
-    for (values, 0..) |*value, index| @memset(value, threadLetter(index));
 
     const Worker = struct {
-        fn run(thread_index: usize, value: []const u8) void {
+        fn run(thread_index: usize, value: []u8) void {
             var id_buf: [32]u8 = undefined;
+            var word: [call_word_len]u8 = undefined;
             var seq: usize = 0;
             while (seq < per_thread) : (seq += 1) {
                 const id = std.mem.print(&id_buf, "t{d}-{d}", .{ thread_index, seq }) catch unreachable;
+                if (!callWord(id, &word)) unreachable;
+                for (value, 0..) |*byte, index| {
+                    const at = index % (word.len + 1);
+                    byte.* = if (at == word.len) ' ' else word[at];
+                }
                 const outcome: ToolCallOutcome = if (seq % 3 == 0) .command_failed else .succeeded;
                 recordTestCall("shell", outcome, id, value, value);
             }
@@ -900,14 +927,18 @@ test "records from many threads keep both rings bounded and in order" {
     };
     // One reader for each ring, so each takes its snapshots as fast as the
     // lock lets it, and a snapshot taken without the lock overlaps writes.
+    // Each buffer has one slot past its ring, so a ring that held more than
+    // its capacity shows it.
     const WindowReader = struct {
         fn run(done: *std.atomic.Value(bool), errors: *std.atomic.Value(u32)) void {
-            var window: [ring_capacity]ToolCallMetric = undefined;
+            var window: [ring_capacity + 1]ToolCallMetric = undefined;
             while (!done.load(.acquire)) {
-                const calls = window[0..snapshot(&window)];
+                const n = snapshot(&window);
+                if (n > ring_capacity) _ = errors.fetchAdd(1, .monotonic);
+                const calls = window[0..@min(n, ring_capacity)];
                 if (!idsAscendPerThread(ToolCallMetric, calls)) _ = errors.fetchAdd(1, .monotonic);
                 for (calls) |*call| {
-                    if (!holdsOnlyItsThreadLetter(call.callId(), &.{ call.args(), call.result() })) _ = errors.fetchAdd(1, .monotonic);
+                    if (!holdsOnlyItsCallWords(call.callId(), &.{ call.args(), call.result() })) _ = errors.fetchAdd(1, .monotonic);
                 }
             }
         }
@@ -917,16 +948,16 @@ test "records from many threads keep both rings bounded and in order" {
             while (!done.load(.acquire)) {
                 const kept_n = snapshotFailures(kept_buf);
                 if (kept_n > failure_ring_capacity) _ = errors.fetchAdd(1, .monotonic);
-                const calls = kept_buf[0..kept_n];
+                const calls = kept_buf[0..@min(kept_n, failure_ring_capacity)];
                 if (!idsAscendPerThread(FailedToolCall, calls)) _ = errors.fetchAdd(1, .monotonic);
                 for (calls) |*call| {
-                    if (!holdsOnlyItsThreadLetter(call.callId(), &.{ call.args.head(), call.args.tail(), call.result.head(), call.result.tail() })) _ = errors.fetchAdd(1, .monotonic);
+                    if (!holdsOnlyItsCallWords(call.callId(), &.{ call.args.head(), call.args.tail(), call.result.head(), call.result.tail() })) _ = errors.fetchAdd(1, .monotonic);
                 }
             }
         }
     };
 
-    const kept_buf = try std.testing.allocator.alloc(FailedToolCall, failure_ring_capacity);
+    const kept_buf = try std.testing.allocator.alloc(FailedToolCall, failure_ring_capacity + 1);
     defer std.testing.allocator.free(kept_buf);
     var done = std.atomic.Value(bool).init(false);
     var errors = std.atomic.Value(u32).init(0);
@@ -948,7 +979,7 @@ test "records from many threads keep both rings bounded and in order" {
         var started: usize = 0;
         defer for (threads[0..started]) |thread| thread.join();
         for (&threads, values, 0..) |*thread, *value, index| {
-            thread.* = try std.Thread.spawn(.{}, Worker.run, .{ index, @as([]const u8, value) });
+            thread.* = try std.Thread.spawn(.{}, Worker.run, .{ index, @as([]u8, value) });
             started += 1;
         }
     }
@@ -964,23 +995,62 @@ test "records from many threads keep both rings bounded and in order" {
         try std.testing.expectEqual(@as(u32, value_len), call.args.total_bytes);
         try std.testing.expect(call.args.omittedBytes() > 0);
         try std.testing.expect(call.args.head().len + call.args.tail().len <= max_failure_field_len);
+        for ([_][]const u8{ call.args.head(), call.args.tail(), call.result.head(), call.result.tail() }) |part| {
+            try std.testing.expect(part.len > 0);
+        }
     }
 }
 
-/// The letter a thread of the many-threads test records.
-fn threadLetter(thread_index: usize) u8 {
-    return @intCast('a' + thread_index);
+/// The length of the word that each call of the many-threads test repeats.
+const call_word_len = 15;
+
+/// Fills `word` with the word that the many-threads test's call `id`,
+/// `t<thread>-<seq>`, repeats in its arguments and output: its thread's
+/// letter, its seq in three digits, and the letter again to the end, such as
+/// `d017ddddddddddd` for `t3-17`. Letters and digits only, so a cut never
+/// ends inside a word. False for an ID of another form.
+fn callWord(id: []const u8, word: *[call_word_len]u8) bool {
+    const dash = std.mem.findScalar(u8, id, '-') orelse return false;
+    if (dash < 2 or id[0] != 't') return false;
+    const thread_index = std.fmt.parseInt(u3, id[1..dash], 10) catch return false;
+    const seq = std.fmt.parseInt(u16, id[dash + 1 ..], 10) catch return false;
+    if (seq > 999) return false;
+    const letter: u8 = 'a' + @as(u8, thread_index);
+    @memset(word, letter);
+    _ = std.mem.print(word[1..4], "{d:0>3}", .{seq}) catch unreachable;
+    return true;
 }
 
-/// Whether each part holds only the letter of the thread that `id`,
-/// `t<thread>-<seq>`, names: no slot mixes two calls.
-fn holdsOnlyItsThreadLetter(id: []const u8, parts: []const []const u8) bool {
-    const dash = std.mem.findScalar(u8, id, '-') orelse return false;
-    const thread_index = std.fmt.parseInt(u3, id[1..dash], 10) catch return false;
+/// Whether each part holds some of its text, and only whole copies of the
+/// word of the call that `id` names (`callWord`), with the spaces between
+/// them: no slot mixes two calls, also two calls of one thread, and none
+/// keeps a call's ID without its text.
+fn holdsOnlyItsCallWords(id: []const u8, parts: []const []const u8) bool {
+    var word: [call_word_len]u8 = undefined;
+    if (!callWord(id, &word)) return false;
     for (parts) |part| {
-        for (part) |byte| if (byte != threadLetter(thread_index)) return false;
+        var words = std.mem.tokenizeScalar(u8, part, ' ');
+        var any = false;
+        while (words.next()) |found| {
+            if (!std.mem.eql(u8, found, &word)) return false;
+            any = true;
+        }
+        if (!any) return false;
     }
     return true;
+}
+
+test "a slot's text must be its own call's words, not another call's of the same thread" {
+    var word: [call_word_len]u8 = undefined;
+    try std.testing.expect(callWord("t3-17", &word));
+    try std.testing.expectEqualStrings("d017ddddddddddd", &word);
+    try std.testing.expect(holdsOnlyItsCallWords("t3-17", &.{ "d017ddddddddddd d017ddddddddddd ", " d017ddddddddddd" }));
+    // t3-16's words in t3-17's slot: the same thread's letter, another call.
+    try std.testing.expect(!holdsOnlyItsCallWords("t3-17", &.{"d017ddddddddddd d016ddddddddddd"}));
+    try std.testing.expect(!holdsOnlyItsCallWords("t3-17", &.{"d017ddddddd"}));
+    try std.testing.expect(!holdsOnlyItsCallWords("t3-17", &.{ "d017ddddddddddd", " " }));
+    try std.testing.expect(!holdsOnlyItsCallWords("\x003-17", &.{"d017ddddddddddd"}));
+    try std.testing.expect(!holdsOnlyItsCallWords("t3-1000", &.{"d000ddddddddddd"}));
 }
 
 /// Whether each thread's calls appear in the order it made them; IDs are
@@ -990,6 +1060,7 @@ fn idsAscendPerThread(comptime T: type, calls: []const T) bool {
     for (calls) |call| {
         const id = call.callId();
         const dash = std.mem.findScalar(u8, id, '-') orelse return false;
+        if (dash < 2 or id[0] != 't') return false;
         const thread_index = std.fmt.parseInt(usize, id[1..dash], 10) catch return false;
         const seq = std.fmt.parseInt(usize, id[dash + 1 ..], 10) catch return false;
         if (thread_index >= last.len) return false;

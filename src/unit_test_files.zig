@@ -3,6 +3,7 @@
 //! filters by name still compiles each file's tests (scripts/unit_test_shards.py).
 
 test {
+    _ = @import("acp/catalog_update.zig");
     _ = @import("acp/client_instructions.zig");
     _ = @import("acp/command_output_text.zig");
     _ = @import("acp/history_pages.zig");
@@ -25,6 +26,7 @@ test {
     _ = @import("builtins/context.zig");
     _ = @import("builtins/gateway.zig");
     _ = @import("builtins/gateway/permission_reviewer.zig");
+    _ = @import("builtins/gateway/refusal_reason.zig");
     _ = @import("builtins/gateway/typesafe_permission_reviewer.zig");
     _ = @import("builtins/hooks.zig");
     _ = @import("builtins/hooks/herdr.zig");
@@ -38,6 +40,7 @@ test {
     _ = @import("core/agent/assistant_presentation.zig");
     _ = @import("core/agent/event_queue.zig");
     _ = @import("core/agent/execution_memory.zig");
+    _ = @import("core/agent/loop_wake.zig");
     _ = @import("core/agent/presentation/block_render.zig");
     _ = @import("core/agent/presentation/code_highlight.zig");
     _ = @import("core/agent/presentation/code_highlight_languages.zig");
@@ -98,6 +101,7 @@ test {
     _ = @import("core/agents/agents.zig");
     _ = @import("core/agents/child_run.zig");
     _ = @import("core/agents/mcp_call_agent.zig");
+    _ = @import("core/agents/routed_model.zig");
     _ = @import("core/app/app_agent_runtime.zig");
     _ = @import("core/app/app_agents_runtime.zig");
     _ = @import("core/app/app_auth_runtime.zig");
@@ -123,6 +127,7 @@ test {
     _ = @import("core/app/app_profile_runtime.zig");
     _ = @import("core/app/app_render_runtime.zig");
     _ = @import("core/app/app_session_runtime.zig");
+    _ = @import("core/app/app_theme_preview_runtime.zig");
     _ = @import("core/app/app_theme_runtime.zig");
     _ = @import("core/app/app_trace_job_runtime.zig");
     _ = @import("core/app/app_upgrade_runtime.zig");
@@ -214,6 +219,7 @@ test {
     _ = @import("core/config/config_runtime.zig");
     _ = @import("core/config/configured_provider.zig");
     _ = @import("core/config/context_limits.zig");
+    _ = @import("core/config/env_secrets.zig");
     _ = @import("core/config/env_settings.zig");
     _ = @import("core/config/experiments.zig");
     _ = @import("core/config/model_capabilities.zig");
@@ -435,6 +441,7 @@ test {
     _ = @import("core/permissions/auto_classifier.zig");
     _ = @import("core/permissions/auto_classifier_context.zig");
     _ = @import("core/permissions/command_admission.zig");
+    _ = @import("core/permissions/control_file_targets.zig");
     _ = @import("core/permissions/direct_command.zig");
     _ = @import("core/permissions/permission_gate.zig");
     _ = @import("core/permissions/permission_prompter.zig");
@@ -591,6 +598,7 @@ test {
     _ = @import("core/shared/testing_pid.zig");
     _ = @import("core/shared/testing_signal_storm.zig");
     _ = @import("core/shared/testing_threads.zig");
+    _ = @import("core/shared/testing_timeout.zig");
     _ = @import("core/shared/text_utils.zig");
     _ = @import("core/shared/theme.zig");
     _ = @import("core/shared/theme_retint.zig");
@@ -835,6 +843,7 @@ test {
     _ = @import("ui/assistant/user_message_card.zig");
     _ = @import("ui/event_loop.zig");
     _ = @import("ui/footer/agents_menu_presentation.zig");
+    _ = @import("ui/footer/approval_readiness.zig");
     _ = @import("ui/footer/approval_ui.zig");
     _ = @import("ui/footer/compact_command_menu_presentation.zig");
     _ = @import("ui/footer/effort_menu_presentation.zig");
@@ -895,6 +904,7 @@ test {
     _ = @import("ui/resize_tests.zig");
     _ = @import("ui/shell_runtime.zig");
     _ = @import("ui/terminal/clipboard_protocol.zig");
+    _ = @import("ui/terminal/cooked_typeahead.zig");
     _ = @import("ui/terminal/cursor_probe.zig");
     _ = @import("ui/terminal/image_protocol.zig");
     _ = @import("ui/terminal/inline_images.zig");
@@ -902,8 +912,10 @@ test {
     _ = @import("ui/terminal/launch_cursor.zig");
     _ = @import("ui/terminal/mode_rearm.zig");
     _ = @import("ui/terminal/owed_replies.zig");
+    _ = @import("ui/terminal/paste_marks.zig");
     _ = @import("ui/terminal/program_resume.zig");
     _ = @import("ui/terminal/program_status.zig");
+    _ = @import("ui/terminal/ready_read.zig");
     _ = @import("ui/terminal/terminal.zig");
     _ = @import("ui/terminal/terminal_progress.zig");
     _ = @import("ui/terminal/theme_detection.zig");
@@ -933,6 +945,7 @@ test {
     _ = @import("ui/transcript/viewport_runtime.zig");
     _ = @import("usage/cache.zig");
     _ = @import("usage/codex.zig");
+    _ = @import("usage/google.zig");
     _ = @import("usage/grok.zig");
     _ = @import("usage/policy.zig");
     _ = @import("usage/report.zig");

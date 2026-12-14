@@ -159,7 +159,11 @@ describe("fx hook", () => {
   });
 
   test("list says a matcher that names capability_search or mcp_select_tool never runs for it, in text and in JSON", async () => {
-    const root = createRoot({ hooks: { PreToolUse: [{ matcher: "capability_search|mcp_select_tool|shell", hooks: [{ type: "command", command: "true", id: "old_names" }] }] } });
+    // SessionStart's matcher tests the session's source, not a tool name, so it gets no such problem.
+    const root = createRoot({ hooks: {
+      PreToolUse: [{ matcher: "capability_search|mcp_select_tool|shell", hooks: [{ type: "command", command: "true", id: "old_names" }] }],
+      SessionStart: [{ matcher: "capability_search", hooks: [{ type: "command", command: "true", id: "non_tool" }] }],
+    } });
     const message = (name: string) => `Hook old_names matches ${name}, which is never a tool's name, so that name never makes it run. Match toolbox, which hooks match for every search and open.`;
     const text = await hook(root, ["hook", "list"]);
     expect(text.code).toBe(0);
@@ -752,7 +756,48 @@ describe("fx hook", () => {
     expect(doc.hooks.map((entry: { id: string }) => entry.id)).toEqual(["p1"]);
     expect(doc.problems).toHaveLength(1);
     expect(doc.problems[0].file.endsWith(join(".fx", "hooks.json"))).toBe(true);
-    expect(doc.problems[0].message).toBe("not valid JSON: SyntaxError");
+    expect(doc.problems[0].message).toBe("not valid JSON: syntax error");
+  });
+
+  test("a hook file that is a loop of links is a problem said in words, in text and JSON", async () => {
+    const root = createRoot();
+    const file = join(root.workspace, ".fx", "hooks.json");
+    rmSync(file);
+    symlinkSync("hooks.json", file);
+
+    const listed = await hook(root, ["hook", "list", "--json"]);
+    expect(listed.code).toBe(0);
+    const doc = JSON.parse(listed.stdout);
+    expect(doc.problems).toHaveLength(1);
+    expect(doc.problems[0].file.endsWith(join(".fx", "hooks.json"))).toBe(true);
+    expect(doc.problems[0].message).toBe("could not read this file: the path loops through links");
+    const text = await hook(root, ["hook", "list"]);
+    expect(text.stdout).toContain(".fx/hooks.json: could not read this file: the path loops through links");
+    expect(text.stdout + text.stderr).not.toContain("SymLinkLoop");
+  });
+
+  test("a hook whose program does not exist says why in words, in its notice and its block reason", async () => {
+    const root = createRoot({
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: "shell",
+            hooks: [{ type: "command", id: "missingbin", command: ["/nonexistent/fx-hook-bin"], on_failure: "block" }],
+          },
+        ],
+      },
+    });
+    expect((await hook(root, ["hook", "trust"])).code).toBe(0);
+
+    const ran = await hook(root, testArgs("--json"));
+    expect(ran.code).toBe(0);
+    const doc = JSON.parse(ran.stdout);
+    const started = "could not start: /nonexistent/fx-hook-bin: the file was not found";
+    expect(doc).toMatchObject({ kind: "hook_test", ran: 1, decision: "deny", decided_by: "missingbin" });
+    expect(doc.reason).toBe(`missingbin failed and is set to block on failure: ${started}`);
+    const text = await hook(root, testArgs());
+    expect(text.stdout).toContain(started);
+    expect(text.stdout + text.stderr).not.toContain("FileNotFound");
   });
 
   test("an id used twice is skipped in the later file", async () => {

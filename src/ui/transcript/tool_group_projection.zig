@@ -1795,7 +1795,7 @@ const StoryTally = struct {
                         .remote => self.commands_remote += 1,
                         .isolated => self.commands_isolated += 1,
                     }
-                } else if (storyArgString(scratch, record, "session_id")) |id| {
+                } else if (shellArgString(scratch, record, "session_id")) |id| {
                     try addDistinct(&self.followed_sessions, scratch, id);
                 } else {
                     self.unnamed_session_calls += 1;
@@ -2145,6 +2145,8 @@ fn isShellCommandCall(scratch: std.mem.Allocator, record: *const ToolDetailRecor
 /// A shell call that sends input to a running session or stops it, rather
 /// than running a command.
 fn isSessionFollowUp(scratch: std.mem.Allocator, record: *const ToolDetailRecord) bool {
+    // A monitor's stop names its monitor, not a shell session.
+    if (std.mem.eql(u8, record.tool_name, "monitor")) return false;
     const action = storyArgString(scratch, record, "action") orelse return false;
     return std.mem.eql(u8, action, "interact") or std.mem.eql(u8, action, "stop");
 }
@@ -2157,22 +2159,39 @@ fn isSessionFollowUp(scratch: std.mem.Allocator, record: *const ToolDetailRecord
 fn storyCommandArg(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]const u8 {
     if (std.mem.eql(u8, record.tool_name, "monitor")) return monitorCommandArg(scratch, record);
     if (isSessionFollowUp(scratch, record)) return null;
-    return storyArgString(scratch, record, "command");
+    if (std.mem.eql(u8, record.tool_name, "shell") and !shellCallRuns(scratch, record)) return null;
+    return shellArgString(scratch, record, "command");
+}
+
+/// Whether a shell call runs a command, as the shell reads it
+/// (`tool_args.shellActionIsRun`). A shell call's arguments are small, so
+/// they are parsed whole here. A call whose arguments do not parse yet, such
+/// as one still streaming in, keeps its command.
+fn shellCallRuns(scratch: std.mem.Allocator, record: *const ToolDetailRecord) bool {
+    const json = record.arguments_json orelse return true;
+    const outer = tool_args.parseToolArgsObject(scratch, json) catch return true;
+    const args = (tool_args.unwrapRequest(scratch, outer) catch return true) orelse return false;
+    return tool_args.shellActionIsRun(args);
+}
+
+/// A field of a shell call as the shell reads it: it drops a null
+/// placeholder such as "null" before it runs (src/tools/shell/shell.zig
+/// elideKnownNullFields).
+fn shellArgString(scratch: std.mem.Allocator, record: *const ToolDetailRecord, key: []const u8) ?[]const u8 {
+    const value = storyArgString(scratch, record, key) orelse return null;
+    if (std.mem.eql(u8, record.tool_name, "shell") and tool_args.isNullPlaceholderText(value)) return null;
+    return value;
 }
 
 /// The command a monitor call runs, read as the monitor tool reads it
 /// (`tool_args.monitorStartCommand`): only a start runs one, a call with no
-/// action runs none, and a start
-/// whose command is a null placeholder such as "null", or only spaces, sets
-/// a reminder.
+/// action runs none, and a start whose command is a null placeholder such as
+/// "null", or only spaces, sets a reminder.
 fn monitorCommandArg(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]const u8 {
     // The tool refuses a call with no action, so it runs nothing.
     const action = storyArgString(scratch, record, "action") orelse return null;
     if (!std.mem.eql(u8, action, "start")) return null;
-    const command = storyArgString(scratch, record, "command") orelse return null;
-    if (tool_args.isNullPlaceholderText(command)) return null;
-    if (std.mem.trim(u8, command, &std.ascii.whitespace).len == 0) return null;
-    return command;
+    return tool_args.monitorStartCommandText(storyArgString(scratch, record, "command") orelse return null);
 }
 
 /// Core's labels for a shell check, an `interact` call that sends no input:
@@ -2187,7 +2206,7 @@ const check_waited_label = "Waited for";
 /// input.
 fn isSessionCheck(scratch: std.mem.Allocator, record: *const ToolDetailRecord) bool {
     const action = storyArgString(scratch, record, "action") orelse return false;
-    return std.mem.eql(u8, action, "interact") and storyArgString(scratch, record, "chars") == null;
+    return std.mem.eql(u8, action, "interact") and shellArgString(scratch, record, "chars") == null;
 }
 
 /// Whether the turn of the call at `status_index` has ended: its summary or
@@ -6583,6 +6602,58 @@ test "a reminder sent with a null placeholder command groups as a reminder, not 
     try std.testing.expectEqualStrings(named_none, refused);
 }
 
+test "a monitor or shell call names the command its tool runs, read as the tool reads it" {
+    var scratch_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    const Case = struct { tool: []const u8, args: []const u8, command: ?[]const u8 };
+    const cases = [_]Case{
+        // Only a start runs a command, read as `tool_args.monitorStartCommand` reads it.
+        .{ .tool = "monitor", .args = "{\"action\":\"start\",\"command\":\"echo null\"}", .command = "echo null" },
+        .{ .tool = "monitor", .args = "{\"action\":\"start\",\"command\":\"\\u000b\"}", .command = "\x0b" },
+        .{ .tool = "monitor", .args = "{\"action\":\"start\",\"command\":\"null\",\"every\":\"1h\",\"prompt\":\"p\"}", .command = null },
+        .{ .tool = "monitor", .args = "{\"action\":\"list\",\"command\":\"ls\"}", .command = null },
+        .{ .tool = "monitor", .args = "{\"action\":7,\"command\":\"ls\"}", .command = null },
+        .{ .tool = "monitor", .args = "{\"command\":\"sleep 614\"}", .command = null },
+        // fx takes a terminal tool's call out of its "request" wrapper before it runs
+        // (src/core/agent/runtime/orchestrator.zig), so this start runs its command.
+        .{ .tool = "monitor", .args = "{\"request\":{\"action\":\"start\",\"command\":\"echo wrapped\"}}", .command = "echo wrapped" },
+        // The shell drops a null placeholder before it runs (src/tools/shell/shell.zig elideKnownNullFields).
+        .{ .tool = "shell", .args = "{\"action\":\"run\",\"command\":\"null\"}", .command = null },
+        .{ .tool = "shell", .args = "{\"action\":\"run\",\"command\":\"echo null\"}", .command = "echo null" },
+        // The shell refuses an action that is not the string "run", and a call with
+        // no action whose command sits beside a session (src/tools/shell/shell.zig inferAction).
+        .{ .tool = "shell", .args = "{\"action\":null,\"command\":\"ls\"}", .command = null },
+        .{ .tool = "shell", .args = "{\"action\":7,\"command\":\"ls\"}", .command = null },
+        .{ .tool = "shell", .args = "{\"action\":\"bogus\",\"command\":\"ls\"}", .command = null },
+        .{ .tool = "shell", .args = "{\"session_id\":\"shell-1\",\"command\":\"ls\"}", .command = null },
+        .{ .tool = "shell", .args = "{\"session_id\":7,\"command\":\"ls\"}", .command = null },
+        .{ .tool = "shell", .args = "{\"command\":\"git status\"}", .command = "git status" },
+    };
+    for (cases) |case| {
+        const record: ToolDetailRecord = .{ .entry_id = 1, .tool_name = @constCast(case.tool), .activity_kind = .command, .arguments_json = @constCast(case.args) };
+        errdefer std.debug.print("{s} {s}\n", .{ case.tool, case.args });
+        const command = storyCommandArg(scratch, &record);
+        if (case.command) |want| try std.testing.expectEqualStrings(want, command orelse "(none)") else try std.testing.expectEqual(@as(?[]const u8, null), command);
+        if (std.mem.eql(u8, case.tool, "monitor")) try std.testing.expectEqual(case.command != null, isShellCommandCall(scratch, &record));
+    }
+
+    // A monitor stop names its monitor by "id" (src/tools/monitor/monitor.zig callStop);
+    // a stray "session_id" joins no shell session's row.
+    const stop: ToolDetailRecord = .{ .entry_id = 1, .tool_name = @constCast("monitor"), .activity_kind = .command, .outcome = .completed, .arguments_json = @constCast("{\"action\":\"stop\",\"id\":\"m1\",\"session_id\":\"shell-1\"}") };
+    try std.testing.expect(!isSessionFollowUp(scratch, &stop));
+    try std.testing.expect((try storyIdentity(scratch, &stop)).kind != .session);
+
+    // A shell follow-up whose session_id is a null placeholder names no session.
+    const null_session: ToolDetailRecord = .{ .entry_id = 1, .tool_name = @constCast("shell"), .activity_kind = .command, .outcome = .completed, .arguments_json = @constCast("{\"action\":\"stop\",\"session_id\":\"null\"}") };
+    const identity = try storyIdentity(scratch, &null_session);
+    try std.testing.expect(identity.kind != .session or !std.mem.eql(u8, identity.key, "null"));
+
+    // A shell interact whose chars is a null placeholder sends nothing, so it is a check.
+    const check: ToolDetailRecord = .{ .entry_id = 1, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"interact\",\"session_id\":\"shell-1\",\"chars\":\"null\"}") };
+    try std.testing.expect(isSessionCheck(scratch, &check));
+}
+
 /// A running subagent call's identity by the agent its status names, such
 /// as "Managing reviewer", while its arguments, which name the agent, have
 /// not arrived or do not parse yet, so a second message to an agent joins
@@ -6618,7 +6689,7 @@ fn storyIdentity(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord) !
             // the one its result names: a `session_id` the run carries, such
             // as a strict-schema model's "null", is one the tool drops
             // before it runs (src/tools/shell/shell.zig elideKnownNullFields).
-            if (isSessionFollowUp(scratch, record)) if (storyArgString(scratch, record, "session_id")) |id| return .{ .kind = .session, .key = id };
+            if (isSessionFollowUp(scratch, record)) if (shellArgString(scratch, record, "session_id")) |id| return .{ .kind = .session, .key = id };
             if (record.command_session_id) |id| if (id.len > 0) return .{ .kind = .session, .key = id };
             if (record.result) |result| if (jsonField(scratch, result, "session_id")) |field| switch (field) {
                 .string => |id| if (id.len > 0) return .{ .kind = .session, .key = id },
@@ -10403,7 +10474,7 @@ pub fn materializeExpandedRelationshipsRangeInterruptible(
             .keep => projection.entry_actions.appendAssumeCapacity(.keep),
             .hide => projection.entry_actions.appendAssumeCapacity(.hide),
             .override => |override| {
-                const bytes = try materializeExpandedOverride(alloc, override.bytes, cols);
+                const bytes = try materializeExpandedOverride(alloc, override.bytes, cols, checkpoint);
                 try projection.appendOwnedOverride(alloc, override.kind, bytes);
             },
         }
@@ -10413,11 +10484,13 @@ pub fn materializeExpandedRelationshipsRangeInterruptible(
 
 /// Fits one expanded override to `cols` without hiding any of it. The full
 /// transcript exists to show everything, so rows word-wrap instead of
-/// clipping, and each wrapped row continues under the detail indent.
+/// clipping, and each wrapped row continues under the detail indent. Each
+/// line's wrap counts its work for `checkpoint` (R2.1).
 fn materializeExpandedOverride(
     alloc: std.mem.Allocator,
     bytes: []const u8,
     cols: u16,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -10426,7 +10499,7 @@ fn materializeExpandedOverride(
     while (lines.next()) |line| {
         if (!first) try out.writer.writeByte('\n');
         first = false;
-        const wrapped = try transcript_blocks.wrapFullToolStatus(alloc, line, cols, "    ");
+        const wrapped = try transcript_blocks.wrapFullToolStatusInterruptible(alloc, line, cols, "    ", checkpoint);
         defer alloc.free(wrapped);
         try out.writer.writeAll(wrapped);
     }
@@ -18413,6 +18486,20 @@ test "starting a subagent after a batch close shows Starting instead of Messagin
     );
 }
 
+test "shell follow-ups with a null placeholder session_id count as unnamed, never as a session called null" {
+    var scratch_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer mem_utils.deinit_arena(scratch_state);
+    const scratch = scratch_state.allocator();
+    var tally: StoryTally = .{};
+    for ([_][]const u8{ "{\"action\":\"interact\",\"session_id\":\"null\"}", "{\"action\":\"stop\",\"session_id\":\" NULL \"}" }, 1..) |arguments, id| {
+        const entry: TranscriptEntry = .{ .raw_bytes = .{ .id = @intCast(id), .bytes = "● Stopping shell\n", .class = .tool_status } };
+        const record: ToolDetailRecord = .{ .entry_id = @intCast(id), .tool_name = @constCast("shell"), .activity_kind = .command, .outcome = .completed, .arguments_json = @constCast(arguments) };
+        try tally.observe(scratch, entry, &record);
+    }
+    try std.testing.expectEqual(@as(usize, 0), tally.followed_sessions.items.len);
+    try std.testing.expectEqual(@as(usize, 2), tally.unnamed_session_calls);
+}
+
 test "a turn with only a batch close tallies every agent name like single closes" {
     const alloc = std.testing.allocator;
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
@@ -18655,4 +18742,40 @@ test "B1879 U3: checkStoryRows structured batch close agents arm produces bounde
         120, // cols
     };
     try checkStoryRows(&unwrapped_plain);
+}
+
+// FXC-4328: the expanded overrides' wrap took no checkpoint, so a pending key
+// waited for a long row or for many empty lines (R2.1).
+test "a pending key stops the expanded overrides while they wrap a long row or many empty lines" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        polls: usize = 0,
+
+        fn inputPending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.polls += 1;
+            return true;
+        }
+    };
+    // More bytes in one row, and more empty lines, than the checkpoint's
+    // work between two polls.
+    const long_row = try alloc.alloc(u8, 4 * 4096);
+    defer alloc.free(long_row);
+    for (long_row, 0..) |*byte, index| byte.* = if (index % 6 == 5) ' ' else 'x';
+    const empty_lines: [2 * 4096]u8 = @splat('\n');
+    for ([_][]const u8{ long_row, &empty_lines }, 0..) |bytes, case| {
+        errdefer std.debug.print("case {d}\n", .{case});
+        var relationships: Projection = .{};
+        defer relationships.deinit(alloc);
+        try relationships.appendOwnedOverride(alloc, .tool_status, try alloc.dupe(u8, bytes));
+        var probe = Probe{};
+        var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.inputPending);
+        const result = materializeExpandedRelationshipsRangeInterruptible(alloc, &relationships, 0, 80, &checkpoint);
+        if (result) |projection| {
+            var owned = projection;
+            owned.deinit(alloc);
+        } else |_| {}
+        try std.testing.expectError(error.InputPending, result);
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+    }
 }

@@ -475,9 +475,7 @@ fn selectCatalogModel(
     saved: ?[]const u8,
 ) ?[]const u8 {
     if (saved) |candidate| {
-        for (entries) |entry| {
-            if (std.mem.eql(u8, entry.id, candidate)) return entry.id;
-        }
+        if (model_catalog.findEntry(entries, candidate) != null) return candidate;
     }
     return if (entries.len > 0) entries[0].id else null;
 }
@@ -1326,14 +1324,22 @@ fn launchWordSuggestion(command_catalog: CommandCatalog, word: []const u8) ?[]co
 /// handled separately and intentionally excluded here.
 fn topLevelHelpRequest(command_catalog: CommandCatalog, args: []const [:0]const u8) ?TopLevelKind {
     if (args.len < 2) return null;
+    for (args[1..]) |arg| {
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) break;
+    } else return null;
     const kind = command_specs.topLevelKindFromToken(command_catalog, args[0]) orelse return null;
     if (kind == .help) return null;
     // `fx resume` was removed, so its help request gets the removal hint.
     if (kind == .@"resume" and std.mem.eql(u8, args[0], "resume")) return null;
-    for (args[1..]) |arg| {
-        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return kind;
-    }
-    return null;
+    return kind;
+}
+
+/// Only a command and its help flag. Launch modifiers need validation first,
+/// and MCP handles its own help and arguments after `--`.
+pub fn plainCommandHelp(command_catalog: CommandCatalog, args: []const [:0]const u8) ?TopLevelKind {
+    if (args.len != 2 or std.mem.startsWith(u8, args[0], "-")) return null;
+    const kind = topLevelHelpRequest(command_catalog, args) orelse return null;
+    return if (kind == .mcp) null else kind;
 }
 
 /// Runs the command `args` name. A command that ends because fx couldn't
@@ -1376,11 +1382,37 @@ const OwnOutput = struct {
     }
 };
 
+test "the stdout hang-up watch starts no task for a pipe, a file, or the null device" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer _ = std.c.close(pipe[0]);
+    defer _ = std.c.close(pipe[1]);
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "usage.json", .{});
+    defer file.close(io);
+    const null_file = try std.Io.Dir.openFileAbsolute(io, "/dev/null", .{ .mode = .write_only });
+    defer null_file.close(io);
+    for ([_]std.posix.fd_t{ pipe[1], file.handle, null_file.handle }) |fd| {
+        var watch: StdoutHangupWatch = .{ .stdout = fd };
+        watch.start();
+        defer watch.stop();
+        try std.testing.expect(watch.task == null);
+        try std.testing.expect(!watch.hungUp());
+        try std.testing.expect(!watch.cancel.load(.seq_cst));
+    }
+}
+
 test "the stdout hang-up watch ends as soon as its request returns, and leaves a live request alone" {
     if (comptime builtin.single_threaded) return error.SkipZigTest;
-    // The test runner's stdout is a pipe, never a terminal that hung up.
-    var watch: StdoutHangupWatch = .{};
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    var watch: StdoutHangupWatch = .{ .stdout = pty.slave };
     watch.start();
+    defer watch.stop();
     try std.testing.expect(watch.task != null);
     watch.stop();
     try std.testing.expect(watch.task == null);
@@ -1497,11 +1529,19 @@ fn runNoConfigIfRequestedWithDeps(
     command_catalog: CommandCatalog,
     deps: RunDeps,
 ) !bool {
-    if (args.len != 1 or !command_specs.matchesTopLevel(command_catalog, args[0], .help)) {
-        return false;
+    if (args.len == 1 and command_specs.matchesTopLevel(command_catalog, args[0], .help)) {
+        try writeTopLevelHelp(alloc, command_catalog, deps, version, .stdout);
+        return true;
     }
-    try writeTopLevelHelp(alloc, command_catalog, deps, version, .stdout);
+    const kind = plainCommandHelp(command_catalog, args) orelse return false;
+    try writeCommandHelp(alloc, command_catalog, deps, kind);
     return true;
+}
+
+fn writeCommandHelp(alloc: Allocator, catalog: CommandCatalog, deps: RunDeps, kind: TopLevelKind) !void {
+    const text = try command_specs.renderTopLevelCommandHelp(alloc, catalog, kind);
+    defer alloc.free(text);
+    try writeStdout(deps, text);
 }
 
 const ProviderActivationCaller = enum {
@@ -1919,13 +1959,19 @@ const StdoutHangupWatch = struct {
 
     const check_interval_ms = 50;
 
+    const StdoutState = enum {
+        watchable,
+        not_watchable,
+        hung_up,
+    };
+
     /// Starts the watch on its own task. Without a thread to spare, such as in
     /// a single-threaded build, nothing watches and the request waits as it
     /// did before. A terminal that hung up before the start counts at once,
     /// so the caller sees it before its first request or change.
     fn start(self: *StdoutHangupWatch) void {
         if (comptime builtin.single_threaded) return;
-        if (self.sawHangUp()) return;
+        if (self.sawHangUp() != .watchable) return;
         self.task = io_mod.getIo().concurrent(watchStdout, .{self}) catch |err| {
             debug_trace.logf("core", "stdout hang-up watch not started err={s}", .{@errorName(err)});
             return;
@@ -1958,24 +2004,27 @@ const StdoutHangupWatch = struct {
     /// that returns right after a hang-up must not take the normal path
     /// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     fn hungUp(self: *StdoutHangupWatch) bool {
-        return self.hung_up.load(.seq_cst) or self.sawHangUp();
+        return self.hung_up.load(.seq_cst) or self.sawHangUp() == .hung_up;
     }
 
     /// Looks at stdout once. A terminal that hung up is recorded and cancels
-    /// the request; the caller then exits quietly.
-    fn sawHangUp(self: *StdoutHangupWatch) bool {
-        login_flow.failIfTerminalHungUp(null, self.stdout orelse std.posix.STDOUT_FILENO) catch {
+    /// the request; the caller then exits quietly. A pipe, regular file, or
+    /// /dev/null reports `not_watchable` so `start` skips spawning a watcher.
+    fn sawHangUp(self: *StdoutHangupWatch) StdoutState {
+        const fd = self.stdout orelse std.posix.STDOUT_FILENO;
+        if (!terminal_hangup.canHangUp(fd)) return .not_watchable;
+        login_flow.failIfTerminalHungUp(null, fd) catch {
             self.hung_up.store(true, .seq_cst);
             self.cancel.store(true, .seq_cst);
-            return true;
+            return .hung_up;
         };
-        return false;
+        return .watchable;
     }
 
     fn watchStdout(self: *StdoutHangupWatch) void {
         const io = io_mod.getIo();
         while (true) {
-            if (self.sawHangUp()) return;
+            if (self.sawHangUp() != .watchable) return;
             self.done.waitTimeout(io, .{ .duration = .{
                 .clock = .awake,
                 .raw = .fromMilliseconds(check_interval_ms),
@@ -2312,6 +2361,7 @@ fn activateProviderSelectionFallible(
 }
 
 fn runIfRequestedWithDeps(alloc: Allocator, args: []const [:0]const u8, cfg: Config, deps: RunDeps) !RunResult {
+    if (try runNoConfigIfRequestedWithDeps(alloc, args, cfg.version, cfg.command_catalog, deps)) return .handled_success;
     var parsed_launch = parseInteractiveLaunch(alloc, args, cfg.command_catalog) catch |err| {
         if (err == error.InvalidResumeArgs) {
             try writeTopLevelUsage(cfg.command_catalog, deps, .@"resume");
@@ -2395,6 +2445,24 @@ fn writeOlderPlacementWarning(alloc: Allocator, deps: RunDeps, overrides: []cons
     try writeStderr(deps, line.written());
 }
 
+fn googleUsageReport(alloc: Allocator, account: []const u8, stop: *const std.atomic.Value(bool)) ![]u8 {
+    const home = io_mod.homeDir() orelse return error.HomeNotSet;
+    var credential = (try auth_runtime.readStoredCredential(alloc, .{ .source = .google_subscription, .account_id = account })) orelse return error.GoogleSignInRequired;
+    defer credential.deinit(alloc);
+    if (credential.needsRefreshAt(io_mod.milliTimestamp())) return error.GoogleSignInRequired;
+    var label: usage_host.LabelBuffer = undefined;
+    const plan = usage_host.fromCredential(credential, &label) orelse return error.UsageUnavailable;
+    var dashboard = usage.Dashboard.init(alloc, usage_host.host(home));
+    defer dashboard.deinit();
+    if (stop.load(.seq_cst)) return error.Cancelled;
+    dashboard.open(plan);
+    dashboard.waitForFetchUnless(stop);
+    if (stop.load(.seq_cst)) return error.Cancelled;
+    var snapshot = try dashboard.snapshot(alloc);
+    defer snapshot.deinit();
+    return (output_contracts.UsageSnapshot{ .snapshot = &snapshot }).renderJson(alloc);
+}
+
 fn runNonInteractiveWithDeps(
     alloc: Allocator,
     parsed_launch: *NonInteractiveLaunch,
@@ -2452,9 +2520,7 @@ fn runNonInteractiveWithDeps(
 
     // The MCP verbs print their own help, and pass `-h` after `--` to the server.
     if (topLevelHelpRequest(cfg.command_catalog, effective_args)) |kind| if (kind != .mcp) {
-        const text = try command_specs.renderTopLevelCommandHelp(alloc, cfg.command_catalog, kind);
-        defer alloc.free(text);
-        try writeStdout(deps, text);
+        try writeCommandHelp(alloc, cfg.command_catalog, deps, kind);
         return .handled_success;
     };
 
@@ -2474,7 +2540,7 @@ fn runNonInteractiveWithDeps(
             var acp_opts = parseAcpArgs(alloc, rest, &bad) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
-                    if (try acpRunsLogin(alloc, rest)) return runLoginCommand(alloc, cfg, deps, &.{});
+                    if (try acpLoginArgs(alloc, rest)) |login_rest| return runLoginCommand(alloc, cfg, deps, login_rest);
                     if (bad) |value| {
                         try writeBadAgentValue(alloc, deps, "acp", value);
                     } else {
@@ -2489,6 +2555,7 @@ fn runNonInteractiveWithDeps(
             // the server opens it, and the trace can be set up only once.
             if (acp_opts.log_file == null) configureCommandTrace(alloc);
             try cfg.acp_runner.run(alloc, .{
+                .google_usage = googleUsageReport,
                 .auth_mode = cfg.auth_mode,
                 .default_model = cfg.default_model,
                 .default_agent_step_limit = cfg.default_agent_step_limit,
@@ -3630,29 +3697,51 @@ fn writePasteFailure(alloc: Allocator, deps: RunDeps, command: []const u8, probl
 
 /// Whether `fx acp`'s args, which the server refused, are the login a
 /// client's terminal auth method starts: the client appends the method's
-/// args, `login`, to the command its editor starts fx with, flags and all,
-/// so the args before `login` must be flags the server takes. Called only
-/// after the server refused the args, so `--log-file login` still serves.
-fn acpRunsLogin(alloc: Allocator, rest: []const [:0]const u8) Allocator.Error!bool {
-    if (rest.len == 0 or !std.mem.eql(u8, rest[rest.len - 1], "login")) return false;
-    var bad: ?BadAgentValue = null;
-    var acp_opts = parseAcpArgs(alloc, rest[0 .. rest.len - 1], &bad) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
+/// args (`login`, `login google`, or `login google --api-key`) to the command
+/// its editor starts fx with, flags and all, so the args before `login` must
+/// be flags the server takes. Called only after the server refused the args,
+/// so `--log-file login` still serves.
+fn acpLoginArgs(alloc: Allocator, rest: []const [:0]const u8) Allocator.Error!?[]const [:0]const u8 {
+    var prefix: cli_flags.Parser = .initPrefix(builtin_commands.acp_options, rest);
+    while (prefix.next() catch return null) |_| {}
+    const start = prefix.index;
+    if (start == rest.len or !std.mem.eql(u8, rest[start], "login")) return null;
+    const login_rest = rest[start + 1 ..];
+    const is_google_method = if (login_rest.len == 0)
+        false
+    else blk: {
+        const login = parseLoginArgs(login_rest) catch return null;
+        if ((login.provider orelse return null) != .google) return null;
+        break :blk true;
     };
-    acp_opts.deinit(alloc);
-    return true;
+    var bad: ?BadAgentValue = null;
+    var acp_opts = parseAcpArgs(alloc, rest[0..start], &bad) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer acp_opts.deinit(alloc);
+    if (is_google_method) if (acp_opts.agent.provider) |provider| if (provider != .google) return null;
+    return login_rest;
 }
 
 test "fx acp runs the login a client's terminal auth method appends to the editor's command" {
     const alloc = std.testing.allocator;
-    try std.testing.expect(try acpRunsLogin(alloc, &.{"login"}));
-    try std.testing.expect(try acpRunsLogin(alloc, &.{ "--full-access", "login" }));
-    try std.testing.expect(try acpRunsLogin(alloc, &.{ "--model", "provider/astra", "--effort", "high", "login" }));
-    try std.testing.expect(!try acpRunsLogin(alloc, &.{}));
-    try std.testing.expect(!try acpRunsLogin(alloc, &.{ "login", "--model", "provider/astra" }));
-    try std.testing.expect(!try acpRunsLogin(alloc, &.{ "--bogus", "login" }));
-    try std.testing.expect(!try acpRunsLogin(alloc, &.{"--model"}));
+    try std.testing.expectEqual(@as(usize, 0), (try acpLoginArgs(alloc, &.{"login"})).?.len);
+    try std.testing.expectEqual(@as(usize, 0), (try acpLoginArgs(alloc, &.{ "--full-access", "login" })).?.len);
+    try std.testing.expectEqual(@as(usize, 0), (try acpLoginArgs(alloc, &.{ "--model", "provider/astra", "--effort", "high", "login" })).?.len);
+    const google_plan = (try acpLoginArgs(alloc, &.{ "--provider", "google", "login", "google" })).?;
+    try std.testing.expectEqual(@as(usize, 1), google_plan.len);
+    try std.testing.expectEqualStrings("google", google_plan[0]);
+    const google_key = (try acpLoginArgs(alloc, &.{ "--provider", "google", "login", "google", "--api-key" })).?;
+    try std.testing.expectEqual(@as(usize, 2), google_key.len);
+    try std.testing.expectEqualStrings("google", google_key[0]);
+    try std.testing.expectEqualStrings("--api-key", google_key[1]);
+    try std.testing.expect((try acpLoginArgs(alloc, &.{ "login", "google" })) != null);
+    try std.testing.expect((try acpLoginArgs(alloc, &.{})) == null);
+    try std.testing.expect((try acpLoginArgs(alloc, &.{ "login", "--model", "provider/astra" })) == null);
+    try std.testing.expect((try acpLoginArgs(alloc, &.{ "--provider", "vercel", "login", "google" })) == null);
+    try std.testing.expect((try acpLoginArgs(alloc, &.{ "--bogus", "login" })) == null);
+    try std.testing.expect((try acpLoginArgs(alloc, &.{"--model"})) == null);
 }
 
 /// `fx login`. A client's terminal auth method runs it as `fx acp login`
@@ -7624,7 +7713,7 @@ fn parseSessionDetailArgs(
     const target = parsed.target orelse return options;
     options.target = if (!parsed.exact_id and std.mem.eql(u8, target, "last"))
         .last
-    else if (!parsed.exact_id and std.mem.eql(u8, target, "current"))
+    else if (!parsed.exact_id and std.mem.eql(u8, target, "current") and experiments.on(.child_cooperation))
         .current
     else
         .{ .id = try alloc.dupe(u8, target) };
@@ -8580,6 +8669,31 @@ test "session detail args read current as this session, and --id current as an i
         .id => |value| try std.testing.expectEqualStrings("current", value),
         else => return error.TestExpectedExactId,
     }
+}
+
+test "with experimental.child_cooperation off, current is a session id, and help and completion leave it out" {
+    const alloc = std.testing.allocator;
+    const on_help = try command_specs.renderTopLevelCommandHelp(alloc, builtin_commands.topLevelRegistry(), .session);
+    defer alloc.free(on_help);
+    try std.testing.expect(std.mem.find(u8, on_help, "FX_SESSION_ID") != null);
+
+    experiments.forceForTest(.child_cooperation, false);
+    defer experiments.forceForTest(.child_cooperation, true);
+    var current = try parseSessionDetailArgs(alloc, &.{ "current", "--json" });
+    defer current.deinit(alloc);
+    switch (current.target.?) {
+        .id => |value| try std.testing.expectEqualStrings("current", value),
+        else => return error.TestExpectedId,
+    }
+
+    const dark = builtin_commands.topLevelRegistry();
+    const help = try command_specs.renderTopLevelCommandHelp(alloc, dark, .session);
+    defer alloc.free(help);
+    try std.testing.expect(std.mem.find(u8, help, "recover <id>") != null);
+    try std.testing.expect(std.mem.find(u8, help, "FX_SESSION_ID") == null);
+    try std.testing.expect(std.mem.find(u8, help, "  current ") == null);
+    // Completion reads the same subcommand list (`completion.zig`'s test of
+    // `withoutSessionCurrent`).
 }
 
 test "session target flags keep the last --id and reject two targets" {
@@ -9810,6 +9924,26 @@ test "global ultrafast launch modifier is ACP-only" {
     try std.testing.expectEqualStrings("acp", acp.remaining[0]);
 }
 
+test "runNoConfigIfRequested renders plain command help without entering the command" {
+    const alloc = std.testing.allocator;
+    const catalog = testCommandCatalog();
+    const expected = try command_specs.renderTopLevelCommandHelp(alloc, catalog, .usage);
+    defer alloc.free(expected);
+    for ([_][:0]const u8{ "-h", "--help" }) |flag| {
+        var capture = CaptureOutput.init(alloc);
+        defer capture.deinit();
+        try std.testing.expect(try runNoConfigIfRequestedWithDeps(alloc, &.{ "usage", flag }, "0.0.0", catalog, capture.deps()));
+        try std.testing.expectEqualStrings(expected, capture.stdout.written());
+        try std.testing.expectEqualStrings("", capture.stderr.written());
+    }
+    var capture = CaptureOutput.init(alloc);
+    defer capture.deinit();
+    for ([_][]const [:0]const u8{ &.{ "usage", "--json" }, &.{ "mcp", "--help" }, &.{ "resume", "--help" }, &.{ "--model", "usage", "--help" } }) |args| {
+        try std.testing.expect(!try runNoConfigIfRequestedWithDeps(alloc, args, "0.0.0", catalog, capture.deps()));
+    }
+    try std.testing.expectEqualStrings("", capture.stdout.written());
+}
+
 test "runNoConfigIfRequested handles help without config" {
     var capture = CaptureOutput.init(std.testing.allocator);
     defer capture.deinit();
@@ -9895,7 +10029,7 @@ test "CLI surface uses the supplied command catalog for parsing usage and help" 
 
 test "workflow config does not carry placeholder gateway tools" {
     const skill_roots = [_]skill_contract.RootSpec{
-        .{ .source = .workspace_shared, .path = "skills" },
+        .{ .source = .workspace_fx, .path = "skills" },
     };
     var chat_url_probe = ChatUrlProbe{};
     var surface_cfg = testConfig();
