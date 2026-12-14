@@ -3898,8 +3898,14 @@ fn matchesCookieHeader(rule: RuleAt) ?SecretSpan {
         // `case "cookie": v = x` is not a header.
         return null;
     } else open = rule.openQuote();
+    // The value runs to its line's end, so a line of headers, each found
+    // inside the one before it by `coverSecrets`, would read the line again
+    // for each: every unit read is paid from the read budget, and when it runs
+    // out the value runs to the segment's end (`Segment.takeWork`).
+    const cut_short: SecretSpan = .{ .prefix_end = at, .value_len = seg.end - at, .kind = "cookie", .quote = quote, .structured = true, .inexact = true };
     var name_end = at;
     while (name_end < seg.end) {
+        if (!seg.takeWork(1)) return cut_short;
         const unit = seg.unitAt(name_end);
         if (!isTokenChar(unit.byte) and unit.byte != '%') break;
         name_end += unit.len;
@@ -3908,13 +3914,16 @@ fn matchesCookieHeader(rule: RuleAt) ?SecretSpan {
     var i = name_end;
     var value_end = name_end;
     while (i < seg.end) {
+        if (!seg.takeWork(1)) return cut_short;
         const unit = seg.unitAt(i);
         if (unit.byte == '\n' or unit.byte == '\r') break;
         if (unit.byte == '\\' or unit.byte == '\'' or unit.byte == '"') {
+            const run_start = i;
             if (quoteAt(seg, i)) |inner| {
                 if (open != null and endsString(open.?, inner)) break;
                 i = inner.end;
             } else i = backslashRunEnd(seg, i);
+            if (!seg.takeWork(i - run_start)) return cut_short;
             value_end = i;
             continue;
         }
@@ -6574,9 +6583,11 @@ test "an assignment value that ends in a nested assignment's name is masked thro
     }
 
     // So does a long line of cookie headers, each of whose values runs to
-    // the line's end.
-    const headers = try arena.alloc(u8, 12 * 100_000);
-    for (0..100_000) |i| @memcpy(headers[12 * i ..][0..12], "Cookie: a=b ");
+    // the line's end, also when the line ends in a long run of spaces that
+    // each value reads but does not hold.
+    const headers = try arena.alloc(u8, 12 * 50_000 + 600_000);
+    for (0..50_000) |i| @memcpy(headers[12 * i ..][0..12], "Cookie: a=b ");
+    @memset(headers[12 * 50_000 ..], ' ');
     for ([_][]const u8{ try maskSecrets(arena, headers), try maskSecretsCutShort(arena, headers) }) |masked| {
         try std.testing.expect(std.mem.startsWith(u8, masked, "Cookie: [redacted]"));
         try std.testing.expect(std.mem.find(u8, masked, "a=b") == null);
