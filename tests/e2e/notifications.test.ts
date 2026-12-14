@@ -655,6 +655,39 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "a second approval its parent leaves unanswered plays its own attention sound",
+  async () => {
+    await withSubagentRun((body) => {
+      if (!isMainRequest(body)) {
+        if (body.includes('"child_second"')) return sseText("child_done", "CHILD_DONE");
+        // Asked again at once, as soon as the person denies the first.
+        if (body.includes('"child_first"')) {
+          return sseToolCalls([{ id: "child_second", tool: "shell", input: { request: { action: "run", command: "curl -s -m 1 http://127.0.0.1:9/second || true" } } }]);
+        }
+        return sseToolCalls([{ id: "child_first", tool: "shell", input: { request: { action: "run", command: "curl -s -m 1 http://127.0.0.1:9/first || true" } } }]);
+      }
+      if (latestUserText(body).includes("I wait for your approval")) return sseText(`main_note_${body.length}`, `MAIN_LEFT_IT_${body.length}`);
+      if (!body.includes('"main_sub"')) return sseToolCalls([messageSubagent("main_sub", "worker", "WORK_TASK")]);
+      return sseText(`main_reply_${body.length}`, `MAIN_REPLY_${body.length}`);
+    }, async (session, trace) => {
+      const attention = (value: string) => traceLines(value, "sound play kind=attention_required").length;
+      await session.sendText("RUN_USER go");
+      await waitForTraceText(trace, (value) => attention(value) >= 1);
+      // The person denies the first on the subagent's screen.
+      await showAgent(session, "worker");
+      await session.waitForText(COMMAND_APPROVAL_PROMPT, TIMEOUT);
+      await session.sendKeys("3");
+      const final = await waitForTraceText(trace, (value) => attention(value) >= 2);
+      expect(attention(final)).toBe(2);
+    }, {
+      permissionMode: "auto",
+      gateway: { classifierResponses: Array.from({ length: 8 }, () => () => reviewerRefuses()) },
+    });
+  },
+  TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
   "a monitor event plays no turn-end sound while any monitor runs, and the last monitor's last event does",
   async () => {
     // Each step of the command waits for a file the test writes, so each

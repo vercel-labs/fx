@@ -126,9 +126,10 @@ pub const ChildAgent = struct {
     /// (`App.prompt_order`), stamped once when the wait begins, so a view's
     /// copy of it can tell the wait it holds from a newer one. Main loop only.
     wait_asked: u64 = 0,
-    /// Its approval that its parent was to answer now waits on the person,
-    /// who has heard so (`announceUnansweredApprovals`). Main loop only.
-    unanswered_approval_announced: bool = false,
+    /// The `approval_asked` stamp of the approval its parent was to answer
+    /// that the person last heard waits on them, or 0
+    /// (`announceUnansweredApprovals`). Main loop only.
+    announced_approval: u64 = 0,
     /// How its last turn ended, which its row and its footer name once none
     /// is going (`LastEnd`). Main loop only.
     last_end: LastEnd = .done,
@@ -3557,13 +3558,12 @@ pub fn Runtime(comptime App: type) type {
         /// way, so only the person can answer it now. Main loop only.
         pub fn announceUnansweredApprovals(app: *App) void {
             for (app.child_agents.items) |child| {
-                if (!child.agent.approval_prompt.isActive()) {
-                    child.unanswered_approval_announced = false;
-                    continue;
-                }
-                if (child.unanswered_approval_announced or !parentRoutedApproval(app, child)) continue;
+                // Each approval has its own stamp, so one that opens right
+                // after another closed is announced too.
+                if (!child.agent.approval_prompt.isActive() or child.announced_approval == child.approval_asked) continue;
+                if (!parentRoutedApproval(app, child)) continue;
                 if (parentMayAnswer(app, child)) continue;
-                child.unanswered_approval_announced = true;
+                child.announced_approval = child.approval_asked;
                 if (comptime @hasDecl(App, "dispatchAttentionRequired")) {
                     app.dispatchAttentionRequired(&child.agent, child.agent.worker.activeTurnId(), .permission);
                 }
