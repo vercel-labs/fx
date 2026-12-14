@@ -1149,12 +1149,14 @@ def plain_rule_path(path: str) -> bool:
     return "\0" not in path and all(part not in ("", ".", "..") for part in path.split("/"))
 
 
-def literal(path: str) -> str:
-    """The git pathspec that names `path` as written: git reads a pathspec
-    that starts with `:` as magic, which lists other files than the rule
-    names. An exclude already spells its magic (`:(exclude)`), so git reads
-    the path after it as written."""
-    return f":(literal){path}"
+def pathspec(path: str, *, exclude: bool = False) -> str:
+    """The git pathspec that names `path` as written, to list it or, with
+    `exclude`, to leave it out. git reads a pathspec that starts with `:` as
+    magic, and one with `*`, `?`, or `[` as a pattern, an excluded one too,
+    and then lists or leaves out other files than the rule names, so each
+    is `literal`. Every pathspec the check gives git is built here."""
+    magic = "exclude,literal" if exclude else "literal"
+    return f":({magic}){path}"
 
 
 def need_plain(path: str) -> None:
@@ -1231,11 +1233,11 @@ class Tree:
 
     def need(self, path: str, folder: bool = False) -> None:
         """Fails the check unless `path` is in the tree, as a folder or a file:
-        a rule about a module that moved would check nothing. Each path must
-        be one a rule may name (`need_plain`), which `Tree.sources`,
-        `front_door`, `name_front_door`, and `own_imports` also check before
-        git reads a path or a rule allows it; and it must not lead through a
-        link. Otherwise the rule would guard nothing."""
+        a rule about a module that moved would check nothing. Every path a
+        rule names comes here: it must be one a rule may name (`need_plain`,
+        which `Tree.sources`, `front_door`, and `name_front_door` also check
+        before git reads the path), and it must not lead through a link.
+        Otherwise the rule would guard nothing."""
         need_plain(path)
         there = (self.root / path).is_dir() if folder else self.is_file(path)
         if not there:
@@ -1263,12 +1265,12 @@ class Tree:
             need_plain(name)
         if isinstance(sources, str):
             # git is asked first, so outside a repository its error is the one shown.
-            files = self.files(literal(sources))
+            files = self.files(pathspec(sources))
             self.need(sources, folder=True)
             return files
         # git is asked for every folder before any name is needed, so a file
         # listed before a folder does not hide git's error.
-        listed = {name: self.files(literal(name)) for name in sources if not name.endswith(".zig")}
+        listed = {name: self.files(pathspec(name)) for name in sources if not name.endswith(".zig")}
         found = []
         for name in sources:
             if name.endswith(".zig"):
@@ -1355,7 +1357,7 @@ def front_door(tree: Tree, rule: FrontDoor) -> list[str]:
     # Before git reads the folder (Tree.sources).
     need_plain(rule.folder)
     need_plain(rule.door)
-    sources = tree.files(".", f":(exclude){rule.folder}", f":(exclude){UNIT_TEST_LIST}", f":(exclude){FUZZ_ROOT}")
+    sources = tree.files(".", pathspec(rule.folder, exclude=True), pathspec(UNIT_TEST_LIST, exclude=True), pathspec(FUZZ_ROOT, exclude=True))
     tree.need(rule.folder, folder=True)
     tree.need(door)
     tree.load(sources)
@@ -1370,9 +1372,11 @@ def front_door(tree: Tree, rule: FrontDoor) -> list[str]:
 
 
 def own_imports(tree: Tree, rule: OwnImports) -> list[str]:
-    # A path the rule allows by a spelling no import has allows nothing.
+    # A path the rule allows must be one a rule may name, there, and not
+    # through a link, as every rule path is (Tree.need): otherwise it allows
+    # nothing.
     for path in rule.paths:
-        need_plain(path)
+        tree.need(path)
     found = []
     sources = tree.sources(rule.sources)
     tree.load(sources)
@@ -1690,7 +1694,7 @@ def names_constant(tree: Tree, source: str, value: tuple[str, ...], rule: NameFr
 def name_front_door(tree: Tree, rule: NameFrontDoor) -> list[str]:
     # Before git reads it (Tree.sources).
     need_plain(rule.module)
-    sources = tree.files(".", f":(exclude){rule.module}")
+    sources = tree.files(".", pathspec(rule.module, exclude=True))
     tree.need(rule.module)
     tree.load([*sources, rule.module])
     # A constant that the module renamed, made a function, or gave another
