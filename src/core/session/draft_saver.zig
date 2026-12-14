@@ -7,12 +7,19 @@
 //! task removes the draft from the old folder and opens the new one. The
 //! exit writes the last text itself. A close by a signal keeps what the last
 //! task wrote: the box as it was `quiet_ms` after its last change.
+//!
+//! The saver's end never waits either (`end`): an agent's close on the
+//! input loop gives a task that still runs, with the folder's lock, to the
+//! session's handed-off tasks (`session_persistence.zig` `handed_off`), and
+//! the exit waits for it only until its handover deadline.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const draft_file = @import("draft_file.zig");
+const hand_off = @import("hand_off.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -42,7 +49,7 @@ pub const Place = struct {
 /// The lock a new session's draft folder is kept by.
 const lock_name = "draft.lock";
 
-const Task = struct {
+pub const Task = struct {
     alloc: Allocator,
     future: ?std.Io.Future(void) = null,
     done: std.atomic.Value(bool) = .init(false),
@@ -54,11 +61,57 @@ const Task = struct {
     failure: ?anyerror = null,
     max_bytes: usize,
     now_ms: i64,
+    /// The saver's lock, which an ended saver gave this task (`end`), so no
+    /// other window takes the folder before the task ends. Only the thread
+    /// that owns the task touches it; `destroy` releases it.
+    kept_lock: ?io_mod.TimedAdvisoryLock = null,
+    /// For an end: the task that still ran when the saver ended, which this
+    /// one waits for on its own thread and frees with itself.
+    after: ?*Task = null,
+    /// Once the saver's end handed the task off.
+    hand_off: hand_off.HandOff = undefined,
 
     const Job = union(enum) {
         save: Write,
         open: Open,
+        end: End,
     };
+
+    /// An agent's close: waits for `after`, then removes the draft from
+    /// `place` when `remove`, as a move removes it from the folder it leaves.
+    const End = struct {
+        /// Owned.
+        place: Place,
+        remove: bool,
+    };
+
+    pub const hand_off_ops: hand_off.HandOff.Ops = .{ .ended = handOffEnded, .free = handOffFree };
+
+    fn handOffEnded(link: *hand_off.HandOff) bool {
+        const self: *Task = @alignCast(@fieldParentPtr("hand_off", link));
+        return self.ended();
+    }
+
+    fn handOffFree(link: *hand_off.HandOff) void {
+        const self: *Task = @alignCast(@fieldParentPtr("hand_off", link));
+        self.awaitEnded();
+        self.destroy();
+    }
+
+    fn ended(self: *const Task) bool {
+        return self.done.load(.acquire);
+    }
+
+    /// Awaits the task: a finished wait once it set `done`, and a wait the
+    /// guard reports while it runs, which only an end off the loop makes.
+    fn awaitEnded(self: *Task) void {
+        if (self.future) |*future| {
+            const finished_wait = input_loop_guard.beginFinishedWait(self.ended());
+            future.await(io_mod.getIo());
+            finished_wait.end();
+        }
+        self.future = null;
+    }
 
     /// Text to keep in a folder, empty to remove its draft. Owned.
     const Write = struct {
@@ -102,12 +155,16 @@ const Task = struct {
                 const old: ?Old = if (open.old) |old| .{ .place = try copyPlace(alloc, old.place), .remove = old.remove } else null;
                 task.job = .{ .open = .{ .old = old, .place = place } };
             },
+            .end => |end_job| task.job = .{ .end = .{ .place = try copyPlace(alloc, end_job.place), .remove = end_job.remove } },
         }
         return task;
     }
 
     fn run(self: *Task) void {
+        // After `done`: wakes a wait for tasks that ended.
+        defer hand_off.noteTaskEnded();
         defer self.done.store(true, .release);
+        if (comptime builtin.is_test) DraftHold.pause();
         switch (self.job) {
             .save => |write| save(self.alloc, write.place, write.locked, &self.lock, write.text, self.max_bytes, self.now_ms) catch |err| {
                 self.failure = err;
@@ -115,7 +172,30 @@ const Task = struct {
             .open => |*open| self.openFolder(open) catch |err| {
                 self.failure = err;
             },
+            .end => |end_job| self.endSaver(end_job) catch |err| {
+                debug_trace.logf("draft", "event=close_remove_failed err={s}", .{@errorName(err)});
+                self.failure = err;
+            },
         }
+    }
+
+    /// Waits on this thread for the task that still ran at the saver's end,
+    /// then removes the draft when `job.remove`, under the folder's lock: the
+    /// saver's, or the one that task took.
+    fn endSaver(self: *Task, job: End) !void {
+        if (self.after) |after| {
+            while (true) {
+                const seen = hand_off.tasksEnded();
+                if (after.ended()) break;
+                hand_off.waitForTaskEnd(seen, .none);
+            }
+            if (self.kept_lock == null) {
+                self.kept_lock = after.lock;
+                after.lock = null;
+            }
+        }
+        if (!job.remove) return;
+        try save(self.alloc, job.place, self.kept_lock != null, &self.lock, "", self.max_bytes, self.now_ms);
     }
 
     /// Removes the draft from the folder the box leaves, then reads the new
@@ -157,12 +237,33 @@ const Task = struct {
                     if (old.lock) |*lock| lock.release();
                 }
             },
+            .end => |end_job| self.alloc.free(end_job.place.folder),
         }
+        if (self.after) |after| {
+            after.awaitEnded();
+            after.destroy();
+        }
+        if (self.kept_lock) |*lock| lock.release();
         if (self.lock) |*lock| lock.release();
         if (self.loaded) |text| self.alloc.free(text);
         self.alloc.destroy(self);
     }
 };
+
+/// Whether `task` ended before `deadline_ms` on the awake clock, or with no
+/// limit when null.
+fn waitUntil(task: *const Task, deadline_ms: ?i64) bool {
+    while (true) {
+        const seen = hand_off.tasksEnded();
+        if (task.ended()) return true;
+        const timeout: std.Io.Timeout = if (deadline_ms) |deadline| timeout: {
+            const left_ms = deadline - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) return false;
+            break :timeout .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } };
+        } else .none;
+        hand_off.waitForTaskEnd(seen, timeout);
+    }
+}
 
 fn copyPlace(alloc: Allocator, place: Place) !Place {
     return .{ .folder = try alloc.dupe(u8, place.folder), .kind = place.kind };
@@ -352,11 +453,20 @@ pub const DraftSaver = struct {
         debug_trace.logf("draft", "event=save_started bytes={d}", .{text.len});
     }
 
-    /// The exit's own write: waits for a task that runs, then keeps `text`
-    /// on this thread, so the last words typed survive the exit. Null
-    /// `text` leaves the file as it is.
-    pub fn flushForExit(self: *DraftSaver, text: ?[]const u8, max_bytes: usize, now_ms: i64) void {
-        if (self.task) |task| self.finish(task);
+    /// The exit's own write: waits for a task that runs until `deadline_ms`
+    /// on the awake clock, the exit's handover, or with no limit when null,
+    /// then keeps `text` on this thread, so the last words typed survive the
+    /// exit. A task that still runs at the deadline keeps the file, and the
+    /// saver's end hands it off. Null `text` leaves the file as it is.
+    /// Never on the input loop.
+    pub fn flushForExit(self: *DraftSaver, text: ?[]const u8, max_bytes: usize, now_ms: i64, deadline_ms: ?i64) void {
+        if (self.task) |task| {
+            if (!waitUntil(task, deadline_ms)) {
+                debug_trace.logf("draft", "event=exit_save_skipped reason=task_running", .{});
+                return;
+            }
+            self.finish(task);
+        }
         const last = text orelse return;
         const place = self.place orelse return;
         if (!self.ready or hashOf(last) == self.kept_hash) return;
@@ -410,11 +520,62 @@ pub const DraftSaver = struct {
         return text;
     }
 
-    /// Waits for a task that runs. For the session's close.
+    /// How the saver ends: an agent's close removes the draft the box no
+    /// longer shows, as a move does; the exit, which keeps the box's last
+    /// text itself (`flushForExit`), keeps it.
+    pub const EndMode = enum { keep, remove };
+
+    /// The saver's end, such as an agent's close on the input loop, which
+    /// never waits (R2.1). Returns the task the caller must hand off, or
+    /// null: the task that still runs, holding the folder's lock, or, when
+    /// the draft goes (`.remove`), a task that waits for that one and then
+    /// removes the draft. A kept draft the box has not taken stays.
+    pub fn end(self: *DraftSaver, mode: EndMode) ?*Task {
+        self.collect();
+        const running = self.task;
+        self.task = null;
+        var lock = self.lock;
+        self.lock = null;
+        defer {
+            self.release();
+            self.* = .{ .alloc = self.alloc };
+        }
+        const remove = mode == .remove and self.ready and self.offered == null and self.kept_hash != empty_hash;
+        if (remove) {
+            if (self.startEnd(running, lock)) |end_task| return end_task else |err| {
+                debug_trace.logf("draft", "event=close_remove_not_started err={s}", .{@errorName(err)});
+            }
+        }
+        if (running) |task| {
+            // A running save takes the saver's lock only when it uses it
+            // (`locked`); the task never touches `kept_lock`.
+            task.kept_lock = lock;
+            return task;
+        }
+        if (lock) |*held| held.release();
+        return null;
+    }
+
+    fn startEnd(self: *DraftSaver, running: ?*Task, lock: ?io_mod.TimedAdvisoryLock) !*Task {
+        const place = self.place orelse return error.NoDraftFolder;
+        const task = try Task.create(self.alloc, .{ .end = .{ .place = place, .remove = true } }, 0, io_mod.milliTimestamp());
+        task.after = running;
+        task.kept_lock = lock;
+        task.future = io_mod.getIo().concurrent(Task.run, .{task}) catch |err| {
+            task.after = null;
+            task.kept_lock = null;
+            task.destroy();
+            return err;
+        };
+        return task;
+    }
+
+    /// `end(.keep)`, then awaits the task left. Off the input loop only, such
+    /// as a test's end.
     pub fn deinit(self: *DraftSaver) void {
-        if (self.task) |task| self.finish(task);
-        self.release();
-        self.* = .{ .alloc = self.alloc };
+        const task = self.end(.keep) orelse return;
+        task.awaitEnded();
+        task.destroy();
     }
 
     /// Frees what the saver owns besides a task.
@@ -434,14 +595,10 @@ pub const DraftSaver = struct {
         self.task = task;
     }
 
-    /// Takes `task`'s result. Waits for it when it still runs, which only
-    /// the exit and the session's close may do.
+    /// Takes `task`'s result once it ended (`collect`), or after the exit's
+    /// wait for it (`flushForExit`).
     fn finish(self: *DraftSaver, task: *Task) void {
-        if (task.future) |*future| {
-            const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
-            future.await(io_mod.getIo());
-            finished_wait.end();
-        }
+        task.awaitEnded();
         switch (task.job) {
             .save => |write| {
                 if (task.lock) |lock| self.lock = lock;
@@ -472,6 +629,8 @@ pub const DraftSaver = struct {
                     task.loaded = null;
                 }
             },
+            // An end task goes to the caller of `end`, never to the saver.
+            .end => unreachable,
         }
         task.destroy();
         self.task = null;
@@ -575,7 +734,7 @@ test "a change is written only after the box is still, a send removes the draft,
     try testing.expect(saver.saveDue(1_000 + quiet_ms));
     saver.startSave("hel", test_max_bytes, 1_000 + quiet_ms);
     try testing.expect(saver.task != null);
-    saver.flushForExit("hello", test_max_bytes, 2_000);
+    saver.flushForExit("hello", test_max_bytes, 2_000, null);
     try expectDraft("hello", place);
 
     // The other window's first write finds the folder kept, and it stops.
@@ -679,7 +838,7 @@ test "a kept draft is neither removed nor overwritten before the box takes it" {
     defer testing.allocator.free(offered);
     saver.note(2, offered, 10_100);
     try testing.expect(!saver.saveDue(20_000));
-    saver.flushForExit(offered, test_max_bytes, 20_000);
+    saver.flushForExit(offered, test_max_bytes, 20_000, null);
     try expectDraft("kept words", place);
 }
 
@@ -853,4 +1012,100 @@ test "a move leaves a kept draft that the box has not taken" {
     try saver.rebind(2, .{ .folder = second, .kind = .saved_session }, test_max_bytes, 0);
     settle(&saver);
     try expectDraft("never shown", first_place);
+}
+
+/// Test-only: holds the next draft task at its start until the test lets it
+/// go, or until 10 s passed, so a test that fails does not hang.
+const DraftHold = struct {
+    var armed: std.atomic.Value(bool) = .init(false);
+    /// 1 while the held task is inside.
+    var inside: std.atomic.Value(u32) = .init(0);
+    var gate: std.atomic.Value(u32) = .init(0);
+
+    fn arm() void {
+        inside.store(0, .seq_cst);
+        gate.store(0, .seq_cst);
+        armed.store(true, .seq_cst);
+    }
+
+    fn pause() void {
+        if (!armed.swap(false, .seq_cst)) return;
+        const io = io_mod.getIo();
+        inside.store(1, .seq_cst);
+        io.futexWake(u32, &inside.raw, std.math.maxInt(u32));
+        const until = io_mod.awakeMilliTimestamp() + 10_000;
+        while (gate.load(.seq_cst) == 0) {
+            const left_ms = until - io_mod.awakeMilliTimestamp();
+            if (left_ms <= 0) break;
+            io.futexWaitTimeout(u32, &gate.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } }) catch |err| switch (err) {
+                // The loop looks at the gate again either way.
+                error.Canceled => {},
+            };
+        }
+        inside.store(0, .seq_cst);
+    }
+
+    fn waitInside() void {
+        const io = io_mod.getIo();
+        while (inside.load(.seq_cst) == 0) {
+            io.futexWaitTimeout(u32, &inside.raw, 0, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch |err| switch (err) {
+                // The loop looks again either way.
+                error.Canceled => {},
+            };
+        }
+    }
+
+    fn letGo() void {
+        armed.store(false, .seq_cst);
+        gate.store(1, .seq_cst);
+        io_mod.getIo().futexWake(u32, &gate.raw, std.math.maxInt(u32));
+    }
+};
+
+/// Test-only, for tests in other files: holds the next draft task at its
+/// start (`DraftHold`).
+pub fn holdNextTaskForTest() void {
+    if (comptime !builtin.is_test) @compileError("holdNextTaskForTest is test-only");
+    DraftHold.arm();
+}
+
+pub fn waitHeldTaskForTest() void {
+    if (comptime !builtin.is_test) @compileError("waitHeldTaskForTest is test-only");
+    DraftHold.waitInside();
+}
+
+pub fn heldTaskInsideForTest() bool {
+    if (comptime !builtin.is_test) @compileError("heldTaskInsideForTest is test-only");
+    return DraftHold.inside.load(.seq_cst) == 1;
+}
+
+pub fn letHeldTaskGoForTest() void {
+    if (comptime !builtin.is_test) @compileError("letHeldTaskGoForTest is test-only");
+    DraftHold.letGo();
+}
+
+test "the exit's flush waits for a task that still runs only until its deadline" {
+    var root = try TestRoot.init();
+    defer root.deinit();
+    const folder = try root.sessionFolder("session");
+    defer testing.allocator.free(folder);
+    const place: Place = .{ .folder = folder, .kind = .saved_session };
+
+    var saver: DraftSaver = .{ .alloc = testing.allocator };
+    defer saver.deinit();
+    defer DraftHold.letGo();
+    try saver.rebind(1, place, test_max_bytes, 0);
+    settle(&saver);
+    DraftHold.arm();
+    saver.note(1, "held", 1_000);
+    saver.startSave("held", test_max_bytes, 1_000 + quiet_ms);
+    try testing.expect(saver.task != null);
+    DraftHold.waitInside();
+
+    // The exit's handover is near: the flush gives up at it, with the write still held.
+    const began = io_mod.awakeMilliTimestamp();
+    saver.flushForExit("last words", test_max_bytes, 2_000, began + 50);
+    try testing.expect(io_mod.awakeMilliTimestamp() - began < 5_000);
+    try testing.expectEqual(@as(u32, 1), DraftHold.inside.load(.seq_cst));
+    try testing.expect(saver.task != null);
 }
