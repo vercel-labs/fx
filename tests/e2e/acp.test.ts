@@ -3384,10 +3384,11 @@ function acpConversation(body: string): string {
   return JSON.stringify(first < 0 ? [] : prompt.slice(first));
 }
 
-// What an attached file's folder brings: the folder's rules, as a block or
-// as the reminder a later attachment from the same folder gets (D93).
+// What an attached file's folder brings: the folder's rules with fx's note
+// after them, as a block or as the reminder a later attachment from the same
+// folder gets (D93).
 function acpRulesBlock(folder: string, rules: string): string {
-  return `<scoped-rules from="${folder}/AGENTS.md" scope="${folder}">\n${rules}\n</scoped-rules>`;
+  return `<scoped-rules from="${folder}/AGENTS.md" scope="${folder}">\n${rules}\n</scoped-rules>\n${REPOSITORY_RULES_NOTE}`;
 }
 
 function acpRulesReminder(folder: string): string {
