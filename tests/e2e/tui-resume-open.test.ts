@@ -2203,3 +2203,69 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT * 3,
 );
+
+test.skipIf(!tmuxAvailable())(
+  "closing an instance whose abandoned open still finalizes hands the open off, and fx exits cleanly once it ends",
+  async () => {
+    const fixture = setup();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      writeFileSync(fixture.release, "");
+      const finalizeHeld = join(fixture.root, "finalize-held");
+      const finalizeRelease = join(fixture.root, "finalize-release");
+      Object.assign(fixture.env, {
+        FX_TEST_SESSION_FINALIZE_HELD: finalizeHeld,
+        FX_TEST_SESSION_FINALIZE_RELEASE: finalizeRelease,
+        FX_TRACE_SCOPES: "session,input_loop",
+      });
+      // TmuxSession runs fx with the strict input-loop guard: a wait on the
+      // input loop that the guard does not list ends fx.
+      active = await TmuxSession.create({
+        cmd: `"${FX_BIN}" --instances 2`,
+        cwd: fixture.workspace,
+        env: fixture.env,
+        stderrPath: fixture.stderrPath,
+        width: 100,
+        height: 30,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("/resume");
+      await active.waitForPane((pane) => pane.includes(NEWER) && pane.includes(OLDER), TIMEOUT);
+      await active.sendKeys("Enter");
+      await waitForPath(`${finalizeHeld}.1`, TIMEOUT, 10);
+      // Esc gives the open up while its worker finalizes, which does not stop midway.
+      await active.sendKeys("Escape");
+      await waitForTrace(fixture.tracePath, "event=picker_open_cancelled reason=escape stage=finalize");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("enter resume") && !stripAnsi(pane).includes(OPENING), TIMEOUT);
+      await active.sendKeys("Escape");
+      await active.waitForPane((pane) => !stripAnsi(pane).includes("enter resume"), TIMEOUT);
+
+      // The close of the first instance hands the running open off with its store, without waiting for it.
+      await active.sendText("/close");
+      await waitForTrace(fixture.tracePath, "event=task_handed_off");
+      await active.waitForPane((pane) => hasEmptyComposer(pane), TIMEOUT);
+      // The composer is back while the open's finalize is still held.
+      expect(existsSync(finalizeRelease)).toBe(false);
+
+      // Once the open ended, the loop frees it.
+      writeFileSync(finalizeRelease, "");
+      await waitForTrace(fixture.tracePath, "event=handed_off_task_freed");
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      const trace = readFileSync(fixture.tracePath, "utf8");
+      expect(trace).not.toContain("blocking work on input loop");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-open artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);

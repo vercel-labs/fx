@@ -426,6 +426,26 @@ fn scrolledRowsForTest(before: *const vt_emulator.Grid, layout: types.Layout, by
     return stats.scroll_rows;
 }
 
+/// The shadow as a frame finds it, its cursor and modes included, for
+/// `scrolledRowsForTest`. `Grid.clone` would put the cursor back on row 1.
+/// The caller owns the copy.
+fn shadowBeforeFrameForTest(shadow: *const vt_emulator.Grid) !vt_emulator.Grid {
+    return shadow.duplicate(std.testing.allocator);
+}
+
+test "a shrink frame's scrolled rows start from the shadow's own cursor" {
+    var shadow = try vt_emulator.Grid.init(std.testing.allocator, 8, 6);
+    defer shadow.deinit();
+    try shadow.feed("\x1b[6;1Hfooter");
+    var before = try shadowBeforeFrameForTest(&shadow);
+    defer before.deinit();
+    const shrunk = testPlan().layout;
+
+    // The cursor on row 6 clamps to the 4-row screen's last row, so a bare
+    // line feed scrolls it one row.
+    try std.testing.expectEqual(@as(u16, 1), try scrolledRowsForTest(&before, shrunk, "\n"));
+}
+
 const TestShell = struct {
     shadow: vt_emulator.Grid,
     shadow_vt: ?*vt_emulator.Grid,
@@ -732,7 +752,7 @@ test "resize frame defers alignment scroll until shadow geometry settles" {
         .terminal_cols = 8,
     };
     const scroll_plan = frame_scroll_plan.merge(6, 1, 0, 2);
-    var before_resize = try shell.shadow.clone(std.testing.allocator);
+    var before_resize = try shadowBeforeFrameForTest(&shell.shadow);
     defer before_resize.deinit();
     const resize_result = try buildAndFlushFrame(std.testing.allocator, &shell, &metrics, .{
         .plan = plan,
@@ -758,7 +778,7 @@ test "resize frame defers alignment scroll until shadow geometry settles" {
     shell.committed_frame_layout =
         frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan);
     sink.bytes.clearRetainingCapacity();
-    var before_settled = try shell.shadow.clone(std.testing.allocator);
+    var before_settled = try shadowBeforeFrameForTest(&shell.shadow);
     defer before_settled.deinit();
     const settled_result = try buildAndFlushFrame(std.testing.allocator, &shell, &metrics, .{
         .plan = plan,
@@ -803,7 +823,7 @@ test "resize frame releases preserved rows while deferring inline scroll" {
     var activity = PaintCtx{ .text = "busy", .owner = .activity, .row = 1 };
     var metrics: Metrics = .{};
     const scroll_plan = frame_scroll_plan.merge(6, 3, 2, 2);
-    var before = try shell.shadow.clone(std.testing.allocator);
+    var before = try shadowBeforeFrameForTest(&shell.shadow);
     defer before.deinit();
     const result = try buildAndFlushFrame(std.testing.allocator, &shell, &metrics, .{
         .plan = resizedTestPlan(),
@@ -851,7 +871,7 @@ test "a shrink frame's scrolled rows are counted at the frame's own size" {
     var activity = PaintCtx{ .text = "busy", .owner = .activity, .row = 1 };
     var metrics: Metrics = .{};
     const plan = testPlan();
-    var before = try shell.shadow.clone(std.testing.allocator);
+    var before = try shadowBeforeFrameForTest(&shell.shadow);
     defer before.deinit();
     const result = try buildAndFlushFrame(std.testing.allocator, &shell, &metrics, .{
         .plan = plan,
