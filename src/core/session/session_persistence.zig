@@ -2691,6 +2691,10 @@ pub const Persistence = struct {
     /// a switch that failed after it closed that session says so, whatever
     /// the ids.
     switch_recorded_session: SwitchInputsSession = .{},
+    /// The switch closed the session it began in and cleared its
+    /// conversation, so a switch that fails after that never leaves the
+    /// person where it began, saved session or not.
+    switch_left_session: bool = false,
     /// How many prompts that had not started the last switch dropped, which
     /// the switch withdrew from the session log, for its notice in the opened session.
     switch_dropped_unstarted_prompts: usize = 0,
@@ -2749,7 +2753,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 57) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 58) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -2787,6 +2791,7 @@ pub const Persistence = struct {
         storage.switch_stranded_steering = .{};
         storage.switch_recorded_input_ids = .empty;
         storage.switch_recorded_session = .{};
+        storage.switch_left_session = false;
         storage.switch_dropped_unstarted_prompts = 0;
         storage.switch_dropped_queued_prompts = 0;
         storage.switch_deferred_save_failure = null;
