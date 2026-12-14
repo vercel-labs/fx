@@ -156,11 +156,12 @@ fn Runtime(comptime App: type) type {
         }
 
         /// A run of turns, and the subagents they started, ends with one cue
-        /// once the work on screen is done.
+        /// once the whole run on screen is done, whichever of its agents the
+        /// person looks at.
         fn turnEndHeld(app: *App) bool {
             if (app.pacer.hasPending()) return true;
-            if (comptime !@hasDecl(App, "screenWorkGoing")) return false;
-            return app.screenWorkGoing();
+            if (comptime !@hasDecl(App, "runWorkGoing")) return false;
+            return app.runWorkGoing();
         }
 
         pub fn queue(app: *App, notification: Notification) void {

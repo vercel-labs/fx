@@ -1268,9 +1268,9 @@ pub fn Runtime(comptime App: type) type {
             return app.subagentIdOf(agent);
         }
 
-        fn screenSubagentsWorking(app: *App) bool {
-            if (comptime !@hasDecl(App, "screenSubagentsWorking")) return false;
-            return app.screenSubagentsWorking();
+        fn runWorkBesidesScreen(app: *App) bool {
+            if (comptime !@hasDecl(App, "runWorkBesidesScreen")) return false;
+            return app.runWorkBesidesScreen();
         }
 
         /// True when `agent` is a subagent's, on screen or not.
@@ -1303,7 +1303,7 @@ pub fn Runtime(comptime App: type) type {
                 .{ .blocked = .{ .kind = .permission, .message = permissionMessage(agent, &message) } }
             else if (agent.question_prompt.isActive())
                 .{ .blocked = .{ .kind = .question, .message = questionMessage(agent, &message) } }
-            else if (busy or screenSubagentsWorking(app))
+            else if (busy or runWorkBesidesScreen(app))
                 .working
             else
                 .settled;
