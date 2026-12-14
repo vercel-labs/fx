@@ -1891,9 +1891,12 @@ pub const Runtime = struct {
                 r.finish(req, .ok);
             },
             .need_unlisted => {
+                // Each start goes through the queue as its own `.need`, so it waits, as one does, while the process a
+                // reload dropped under the server's name still stops, and a server never runs twice
+                // (`tests/tla/mcp_host/HostLifecycle.tla` `OneProcessPerServer`).
                 for (r.resolved.servers, 0..) |s, i| {
                     if (s.held != null or r.namesHeld(i)) continue;
-                    r.needToolsOf(s.name) catch |err| {
+                    r.prepare(s.name) catch |err| {
                         debug_trace.logf("mcp", "MCP tool list not started server={s} err={s}", .{ s.name, @errorName(err) });
                     };
                 }
@@ -3489,6 +3492,7 @@ pub const Runtime = struct {
     // these and is sent there instead.
 
     fn needToolsOf(r: *Runtime, name: []const u8) (engine.Error || shared_servers.Error)!void {
+        r.takeLoginBeforeFirstStart(name);
         if (r.shared) |*s| if (s.has(name)) {
             s.needTools(name) catch |err| {
                 if (err != error.SharingUnavailable) return err;
@@ -3498,6 +3502,20 @@ pub const Runtime = struct {
             return;
         };
         return r.engine.needTools(name);
+    }
+
+    /// Before server `name` first starts, it takes the newest saved login: the logins fx read when it started may be
+    /// older, since a server now starts when something first needs it, which can be long after the launch, and
+    /// another fx may have signed in meanwhile (`pickUpLogin`). A server that started before has its own login.
+    fn takeLoginBeforeFirstStart(r: *Runtime, name: []const u8) void {
+        const i = r.serverIndex(name) orelse return;
+        const attempts = r.flags[i].attempts;
+        if (attempts.failed or attempts.ready) return;
+        const st = r.statusOf(i) orelse return;
+        if (st.phase != .idle or st.tools_known) return;
+        _ = r.pickUpLogin(i) catch |err| {
+            debug_trace.logf("mcp", "MCP saved login not read before the first start server={s} err={s}", .{ name, @errorName(err) });
+        };
     }
 
     /// What the host's reading makes of server `name`'s list now, read again only when the list changed: the tools it
@@ -3523,6 +3541,7 @@ pub const Runtime = struct {
     }
 
     fn callOnServer(r: *Runtime, name: []const u8, tool: []const u8, arguments: ?[]const u8) (engine.Error || shared_servers.Error)!engine.Handle {
+        r.takeLoginBeforeFirstStart(name);
         if (r.shared) |*s| if (s.has(name)) {
             const handle_ = s.call(name, tool, arguments) catch |err| {
                 if (err != error.SharingUnavailable) return err;

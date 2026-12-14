@@ -2874,6 +2874,8 @@ const App = struct {
     /// in a shell.
     pub fn runMcpVerbs(self: *App, rest: []const u8) !void {
         _ = self.refreshMcpHostFromFiles(self.screenAgent());
+        // The person asks about MCP: the servers fx holds no tool names of start, as at a first prompt.
+        self.mcp.noteFirstUse();
         try self.mcp.runVerbs(io_mod.homeDir() orelse "", self.workspace_root, rest);
     }
 
@@ -2916,6 +2918,7 @@ const App = struct {
 
     pub fn openMcpHostMenu(self: *App) void {
         _ = self.refreshMcpHostFromFiles(self.screenAgent());
+        self.mcp.noteFirstUse();
         self.mcp.openHostMenu();
     }
 

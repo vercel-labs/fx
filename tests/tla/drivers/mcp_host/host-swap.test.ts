@@ -64,8 +64,9 @@ test("a call holds the old host through a swap: its server stays until the call 
   const shell = await holdShell("hs-hold");
   const f = shell.f;
   try {
-    await waitFor("s started", () => log(f, "start", "s")[0], 20_000);
+    // A launch starts no server: the prompt does.
     await shell.tui.sendText("Run the hold tool.");
+    await waitFor("s started", () => log(f, "start", "s")[0], 20_000);
     const called = await waitFor("the call started", () => log(f, "call_start", "s")[0], 30_000);
     // The last server goes while the call holds the host it leased: the shell swaps to no host.
     await shell.type("/mcp remove s", { event: "swap", data: { to: "none" } });
@@ -103,6 +104,8 @@ test("a swap with no lease held stops the old host's server at once (trace ACCEP
   shell.records.push({ event: "swap", data: { to: "host" }, at: Date.now() });
   try {
     await shell.start();
+    // A launch starts no server: the first prompt does. HostSwap.tla has no step for it.
+    await shell.tui.sendText("Say hello.");
     await waitFor("s started", () => log(f, "start", "s")[0], 20_000);
     await waitFor("s listed", () => log(f, "listed", "s")[0], 20_000);
     await shell.type("/mcp remove s", { event: "swap", data: { to: "none" } });

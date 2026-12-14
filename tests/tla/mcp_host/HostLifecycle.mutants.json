@@ -9,7 +9,7 @@
     "description": "The first prompt starts no server, so the model never gets the names fx did not keep",
     "old": "IF s \\in Listed THEN sts[s] ELSE Started(sts[s])",
     "new": "IF s \\in Listed THEN sts[s] ELSE sts[s]",
-    "invariant": "UnlistedStartedAfterPrompt"
+    "invariant": "UnlistedStartedAfterUse"
   },
   {
     "description": "A held server is started with the rest (runtime.zig `.need` without its held check)",
@@ -19,9 +19,9 @@
   },
   {
     "description": "A reload after the first prompt never starts the server it approved or added back (reloadHost without startUnlistedServers)",
-    "old": "ELSE IF prompted /\\ s \\notin Listed THEN Started(Initial(decision, s))",
+    "old": "ELSE IF used /\\ s \\notin Listed THEN Started(Initial(decision, s))",
     "new": "ELSE IF FALSE THEN Started(Initial(decision, s))",
-    "invariant": "UnlistedStartedAfterPrompt"
+    "invariant": "UnlistedStartedAfterUse"
   },
   {
     "description": "A status refresh keeps the line it had",
@@ -43,8 +43,8 @@
   },
   {
     "description": "A server added back stays down",
-    "old": "ELSE IF prompted /\\ s \\notin Listed THEN Started(Initial(decision, s))",
-    "new": "ELSE IF prompted /\\ s \\notin Listed THEN IF decision[s] = \"ok\" THEN \"absent\" ELSE Started(Initial(decision, s))",
+    "old": "ELSE IF used /\\ s \\notin Listed THEN Started(Initial(decision, s))",
+    "new": "ELSE IF used /\\ s \\notin Listed THEN IF decision[s] = \"ok\" THEN \"absent\" ELSE Started(Initial(decision, s))",
     "property": "ApprovedServersSettle"
   },
   {
@@ -67,8 +67,8 @@
   },
   {
     "description": "A change to the config files stops the server it touches at once, before the host loads it",
-    "old": "    /\\ UNCHANGED <<cur, alive, retired, leases, st, procs, stopping, termed, prompted, needed, quit, shown, heldAt, loaded>>",
-    "new": "    /\\ LET gone == {<<cur, s>>} \\cap procs IN procs' = procs \\ gone /\\ stopping' = stopping \\cup gone\n    /\\ UNCHANGED <<cur, alive, retired, leases, st, termed, prompted, needed, quit, shown, heldAt, loaded>>",
+    "old": "    /\\ UNCHANGED <<cur, alive, retired, leases, st, procs, stopping, termed, used, needed, quit, shown, heldAt, loaded>>",
+    "new": "    /\\ LET gone == {<<cur, s>>} \\cap procs IN procs' = procs \\ gone /\\ stopping' = stopping \\cup gone\n    /\\ UNCHANGED <<cur, alive, retired, leases, st, termed, used, needed, quit, shown, heldAt, loaded>>",
     "property": "KeptServersKeepRunning"
   },
   {

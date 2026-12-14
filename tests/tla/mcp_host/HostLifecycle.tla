@@ -12,8 +12,9 @@
 \*     no turn running or queued), runMcpVerbs and openMcpHostMenu (a `/mcp`
 \*     command or the menu), applyMcpHostReload (the tick after `/mcp`
 \*     changed the config).
-\*   - src/main.zig noteMcpPromptSent: the first prompt calls
-\*     startUnlistedServers (app_mcp_runtime.zig), which prepares every
+\*   - app_mcp_runtime.zig noteFirstUse: the person's first prompt
+\*     (input_submit_runtime.zig) or `/mcp` command or menu (main.zig
+\*     runMcpVerbs, openMcpHostMenu) calls startUnlistedServers, which prepares every
 \*     server whose tool names fx did not keep from a last list
 \*     (`saved_tool_names.zig`, runtime.zig `.need_unlisted`). The first frame
 \*     starts none, so a launch runs no MCP process.
@@ -89,7 +90,7 @@ VARIABLES
     procs,      \* SUBSET (Hosts \X Servers)
     stopping,   \* SUBSET (Hosts \X Servers)
     termed,     \* SUBSET (Hosts \X Servers)
-    prompted,   \* the person sent a prompt
+    used,       \* the person sent a prompt or used `/mcp`
     needed,     \* ghost: SUBSET Servers that something needed (`Need`)
     quit,       \* fx exited
     shown,      \* the status line's MCP text, as last refreshed
@@ -97,7 +98,7 @@ VARIABLES
     heldAt,     \* ghost: [Hosts -> SUBSET Servers] held as of the last reload
     reloads     \* config changes so far, for the bound
 
-vars == <<decision, cur, alive, retired, leases, st, procs, stopping, termed, prompted, needed, quit, shown, refreshed, heldAt, reloads, loaded>>
+vars == <<decision, cur, alive, retired, leases, st, procs, stopping, termed, used, needed, quit, shown, refreshed, heldAt, reloads, loaded>>
 
 D0 == [s \in Servers |-> IF s \in Project THEN "pending" ELSE "ok"]
 
@@ -140,7 +141,7 @@ TypeOK ==
     /\ procs \subseteq Hosts \X Servers
     /\ stopping \subseteq Hosts \X Servers
     /\ termed \subseteq Hosts \X Servers
-    /\ prompted \in BOOLEAN /\ needed \subseteq Servers /\ quit \in BOOLEAN /\ refreshed \in BOOLEAN
+    /\ used \in BOOLEAN /\ needed \subseteq Servers /\ quit \in BOOLEAN /\ refreshed \in BOOLEAN
     /\ shown \in Lines
     /\ heldAt \in [Hosts -> SUBSET Servers]
     /\ reloads \in 0..MaxReloads
@@ -154,7 +155,7 @@ Init ==
     /\ leases = [h \in Hosts |-> 0]
     /\ st = [h \in Hosts |-> [s \in Servers |-> IF h = 1 THEN Initial(D0, s) ELSE "absent"]]
     /\ procs = {} /\ stopping = {} /\ termed = {}
-    /\ prompted = FALSE /\ needed = {} /\ quit = FALSE
+    /\ used = FALSE /\ needed = {} /\ quit = FALSE
     /\ shown = NoLine /\ refreshed = FALSE
     /\ heldAt = [h \in Hosts |-> IF h = 1 THEN Held(D0) ELSE {}]
     /\ reloads = 0
@@ -163,10 +164,11 @@ Init ==
 \* names fx did not keep. The rest wait until something needs them.
 StartUnlisted(sts) == [s \in Servers |-> IF s \in Listed THEN sts[s] ELSE Started(sts[s])]
 
-\* noteMcpPromptSent -> startUnlistedServers, at the first prompt only.
-FirstPrompt ==
-    /\ ~prompted /\ ~quit
-    /\ prompted' = TRUE
+\* noteFirstUse -> startUnlistedServers, at the person's first prompt or `/mcp`
+\* command only.
+FirstUse ==
+    /\ ~used /\ ~quit
+    /\ used' = TRUE
     /\ st' = [st EXCEPT ![cur] = StartUnlisted(st[cur])]
     /\ refreshed' = FALSE
     /\ UNCHANGED <<decision, cur, alive, retired, leases, procs, stopping, termed, needed, quit, shown, heldAt, reloads, loaded>>
@@ -177,7 +179,7 @@ Need(s) ==
     /\ st' = [st EXCEPT ![cur][s] = "starting"]
     /\ needed' = needed \cup {s}
     /\ refreshed' = FALSE
-    /\ UNCHANGED <<decision, cur, alive, retired, leases, procs, stopping, termed, prompted, quit, shown, heldAt, reloads, loaded>>
+    /\ UNCHANGED <<decision, cur, alive, retired, leases, procs, stopping, termed, used, quit, shown, heldAt, reloads, loaded>>
 
 \* The owner thread starts the server's process: only once no process of
 \* that server is live, even one a reload let go of that still stops, so a
@@ -187,14 +189,14 @@ Spawn(h, s) ==
     /\ \A p \in Live : p[2] # s
     /\ procs' = procs \cup {<<h, s>>}
     /\ refreshed' = FALSE
-    /\ UNCHANGED <<decision, cur, alive, retired, leases, st, stopping, termed, prompted, needed, quit, shown, heldAt, reloads, loaded>>
+    /\ UNCHANGED <<decision, cur, alive, retired, leases, st, stopping, termed, used, needed, quit, shown, heldAt, reloads, loaded>>
 
 \* The server answered detection and its tool list.
 Answer(h, s) ==
     /\ ~quit /\ alive[h] /\ st[h][s] = "starting" /\ <<h, s>> \in procs /\ s \in Reachable
     /\ st' = [st EXCEPT ![h][s] = IF s \in NeedsAuth THEN "needs_login" ELSE "ready"]
     /\ refreshed' = FALSE
-    /\ UNCHANGED <<decision, cur, alive, retired, leases, procs, stopping, termed, prompted, needed, quit, shown, heldAt, reloads, loaded>>
+    /\ UNCHANGED <<decision, cur, alive, retired, leases, procs, stopping, termed, used, needed, quit, shown, heldAt, reloads, loaded>>
 
 \* The engine gave up on a server that never answers (its attempt limit).
 GiveUp(h, s) ==
@@ -202,14 +204,14 @@ GiveUp(h, s) ==
     /\ st' = [st EXCEPT ![h][s] = "failed"]
     /\ procs' = procs \ {<<h, s>>}
     /\ refreshed' = FALSE
-    /\ UNCHANGED <<decision, cur, alive, retired, leases, stopping, termed, prompted, needed, quit, shown, heldAt, reloads, loaded>>
+    /\ UNCHANGED <<decision, cur, alive, retired, leases, stopping, termed, used, needed, quit, shown, heldAt, reloads, loaded>>
 
 \* leaseHost: a `/mcp` verb, a status refresh, or a call takes the current host.
 Lease ==
     /\ ~quit /\ leases[cur] < MaxLeases
     /\ leases' = [leases EXCEPT ![cur] = @ + 1]
     /\ refreshed' = FALSE
-    /\ UNCHANGED <<decision, cur, alive, retired, st, procs, stopping, termed, prompted, needed, quit, shown, heldAt, reloads, loaded>>
+    /\ UNCHANGED <<decision, cur, alive, retired, st, procs, stopping, termed, used, needed, quit, shown, heldAt, reloads, loaded>>
 
 \* releaseHost: the last lease of a retired host retires it (Host.retire:
 \* Runtime.deinit on a thread of its own; the engine closes its servers'
@@ -223,7 +225,7 @@ Release(h) ==
             /\ stopping' = stopping \cup Of(h)
        ELSE UNCHANGED <<alive, procs, stopping>>
     /\ refreshed' = FALSE
-    /\ UNCHANGED <<decision, cur, retired, st, termed, prompted, needed, quit, shown, heldAt, reloads, loaded>>
+    /\ UNCHANGED <<decision, cur, retired, st, termed, used, needed, quit, shown, heldAt, reloads, loaded>>
 
 \* add, remove, approve, reject: by `/mcp` in this session (config_file
 \* update, then hosts.changed), or from outside it. Only the files change;
@@ -239,14 +241,14 @@ Edit(s, d) ==
     /\ reloads' = reloads + 1
     /\ decision' = [decision EXCEPT ![s] = d]
     /\ refreshed' = FALSE
-    /\ UNCHANGED <<cur, alive, retired, leases, st, procs, stopping, termed, prompted, needed, quit, shown, heldAt, loaded>>
+    /\ UNCHANGED <<cur, alive, retired, leases, st, procs, stopping, termed, used, needed, quit, shown, heldAt, loaded>>
 
 \* The servers whose config changed since the host last loaded it.
 Stale == {s \in Servers : loaded[s] # decision[s]}
 
 \* refreshHost at a check, the config stamp changed: reloadHost ->
-\* Host.reload, then, once a prompt was sent, startUnlistedServers; before
-\* it, the first prompt starts them. Only the stale servers change: a
+\* Host.reload, then, once the person used fx, startUnlistedServers; before
+\* that, the first use starts them. Only the stale servers change: a
 \* running process whose removal it takes stops; an approved or added-back
 \* server starts. Every other server keeps its state and process, and so
 \* does a change undone before the check, since the engine keeps a server
@@ -257,20 +259,20 @@ Reload ==
        IN /\ loaded' = decision
           /\ st' = [st EXCEPT ![cur] = [s \in Servers |->
                     IF s \notin Stale THEN st[cur][s]
-                    ELSE IF prompted /\ s \notin Listed THEN Started(Initial(decision, s))
+                    ELSE IF used /\ s \notin Listed THEN Started(Initial(decision, s))
                     ELSE Initial(decision, s)]]
           /\ heldAt' = [heldAt EXCEPT ![cur] = Held(decision)]
           /\ procs' = procs \ gone
           /\ stopping' = stopping \cup gone
     /\ refreshed' = FALSE
-    /\ UNCHANGED <<decision, cur, alive, retired, leases, termed, prompted, needed, quit, shown, reloads>>
+    /\ UNCHANGED <<decision, cur, alive, retired, leases, termed, used, needed, quit, shown, reloads>>
 
 \* A server whose stdin closed exits (also when fx quit meanwhile).
 Exit(h, s) ==
     /\ <<h, s>> \in stopping
     /\ stopping' = stopping \ {<<h, s>>}
     /\ refreshed' = FALSE
-    /\ UNCHANGED <<decision, cur, alive, retired, leases, st, procs, termed, prompted, needed, quit, shown, heldAt, reloads, loaded>>
+    /\ UNCHANGED <<decision, cur, alive, retired, leases, st, procs, termed, used, needed, quit, shown, heldAt, reloads, loaded>>
 
 \* destroyHost at process exit: every server of every host gets SIGTERM and
 \* nothing waits; fx is gone.
@@ -280,7 +282,7 @@ Quit ==
     /\ termed' = termed \cup procs \cup stopping
     /\ alive' = [h \in Hosts |-> FALSE]
     /\ refreshed' = FALSE
-    /\ UNCHANGED <<decision, cur, retired, leases, st, procs, stopping, prompted, needed, shown, heldAt, reloads, loaded>>
+    /\ UNCHANGED <<decision, cur, retired, leases, st, procs, stopping, used, needed, shown, heldAt, reloads, loaded>>
 
 \* A signalled server exits.
 TermExit(h, s) ==
@@ -288,17 +290,17 @@ TermExit(h, s) ==
     /\ procs' = procs \ {<<h, s>>}
     /\ stopping' = stopping \ {<<h, s>>}
     /\ refreshed' = FALSE
-    /\ UNCHANGED <<decision, cur, alive, retired, leases, st, termed, prompted, needed, quit, shown, heldAt, reloads, loaded>>
+    /\ UNCHANGED <<decision, cur, alive, retired, leases, st, termed, used, needed, quit, shown, heldAt, reloads, loaded>>
 
 \* refreshHostStatus: the line from the current host's statuses.
 RefreshStatus ==
     /\ ~quit
     /\ shown' = Line(cur)
     /\ refreshed' = TRUE
-    /\ UNCHANGED <<decision, cur, alive, retired, leases, st, procs, stopping, termed, prompted, needed, quit, heldAt, reloads, loaded>>
+    /\ UNCHANGED <<decision, cur, alive, retired, leases, st, procs, stopping, termed, used, needed, quit, heldAt, reloads, loaded>>
 
 Next ==
-    \/ FirstPrompt
+    \/ FirstUse
     \/ \E s \in Servers : Need(s)
     \/ \E h \in Hosts, s \in Servers : Spawn(h, s) \/ Answer(h, s) \/ GiveUp(h, s) \/ Exit(h, s) \/ TermExit(h, s)
     \/ Lease
@@ -311,8 +313,8 @@ Next ==
     \/ (quit /\ Live = {} /\ UNCHANGED vars)
 
 Fairness ==
-    \* The person sends a prompt.
-    /\ WF_vars(FirstPrompt)
+    \* The person sends a prompt or uses `/mcp`.
+    /\ WF_vars(FirstUse)
     /\ \A h \in Hosts, s \in Servers :
           WF_vars(Spawn(h, s)) /\ WF_vars(Answer(h, s)) /\ WF_vars(GiveUp(h, s)) /\ WF_vars(Exit(h, s)) /\ WF_vars(TermExit(h, s))
     /\ \A h \in Hosts : WF_vars(Release(h))
@@ -328,14 +330,14 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 \* no running process; a removed one's may still be stopping.
 HeldNeverSpawned == \A p \in procs : p[2] \notin heldAt[p[1]]
 
-\* A launch starts no MCP process: until the first prompt, a server runs only
-\* when something needed it.
-QuietLaunch == ~prompted => \A p \in procs : p[2] \in needed
+\* A launch starts no MCP process: until the person's first prompt or `/mcp`
+\* command, a server runs only when something needed it.
+QuietLaunch == ~used => \A p \in procs : p[2] \in needed
 
-\* After the first prompt, and after every reload, no server the current host
+\* After the first use, and after every reload, no server the current host
 \* may run whose tool names fx did not keep is left idle: the model gets its
 \* names for the next prompt. A server whose names fx kept waits for a need.
-UnlistedStartedAfterPrompt == (prompted /\ ~quit) => \A s \in Servers \ Listed : st[cur][s] # "idle"
+UnlistedStartedAfterUse == (used /\ ~quit) => \A s \in Servers \ Listed : st[cur][s] # "idle"
 
 \* A refreshed status line is the current host's statuses in words.
 RefreshedLineAgrees == refreshed => shown = Line(cur)

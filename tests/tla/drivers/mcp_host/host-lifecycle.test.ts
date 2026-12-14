@@ -32,13 +32,18 @@ function setup(name: string, profile: string[], project: string[], slow: string[
   return f;
 }
 
-test("first frame starts the profile servers, the project server waits unspawned, and quitting SIGTERMs all without waiting (trace ACCEPTED)", async () => {
-  const shell = new Shell(setup("hl-first-frame", ["a", "b"], ["p"]));
+test("a launch starts no server, the first prompt starts the profile servers, the project server waits unspawned, and quitting SIGTERMs all without waiting (trace ACCEPTED)", async () => {
+  const shell = new Shell(setup("hl-first-prompt", ["a", "b"], ["p"]));
   try {
     await shell.start();
-    await waitFor("a and b listed", () => listed(shell.f, "a").length && listed(shell.f, "b").length, 20_000);
     const line = await shell.status({ k: "attn", who: "p", why: "waiting" });
     expect(line).toEqual({ k: "attn", who: "p", why: "waiting", r: 0, e: 0 });
+    // The composer and the status line are up, and no server has started.
+    expect(serverEvents(shell.f).filter((e) => e.ev === "start")).toEqual([]);
+    const promptAt = Date.now();
+    await shell.prompt();
+    await waitFor("a and b listed", () => listed(shell.f, "a").length && listed(shell.f, "b").length, 20_000);
+    for (const e of [...started(shell.f, "a"), ...started(shell.f, "b")]) expect(e.t).toBeGreaterThanOrEqual(promptAt);
     const pids = [...started(shell.f, "a"), ...started(shell.f, "b")].map((e) => e.pid);
     const quitMs = await shell.quit();
     await waitFor("every server gone", () => pids.every((pid) => !alive(pid)), 5_000);
@@ -55,8 +60,9 @@ test("approve reloads in place: the project server starts and the unchanged serv
   const shell = new Shell(setup("hl-approve", ["a", "b"], ["p"]));
   try {
     await shell.start();
-    await waitFor("a and b listed", () => listed(shell.f, "a").length && listed(shell.f, "b").length, 20_000);
     await shell.status({ k: "attn", who: "p", why: "waiting" });
+    await shell.prompt();
+    await waitFor("a and b listed", () => listed(shell.f, "a").length && listed(shell.f, "b").length, 20_000);
     await shell.type("/mcp approve p", { event: "reload", data: { server: "p", change: "approved" } });
     await shell.tui.waitForText("Approved p", 10_000);
     await waitFor("p listed", () => listed(shell.f, "p").length, 20_000);
@@ -77,8 +83,9 @@ test("reject and remove reload in place: the project server never starts, the re
   const shell = new Shell(setup("hl-reject-remove", ["a", "b"], ["p"]));
   try {
     await shell.start();
-    await waitFor("a and b listed", () => listed(shell.f, "a").length && listed(shell.f, "b").length, 20_000);
     await shell.status({ k: "attn", who: "p", why: "waiting" });
+    await shell.prompt();
+    await waitFor("a and b listed", () => listed(shell.f, "a").length && listed(shell.f, "b").length, 20_000);
     await shell.type("/mcp reject p", { event: "reload", data: { server: "p", change: "rejected" } });
     await shell.tui.waitForText("Rejected p", 10_000);
     expect(await shell.status({ k: "none" })).toEqual({ k: "none", who: "", why: "", r: 0, e: 0 });
@@ -101,6 +108,7 @@ test("a reload while `/mcp show` waits on a server keeps that server's process, 
   const shell = new Shell(setup("hl-show-reload", ["s"], ["p"], ["s"]));
   try {
     await shell.start();
+    await shell.prompt();
     const [first] = await waitFor("s started", () => { const s = started(shell.f, "s"); return s.length === 1 ? s : null; }, 20_000);
     // `/mcp show s` waits for s, which takes 6 s to answer, holding the host it leased.
     await shell.type("/mcp show s", { event: "lease" });
@@ -129,6 +137,7 @@ test("a removed server added back runs one process at a time: the new one starts
   const shell = new Shell(setup("hl-add-back", ["a", "s"], [], [], { s: slowStop }));
   try {
     await shell.start();
+    await shell.prompt();
     await waitFor("a and s listed", () => listed(shell.f, "a").length && listed(shell.f, "s").length, 20_000);
     await shell.type("/mcp remove s", { event: "reload", data: { server: "s", change: "removed" } });
     await shell.tui.waitForText("Removed s", 10_000);
@@ -160,6 +169,7 @@ test("a change fx mcp makes outside the session waits for the next check: a remo
   };
   try {
     await shell.start();
+    await shell.prompt();
     await waitFor("a and s listed", () => listed(shell.f, "a").length && listed(shell.f, "s").length, 20_000);
     // Only the file changes: nothing watches it, so s keeps running.
     await outside("removed", ["remove", "s"]);
@@ -191,6 +201,7 @@ test("a normal exit SIGTERMs each server once, also one that ignores it", async 
   const shell = new Shell(setup("hl-one-sigterm", ["a", "b"], [], [], { a: keep, b: keep }));
   try {
     await shell.start();
+    await shell.prompt();
     await waitFor("a and b listed", () => listed(shell.f, "a").length && listed(shell.f, "b").length, 20_000);
     const pids = [...started(shell.f, "a"), ...started(shell.f, "b")].map((e) => e.pid);
     await shell.quit();
@@ -209,6 +220,7 @@ test("a cut after the waits' deadline still gives the SIGTERMed servers a moment
   const releasePath = join(shell.f.base, "shutdown.release");
   try {
     await shell.start({ FX_TEST_SHUTDOWN_RELEASE_HELD: heldPath, FX_TEST_SHUTDOWN_RELEASE_RELEASE: releasePath });
+    await shell.prompt();
     await waitFor("a and b listed", () => listed(shell.f, "a").length && listed(shell.f, "b").length, 20_000);
     const pids = [...started(shell.f, "a"), ...started(shell.f, "b")].map((e) => e.pid);
     const fxPid = shell.tui.processPid();
@@ -240,6 +252,7 @@ for (const how of ["SIGTERM close", "SIGINT cut of the exit"] as const) {
     const releasePath = join(shell.f.base, "shutdown.release");
     try {
       await shell.start(how === "SIGTERM close" ? {} : { FX_TEST_SHUTDOWN_RELEASE_HELD: heldPath, FX_TEST_SHUTDOWN_RELEASE_RELEASE: releasePath });
+      await shell.prompt();
       await waitFor("a and b listed", () => listed(shell.f, "a").length && listed(shell.f, "b").length, 20_000);
       const pids = [...started(shell.f, "a"), ...started(shell.f, "b")].map((e) => e.pid);
       const fxPid = shell.tui.processPid();

@@ -129,9 +129,10 @@ pub const State = struct {
     /// When `startUnlistedServers` last started servers; the status line
     /// waits for them to finish starting from then.
     host_started_ms: i64 = 0,
-    /// The person sent a prompt in this session: from then on a host that a
-    /// reload changes starts its unlisted servers at once (`noteFirstPrompt`).
-    prompt_sent: bool = false,
+    /// The person sent a prompt or used `/mcp` in this session: from then on a
+    /// host that a reload changes starts its unlisted servers at once
+    /// (`noteFirstUse`).
+    used: bool = false,
     /// Once the user sends a prompt, the servers that needed attention then:
     /// the status line stops repeating them and names only new ones.
     /// Null until the first prompt.
@@ -350,8 +351,8 @@ pub const State = struct {
             .loaded => |next| {
                 // At exit a new host is still taken, so the exit stops it with the rest.
                 if (next != current) self.replaceHost(next);
-                // Before the first prompt it starts them (`noteFirstPrompt`).
-                if (servers == .start_servers and self.prompt_sent) self.startUnlistedServers();
+                // Before the first use it starts them (`noteFirstUse`).
+                if (servers == .start_servers and self.used) self.startUnlistedServers();
             },
             .failed => |err| {
                 debug_trace.logf("mcp", "MCP reload failed err={s}", .{@errorName(err)});
@@ -457,7 +458,7 @@ pub const State = struct {
     /// The user sent a prompt: what needs attention now has been seen, so the
     /// status line clears it and speaks up only about new problems. It is
     /// recorded at once, before the servers this prompt starts can fail
-    /// (`noteFirstPrompt`), so a server that fails then is a new problem.
+    /// (`noteFirstUse`), so a server that fails then is a new problem.
     /// When the statuses can't be read now, the next refresh records them.
     pub fn dismissHostStatus(self: *State) void {
         // The next refresh shows the change instead of waiting its turn.
@@ -476,14 +477,15 @@ pub const State = struct {
         self.host_status_dismiss_requested = false;
     }
 
-    /// The first prompt of the session: starts every server whose tool names
-    /// fx holds none of, so the model gets them for the next prompt. A launch
-    /// starts no server, and a server whose names fx kept waits until
-    /// something needs it (`tests/tla/mcp_host/HostLifecycle.tla`
-    /// `QuietLaunch`, `UnlistedStartedAfterPrompt`).
-    pub fn noteFirstPrompt(self: *State) void {
-        if (self.prompt_sent) return;
-        self.prompt_sent = true;
+    /// The person's first prompt or `/mcp` command of the session: starts
+    /// every server whose tool names fx holds none of, so the model gets them
+    /// for the next prompt and `/mcp` shows how each stands. A launch starts
+    /// no server, and a server whose names fx kept waits until something
+    /// needs it (`tests/tla/mcp_host/HostLifecycle.tla` `QuietLaunch`,
+    /// `UnlistedStartedAfterUse`).
+    pub fn noteFirstUse(self: *State) void {
+        if (self.used) return;
+        self.used = true;
         self.startUnlistedServers();
     }
 
@@ -2405,7 +2407,7 @@ test "a launch starts no MCP server, and the first prompt starts only the ones w
     for (try host.runtime.statuses(a)) |status| try std.testing.expectEqual(HostState.idle, status.state);
 
     state.dismissHostStatus();
-    state.noteFirstPrompt();
+    state.noteFirstUse();
     // A request after the start: the owner took the start first.
     _ = try host.runtime.knownTools(a, "fake");
     const statuses = try host.runtime.statuses(a);
@@ -2413,7 +2415,7 @@ test "a launch starts no MCP server, and the first prompt starts only the ones w
     try std.testing.expectEqual(HostState.idle, statuses[0].state);
     try std.testing.expect(statuses[1].state != .idle);
     // A second prompt starts nothing more.
-    state.noteFirstPrompt();
+    state.noteFirstUse();
     try std.testing.expectEqual(HostState.idle, (try host.runtime.statuses(a))[0].state);
 }
 
@@ -2435,7 +2437,7 @@ test "a server that fails once the first prompt started it is named on the statu
 
     // As a prompt does: what needs attention now is seen, then the servers start.
     state.dismissHostStatus();
-    state.noteFirstPrompt();
+    state.noteFirstUse();
     // Waits for the start to fail.
     _ = try host.runtime.tools(arena.allocator(), "broken", null);
     _ = state.refreshViews("", io_mod.milliTimestamp() + mcp_menu.startup_quiet_ms);
