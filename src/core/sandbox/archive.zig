@@ -113,6 +113,36 @@ fn writeOctal(dst: []u8, value: u64) void {
     }
 }
 
+/// Returns true when `seg` is `.git` or an HFS+/NTFS alias of `.git`
+/// (`vercel-labs/fx/231`, e.g. Unicode-ignorable/zero-width/BOM codepoints
+/// inside `.git`, trailing dots/spaces, or `git~1` short names).
+fn isForbiddenGitSegment(seg: []const u8) bool {
+    var ascii_buf: [32]u8 = undefined;
+    var ascii_len: usize = 0;
+    for (seg) |b| {
+        if (b < 0x20 or b == 0x7F or b >= 0x80) continue;
+        if (ascii_len < ascii_buf.len) {
+            ascii_buf[ascii_len] = std.ascii.toLower(b);
+            ascii_len += 1;
+        } else {
+            return false;
+        }
+    }
+    const trimmed = std.mem.trimEnd(u8, ascii_buf[0..ascii_len], ". ");
+    if (std.mem.eql(u8, trimmed, ".git")) return true;
+    if (trimmed.len >= 5 and std.mem.startsWith(u8, trimmed, "git~")) {
+        var all_digits = true;
+        for (trimmed[4..]) |c| {
+            if (!std.ascii.isDigit(c)) {
+                all_digits = false;
+                break;
+            }
+        }
+        if (all_digits) return true;
+    }
+    return false;
+}
+
 /// Validates and normalizes an archive entry path, returning a clean relative
 /// path (allocated in `arena`) or `error.UnsafePath`.
 pub fn sanitizeEntryPath(arena: Allocator, raw: []const u8) (Allocator.Error || error{UnsafePath})![]const u8 {
@@ -127,7 +157,7 @@ pub fn sanitizeEntryPath(arena: Allocator, raw: []const u8) (Allocator.Error || 
         if (std.mem.eql(u8, seg, ".")) continue;
         if (std.mem.eql(u8, seg, "..")) return error.UnsafePath;
         if (std.mem.findScalar(u8, seg, '\\') != null) return error.UnsafePath;
-        if (std.ascii.eqlIgnoreCase(seg, ".git")) return error.UnsafePath;
+        if (isForbiddenGitSegment(seg)) return error.UnsafePath;
         // Reject Windows drive-like prefix such as `C:` on first segment.
         if (parts.items.len == 0 and seg.len >= 2 and seg[1] == ':') return error.UnsafePath;
         try parts.append(arena, seg);
@@ -765,4 +795,24 @@ test "writeRelativeFileSafe preserves private 0600 permissions and never broaden
     try writeRelativeFileSafe(arena, zio, tmp.dir, "secret.env", "TOKEN=2\n", 0o644, true);
     const st3 = try tmp.dir.statFile(zio, "secret.env", .{ .follow_symlinks = false });
     try std.testing.expectEqual(@as(u32, 0), @as(u32, @intCast(st3.permissions.toMode())) & 0o077);
+}
+
+test "sanitizeEntryPath rejects HFS+ and NTFS .git aliases while keeping normal UTF-8 paths (fx/231)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const aliases = [_][]const u8{
+        "sub/.\u{200C}git/hooks/post-checkout",
+        "sub/.gi\u{FEFF}t/config",
+        "sub/.\u{00AD}GIT/HEAD",
+        "sub/.git./config",
+        "sub/.git /config",
+        "sub/GIT~1/config",
+    };
+    for (aliases) |bad| {
+        try std.testing.expectError(error.UnsafePath, sanitizeEntryPath(arena, bad));
+    }
+    const ok = try sanitizeEntryPath(arena, "build/caf\u{00E9}/out.txt");
+    try std.testing.expectEqualStrings("build/caf\u{00E9}/out.txt", ok);
 }

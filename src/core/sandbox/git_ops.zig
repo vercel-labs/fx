@@ -1384,6 +1384,33 @@ fn decodeGitDiffPath(raw: []const u8, prefix: []const u8, out_buf: *[max_patch_p
     return full;
 }
 
+fn isForbiddenGitSegment(seg: []const u8) bool {
+    var ascii_buf: [32]u8 = undefined;
+    var ascii_len: usize = 0;
+    for (seg) |b| {
+        if (b < 0x20 or b == 0x7F or b >= 0x80) continue;
+        if (ascii_len < ascii_buf.len) {
+            ascii_buf[ascii_len] = std.ascii.toLower(b);
+            ascii_len += 1;
+        } else {
+            return false;
+        }
+    }
+    const trimmed = std.mem.trimEnd(u8, ascii_buf[0..ascii_len], ". ");
+    if (std.mem.eql(u8, trimmed, ".git")) return true;
+    if (trimmed.len >= 5 and std.mem.startsWith(u8, trimmed, "git~")) {
+        var all_digits = true;
+        for (trimmed[4..]) |c| {
+            if (!std.ascii.isDigit(c)) {
+                all_digits = false;
+                break;
+            }
+        }
+        if (all_digits) return true;
+    }
+    return false;
+}
+
 fn isSafeRelativePatchPath(rel: []const u8) bool {
     if (rel.len == 0 or rel.len > max_patch_path_bytes) return false;
     if (rel[0] == '/' or rel[0] == '\\') return false;
@@ -1392,7 +1419,7 @@ fn isSafeRelativePatchPath(rel: []const u8) bool {
     while (it.next()) |seg| {
         if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
         if (std.mem.eql(u8, seg, "..")) return false;
-        if (std.ascii.eqlIgnoreCase(seg, ".git")) return false;
+        if (isForbiddenGitSegment(seg)) return false;
     }
     return true;
 }
@@ -2207,4 +2234,10 @@ test "validatePullPatch bounds GIT binary patch literal sizes and rejects binary
         \\
     ;
     try std.testing.expect(validatePullPatch(delta_bin) != null);
+
+    // 5. HFS+/NTFS .git path aliases are rejected on pull patches too (fx/231).
+    try std.testing.expect(!isSafeRelativePatchPath("sub/.\u{200C}git/config"));
+    try std.testing.expect(!isSafeRelativePatchPath("sub/.gi\u{FEFF}t/hooks/pre-commit"));
+    try std.testing.expect(!isSafeRelativePatchPath("sub/GIT~1/config"));
+    try std.testing.expect(isSafeRelativePatchPath("sub/caf\u{00E9}.txt"));
 }
