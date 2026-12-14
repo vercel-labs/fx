@@ -11,7 +11,6 @@ import hashlib
 import json
 import pathlib
 import re
-import sys
 from collections.abc import Sequence
 
 from scripts.zig_imports import display
