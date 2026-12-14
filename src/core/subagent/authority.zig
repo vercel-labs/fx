@@ -136,9 +136,9 @@ pub const HostResolver = struct {
     child_permission_mode_fn: ?*const fn (?*anyopaque, []const u8) ?types.PermissionMode = null,
     /// The permission mode agent `parent_id` works in now: an instance's
     /// own, or a subagent's as the host that started it resolves it. A
-    /// child with no mode of its own or from its profile follows it on each
-    /// tool call. Without it, or when it returns null, a child keeps the mode
-    /// its work was sent under.
+    /// child with no mode of its own follows it on each tool call, or its
+    /// profile's mode where that is stricter. Without it, or when it returns
+    /// null, a child keeps the mode its work was sent under.
     parent_permission_mode_fn: ?*const fn (?*anyopaque, Allocator, []const u8) ?types.PermissionMode = null,
     /// fx's own tools, MCP integrations, and MCP view for root `root_id`,
     /// before any profile: what a profile that sets tools or MCP servers
@@ -183,6 +183,9 @@ pub const LiveAuthority = struct {
     rules: types.PermissionRuleSet,
     grants: []const types.PermissionGrant,
     permission_mode: types.PermissionMode,
+    /// The child's view of MCP tools, which names each tool's permission name
+    /// and identity for its rules and grants (`decideToolAuthority`).
+    mcp_view: ?*const mcp_access.View = null,
 };
 
 pub const Snapshot = struct {
@@ -218,6 +221,7 @@ pub const Snapshot = struct {
             .rules = self.rules,
             .grants = self.grants,
             .permission_mode = self.permission_mode,
+            .mcp_view = if (self.mcp_view) |*mcp_view| mcp_view else null,
         };
     }
 };
@@ -488,7 +492,9 @@ pub const Resolver = struct {
         // Without its parent's mode it keeps the one its work was sent
         // under, or ask with no work.
         const sent: types.PermissionMode = user_mode orelse if (child.active) |work| work.permission_mode else .ask;
-        return self.modeFor(child_id, try self.profileOf(child_id, child.*), parent_mode orelse sent);
+        // A read for the screen and the tool checks: it traces nothing (`RULES.md` R1.8), so a frame that asks for
+        // the mode writes no line; the resolve that works the mode out does (`resolveWith`).
+        return self.modeFor(child_id, try self.profileOf(child_id, child.*), parent_mode orelse sent).mode;
     }
 
     /// The profile child `child` runs in, from what it saved or else loaded by
@@ -508,28 +514,28 @@ pub const Resolver = struct {
         return cache.failureOf(alloc, child_id);
     }
 
+    /// A child's mode, and the mode its profile asked for when the session's capped it.
+    const ModeDecision = struct {
+        mode: types.PermissionMode,
+        /// The profile's mode, when it was looser than the session's and so did not apply.
+        capped_from: ?types.PermissionMode = null,
+    };
+
     /// Child `child_id`'s mode, given `inherited`, the mode of the session
-    /// it works for: the mode chosen on its own screen, else its profile's,
-    /// never above `inherited`, else `inherited`.
+    /// it works for: the mode chosen on its own screen, else the stricter of
+    /// its profile's and `inherited`, else `inherited`. It writes nothing, so
+    /// every read of the mode may call it.
     fn modeFor(
         self: *Resolver,
         child_id: []const u8,
         profile: ?*const profiles.Profile,
         inherited: types.PermissionMode,
-    ) types.PermissionMode {
-        if (self.host.childPermissionMode(child_id)) |own| return own;
-        const value = profile orelse return inherited;
+    ) ModeDecision {
+        if (self.host.childPermissionMode(child_id)) |own| return .{ .mode = own };
+        const value = profile orelse return .{ .mode = inherited };
         const requested = profiles.permissionMode(value, inherited);
         const mode = capChildMode(inherited, requested);
-        if (mode != requested) {
-            debug_trace.eventf("profile", "profile_mode_capped", .{}, "child={s} name={s} parent={s} asked={s}", .{
-                child_id,
-                value.name,
-                @tagName(inherited),
-                @tagName(requested),
-            });
-        }
-        return mode;
+        return .{ .mode = mode, .capped_from = if (mode != requested) requested else null };
     }
 
     fn resolveWith(
@@ -579,14 +585,25 @@ pub const Resolver = struct {
             // user's turn belongs to no work.
             if (basis == .work and child.work_generation != work_generation) return error.ChildNotAttached;
             const profile = try self.profileOf(child_id, child.*);
+            // It follows its parent's current mode, and keeps the one its
+            // work was sent under only where the host can't say it.
+            const inherited = parent_mode orelse sent;
             break :blk .{
                 .generation = registry.generation,
-                // It follows its parent's current mode, and keeps the one its
-                // work was sent under only where the host can't say it.
-                .permission_mode = self.modeFor(child_id, profile, parent_mode orelse sent),
+                .inherited = inherited,
+                .decision = self.modeFor(child_id, profile, inherited),
                 .profile = profile,
             };
         };
+        // Traced here, where fx works out the mode for a run or a typed turn, never on a read for the screen.
+        if (current.decision.capped_from) |asked| {
+            debug_trace.eventf("profile", "profile_mode_capped", .{}, "child={s} name={s} parent={s} asked={s}", .{
+                child_id,
+                current.profile.?.name,
+                @tagName(current.inherited),
+                @tagName(asked),
+            });
+        }
 
         // A profile that sets tools or MCP servers decides them from fx's
         // own, even past what the parent has; what it leaves unset is the
@@ -615,7 +632,7 @@ pub const Resolver = struct {
         // host's): full access ignores them, as it does on every MCP path.
         const scoped = try cloneIntegrations(alloc, integration_source, current.profile, view_source);
         defer freeStrings(alloc, scoped);
-        const integrations = try cloneWithoutDeniedMcp(alloc, scoped, current.permission_mode, host.rules);
+        const integrations = try cloneWithoutDeniedMcp(alloc, scoped, view_source, current.decision.mode, host.rules);
         errdefer freeStrings(alloc, integrations);
         var rules = try types.dupePermissionRuleSet(alloc, host.rules);
         errdefer rules.deinit(alloc);
@@ -650,7 +667,7 @@ pub const Resolver = struct {
             .rules = rules,
             .grants = try types.dupePermissionGrantSlice(alloc, host.grants),
             .permission_state = permission_state,
-            .permission_mode = current.permission_mode,
+            .permission_mode = current.decision.mode,
             .mcp_view = mcp_view,
         };
     }
@@ -672,6 +689,15 @@ pub fn decideToolAuthority(
         return .unavailable;
     }
     if (live.permission_mode == .yolo) return .allow;
+    if (mcpCheckOf(live, tool_name, target)) |mcp| {
+        return switch (permissions.mcpRuleDecision(live.rules, mcp.select, mcp.names)) {
+            // A tool the child's view does not list has no known permission
+            // name, so an allow can't be checked against it and asks.
+            .allow => if (mcp.listed) .allow else .ask,
+            .deny => .deny,
+            .ask, .none => if (permissions.mcpGrantMatch(live.grants, mcp.grant_name, mcp.grant_target) != null) .allow else .ask,
+        };
+    }
     const permission_name = tool_admission.permissionNameForTool(tool_name, target_kind);
     return switch (try permissions.ruleDecisionFor(
         alloc,
@@ -688,6 +714,40 @@ pub fn decideToolAuthority(
             permission_name,
             target,
         )) .allow else .ask,
+    };
+}
+
+/// What a live check reads for an MCP tool, the way admission reads it: the
+/// rules by both of its names (`permissions.mcpRuleDecision`, which also holds
+/// a deny or ask by an older fx's alias), and a grant by its exact identity
+/// (`permissions.mcpGrantMatch`). A call of the tool comes as its alias; an
+/// open of it as `mcp_select_tool` with the alias as its target. A tool the
+/// child's view does not list keeps its alias for every name, and an allow
+/// of it asks. Null for any other call, and for an open of a server.
+const McpCheck = struct {
+    select: ?[]const u8,
+    names: permissions.McpNames,
+    grant_name: []const u8,
+    grant_target: []const u8,
+    /// Whether the child's view lists the tool, so its names are known.
+    listed: bool,
+};
+
+fn mcpCheckOf(live: LiveAuthority, tool_name: []const u8, target: []const u8) ?McpCheck {
+    const open = std.mem.eql(u8, tool_name, "mcp_select_tool");
+    const alias = if (open) target else tool_name;
+    if (!types.isMcpToolName(alias)) return null;
+    const known: ?mcp_access.ToolIdentity = if (live.mcp_view) |view| view.tool(alias) else null;
+    if (open and known == null) if (live.mcp_view) |view| {
+        for (view.servers) |server| if (std.mem.eql(u8, server.name, alias)) return null;
+    };
+    const permission_name = if (known) |tool| tool.permissionName() else alias;
+    return .{
+        .select = if (open) "mcp_select_tool" else null,
+        .names = .{ .alias = alias, .permission = permission_name },
+        .grant_name = if (open) "mcp_select_tool" else permission_name,
+        .grant_target = if (known) |tool| tool.identity orelse alias else alias,
+        .listed = known != null,
     };
 }
 
@@ -870,12 +930,14 @@ fn cloneIntegrations(
     return cloneStrings(alloc, kept.items);
 }
 
-/// `values`, MCP tool names, without the ones a deny rule names, except for an
-/// agent in full access (`permissions.mcpRules`). The hosts list every loaded
-/// tool, so this is the one place the rules cut a subagent's integrations.
+/// `values`, MCP tool names, without the ones a deny rule names by the
+/// alias or by the tool's permission name in `view`, except for an agent in full access
+/// (`permissions.mcpRules`). The hosts list every loaded tool, so this is the
+/// one place the rules cut a subagent's integrations.
 fn cloneWithoutDeniedMcp(
     alloc: Allocator,
     values: []const []const u8,
+    view: ?*const mcp_access.View,
     mode: types.PermissionMode,
     rules: types.PermissionRuleSet,
 ) ![][]u8 {
@@ -883,7 +945,8 @@ fn cloneWithoutDeniedMcp(
     var kept: std.ArrayList([]const u8) = .empty;
     defer kept.deinit(alloc);
     for (values) |name| {
-        if (permissions.rulesDenyAllTargetsForPermission(used, name)) continue;
+        const permission_name = if (view) |known| if (known.tool(name)) |tool| tool.permissionName() else name else name;
+        if (permissions.mcpRulesHide(used, .{ .alias = name, .permission = permission_name })) continue;
         try kept.append(alloc, name);
     }
     return cloneStrings(alloc, kept.items);
@@ -937,6 +1000,69 @@ test "tool authority refuses a tool the host lacks" {
         .permission_mode = .yolo,
     }, "/tmp", "subagent", "subagent", .none);
     try std.testing.expectEqual(ToolAuthorityDecision.unavailable, decision);
+}
+
+test "a subagent's live check reads an MCP tool's rules by both names and its grants by exact identity" {
+    const alloc = std.testing.allocator;
+    // `read.page` on `files`: a hashed alias, the permission name `read_page` would have too.
+    const alias = "mcp_files_read_page_1ab767d02ee36b6a";
+    var servers = [_]mcp_access.ServerIdentity{.{ .name = @constCast("files") }};
+    var tools = [_]mcp_access.ToolIdentity{.{
+        .name = @constCast(alias),
+        .server_name = @constCast("files"),
+        .permission_name = @constCast("mcp_files_read_page"),
+        .identity = @constCast("5:filesread.page"),
+    }};
+    const view = mcp_access.View{
+        .runtime_generation = 1,
+        .owner_id = @constCast("child"),
+        .parent_id = @constCast("root"),
+        .servers = &servers,
+        .tools = &tools,
+    };
+    const rule = struct {
+        fn of(permission: []const u8, pattern: []const u8, action: types.PermissionAction) types.PermissionRule {
+            return .{ .permission = @constCast(permission), .pattern = @constCast(pattern), .action = action };
+        }
+    }.of;
+    const unlisted = "mcp_files_write_page_0123456789abcdef";
+    const Case = struct { rules: []const types.PermissionRule, grants: []const types.PermissionGrant = &.{}, tool: []const u8 = alias, target: []const u8 = "mcp_files_read_page", expected: ToolAuthorityDecision };
+    for ([_]Case{
+        // A deny of every MCP tool and an ask by the permission name: the later ask holds, so the child asks.
+        .{ .rules = &.{ rule("mcp_*", "*", .deny), rule("mcp_files_read_page", "*", .ask) }, .expected = .ask },
+        // An allow by the alias runs it; an allow by the permission name alone asks.
+        .{ .rules = &.{ rule("mcp_*", "*", .deny), rule(alias, "*", .allow) }, .expected = .allow },
+        .{ .rules = &.{rule("mcp_files_read_page", "*", .allow)}, .expected = .ask },
+        // A deny by the permission name stops it beside a broad allow.
+        .{ .rules = &.{ rule("mcp_*", "*", .allow), rule("mcp_files_read_page", "*", .deny) }, .expected = .deny },
+        // A grant covers only the exact identity, never as a pattern.
+        .{ .rules = &.{rule("mcp_files_read_page", "*", .ask)}, .grants = &.{.{ .tool_name = @constCast("mcp_files_read_page"), .target_path = @constCast("5:filesread.page"), .shell_epoch = 0 }}, .expected = .allow },
+        .{ .rules = &.{rule("mcp_files_read_page", "*", .ask)}, .grants = &.{.{ .tool_name = @constCast("mcp_files_read_page"), .target_path = @constCast("5:filesread*"), .shell_epoch = 0 }}, .expected = .ask },
+        // An open is decided as mcp_select_tool on either name; a server's open is not an MCP tool's.
+        .{ .rules = &.{rule("mcp_select_tool", "mcp_files_read_page", .deny)}, .tool = "mcp_select_tool", .target = alias, .expected = .deny },
+        .{ .rules = &.{ rule("mcp_select_tool", "*", .deny), rule("mcp_select_tool", "mcp_files_read_page", .ask) }, .tool = "mcp_select_tool", .target = alias, .expected = .ask },
+        .{ .rules = &.{rule("mcp_select_tool", "mcp_files_read_page", .deny)}, .tool = "mcp_select_tool", .target = "files", .expected = .ask },
+        // A tool the view does not list, such as one whose server's list fx could not read: its names are unknown, so
+        // an allow asks, by its alias or a wildcard, for a call or an open; a deny by its alias still denies.
+        .{ .rules = &.{rule(unlisted, "*", .allow)}, .tool = unlisted, .target = unlisted, .expected = .ask },
+        .{ .rules = &.{rule("mcp_*", "*", .allow)}, .tool = unlisted, .target = unlisted, .expected = .ask },
+        .{ .rules = &.{rule("mcp_select_tool", unlisted, .allow)}, .tool = "mcp_select_tool", .target = unlisted, .expected = .ask },
+        .{ .rules = &.{ rule("mcp_*", "*", .allow), rule(unlisted, "*", .deny) }, .tool = unlisted, .target = unlisted, .expected = .deny },
+    }, 0..) |case, index| {
+        const live = LiveAuthority{
+            .generation = 1,
+            .root_id = "root",
+            .tools = &.{"mcp_select_tool"},
+            .integrations = &.{ alias, unlisted },
+            .rules = .{ .rules = @constCast(case.rules) },
+            .grants = case.grants,
+            .permission_mode = .ask,
+            .mcp_view = &view,
+        };
+        const decided = try decideToolAuthority(alloc, live, "/tmp/workspace", case.tool, case.target, .none);
+        if (decided != case.expected) std.debug.print("case {d}: {t}\n", .{ index, decided });
+        try std.testing.expectEqual(case.expected, decided);
+    }
 }
 
 test "a session approval lets an asked action run, and never a tool the child lacks or a denied one" {
@@ -1954,6 +2080,51 @@ test "what a profile left unset follows the parent live, and a mode chosen on th
     try std.testing.expectEqualStrings("read_file", own.tools[0]);
 }
 
+test "reads of a capped child's mode write no trace line, and the resolve that works it out writes one" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const store = parent.stateStore();
+    var registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-1"), .message = try alloc.dupe(u8, "review"), .permission_mode = .auto, .created_at_ms = 1 };
+    defer work.deinit(alloc);
+    // The profile asks for full access; the session works in auto, so the child runs in auto.
+    try registry.appendOneOff(alloc, "loose", work);
+    try registry.setProfile(alloc, "loose", "loose");
+    try registry.setStartedWith(alloc, "loose", .{ .source = .home, .permission_mode = .yolo });
+    try store.save(alloc, registry);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ fx_home, "trace.log" });
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    var host: LiveHost = .{ .parent_mode = .auto };
+    var cache: ProfileCache = .{ .alloc = alloc, .roots = .{ .home = fx_home, .workspace_root = null } };
+    defer cache.deinit();
+    var resolver = host.resolver(&parent.children, parent.parent.id(), &cache);
+
+    // The footer asks for the mode on every frame.
+    for (0..5) |_| try std.testing.expectEqual(types.PermissionMode.auto, try resolver.currentMode(alloc, "loose"));
+    var snapshot = try resolver.resolve(alloc, "loose");
+    defer snapshot.deinit(alloc);
+    try std.testing.expectEqual(types.PermissionMode.auto, snapshot.permission_mode);
+
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "home/trace.log", arena, .limited(1 << 16));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "profile_mode_capped"));
+    try std.testing.expect(std.mem.find(u8, trace, "child=loose name=loose parent=auto asked=yolo") != null);
+}
+
 test "a saved profile reads its prompt from the folder of the source it started in, whatever the other has" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -2090,13 +2261,13 @@ test "a subagent's integrations lose the names a deny rule names outside full ac
     const names = [_][]const u8{ "mcp_a_secret", "mcp_a_open", "mcp_b_open" };
 
     for ([_]types.PermissionMode{ .ask, .auto }) |mode| {
-        const kept = try cloneWithoutDeniedMcp(alloc, &names, mode, rules);
+        const kept = try cloneWithoutDeniedMcp(alloc, &names, null, mode, rules);
         defer freeStrings(alloc, kept);
         try std.testing.expectEqual(@as(usize, 2), kept.len);
         try std.testing.expectEqualStrings("mcp_a_open", kept[0]);
         try std.testing.expectEqualStrings("mcp_b_open", kept[1]);
     }
-    const all = try cloneWithoutDeniedMcp(alloc, &names, .yolo, rules);
+    const all = try cloneWithoutDeniedMcp(alloc, &names, null, .yolo, rules);
     defer freeStrings(alloc, all);
     try std.testing.expectEqual(@as(usize, 3), all.len);
     try std.testing.expectEqualStrings("mcp_a_secret", all[0]);

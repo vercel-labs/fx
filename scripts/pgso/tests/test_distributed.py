@@ -8,14 +8,14 @@ import os
 import shlex
 import subprocess
 import tempfile
-import textwrap
 import time
 
 import pathlib
 import dataclasses
 import re
 
-from scripts.pgso.corpus import Corpus, CorpusResult, CorpusRunError, Scenario, run_behavior_corpus
+from scripts import child_process
+from scripts.pgso.corpus import CONTROL_FAILED, CONTROL_PASSED, ControlCheck, Corpus, CorpusResult, CorpusRunError, Scenario, ScenarioResult, run_behavior_corpus
 from scripts.pgso import linux, macos
 from scripts.pgso import distributed
 from scripts.pgso.corpus import load_corpus
@@ -43,8 +43,10 @@ from scripts.pgso.distributed import (
     validate_seed_identity,
 )
 from scripts.pgso.model import BuildIdentity, PgsoError
-from scripts.pgso.runner import PipelineCancelled
+from scripts.pgso.runner import CommandFailed, PipelineCancelled
 from scripts.pgso.pipeline import GENERATION_FLAGS
+from scripts.tests.sigterm import default_sigterm
+from scripts.tests.workflow_text import has_line, run_script, step_end, step_index, step_or_empty, step_start, workflow_job, workflow_step
 
 
 class RetriedArtifactTests(unittest.TestCase):
@@ -156,7 +158,103 @@ def scenario(name: str, timeout_seconds: float) -> Scenario:
 
 
 def _job(workflow: str, job: str) -> str:
-    return re.split(r"\n  (?=\S)", workflow.split(f"\n  {job}:\n", 1)[1], maxsplit=1)[0]
+    """The text of job `job`, read only inside the `jobs:` block and up to
+    the next job header, so a comment at the job header's indent does not cut
+    it short before a line a check looks for."""
+    return workflow_job(workflow, job)
+
+
+# An upload step's `uses:` line, of a named step or an unnamed one.
+UPLOAD_USES = re.compile(r"(?m)^(?:      - |        )uses: actions/upload-artifact@")
+
+
+def upload_steps(job: str) -> list[str]:
+    """The text of each of the job's upload steps, from its whole `uses:` line
+    to the step's end, the job's last line too when it has no newline. A
+    comment or a deeper copy of the line is not a step."""
+    steps = []
+    for found in UPLOAD_USES.finditer(job):
+        line_end = job.find("\n", found.start())
+        body = len(job) if line_end == -1 else line_end + 1
+        steps.append(job[found.start() : step_end(job, body)])
+    return steps
+
+
+def first_upload_step(job: str) -> str:
+    """The text of the job's first upload step, from its whole `uses:` line
+    to the step's end. A step that no longer uploads raises instead of
+    reading its `with:` block as an upload's."""
+    steps = upload_steps(job)
+    if not steps:
+        raise ValueError("no upload-artifact step")
+    return steps[0]
+
+
+ATTEMPT_NAME = re.compile(r"(?m)^          name: .+-attempt-\$\{\{ github\.run_attempt \}\}$")
+
+
+def upload_attempt_problems(job: str) -> list[str]:
+    """Every upload step of `job` that could overwrite another run attempt's
+    artifact: one whose name does not end in the run attempt, or that does not
+    set `overwrite: true` as a whole line at its `with:` key indent. A job
+    with no upload step is a problem too."""
+    steps = upload_steps(job)
+    if not steps:
+        return ["no upload-artifact step"]
+    found = []
+    for index, step in enumerate(steps, 1):
+        if ATTEMPT_NAME.search(step) is None:
+            found.append(f"upload {index}: the name does not end in the run attempt")
+        if not has_line(step, "overwrite: true", "          "):
+            found.append(f"upload {index}: no overwrite: true")
+    return found
+
+
+COLLECT_STEP = "      - name: Collect fx crash reports\n"
+# The pgso-macos-arm64.yml jobs that run fx, each with its evidence folder and
+# the step that uploads it.
+CRASH_REPORT_JOBS = (
+    ("train", "fx-pgso-training", "      - name: Upload training evidence\n"),
+    ("behavior", "fx-pgso-behavior", "      - name: Upload behavior evidence\n"),
+)
+UPLOAD_ARTIFACT = re.compile(r"(?m)^        uses: actions/upload-artifact@")
+
+
+def crash_report_problems(workflow: str) -> list[str]:
+    """Every way pgso-macos-arm64.yml, whose text is `workflow`, could lose
+    the crash reports macOS wrote in a job that runs fx: no step that collects
+    them into the job's evidence folder, a collection after the upload, or an
+    upload that leaves the folder out."""
+    found = []
+    for job, output, upload_line in CRASH_REPORT_JOBS:
+        job_text = workflow_job(workflow, job)
+        folder = f"{output}-${{{{ matrix.id }}}}/crash-reports"
+        collect = step_or_empty(job_text, COLLECT_STEP)
+        upload = step_or_empty(job_text, upload_line)
+        upload_start = step_start(job_text, upload_line)
+        if not collect.startswith(f'        if: always()\n        run: scripts/pgso/collect-crash-reports.sh "$RUNNER_TEMP/{folder}"\n'):
+            found.append(f"{job}: no step collects the crash reports into {folder}")
+        elif upload_start != -1 and upload_start < step_start(job_text, COLLECT_STEP):
+            found.append(f"{job}: the crash reports are collected after the upload")
+        if UPLOAD_ARTIFACT.search(upload) is None or not has_line(upload, f"${{{{ runner.temp }}}}/{folder}", "            "):
+            found.append(f"{job}: the upload leaves out {folder}")
+    return found
+
+
+# A composite action's step ends at the next line with content at its step
+# indent of four spaces or less: the next step, its comment, or a later key.
+ACTION_STEP_END = re.compile(r"(?m)^ {0,4}\S")
+
+
+def action_step_script(action: str, step_id: str) -> str:
+    """The script of the composite action step whose whole line is
+    `id: step_id` at its key indent. A deeper copy or a comment of the line
+    is not the step, and a step with no `run: |` raises instead of reading
+    the next step's script."""
+    id_line = f"      id: {step_id}\n"
+    start = step_index(action, id_line) + len(id_line)
+    end = ACTION_STEP_END.search(action, start)
+    return run_script(action[start : len(action) if end is None else end.start()], "      ")
 
 
 class WorkflowContractTests(unittest.TestCase):
@@ -172,17 +270,12 @@ class WorkflowContractTests(unittest.TestCase):
             workflow = (self.workflows / name).read_text()
             for job in (*jobs, *extra):
                 with self.subTest(workflow=name, job=job):
-                    upload = _job(workflow, job).split("uses: actions/upload-artifact@", 1)[1]
-                    self.assertRegex(
-                        upload,
-                        r"(?m)^          name: .+-attempt-\$\{\{ github\.run_attempt \}\}$",
-                    )
-                    self.assertIn("          overwrite: true\n", upload)
+                    self.assertEqual([], upload_attempt_problems(_job(workflow, job)))
 
     def test_training_shards_upload_startup_profiles_on_all_platforms(self) -> None:
         for name in ("pgso-macos-arm64.yml", "pgso-linux-arm64.yml", "pgso-linux-x86_64.yml"):
             workflow = (self.workflows / name).read_text()
-            upload = _job(workflow, "train").split("uses: actions/upload-artifact@", 1)[1]
+            upload = first_upload_step(_job(workflow, "train"))
             with self.subTest(workflow=name):
                 self.assertIn(
                     "${{ runner.temp }}/fx-pgso-training-${{ matrix.id }}/profiles/startup\n",
@@ -247,22 +340,44 @@ class WorkflowContractTests(unittest.TestCase):
                 )
 
     def test_fx_jobs_upload_the_crash_reports_macos_wrote(self) -> None:
-        repo_root = pathlib.Path(__file__).resolve().parents[3]
-        workflow = (repo_root / ".github/workflows/pgso-macos-arm64.yml").read_text()
-        for job, output in (("train", "fx-pgso-training"), ("behavior", "fx-pgso-behavior")):
-            with self.subTest(job=job):
-                job_body = re.split(
-                    r"\n  (?=\S)", workflow.split(f"\n  {job}:\n", 1)[1], maxsplit=1
-                )[0]
-                before_upload, upload = job_body.split("uses: actions/upload-artifact@", 1)
-                folder = f"{output}-${{{{ matrix.id }}}}/crash-reports"
-                self.assertIn(
-                    "      - name: Collect fx crash reports\n"
-                    "        if: always()\n"
-                    f'        run: scripts/pgso/collect-crash-reports.sh "$RUNNER_TEMP/{folder}"\n',
-                    before_upload,
-                )
-                self.assertIn(f"            ${{{{ runner.temp }}}}/{folder}\n", upload)
+        workflow = (self.workflows / "pgso-macos-arm64.yml").read_text()
+        self.assertEqual([], crash_report_problems(workflow))
+        folder = "fx-pgso-training-${{ matrix.id }}/crash-reports"
+        collect = COLLECT_STEP + workflow_step(workflow, COLLECT_STEP)
+        upload_line = CRASH_REPORT_JOBS[0][2]
+        upload = upload_line + workflow_step(workflow, upload_line)
+        broken = {
+            f"train: no step collects the crash reports into {folder}": workflow.replace(collect, "", 1),
+            "train: the crash reports are collected after the upload": workflow.replace(collect + upload, upload + collect, 1),
+            f"train: the upload leaves out {folder}": workflow.replace(f"            ${{{{ runner.temp }}}}/{folder}\n", "", 1),
+        }
+        for problem, text in broken.items():
+            with self.subTest(problem=problem):
+                self.assertNotEqual(workflow, text)
+                self.assertEqual([problem], crash_report_problems(text))
+        # The deep review of #6054: a missing or renamed upload step also
+        # reported a collection after the upload.
+        for job, output, upload_line in CRASH_REPORT_JOBS:
+            folder = f"{output}-${{{{ matrix.id }}}}/crash-reports"
+            upload = upload_line + workflow_step(workflow, upload_line)
+            no_upload = {
+                "missing": workflow.replace(upload, "", 1),
+                "renamed": workflow.replace(upload_line, "      - name: Upload evidence\n", 1),
+            }
+            for case, text in no_upload.items():
+                with self.subTest(job=job, upload=case):
+                    self.assertNotEqual(workflow, text)
+                    self.assertEqual([f"{job}: the upload leaves out {folder}"], crash_report_problems(text))
+
+    def test_a_comment_that_names_the_collect_step_is_not_the_step(self) -> None:
+        # The deep review of #6030: the step's text matched with its name line
+        # at the end of a longer line, here a comment in a renamed step.
+        workflow = (self.workflows / "pgso-macos-arm64.yml").read_text()
+        renamed = workflow.replace(COLLECT_STEP, f"      - name: Collect reports\n        #{COLLECT_STEP}", 1)
+        self.assertEqual(
+            ["train: no step collects the crash reports into fx-pgso-training-${{ matrix.id }}/crash-reports"],
+            crash_report_problems(renamed),
+        )
 
     def test_crash_report_collection_copies_only_fx_reports(self) -> None:
         script = pathlib.Path(__file__).resolve().parents[1] / "collect-crash-reports.sh"
@@ -305,19 +420,90 @@ class WorkflowContractTests(unittest.TestCase):
             expected = expected.replace(arm64, x86_64)
         self.assertEqual(expected, (workflows / "pgso-linux-x86_64.yml").read_text())
 
+    def test_a_comment_at_the_job_indent_does_not_end_the_job(self) -> None:
+        # The deep review of #6122: _job ended a job at any line at two
+        # spaces, a comment too, so a check that a job does not name
+        # something missed it below such a comment.
+        workflow = (
+            "on: push\n"
+            "jobs:\n"
+            "  behavior:\n"
+            "    runs-on: ubuntu-latest\n"
+            "  # The steps below run the scenarios.\n"
+            "    steps:\n"
+            "      - uses: ./.github/actions/setup-pgso\n"
+            "        with:\n"
+            '          llvm: "true"\n'
+            "  measure:\n"
+            "    runs-on: ubuntu-latest\n"
+        )
+        self.assertIn('          llvm: "true"', _job(workflow, "behavior"))
+        self.assertNotIn("measure", _job(workflow, "behavior"))
+
+    def test_a_step_that_no_longer_uploads_is_not_the_upload(self) -> None:
+        # The `uses:` line is commented out, and only its `with:` block is
+        # left; the whole job reads the next upload's step, if any.
+        job = (
+            "    steps:\n"
+            "      - name: Upload training evidence\n"
+            "        # uses: actions/upload-artifact@v4\n"
+            "        with:\n"
+            "          name: training-attempt-${{ github.run_attempt }}\n"
+            "          overwrite: true\n"
+        )
+        with self.assertRaisesRegex(ValueError, "no upload-artifact step"):
+            first_upload_step(job)
+        real = job.replace("        # uses:", "        uses:")
+        self.assertIn("          overwrite: true\n", first_upload_step(real))
+        self.assertTrue(first_upload_step(real).startswith("        uses: actions/upload-artifact@v4\n"))
+
+    def test_an_upload_on_the_last_line_without_a_newline_is_read(self) -> None:
+        # The deep review of #6161: a job whose last line was the `uses:` line
+        # raised `substring not found`.
+        job = "    steps:\n      - uses: actions/upload-artifact@v4"
+        self.assertEqual("      - uses: actions/upload-artifact@v4", first_upload_step(job))
+        self.assertEqual(["upload 1: the name does not end in the run attempt", "upload 1: no overwrite: true"], upload_attempt_problems(job))
+
+    def test_every_upload_step_scopes_overwrite_to_the_run_attempt(self) -> None:
+        # The deep review of #6161: only the first upload step was checked, so
+        # measure's second one could overwrite another attempt's artifact.
+        workflow = (pathlib.Path(__file__).resolve().parents[3] / ".github/workflows/pgso-macos-arm64.yml").read_text()
+        measure = _job(workflow, "measure")
+        self.assertEqual(2, len(upload_steps(measure)))
+        second = upload_steps(measure)[1]
+        for broken_step, problem in (
+            (second.replace("          overwrite: true\n", "", 1), "upload 2: no overwrite: true"),
+            (second.replace("          overwrite: true\n", "#          overwrite: true\n", 1), "upload 2: no overwrite: true"),
+            (
+                second.replace("          overwrite: true\n", "", 1).replace("          path: |\n", "          path: |\n            overwrite: true\n", 1),
+                "upload 2: no overwrite: true",
+            ),
+            (second.replace("-attempt-${{ github.run_attempt }}\n", "\n", 1), "upload 2: the name does not end in the run attempt"),
+        ):
+            with self.subTest(problem=problem, step=broken_step):
+                self.assertNotEqual(second, broken_step)
+                self.assertEqual([problem], upload_attempt_problems(measure.replace(second, broken_step, 1)))
+
+    def test_a_setup_step_is_read_only_from_its_own_whole_lines(self) -> None:
+        action = (pathlib.Path(__file__).resolve().parents[3] / ".github/actions/setup-pgso/action.yml").read_text()
+        real = action_step_script(action, "hyperfine")
+        self.assertIn("aarch64-apple-darwin", real)
+        # A deeper copy and a comment of the id line come first, and the
+        # step's own script is still the one read.
+        decoys = "#      id: hyperfine\n" + "  " + "      id: hyperfine\n"
+        self.assertEqual(real, action_step_script(decoys + action, "hyperfine"))
+        # The step lost its `run:`; the next step's script is not its own.
+        start = step_index(action, "      id: hyperfine\n")
+        broken = action[:start] + action[start:].replace("      run: |\n", "      # run: |\n", 1)
+        with self.assertRaisesRegex(ValueError, "no step line"):
+            action_step_script(broken, "hyperfine")
+
     def test_setup_pins_archives_for_each_runner(self) -> None:
         actions = pathlib.Path(__file__).resolve().parents[3] / ".github/actions"
 
         def step_script(step_id: str) -> str:
             owner = "setup-llvm" if step_id.startswith("llvm") else "setup-pgso"
-            action = (actions / owner / "action.yml").read_text()
-            step = action.split(f"      id: {step_id}\n", 1)[1].split("      run: |\n", 1)[1]
-            lines = []
-            for line in step.splitlines():
-                if line.strip() and not line.startswith("        "):
-                    break
-                lines.append(line)
-            return textwrap.dedent("\n".join(lines))
+            return action_step_script((actions / owner / "action.yml").read_text(), step_id)
 
         llvm = "llvmorg-22.1.8/LLVM-22.1.8-Linux"
         hyperfine = "v1.20.0/hyperfine-v1.20.0"
@@ -724,6 +910,164 @@ class MeasurementShardTests(unittest.TestCase):
                 run_measurement_shard(self.arguments(pathlib.Path(tmp) / "out", "", ""))
 
 
+class BehaviorControlCheckTests(unittest.TestCase):
+    def run_failed_shard(self, check: ControlCheck | None, summary: pathlib.Path | None):
+        """run_behavior_shard on a shard whose scenario `a` fails on the
+        candidate, with `check` as what its control run found. Returns the
+        raised error, the manifest, and the run_behavior_corpus call."""
+        import argparse
+        import contextlib
+        import io
+
+        identity = BuildIdentity(
+            source_sha="s", target="aarch64-linux", host_arch="aarch64", zig_version="0.17.1", llvm_version="22.1.8",
+            bitcode_sha256="b" * 64, corpus_sha256="c" * 64, update_channel="stable", generation_flags=(),
+        )
+        failed = CorpusRunError(
+            "behavior corpus scenario failed: a: boom",
+            CorpusResult(passed=0, skipped=0, failed=1, merged_raw_profiles=0,
+                         results=(ScenarioResult(name="a", status="failed", elapsed_seconds=2.0, raw_profiles=0, error="boom"),)),
+        )
+        failed.control_check = check
+        paths = unittest.mock.Mock(candidate_binary=pathlib.Path("/c/candidate/fx"), control_binary=pathlib.Path("/c/control/bin/fx"))
+        with tempfile.TemporaryDirectory() as tmp:
+            output = pathlib.Path(tmp) / "out"
+            selected = Corpus(
+                repo_root=pathlib.Path(tmp),
+                manifest_path=pathlib.Path(tmp) / "corpus.json",
+                manifest_sha256="c" * 64,
+                scenarios=(scenario("a", 1800.0),),
+                intentional_exclusions=(),
+            )
+            arguments = argparse.Namespace(
+                output_dir=output, corpus=pathlib.Path(tmp) / "corpus.json", weights=pathlib.Path(tmp) / "weights.json",
+                candidate_dir=pathlib.Path("/c"), bun="bun", scenarios="a", shard_id="behavior-03",
+            )
+            environment = {"GITHUB_STEP_SUMMARY": str(summary)} if summary is not None else {}
+            stderr = io.StringIO()
+            with unittest.mock.patch.object(distributed, "load_corpus"), \
+                    unittest.mock.patch.object(distributed, "_require_version", return_value=pathlib.Path("/bun")), \
+                    unittest.mock.patch.object(distributed, "select_corpus", return_value=selected), \
+                    unittest.mock.patch.object(
+                        distributed, "load_shard_weights", return_value=distributed.ShardWeights(scenarios={"a": 400}, measurements={})
+                    ), \
+                    unittest.mock.patch.object(distributed, "_load_candidate", return_value=(paths, {}, identity, "h" * 64)), \
+                    unittest.mock.patch.object(distributed, "run_behavior_corpus", side_effect=failed) as run, \
+                    unittest.mock.patch.dict(os.environ, environment, clear=False), \
+                    contextlib.redirect_stderr(stderr):
+                if summary is None:
+                    os.environ.pop("GITHUB_STEP_SUMMARY", None)
+                with self.assertRaises(CorpusRunError) as caught:
+                    distributed.run_behavior_shard(arguments)
+                manifest = json.loads((output / "manifest.json").read_text())
+        return caught.exception, manifest, run.call_args, stderr.getvalue()
+
+    def test_the_failed_shard_records_what_the_control_run_found(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = pathlib.Path(tmp) / "summary.md"
+            check = ControlCheck("a", "failed", CONTROL_FAILED, 1.5, "a failed on control")
+            error, manifest, call, _stderr = self.run_failed_shard(check, summary)
+
+            self.assertEqual(pathlib.Path("/c/control/bin/fx"), call.kwargs["control_binary"])
+            self.assertEqual(pathlib.Path("/c/candidate/fx"), call.args[1])
+            # The corpus the candidate runs is the one with the shard's limits.
+            self.assertEqual((1200,), tuple(item.timeout_seconds for item in call.args[0].candidate_scenarios))
+            # The shard fails exactly as before.
+            self.assertEqual("behavior-03: behavior corpus scenario failed: a: boom", str(error))
+            self.assertEqual("failed", manifest["status"])
+            self.assertEqual(
+                {"scenario": "a", "status": "failed", "verdict": CONTROL_FAILED, "elapsed_seconds": 1.5, "error": "a failed on control"},
+                manifest["control_check"],
+            )
+            self.assertEqual(
+                "### behavior-03: a failed on the PGSO candidate\n\n"
+                f"Run once on the ReleaseSafe control: {CONTROL_FAILED}.\n",
+                summary.read_text(),
+            )
+
+    def test_a_possible_pgso_fault_is_named_in_the_summary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = pathlib.Path(tmp) / "summary.md"
+            _error, manifest, _call, _stderr = self.run_failed_shard(ControlCheck("a", "passed", CONTROL_PASSED, 1.0), summary)
+
+            self.assertEqual("failed", manifest["status"])
+            self.assertIn(CONTROL_PASSED, summary.read_text())
+
+    def test_a_summary_that_cannot_be_written_changes_nothing_else(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            error, manifest, _call, stderr = self.run_failed_shard(
+                ControlCheck("a", "failed", CONTROL_FAILED, 1.0), pathlib.Path(tmp)
+            )
+
+            self.assertEqual("behavior-03: behavior corpus scenario failed: a: boom", str(error))
+            self.assertEqual(CONTROL_FAILED, manifest["control_check"]["verdict"])
+            self.assertIn("could not write the job summary", stderr)
+
+    def test_no_control_check_leaves_the_manifest_as_it_was(self) -> None:
+        _error, manifest, _call, _stderr = self.run_failed_shard(None, None)
+
+        self.assertNotIn("control_check", manifest)
+
+    def test_a_failed_shard_with_a_control_check_never_aggregates(self) -> None:
+        _error, manifest, _call, _stderr = self.run_failed_shard(ControlCheck("a", "passed", CONTROL_PASSED, 1.0), None)
+        identity = distributed.identity_from_mapping(manifest["identity"])
+
+        with self.assertRaisesRegex(PgsoError, "behavior shard did not pass"):
+            aggregate_scenario_shards(
+                [manifest], phase="behavior", expected_names=("a",), expected_identity=identity, expected_artifact_sha256="h" * 64,
+            )
+
+    def test_the_control_run_takes_the_scenarios_shard_limit(self) -> None:
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp).resolve()
+            candidate = root / "candidate-fx"
+            candidate.write_bytes(b"candidate")
+            control = root / "control-fx"
+            control.write_bytes(b"control")
+            control.chmod(0o755)
+            corpus = Corpus(
+                repo_root=root,
+                manifest_path=root / "corpus.json",
+                manifest_sha256="c" * 64,
+                scenarios=(dataclasses.replace(scenario("a", 1800.0), env_set=(("FX_SOUND", "0"),)),),
+                intentional_exclusions=(),
+            )
+            runs: list[tuple[str, float]] = []
+
+            def command_runner(argv, **kwargs):
+                runs.append(((root / "zig-out" / "bin" / "fx").read_bytes().decode(), kwargs["timeout_s"]))
+                raise CommandFailed("a failed")
+
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(CorpusRunError) as caught:
+                run_shard_scenarios(
+                    "behavior-01",
+                    corpus,
+                    {"a": 400},
+                    lambda limited: run_behavior_corpus(
+                        limited, candidate, root / "out", command_runner=command_runner, control_binary=control
+                    ),
+                )
+
+        # Three times the 400 s weight for the candidate and for the control.
+        self.assertEqual([("candidate", 1200), ("control", 1200)], runs)
+        # The shard's error keeps what the control run found.
+        self.assertEqual("behavior-01: behavior corpus scenario failed: a: a failed", str(caught.exception))
+        self.assertEqual(("failed", CONTROL_FAILED), (caught.exception.control_check.status, caught.exception.control_check.verdict))
+
+    def test_every_behavior_job_uploads_the_control_runs_logs_and_traces(self) -> None:
+        workflows = pathlib.Path(__file__).resolve().parents[3] / ".github/workflows"
+        for name in ("pgso-macos-arm64.yml", "pgso-linux-arm64.yml", "pgso-linux-x86_64.yml"):
+            behavior = _job((workflows / name).read_text(), "behavior")
+            upload = first_upload_step(behavior)
+            with self.subTest(workflow=name):
+                self.assertIn('"$RUNNER_TEMP/fx-pgso-candidate/control/bin/fx"', behavior)
+                for folder in ("logs", "traces"):
+                    self.assertIn(f"fx-pgso-behavior-${{{{ matrix.id }}}}/behavior/control-check/{folder}\n", upload)
+
+
 class ShardTimeLimitTests(unittest.TestCase):
     def test_a_hung_scenario_fails_at_its_limit_naming_the_shard_and_scenario(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -741,8 +1085,11 @@ class ShardTimeLimitTests(unittest.TestCase):
                 intentional_exclusions=(),
             )
             started = time.monotonic()
+            # Under `trap '' TERM` the candidate ignored the stop's SIGTERM
+            # and ran on until the SIGKILL after the grace (FXC-4268).
             with unittest.mock.patch.object(distributed, "SCENARIO_TIME_LIMIT_FLOOR_SECONDS", 1), \
                     unittest.mock.patch.object(distributed, "SCENARIO_TIME_LIMIT_FACTOR", 1), \
+                    default_sigterm(), \
                     self.assertRaises(CorpusRunError) as caught:
                 run_shard_scenarios(
                     "behavior-03",
@@ -754,6 +1101,8 @@ class ShardTimeLimitTests(unittest.TestCase):
 
             # It failed at its 1 s limit, not at its 1800 s corpus timeout.
             self.assertLess(elapsed, 60)
+            # And its stop did not wait out the grace before a SIGKILL.
+            self.assertLess(elapsed, child_process.STOP_GRACE_SECONDS)
             error = caught.exception
             self.assertEqual(
                 "behavior-03: behavior corpus scenario failed: hung-scenario: "

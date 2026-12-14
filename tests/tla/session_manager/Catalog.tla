@@ -47,8 +47,9 @@ LastTurns(s) ==
 Indexed == {s \in Ids : LastOp(s) = "put"}
 Live == {s \in Ids : dir[s] = "live"}
 
-\* What list() returns: indexed entries whose folder exists.
-Listed == {s \in Indexed : dir[s] = "live"}
+\* A scan also finds published folders whose first put never reached the index.
+Unindexed == {s \in Live : LastOp(s) = "none"}
+Listed == {s \in Indexed : dir[s] = "live"} \cup Unindexed
 
 TypeOK ==
     /\ dir \in [Ids -> {"none", "live", "trash", "gone"}]
@@ -141,7 +142,7 @@ Crash ==
 \* does not hold (D107).
 Repair(s) ==
     /\ MaxTurns > 0
-    /\ s \in Indexed
+    /\ s \in Listed
     /\ dir[s] = "live"
     /\ s \in dropped
     /\ index' = Append(index, [id |-> s, op |-> "put", turns |-> logTurns[s]])
@@ -196,6 +197,7 @@ Spec == Init /\ [][Next]_vars
 
 \* list() never returns a session whose folder is gone.
 ListedAreLive == Listed \subseteq Live
+AllLiveListed == Live \subseteq Listed
 
 \* A deleted id never comes back, in the list or on disk.
 NoResurrection ==

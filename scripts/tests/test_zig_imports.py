@@ -24,7 +24,8 @@ from collections.abc import Callable
 from unittest import mock
 
 from scripts import check_boundaries, zig_facts, zig_imports, zig_text
-from scripts.tests.git_env import PlainGitModule
+from scripts.tests.git_env import PlainGitModule, run_git
+from scripts.tests.sigterm import default_sigterm
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
@@ -98,7 +99,7 @@ class ShellScriptTests(unittest.TestCase):
             # Every check that only runs a Python module.
             checks = sorted(path.name for path in (ROOT / "scripts").glob("check-*.sh") if "exec python3 -B -m scripts." in path.read_text(encoding="utf-8"))
             self.assertIn("check-agents-boundary.sh", checks)
-            for name in ("__init__.py", "child_process.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "tmux_commands.json", "check_unused_imports.py", "check_libfx_boundary.py", *checks):
+            for name in ("__init__.py", "child_process.py", "clean_git.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "tmux_commands.json", "check_unused_imports.py", "check_libfx_boundary.py", *checks):
                 shutil.copy(ROOT / "scripts" / name, repo / "scripts" / name)
             (repo / "src").mkdir()
             (repo / "src" / "wasm_core_main.zig").write_text('const std = @import("std");\npub const io = std.Io;\n')
@@ -121,13 +122,25 @@ class ShellScriptTests(unittest.TestCase):
                         names.append(place if place.endswith(".zig") else f"{place}/plain.zig")
                     # A scan's files whose named functions may hold its calls.
                     names += [path for path, _ in getattr(rule, "allowed_in", ())]
+                    # A target pick scan's files whose named function may pick the target.
+                    names += [path for path, _ in getattr(rule, "picks_allowed_in", ())]
                     # A door scan's files whose named declarations may hold its calls.
                     names += [path for path, _ in getattr(rule, "allowed_decls", ())]
                     # The files whose functions a start-door rule names.
                     names += [path for path, _function, _reason in getattr(rule, "exceptions", ())]
+                    # The files an own-imports rule allows besides its own.
+                    names += list(getattr(rule, "paths", ()))
+                    # A reach rule's banned and step-banned files and folders.
+                    for place in (*getattr(rule, "banned", ()), *getattr(rule, "step_banned", ())):
+                        names.append(place if place.endswith(".zig") else f"{place}/plain.zig")
                     for name in names:
                         (repo / name).parent.mkdir(parents=True, exist_ok=True)
                         (repo / name).write_text("")
+            # A front-door module declares the constant its rule names.
+            for rules in check_boundaries.RULES.values():
+                for rule in rules:
+                    if hasattr(rule, "constant"):
+                        (repo / rule.module).write_text(f'pub const {rule.constant} = "{rule.value}";\n')
             git(repo, "add", "-A")
             env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
             for check in checks:
@@ -871,6 +884,7 @@ RAW_STDERR = {
         ),
         "adds the script's own constant lists and line numbers to parts made with display()",
     ),
+    ("scripts/check_alloc_literals.py", "main"): (("print(problem, file=sys.stderr)",), "prints the problems that check() made with display()"),
     ("scripts/check_test_sleeps.py", "main"): (("print(problem, file=sys.stderr)",), "prints the problems that check() made with display()"),
     ("scripts/check_unused_imports.py", "main"): (
         ("print(f'  {display(item.path)}:{item.line}: {display(item.name)}', file=sys.stderr)",),
@@ -1297,7 +1311,7 @@ class ToolTests(unittest.TestCase):
             top = pathlib.Path(folder).resolve()
             repository = top / "repository"
             (repository / "scripts").mkdir(parents=True)
-            for name in ("__init__.py", "child_process.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig"):
+            for name in ("__init__.py", "child_process.py", "clean_git.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig"):
                 shutil.copy(ROOT / "scripts" / name, repository / "scripts" / name)
             run = top / "run"
             run.mkdir()
@@ -1371,7 +1385,9 @@ class ToolTests(unittest.TestCase):
             sleeper.chmod(0o755)
             with mock.patch.object(zig_facts, "_tool", sleeper), mock.patch.object(zig_facts, "READ_SECONDS", 1):
                 start = time.perf_counter()
-                with self.assertRaisesRegex(zig_facts.FactsError, "^zig_facts.zig did not finish in 1 s$"):
+                # A sleeper that ignored SIGTERM, as one from a run under
+                # `trap '' TERM` does, slept out its 5 s (FXC-4267).
+                with self.assertRaisesRegex(zig_facts.FactsError, "^zig_facts.zig did not finish in 1 s$"), default_sigterm():
                     zig_facts.read_text("const a = 1;\n")
                 self.assertLess(time.perf_counter() - start, 4.0)
 
@@ -1476,6 +1492,70 @@ class ToolBuildTests(unittest.TestCase):
         with self.assertRaises(zig_facts.FactsError) as raised:
             zig_facts.read(ROOT, ["build.zig"])
         self.assertIn(f"cannot run zig_facts.zig from {tool}: ", str(raised.exception))
+
+
+class PythonAssertTests(unittest.TestCase):
+    """`python3 -O` runs no assert statement, so a check in a script or a
+    test helper that holds a test valid raises on its own (#6241's review).
+    An assert that only narrows a type may stay: under -O the next line
+    fails on the value anyway."""
+
+    def test_no_tracked_python_file_checks_with_assert(self) -> None:
+        # Every tracked Python file, not a list of folders, so a copy of a
+        # helper in a new folder is read too (#6301's review: benchmarks/).
+        names = [name for name in run_git(ROOT, "ls-files", "-z", "--", "*.py").split("\0") if name]
+        self.assertIn("benchmarks/first_frame_test.py", names)
+        found = []
+        for name in names:
+            for node in ast.walk(ast.parse((ROOT / name).read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Assert) and not narrows_a_type(node.test):
+                    found.append(f"{name}:{node.lineno}: assert {ast.unparse(node.test)}")
+        self.assertEqual([], found)
+
+    def test_only_a_test_that_narrows_a_type_narrows_one(self) -> None:
+        narrowing = (
+            "isinstance(x, int)",
+            "callable(f)",
+            "x is not None",
+            "a.b is not None",
+            "a[0] is not None",
+            "x is not None and isinstance(y, str) and callable(z)",
+        )
+        checking = (
+            "x == 1",
+            "x",
+            "not x",
+            "len(x)",
+            "obj.isinstance(x, int)",
+            "x is None",
+            "x is not False",
+            "x is not None or y is not None",
+            "x is not None and y == 1",
+            "a is not None is not None",
+            "0 < x < 3",
+            # A call's value is not kept, so no next line fails on it.
+            "f() is not None",
+        )
+        for text in narrowing:
+            with self.subTest(text):
+                self.assertTrue(narrows_a_type(ast.parse(text, mode="eval").body))
+        for text in checking:
+            with self.subTest(text):
+                self.assertFalse(narrows_a_type(ast.parse(text, mode="eval").body))
+
+
+def narrows_a_type(test: ast.expr) -> bool:
+    """Whether an assert's test is only `isinstance(...)`, `callable(...)`,
+    or `value is not None` for a name, an attribute, or an item, or such
+    tests joined by `and`."""
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        return all(narrows_a_type(value) for value in test.values)
+    if isinstance(test, ast.Call) and isinstance(test.func, ast.Name):
+        return test.func.id in ("isinstance", "callable")
+    if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.IsNot)):
+        return False
+    none = test.comparators[0]
+    return isinstance(none, ast.Constant) and none.value is None and isinstance(test.left, (ast.Name, ast.Attribute, ast.Subscript))
 
 
 if __name__ == "__main__":

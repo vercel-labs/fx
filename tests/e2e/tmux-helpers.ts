@@ -1935,6 +1935,41 @@ export class TmuxSession {
     );
   }
 
+  /// As `waitForPane`, on the pane with its colors (`capturePaneEscapes`).
+  async waitForEscapes(
+    predicate: (escapes: string) => boolean,
+    timeoutMs = 3_000,
+  ): Promise<string> {
+    return this.waitForCapture(() => this.capturePaneEscapes(), predicate, timeoutMs, "pane colors");
+  }
+
+  /// As `waitForEscapes`, on the scrollback and the pane
+  /// (`captureFullScrollbackEscapes`).
+  async waitForScrollbackEscapes(
+    predicate: (escapes: string) => boolean,
+    timeoutMs = 3_000,
+  ): Promise<string> {
+    return this.waitForCapture(() => this.captureFullScrollbackEscapes(), predicate, timeoutMs, "scrollback colors");
+  }
+
+  private async waitForCapture(
+    capture: () => Promise<string>,
+    predicate: (captured: string) => boolean,
+    timeoutMs: number,
+    what: string,
+  ): Promise<string> {
+    const start = Date.now();
+    let last = "";
+    while (Date.now() - start < timeoutMs) {
+      last = await capture();
+      if (predicate(last)) return last;
+      await sleep(25);
+    }
+    throw new Error(
+      `Timed out waiting for ${what} in ${this.name}.\nLast capture:\n${JSON.stringify(last)}${this.endedNote()}`,
+    );
+  }
+
   async waitForStableGrid(
     expected: string[],
     normalize: (grid: string[]) => string[] = (grid) => grid,
@@ -1967,6 +2002,16 @@ export class TmuxSession {
         : pattern.test(pane),
       timeoutMs,
     );
+  }
+
+  /**
+   * Waits for one capture that shows every text in `texts` and returns it. A
+   * wait for one text alone can return a pane drawn before the others, such as
+   * the cancel row while it still reads "Cancelling…", so a test that checks
+   * several texts in one capture waits for all of them here.
+   */
+  async waitForAllText(texts: readonly string[], timeoutMs = 15_000): Promise<string> {
+    return this.waitForPane((pane) => texts.every((text) => pane.includes(text)), timeoutMs);
   }
 
   /** Waits for a reply's text and its turn's end together. The text can show before the turn ends, so a test that reads saved state or sends the next prompt waits here, not on the text alone. */
@@ -2089,6 +2134,48 @@ export class TmuxSession {
     rmSync(this.launchScriptPath, { force: true });
   }
 
+  /// kill(), at the end of a run. `running` holds the session names each
+  /// server listed, read once per server, so a session that already ended,
+  /// such as one a test quit, costs no tmux call. A server whose list failed
+  /// for another reason than being gone holds null, and each of its sessions
+  /// is closed with kill().
+  async killAtRunEnd(running: Map<string, ReadonlySet<string> | null>): Promise<void> {
+    let names = running.get(this.server);
+    if (names === undefined) {
+      names = this.listedSessionNames();
+      running.set(this.server, names);
+    }
+    if (names === null || names.has(this.name)) return this.kill();
+    liveSessions.delete(this);
+    this.killed = true;
+    rmSync(this.exitStatusPath, { force: true });
+    rmSync(this.launchScriptPath, { force: true });
+  }
+
+  /// Ends the session by name on its own server, for a kill() that threw.
+  /// tmux stops a server with its last session, so this stops the shared
+  /// test server or an isolated one only when nothing else runs on it.
+  endAfterFailedKill(): void {
+    liveSessions.delete(this);
+    try {
+      this.run(["kill-session", "-t", this.name], { stdio: "pipe" });
+    } catch {}
+  }
+
+  /// The names of the sessions the server runs: none when the server is
+  /// gone, and null when tmux failed for another reason or listed nothing,
+  /// which say nothing about them: a server that runs no session exits.
+  private listedSessionNames(): ReadonlySet<string> | null {
+    try {
+      const listed = this.run(["list-sessions", "-F", "#{session_name}"], { stdio: "pipe", encoding: "utf8" });
+      if (listed.trim() === "") return null;
+      return new Set(listed.split("\n").filter((name) => name !== ""));
+    } catch (err) {
+      const stderr = String((err as { stderr?: unknown }).stderr ?? "");
+      return tmuxReportsServerGone(stderr) ? new Set() : null;
+    }
+  }
+
   /// Closes the session's pane, as a closed terminal window does: tmux hangs
   /// up the pane's program.
   killPane(): void {
@@ -2120,8 +2207,24 @@ export class TmuxSession {
 
 /// Ends every session that is still running. The test preload calls this once
 /// per run, so a test whose body outlives its timeout cannot leave fx behind.
+/// A session a test quit stays in `liveSessions`, and a file can leave more
+/// than a hundred, so each server is listed once and only the sessions still
+/// running are killed: a kill() for each took 4.9 s of the hook's 5 s for
+/// tui-slash-menu.test.ts on an M-series Mac, and more on the macOS runner.
+/// A kill that throws still ends its session by name, the later sessions
+/// still end, and the errors are thrown together at the end (FXC-4349).
 export async function killLiveTmuxSessions(): Promise<void> {
-  for (const session of [...liveSessions]) await session.kill();
+  const running = new Map<string, ReadonlySet<string> | null>();
+  const failures: unknown[] = [];
+  for (const session of [...liveSessions]) {
+    try {
+      await session.killAtRunEnd(running);
+    } catch (error) {
+      session.endAfterFailedKill();
+      failures.push(error);
+    }
+  }
+  if (failures.length > 0) throw new AggregateError(failures, `${failures.length} tmux session(s) failed to stop`);
 }
 
 export function shellQuote(value: string): string {

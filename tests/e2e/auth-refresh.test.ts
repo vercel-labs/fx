@@ -32,6 +32,7 @@ import {
 } from "./fx-login-fakes";
 import { endedLogLines, savedSessionIds } from "./saved-sessions";
 import { endPending, untilStopped } from "./fixtures/held-replies";
+import { waitForFileState } from "./fixtures/shared-helpers";
 import {
   authPath,
   barrier,
@@ -195,12 +196,7 @@ function startFakeOAuth(
 }
 
 async function waitForFileText(path: string, text: string): Promise<void> {
-  const deadline = Date.now() + 5_000;
-  while (Date.now() < deadline) {
-    if (existsSync(path) && readFileSync(path, "utf8").includes(text)) return;
-    await Bun.sleep(10);
-  }
-  throw new Error(`Timed out waiting for ${text} in ${path}`);
+  await waitForFileState(path, (state) => state?.includes(text) ?? false, { timeoutMs: 5_000, pollMs: 10, describe: JSON.stringify(text) });
 }
 
 // Two fx whose login expired together: the second waits while the first is

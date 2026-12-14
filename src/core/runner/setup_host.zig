@@ -16,6 +16,7 @@ const config_write = @import("config_write.zig");
 const settings_keys = @import("../config/settings_keys.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const error_words = @import("../shared/error_words.zig");
 const io_mod = @import("../shared/io.zig");
 const self_exe = @import("../shared/self_exe.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -851,8 +852,8 @@ fn projectCreateFailedText(arena: std.mem.Allocator, fx_bin: []const u8, failure
 pub fn settingsErrorText(arena: std.mem.Allocator, settings_path: []const u8, err: anyerror) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {
     return model_context_encoding.formatModelAndDisplay(
         arena,
-        "fx did not run this command: could not read settings {f} ({s}). Fix it and try again.",
-        .{ try outsideValue(arena, settings_path), @errorName(err) },
+        "fx did not run this command: could not read settings {f} ({f}). Fix it and try again.",
+        .{ try outsideValue(arena, settings_path), error_words.of(err) },
     );
 }
 
@@ -860,7 +861,7 @@ pub fn settingsErrorText(arena: std.mem.Allocator, settings_path: []const u8, er
 /// `terminalSafe` writes it, as `outsideValue` does, for `refusalWithDetail`.
 fn workspaceDetail(arena: std.mem.Allocator, workspace_root: []const u8, err: anyerror) std.mem.Allocator.Error![]const u8 {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    return arena.print("the workspace folder {f} could not be resolved: {s}", .{ text_utils.terminalSafe(workspace_root), @errorName(err) });
+    return arena.print("the workspace folder {f} could not be resolved: {f}", .{ text_utils.terminalSafe(workspace_root), error_words.of(err) });
 }
 
 fn workspaceRefusalText(arena: std.mem.Allocator, workspace_root: []const u8, err: anyerror) std.mem.Allocator.Error!model_context_encoding.ModelAndDisplay {
@@ -941,12 +942,19 @@ const Step = struct {
     };
 };
 
+/// A trace sink for the tests here. Calls in the same repository share it
+/// from more than one thread (`vercel.Trace`); a test reads `captured` once
+/// they have ended.
 const Capture = struct {
     bytes: [16 * 1024]u8 = undefined,
     len: usize = 0,
+    mutex: std.Io.Mutex = .init,
 
     fn line(context: ?*anyopaque, text: []const u8) void {
         const self: *Capture = @ptrCast(@alignCast(context.?));
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
         const take = @min(self.bytes.len - self.len, text.len);
         @memcpy(self.bytes[self.len..][0..take], text[0..take]);
         self.len += take;
@@ -1791,21 +1799,21 @@ test "FXC-2596: workspace and settings refusals encode the outside values for th
 
     const workspace = try workspaceRefusalText(a, "/w\x1b\"x", error.FileNotFound);
     try testing.expectEqualStrings(
-        "fx did not run this command: the workspace folder /w\\x1b&quot;x could not be resolved: FileNotFound",
+        "fx did not run this command: the workspace folder /w\\x1b&quot;x could not be resolved: the file was not found",
         workspace.model,
     );
     try testing.expectEqualStrings(
-        "fx did not run this command: the workspace folder /w\\x1b\"x could not be resolved: FileNotFound",
+        "fx did not run this command: the workspace folder /w\\x1b\"x could not be resolved: the file was not found",
         workspace.display.?,
     );
 
     const settings = try settingsErrorText(a, "/home/a\x1b\"/settings.json", error.FileNotFound);
     try testing.expectEqualStrings(
-        "fx did not run this command: could not read settings /home/a\\x1b&quot;/settings.json (FileNotFound). Fix it and try again.",
+        "fx did not run this command: could not read settings /home/a\\x1b&quot;/settings.json (the file was not found). Fix it and try again.",
         settings.model,
     );
     try testing.expectEqualStrings(
-        "fx did not run this command: could not read settings /home/a\\x1b\"/settings.json (FileNotFound). Fix it and try again.",
+        "fx did not run this command: could not read settings /home/a\\x1b\"/settings.json (the file was not found). Fix it and try again.",
         settings.display.?,
     );
 }
