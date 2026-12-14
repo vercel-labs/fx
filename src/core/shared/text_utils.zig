@@ -2917,7 +2917,7 @@ fn cutShortSecretStart(text: []const u8, floor: usize, end: usize) ?usize {
         var search = run_start;
         while (std.mem.find(u8, text[search..end], prefix)) |relative| {
             const at = search + relative;
-            if (at == run_start or !isTokenChar(text[at - 1])) {
+            if (at == run_start or startsToken(text, at)) {
                 if (earliest == null or at < earliest.?) earliest = at;
                 break;
             }
@@ -3307,7 +3307,7 @@ const github_token_prefixes = [_][]const u8{ "ghp_", "gho_", "ghu_", "ghs_", "gh
 const aws_key_prefixes = [_][]const u8{ "AKIA", "ASIA", "AIDA", "AGPA", "AROA", "ANPA" };
 
 fn matchesInlineKey(text: []const u8, start: usize) ?SecretSpan {
-    if (start > 0 and isTokenChar(text[start - 1])) return null;
+    if (!startsToken(text, start)) return null;
     const prefixes = inline_key_prefixes ++ [_][]const u8{"Bearer "};
     for (prefixes) |prefix| {
         if (start + prefix.len < text.len and std.mem.startsWith(u8, text[start..], prefix)) {
@@ -3344,7 +3344,7 @@ fn matchesAwsAccessKey(text: []const u8, start: usize) ?SecretSpan {
         for (candidate) |c| {
             if (!(std.ascii.isUpper(c) or std.ascii.isDigit(c))) return null;
         }
-        if (start > 0 and isTokenChar(text[start - 1])) return null;
+        if (!startsToken(text, start)) return null;
         if (start + 20 < text.len and isTokenChar(text[start + 20])) return null;
         return .{ .prefix_end = start, .value_len = 20, .kind = "aws_access_key" };
     }
@@ -4720,6 +4720,31 @@ fn isAssignmentKeyChar(c: u8) bool {
 
 fn isTokenChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.';
+}
+
+/// Whether a key or token can start at `start`: it starts the text, or the
+/// byte before it is not a token byte, or a terminal escape sequence ends
+/// there, as `\x1b[1m` does before a styled key, though its last byte is a
+/// letter.
+fn startsToken(text: []const u8, start: usize) bool {
+    return start == 0 or !isTokenChar(text[start - 1]) or escapeSequenceEndsAt(text, start);
+}
+
+/// Whether a terminal escape sequence ends right before `end` (ECMA-48): a
+/// control sequence (`ESC [` or C1 CSI, then parameter and intermediate
+/// bytes, then a final byte), or `ESC`, intermediate bytes, and a final byte,
+/// such as `ESC ( B` or `ESC 7`. The walk back covers only the bytes of one
+/// sequence, so the checks of a text's starts stay linear.
+fn escapeSequenceEndsAt(text: []const u8, end: usize) bool {
+    const esc = 0x1b;
+    if (end < 2 or text[end - 1] < 0x30 or text[end - 1] > 0x7e) return false;
+    if (text[end - 2] == esc) return true;
+    var at = end - 1;
+    while (at > 0 and text[at - 1] >= 0x20 and text[at - 1] <= 0x3f) at -= 1;
+    if (at == 0) return false;
+    const before = text[at - 1];
+    // 0x9b is C1 CSI, alone or as the last byte of its UTF-8 form.
+    return before == esc or before == 0x9b or (before == '[' and at >= 2 and text[at - 2] == esc);
 }
 
 fn eqlIgnoreCase(a: []const u8, b: []const u8) bool {
@@ -6296,6 +6321,40 @@ test "maskSecretsCutShort masks a secret a cut marker ends and leaves other text
     const long_partial = try arena.alloc(u8, "xsk-...".len * 30000);
     for (long_partial, 0..) |*byte, index| byte.* = "xsk-..."[index % "xsk-...".len];
     _ = try maskSecretsCutShort(arena, long_partial);
+}
+
+test "a key right after a terminal escape sequence is masked, whole or cut short" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const github = "ghp_" ++ repeat("A", 36);
+    const whole_cases = [_]struct { text: []const u8, masked: []const u8 }{
+        .{ .text = "Key \x1b[1m" ++ github ++ "\x1b[0m was rejected.", .masked = "Key \x1b[1m[redacted]\x1b[0m was rejected." },
+        .{ .text = "\x1b[38;5;196msk-proj-abcdefghijklmnop\x1b[0m", .masked = "\x1b[38;5;196m[redacted]\x1b[0m" },
+        .{ .text = "id \x1b[4mAKIA1234567890ABCDEF\x1b[24m", .masked = "id \x1b[4m[redacted]\x1b[24m" },
+        .{ .text = "\u{9b}1m" ++ github, .masked = "\u{9b}1m[redacted]" },
+        .{ .text = "\x1b(B" ++ github, .masked = "\x1b(B[redacted]" },
+        .{ .text = "\x1b7" ++ github, .masked = "\x1b7[redacted]" },
+    };
+    for (whole_cases) |case| {
+        try std.testing.expectEqualStrings(case.masked, try maskSecrets(arena, case.text));
+        try std.testing.expect(hasSecretToken(case.text));
+    }
+
+    const cut_cases = [_]struct { text: []const u8, masked: []const u8 }{
+        .{ .text = "Key \x1b[1mghp_AnsiKey123456...\x1b[0m", .masked = "Key \x1b[1m[redacted]...\x1b[0m" },
+        .{ .text = "\x1b[31;1mxoxb-12\u{2026}", .masked = "\x1b[31;1m[redacted]\u{2026}" },
+        .{ .text = "\x1b(Bsk-proj-abc...", .masked = "\x1b(B[redacted]..." },
+    };
+    for (cut_cases) |case| {
+        try std.testing.expectEqualStrings(case.masked, try maskSecretsCutShort(arena, case.text));
+    }
+
+    // A key start inside a word is still not a key, escape or not.
+    for ([_][]const u8{ "Xghp_AnsiKey123456...", "[1mghp_AnsiKey123456...", "\x1b[1mXghp_AnsiKey123456..." }) |text| {
+        try std.testing.expectEqualStrings(text, try maskSecretsCutShort(arena, text));
+    }
 }
 
 test "maskSecretsCutShortCollect matches maskSecretsCutShort and collects each whole value in order" {
