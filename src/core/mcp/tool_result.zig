@@ -261,7 +261,7 @@ fn writeForm(scratch: Allocator, writer: *std.Io.Writer, result: std.json.Value,
         .structured => {
             const structured = result.object.get("structuredContent").?;
             if (wrappedResultText(structured)) |text| return writeTextLine(writer, try text_utils.sanitizeModelText(scratch, text));
-            try writeJsonProjection(scratch, writer, structured, false);
+            try writeJsonProjection(scratch, writer, structured);
             try writer.writeByte('\n');
         },
         .text => for (result.object.get("content").?.array.items) |item| {
@@ -271,7 +271,7 @@ fn writeForm(scratch: Allocator, writer: *std.Io.Writer, result: std.json.Value,
             try writeTextLine(writer, try text_utils.sanitizeModelText(scratch, text.string));
         },
         .whole => {
-            try writeJsonProjection(scratch, writer, result, false);
+            try writeJsonProjection(scratch, writer, result);
             try writer.writeByte('\n');
         },
     }
@@ -377,7 +377,7 @@ fn without_structured_text_copies(alloc: Allocator, arena: Allocator, result: st
 /// when no item is kept the dropped items bring one comma fewer.
 fn dropped_items_bytes(arena: Allocator, without: WithoutCopies) !usize {
     var counter: std.Io.Writer.Discarding = .init(&.{});
-    for (without.dropped) |item| try writeJsonProjection(arena, &counter.writer, item, false);
+    for (without.dropped) |item| try writeJsonProjection(arena, &counter.writer, item);
     const commas = if (without.kept_count == 0) without.dropped.len - 1 else without.dropped.len;
     return @as(usize, @intCast(counter.fullCount())) + commas;
 }
@@ -935,34 +935,27 @@ fn write_envelope(
     try writer.writeAll(",\"tool\":");
     try text_utils.writeJsonCompact(tool_name, writer);
     try writer.writeAll(",\"result\":");
-    try writeJsonProjection(alloc, writer, result, false);
+    try writeJsonProjection(alloc, writer, result);
     try writer.writeByte('}');
 }
 
-/// JSON projection for MCP result envelopes. `mask_strings` selects the
-/// display projection (diagnostics); the model envelope uses the
-/// sanitize-only projection.
+/// JSON projection for MCP result envelopes: each string sanitized for the
+/// model, as the model envelope reads it.
 fn writeJsonProjection(
     alloc: Allocator,
     writer: *std.Io.Writer,
     value: std.json.Value,
-    comptime mask_strings: bool,
 ) !void {
     switch (value) {
         .null, .bool, .integer, .float, .number_string => try text_utils.writeJsonCompact(value, writer),
         .string => |text| {
-            const sanitized = try text_utils.sanitizeModelText(alloc, text);
-            const projected = if (mask_strings)
-                try text_utils.maskSecrets(alloc, sanitized)
-            else
-                sanitized;
-            try text_utils.writeJsonCompact(projected, writer);
+            try text_utils.writeJsonCompact(try text_utils.sanitizeModelText(alloc, text), writer);
         },
         .array => |array| {
             try writer.writeByte('[');
             for (array.items, 0..) |item, index| {
                 if (index > 0) try writer.writeByte(',');
-                try writeJsonProjection(alloc, writer, item, mask_strings);
+                try writeJsonProjection(alloc, writer, item);
             }
             try writer.writeByte(']');
         },
@@ -974,7 +967,7 @@ fn writeJsonProjection(
                 if (index > 0) try writer.writeByte(',');
                 try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
                 try writer.writeByte(':');
-                try writeJsonProjection(alloc, writer, entry.value_ptr.*, mask_strings);
+                try writeJsonProjection(alloc, writer, entry.value_ptr.*);
             }
             try writer.writeByte('}');
         },

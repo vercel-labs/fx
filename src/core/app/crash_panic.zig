@@ -5,8 +5,9 @@
 //! it over `last-crash.jsonl`, so a failed write keeps the last saved record. The
 //! lines are the `fx_trace` header and a `fatal_error` record. Its error is
 //! `panic` for a panic and `signal` for a segfault. `trace_report.zig` reads that
-//! file. The message is masked for secrets first, by
-//! `text_utils.maskSecretsInto`. The handler then calls `std.debug.defaultPanic` or
+//! file. The message is masked for secrets first, whole or ended by a cut
+//! marker, by `text_utils.maskSecretsInto` and
+//! `text_utils.maskCutShortMarkersInto`. The handler then calls `std.debug.defaultPanic` or
 //! `std.debug.defaultHandleSegfault`, so stderr and the abort stay as they were.
 //!
 //! The handler can run on any thread and in any state, so it does not allocate
@@ -580,7 +581,9 @@ fn writeLines(w: *std.Io.Writer, fx_version: []const u8, git_commit: []const u8,
     try writeJsonStr(error_name, w);
     try w.writeAll(",\"message\":");
     var masked_buf: [masked_buf_bytes]u8 = undefined;
-    try writeJsonStr(keptMessage(text_utils.maskSecretsInto(&masked_buf, msg)), w);
+    var cut_masked_buf: [masked_buf_bytes]u8 = undefined;
+    const masked = text_utils.maskCutShortMarkersInto(&cut_masked_buf, text_utils.maskSecretsInto(&masked_buf, msg));
+    try writeJsonStr(keptMessage(masked), w);
     if (pc_offset) |offset| try w.print(",\"pc_offset\":\"0x{x}\"", .{offset});
     if (utc) |text| try writeTime(w, "at", text, now_ms);
     try w.writeAll("}\n");
@@ -1062,6 +1065,14 @@ test "crash panic record masks each secret shape in the written record" {
         try std.testing.expect(std.mem.find(u8, record, secret) == null);
     }
     try std.testing.expect(std.mem.find(u8, record, "[redacted]") != null);
+}
+
+test "crash panic record masks a key that a cut marker ends" {
+    var buf: [record_buf_bytes]u8 = undefined;
+    const record = formatRecord(&buf, "0.0.17", "abc1234", 1_700_000_000_123, "panic", "label Running ghp_SplitValue123456... and \x1b(0sk-proj-abc\u{2026}");
+    try std.testing.expect(std.mem.find(u8, record, "SplitValue") == null);
+    try std.testing.expect(std.mem.find(u8, record, "sk-proj") == null);
+    try std.testing.expect(std.mem.find(u8, record, "Running [redacted]...") != null);
 }
 
 test "crash panic record leaves no secret byte when a secret crosses the 512-byte cut" {

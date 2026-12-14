@@ -125,8 +125,9 @@ pub fn read(text: []const u8) Reading {
 }
 
 /// Writes `text` for display: a readable URL with its user info, its
-/// credential values, and its path segments that hold a known token shown as
-/// `[redacted]`, and anything else as `[redacted URL]`. A URL inside the
+/// credential values, and its path segments that hold a known token, whole or
+/// ended by a cut marker, shown as `[redacted]`, and anything else as
+/// `[redacted URL]`. A URL inside the
 /// path, a query or a fragment shows by the same rule (`writeNestedUrl`).
 /// Writing its own output again gives the same output.
 pub fn writeDisplay(writer: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
@@ -221,7 +222,7 @@ fn networkPathAuthorityShows(path: []const u8, nested_start: ?usize) bool {
     };
     const after_host = authority[host_end..];
     if (after_host.len > 0 and !isPort(after_host[1..])) return false;
-    return !text_utils.hasSecretToken(authority);
+    return !text_utils.hasSecretTokenCutShort(authority);
 }
 
 /// Where the hidden part of a nested URL's path starts: after the `=` of a
@@ -260,10 +261,11 @@ fn credentialParameterValueStart(path: []const u8) ?usize {
 
 /// A path segment, the text between two `/`, as every surface shows it:
 /// `[redacted]` when it holds a known token shape, such as a GitHub token or
-/// an API key in a webhook path, and as written otherwise. A secret in a path
-/// with no known token shape still shows.
+/// an API key in a webhook path, whole or ended by a cut marker
+/// (`text_utils.hasSecretTokenCutShort`), and as written otherwise. A secret
+/// in a path with no known token shape still shows.
 pub fn shownSegment(segment: []const u8) []const u8 {
-    return if (text_utils.hasSecretToken(segment)) redacted_text else segment;
+    return if (text_utils.hasSecretTokenCutShort(segment)) redacted_text else segment;
 }
 
 /// `writeDisplay` into memory that the caller owns.
@@ -274,9 +276,9 @@ pub fn displayAlloc(alloc: std.mem.Allocator, text: []const u8) std.mem.Allocato
     return out.toOwnedSlice();
 }
 
-/// `text_utils.maskSecrets` over `text`, except that each http or https
-/// URL in it that already reads as `writeDisplay` shows it stays as it is:
-/// a second mask would cut its tail after a credential key it already
+/// `text_utils.maskSecretsCutShort` over `text`, except that each http or
+/// https URL in it that already reads as `writeDisplay` shows it stays as it
+/// is: a second mask would cut its tail after a credential key it already
 /// hides. A URL runs to whitespace, a quote, `<`, `>` or a backtick. Other
 /// text keeps its mask. The result lives in `arena`, or is `text` itself.
 pub fn maskSecretsKeepingShownUrls(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
@@ -490,7 +492,7 @@ fn writeNestedUrl(writer: *std.Io.Writer, nested: []const u8, depth: usize) std.
     if (depth == max_nested_url_depth) return writer.writeAll(redacted_text);
     switch (read(nested)) {
         .unreadable => return writer.writeAll(redacted_text),
-        .url => |url| if (text_utils.hasSecretToken(url.host_and_port)) return writer.writeAll(redacted_text),
+        .url => |url| if (text_utils.hasSecretTokenCutShort(url.host_and_port)) return writer.writeAll(redacted_text),
     }
     // `read` trims spaces at the end, which are part of the text around it.
     const url = std.mem.trimEnd(u8, nested, trimmed_bytes);
@@ -520,9 +522,9 @@ fn schemeStart(text: []const u8) usize {
 /// past `head_len` hides from `head_len` on.
 fn redactedValueStart(segment: []const u8, head_len: usize) ?usize {
     const first_equals = std.mem.findScalar(u8, segment, '=') orelse segment.len;
-    if (text_utils.hasSecretToken(segment[0..first_equals])) return 0;
+    if (text_utils.hasSecretTokenCutShort(segment[0..first_equals])) return 0;
     if (first_equals == segment.len) return null;
-    if (text_utils.hasSecretToken(segment[first_equals + 1 ..])) return @min(first_equals + 1, head_len);
+    if (text_utils.hasSecretTokenCutShort(segment[first_equals + 1 ..])) return @min(first_equals + 1, head_len);
     var key_start: usize = 0;
     var equals = first_equals;
     while (equals < head_len) {
@@ -1422,6 +1424,28 @@ test "maskSecretsKeepingShownUrls masks a key or a URL credential that a cut mar
         try std.testing.expect(std.mem.find(u8, masked, case.secret) == null);
         try std.testing.expect(std.mem.find(u8, masked, "[redacted]") != null);
         if (std.mem.find(u8, case.text, shown) != null) try std.testing.expect(std.mem.find(u8, masked, shown) != null);
+    }
+}
+
+test "a URL shows a key that a cut marker ends as it shows a whole one, and no surface keeps the key" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]struct { url: []const u8, shown: []const u8, secret: []const u8 }{
+        .{ .url = "https://example.com/hooks/ghp_SplitSecret123456...", .shown = "https://example.com/hooks/[redacted]", .secret = "SplitSecret" },
+        .{ .url = "https://example.com/p?x=sk-proj-abc...", .shown = "https://example.com/p?x=[redacted]", .secret = "sk-proj" },
+        .{ .url = "https://example.com/p?token=[redacted]&x=ghp_SplitSecret123456...", .shown = "https://example.com/p?token=[redacted]&x=[redacted]", .secret = "SplitSecret" },
+        .{ .url = "https://example.com/p#ghp_SplitSecret123456\u{2026}", .shown = "https://example.com/p#[redacted]", .secret = "SplitSecret" },
+        .{ .url = "https://example.com/r?next=https://sk-proj-abc.../x", .shown = "https://example.com/r?next=[redacted]", .secret = "sk-proj" },
+    }) |case| {
+        const shown = try displayAlloc(arena, case.url);
+        try std.testing.expectEqualStrings(case.shown, shown);
+        try std.testing.expectEqualStrings(shown, try displayAlloc(arena, shown));
+
+        const text = try std.mem.concat(arena, u8, &.{ "web_fetch failed: ", case.url, " rejected" });
+        const masked = try maskSecretsKeepingShownUrls(arena, text);
+        try std.testing.expect(std.mem.find(u8, masked, case.secret) == null);
+        try std.testing.expect(std.mem.startsWith(u8, masked, "web_fetch failed: https://example.com/"));
     }
 }
 
