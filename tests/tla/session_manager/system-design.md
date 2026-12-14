@@ -437,7 +437,12 @@ reused as ideas; no v1 code is shared.
     D85);
   - on `close()`;
   - on the first publish;
-  - at the end of `open(.resume)` repair.
+  - at the end of `open(.resume)` repair;
+  - right before each model request of a turn leaves fx (`syncWritten`), so
+    the prompt and the input lines it carries are durable before the model
+    can have them, and a hard stop after the send loses nothing
+    (`RULES.md` R3.4). `input_accepted` itself stays unsynced on the input
+    path.
 
   A blob is durable before `put_blob` returns: its file, then its folder
   entry. That is required because one log `fsync` makes every line already

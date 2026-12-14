@@ -1100,6 +1100,25 @@ pub const Session = struct {
         try fold.apply(session.env.gpa, &session.state, fork_seq, .{ .seq = seq, .offset = start, .body = body, .continues = continuesTurn(session.env.options.continuation_types, body) });
     }
 
+    /// Returns once every line written so far is synced, so a request fx
+    /// sends next never gets ahead of the log that holds its prompt
+    /// (`RULES.md` R3.4). A held session has nothing on disk, and its publish
+    /// syncs every line it writes (D2).
+    pub fn syncWritten(session: *Session) AppendError!void {
+        const io = session.env.s.io;
+        const seq = blk: {
+            session.mutex.lockUncancelable(io);
+            defer session.mutex.unlock(io);
+            switch (session.phase) {
+                .live => break :blk session.state.last_seq,
+                .held => return,
+                .closed => return error.SessionClosed,
+                .failed => return session.fault orelse error.Io,
+            }
+        };
+        try session.syncThrough(seq);
+    }
+
     /// Returns once every line through `seq` is synced. Runs outside
     /// `mutex`, so appends from other threads continue during the fsync;
     /// one fsync covers every line written before it started.
@@ -1503,7 +1522,8 @@ fn needsSync(bodies: []const schema.Body) bool {
             .permissions, .usage, .moved_files => return true,
             .prefs, .title, .workspace, .language, .client_prompt, .tool_identities, .compaction_records, .v1_source => {},
         },
-        // Accepted input records stay unsynced on the input path; a process crash keeps written bytes.
+        // Accepted input records stay unsynced on the input path; a process crash keeps written bytes,
+        // and the turn syncs them before its request leaves (`syncWritten`).
         .input_accepted, .input_delivered, .input_withdrawn => {},
         else => {},
     };
@@ -7109,6 +7129,30 @@ const session_tests = struct {
             try testing.expect(entry.kind != null);
             try testing.expect(entry.body != null);
         }
+    }
+
+    test "syncWritten makes every line written so far durable, and a held session has nothing to sync" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{.{ .input_accepted = .{ .id = 1, .text = "held" } }});
+        try s.syncWritten();
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        // A prompt and its turn's start: written, not synced, until the
+        // request that carries them is about to leave.
+        _ = try s.append(&.{.{ .input_accepted = .{ .id = 2, .text = "next prompt" } }});
+        const started = try s.append(&.{ .turn_started, item });
+        s.sync_mutex.lockUncancelable(io);
+        const before = s.synced_seq;
+        s.sync_mutex.unlock(io);
+        try testing.expect(before < started);
+        try s.syncWritten();
+        s.sync_mutex.lockUncancelable(io);
+        const after = s.synced_seq;
+        s.sync_mutex.unlock(io);
+        try testing.expect(after >= started);
+        try closeAndDestroy(s);
     }
 
     test "input records are held before turn 1, published on turn 1, and do not sync" {

@@ -4019,6 +4019,13 @@ pub const Session = struct {
         return .{ .keep_from_turn = kept, .keep_tool_steps = trim.tool_steps, .keep_steering = trim.steering };
     }
 
+    /// Returns once every line written so far is on disk, before the turn's
+    /// next request leaves fx (`AgentRuntimeDeps.sync_session_log`).
+    pub fn syncWritten(self: *Session) !void {
+        if (comptime !durable_sessions_enabled) return;
+        try self.handle.syncWritten();
+    }
+
     /// Saves `status` in the open turn as a `model_recovery` item. With no
     /// turn open, nothing is written and the caller logs the status as
     /// dropped.
