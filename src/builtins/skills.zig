@@ -1788,26 +1788,22 @@ test "install_skill clone output drain consumes stdout and stderr" {
     }
 }
 
-/// Drains a clone that holds its pipes open for 5 s and writes nothing, and
-/// expects `stop` to end the drain with `expected`. A drain that does not
-/// look at `stop` between reads reads to the clone's end and returns no
-/// error, so the expectation fails then, in 5 s, instead of hanging.
-fn expectHeldCloneStops(stop: InstallStop, expected: anyerror) !void {
-    const argv = [_][]const u8{ "/bin/sh", "-c", "exec sleep 5" };
-    var child = try std.process.spawn(io_mod.getIo(), .{
-        .argv = &argv,
-        .stdin = .ignore,
-        .stderr = .pipe,
-        .stdout = .pipe,
-    });
-    defer child.kill(io_mod.getIo());
-    try std.testing.expectError(expected, drainCloneOutput(std.testing.allocator, &child, stop));
-}
-
 test "a held clone stops at its cancel and at its deadline, between reads" {
+    // Each clone holds its pipes open for 5 s and writes nothing. A drain
+    // that does not look at its stop between reads reads to the clone's end
+    // and returns no error, so the test fails then, in 5 s, instead of
+    // hanging.
+    const io = io_mod.getIo();
+    const argv = [_][]const u8{ "/bin/sh", "-c", "exec sleep 5" };
+
     var cancel = std.atomic.Value(bool).init(true);
-    try expectHeldCloneStops(.{ .cancel = &cancel }, error.Canceled);
-    try expectHeldCloneStops(.{ .deadline_ms = io_mod.awakeMilliTimestamp() }, error.SkillInstallTimedOut);
+    var cancelled = try std.process.spawn(io, .{ .argv = &argv, .stdin = .ignore, .stderr = .pipe, .stdout = .pipe });
+    defer cancelled.kill(io);
+    try std.testing.expectError(error.Canceled, drainCloneOutput(std.testing.allocator, &cancelled, .{ .cancel = &cancel }));
+
+    var timed_out = try std.process.spawn(io, .{ .argv = &argv, .stdin = .ignore, .stderr = .pipe, .stdout = .pipe });
+    defer timed_out.kill(io);
+    try std.testing.expectError(error.SkillInstallTimedOut, drainCloneOutput(std.testing.allocator, &timed_out, .{ .deadline_ms = io_mod.awakeMilliTimestamp() }));
 }
 
 test "normalizeInstallRequest rejects blank input" {
