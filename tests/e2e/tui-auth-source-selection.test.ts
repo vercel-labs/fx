@@ -2532,7 +2532,12 @@ const GATEWAY_NO_CREDIT_BODY = JSON.stringify({
 
 /// Starts fx on the Gateway with a saved Codex login, whose requests the
 /// Gateway answers with `failures`, one each.
-async function startWaitingForProviderSwitch(prefix: string, failures: Array<() => Response>): Promise<void> {
+async function startWaitingForProviderSwitch(
+  prefix: string,
+  failures: Array<() => Response>,
+  extraEnv: Record<string, string | undefined> = {},
+  extraSettings: Record<string, unknown> = {},
+): Promise<void> {
   home = mkdtempSync(join(tmpdir(), prefix));
   stderrPath = join(home, "stderr.log");
   gateway = startFakeGateway(failures);
@@ -2541,8 +2546,9 @@ async function startWaitingForProviderSwitch(prefix: string, failures: Array<() 
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({
     provider: "gateway",
     models: { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" },
+    ...extraSettings,
   }), { mode: 0o600 });
-  session = await startFx(home, stderrPath, gateway, undefined, undefined, { ...chatgptOauth.env, FX_MODEL: undefined });
+  session = await startFx(home, stderrPath, gateway, undefined, undefined, { ...chatgptOauth.env, FX_MODEL: undefined, ...extraEnv });
   await session.waitForComposer(TIMEOUT);
 }
 
@@ -2609,6 +2615,86 @@ tmuxTest("/provider during a content-filter wait puts the prompt back and sends 
   await session!.waitForText("rephrase", TIMEOUT);
   await session!.sendText("/provider");
   await switchToCodexAndSendAgain(prompt, 4);
+}, TIMEOUT * 2);
+
+const GATEWAY_REFUSED = () => new Response(
+  JSON.stringify({ error: { message: "unsupported parameter", type: "invalid_request_error" } }),
+  { status: 400, headers: { "content-type": "application/json" } },
+);
+
+tmuxTest("/provider takes Tab, Right, Left, and Space while a refused request waits", async () => {
+  // A custom connection, whose row takes Space without typing it.
+  await startWaitingForProviderSwitch("fx-provider-keys-wait-", [GATEWAY_REFUSED], {}, {
+    providers: { local: { protocol: "openai-chat-completions", base_url: "http://127.0.0.1:9/v1", auth: { type: "none" } } },
+  });
+  const prompt = "Answer after the picker keys.";
+  await session!.sendText(prompt);
+  await session!.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+  await session!.sendText("/provider");
+  await session!.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"), TIMEOUT);
+  // Right acts as Enter on the highlighted row: into vercel's methods.
+  await session!.sendKeys("Right");
+  await session!.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
+  // Left steps back to the providers.
+  await session!.sendKeys("Left");
+  await session!.waitForPane((pane) => pane.includes("codex") && pane.includes("grok") && !pane.includes("api-key"), TIMEOUT);
+  // Tab completes a typed provider.
+  await session!.sendLiteral("ve");
+  await session!.waitForText("/provider ve", TIMEOUT);
+  await session!.sendKeys("Tab");
+  await session!.waitForText("/provider vercel", TIMEOUT);
+  // Space after a provider with more than one method goes on to them.
+  await session!.sendKeys("Space");
+  await session!.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), TIMEOUT);
+  // On a connection's row the picker takes Space, so the next key lands
+  // right after the name; a Space the composer typed would sit between.
+  await session!.sendKeys("C-u");
+  await session!.sendText("/provider");
+  await session!.waitForPane((pane) => pane.includes("local") && pane.includes("codex"), TIMEOUT);
+  await session!.sendLiteral("local");
+  await session!.waitForText("/provider local", TIMEOUT);
+  await session!.sendKeys("Space");
+  await session!.sendLiteral("Z");
+  await session!.waitForPane((pane) => pane.includes("/provider localZ") || pane.includes("/provider local Z"), TIMEOUT);
+  expect(await session!.capturePane()).toContain("/provider localZ");
+  await session!.sendKeys("C-u");
+  // None of the keys answered the wait: it never sent again.
+  expect(gateway!.requests).toHaveLength(1);
+  expect(readFileSync(stderrPath!, "utf8")).toBe("");
+}, TIMEOUT * 2);
+
+// A sign-in that /login opens during the wait shows over it, so it takes
+// the keys and pastes: a pasted code goes to its masked field, never to the
+// composer, where Enter could send it (R4.8).
+tmuxTest("a sign-in opened while a refused request waits takes the pasted code, and the switch puts the prompt back", async () => {
+  const grok = startFakeGrokOAuth();
+  try {
+    await startWaitingForProviderSwitch("fx-provider-signin-wait-", [GATEWAY_REFUSED], grok.env);
+    const prompt = "Answer after the Grok sign-in.";
+    await session!.sendText(prompt);
+    await session!.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+    await session!.sendText("/login");
+    await session!.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"), TIMEOUT);
+    await session!.sendKeys("Down");
+    await session!.sendKeys("Down");
+    await session!.sendKeys("Down");
+    await session!.sendKeys("Enter");
+    await session!.waitForText("Browser didn't return? press tab to enter a code", TIMEOUT);
+    await session!.pasteText("grok-code");
+    await session!.waitForPane((pane) => pane.includes("•••••••••") && pane.includes("enter submits"), TIMEOUT);
+    expect(await session!.capturePane()).not.toContain("grok-code");
+    await session!.sendKeys("Enter");
+    await session!.waitForText("Switched to Grok subscription", TIMEOUT);
+    await session!.waitForPane((pane) => composerContains(pane, prompt), TIMEOUT);
+    const scrollback = await session!.captureFullScrollback();
+    expect(scrollback).not.toContain("grok-code");
+    expect(grok.tokenCalls()).toBe(1);
+    // The wait ended on the switch: AI Gateway got the first request only.
+    expect(gateway!.requests).toHaveLength(1);
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
+  } finally {
+    grok.stop();
+  }
 }, TIMEOUT * 2);
 
 const GATEWAY_NO_CREDIT = () => new Response(GATEWAY_NO_CREDIT_BODY, { status: 402, headers: { "content-type": "application/json" } });
