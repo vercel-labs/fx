@@ -6640,23 +6640,12 @@ describe.skipIf(SKIP)("tui: a prompt sent while the pane is too small", () => {
 
   // The scrollback's rows, trimmed and joined with spaces, so text that a
   // narrow pane wraps reads whole.
-  async function joinedScrollback(s: TmuxSession): Promise<string> {
-    return (await s.captureFullScrollback())
+  function joinedRows(scrollback: string): string {
+    return scrollback
       .split("\n")
       .map((line) => line.trim())
       .filter((line) => line.length > 0)
       .join(" ");
-  }
-
-  async function waitForJoined(s: TmuxSession, needle: string): Promise<string> {
-    const deadline = Date.now() + TIMEOUT;
-    let joined = "";
-    while (Date.now() < deadline) {
-      joined = await joinedScrollback(s);
-      if (joined.includes(needle)) return joined;
-      await Bun.sleep(100);
-    }
-    throw new Error(`Timed out waiting for ${needle} in the scrollback\n${joined}`);
   }
 
   /** fx at 40x8 with a fake Gateway, shrunk to 25x4, which fx refuses. */
@@ -6708,7 +6697,7 @@ describe.skipIf(SKIP)("tui: a prompt sent while the pane is too small", () => {
       const grow = traceLength(root.tracePath);
       await active.resizeWindow(40, 8, 0);
       await waitForTraceAfter(active, root.tracePath, grow, /\[resize\] settled_reset_committed/, "the reset at the size that fits");
-      const joined = await waitForJoined(active, reply.at(-1)!);
+      const joined = joinedRows(await waitForLiveScrollbackText(active, reply.at(-1)!, TIMEOUT));
       for (const row of reply) expect(countOccurrences(joined, row)).toBe(1);
       expect(countOccurrences(joined, "small pane prompt")).toBe(1);
       expect(gateway.requestCount()).toBe(1);

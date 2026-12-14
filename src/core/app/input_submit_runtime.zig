@@ -402,8 +402,8 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (view == .on_screen) collect_context_compaction(app, agent);
             var pending = if (agent.submission.pending) |*value| value else return;
             if (view == .on_screen and pending.phase == .awaiting_frame and sizeRefused(app)) {
-                // fx refuses a pane with fewer rows than the footer needs and commits no frame, so no frame can
-                // show the prompt's preview. Adoption writes the prompt's own card, and the first frame after the
+                // fx refuses a pane too small or too large to draw and commits no frame, so no frame can show
+                // the prompt's preview. Adoption writes the prompt's own card, and the first frame after the
                 // pane grows shows it with the reply, as for a band too short for the preview (FXC-4355).
                 _ = pending.markFrameCommitted();
                 debug_trace.eventf(
