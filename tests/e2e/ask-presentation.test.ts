@@ -4343,7 +4343,7 @@ describe("fx ask's late probe answers and pasted text", () => {
   /// Starts fx ask on a test terminal. Its first model reply waits until the
   /// test calls `release`, so the test can put bytes in the terminal's input
   /// before fx asks anything.
-  async function startOnTestTerminal(options: { mcp?: boolean; replyOnly?: boolean } = {}) {
+  async function startOnTestTerminal(options: { mcp?: boolean; replyOnly?: boolean; firstChoice?: boolean } = {}) {
     const { root, home, workspace } = createShortRoot();
     const files = { trace: join(root, "trace.log"), approved: join(root, "approved"), mcpLog: join(root, "elicit.log") };
     mkdirSync(join(home, ".fx"), { recursive: true });
@@ -4364,7 +4364,11 @@ describe("fx ask's late probe answers and pasted text", () => {
               command: [process.execPath, join(import.meta.dirname, "fixtures", "mcp-elicit-2025-stdio.mjs")],
               enabled: true,
               // The tool's result waits until both questions had time to be answered.
-              environment: { FX_MCP_ELICIT_LOG: files.mcpLog, FX_MCP_ELICIT_SLOW_MS: "6000" },
+              environment: {
+                FX_MCP_ELICIT_LOG: files.mcpLog,
+                FX_MCP_ELICIT_SLOW_MS: "6000",
+                ...(options.firstChoice ? { FX_MCP_ELICIT_FIRST_CHOICE: "1" } : {}),
+              },
             },
           },
         }),
@@ -4640,27 +4644,20 @@ describe("fx ask's late probe answers and pasted text", () => {
     expect(existsSync(ask.files.approved)).toBe(false);
   }, TIMEOUT * 3);
 
-  test("a choice typed ahead of an MCP question's confirm step submits nothing", async () => {
-    const ask = await startOnTestTerminal({ mcp: true });
+  test("a choice typed while fx ask works answers no MCP yes/no question that shows later", async () => {
+    const ask = await startOnTestTerminal({ mcp: true, firstChoice: true });
     await answerProbe(ask.pty);
+    expect(await ask.pty.waitForOutput((output) => output.includes("Working"), TIMEOUT)).toBe(true);
+    // Typed before the person saw the question (vercel-labs/fx/160).
+    ask.pty.write("1\r");
     ask.release();
-    expect(await ask.pty.waitForOutput((output) => output.includes("Enter a value:"), MCP_TIMEOUT)).toBe(true);
-    // One write: the line read returns "alice" and leaves "1" queued before
-    // the confirm step shows (vercel-labs/fx/160).
-    ask.pty.write("alice\r1\r");
     expect(await ask.pty.waitForOutput((output) => output.includes("Choose a number or enter a value:"), MCP_TIMEOUT)).toBe(true);
     await ask.pty.waitForQuietOutput(500, MCP_TIMEOUT);
     // The server writes its log at its first reply.
     expect(existsSync(ask.files.mcpLog) ? readFileSync(ask.files.mcpLog, "utf8") : "").not.toContain("GOT_ELICIT_1_REPLY");
-    // The person's own answer, typed after the step showed, decides.
-    ask.pty.write("1\r");
-    const count = (needle: string) => ask.pty.output().split(needle).length - 1;
-    expect(await ask.pty.waitForOutput(() => count("Enter a value:") >= 2, MCP_TIMEOUT)).toBe(true);
-    ask.pty.write("bob\r");
-    expect(await ask.pty.waitForOutput(() => count("Choose a number or enter a value:") >= 2, MCP_TIMEOUT)).toBe(true);
-    ask.pty.write("1\r");
-    await exitsZero(ask.pty);
-    expect(readFileSync(ask.files.mcpLog, "utf8")).toContain('GOT_ELICIT_1_REPLY action=accept content={"name":"alice"}');
+    expect(ask.trace()).toContain("[cli_ask] decision input dropped bytes=2 reason=before a choice");
+    process.kill(ask.pty.pid, "SIGTERM");
+    await ask.pty.waitForExit(TIMEOUT);
   }, MCP_TIMEOUT * 2);
 
   test("a bracketed paste that pauses after its first line approves no later prompt, with no presentation", async () => {
