@@ -60,6 +60,7 @@ const session_commands = @import("../session/session_commands.zig");
 const session_catalog = @import("../session/session_catalog.zig");
 const session_runtime = @import("../session/session.zig");
 const session_adapter = @import("../session/session_adapter.zig");
+const session_persistence = @import("../session/session_persistence.zig");
 const usage = @import("../../usage/usage.zig");
 const usage_host = @import("usage_host.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
@@ -5792,6 +5793,10 @@ const RoutingFakeApp = struct {
         self.agent().pending_images.deinit(self.alloc);
         self.selected_model.deinit(self.alloc);
         self.agent().session_persistence.deinit(self.alloc);
+        // A picker listing still running went to the handed-off tasks with
+        // the store it lists through; both end with the test.
+        session_persistence.awaitHandedOffTasks(null);
+        session_persistence.expectNoHandedOffTasksForTest();
         self.transcript.deinit(self.alloc);
         self.notice_topic.deinit(self.alloc);
         self.notice_body.deinit(self.alloc);
