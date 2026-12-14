@@ -1883,7 +1883,15 @@ pub const WorkerRuntime = struct {
         self.worker_cond.broadcast(io_mod.getIo());
     }
 
-    /// True once after each time-bounded put-back.
+    /// A loop pass left this worker's events for the next one, which then
+    /// runs without waiting, as after a time-bounded put-back.
+    pub fn noteDrainDeferred(self: *WorkerRuntime) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        if (self.worker_events.pending().len > 0) self.drain_continuation_due = true;
+    }
+
+    /// True once after each time-bounded put-back or deferred drain.
     pub fn takeDrainContinuationDue(self: *WorkerRuntime) bool {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
