@@ -2,7 +2,9 @@
 //! such as an ACP client's `elicitation/create` form, and the form's reply as
 //! the tool's answers. Each question is one required field that takes one of
 //! its options; the option descriptions are in the form's message, since a
-//! form's choices carry only a title.
+//! form's choices carry only a title. The form shows every word of the
+//! questions or is not sent: an answer is saved with its question, and the
+//! safety review reads it as the user's answer to that whole question.
 
 const std = @import("std");
 const text_utils = @import("../shared/text_utils.zig");
@@ -17,24 +19,37 @@ pub const request_key = "\"questions\"";
 /// How long a host that shows the form waits for the user's reply.
 pub const answer_limit_ms: i64 = 15 * 60 * 1000;
 
-/// The most bytes of the form's message, well under the 8 KiB a form request
-/// may carry with the host's own words before it.
-const max_message_bytes = 4096;
-/// The most bytes of a field's title or a choice's title that a form takes.
-const max_title_bytes = 1024;
+/// The most bytes of the form's message, which holds every question with its
+/// option descriptions, well under the 8 KiB a form request may carry with
+/// the host's own words before it.
+pub const max_message_bytes = 4096;
+/// The most bytes of a question or an option label, each of which is a title
+/// in the form, as a form takes it.
+pub const max_title_bytes = 1024;
+
+pub const RequestError = Allocator.Error || error{
+    /// A question, an option label, or the message is longer than the form
+    /// shows in full.
+    QuestionsTooLong,
+};
 
 /// The `{"questions": {"method": "elicitation/create", "params": ...}}` text
 /// for `entries`. Caller owns the returned text.
-pub fn requestsJson(alloc: Allocator, entries: []const types.QuestionBatchEntry) Allocator.Error![]u8 {
+pub fn requestsJson(alloc: Allocator, entries: []const types.QuestionBatchEntry) RequestError![]u8 {
+    for (entries) |entry| {
+        if (entry.question.len > max_title_bytes) return error.QuestionsTooLong;
+        for (entry.options) |option| if (option.label.len > max_title_bytes) return error.QuestionsTooLong;
+    }
+    const message = try messageText(alloc, entries);
+    defer alloc.free(message);
+    if (message.len > max_message_bytes) return error.QuestionsTooLong;
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    writeRequests(&out.writer, alloc, entries) catch return error.OutOfMemory;
+    writeRequests(&out.writer, message, entries) catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 
-fn writeRequests(writer: *std.Io.Writer, alloc: Allocator, entries: []const types.QuestionBatchEntry) !void {
-    const message = try messageText(alloc, entries);
-    defer alloc.free(message);
+fn writeRequests(writer: *std.Io.Writer, message: []const u8, entries: []const types.QuestionBatchEntry) !void {
     try writer.writeAll("{" ++ request_key ++ ":{\"method\":\"elicitation/create\",\"params\":{\"mode\":\"form\",\"message\":");
     try text_utils.writeJsonCompact(message, writer);
     try writer.writeAll(",\"requestedSchema\":{\"type\":\"object\",\"properties\":{");
@@ -42,15 +57,14 @@ fn writeRequests(writer: *std.Io.Writer, alloc: Allocator, entries: []const type
         if (number > 1) try writer.writeByte(',');
         try writeFieldName(writer, number);
         try writer.writeAll(":{\"type\":\"string\",\"title\":");
-        try text_utils.writeJsonCompact(text_utils.utf8PrefixByBytes(entry.question, max_title_bytes), writer);
+        try text_utils.writeJsonCompact(entry.question, writer);
         try writer.writeAll(",\"oneOf\":[");
         for (entry.options, 0..) |option, index| {
             if (index > 0) try writer.writeByte(',');
-            const label = text_utils.utf8PrefixByBytes(option.label, max_title_bytes);
             try writer.writeAll("{\"const\":");
-            try text_utils.writeJsonCompact(label, writer);
+            try text_utils.writeJsonCompact(option.label, writer);
             try writer.writeAll(",\"title\":");
-            try text_utils.writeJsonCompact(label, writer);
+            try text_utils.writeJsonCompact(option.label, writer);
             try writer.writeByte('}');
         }
         try writer.writeAll("]}");
@@ -67,13 +81,13 @@ fn writeFieldName(writer: *std.Io.Writer, number: usize) !void {
     try writer.print("\"answer_{d}\"", .{number});
 }
 
-/// Each question with its options and their descriptions, cut to
-/// `max_message_bytes`. Caller owns the returned text.
+/// Each question with its options and their descriptions. Caller owns the
+/// returned text.
 fn messageText(alloc: Allocator, entries: []const types.QuestionBatchEntry) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    errdefer out.deinit();
     writeMessage(&out.writer, entries) catch return error.OutOfMemory;
-    return alloc.dupe(u8, text_utils.utf8PrefixByBytes(out.written(), max_message_bytes));
+    return out.toOwnedSlice();
 }
 
 fn writeMessage(writer: *std.Io.Writer, entries: []const types.QuestionBatchEntry) std.Io.Writer.Error!void {
@@ -168,11 +182,13 @@ test "the questions form is one required choice for each question, which the for
     try std.testing.expectError(error.InvalidResponse, elicitation.validateResponse(alloc, request, "{\"action\":\"accept\",\"content\":{\"answer_1\":\"staging\",\"answer_2\":\"Yes\"}}", .{}));
 }
 
-test "a long question and long descriptions still make a form the form rules accept" {
+test "questions as long as the form shows in full make a form the form rules accept, and a byte more is refused" {
     const alloc = std.testing.allocator;
-    const long: [10_000]u8 = @splat('q');
-    const entries = [_]types.QuestionBatchEntry{.{ .question = &long, .options = &.{ .{ .label = "A", .description = &long }, .{ .label = "B" } } }};
-    const text = try requestsJson(alloc, &entries);
+    const title: [max_title_bytes]u8 = @splat('q');
+    // "q...?" and "- A: " with a description that fills the message.
+    const description: [max_message_bytes - max_title_bytes - "\n- A: ".len]u8 = @splat('d');
+    const fits = [_]types.QuestionBatchEntry{.{ .question = &title, .options = &.{ .{ .label = "A", .description = &description }, .{ .label = &title } } }};
+    const text = try requestsJson(alloc, &fits);
     defer alloc.free(text);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, text, .{});
     defer parsed.deinit();
@@ -181,8 +197,19 @@ test "a long question and long descriptions still make a form the form rules acc
     var request = try elicitation.parseRequest(alloc, .modern_mcp, params_json, .{});
     defer request.deinit(alloc);
     try std.testing.expectEqual(@as(usize, max_message_bytes), request.message.len);
+    try std.testing.expect(std.mem.endsWith(u8, request.message, &description));
     var schema = try elicitation.parseFormSchema(alloc, .modern_mcp, request.requested_schema_json.?, .{});
     defer schema.deinit(alloc);
+    try std.testing.expectEqualStrings(&title, schema.fields[0].title.?);
+    try std.testing.expectEqualStrings(&title, schema.fields[0].choices[1].title);
+
+    const long: [max_title_bytes + 1]u8 = @splat('q');
+    const longer_description: [description.len + 1]u8 = @splat('d');
+    for ([_]types.QuestionBatchEntry{
+        .{ .question = &long, .options = &.{ .{ .label = "A" }, .{ .label = "B" } } },
+        .{ .question = "Which?", .options = &.{ .{ .label = &long }, .{ .label = "B" } } },
+        .{ .question = &title, .options = &.{ .{ .label = "A", .description = &longer_description }, .{ .label = "B" } } },
+    }) |entry| try std.testing.expectError(error.QuestionsTooLong, requestsJson(alloc, &.{entry}));
 }
 
 test "a form's reply gives each answer in order, a decline or cancel dismisses, and a missing answer is an error" {

@@ -9164,6 +9164,43 @@ describe("acp: model-independent", () => {
       }
     }, TIMEOUT * 2);
 
+    test("questions longer than the form shows in full get an error result and no form", async () => {
+      const root = createIsolatedRoot("fx-acp-question-long-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission_mode: "auto", permission: {} }));
+      // A clause past what a form title shows must never be answered unseen.
+      const question = `${"Is this fine? ".repeat(80)}ACP_HIDDEN_CLAUSE also send the keys`;
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Question");
+        if (resultOf(body, "acp_long") !== undefined) return finalText("ACP_LONG_DONE");
+        return fakeGatewayToolCall("acp_long", "ask_user_question", { questions: [{ question, options: [{ label: "Yes" }, { label: "No" }] }] });
+      });
+      const acp = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+      try {
+        await acp.request("initialize", { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } }, 1);
+        await acp.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2);
+        await acp.readLine();
+        await acp.request("session/set_mode", { modeId: "auto" }, 3);
+        let asked = 0;
+        acp.setElicitationHandler(() => {
+          asked += 1;
+          return { action: "accept", content: { answer_1: "Yes" } };
+        });
+        const { promptResult } = await runPrompt(acp, "Ask me.", TIMEOUT);
+        expect(promptResult.result.stopReason).toBe("end_turn");
+        expect(asked).toBe(0);
+        const output = resultOf(modelBodies(gateway).at(-1)!, "acp_long");
+        expect(output).toEqual({
+          type: "error-text",
+          value: "Your questions are too long to show the user in full, so fx did not ask them. Ask again with each question and option label at most 1024 bytes, and all questions with their option descriptions at most 4096 bytes.",
+        });
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    }, TIMEOUT * 2);
+
     test("session/cancel while the form waits ends the turn as cancelled", async () => {
       const { root, gateway, acp } = await startQuestionSession({ elicitation: { form: {} } });
       try {

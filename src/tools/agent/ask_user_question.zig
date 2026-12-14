@@ -2,6 +2,7 @@ const std = @import("std");
 const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const observation = @import("../../core/agent/runtime/observation.zig");
 const question_answer = @import("../../core/agent/question_answer.zig");
+const question_form = @import("../../core/agent/question_form.zig");
 const question_prompt = @import("../../core/agent/question_prompt.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const core_types = @import("../../core/shared/types.zig");
@@ -31,6 +32,11 @@ pub const no_answer_route_text = "ask_user_question is not available in this run
 /// What a call reads when the person gave no answer in the time the host
 /// waits for one.
 pub const timed_out_text = "The user did not answer your question in time. Decide from your task, or end your turn and ask your question in plain text in your final reply.";
+/// What a call reads when the host's form cannot show its questions in full.
+pub const too_long_text = std.fmt.comptimePrint(
+    "Your questions are too long to show the user in full, so fx did not ask them. Ask again with each question and option label at most {d} bytes, and all questions with their option descriptions at most {d} bytes.",
+    .{ question_form.max_title_bytes, question_form.max_message_bytes },
+);
 
 const invalid_args_sentinel = "(ask_user_question: invalid arguments; provide {questions})";
 const question_count_sentinel = std.fmt.comptimePrint(
@@ -134,6 +140,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.QuestionTimedOut => return .{ .failure = try ctx.allocator.dupe(u8, timed_out_text) },
+        error.QuestionsTooLong => return .{ .failure = try ctx.allocator.dupe(u8, too_long_text) },
         else => return tool_result_errors.failureForError(ctx, try fmt_rt.allocPrint(ctx.allocator, "ask_user_question failed: {s}", .{@errorName(err)}), err),
     };
     return .{ .success = output };
@@ -1290,11 +1297,16 @@ test "ask_user_question validation rejects legacy permission references before p
     try std.testing.expectEqualStrings(legacy_permission_request_sentinel, failure);
 }
 
-test "ask_user_question with no one to answer fails before parsing, and one the user leaves too long fails with why" {
+test "ask_user_question with no one to answer fails before parsing, and one the user leaves too long or the form cannot show fails with why" {
     const alloc = std.testing.allocator;
     const Late = struct {
         fn request(_: ?*anyopaque, _: Allocator, _: []const core_types.QuestionBatchEntry) anyerror!?[][]u8 {
             return error.QuestionTimedOut;
+        }
+    };
+    const TooLong = struct {
+        fn request(_: ?*anyopaque, _: Allocator, _: []const core_types.QuestionBatchEntry) anyerror!?[][]u8 {
+            return error.QuestionsTooLong;
         }
     };
     const cases = [_]struct { args: []const u8, ctx: tool_dispatch.DispatchContext, says: []const u8 }{
@@ -1303,6 +1315,11 @@ test "ask_user_question with no one to answer fails before parsing, and one the 
             .args = "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}",
             .ctx = .{ .allocator = alloc, .ask_question_batch = Late.request },
             .says = timed_out_text,
+        },
+        .{
+            .args = "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}",
+            .ctx = .{ .allocator = alloc, .ask_question_batch = TooLong.request },
+            .says = too_long_text,
         },
     };
     for (cases) |case| {
