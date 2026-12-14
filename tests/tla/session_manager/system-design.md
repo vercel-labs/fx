@@ -1787,10 +1787,14 @@ rewriting a cached prompt prefix):
     instructions (`tests/tla/prompt_context/PromptCache.tla` "edit",
     p6-mutant-edit-in-instructions.cfg). fx checks a folder's path and the
     outside-read policy before it stats a file, so nothing about a file it
-    may not read reaches the model; a file it cannot stat keeps its copy, and
-    only a missing or empty file counts as deleted. A file the total limit
-    left out of the instructions holds no copy, and updates that do not fit
-    in `project_instructions_total_bytes` wait for a later turn.
+    may not read reaches the model. The policy judges the file by its own
+    path, also when the file is gone, so a rule that names only that file
+    keeps its deletion quiet too, and the files that saved notes name get
+    the same checks when a turn reads them back. A file it cannot stat keeps
+    its copy, and only a missing or empty file counts as deleted. A file the
+    total limit left out of the instructions or of a later selection holds
+    no copy and does not count as delivered, and updates that do not fit in
+    `project_instructions_total_bytes` wait for a later turn.
   - **Older fx:** an fx from before D93 does not know the type and leaves
     the item out (D17), so it reads the turn without the note.
   - **libfx and ACP saved state:** the execution JSON in
