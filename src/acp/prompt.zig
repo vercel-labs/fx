@@ -5930,7 +5930,7 @@ fn pushEvent(raw_ctx: *anyopaque, event: worker_runtime.WorkerEvent) !void {
         // waits once the model streams a tool call's arguments.
         .turn_phase_update => |update| if (ctx.state.cfg.minimalKernel()) {
             server.noteSteeringPhase(ctx.state, update.step_id, switch (update.phase) {
-                .working, .thinking, .generating => .reply,
+                .working, .thinking, .generating, .writing_code_block, .writing_table => .reply,
                 .running, .waiting_for_subagent => .tools,
             });
         },
@@ -6922,6 +6922,8 @@ test "a libfx steer cuts short a step that is Working, Thinking, or Generating, 
         .{ .working, true },
         .{ .thinking, true },
         .{ .generating, true },
+        .{ .writing_code_block, true },
+        .{ .writing_table, true },
         .{ .running, false },
         .{ .waiting_for_subagent, false },
     };

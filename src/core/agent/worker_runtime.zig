@@ -4073,7 +4073,7 @@ pub const WorkerRuntime = struct {
                 switch (update.phase) {
                     .running => self.tool_phase_step_id = update.step_id,
                     .waiting_for_subagent => {},
-                    .working, .thinking, .generating => if (self.tool_phase_step_id != update.step_id) {
+                    .working, .thinking, .generating, .writing_code_block, .writing_table => if (self.tool_phase_step_id != update.step_id) {
                         self.tool_phase_step_id = null;
                     },
                 }

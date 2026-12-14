@@ -64,6 +64,7 @@
   { "file": "tui-full-detail.test.ts", "weight": 60 },
   { "file": "tui-full-transcript-brutal.test.ts", "weight": 57 },
   { "file": "tui-gateway-stream-lifecycle.test.ts", "weight": 570 },
+  { "file": "tui-held-blocks.test.ts", "weight": 9 },
   { "file": "tui-hooks.test.ts", "weight": 154 },
   { "file": "tui-host-instances.test.ts", "weight": 317 },
   { "file": "tui-host-switch.test.ts", "weight": 487 },

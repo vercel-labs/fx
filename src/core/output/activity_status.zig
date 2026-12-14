@@ -143,6 +143,8 @@ pub fn markedTurnPhaseLabel(phase: types.TurnPhase) []const u8 {
         .working => "• Working",
         .thinking => "• Thinking",
         .generating => "• Generating",
+        .writing_code_block => "• Writing code block",
+        .writing_table => "• Writing table",
         .running, .waiting_for_subagent => "• Running",
     };
 }
@@ -476,6 +478,8 @@ test "each turn phase has its word" {
         .{ .working, "• Working" },
         .{ .thinking, "• Thinking" },
         .{ .generating, "• Generating" },
+        .{ .writing_code_block, "• Writing code block" },
+        .{ .writing_table, "• Writing table" },
         .{ .running, "• Running" },
         .{ .waiting_for_subagent, "• Running" },
     };
