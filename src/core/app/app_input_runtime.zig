@@ -111,7 +111,7 @@ test {
 const ModelPickerStage = picker_state.ModelPickerStage;
 const ToolPermissionDecision = types.ToolPermissionDecision;
 
-pub const file_picker_completion_cap = input_completion_runtime.file_picker_completion_cap;
+const file_picker_completion_cap = input_completion_runtime.file_picker_completion_cap;
 const ctrl_g_upgrade_byte: u8 = 7;
 
 const classifyResumeFailure = session_catalog.classifyResumeFailure;
@@ -335,12 +335,11 @@ pub fn Runtime(comptime App: type) type {
         const routeApprovalEscapeAction = approval_rt.routeApprovalEscapeAction;
         const routeQuestionEscapeAction = question_rt.routeQuestionEscapeAction;
         const submitQuestionBatch = question_rt.submitQuestionBatch;
-        pub const rerenderQuestionBlock = question_rt.rerenderQuestionBlock;
         const finishPaste = paste_rt.finishPaste;
         const finalizePastedBlock = paste_rt.finalizePastedBlock;
         const handlePastedBytes = paste_rt.handlePastedBytes;
         const submit = submit_rt.submit;
-        pub const installPromptHistory = history_rt.installPromptHistory;
+        const installPromptHistory = history_rt.installPromptHistory;
         pub const loadAndInstallPromptHistory = history_rt.loadAndInstallPromptHistory;
 
         fn readClipboardText(app: *App) !?[]u8 {
@@ -2227,7 +2226,7 @@ pub fn Runtime(comptime App: type) type {
                                 app.slashRegistry(),
                                 items,
                             ) orelse return;
-                            const idx = app.input_runtime.picker.draft.slash_completion_index % count;
+                            const idx = completion_rt.slashCompletionIndex(app, agent) % count;
                             if (try bindSelectedSlashSkill(app, idx)) {
                                 app.shell.render_requests.request(.footer);
                             } else if (command_specs.nthSlashCompletion(app.slashRegistry(), prefix, idx)) |completion| {
@@ -2364,9 +2363,12 @@ pub fn Runtime(comptime App: type) type {
                     }
                     // Enter on a composer that sends nothing answers a request
                     // that waits for the user, which resends it. Its blanks and
-                    // a stray image leave, as when no request waits.
+                    // a stray image leave, as when no request waits. A wait that
+                    // takes no resend, such as a daily limit, gets no answer:
+                    // the module would drop it, and the answer it waits for
+                    // would hold a provider switch back for the rest of the wait.
                     if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue")) {
-                        if (recoveryWaitsForUser(app) and try submit_rt.clearComposerThatSendsNothing(app, agent)) {
+                        if (recoveryTakesContinue(app) and try submit_rt.clearComposerThatSendsNothing(app, agent)) {
                             agent.worker.requestRecoveryContinue();
                             debug_trace.logf("input", "event=recovery_continue", .{});
                             app.shell.render_requests.request(.footer);
@@ -3547,8 +3549,12 @@ pub fn Runtime(comptime App: type) type {
             // the query's place. When the menu set a draft aside, the draft
             // comes back first and the skill goes at its end.
             const draft_back = !origin.isMention() and app_commands.Handlers(App).giveBackQueryMenuDraft(app, "skill_chosen");
-            const separated = draft_back and try appendBlankAfterDraft(app);
+            var blank_added = draft_back and try appendBlankAfterDraft(app);
             const draft_end = app.input_runtime.edit_state.input.items.len;
+            // A skill that cannot join the draft leaves it as it came back.
+            errdefer if (blank_added) {
+                _ = app.input_runtime.edit_state.deleteTextRange(draft_end - 1, draft_end);
+            };
             const target = if (draft_back)
                 skill_runtime.SkillMenuTarget{ .start = draft_end, .end = draft_end }
             else if (!origin.isMention())
@@ -3569,7 +3575,8 @@ pub fn Runtime(comptime App: type) type {
                 raw_len,
                 max_input_len,
             )) {
-                if (separated) _ = app.input_runtime.edit_state.deleteTextRange(draft_end - 1, draft_end);
+                if (blank_added) _ = app.input_runtime.edit_state.deleteTextRange(draft_end - 1, draft_end);
+                blank_added = false;
                 app.skills.closeMenu();
                 app.shell.render_requests.request(.footer);
                 try input_limit_feedback.report(App, app, .composer, raw_len);
@@ -3905,11 +3912,26 @@ pub fn Runtime(comptime App: type) type {
             // fast stages. A Ctrl+P draft stays stashed while those stages
             // borrow the composer; settleModelPickerDraft hands it back once
             // the flow ends, and a failure here hands it back immediately.
-            errdefer _ = app_commands.Handlers(App).giveBackModelPickerDraftOf(app, null);
-            app.model_cache.closeMenu();
-            app.input_runtime.inputResetState().clearCurrent(app.alloc);
-            paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-            try completion_rt.beginExactModelSelection(app, agent, selected);
+            //
+            // The next column's text is staged while the menu still holds its
+            // query, so a pick that cannot allocate leaves both as they were.
+            var pick = try completion_rt.prepareExactModelPick(app, selected);
+            defer pick.deinit(app.alloc);
+            switch (pick) {
+                .option_column => |*prepared| {
+                    app.model_cache.closeMenu();
+                    app.input_runtime.inputResetState().clearCurrent(app.alloc);
+                    paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
+                    completion_rt.commitModelOptionColumn(app, prepared);
+                },
+                .apply => |raw| {
+                    errdefer _ = app_commands.Handlers(App).giveBackModelPickerDraftOf(app, null);
+                    app.model_cache.closeMenu();
+                    app.input_runtime.inputResetState().clearCurrent(app.alloc);
+                    paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
+                    try completion_rt.applyModelPickWithoutOptions(app, agent, selected, raw);
+                },
+            }
             return true;
         }
 
@@ -3956,7 +3978,7 @@ pub fn Runtime(comptime App: type) type {
                 return true;
             }
             if (count == 0) return false;
-            const idx = app.input_runtime.picker.draft.slash_completion_index % count;
+            const idx = completion_rt.slashCompletionIndex(app, agent) % count;
             if (!picker_presentation.mixedSlashCompletionIsSkill(
                 app.slashRegistry(),
                 prefix,
@@ -4724,6 +4746,11 @@ pub fn Runtime(comptime App: type) type {
         fn recoveryWaitsForUser(app: *App) bool {
             if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
             return app.shell.worker_status_state().waitsForUser();
+        }
+
+        fn recoveryTakesContinue(app: *App) bool {
+            if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
+            return app.shell.worker_status_state().takesContinue();
         }
 
         fn cancelCompactCommandMenu(app: *App) bool {
@@ -6189,6 +6216,41 @@ test "app_input_runtime help menu leaves the draft and the menu when an argument
     }
 }
 
+fn checkModelMenuPickIsAtomic(failing: *std.testing.FailingAllocator) !void {
+    const alloc = failing.allocator();
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
+    app.setGatewayControls("alpha/one", &efforts, false);
+    try openRoutingModelMenu(&app, &.{"alpha/one"});
+    try app.input_runtime.textReplacementState().replace(alloc, "alpha");
+
+    Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100) catch |err| {
+        try std.testing.expectEqualStrings("alpha", app.input_runtime.edit_state.input.items);
+        try std.testing.expect(app.model_cache.menu.active);
+        return err;
+    };
+    try std.testing.expect(!app.model_cache.menu.active);
+    try std.testing.expectEqualStrings("/model alpha/one ", app.input_runtime.edit_state.input.items);
+}
+
+test "app_input_runtime model menu leaves the query and the menu when a pick cannot allocate" {
+    var probe = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+    try checkModelMenuPickIsAtomic(&probe);
+    const allocation_count = probe.alloc_index;
+
+    var failures: usize = 0;
+    for (0..allocation_count) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+        checkModelMenuPickIsAtomic(&failing) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            failures += 1;
+        };
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
+    try std.testing.expect(failures > 0);
+}
+
 test "app_input_runtime help menu submits an exact slash command on first Enter" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
@@ -6800,6 +6862,84 @@ test "a skill picked from a typed /skills over a draft goes after the draft" {
         try std.testing.expect(app.input_runtime.query_menu_draft == null);
         try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
     }
+}
+
+fn checkSkillPickOverDraftIsAtomic(failing: *std.testing.FailingAllocator) !void {
+    const alloc = failing.allocator();
+    const skills = [_]skill_runtime.Skill{.{ .name = "review", .description = "", .path = "/tmp/review/SKILL.md", .source = .global_fx }};
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.skills.items = @constCast(&skills);
+    try app.input_runtime.textReplacementState().replace(alloc, "keep this");
+    app.input_runtime.setDraftAsideForQueryMenu();
+    app.skills.openMenu(app.input_runtime.edit_state.input.items);
+    try feedRoutingBytes(&app, "rev");
+
+    Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100) catch |err| {
+        // The draft came back for the skill, but the skill could not join
+        // it, so the draft is as the person left it, with no blank added.
+        try std.testing.expectEqualStrings("keep this", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.skill_tokens.items.len);
+        return err;
+    };
+    try std.testing.expectEqualStrings("keep this $review ", app.input_runtime.edit_state.input.items);
+}
+
+fn checkSkillOverDraftPastTheLimitIsAtomic(failing: *std.testing.FailingAllocator) !void {
+    const alloc = failing.allocator();
+    const skills = [_]skill_runtime.Skill{.{ .name = "review", .description = "", .path = "/tmp/review/SKILL.md", .source = .global_fx }};
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.skills.items = @constCast(&skills);
+    try app.input_runtime.textReplacementState().replace(alloc, "keep this");
+    app.input_runtime.setDraftAsideForQueryMenu();
+    app.skills.openMenu(app.input_runtime.edit_state.input.items);
+    try feedRoutingBytes(&app, "rev");
+
+    // "keep this $review " does not fit in 12 bytes, so the skill is
+    // refused and the limit notice is written.
+    Runtime(RoutingFakeApp).handleByte(&app, '\r', 12, 100) catch |err| {
+        try std.testing.expectEqualStrings("keep this", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.skill_tokens.items.len);
+        return err;
+    };
+    try std.testing.expectEqualStrings("keep this", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.skill_tokens.items.len);
+    try std.testing.expect(!app.skills.menu.active);
+}
+
+test "a skill over a draft that does not fit leaves the draft as it came back, also when the limit notice cannot allocate" {
+    var probe = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+    try checkSkillOverDraftPastTheLimitIsAtomic(&probe);
+    const allocation_count = probe.alloc_index;
+
+    var failures: usize = 0;
+    for (0..allocation_count) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+        checkSkillOverDraftPastTheLimitIsAtomic(&failing) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            failures += 1;
+        };
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
+    try std.testing.expect(failures > 0);
+}
+
+test "a skill picked over a draft adds no blank to it when the skill cannot allocate" {
+    var probe = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+    try checkSkillPickOverDraftIsAtomic(&probe);
+    const allocation_count = probe.alloc_index;
+
+    var failures: usize = 0;
+    for (0..allocation_count) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+        checkSkillPickOverDraftIsAtomic(&failing) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            failures += 1;
+        };
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+    }
+    try std.testing.expect(failures > 0);
 }
 
 test "the model picker's shortcut exit returns false over a worker's Gemini key field that takes keys and leaves the field open" {
@@ -9752,10 +9892,13 @@ test "model picker pick of a model with no levels and no speed reads its capabil
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
     app.setGatewayControls("acme/plain-1", &.{}, false);
+    try openRoutingModelMenu(&app, &.{"acme/plain-1"});
+    try app.input_runtime.textReplacementState().replace(alloc, "plain");
     app.capability_reads = 0;
 
     // With no effort or speed stage to open, the pick applies at once.
-    try input_completion_runtime.CompletionRuntime(RoutingFakeApp).beginExactModelSelection(&app, (&app).agent(), "acme/plain-1");
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expect(!app.model_cache.menu.active);
     try std.testing.expectEqualStrings("acme/plain-1", app.selected_model.items);
     try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
 }
@@ -13471,7 +13614,7 @@ test "app_input_runtime ctrl+p model stage never submits the borrowed composer" 
     try std.testing.expect(app.input_runtime.model_picker_draft == null);
 }
 
-test "app_input_runtime ctrl+p catalog enter failure restores the draft without later input" {
+test "app_input_runtime ctrl+p catalog enter failure keeps the catalog over the draft, and Esc gives the draft back" {
     var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
     const alloc = failing.allocator();
     var app = try RoutingFakeApp.init(alloc);
@@ -13490,6 +13633,13 @@ test "app_input_runtime ctrl+p catalog enter failure restores the draft without 
         Runtime(RoutingFakeApp).submitModelMenuSelection(&app, (&app).agent()),
     );
 
+    // The pick changed nothing: the catalog stays open over its empty
+    // query, and the draft stays set aside for it.
+    try std.testing.expect(app.model_cache.menu.active);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+    try std.testing.expect(app.input_runtime.model_picker_draft != null);
+
+    try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), false, 1);
     try std.testing.expect(!app.model_cache.menu.active);
     try std.testing.expectEqualStrings("fragile draft", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.model_picker_draft == null);

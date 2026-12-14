@@ -127,7 +127,7 @@ pub fn QuestionRuntime(comptime App: type) type {
             return true;
         }
 
-        pub fn rerenderQuestionBlock(app: *App) !void {
+        fn rerenderQuestionBlock(app: *App) !void {
             app.shell.render_requests.request(.modal);
         }
 

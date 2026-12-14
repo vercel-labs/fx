@@ -4205,9 +4205,11 @@ fn appendToolCallRecord(
     else
         null;
     errdefer if (error_code) |code| ctx.alloc.free(code);
+    // The command is free text: it can name a secret, as in
+    // `export API_TOKEN=...`, so it is cut as every other free text is.
     const command_result_json = if (result) |execution|
         if (execution.command_result_json) |json|
-            try ctx.alloc.dupe(u8, json)
+            try ask_tool_call_json.showCommandResult(ctx.alloc, json)
         else
             null
     else
@@ -4847,7 +4849,9 @@ fn emitToolStartStreamEvent(ctx: *AskContext, started: anytype, started_ms: i64)
         try ask_tool_call_json.boundArguments(target_arena.allocator(), masked)
     else
         null;
-    const target = try formatStreamStartTarget(
+    // The target is free text, such as a shell command, so it is masked and
+    // cut as `result` and string arguments are.
+    const target = try ask_tool_call_json.maskFreeText(target_arena.allocator(), try formatStreamStartTarget(
         target_arena.allocator(),
         ctx.toolRegistry(),
         ctx.workspace_root,
@@ -4858,7 +4862,7 @@ fn emitToolStartStreamEvent(ctx: *AskContext, started: anytype, started_ms: i64)
             .resolved_display_target = started.resolved_display_target,
         },
         started.resolved_display_target,
-    );
+    ));
     const line = try renderToolStartEventJson(ctx.alloc, .{
         .call_id = started.id.call_id,
         .name = started.tool_name,
@@ -11507,7 +11511,8 @@ test "fx ask json gives each tool call its call id, masked arguments, times, and
     const call = parsed.value.object.get("tool_calls").?.array.items[0].object;
     try std.testing.expectEqualStrings("call_shell_1", (call.get("call_id") orelse return error.MissingCallId).string);
     const arguments = (call.get("arguments") orelse return error.MissingArguments).object;
-    try std.testing.expectEqualStrings("API_KEY=[redacted] make test", arguments.get("command").?.string);
+    // The command and the result name API_KEY, so each is cut before that line.
+    try std.testing.expect(std.mem.startsWith(u8, arguments.get("command").?.string, ask_tool_call_json.secret_cut_marker));
     try std.testing.expectEqualStrings("[REDACTED]", arguments.get("token").?.string);
     try std.testing.expectEqual(@as(i64, 5000), arguments.get("timeout_ms").?.integer);
     const started_at = (call.get("started_at") orelse return error.MissingStartedAt).string;
@@ -11517,9 +11522,9 @@ test "fx ask json gives each tool call its call id, masked arguments, times, and
     try std.testing.expect(std.mem.order(u8, started_at, ended_at) != .gt);
     try std.testing.expect((call.get("duration_ms") orelse return error.MissingDuration).integer >= 0);
     const result_object = (call.get("result") orelse return error.MissingResult).object;
-    try std.testing.expectEqualStrings("built ok, API_KEY=[redacted] set", result_object.get("text").?.string);
+    try std.testing.expect(std.mem.startsWith(u8, result_object.get("text").?.string, ask_tool_call_json.secret_cut_marker));
     try std.testing.expectEqual(@as(i64, model_output.len), result_object.get("bytes").?.integer);
-    try std.testing.expect(!result_object.get("truncated").?.bool);
+    try std.testing.expect(result_object.get("truncated").?.bool);
 }
 
 test "fx ask json shows a tool call's final output after a hook replaced it, never the tool's own output" {

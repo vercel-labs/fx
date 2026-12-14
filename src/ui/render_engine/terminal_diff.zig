@@ -950,8 +950,6 @@ fn rgbValue(color: anytype) ?u24 {
     return (@as(u24, rgb.r) << 16) | (@as(u24, rgb.g) << 8) | rgb.b;
 }
 
-/// The background a frame gives the terminal: the theme's, or the one the
-/// terminal has while the frame keeps it.
 /// Gives the terminal the theme's background when it differs from the one
 /// the committed shadow says it has, as `writeThemeForeground` does for the
 /// text color (`tests/tla/theme/TerminalColors.tla` Shows, GivesBack).

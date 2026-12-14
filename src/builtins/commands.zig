@@ -167,12 +167,15 @@ const config_options = [_]command_specs.OptionDoc{
     json_option,
 };
 
+/// `current` stays last, and only its row names it: while the
+/// `child_cooperation` experiment is off, the registry leaves out the last
+/// subcommand (`TopLevelRegistry.withoutSessionCurrent`), so help shows no trace of it.
 const session_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "last", .description = "Inspect the current workspace session" },
-    .{ .usage = "current", .description = "Inspect the session of the fx agent that runs this command" },
     .{ .usage = "resume [last|<id>|<folder>]", .description = "Resume the latest workspace session or a session by id" },
     .{ .usage = "fork <last|id>", .description = "Copy a saved or live session into a new session", .options = &session_fork_option_docs },
     .{ .usage = "recover <id>", .description = "Copy a recoverable corrupt session into a new session" },
+    .{ .usage = "current", .description = "Inspect the session of the fx agent that runs this command, from FX_SESSION_ID and FX_AGENT" },
 };
 
 /// The most turns `fx session --tail` shows. Its help, its parser, and the
@@ -232,7 +235,7 @@ pub const hook_log_default_limit = 20;
 /// result, in bytes.
 pub const ask_tool_call_text_max_bytes = 4096;
 const ask_tool_call_detail = std.fmt.comptimePrint(
-    "Each JSON tool_calls entry has its call_id, its arguments with secrets masked and each string cut after {d} bytes, started_at and ended_at in UTC, and duration_ms. result holds the first {d} bytes of what the model read, masked, with its full size in bytes and whether it was truncated. --stream-events tool_start lines add arguments and started_at, and tool_end lines add ended_at and duration_ms.",
+    "Each JSON tool_calls entry has its call_id, its arguments with secret-named keys masked and each string cut after {d} bytes, started_at and ended_at in UTC, and duration_ms. result holds the first {d} bytes of what the model read, masked, with its full size in bytes and whether it was truncated. Free text, such as result.text, a string argument, command_result.command, and a tool_start target, stops before its first line that names a secret, such as a line with api_key or token, and ends with a cut marker. --stream-events tool_start lines add arguments and started_at, and tool_end lines add ended_at and duration_ms.",
     .{ ask_tool_call_text_max_bytes, ask_tool_call_text_max_bytes },
 );
 /// `--limit <n>` for `fx hook log`: how many recent runs to show.
@@ -550,13 +553,12 @@ const top_level_specs_src = [_]TopLevelSpec{
     .{
         .kind = .session,
         .token = "session",
-        .usage = "session <last|current|id|id/agent>|--id <id> [" ++ session_tail_flag ++ "] [--json] | session resume [last|<id>|<folder>] | session fork <last|id>|--id <id> [--json] | session recover <id>|--id <id> [--json]",
+        .usage = "session <last|id|id/agent>|--id <id> [" ++ session_tail_flag ++ "] [--json] | session resume [last|<id>|<folder>] | session fork <last|id>|--id <id> [--json] | session recover <id>|--id <id> [--json]",
         .summary = "Inspect, resume, fork, or recover saved sessions",
         .subcommands = &session_subcommands,
         .options = &session_option_docs,
         .details = &.{
             "<id>/<agent> reads a subagent by the name its parent gave it, and <id>/<agent>/<agent> that subagent's own; fx sessions --live lists them.",
-            "current reads the session that FX_SESSION_ID names, and below it the subagent that FX_AGENT names. fx sets both for every command its agent runs.",
             "Reading takes no lock, so it works while another fx has the session open. --tail shows finished turns; the one in progress is not saved yet.",
         },
     },
@@ -973,9 +975,13 @@ pub const launch_options = top_level_registry.optionRange(top_level_packed.extra
 
 /// The commands this process offers. While `experimental.mods` is off, `fx mod`
 /// leaves the registry, so dispatch, typo suggestions, help, and completion all
-/// treat it as an unknown word.
+/// treat it as an unknown word. While `experimental.child_cooperation` is off,
+/// help and completion leave out `fx session current`, which `fx session` then
+/// reads as a session id.
 pub fn topLevelRegistry() TopLevelRegistry {
-    return if (experiments.on(.mods)) top_level_registry else top_level_registry.withoutMods();
+    var registry = if (experiments.on(.mods)) top_level_registry else top_level_registry.withoutMods();
+    if (!experiments.on(.child_cooperation)) registry = registry.withoutSessionCurrent();
+    return registry;
 }
 
 pub fn matchesTopLevel(token: []const u8, kind: TopLevelKind) bool {

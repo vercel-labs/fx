@@ -302,7 +302,8 @@ class _Reader:
 
     def node(self, indent: int) -> object:
         line = self.peek()
-        assert line is not None and line[0] == indent
+        if line is None or line[0] != indent:
+            raise self.fail(f"expected a line at column {indent}")
         if line[1] == "-" or line[1].startswith("- "):
             return self.sequence(indent)
         return self.mapping(indent)
