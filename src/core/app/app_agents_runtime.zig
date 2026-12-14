@@ -4887,16 +4887,20 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
-        /// Drops the prompts `agent` waited to send, which its worker never had, and counts the ones the person
-        /// typed that its worker had queued and not started, which leave with it, whether its session log kept
-        /// them or not. Call once its worker was told to stop: a stopped worker
-        /// starts no queued prompt, so none it counts starts after. The close or the switch that drops it says so
-        /// once, for every agent it drops (R3.8). At exit, `discardChildSubmissions` counts the first kind for the
-        /// exit line instead.
+        /// Drops the prompts `agent` waited to send, which its worker never had, and counts what the person typed
+        /// that its worker still held, which leaves with it: the prompts it had queued and not started and the
+        /// steering a cancelled turn took that no request carried, whether its session log kept them or not, and
+        /// the steering a request carried with no response byte back, as the exit counts it
+        /// (`closeQueuesForExit`). Call once its worker was told to stop. The count closes its queue in the same
+        /// step (`WorkerRuntime.closeQueueForExit`), so no prompt or steer it counts is sent after. The close or the
+        /// switch that drops it says so once, for every agent it drops (R3.8). At exit,
+        /// `discardChildSubmissions` counts the first kind for the exit line instead.
         fn dropPrompts(app: *App, agent: *AppAgent) DroppedPrompts {
-            return .{
-                .unsent = input_submit_runtime.SubmitRuntime(App).discardSubmissions(app, agent, "agent_closed"),
-                .queued = agent.worker.countPendingUserPrompts().total(),
+            const unsent = input_submit_runtime.SubmitRuntime(App).discardSubmissions(app, agent, "agent_closed");
+            const held = agent.worker.closeQueueForExit();
+            return switch (agent.role) {
+                .subagent => .{ .unsent = unsent, .queued = held.total(), .subagent_unconfirmed = held.unconfirmed.total() },
+                .instance => .{ .unsent = unsent, .queued = held.total(), .unconfirmed = held.unconfirmed.unrecorded },
             };
         }
 

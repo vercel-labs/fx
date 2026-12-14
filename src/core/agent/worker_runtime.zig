@@ -409,9 +409,6 @@ pub const PendingUserPrompts = struct {
     }
 };
 
-/// What the exit counts of one worker (`WorkerRuntime.closeQueueForExit`): the prompts no request carried, queued
-/// or taken as steering (`recorded`, `unrecorded`), and apart from them the steering a request carried that may not
-/// have reached the provider, since no response byte came back (`unconfirmed`). Each steer is in one group only.
 /// The steering a turn took that the session it was taken in still owes (`WorkerRuntime.takeStrandedSteering`):
 /// what no request carried, and what a request carried with no response byte back, by whether the session log
 /// keeps it.
@@ -425,6 +422,10 @@ pub const StrandedSteering = struct {
     }
 };
 
+/// What the exit, or a close or a switch that drops the agent, counts of one worker
+/// (`WorkerRuntime.closeQueueForExit`): the prompts no request carried, queued or taken as steering (`recorded`,
+/// `unrecorded`), and apart from them the steering a request carried that may not have reached the provider, since
+/// no response byte came back (`unconfirmed`). Each steer is in one group only.
 pub const ExitQueueCount = struct {
     recorded: usize = 0,
     unrecorded: usize = 0,
@@ -3080,15 +3081,6 @@ pub const WorkerRuntime = struct {
         return stranded;
     }
 
-    /// Gives back what `takeStrandedSteering` took, when the switch failed and the person stays in the session
-    /// that owes it: that session's next request carries it again.
-    pub fn giveBackStrandedSteering(self: *WorkerRuntime, stranded: StrandedSteering) void {
-        self.worker_mutex.lockUncancelable(io_mod.getIo());
-        defer self.worker_mutex.unlock(io_mod.getIo());
-        self.steering_unsent.add(stranded.unsent);
-        self.steering_unconfirmed.add(stranded.unconfirmed);
-    }
-
     /// A response byte of turn `turn_id`'s model request came back: the provider has the request, and with it
     /// every steer a request carried, so none is in doubt any more.
     pub fn confirmModelRequest(self: *WorkerRuntime, turn_id: u64) void {
@@ -4438,12 +4430,13 @@ pub const WorkerRuntime = struct {
         return pendingUserPromptsIn(self.queued_prompts.items, runtime_profile.host.durable_sessions);
     }
 
-    /// The exit's count of this worker's queue (`countPendingUserPrompts`) and of the steering a turn took but no
-    /// model request carried (`steering_unsent`), also when a cancel already ended that turn, taken in the same
-    /// step that closes the queue: from here no queued prompt starts or joins the running turn, and no request
-    /// with that steering leaves (`admitModelRequest`), so none counted is sent after (R3.8). Apart from them it
-    /// counts the steering a request carried with no response byte back (`steering_in_flight`,
-    /// `steering_unconfirmed`), which the exit names as steering that may not have reached the model.
+    /// The last count of this worker, at fx's exit or as a close or a switch drops its agent: its queue
+    /// (`countPendingUserPrompts`) and the steering a turn took but no model request carried (`steering_unsent`),
+    /// also when a cancel already ended that turn, taken in the same step that closes the queue: from here no
+    /// queued prompt starts or joins the running turn, and no request with that steering leaves
+    /// (`admitModelRequest`), so none counted is sent after (R3.8). Apart from them it counts the steering a request
+    /// carried with no response byte back (`steering_in_flight`, `steering_unconfirmed`), which the caller names as
+    /// steering that may not have reached the model.
     pub fn closeQueueForExit(self: *WorkerRuntime) ExitQueueCount {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
@@ -8840,7 +8833,7 @@ fn earlierUnjudged(combo: usize, index: usize, base: usize) bool {
     return false;
 }
 
-test "a switch takes the steering its session owes, and a failed switch gives it back for the exit to count" {
+test "a switch takes the steering its session owes, and leaves none for the next session's requests or exit" {
     const alloc = std.testing.allocator;
     var output = std.heap.ArenaAllocator.init(alloc);
     defer output.deinit();
@@ -8879,12 +8872,6 @@ test "a switch takes the steering its session owes, and a failed switch gives it
     const after_take = taken.closeQueueForExit();
     try std.testing.expectEqual(@as(usize, 0), after_take.total());
     try std.testing.expectEqual(@as(usize, 0), after_take.unconfirmed.total());
-
-    // A switch that failed leaves the person in the session that owes it: the exit counts it again.
-    runtime.giveBackStrandedSteering(stranded);
-    const counted = runtime.closeQueueForExit();
-    try std.testing.expectEqual(@as(usize, 1), counted.unrecorded);
-    try std.testing.expectEqual(@as(usize, 1), counted.unconfirmed.unrecorded);
 }
 
 test "a parent's steer that a boundary takes shows as feedback with its raw text" {
