@@ -5182,8 +5182,7 @@ fn completeToolCallTransport(
     result: ToolExecutionResult,
 ) ToolExecutionResult {
     keepToolResult(ctx, call, result);
-    const failed = result.status == .failure;
-    if (!failed and file_mutation_contract.isToolName(call.name) and
+    if (result.status != .failure and file_mutation_contract.isToolName(call.name) and
         result.committed_file_handoff != null)
     {
         // The output lives as long as the result, so the publisher makes
@@ -5203,9 +5202,9 @@ fn completeToolCallTransport(
     ) catch null;
     defer if (shell_text) |text| ctx.alloc.free(text);
     const sent = if (shell_text) |text|
-        ctx.sendToolCallFinal(acp_id, if (failed) .failed else .completed, text, result.command_result_json)
+        ctx.sendToolCallFinal(acp_id, if (result.status == .failure) .failed else .completed, text, result.command_result_json)
     else
-        ctx.sendToolCallOutcome(acp_id, failed, toolUpdateOutput(result), result.command_result_json);
+        ctx.sendToolCallOutcome(acp_id, result.status == .failure, toolUpdateOutput(result), result.command_result_json);
     // A card whose final update was not sent is closed when the turn ends
     // (`AcpContext.finishOpenToolCalls`).
     sent catch {};
