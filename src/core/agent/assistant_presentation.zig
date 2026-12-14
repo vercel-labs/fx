@@ -3600,6 +3600,31 @@ test "blockquote renders headings and list items inside the quote" {
     );
 }
 
+// From #6019's deep review (FXC-4308): a list item's indent kept its tabs,
+// whose width hangs on the column the terminal draws them at, so the reply
+// wrap did not read the marker after them, and the item's rows went on at the
+// quote's rail or the row's start.
+test "a list item's indent draws each tab as spaces to the next stop of 4 columns" {
+    const alloc = std.testing.allocator;
+    const Case = struct { markdown: []const u8, want: []const u8 };
+    for ([_]Case{
+        .{ .markdown = "> \t- one\n", .want = "\x1b[2m\xe2\x94\x82 \x1b[22m    \x1b[2m\xe2\x80\xa2 \x1b[22mone\n" },
+        .{ .markdown = "\t- two\n", .want = "    \x1b[2m\xe2\x80\xa2 \x1b[22mtwo\n" },
+        .{ .markdown = " \t- three\n", .want = "    \x1b[2m\xe2\x80\xa2 \x1b[22mthree\n" },
+        .{ .markdown = "  \t \t- four\n", .want = "        \x1b[2m\xe2\x80\xa2 \x1b[22mfour\n" },
+        .{ .markdown = "> \t\t1. five\n", .want = "\x1b[2m\xe2\x94\x82 \x1b[22m        \x1b[2m1.\x1b[22m five\n" },
+        .{ .markdown = "\t- [ ] six\n", .want = "    \x1b[2m\xe2\x98\x90 \x1b[22msix\n" },
+    }) |case| {
+        errdefer std.debug.print("{f}\n", .{std.zig.fmtString(case.markdown)});
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try processor.push(alloc, case.markdown, &out);
+        try std.testing.expectEqualStrings(case.want, out.items);
+    }
+}
+
 test "ordered lists inside a quote keep their markers as written" {
     const alloc = std.testing.allocator;
     var processor = MarkdownProcessor{};
