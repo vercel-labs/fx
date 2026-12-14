@@ -25,6 +25,7 @@ const terminal_env = @import("../shared/terminal_env.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const team_readiness = @import("../team_readiness/team_readiness.zig");
 const sign_in_trace = @import("sign_in_trace.zig");
+const signal_disposition = @import("../shared/signal_disposition.zig");
 const save_gate = @import("save_gate.zig");
 const test_builtin_gateway = if (builtin.is_test)
     @import("../../builtins/gateway.zig")
@@ -1678,17 +1679,12 @@ pub const CliInterrupt = if (supports_cli_interrupt) struct {
         }
 
         fn take(sig: std.posix.SIG) ?std.posix.Sigaction {
-            var current: std.posix.Sigaction = undefined;
-            std.posix.sigaction(sig, null, &current);
-            if (current.handler.handler == std.posix.SIG.IGN) return null;
             const action: std.posix.Sigaction = .{
                 .handler = .{ .handler = handle },
                 .mask = std.posix.sigemptyset(),
                 .flags = 0,
             };
-            var previous: std.posix.Sigaction = undefined;
-            std.posix.sigaction(sig, &action, &previous);
-            return previous;
+            return signal_disposition.installUnlessIgnored(sig, &action);
         }
 
         pub fn deinit(self: *Scope) void {
