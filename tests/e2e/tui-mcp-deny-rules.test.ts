@@ -246,7 +246,8 @@ test.skipIf(!tmuxAvailable())("in the TUI a subagent in auto under main in full 
   await waitForFixtureList();
   await tui!.sendText("Start the worker.");
   await tui!.waitForText("PARENT_SENT", 45_000);
-  const prompt = await Promise.race([childPrompt, Bun.sleep(45_000).then(() => "the subagent sent no request")]);
+  // The subagent's request comes after main's turn ends; the test's own timeout bounds the wait.
+  const prompt = await childPrompt;
   // Main, in full access, would name the tool.
   expect(firstPromptJson()).toContain("- fixture (1 tool): echo\\n");
   expect(prompt).toContain("- fixture\\n");
