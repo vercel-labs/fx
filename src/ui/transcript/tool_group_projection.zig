@@ -18770,12 +18770,14 @@ test "a pending key stops the expanded overrides while they wrap a long row or m
         try relationships.appendOwnedOverride(alloc, .tool_status, try alloc.dupe(u8, bytes));
         var probe = Probe{};
         var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.inputPending);
-        const result = materializeExpandedRelationshipsRangeInterruptible(alloc, &relationships, 0, 80, &checkpoint);
-        if (result) |projection| {
+        // A build that does not stop frees its projection before the check,
+        // so the check reads no freed memory (FXC-4617).
+        const stopped: anyerror!void = if (materializeExpandedRelationshipsRangeInterruptible(alloc, &relationships, 0, 80, &checkpoint)) |projection| blk: {
             var owned = projection;
             owned.deinit(alloc);
-        } else |_| {}
-        try std.testing.expectError(error.InputPending, result);
+            break :blk {};
+        } else |err| err;
+        try std.testing.expectError(error.InputPending, stopped);
         try std.testing.expectEqual(@as(usize, 1), probe.polls);
     }
 }
