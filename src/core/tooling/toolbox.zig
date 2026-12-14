@@ -187,6 +187,11 @@ pub fn runArguments(arena: Allocator, value: std.json.Value) Allocator.Error!?st
     return if (decoded == .object) decoded else null;
 }
 
+/// The fields toolbox takes, in the order its schema advertises them
+/// (`src/builtins/tools.zig` pins the two lists equal). Its decode
+/// (`src/tools/capabilities/toolbox.zig`) refuses any other field.
+pub const fields = [_][]const u8{ "open", "kind", "resource", "offset", "run", "arguments", "search", "server", "limit", "cursor" };
+
 /// The keys toolbox reads for open and search. The tool's decode
 /// (`src/tools/capabilities/toolbox.zig`) refuses a run that has any of them.
 const not_run_keys = [_][]const u8{ "open", "search", "resource", "server", "offset", "kind", "limit", "cursor" };
@@ -194,7 +199,8 @@ const not_run_keys = [_][]const u8{ "open", "search", "resource", "server", "off
 /// The call a `toolbox {run}` call carries: the tool it names and its
 /// arguments as JSON, "{}" when it gives none. Null for any other call and
 /// for arguments the tool's decode doesn't read as a run, such as a run that
-/// also opens or searches, so that call reaches decode and gets its reason.
+/// also opens or searches or sends a field toolbox does not take, so that
+/// call reaches decode and gets its reason.
 /// Null too for arguments nested past `json_depth.stringify_max_depth`,
 /// which std.json.Stringify cannot write back. fx refuses such a call before
 /// decode (`types.ToolArgumentIntegrity.classifySerialized`), but a
@@ -207,7 +213,13 @@ pub fn carriedCall(arena: Allocator, name: []const u8, arguments_json: []const u
         else => return null,
     };
     if (parsed != .object) return null;
-    for (not_run_keys) |key| if (parsed.object.get(key) != null) return null;
+    var entries = parsed.object.iterator();
+    while (entries.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (tool_args.isOneOf(key, &not_run_keys)) return null;
+        // Decode refuses a field outside the schema unless it is null.
+        if (entry.value_ptr.* != .null and !tool_args.isOneOf(key, &fields)) return null;
+    }
     const target = parsed.object.get("run") orelse return null;
     if (target != .string or std.mem.trim(u8, target.string, " \t\r\n").len == 0) return null;
     var arguments: std.Io.Writer.Allocating = .init(arena);
@@ -365,9 +377,10 @@ test "only a call that is just a run is carried, so any other reaches the tool's
         "{\"run\":\"mcp_fixture_echo\",\"arguments\":[1]}",
         "{\"run\":\"  \"}",
         "{\"run\":3}",
+        "{\"run\":\"mcp_fixture_echo\",\"arguments\":{\"text\":\"hi\"},\"note\":1}",
     };
     for (refused) |arguments| try std.testing.expect(try carriedCall(arena, tool_name, arguments) == null);
-    const carried = (try carriedCall(arena, tool_name, "{\"run\":\"mcp_fixture_echo\",\"arguments\":{\"text\":\"hi\"},\"note\":1}")).?;
+    const carried = (try carriedCall(arena, tool_name, "{\"run\":\"mcp_fixture_echo\",\"arguments\":{\"text\":\"hi\"},\"note\":null}")).?;
     try std.testing.expectEqualStrings("mcp_fixture_echo", carried.name);
     try std.testing.expectEqualStrings("{\"text\":\"hi\"}", carried.arguments_json);
     try std.testing.expectEqualStrings("{}", (try carriedCall(arena, tool_name, "{\"run\":\"mcp_fixture_echo\"}")).?.arguments_json);
