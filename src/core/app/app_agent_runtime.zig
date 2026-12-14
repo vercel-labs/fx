@@ -1649,6 +1649,10 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(App, "mcpServerNames")) {
                 const toolbox_arena = toolbox_arena_state.allocator();
                 config.toolbox_mcp_servers = try allowedMcpServers(toolbox_arena, try app.mcpServerNames(toolbox_arena), instanceMcpProfile(agent));
+                if (comptime @hasDecl(App, "mcpMenuTools")) {
+                    const mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
+                    config.toolbox_mcp_tools = app.mcpMenuTools(toolbox_arena, config.toolbox_mcp_servers, permissions.mcpRules(mode, app.permission_engine.rules));
+                }
             }
             if (comptime @hasField(App, "toolbox_behind")) config.toolbox_behind = tool_projection.toolbox_builtins;
             // A subagent is shown only the built-in tools its run was admitted

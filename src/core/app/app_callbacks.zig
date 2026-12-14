@@ -100,21 +100,18 @@ fn preparedDiffPayloadWithFullAllocator(
     );
 }
 
-const out_of_credits_options = [_]types.QuestionOption{
-    .{ .label = "I added credits, retry", .description = "Send the request again." },
-    .{ .label = "Switch to another model", .description = "Open the model picker with your message back in the composer." },
-    .{ .label = "Switch provider", .description = "Open /provider. Your message comes back after a switch." },
-    .{ .label = "Cancel this turn", .description = "Stop this request." },
-};
+const credits_retry: types.QuestionOption = .{ .label = "I added credits, retry", .description = "Send the request again." };
+const credits_switch_model: types.QuestionOption = .{ .label = "Switch to another model", .description = "Open the model picker with your message back in the composer." };
+/// Shared by the out-of-credits and daily-limit pickers.
+const switch_provider: types.QuestionOption = .{ .label = "Switch provider", .description = "Open /provider. Your message comes back after a switch." };
+const credits_cancel: types.QuestionOption = .{ .label = "Cancel this turn", .description = "Stop this request." };
+
+const out_of_credits_options = [_]types.QuestionOption{ credits_retry, credits_switch_model, switch_provider, credits_cancel };
 
 /// A subagent's wait continues on its own pick, and no provider switch ends
 /// it (`app_auth_runtime.zig` requestWaitsForAnswer), so its picker leaves
 /// out "Switch provider".
-const subagent_out_of_credits_options = [_]types.QuestionOption{
-    out_of_credits_options[0],
-    out_of_credits_options[1],
-    out_of_credits_options[3],
-};
+const subagent_out_of_credits_options = [_]types.QuestionOption{ credits_retry, credits_switch_model, credits_cancel };
 
 fn outOfCreditsOptions(subagent: bool) []const types.QuestionOption {
     return if (subagent) &subagent_out_of_credits_options else &out_of_credits_options;
@@ -141,8 +138,8 @@ const daily_limit_cancel: types.QuestionOption = .{ .label = "Cancel this turn",
 /// The Google AI Ultra plan's monthly allowance covers every Gemini model, so
 /// its picker offers a Gemini API key, not another model. Another provider
 /// works on either route; a subagent's picker leaves it out, as for credits.
-const plan_daily_limit_options = [_]types.QuestionOption{ daily_limit_api_key, out_of_credits_options[2], daily_limit_cancel };
-const key_daily_limit_options = [_]types.QuestionOption{ daily_limit_switch_model, out_of_credits_options[2], daily_limit_cancel };
+const plan_daily_limit_options = [_]types.QuestionOption{ daily_limit_api_key, switch_provider, daily_limit_cancel };
+const key_daily_limit_options = [_]types.QuestionOption{ daily_limit_switch_model, switch_provider, daily_limit_cancel };
 const subagent_plan_daily_limit_options = [_]types.QuestionOption{ daily_limit_api_key, daily_limit_cancel };
 const subagent_key_daily_limit_options = [_]types.QuestionOption{ daily_limit_switch_model, daily_limit_cancel };
 
@@ -158,7 +155,7 @@ fn dailyLimitChoice(on_google_plan: bool, subagent: bool, label: []const u8) age
         if (!std.mem.eql(u8, option.label, label)) continue;
         if (std.mem.eql(u8, label, daily_limit_switch_model.label)) return .switch_model;
         if (std.mem.eql(u8, label, daily_limit_api_key.label)) return .use_api_key;
-        if (std.mem.eql(u8, label, out_of_credits_options[2].label)) return .switch_provider;
+        if (std.mem.eql(u8, label, switch_provider.label)) return .switch_provider;
     }
     return .cancel;
 }
@@ -186,15 +183,19 @@ test "the daily-limit picker offers another provider to the main conversation on
     try std.testing.expectEqual(agent_runtime.DailyLimitChoice.cancel, dailyLimitChoice(true, false, ""));
 }
 
-/// The out-of-credits picker's choice for `label`, the option picked. Only a
-/// retry goes on with the turn, so only it marks `worker`'s work for Herdr.
-fn outOfCreditsChoice(worker: anytype, label: []const u8) agent_runtime.OutOfCreditsChoice {
-    if (std.mem.eql(u8, label, out_of_credits_options[0].label)) {
-        worker.markBeganWork();
-        return .retry;
+/// The out-of-credits picker's choice for `label`, the option picked; a
+/// label the picker did not offer, or Esc, cancels. Only a retry goes on
+/// with the turn, so only it marks `worker`'s work for Herdr.
+fn outOfCreditsChoice(worker: anytype, subagent: bool, label: []const u8) agent_runtime.OutOfCreditsChoice {
+    for (outOfCreditsOptions(subagent)) |option| {
+        if (!std.mem.eql(u8, option.label, label)) continue;
+        if (std.mem.eql(u8, label, credits_retry.label)) {
+            worker.markBeganWork();
+            return .retry;
+        }
+        if (std.mem.eql(u8, label, credits_switch_model.label)) return .switch_model;
+        if (std.mem.eql(u8, label, switch_provider.label)) return .switch_provider;
     }
-    if (std.mem.eql(u8, label, out_of_credits_options[1].label)) return .switch_model;
-    if (std.mem.eql(u8, label, out_of_credits_options[2].label)) return .switch_provider;
     return .cancel;
 }
 
@@ -207,14 +208,18 @@ test "only the out-of-credits retry marks the turn as working" {
     for (out_of_credits_options, expected) |option, choice| {
         var worker = worker_runtime.WorkerRuntime{};
         defer worker.deinit(alloc);
-        try std.testing.expectEqual(choice, outOfCreditsChoice(&worker, option.label));
+        try std.testing.expectEqual(choice, outOfCreditsChoice(&worker, false, option.label));
         try std.testing.expectEqual(choice == .retry, worker.takeBeganWork());
     }
     // Esc on the picker answers nothing, which cancels.
     var worker = worker_runtime.WorkerRuntime{};
     defer worker.deinit(alloc);
-    try std.testing.expectEqual(agent_runtime.OutOfCreditsChoice.cancel, outOfCreditsChoice(&worker, ""));
+    try std.testing.expectEqual(agent_runtime.OutOfCreditsChoice.cancel, outOfCreditsChoice(&worker, false, ""));
     try std.testing.expect(!worker.takeBeganWork());
+    // A label the picker did not offer cancels too: a subagent's picker
+    // has no provider switch, as the daily-limit picker reads its own.
+    try std.testing.expectEqual(agent_runtime.OutOfCreditsChoice.cancel, outOfCreditsChoice(&worker, true, "Switch provider"));
+    try std.testing.expectEqual(agent_runtime.OutOfCreditsChoice.switch_model, outOfCreditsChoice(&worker, true, "Switch to another model"));
 }
 
 test "prepared preview formatter preserves context and informative elision" {
@@ -539,6 +544,10 @@ pub fn Bindings(comptime App: type) type {
                     null,
                 .save_recovery_record = if (comptime agents.hasAgentField(App, "session_persistence"))
                     if (agent.session_persistence.v2 != null) SessionCallbacks.requestRecord else null
+                else
+                    null,
+                .sync_session_log = if (comptime agents.hasAgentField(App, "session_persistence"))
+                    if (agent.session_persistence.v2 != null) SessionCallbacks.syncWritten else null
                 else
                     null,
                 .session_log_turns = if (comptime agents.hasAgentField(App, "session_persistence"))
@@ -1813,7 +1822,7 @@ pub fn Bindings(comptime App: type) type {
                 std.heap.c_allocator.free(owned);
             };
             const label = if (answers) |owned| (if (owned.len > 0) owned[0] else "") else "";
-            return outOfCreditsChoice(&agent.worker, label);
+            return outOfCreditsChoice(&agent.worker, subagent, label);
         }
 
         fn agentStoredSignInResumed(ctx: *anyopaque) void {
