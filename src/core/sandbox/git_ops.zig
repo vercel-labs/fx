@@ -4,6 +4,7 @@
 //! (hooks, fsmonitor, filters, signature verification, and lazy fetch disabled)
 //! so repository config can never execute arbitrary programs on the Mac (R4.4).
 const std = @import("std");
+const copy_scope = @import("../runner/copy_scope.zig");
 const io_mod = @import("../shared/io.zig");
 const safe_git = @import("../shell_command/safe_git.zig");
 const state = @import("state.zig");
@@ -18,6 +19,8 @@ const max_bundle_bytes: usize = 256 * 1024 * 1024;
 const max_patch_bytes: usize = 64 * 1024 * 1024;
 const max_patch_path_bytes: usize = 4096;
 const max_symlink_target_bytes: usize = 4096;
+const max_git_meta_depth: usize = 16;
+const max_git_meta_entries: usize = 500_000;
 
 pub const BundleStrategy = enum {
     remotes,
@@ -168,6 +171,14 @@ pub fn inspectWorktree(
         try std.Io.Dir.path.join(arena, &.{ cwd, lines[3] });
     const head_sha = lines[4];
 
+    // Authenticate `<top>/.git`, object-store descendants, and ref files before
+    // bundling history (`vercel-labs/fx/180`, `vercel-labs/fx/185`): a planted
+    // `.git` pointer or symlinked objects/refs child must not cause fx to bundle
+    // an unrelated local repository's commits into the sandbox.
+    if (try authenticateGitPointer(arena, top, git_dir, git_common_dir)) |reason| {
+        return .{ .git_failed = reason };
+    }
+
     const includes_res = try expandIncludes(arena, ready, top, include_specs, limits);
     const includes = switch (includes_res) {
         .ok => |list| list,
@@ -193,6 +204,276 @@ pub fn inspectWorktree(
         .includes = includes,
         .includes_hash = state.hashStringList(includes),
     } };
+}
+
+/// Verifies that `<top>/.git` is either a real `.git` directory inside `top`,
+/// a gitdir inside `top`, or an authenticated linked worktree whose
+/// `<git_dir>/gitdir` back-reference points back to `<top>/.git` and whose
+/// `<git_dir>` lives under `<common_dir>/worktrees/` (`vercel-labs/fx/180`),
+/// and that neither `objects/` nor ref metadata (`HEAD`, `packed-refs`, `refs/`,
+/// `reftable/`) contains symlinks or alternates pointing outside the
+/// authenticated git directory (`vercel-labs/fx/185`).
+/// Returns `null` when authentic, or a refusal message otherwise.
+fn authenticateGitPointer(
+    arena: Allocator,
+    top: []const u8,
+    git_dir: []const u8,
+    git_common_dir: []const u8,
+) Allocator.Error!?[]const u8 {
+    const zio = io_mod.getIo();
+    const dot_git = try std.Io.Dir.path.join(arena, &.{ top, ".git" });
+
+    // Reject a symlink `.git` directly via lstat (`follow_symlinks = false`).
+    const st = std.Io.Dir.cwd().statFile(zio, dot_git, .{ .follow_symlinks = false }) catch {
+        return "refusing to copy worktree: could not inspect .git metadata";
+    };
+    if (st.kind == .sym_link) {
+        return "refusing to copy worktree: .git is a symlink";
+    }
+
+    const real_git_dir = io_mod.realpathAlloc(arena, git_dir) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "refusing to copy worktree: could not resolve git directory",
+    };
+    const real_common = io_mod.realpathAlloc(arena, git_common_dir) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "refusing to copy worktree: could not resolve common git directory",
+    };
+
+    // Reject alternate object stores, symlinked objects dirs, nested symlinks
+    // inside `objects/`, and symlinked ref files/trees (`vercel-labs/fx/180`,
+    // `vercel-labs/fx/185`).
+    if (try hasExternalObjectStore(arena, real_git_dir)) |msg| return msg;
+    if (try hasExternalRefs(arena, real_git_dir)) |msg| return msg;
+    if (!std.mem.eql(u8, real_common, real_git_dir)) {
+        if (try hasExternalObjectStore(arena, real_common)) |msg| return msg;
+        if (try hasExternalRefs(arena, real_common)) |msg| return msg;
+    }
+
+    if (st.kind == .directory) {
+        const real_dot_git = io_mod.realpathAlloc(arena, dot_git) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return "refusing to copy worktree: could not resolve .git directory",
+        };
+        if (!std.mem.eql(u8, real_dot_git, real_git_dir) or !std.mem.eql(u8, real_dot_git, real_common)) {
+            return "refusing to copy worktree: git directory or commondir escapes .git";
+        }
+        return null;
+    }
+
+    if (st.kind != .file) {
+        return "refusing to copy worktree: unsupported .git entry type";
+    }
+
+    // If BOTH gitdir and commondir stay inside the consented worktree, they are covered by consent.
+    if (copy_scope.covers(.{ .folders = &.{top} }, real_git_dir)) {
+        if (!copy_scope.covers(.{ .folders = &.{top} }, real_common)) {
+            return "refusing to copy worktree: .git commondir points outside the consented worktree";
+        }
+        return null;
+    }
+
+    // External gitdir: authenticate linked worktree back-reference (`<git_dir>/gitdir`)
+    // and ensure `<git_dir>` is a worktree entry under `<common_dir>/worktrees/`.
+    const worktrees_dir = try std.Io.Dir.path.join(arena, &.{ real_common, "worktrees" });
+    if (!copy_scope.covers(.{ .folders = &.{worktrees_dir} }, real_git_dir) or std.mem.eql(u8, real_git_dir, worktrees_dir)) {
+        return "refusing to copy worktree: .git file points to an untrusted external git directory (not a linked worktree)";
+    }
+
+    const backref_path = try std.Io.Dir.path.join(arena, &.{ real_git_dir, "gitdir" });
+    const backref_st = std.Io.Dir.cwd().statFile(zio, backref_path, .{ .follow_symlinks = false }) catch {
+        return "refusing to copy worktree: external git directory has no linked-worktree back-reference";
+    };
+    if (backref_st.kind != .file) {
+        return "refusing to copy worktree: external git directory back-reference is not a regular file";
+    }
+    var backref_file = std.Io.Dir.openFileAbsolute(zio, backref_path, .{}) catch {
+        return "refusing to copy worktree: could not read linked-worktree back-reference";
+    };
+    defer backref_file.close(zio);
+    const backref_raw = io_mod.readFileToEnd(arena, &backref_file, 8192) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "refusing to copy worktree: could not read linked-worktree back-reference",
+    };
+    const backref_trimmed = std.mem.trim(u8, backref_raw, " \t\r\n");
+    if (backref_trimmed.len == 0) {
+        return "refusing to copy worktree: empty linked-worktree back-reference";
+    }
+    const resolved_backref = if (std.Io.Dir.path.isAbsolute(backref_trimmed))
+        backref_trimmed
+    else
+        try std.Io.Dir.path.join(arena, &.{ real_git_dir, backref_trimmed });
+    const real_backref = io_mod.realpathAlloc(arena, resolved_backref) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "refusing to copy worktree: linked-worktree back-reference does not resolve",
+    };
+    const real_dot_git = io_mod.realpathAlloc(arena, dot_git) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return "refusing to copy worktree: could not resolve .git file",
+    };
+    if (!std.mem.eql(u8, real_backref, real_dot_git) and !std.mem.eql(u8, real_backref, top)) {
+        return "refusing to copy worktree: .git file points to an unrelated worktree's git directory";
+    }
+    return null;
+}
+
+fn hasExternalObjectStore(arena: Allocator, dir_path: []const u8) Allocator.Error!?[]const u8 {
+    const zio = io_mod.getIo();
+    const objects_path = try std.Io.Dir.path.join(arena, &.{ dir_path, "objects" });
+    const ost = std.Io.Dir.cwd().statFile(zio, objects_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return "refusing to copy worktree: could not inspect git objects directory",
+    };
+    if (ost.kind == .sym_link) {
+        return "refusing to copy worktree: git objects directory is a symlink";
+    }
+    if (ost.kind != .directory) {
+        return "refusing to copy worktree: git objects entry is not a directory";
+    }
+
+    for ([_][]const u8{ "alternates", "http-alternates" }) |alt_name| {
+        const alt_path = try std.Io.Dir.path.join(arena, &.{ objects_path, "info", alt_name });
+        if (std.Io.Dir.cwd().statFile(zio, alt_path, .{ .follow_symlinks = false })) |_| {
+            return "refusing to copy worktree: git objects/info/alternates is not allowed";
+        } else |err| switch (err) {
+            error.FileNotFound, error.NotDir => {},
+            else => return "refusing to copy worktree: could not inspect git objects/info/alternates",
+        }
+    }
+
+    var objects_dir = io_mod.openDirAbsoluteNoFollow(objects_path, .{ .iterate = true }) catch {
+        return "refusing to copy worktree: could not open git objects directory";
+    };
+    defer objects_dir.close(zio);
+    var remaining: usize = max_git_meta_entries;
+    if (rejectSymlinksInTree(zio, objects_dir, max_git_meta_depth, &remaining)) |issue| {
+        return treeIssueMessage("git objects", issue);
+    }
+    return null;
+}
+
+const TreeIssue = enum {
+    symlink,
+    unsupported_entry,
+    depth_exceeded,
+    entry_cap_exceeded,
+    io_failed,
+};
+
+fn treeIssueMessage(comptime kind: []const u8, issue: TreeIssue) []const u8 {
+    return switch (issue) {
+        .symlink => "refusing to copy worktree: " ++ kind ++ " contains a symlink",
+        .unsupported_entry => "refusing to copy worktree: " ++ kind ++ " contains an unsupported entry type",
+        .depth_exceeded => "refusing to copy worktree: " ++ kind ++ " exceeded directory depth limit",
+        .entry_cap_exceeded => "refusing to copy worktree: " ++ kind ++ " exceeded verification entry cap",
+        .io_failed => "refusing to copy worktree: could not verify " ++ kind ++ " confinement",
+    };
+}
+
+fn hasExternalRefs(arena: Allocator, dir_path: []const u8) Allocator.Error!?[]const u8 {
+    const zio = io_mod.getIo();
+    var git_dir = io_mod.openDirAbsoluteNoFollow(dir_path, .{ .iterate = false }) catch {
+        return "refusing to copy worktree: could not open git metadata directory";
+    };
+    defer git_dir.close(zio);
+
+    // Reject symlinked commondir, packed-refs, or HEAD.
+    const plain_files = [_]struct { name: []const u8, err_msg: []const u8 }{
+        .{ .name = "commondir", .err_msg = "refusing to copy worktree: git commondir is a symlink" },
+        .{ .name = "packed-refs", .err_msg = "refusing to copy worktree: git packed-refs is a symlink" },
+        .{ .name = "HEAD", .err_msg = "refusing to copy worktree: git HEAD is a symlink" },
+    };
+    for (plain_files) |item| {
+        if (git_dir.statFile(zio, item.name, .{ .follow_symlinks = false })) |st| {
+            if (st.kind == .sym_link) return item.err_msg;
+            if (st.kind != .file) return item.err_msg;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return item.err_msg,
+        }
+    }
+
+    // Validate HEAD symref target stays within `refs/` without traversal.
+    if (io_mod.openExistingReadOnlyRegularFile(git_dir, "HEAD", .no_follow)) |head_file_val| {
+        var head_file = head_file_val;
+        defer head_file.close(zio);
+        const raw = io_mod.readFileToEnd(arena, &head_file, 4096) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return "refusing to copy worktree: could not read git HEAD",
+        };
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (std.mem.startsWith(u8, trimmed, "ref:")) {
+            const ref_target = std.mem.trim(u8, trimmed["ref:".len..], " \t");
+            if (!std.mem.startsWith(u8, ref_target, "refs/") or !isSafeRelativePatchPath(ref_target)) {
+                return "refusing to copy worktree: git HEAD symref escapes refs/";
+            }
+        }
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => return "refusing to copy worktree: git HEAD is not a regular file",
+    }
+
+    // Recursively reject symlinks under `refs/` and `reftable/`.
+    const ref_dirs = [_][]const u8{ "refs", "reftable" };
+    for (ref_dirs) |name| {
+        const st = git_dir.statFile(zio, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return "refusing to copy worktree: could not inspect git refs directory",
+        };
+        if (st.kind == .sym_link) {
+            return "refusing to copy worktree: git refs directory is a symlink";
+        }
+        if (st.kind != .directory) {
+            return "refusing to copy worktree: git refs entry is not a directory";
+        }
+        var sub = git_dir.openDir(zio, name, .{ .follow_symlinks = false, .iterate = true }) catch {
+            return "refusing to copy worktree: could not open git refs directory";
+        };
+        defer sub.close(zio);
+        var remaining: usize = max_git_meta_entries;
+        if (rejectSymlinksInTree(zio, sub, max_git_meta_depth, &remaining)) |issue| {
+            return treeIssueMessage("git refs", issue);
+        }
+    }
+    return null;
+}
+
+/// Recursively verifies that `dir` contains only regular files and real
+/// subdirectories (no symlinks or special entries), without ever following a
+/// symlink. Fails closed on depth/entry cap exhaustion or I/O error.
+fn rejectSymlinksInTree(
+    zio: std.Io,
+    dir: std.Io.Dir,
+    depth_left: usize,
+    remaining_entries: *usize,
+) ?TreeIssue {
+    var iter = dir.iterate();
+    while (true) {
+        const entry_opt = iter.next(zio) catch return .io_failed;
+        const entry = entry_opt orelse break;
+        if (remaining_entries.* == 0) return .entry_cap_exceeded;
+        remaining_entries.* -= 1;
+
+        const kind: std.Io.File.Kind = if (entry.kind == .unknown) blk: {
+            const st = dir.statFile(zio, entry.name, .{ .follow_symlinks = false }) catch return .io_failed;
+            break :blk st.kind;
+        } else entry.kind;
+
+        switch (kind) {
+            .sym_link => return .symlink,
+            .file => {},
+            .directory => {
+                if (depth_left == 0) return .depth_exceeded;
+                var child = dir.openDir(zio, entry.name, .{ .follow_symlinks = false, .iterate = true }) catch return .io_failed;
+                defer child.close(zio);
+                if (rejectSymlinksInTree(zio, child, depth_left - 1, remaining_entries)) |issue| {
+                    return issue;
+                }
+            },
+            else => return .unsupported_entry,
+        }
+    }
+    return null;
 }
 
 const ExpandIncludesResult = union(enum) {
@@ -1016,4 +1297,93 @@ test "readMacExcludes refuses symlinked .git/info/exclude and ignores repo core.
     try std.testing.expect(wt_res == .ok);
     const excludes = try readMacExcludes(arena, wt_res.ok, tmp_root);
     try std.testing.expect(std.mem.find(u8, excludes, "SECRET-DO-NOT-DISCLOSE") == null);
+}
+
+test "authenticateGitPointer rejects nested objects/pack, loose object, and ref symlinks while allowing real repos (fx/185)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const zio = io_mod.getIo();
+
+    try tmp.dir.createDirPath(zio, "priv");
+    try tmp.dir.createDirPath(zio, "work");
+    const priv = try io_mod.dirRealpathAlloc(arena, tmp.dir, "priv");
+    const work = try io_mod.dirRealpathAlloc(arena, tmp.dir, "work");
+
+    const env_map = try safe_git.environment(arena);
+    var init_env = env_map;
+    try init_env.put("GIT_AUTHOR_NAME", "Example");
+    try init_env.put("GIT_AUTHOR_EMAIL", "example@fx.invalid");
+    try init_env.put("GIT_COMMITTER_NAME", "Example");
+    try init_env.put("GIT_COMMITTER_EMAIL", "example@fx.invalid");
+
+    const process_group = @import("../shared/process_group.zig");
+    for ([_][]const u8{ priv, work }) |r| {
+        _ = try process_group.run(arena, zio, .{ .argv = &.{ "git", "-C", r, "init", "-q", "-b", "main" }, .environ_map = &init_env });
+        try io_mod.writeFileAtomic(arena, try std.Io.Dir.path.join(arena, &.{ r, "f.txt" }), "ok\n");
+        _ = try process_group.run(arena, zio, .{ .argv = &.{ "git", "-C", r, "add", "f.txt" }, .environ_map = &init_env });
+        _ = try process_group.run(arena, zio, .{ .argv = &.{ "git", "-C", r, "-c", "commit.gpgSign=false", "commit", "-q", "-m", "init" }, .environ_map = &init_env });
+    }
+
+    const work_git = try std.Io.Dir.path.join(arena, &.{ work, ".git" });
+    const priv_git = try std.Io.Dir.path.join(arena, &.{ priv, ".git" });
+
+    // Clean repo passes.
+    try std.testing.expectEqual(@as(?[]const u8, null), try authenticateGitPointer(arena, work, work_git, work_git));
+
+    // 1. Symlinked objects/pack inside real objects directory must fail.
+    const work_pack = try std.Io.Dir.path.join(arena, &.{ work_git, "objects", "pack" });
+    try std.Io.Dir.cwd().deleteTree(zio, work_pack);
+    {
+        var objs = try std.Io.Dir.openDirAbsolute(zio, try std.Io.Dir.path.join(arena, &.{ work_git, "objects" }), .{});
+        defer objs.close(zio);
+        try objs.symLink(zio, try std.Io.Dir.path.join(arena, &.{ priv_git, "objects", "pack" }), "pack", .{ .is_directory = true });
+    }
+    try std.testing.expect((try authenticateGitPointer(arena, work, work_git, work_git)) != null);
+
+    // Restore objects/pack as a real dir.
+    try std.Io.Dir.deleteFileAbsolute(zio, work_pack);
+    try std.Io.Dir.cwd().createDir(zio, work_pack, .fromMode(0o755));
+    try std.testing.expectEqual(@as(?[]const u8, null), try authenticateGitPointer(arena, work, work_git, work_git));
+
+    // 2. Symlinked loose object file inside objects/pack must fail.
+    {
+        var pack_dir = try std.Io.Dir.openDirAbsolute(zio, work_pack, .{});
+        defer pack_dir.close(zio);
+        try pack_dir.symLink(zio, try std.Io.Dir.path.join(arena, &.{ priv_git, "HEAD" }), "evil.pack", .{ .is_directory = false });
+    }
+    try std.testing.expect((try authenticateGitPointer(arena, work, work_git, work_git)) != null);
+    try std.Io.Dir.deleteFileAbsolute(zio, try std.Io.Dir.path.join(arena, &.{ work_pack, "evil.pack" }));
+
+    // 3. Symlinked refs/heads/main must fail.
+    const main_ref = try std.Io.Dir.path.join(arena, &.{ work_git, "refs", "heads", "main" });
+    var orig_ref_f = try std.Io.Dir.openFileAbsolute(zio, main_ref, .{});
+    const orig_ref_bytes = try io_mod.readFileToEnd(arena, &orig_ref_f, 1024);
+    orig_ref_f.close(zio);
+    try std.Io.Dir.deleteFileAbsolute(zio, main_ref);
+    {
+        var heads = try std.Io.Dir.openDirAbsolute(zio, try std.Io.Dir.path.join(arena, &.{ work_git, "refs", "heads" }), .{});
+        defer heads.close(zio);
+        try heads.symLink(zio, try std.Io.Dir.path.join(arena, &.{ priv_git, "refs", "heads", "main" }), "main", .{ .is_directory = false });
+    }
+    try std.testing.expect((try authenticateGitPointer(arena, work, work_git, work_git)) != null);
+    try std.Io.Dir.deleteFileAbsolute(zio, main_ref);
+    try io_mod.writeFileAtomic(arena, main_ref, orig_ref_bytes);
+
+    // 4. Symlinked HEAD must fail.
+    const head_path = try std.Io.Dir.path.join(arena, &.{ work_git, "HEAD" });
+    try std.Io.Dir.deleteFileAbsolute(zio, head_path);
+    {
+        var gdir = try std.Io.Dir.openDirAbsolute(zio, work_git, .{});
+        defer gdir.close(zio);
+        try gdir.symLink(zio, try std.Io.Dir.path.join(arena, &.{ priv_git, "HEAD" }), "HEAD", .{ .is_directory = false });
+    }
+    try std.testing.expect((try authenticateGitPointer(arena, work, work_git, work_git)) != null);
+    try std.Io.Dir.deleteFileAbsolute(zio, head_path);
+    try io_mod.writeFileAtomic(arena, head_path, "ref: refs/heads/main\n");
+
+    // 5. Restored clean repo passes again.
+    try std.testing.expectEqual(@as(?[]const u8, null), try authenticateGitPointer(arena, work, work_git, work_git));
 }
