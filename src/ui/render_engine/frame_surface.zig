@@ -788,6 +788,7 @@ test "a band painted while the screen shows another theme takes that theme's col
     const alloc = std.testing.allocator;
     var shadow = try shadowGrid(alloc, 8, 6);
     defer shadow.deinit();
+    try shadow.feed("\x1b[1;1H\x1b[31mS\x1b[0m");
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
     const dotmatrix = try shared_theme.parse(scratch.allocator(), shared_theme.namedTheme("dotmatrix").?.bytes(false), .{});
@@ -808,8 +809,9 @@ test "a band painted while the screen shows another theme takes that theme's col
     try reader.feed(dotmatrix.dim_style);
     try std.testing.expect(surface.cellAt(2, 2).?.style.fg.eql(reader.current_style.fg));
     try std.testing.expect(!surface.cellAt(2, 1).?.style.fg.eql(surface.cellAt(2, 2).?.style.fg));
-    // Shell rows are copied, not painted.
+    // Shell rows are copied, not painted, so they keep their own colors.
     try std.testing.expectEqual(paint_plan.CellOwner.preserved_shell, surface.cellAt(1, 1).?.owner);
+    try std.testing.expect(surface.cellAt(1, 1).?.style.fg.eql(.{ .indexed = 1 }));
 }
 
 test "frame surface initializes transcript footer and activity owners" {
