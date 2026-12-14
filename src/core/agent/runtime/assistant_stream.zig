@@ -193,6 +193,9 @@ pub const StreamChunkContext = struct {
     interrupted_source: std.ArrayList(u8) = .empty,
     response_started: bool = false,
     published_phase: ?types.TurnPhase = null,
+    /// This attempt published Running, which keeps steering waiting for the
+    /// step's tool calls until a Working ends it (`endToolsPhase`).
+    holds_tools_phase: bool = false,
     initial_line_prefix: std.ArrayList(u8) = .empty,
     provisional_statuses: runtime_tool_presentation.ProvisionalToolStatuses = .{},
     response_language_expected: ?response_language.Script = null,
@@ -335,6 +338,10 @@ pub const StreamChunkContext = struct {
         self.saw_visible_text_after_tool_start = false;
         self.first_model_output_at_ms = null;
         self.streamed_output_bytes = 0;
+        // The failed attempt's tool calls never run, so the next attempt,
+        // with its compaction and PreCompact hooks, starts out of the tools
+        // phase.
+        endToolsPhase(self);
         self.published_phase = null;
         try sendAssistantTail(self);
     }
@@ -477,6 +484,20 @@ pub fn publishTurnPhase(stream_ctx: *StreamChunkContext, phase: types.TurnPhase)
         return;
     };
     stream_ctx.published_phase = phase;
+    switch (phase) {
+        .running => stream_ctx.holds_tools_phase = true,
+        .working => stream_ctx.holds_tools_phase = false,
+        .thinking, .generating, .waiting_for_subagent => {},
+    }
+}
+
+/// Ends the tools phase this attempt's Running began, once none of its tool
+/// calls runs here: the attempt failed, or its reply ended with no call for
+/// fx to run, as when the provider ran its tool. A steer then cuts the turn
+/// short again, as in a reply with no tool call (worker_runtime.zig
+/// `applyToolBoundaryPhaseLocked`, libfx_steering.zig `noteToolsPhaseEnded`).
+pub fn endToolsPhase(stream_ctx: *StreamChunkContext) void {
+    if (stream_ctx.holds_tools_phase) publishTurnPhase(stream_ctx, .working);
 }
 
 pub fn onStreamToolInputChunk(ctx: *anyopaque, chunk: []const u8) void {

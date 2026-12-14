@@ -2517,7 +2517,10 @@ pub fn hideEntryInline(self: anytype, entry_id: u32) bool {
 fn noteRawChange(notebook: anytype, index: usize, bytes: []const u8, class: RawEntryClass) void {
     const raw = notebook.entries.items[index].raw_bytes;
     if (raw.class != class) return derived.noteMoved(notebook, index);
-    if (!std.mem.eql(u8, raw.bytes, bytes)) derived.noteAt(notebook, index);
+    if (std.mem.eql(u8, raw.bytes, bytes)) return;
+    // A command output entry's bytes change no action (`derived/floors.zig`).
+    if (class == .command_output) return derived.noteRowsAt(notebook, index);
+    derived.noteAt(notebook, index);
 }
 
 /// Notes a raw entry of `class` about to go in at `index`.
