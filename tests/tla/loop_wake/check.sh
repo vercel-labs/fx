@@ -9,6 +9,7 @@
 #   loop-wake-mutant-no-recheck            no read after the arm                 EveryEventDrawn
 #   loop-wake-mutant-wake-before-enqueue   the wake written before the event     EveryEventDrawn
 #   loop-wake-mutant-always-wake           a byte for every event                OneWakePerArm
+#   loop-wake-mutant-page-short-no-arm     the page polled for with no arm       PageNeverWaits
 #
 # Usage: ./check.sh [config ...]. TLC_WORKERS sets TLC's worker count.
 set -eu
@@ -22,4 +23,5 @@ LoopWake loop-wake-mutant-recheck-before-arm EveryEventDrawn -deadlock
 LoopWake loop-wake-mutant-no-recheck EveryEventDrawn -deadlock
 LoopWake loop-wake-mutant-wake-before-enqueue EveryEventDrawn -deadlock
 LoopWake loop-wake-mutant-always-wake OneWakePerArm -deadlock
+LoopWake loop-wake-mutant-page-short-no-arm PageNeverWaits -deadlock
 VERDICTS
