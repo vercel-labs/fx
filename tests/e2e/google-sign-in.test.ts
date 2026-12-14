@@ -1532,8 +1532,11 @@ tmuxTest(
     await run.session.sendKeys("C-u");
     await run.session.sendLiteral("   ");
     await run.session.sendKeys("Enter");
-    // No Ctrl+U: the blanks must not stand in front of the command.
-    await run.session.sendText("/provider");
+    // No Ctrl+U: the Enter leaves no blanks in front of the command, so the
+    // composer reads exactly "/provider".
+    await run.session.sendLiteral("/provider");
+    await run.session.waitForPane((value) => composerRow(value) === "┃ /provider", TIMEOUT);
+    await run.session.sendKeys("Enter");
     await switchToGatewayAndSendAgain(run);
   },
   90_000,
