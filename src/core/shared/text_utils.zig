@@ -4731,6 +4731,24 @@ test "the key rule's words hold each spelling once" {
     }
 }
 
+test "endsWithSecretKeyPart finds a name or part of the key rule only at the end, in any case" {
+    const ending = [_][]const u8{ "api_key", "x-API-KEY", "my_Token", "PRIVATEKEY", "db_passwd", "DatabaseUrl", "Access-Key", "client_SECRET" };
+    for (ending) |text| try std.testing.expect(endsWithSecretKeyPart(text));
+    const not_ending = [_][]const u8{ "", "y", "Y", "api_keys", "token_", "secretx", "api_ke", "passwd1", "key" };
+    for (not_ending) |text| try std.testing.expect(!endsWithSecretKeyPart(text));
+    // Every word of the key rule, in upper case, ends a text, so the
+    // last-byte filter lets each through.
+    inline for (secret_key_words) |word| {
+        const upper = comptime blk: {
+            var buf: [word.len]u8 = undefined;
+            _ = std.ascii.upperString(&buf, word);
+            break :blk buf;
+        };
+        try std.testing.expect(endsWithSecretKeyPart("x" ++ upper));
+        try std.testing.expect(endsWithSecretKeyPart(word));
+    }
+}
+
 test "hasSecretKeyPart finds the key rule's names and parts with any separator and in any case" {
     const secret = [_][]const u8{ "client_secret", "API_TOKEN", "x-api-key", "privateKey", "Access-Key", "db_passwd", "DATABASE_URL", "databaseUrl", "max_tokens" };
     for (secret) |word| try std.testing.expect(hasSecretKeyPart(word));
