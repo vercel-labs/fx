@@ -3240,9 +3240,9 @@ const cover_work_floor = 64 * 1024;
 /// value that runs into the next line and ends at the next field's opening
 /// quote, would hide that field's key and show its value. It looks for a
 /// secret at each unit of the span, as it grows, and a line inside it starts
-/// after each line break it reads. The rules read their values within the
-/// read budget (`Segment.takeWork`), and each key or token value it finds
-/// pays its length from the same budget, so a run such as `TOKEN=TOKEN=...`,
+/// after each line break it reads. Each secret it finds pays its length from
+/// the read budget (`Segment.takeWork`), which the password rules also read
+/// within, so a run such as `TOKEN=TOKEN=...` or a line of `Cookie:` headers,
 /// whose values all reach its end, costs time in proportion to its length.
 /// When the budget runs out the span runs to its segment's end, `inexact`, so
 /// it fails closed.
@@ -3263,7 +3263,7 @@ fn coverSecrets(span_seg: Segment, span: SecretSpan) SecretSpan {
         const inner = findKnownSecretSpan(seg.text, at) orelse matchesPasswordOrCookie(rule);
         if (inner) |found| {
             const inner_end = found.prefix_end + found.value_len;
-            if (!found.structured and !seg.takeWork(inner_end - at)) {
+            if (!seg.takeWork(inner_end -| at)) {
                 covered.value_len = seg.end - covered.prefix_end;
                 covered.inexact = true;
                 return covered;
@@ -6571,6 +6571,15 @@ test "an assignment value that ends in a nested assignment's name is masked thro
     const chain = try std.mem.concat(arena, u8, &.{ names, "x=\"opaque secret+value\" after" });
     for ([_][]const u8{ try maskSecrets(arena, chain), try maskSecretsCutShort(arena, chain) }) |masked| {
         try std.testing.expect(std.mem.find(u8, masked, "opaque") == null);
+    }
+
+    // So does a long line of cookie headers, each of whose values runs to
+    // the line's end.
+    const headers = try arena.alloc(u8, 12 * 100_000);
+    for (0..100_000) |i| @memcpy(headers[12 * i ..][0..12], "Cookie: a=b ");
+    for ([_][]const u8{ try maskSecrets(arena, headers), try maskSecretsCutShort(arena, headers) }) |masked| {
+        try std.testing.expect(std.mem.startsWith(u8, masked, "Cookie: [redacted]"));
+        try std.testing.expect(std.mem.find(u8, masked, "a=b") == null);
     }
 
     // A cookie inside a quoted value can end at the quote that opens a later
