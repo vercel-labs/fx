@@ -239,6 +239,29 @@ pub const TerminalState = struct {
         self.typeahead = .{};
         if (!found.canonical or !found.cr_to_nl) return;
         self.typeahead = typeaheadFromQueue(found, queuedInputBytes(self.stdin_fd));
+        self.holdTypeahead();
+    }
+
+    /// Reads the type-ahead into its hold now, while every byte of it waits
+    /// in the tty. A type-ahead that leaves nothing to hand on, such as one
+    /// of escape sequences and an Enter, is then done before the first
+    /// `read`, which would otherwise wait for the next key with no frame
+    /// drawn, as on a resume from a job-control stop.
+    fn holdTypeahead(self: *TerminalState) void {
+        while (self.typeahead.holding()) {
+            const n = self.readTty(self.typeahead.holdSpace()) catch |err| {
+                debug_trace.logf("input", "event=typeahead_dropped reason=read_failed err={s} bytes={d}", .{ @errorName(err), self.typeahead.left });
+                self.typeahead = .{};
+                return;
+            };
+            if (n == 0) {
+                debug_trace.logf("input", "event=typeahead_dropped reason=terminal_gone bytes={d}", .{self.typeahead.left});
+                self.typeahead = .{};
+                return;
+            }
+            self.typeahead.took(n);
+        }
+        self.traceTypeaheadSequences();
     }
 
     pub fn disableRawMode(self: *TerminalState) void {
@@ -539,23 +562,34 @@ pub const TerminalState = struct {
         if (comptime builtin.target.os.tag == .wasi) {
             return std.Io.File.stdin().readStreaming(io_mod.getIo(), &.{out});
         }
-        // Cooked type-ahead goes on as one paste (`cooked_typeahead.zig`):
-        // its markers and first bytes wait in fx, the rest in the tty.
+        // Cooked type-ahead goes on as one paste of its text, without its
+        // escape sequences (`cooked_typeahead.zig`): its markers and held
+        // bytes wait in fx, the rest in the tty.
         while (true) {
             if (self.typeahead.waiting()) return self.typeahead.handOn(out);
             if (self.typeahead.holding()) {
                 const n = try self.readTty(self.typeahead.holdSpace());
                 if (n == 0) return 0;
                 self.typeahead.took(n);
+                self.traceTypeaheadSequences();
                 continue;
             }
             const n = try self.readTty(out[0..self.typeahead.readLimit(out.len)]);
             if (n == 0) return 0;
             const kept = self.typeahead.take(out[0..n]);
+            self.traceTypeaheadSequences();
             // Type-ahead that kept nothing, such as its final line feed,
             // hands on nothing: its end marker or the next bytes follow.
             if (kept > 0) return kept;
         }
+    }
+
+    /// Says, once the type-ahead was read, how many escape sequences it
+    /// dropped, terminal replies among them, by count and never by content.
+    fn traceTypeaheadSequences(self: *TerminalState) void {
+        const dropped = self.typeahead.report() orelse return;
+        if (dropped == 0) return;
+        debug_trace.logf("input", "event=typeahead_sequences_dropped count={d}", .{dropped});
     }
 
     fn readTty(self: TerminalState, out: []u8) !usize {
@@ -1031,7 +1065,8 @@ test "lines typed before raw mode read as one paste that sends nothing, and keys
     try waitTestInput(pty.slave);
     try terminal.enableRawMode();
     defer terminal.disableRawMode();
-    try std.testing.expectEqual(@as(usize, 11), terminal.typeahead.left);
+    // The type-ahead went to its hold at once, and its paste waits in fx.
+    try std.testing.expect(terminal.typeahead.waiting());
 
     // Typed after raw mode turned on: Enter, Ctrl+J, then a paste.
     const later = "\r\n\x1b[200~p\nq\x1b[201~";
@@ -1048,6 +1083,70 @@ test "lines typed before raw mode read as one paste that sends nothing, and keys
         len += try terminal.read(got[len..][0..1]);
     }
     try std.testing.expectEqualStrings(expected, got[0..len]);
+}
+
+test "terminal replies and other escape sequences queued before raw mode are dropped whole, and the typed text reads as one paste" {
+    if (comptime !test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = test_pty.TestPty.open() catch return error.SkipZigTest;
+    defer pty.close();
+    var terminal = TerminalState{ .stdin_fd = pty.slave };
+    try terminal.captureOriginalTermios();
+
+    // A color-scheme report that came before raw mode, typed text around a
+    // background color reply, a kitty Enter and a paste end inside it, and
+    // the Enter that ended the line.
+    try writeTestBytes(pty.master, "\x1b[?997;1nhi\x1b]11;rgb:0000/0000/0000\x1b\\x\x1b[13u\x1b[201~y\r");
+    try waitTestInput(pty.slave);
+    try terminal.enableRawMode();
+    defer terminal.disableRawMode();
+    try std.testing.expect(terminal.typeahead.waiting());
+
+    const later = "\r";
+    try writeTestBytes(pty.master, later);
+    const expected = "\x1b[200~hixy\x1b[201~" ++ later;
+    var got: [64]u8 = undefined;
+    var len: usize = 0;
+    while (len < expected.len) {
+        try std.testing.expect((try terminal.pollInput(5_000)).readable);
+        len += try terminal.read(got[len..][0..1]);
+    }
+    try std.testing.expectEqualStrings(expected, got[0..len]);
+}
+
+test "replies queued while fx was stopped hand on nothing when it resumes, so no digit of theirs answers an approval" {
+    if (comptime !test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = test_pty.TestPty.open() catch return error.SkipZigTest;
+    defer pty.close();
+    var terminal = TerminalState{ .stdin_fd = pty.slave };
+    try terminal.captureOriginalTermios();
+    try terminal.enableRawMode();
+    // Job control stops fx: its terminal goes back to the cooked mode found.
+    terminal.disableRawMode();
+
+    // vercel-labs/fx/168: a private CSI past the key decoder's 32-byte
+    // discard bound that ends in digits, an OSC 11 with no color, and the
+    // Enter that a person typed.
+    try writeTestBytes(pty.master, "\x1b[?1111111111111111111111111111111111111111n\x1b]11;1\x07\r");
+    try waitTestInput(pty.slave);
+    // As `resumeTerminalAfterJobControl` does (`app_lifecycle.zig`).
+    try terminal.captureOriginalTermios();
+    try terminal.enableRawMode();
+    defer terminal.disableRawMode();
+    // All of it was read and dropped at the switch: nothing waits in fx or
+    // in the tty, so no read waits on it with no frame drawn.
+    try std.testing.expect(!terminal.typeahead.waiting());
+    try std.testing.expect(!(try terminal.pollInput(0)).readable);
+
+    // A key typed after the resume reads as it came, and nothing before it.
+    try writeTestBytes(pty.master, "z");
+    var got: [8]u8 = undefined;
+    try std.testing.expect((try terminal.pollInput(5_000)).readable);
+    var len = try terminal.read(&got);
+    while (len < 1) {
+        try std.testing.expect((try terminal.pollInput(5_000)).readable);
+        len += try terminal.read(got[len..]);
+    }
+    try std.testing.expectEqualStrings("z", got[0..len]);
 }
 
 /// Queues "a\n" in a tty whose found mode `adjust` changed, turns raw mode
