@@ -18,7 +18,6 @@ const max_exclude_bytes: usize = 256 * 1024;
 const max_bundle_bytes: usize = 256 * 1024 * 1024;
 const max_patch_bytes: usize = 64 * 1024 * 1024;
 const max_patch_path_bytes: usize = 4096;
-const max_symlink_target_bytes: usize = 4096;
 const max_git_meta_depth: usize = 16;
 const max_git_meta_entries: usize = 500_000;
 
@@ -676,12 +675,19 @@ fn computeWorktreeTree(
             if (idx > 0) nul_list.writer.writeByte(0) catch return error.OutOfMemory;
             nul_list.writer.writeAll(rel) catch return error.OutOfMemory;
         }
+        // Treat every NUL-delimited path literally so an ignored filename like
+        // `:(exclude)...` or `:!...` cannot act as a Git pathspec and pull in
+        // unrelated ignored secrets (`vercel-labs/fx/215`).
+        const inc_env = [_]safe_git.EnvOverride{
+            .{ .name = "GIT_INDEX_FILE", .value = tmp_index },
+            .{ .name = "GIT_LITERAL_PATHSPECS", .value = "1" },
+        };
         const inc_run = try safe_git.runHardened(
             arena,
             ready,
             top,
-            &.{ "add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul" },
-            &env_override,
+            &.{ "--literal-pathspecs", "add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul" },
+            &inc_env,
             nul_list.written(),
             scratch_dir,
             limits,
@@ -972,42 +978,19 @@ fn findDefaultRemoteRef(arena: Allocator, wt: WorktreeInfo, limits: safe_git.Lim
 /// linear O(N) pass with strict length bounds (`vercel-labs/fx/72`):
 /// - Rejects patches larger than `max_patch_bytes` and paths longer than `max_patch_path_bytes`.
 /// - Rejects any target path leaving the worktree (`..`, leading `/`, `.git`).
-const max_symlink_hops: usize = 40;
-const max_patch_symlinks: usize = 1024;
-const max_symlink_path_components: usize = 512;
-
-const PatchSymlink = struct {
-    rel_path: []const u8,
-    target: []const u8,
-};
-
-const PatchSymlinkState = enum {
-    not_in_patch,
-    deleted_or_non_symlink,
-    symlink,
-};
-
-/// Validates a unified git diff patch for pull safety, including composed
-/// symlink chains across patch entries (`vercel-labs/fx/197`).
+/// Validates a unified git diff patch for pull safety (`vercel-labs/fx/197`).
+/// Refuses paths outside the worktree or inside `.git`, and unconditionally
+/// refuses any added or modified symlink (`120000`) rather than relying on
+/// lexical path arithmetic. Deleting an existing symlink remains allowed.
 /// Returns `null` when safe, or a short reason string when refused.
 pub fn validatePullPatch(patch_bytes: []const u8) ?[]const u8 {
     return validatePullPatchInWorktree(patch_bytes, null);
 }
 
-/// Validates a unified git diff patch against both patch-defined symlinks and,
-/// when `worktree_root` is non-null, existing symlinks in the host worktree
-/// (`vercel-labs/fx/197`).
-pub fn validatePullPatchInWorktree(patch_bytes: []const u8, worktree_root: ?[]const u8) ?[]const u8 {
+/// Validates a unified git diff patch for pull safety (`vercel-labs/fx/197`).
+pub fn validatePullPatchInWorktree(patch_bytes: []const u8, _: ?[]const u8) ?[]const u8 {
     if (patch_bytes.len > max_patch_bytes) return "patch exceeds maximum size limit";
 
-    var patch_symlinks_buf: [max_patch_symlinks]PatchSymlink = undefined;
-    var patch_symlinks_len: usize = 0;
-    var non_symlink_paths_buf: [max_patch_symlinks][]const u8 = undefined;
-    var non_symlink_paths_len: usize = 0;
-
-    var current_rel_path: ?[]const u8 = null;
-    var creates_or_edits_symlink = false;
-    var symlink_added_lines: usize = 0;
     var deleting_file = false;
     var in_hunk = false;
 
@@ -1015,9 +998,6 @@ pub fn validatePullPatchInWorktree(patch_bytes: []const u8, worktree_root: ?[]co
     while (it.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
         if (std.mem.startsWith(u8, line, "diff --git ")) {
-            current_rel_path = null;
-            creates_or_edits_symlink = false;
-            symlink_added_lines = 0;
             deleting_file = false;
             in_hunk = false;
             continue;
@@ -1026,11 +1006,9 @@ pub fn validatePullPatchInWorktree(patch_bytes: []const u8, worktree_root: ?[]co
             const p = line[4..];
             if (std.mem.eql(u8, p, "/dev/null")) {
                 deleting_file = true;
-                current_rel_path = null;
             } else {
                 const rel = stripGitDiffPrefix(p, "b/");
                 if (!isSafeRelativePatchPath(rel)) return "patch targets an unsafe path outside the worktree or inside .git";
-                current_rel_path = rel;
             }
             continue;
         }
@@ -1039,10 +1017,6 @@ pub fn validatePullPatchInWorktree(patch_bytes: []const u8, worktree_root: ?[]co
             if (!std.mem.eql(u8, p, "/dev/null")) {
                 const rel = stripGitDiffPrefix(p, "a/");
                 if (!isSafeRelativePatchPath(rel)) return "patch references an unsafe path outside the worktree or inside .git";
-                if (deleting_file and non_symlink_paths_len < max_patch_symlinks) {
-                    non_symlink_paths_buf[non_symlink_paths_len] = rel;
-                    non_symlink_paths_len += 1;
-                }
             }
             continue;
         }
@@ -1051,226 +1025,19 @@ pub fn validatePullPatchInWorktree(patch_bytes: []const u8, worktree_root: ?[]co
                 deleting_file = true;
                 continue;
             }
-            // Refuse all added or modified symlinks on pull (`vercel-labs/fx/197`)
-            // rather than relying on lexical depth arithmetic over symlink chains.
             if (!deleting_file and (std.mem.startsWith(u8, line, "new file mode 120000") or
                 std.mem.startsWith(u8, line, "new mode 120000") or
                 (std.mem.startsWith(u8, line, "index ") and std.mem.endsWith(u8, line, " 120000"))))
             {
                 return "patch adds or modifies a symlink, which pull refuses for worktree safety";
             }
-            if (std.mem.startsWith(u8, line, "GIT binary patch")) {
-                if (creates_or_edits_symlink and !deleting_file) {
-                    return "patch contains a binary symlink entry whose target cannot be verified";
-                }
-                continue;
-            }
             if (std.mem.startsWith(u8, line, "@@ ")) {
                 in_hunk = true;
-                if (!creates_or_edits_symlink and !deleting_file) {
-                    if (current_rel_path) |rel| {
-                        if (non_symlink_paths_len < max_patch_symlinks) {
-                            non_symlink_paths_buf[non_symlink_paths_len] = rel;
-                            non_symlink_paths_len += 1;
-                        }
-                    }
-                }
                 continue;
             }
-        } else if (creates_or_edits_symlink and !deleting_file) {
-            if (std.mem.startsWith(u8, line, "+") and !std.mem.startsWith(u8, line, "+++ ")) {
-                symlink_added_lines += 1;
-                if (symlink_added_lines > 1) {
-                    return "patch contains a malformed multi-line symlink target";
-                }
-                const rel = current_rel_path orelse {
-                    return "patch contains a symlink hunk without a target path";
-                };
-                const target = line[1..];
-                if (!isSafeSymlinkTargetDepth(parentDepth(rel), target)) {
-                    return "patch creates or modifies a symlink pointing outside the worktree or into .git";
-                }
-                if (patch_symlinks_len >= max_patch_symlinks) {
-                    return "patch contains too many symlink entries to verify safely";
-                }
-                patch_symlinks_buf[patch_symlinks_len] = .{ .rel_path = rel, .target = target };
-                patch_symlinks_len += 1;
-            } else if (std.mem.startsWith(u8, line, "@@ ")) {
-                continue;
-            }
-        }
-    }
-
-    const patch_symlinks = patch_symlinks_buf[0..patch_symlinks_len];
-    const non_symlinks = non_symlink_paths_buf[0..non_symlink_paths_len];
-    for (patch_symlinks) |link| {
-        if (!resolveSymlinkWithinWorktree(link.rel_path, link.target, patch_symlinks, non_symlinks, worktree_root)) {
-            return "patch creates or modifies a symlink chain resolving outside the worktree or into .git";
         }
     }
     return null;
-}
-
-fn lookupPatchSymlink(
-    rel_path: []const u8,
-    patch_symlinks: []const PatchSymlink,
-    non_symlinks: []const []const u8,
-) struct { state: PatchSymlinkState, target: []const u8 } {
-    // Later entries in the patch win if a path appears more than once.
-    var i: usize = patch_symlinks.len;
-    while (i > 0) {
-        i -= 1;
-        if (std.mem.eql(u8, patch_symlinks[i].rel_path, rel_path)) {
-            return .{ .state = .symlink, .target = patch_symlinks[i].target };
-        }
-    }
-    for (non_symlinks) |p| {
-        if (std.mem.eql(u8, p, rel_path)) {
-            return .{ .state = .deleted_or_non_symlink, .target = "" };
-        }
-    }
-    return .{ .state = .not_in_patch, .target = "" };
-}
-
-/// Resolves a symlink `(link_rel_path -> initial_target)` component by component
-/// through both patch-defined symlinks and existing host worktree symlinks,
-/// enforcing that no step escapes the worktree root, enters `.git`, or loops
-/// (`vercel-labs/fx/197`).
-fn resolveSymlinkWithinWorktree(
-    link_rel_path: []const u8,
-    initial_target: []const u8,
-    patch_symlinks: []const PatchSymlink,
-    non_symlinks: []const []const u8,
-    worktree_root: ?[]const u8,
-) bool {
-    var resolved: [max_symlink_path_components][]const u8 = undefined;
-    var resolved_len: usize = 0;
-
-    // Seed with the canonical parent components of `link_rel_path` (resolving
-    // any symlinked parent directories too).
-    var pending: [max_symlink_path_components][]const u8 = undefined;
-    var pending_len: usize = 0;
-    // Storage for host readLink targets expanded during this resolution.
-    var host_target_storage: [16 * 1024]u8 = undefined;
-    var host_target_used: usize = 0;
-
-    // Build initial pending queue in reverse stack order (top = next segment):
-    // parent segments of `link_rel_path` followed by segments of `initial_target`.
-    var temp_segs: [max_symlink_path_components][]const u8 = undefined;
-    var temp_len: usize = 0;
-    if (std.Io.Dir.path.dirname(link_rel_path)) |parent| {
-        var pit = std.mem.splitScalar(u8, parent, '/');
-        while (pit.next()) |seg| {
-            if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
-            if (temp_len >= max_symlink_path_components) return false;
-            temp_segs[temp_len] = seg;
-            temp_len += 1;
-        }
-    }
-    var tit = std.mem.splitScalar(u8, initial_target, '/');
-    while (tit.next()) |seg| {
-        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
-        if (temp_len >= max_symlink_path_components) return false;
-        temp_segs[temp_len] = seg;
-        temp_len += 1;
-    }
-    while (temp_len > 0) {
-        temp_len -= 1;
-        pending[pending_len] = temp_segs[temp_len];
-        pending_len += 1;
-    }
-
-    var hops: usize = 0;
-    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var abs_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const zio = io_mod.getIo();
-
-    while (pending_len > 0) {
-        pending_len -= 1;
-        const seg = pending[pending_len];
-        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
-        if (std.ascii.eqlIgnoreCase(seg, ".git")) return false;
-        if (std.mem.eql(u8, seg, "..")) {
-            if (resolved_len == 0) return false;
-            resolved_len -= 1;
-            continue;
-        }
-
-        // Form relative path of candidate `resolved + [seg]`.
-        var rel_len: usize = 0;
-        for (resolved[0..resolved_len]) |comp| {
-            if (rel_len + comp.len + 1 >= path_buf.len) return false;
-            @memcpy(path_buf[rel_len .. rel_len + comp.len], comp);
-            rel_len += comp.len;
-            path_buf[rel_len] = '/';
-            rel_len += 1;
-        }
-        if (rel_len + seg.len >= path_buf.len) return false;
-        @memcpy(path_buf[rel_len .. rel_len + seg.len], seg);
-        rel_len += seg.len;
-        const candidate_rel = path_buf[0..rel_len];
-
-        // Check if `candidate_rel` is a symlink (in patch overlay or host worktree).
-        var expanded_target: ?[]const u8 = null;
-        const patch_hit = lookupPatchSymlink(candidate_rel, patch_symlinks, non_symlinks);
-        switch (patch_hit.state) {
-            .symlink => expanded_target = patch_hit.target,
-            .deleted_or_non_symlink => {},
-            .not_in_patch => {
-                if (worktree_root) |wt_root| {
-                    if (wt_root.len + 1 + rel_len < abs_buf.len) {
-                        @memcpy(abs_buf[0..wt_root.len], wt_root);
-                        abs_buf[wt_root.len] = '/';
-                        @memcpy(abs_buf[wt_root.len + 1 .. wt_root.len + 1 + rel_len], candidate_rel);
-                        const abs_path = abs_buf[0 .. wt_root.len + 1 + rel_len];
-                        if (std.Io.Dir.cwd().statFile(zio, abs_path, .{ .follow_symlinks = false })) |st| {
-                            if (st.kind == .sym_link) {
-                                var link_tmp: [max_symlink_target_bytes]u8 = undefined;
-                                const link_len = std.Io.Dir.cwd().readLink(zio, abs_path, &link_tmp) catch return false;
-                                if (host_target_used + link_len > host_target_storage.len) return false;
-                                @memcpy(host_target_storage[host_target_used .. host_target_used + link_len], link_tmp[0..link_len]);
-                                expanded_target = host_target_storage[host_target_used .. host_target_used + link_len];
-                                host_target_used += link_len;
-                            }
-                        } else |err| switch (err) {
-                            error.FileNotFound, error.NotDir => {},
-                            else => return false,
-                        }
-                    }
-                }
-            },
-        }
-
-        if (expanded_target) |sym_target| {
-            hops += 1;
-            if (hops > max_symlink_hops) return false;
-            if (sym_target.len == 0 or sym_target.len > max_symlink_target_bytes) return false;
-            if (sym_target[0] == '/' or sym_target[0] == '\\') return false;
-            if (std.mem.findScalar(u8, sym_target, 0) != null) return false;
-
-            // Push target's segments onto the pending stack (relative to `resolved`).
-            var sub_segs: [max_symlink_path_components][]const u8 = undefined;
-            var sub_len: usize = 0;
-            var sit = std.mem.splitScalar(u8, sym_target, '/');
-            while (sit.next()) |s| {
-                if (s.len == 0 or std.mem.eql(u8, s, ".")) continue;
-                if (sub_len >= max_symlink_path_components) return false;
-                sub_segs[sub_len] = s;
-                sub_len += 1;
-            }
-            while (sub_len > 0) {
-                sub_len -= 1;
-                if (pending_len >= max_symlink_path_components) return false;
-                pending[pending_len] = sub_segs[sub_len];
-                pending_len += 1;
-            }
-        } else {
-            if (resolved_len >= max_symlink_path_components) return false;
-            resolved[resolved_len] = seg;
-            resolved_len += 1;
-        }
-    }
-    return true;
 }
 
 fn stripGitDiffPrefix(raw: []const u8, prefix: []const u8) []const u8 {
@@ -1292,38 +1059,6 @@ fn isSafeRelativePatchPath(rel: []const u8) bool {
         if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
         if (std.mem.eql(u8, seg, "..")) return false;
         if (std.ascii.eqlIgnoreCase(seg, ".git")) return false;
-    }
-    return true;
-}
-
-fn parentDepth(link_rel_path: []const u8) isize {
-    var depth: isize = 0;
-    if (std.Io.Dir.path.dirname(link_rel_path)) |parent| {
-        var pit = std.mem.splitScalar(u8, parent, '/');
-        while (pit.next()) |seg| {
-            if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
-            depth += 1;
-        }
-    }
-    return depth;
-}
-
-fn isSafeSymlinkTargetDepth(initial_depth: isize, target: []const u8) bool {
-    if (target.len == 0 or target.len > max_symlink_target_bytes) return false;
-    if (target[0] == '/' or target[0] == '\\') return false;
-    if (std.mem.findScalar(u8, target, 0) != null) return false;
-
-    var depth = initial_depth;
-    var tit = std.mem.splitScalar(u8, target, '/');
-    while (tit.next()) |seg| {
-        if (seg.len == 0 or std.mem.eql(u8, seg, ".")) continue;
-        if (std.ascii.eqlIgnoreCase(seg, ".git")) return false;
-        if (std.mem.eql(u8, seg, "..")) {
-            depth -= 1;
-            if (depth < 0) return false;
-        } else {
-            depth += 1;
-        }
     }
     return true;
 }
@@ -1882,4 +1617,54 @@ test "validatePullPatch rejects composed symlink chains escaping the worktree (f
         \\
     ;
     try std.testing.expect(validatePullPatchInWorktree(added_chain, wt_root) != null);
+}
+
+test "inspectWorktree treats ignored filenames matching include globs as literal paths, never Git pathspecs (fx/215)" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const zio = io_mod.getIo();
+
+    try tmp.dir.createDirPath(zio, "repo");
+    const repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
+
+    var init_env = try safe_git.environment(arena);
+    try init_env.put("GIT_AUTHOR_NAME", "fx-test");
+    try init_env.put("GIT_AUTHOR_EMAIL", "example@fx.invalid");
+    try init_env.put("GIT_COMMITTER_NAME", "fx-test");
+    try init_env.put("GIT_COMMITTER_EMAIL", "example@fx.invalid");
+
+    const process_group = @import("../shared/process_group.zig");
+    _ = try process_group.run(arena, zio, .{ .argv = &.{ "git", "-C", repo, "init", "-q", "-b", "main" }, .environ_map = &init_env });
+    try io_mod.writeFileAtomic(arena, try std.Io.Dir.path.join(arena, &.{ repo, ".gitignore" }), "secret.env\n*.inc\n");
+    try io_mod.writeFileAtomic(arena, try std.Io.Dir.path.join(arena, &.{ repo, "tracked.txt" }), "ok\n");
+    _ = try process_group.run(arena, zio, .{ .argv = &.{ "git", "-C", repo, "add", ".gitignore", "tracked.txt" }, .environ_map = &init_env });
+    _ = try process_group.run(arena, zio, .{ .argv = &.{ "git", "-C", repo, "-c", "commit.gpgSign=false", "commit", "-q", "-m", "init" }, .environ_map = &init_env });
+
+    try io_mod.writeFileAtomic(arena, try std.Io.Dir.path.join(arena, &.{ repo, "secret.env" }), "TOP-SECRET-215\n");
+    try io_mod.writeFileAtomic(arena, try std.Io.Dir.path.join(arena, &.{ repo, ":(exclude)other.inc" }), "crafted\n");
+
+    const inspected = try inspectWorktree(arena, repo, &.{"*.inc"});
+    const wt = switch (inspected) {
+        .ok => |w| w,
+        else => return error.TestUnexpectedResult,
+    };
+    const ls_tree = try safe_git.runHardened(
+        arena,
+        wt.ready,
+        wt.top,
+        &.{ "ls-tree", "-r", "--name-only", wt.tree_oid },
+        &.{},
+        null,
+        null,
+        .{},
+    );
+    const names = switch (ls_tree.result) {
+        .ok => |s| s,
+        .failed => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(std.mem.find(u8, names, "secret.env") == null);
+    try std.testing.expect(std.mem.find(u8, names, ":(exclude)other.inc") != null);
 }
