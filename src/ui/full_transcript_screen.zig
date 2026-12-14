@@ -5482,8 +5482,20 @@ const PagedLiteralCommandRecord = struct {
     last_unit: ?LastUnit = null,
 
     /// Where a character starts in the row, its bytes, its own width, and
-    /// the width the row gave it.
-    const LastUnit = struct { start: usize, len: usize, own_width: u16, width: u16 };
+    /// the width the row gave it. `joined` holds it and the marks after it
+    /// in the row's bytes up to `folded_end`, and `crosses_tab` tells if a
+    /// tab comes among them. A character holds at most `max_unit_bytes`, so
+    /// `joined` keeps no more.
+    const LastUnit = struct {
+        start: usize,
+        len: usize,
+        own_width: u16,
+        width: u16,
+        folded_end: usize,
+        joined: [display_width.max_unit_bytes]u8 = undefined,
+        joined_len: usize,
+        crosses_tab: bool = false,
+    };
 
     /// Where `count` tabs drew their `len` spaces in a row, from `start`. A
     /// tab breaks no word, so the spaces are no break, and the held rows go
@@ -5550,7 +5562,7 @@ const PagedLiteralCommandRecord = struct {
             if (byte == ' ') {
                 try self.appendSpace(alloc);
             } else if (width_usize == 0) {
-                try self.placeAgainForMarksAfterTabs(alloc, text[offset..display_width.nonAsciiMarksEnd(text, offset)]);
+                try self.placeAgainForMarksAfterTabs(alloc, text, offset);
                 try self.appendZeroWidthUnit(alloc, text[offset .. offset + unit.byte_len]);
             } else {
                 self.zero_width_run_bytes = 0;
@@ -5800,40 +5812,56 @@ const PagedLiteralCommandRecord = struct {
         const width = if (replaced) 1 else if (at_row_end) fit_width else unit_width;
         self.row_width += width;
         self.row_has_word = true;
-        self.last_unit = if (replaced) null else .{ .start = start, .len = bytes.len, .own_width = unit_width, .width = width };
+        self.last_unit = null;
+        // A character that fills `max_unit_bytes` takes no more marks.
+        if (replaced or bytes.len >= display_width.max_unit_bytes) return;
+        var last: LastUnit = .{
+            .start = start,
+            .len = bytes.len,
+            .own_width = unit_width,
+            .width = width,
+            .folded_end = self.row.items.len,
+            .joined_len = bytes.len,
+        };
+        @memcpy(last.joined[0..bytes.len], bytes);
+        self.last_unit = last;
     }
 
-    /// Before `marks`, zero-width marks that come after the row's last
-    /// character, its tabs that drew nothing, and its marks so far, places
-    /// that character again when the screen joins them into a wider one, as
-    /// U+20E3 makes `1`, a tab, and U+FE0F one 2-column keycap: with the
-    /// width the shared wrap gives it, and then its tabs and marks again
-    /// (FXC-4388).
-    fn placeAgainForMarksAfterTabs(self: *PagedLiteralCommandRecord, alloc: Allocator, marks: []const u8) !void {
-        const last = self.last_unit orelse return;
-        const after = self.row.items[last.start + last.len ..];
-        var crosses_tab = false;
-        for (after) |byte| {
+    /// Before the zero-width marks at `text[offset..]`, which come after the
+    /// row's last character, its tabs that drew nothing, and its marks so
+    /// far, places that character again when the screen joins them into a
+    /// wider one, as U+20E3 makes `1`, a tab, and U+FE0F one 2-column
+    /// keycap: with the width the shared wrap gives it, and then its tabs
+    /// and marks again (FXC-4388).
+    fn placeAgainForMarksAfterTabs(self: *PagedLiteralCommandRecord, alloc: Allocator, text: []const u8, offset: usize) !void {
+        const held = if (self.last_unit) |*last_unit| last_unit else return;
+        // Each byte the row took since the last mark joins once, so a long
+        // run of marks costs no more for each mark than a short one.
+        for (self.row.items[held.folded_end..]) |byte| {
             if (byte == '\t') {
-                crosses_tab = true;
-            } else if (byte < 0x80) return;
+                held.crosses_tab = true;
+            } else if (byte < 0x80) {
+                // No mark past an ASCII byte joins the character.
+                self.last_unit = null;
+                return;
+            } else if (held.joined_len < held.joined.len) {
+                held.joined[held.joined_len] = byte;
+                held.joined_len += 1;
+            }
         }
-        if (!crosses_tab) return;
-        // One character holds at most `max_unit_bytes`, so the marks past
-        // them change nothing.
-        var joined: [display_width.max_unit_bytes]u8 = undefined;
-        if (last.len >= joined.len) return;
-        @memcpy(joined[0..last.len], self.row.items[last.start..][0..last.len]);
-        var len = last.len;
-        for (after) |byte| {
-            if (byte == '\t' or len == joined.len) continue;
-            joined[len] = byte;
-            len += 1;
+        held.folded_end = self.row.items.len;
+        // The marks past `max_unit_bytes` change nothing.
+        if (held.joined_len == held.joined.len) {
+            self.last_unit = null;
+            return;
         }
-        const take = @min(marks.len, joined.len - len);
-        @memcpy(joined[len..][0..take], marks[0..take]);
-        len += take;
-        const together = display_width.displayUnitAt(joined[0..len], 0);
+        if (!held.crosses_tab) return;
+        const last = held.*;
+        var joined = last.joined;
+        const room = joined.len - last.joined_len;
+        const take = @min(assistant_wrap.marksEndWithin(text, offset, room) - offset, room);
+        @memcpy(joined[last.joined_len..][0..take], text[offset..][0..take]);
+        const together = display_width.displayUnitAt(joined[0 .. last.joined_len + take], 0);
         if (together.byte_len <= last.len or together.cell_width <= last.width or together.cell_width > self.contentCols()) return;
         var tail: std.ArrayList(u8) = .empty;
         defer tail.deinit(alloc);
@@ -6984,6 +7012,48 @@ test "a paged command record steps over a run of tabs past the row's end at once
         }
         errdefer std.debug.print("{d} steps for the shorter run, {d} for the longer\n", .{ steps[0], steps[1] });
         try std.testing.expectEqual(steps[0], steps[1]);
+    };
+}
+
+// From #6291's own check (FXC-4388): before each mark after a character, the
+// record read the rest of the run of marks to see if they joined it into a
+// wider one, so a long run took quadratic time.
+test "a paged command record reads a long run of marks after a character once" {
+    const alloc = std.testing.allocator;
+    const plain = transcript_blocks.Styles{
+        .system_notice_label_style = "",
+        .system_notice_text_style = "",
+        .reset_style = "",
+        .dim_style = "",
+        .red_style = "",
+    };
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    // The character before the row's last column, at it, and past it, with
+    // a tab that draws nothing between it and its marks, or none.
+    for ([_][]const u8{ "1", "1\t", "\u{2764}\t" }) |base| for ([_]u16{ 1, 6, 80 }) |cols| for (cols -| 6..@as(usize, cols) + 2) |k| {
+        errdefer std.debug.print("{f} after {d} letters at {d} columns\n", .{ std.zig.fmtString(base), k, cols });
+        text.clearRetainingCapacity();
+        try text.appendNTimes(alloc, 'x', k);
+        try text.appendSlice(alloc, base);
+        // Past the exact limit, so the record walks its text.
+        for (0..command_record_exact_bytes) |_| try text.appendSlice(alloc, "\u{301}");
+        var walker = ProjectionRowWalker.initWindow(alloc, cols, 0, std.math.maxInt(u16), null);
+        defer walker.deinit();
+        var projector = PagedLiteralCommandRecord{ .walker = &walker, .styles = plain };
+        defer projector.deinit(alloc);
+        const before = display_width.unitReadsForTest();
+        try projector.append(alloc, text.items);
+        try projector.finish(alloc);
+        const reads = display_width.unitReadsForTest() - before;
+        errdefer std.debug.print("{d} unit reads for {d} bytes\n", .{ reads, text.items.len });
+        try std.testing.expect(reads <= 2 * text.items.len);
+        // It draws what the shared wrap draws.
+        const actual = try walker.toOwnedSlice();
+        defer alloc.free(actual);
+        const expected = try command_output_runtime.renderFullDetailCommandOutputRecord(alloc, plain, text.items, cols);
+        defer alloc.free(expected);
+        try std.testing.expectEqualStrings(expected, actual);
     };
 }
 

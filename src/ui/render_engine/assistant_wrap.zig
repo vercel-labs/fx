@@ -1333,7 +1333,7 @@ fn widthWithMarksAfterTabs(text: []const u8, index: usize, unit: display_width.D
             at = std.mem.findNonePos(u8, text, at, "\t") orelse text.len;
             continue;
         }
-        const marks_end = display_width.nonAsciiMarksEnd(text, at);
+        const marks_end = marksEndWithin(text, at, joined.len - len);
         if (marks_end == at) break;
         const take = @min(marks_end - at, joined.len - len);
         @memcpy(joined[len..][0..take], text[at..][0..take]);
@@ -1345,6 +1345,22 @@ fn widthWithMarksAfterTabs(text: []const u8, index: usize, unit: display_width.D
     const together = display_width.displayUnitAt(joined[0..len], 0);
     if (together.byte_len <= unit.byte_len or together.cell_width <= w or together.cell_width > content_cols) return w;
     return @intCast(together.cell_width);
+}
+
+/// Where the zero-width marks at `text[start..]` end, as
+/// `display_width.nonAsciiMarksEnd` finds it, but read only until they hold
+/// `room` bytes. A character holds at most `display_width.max_unit_bytes`,
+/// so the marks past them join nothing, and a long run of marks costs no
+/// more to join than a short one. The end can pass `room` by part of one
+/// mark.
+pub fn marksEndWithin(text: []const u8, start: usize, room: usize) usize {
+    var end = start;
+    while (end - start < room and end < text.len and text[end] >= 0x80) {
+        const unit = display_width.displayUnitAt(text, end);
+        if (unit.byte_len == 0 or unit.cell_width > 0) break;
+        end += unit.byte_len;
+    }
+    return end;
 }
 
 /// How many steps the scans for a rest of a line that draws no cell have
