@@ -11763,6 +11763,80 @@ describe("cli: ask input validation", () => {
     }
   }, 180_000);
 
+  test("with experimental.remove_env_secrets on, the agent's and a subagent's commands lose secret names but env_allow's, and fx keeps its own key", async () => {
+    // Prints `SECRETS=<FAKE_OPENAI_API_KEY>/<NPM_TOKEN>/<ALLOWED_TOKEN>/<PLAIN_VALUE>/<STARTUP_SECRET>`, with `unset` for each one the command lacks.
+    const command =
+      "printf '%s=%s/%s/%s/%s/%s' SECRETS \"${FAKE_OPENAI_API_KEY-unset}\" \"${NPM_TOKEN-unset}\" \"${ALLOWED_TOKEN-unset}\" \"${PLAIN_VALUE-unset}\" \"${STARTUP_SECRET-unset}\"";
+    const cases = [
+      { options: { profile: "clean" }, removes: true, expected: "SECRETS=unset/unset/allowed-value/plain-value/unset" },
+      // The user's startup files export STARTUP_SECRET, and the shell snapshot carries it to the command unless the rule removes it.
+      { options: { profile: "user" }, removes: true, expected: "SECRETS=unset/unset/allowed-value/plain-value/unset" },
+      { options: { tty: true }, removes: true, expected: "SECRETS=unset/unset/allowed-value/plain-value/" },
+      { options: { profile: "user" }, removes: false, expected: "SECRETS=openai-secret-value/npm-secret-value/allowed-value/plain-value/startup-secret-value" },
+      { options: { profile: "clean" }, removes: false, expected: "SECRETS=openai-secret-value/npm-secret-value/allowed-value/plain-value/unset" },
+    ];
+    for (const { options, removes, expected } of cases) {
+      const home = realpathSync(createIsolatedTestHome());
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      writeFileSync(
+        join(home, ".fx", "settings.json"),
+        JSON.stringify({ experimental: { remove_env_secrets: removes }, env_allow: ["ALLOWED_TOKEN"] }),
+      );
+      for (const startupFile of [".zshenv", ".bash_profile", ".bashrc", ".profile"]) {
+        writeFileSync(join(home, startupFile), "export STARTUP_SECRET=startup-secret-value\n");
+      }
+      const report = { action: "run", command, ...options };
+      const gateway = startDynamicFakeGateway((body: string) => {
+        if (body.includes("You are the subagent")) {
+          if (body.includes('"worker_secrets"')) return fakeGatewayFinalText("CHILD_DONE\n");
+          return fakeGatewayToolCall("worker_secrets", "shell", { request: report });
+        }
+        if (body.includes('"delegate_secrets"')) return fakeGatewayFinalText("PARENT_DONE\n");
+        if (body.includes('"main_secrets"')) {
+          return fakeGatewayToolCall("delegate_secrets", "subagent", {
+            request: { action: "message", agent: "worker", message: "Report the variables." },
+          });
+        }
+        return fakeGatewayToolCall("main_secrets", "shell", { request: report });
+      });
+      try {
+        const env = {
+          HOME: home,
+          FX_HOME: join(home, ".fx"),
+          AI_GATEWAY_API_KEY: "secrets-fake-gateway-key",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_PERMISSION_MODE: "full-access",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
+          FAKE_OPENAI_API_KEY: "openai-secret-value",
+          NPM_TOKEN: "npm-secret-value",
+          ALLOWED_TOKEN: "allowed-value",
+          PLAIN_VALUE: "plain-value",
+        };
+        const result = await runFx(["ask", "--json", "Report the variables, then delegate."], { cwd: home, env, timeoutMs: 60_000 });
+        expect({ code: result.code, stderr: result.stderr, options }).toMatchObject({ code: 0 });
+        const bodies = gateway.requests.map((request) => request.body);
+        const reported = (text: string) => text.match(/SECRETS=[^"\\\s]*/)?.[0] ?? "no report";
+        const child = reported(bodies.filter((body) => body.includes("You are the subagent")).join("\n"));
+        const main = reported(bodies.filter((body) => !body.includes("You are the subagent")).join("\n"));
+        // A terminal's shell reads the startup files itself, so only the first four values are the rule's.
+        const matches = (value: string) => ("tty" in options ? value.startsWith(expected) : value === expected);
+        expect({ options, removes, main, child, match: matches(main) && matches(child) }).toMatchObject({ options, removes, match: true });
+        // fx's own requests still carry the key the commands lost.
+        for (const request of gateway.requests) {
+          expect(request.headers.get("authorization")).toBe("Bearer secrets-fake-gateway-key");
+        }
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    }
+  }, 240_000);
+
   test("a command of an fx that no other fx started gets no FX_PARENT_SESSION_ID, nor an inherited one", async () => {
     // FX_SESSION_ID that is not a session id names no outer chat.
     const cases: Array<{ name: string; inherited: Record<string, string> }> = [

@@ -1196,7 +1196,9 @@ pub fn Runtime(comptime App: type) type {
             if (approval_changed or review_changed) {
                 app.shell.render_requests.request(.modal);
             }
-            if (!was_approval_active and agent.approval_prompt.isActive()) {
+            // An approval its parent is to answer gets no attention signal
+            // as it opens (`announceUnansweredApprovals`).
+            if (!was_approval_active and agent.approval_prompt.isActive() and approvalWaitsOnPerson(app, agent)) {
                 if (comptime @hasDecl(App, "dispatchAttentionRequired")) {
                     app.dispatchAttentionRequired(agent, snapshot.active_turn_id, .permission);
                 }
@@ -1268,9 +1270,14 @@ pub fn Runtime(comptime App: type) type {
             return app.subagentIdOf(agent);
         }
 
-        fn screenSubagentsWorking(app: *App) bool {
-            if (comptime !@hasDecl(App, "screenSubagentsWorking")) return false;
-            return app.screenSubagentsWorking();
+        fn approvalWaitsOnPerson(app: *App, agent: *const AppAgent) bool {
+            if (comptime !@hasDecl(App, "approvalWaitsOnPerson")) return true;
+            return app.approvalWaitsOnPerson(agent);
+        }
+
+        fn runWorkBesidesScreen(app: *App) bool {
+            if (comptime !@hasDecl(App, "runWorkBesidesScreen")) return false;
+            return app.runWorkBesidesScreen();
         }
 
         /// True when `agent` is a subagent's, on screen or not.
@@ -1303,7 +1310,7 @@ pub fn Runtime(comptime App: type) type {
                 .{ .blocked = .{ .kind = .permission, .message = permissionMessage(agent, &message) } }
             else if (agent.question_prompt.isActive())
                 .{ .blocked = .{ .kind = .question, .message = questionMessage(agent, &message) } }
-            else if (busy or screenSubagentsWorking(app))
+            else if (busy or runWorkBesidesScreen(app))
                 .working
             else
                 .settled;
@@ -1378,7 +1385,11 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             switch (allowance) {
                 .budget_ns => |budget_ns| try tickWithDrainBudget(app, agent, event_handlers, budget_ns),
-                .none => try tickWithDrain(app, agent, event_handlers, .none),
+                .none => {
+                    // The loop must come back for the events at once.
+                    agent.worker.noteDrainDeferred();
+                    try tickWithDrain(app, agent, event_handlers, .none);
+                },
             }
         }
 
@@ -2470,6 +2481,31 @@ test "core.app_worker_runtime the Token Pass answer comes only from AI Gateway's
     try std.testing.expectEqual(token_pass.Answer.no_pass, app.model_cache.last.?);
 }
 
+// FXC-4463: the query's 160-byte label buffer holds fewer than 117 columns of
+// wide characters, and the label was cut inside a character with no "...".
+test "core.app_worker_runtime the web search row ends a wide query on a whole character with an ellipsis" {
+    const alloc = std.testing.allocator;
+    const wide = "\u{754c}";
+    const emoji = "\u{1f600}";
+    const Case = struct { query: []const u8, label: []const u8 };
+    for ([_]Case{
+        .{ .query = text_utils.repeat(wide, 61), .label = text_utils.repeat(wide, 52) ++ "..." },
+        .{ .query = text_utils.repeat(emoji, 61), .label = text_utils.repeat(emoji, 39) ++ "..." },
+    }) |case| {
+        const style = shared_theme.current().tool_stdout_style;
+        const searching = try formatWebSearchProgress(alloc, .{ .query_started = case.query });
+        defer alloc.free(searching);
+        const want_searching = try std.mem.concat(alloc, u8, &.{ "● Searching\x1b[0m ", style, case.label, "\x1b[0m" });
+        defer alloc.free(want_searching);
+        try std.testing.expectEqualStrings(want_searching, searching);
+        const found = try formatWebSearchProgress(alloc, .{ .results_received = .{ .query = case.query, .result_count = 1 } });
+        defer alloc.free(found);
+        const want_found = try std.mem.concat(alloc, u8, &.{ "● Found 1 result\x1b[0m ", style, case.label, "\x1b[0m" });
+        defer alloc.free(want_found);
+        try std.testing.expectEqualStrings(want_found, found);
+    }
+}
+
 test "core.app_worker_runtime web progress labels keep the non-bold status style" {
     const alloc = std.testing.allocator;
     const searching = try formatWebSearchProgress(alloc, .{ .query_started = @constCast("zig terminal") });
@@ -2562,6 +2598,10 @@ const FakeWorker = struct {
     /// Finished turns the app told this worker it dropped without saving.
     dropped_finishes: usize = 0,
     committed_finishes: usize = 0,
+
+    pub fn noteDrainDeferred(self: *FakeWorker) void {
+        if (self.events.pending().len > 0) self.drain_continuation_due = true;
+    }
 
     pub fn acknowledgeFinishDropped(self: *FakeWorker, _: []const u8) void {
         self.dropped_finishes += 1;
@@ -3609,6 +3649,22 @@ const PacedTranscriptBridge = struct {
         return .committed;
     }
 };
+
+test "a tick with no drain allowance keeps the events, asks for the next pass at once, and still syncs the agent" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = .generating } });
+    app.agent().worker.pending_permission_request = .{ .label = "shell.run git push" };
+    defer app.agent().worker.pending_permission_request = null;
+
+    try Runtime(FakeApp).tickWithinAllowance(&app, app.agent(), NoopBridge.handlers(&app), .none);
+
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.events.pending().len);
+    try std.testing.expect(app.agent().worker.drain_continuation_due);
+    try std.testing.expect(app.agent().approval_prompt.isActive());
+    try tickNoop(&app);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.pending().len);
+}
 
 fn tickNoop(app: *FakeApp) !void {
     try Runtime(FakeApp).tick(app, app.agent(), NoopBridge.handlers(app));
@@ -4874,10 +4930,12 @@ test "core.app_worker_runtime syncState mirrors approvals without opening a pend
         .request_id = approval_id,
         .rows = 24,
         .cols = 80,
-        .file_identity_visible = true,
+        .identity_visible = true,
         .all_decision_controls_visible = true,
         .changed_or_notice_visible = true,
         .document_scrollable = true,
+        .choice_index = 0,
+        .choice_labels_whole = @splat(true),
     });
     app.agent().worker.pending_permission_review = &replacement_review;
     Runtime(FakeApp).syncState(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app));
@@ -7567,6 +7625,30 @@ test "a cancel notice that a new cancel drops keeps the slot until its line's re
     try takeCancelNoticeOnScreen(&app, agent, notice);
     try std.testing.expectEqual(line, agent.cancel_notice.?.line);
     try std.testing.expect(!app.entryLine(slot_line).?.lifecycle_pinned);
+    agent.worker.finishProcessing();
+}
+
+test "a new cancel notice takes the slot while the earlier one's release waits for another agent's screen (D108)" {
+    // #6343's gate: an inbox answer's cancel on main can come while a
+    // subagent is on the screen. With the list full, the earlier notice's
+    // release waits for main's screen, and the slot, which holds one
+    // notice, goes to the person's latest cancel.
+    var app: TranscriptNoticeApp = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    const agent = app.agent();
+    agent.worker.enableCommitGate();
+    const slot_line = try fillCancelNotices(&app);
+    const slots = agent.closing_cancel_notices.items.len;
+    try std.testing.expect(agent.worker.beginDirectProcessing(slots + 2));
+    const line = try app.shell.writeTurnCancelling(app.alloc, &app.metrics, .ask);
+
+    app.screen_owner = &app.other_agent;
+    try takeCancelNoticeOnScreen(&app, agent, .{ .turn = agents.NoticeTurn.of(slots + 2).?, .shown_on = .line, .line = line });
+    try std.testing.expectEqual(line, agent.cancel_notice.?.line);
+    // The release changed no line of the screen it waited for.
+    try std.testing.expect(app.entryLine(slot_line).?.lifecycle_pinned);
+    try std.testing.expectEqual(slots, agent.closing_cancel_notices.len);
+    app.screen_owner = null;
     agent.worker.finishProcessing();
 }
 

@@ -658,7 +658,9 @@ fn compactPart(alloc: Allocator, kept: Allocator, lists: Allocator, request: Req
     };
     const entries = try lists.alloc(checkpoint.Entry, earlier.entries.len + written.entries.len);
     @memcpy(entries[0..earlier.entries.len], earlier.entries);
+    // check_alloc_literals: `kept` is the compaction's kept arena, `kept_state.allocator()` in every caller.
     for (entries[earlier.entries.len..], written.entries) |*slot, entry| slot.* = .{ .id = try kept.dupe(u8, entry.id), .text = try kept.dupe(u8, entry.text) };
+    // check_alloc_literals: `kept` is the compaction's kept arena, `kept_state.allocator()` in every caller.
     const compacted: Compacted = .{
         .entries = entries,
         .used = try ledger.addUsed(lists, earlier.used, try toolCalls(scratch, turns), request.toolbox_name),

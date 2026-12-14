@@ -110,6 +110,21 @@ pub fn appendLine(
     try sealFrame(gpa, out, start);
 }
 
+/// Appends `line`, a complete line, with format version `v` in its header and
+/// its checksum computed again. Every other byte stays as it was.
+/// On error, `out` is left as it was.
+pub fn appendWithVersion(gpa: std.mem.Allocator, out: *std.ArrayList(u8), line: []const u8, v: u32) (FrameError || error{BadLine})!void {
+    const header = try checkLine(line);
+    const payload = line[0 .. line.len - crc_suffix_len];
+    const after_version = std.mem.findScalar(u8, payload, ',') orelse return error.BadLine;
+    std.debug.assert(after_version < header.len);
+    const start = out.items.len;
+    errdefer out.shrinkRetainingCapacity(start);
+    try out.print(gpa, "{{\"v\":{d}", .{v});
+    try out.appendSlice(gpa, payload[after_version..]);
+    try sealFrame(gpa, out, start);
+}
+
 /// Appends any checksummed line: `payload` is a JSON object without its
 /// closing brace. The index uses this frame for its own records.
 pub fn appendFramed(gpa: std.mem.Allocator, out: *std.ArrayList(u8), payload: []const u8) FrameError!void {
@@ -195,8 +210,6 @@ const Scanner = struct {
     /// Seq of the last good line; 0 before the first.
     last_seq: u64 = 0,
     good_lines: u64 = 0,
-    /// The highest `v` of the good lines.
-    newest_version: u32 = 0,
     /// The newest version this reader understands; a test sets an older
     /// one to read as an older fx does.
     known_version: u32 = schema.version,
@@ -230,7 +243,6 @@ const Scanner = struct {
         sc.next_seq = header.seq + 1;
         sc.last_seq = header.seq;
         sc.good_lines += 1;
-        sc.newest_version = @max(sc.newest_version, header.v);
         sc.good_end = offset + bytes.len;
         return true;
     }
@@ -280,10 +292,6 @@ const Opened = struct {
     cut_bytes: u64,
 };
 
-/// More than the longest header `schema.appendHeader` writes: `v`, two
-/// 20-digit numbers, and a kind name of up to 32 letters.
-const max_header_bytes = 128;
-
 /// Bytes a log keeps held past each append, more than a `turn_cancelling`
 /// line takes, so the open turn's mark lands on a full disk (D117).
 pub const reserve_bytes = 4096;
@@ -304,9 +312,6 @@ pub const Log = struct {
     synced_lines: u64,
     status: Status,
     hook: Hook = .{},
-    /// The highest `v` of the last lines an open checked, or the first
-    /// version for a new log: the version the session writes with.
-    tail_version: u32 = schema.first_version,
     /// How far the blocks this log holds past `end` are known to reach: an
     /// append first makes sure of `reserve_bytes` past its own end, so the
     /// open turn's cancel mark fits there on a full disk (D117). 0 until the
@@ -326,15 +331,6 @@ pub const Log = struct {
         /// MarkDisk).
         may_use_reserve,
     };
-
-    /// The `v` of the line at `offset`, from its header alone; the first
-    /// version when no header that this fx reads is there.
-    pub fn versionAt(log: *const Log, offset: u64) storage.Error!u32 {
-        var buffer: [max_header_bytes]u8 = undefined;
-        const read = try log.s.readAt(log.file, &buffer, offset);
-        const header = schema.parseHeader(buffer[0..read]) catch return schema.first_version;
-        return @min(header.v, schema.version);
-    }
 
     /// Creates an empty log. Nothing is synced until the caller syncs.
     pub fn create(s: storage.Storage, dir: storage.Dir, name: []const u8, hook: Hook) storage.Error!Log {
@@ -388,7 +384,6 @@ pub const Log = struct {
             .synced_lines = if (effective == .read_write) tail.scanner.last_seq else 0,
             .status = .open,
             .hook = hook,
-            .tail_version = @max(schema.first_version, tail.scanner.newest_version),
         };
         if (effective == .read_write) log.emit("Recover");
         return .{ .log = log, .verdict = tail.verdict, .cut_bytes = cut_bytes };
@@ -888,23 +883,60 @@ test "scanner verdicts" {
     try testing.expect(scanBytes(gap.items, 0, 1).verdict == .corrupt);
 }
 
-test "a raised line makes a reader of the first version stop there, and this one reads on (R3.5)" {
+/// The verdict on the last lines of `bytes` from a reader that knows only
+/// format version `known`, as `inspectTail` reads them.
+fn tailVerdict(bytes: []const u8, known: u32) Verdict {
+    var newlines: usize = 0;
+    var skip: usize = 0;
+    var i = bytes.len;
+    while (i > 0) {
+        i -= 1;
+        if (bytes[i] != '\n') continue;
+        newlines += 1;
+        if (newlines == 3) {
+            skip = i + 1;
+            break;
+        }
+    }
+    var sc: Scanner = .init(skip, null);
+    sc.known_version = known;
+    var at = skip;
+    while (std.mem.findScalarPos(u8, bytes, at, '\n')) |nl| : (at = nl + 1) {
+        if (!sc.line(bytes[at .. nl + 1], at)) break;
+    }
+    return sc.finish(0);
+}
+
+test "a raised line in the tail stops a reader of the first version, two first-version lines after it let it read on, and this one reads it all (R3.5)" {
     var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(testing.allocator);
     try validLog(&bytes, 2);
-    try appendLine(testing.allocator, &bytes, schema.open_turn_version, 3, 1003, .item, ",\"turn\":1,\"data\":{}");
-    // This version reads every line and writes on with the raised version.
-    const now = scanBytes(bytes.items, 0, 1);
-    try testing.expect(now.verdict == .clean);
-    try testing.expectEqual(schema.open_turn_version, now.scanner.newest_version);
-    // A reader that knows only the first version opens it read-only.
-    var older: Scanner = .init(0, 1);
-    older.known_version = schema.first_version;
-    var at: usize = 0;
-    while (std.mem.findScalarPos(u8, bytes.items, at, '\n')) |nl| : (at = nl + 1) {
-        if (!older.line(bytes.items[at .. nl + 1], at)) break;
-    }
-    try testing.expect(older.finish(0) == .newer_version);
+    try appendLine(testing.allocator, &bytes, 2, 3, 1003, .item, ",\"turn\":1,\"data\":{}");
+    try testing.expect(scanBytes(bytes.items, 0, 1).verdict == .clean);
+    try testing.expect(tailVerdict(bytes.items, schema.first_version) == .newer_version);
+    try frameOne(&bytes, 4, .item, ",\"turn\":1,\"data\":{}");
+    try testing.expect(tailVerdict(bytes.items, schema.first_version) == .newer_version);
+    try frameOne(&bytes, 5, .item, ",\"turn\":1,\"data\":{}");
+    try testing.expect(tailVerdict(bytes.items, schema.first_version) == .clean);
+    try testing.expect(scanBytes(bytes.items, 0, 1).verdict == .clean);
+}
+
+test "a line framed again with another version keeps every other byte and a valid checksum" {
+    var raised: std.ArrayList(u8) = .empty;
+    defer raised.deinit(testing.allocator);
+    try appendLine(testing.allocator, &raised, 2, 7, 1007, .compacted, ",\"data\":{\"summary\":\"s\"}");
+    var first: std.ArrayList(u8) = .empty;
+    defer first.deinit(testing.allocator);
+    try appendLine(testing.allocator, &first, schema.first_version, 7, 1007, .compacted, ",\"data\":{\"summary\":\"s\"}");
+    var framed: std.ArrayList(u8) = .empty;
+    defer framed.deinit(testing.allocator);
+    try appendWithVersion(testing.allocator, &framed, raised.items, schema.first_version);
+    try testing.expectEqualStrings(first.items, framed.items);
+    const header = try checkLine(framed.items);
+    try testing.expectEqual(schema.first_version, header.v);
+    raised.items[raised.items.len - 4] ^= 1;
+    try testing.expectError(error.BadLine, appendWithVersion(testing.allocator, &framed, raised.items, schema.first_version));
+    try testing.expectEqualStrings(first.items, framed.items);
 }
 
 test "any prefix of a valid log scans to its last complete line" {

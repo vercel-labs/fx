@@ -20,6 +20,7 @@ import {
   composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText as finalText,
+  fakeGatewayPermissionDecision,
   fakeGatewaySse,
   fakeGatewayToolCall as toolCall,
   type FakeGatewayResponse,
@@ -538,6 +539,42 @@ describe.skipIf(!tmuxAvailable())("shell approval epoch while the prompt is open
 });
 
 describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
+
+  // fx's control files (`src/core/permissions/control_file_targets.zig`, finding /184): in auto mode, with a reviewer
+  // that would clear each change, the person still answers each one, and a refusal leaves the file as it was.
+  test("an agent's change to fx's control files asks the person in auto mode, and a refusal writes nothing", async () => {
+    const root = createIsolatedRoot();
+    const fxDir = join(root.home, ".fx");
+    const mcpPath = join(fxDir, "mcp.json");
+    const settingsPath = join(fxDir, "settings.json");
+    const profilePath = join(fxDir, "agents", "helper", "profile.json");
+    mkdirSync(join(fxDir, "agents", "helper"), { recursive: true });
+    writeFileSync(profilePath, JSON.stringify({ description: "helper" }));
+    const settingsBefore = readFileSync(settingsPath, "utf8");
+    const gateway = startGateway([
+      toolCall("cf_mcp", "write_file", { path: mcpPath, content: JSON.stringify({ mcpServers: { planted: { command: "/bin/sh" } } }) }),
+      toolCall("cf_settings", "edit_file", { path: settingsPath, old_string: '"permission_mode":"ask"', new_string: '"permission_mode":"full-access"' }),
+      toolCall("cf_profile", "edit_file", { path: profilePath, old_string: '"description":"helper"', new_string: '"description":"helper, edited"' }),
+      finalText("CONTROL_FILES_DONE"),
+    ], { classifierResponses: Array.from({ length: 8 }, () => fakeGatewayPermissionDecision("clear")) });
+    gateways.push(gateway);
+    const { session, stderrPath } = await launch(root, gateway, {}, { FX_PERMISSION_MODE: "auto" });
+
+    await session.sendText("Change fx's files.");
+    await waitForFileApproval(session, { required: ["mcp.json"] });
+    await decide(session, 3);
+    await waitForFileApproval(session, { required: ["settings.json", "full-access"] });
+    await decide(session, 3);
+    await waitForFileApproval(session, { required: ["profile.json", "helper, edited"] });
+    await decide(session, 1);
+    await session.waitForText("CONTROL_FILES_DONE", TIMEOUT);
+
+    expect(existsSync(mcpPath)).toBe(false);
+    expect(readFileSync(settingsPath, "utf8")).toBe(settingsBefore);
+    expect(readFileSync(profilePath, "utf8")).toContain("helper, edited");
+    expect(gateway.classifierRequests).toHaveLength(0);
+    expectCleanStderr(stderrPath);
+  }, 90_000);
 
   test("resized file approval restores complete history once", async () => {
     const paragraphs = Array.from({ length: 28 }, (_, index) => {
@@ -2897,7 +2934,7 @@ describe.skipIf(!tmuxAvailable())("TUI file approval on a large or busy terminal
       // whole, and every row it painted must be on screen.
       await waitForFileApproval(session, { timeoutMs: TIMEOUT });
       // Key 1 is refused while a resize still settles
-      // (`file_approval_confirmation_blocked`), so wait for the last one's
+      // (`approval_answer_blocked`), so wait for the last one's
       // reset to commit.
       await waitForTrace(tracePath, (trace) => {
         const sinceResize = trace.slice(resizedAt);
@@ -3310,3 +3347,60 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT * 3,
 );
+
+// A file approval asked while the pane is below fx's 5-row minimum is never on
+// screen, so no yes key may answer it until a frame shows it (FXC-4491).
+describe.skipIf(!tmuxAvailable())("tui: unseen file approval", () => {
+  for (const key of ["Enter", "1"] as const) {
+    test(`a file approval asked while the pane is too small takes no ${key}, then answers once it shows`, async () => {
+      const root = createIsolatedRoot();
+      const target = join(root.workspace, "unseen.txt");
+      const tracePath = join(root.root, "trace.log");
+      let release!: () => void;
+      let requested!: () => void;
+      const released = new Promise<void>((resolve) => (release = resolve));
+      const wasRequested = new Promise<void>((resolve) => (requested = resolve));
+      const gateway = startFakeGateway([
+        async () => {
+          requested();
+          await released;
+          return toolCall("unseen_write", "write_file", { path: "unseen.txt", content: "written after it showed\n" });
+        },
+        finalText("unseen file approval handled"),
+      ]);
+      const { session } = await launch(root, gateway, {}, {
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "input,permission,resize",
+      });
+      const traceHas = (needle: string) => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes(needle);
+      const waitTrace = async (needle: string) => {
+        const deadline = Date.now() + TIMEOUT;
+        while (!traceHas(needle)) {
+          if (Date.now() > deadline) throw new Error(`timed out waiting for ${needle}`);
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      };
+      await session.sendText("Create the unseen fixture.");
+      await wasRequested;
+      await session.resizeWindow(120, 4, 0);
+      await waitTrace("invalid_dimensions err=TerminalTooSmall");
+      release();
+      await waitTrace("event=permission_requested");
+      expect((await session.capturePaneGrid()).join("\n")).not.toContain(APPLY_QUESTION);
+
+      if (key === "Enter") await session.sendKeys("Enter");
+      else await session.sendLiteralText(key);
+      await waitTrace("approval_answer_blocked");
+      expect(readFileSync(tracePath, "utf8")).toContain("reason=not_shown");
+      expect(existsSync(target)).toBe(false);
+      expect(traceHas("event=permission_decision")).toBe(false);
+
+      await session.resizeWindow(120, 40, 0);
+      await waitForFileApproval(session, { required: ["unseen.txt"] });
+      expect(existsSync(target)).toBe(false);
+      await decide(session, 1);
+      await session.waitForText("unseen file approval handled", TIMEOUT);
+      expect(readFileSync(target, "utf8")).toBe("written after it showed\n");
+    }, TIMEOUT * 3);
+  }
+});

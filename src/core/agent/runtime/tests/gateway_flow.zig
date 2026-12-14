@@ -6848,6 +6848,65 @@ test "a cancel while a resumed turn checks its earlier run's images keeps that r
     }
 }
 
+/// A one-thread host's pulse, such as the browser terminal's, that reads a
+/// cancel which came during the host wait `after` names, a wait that pulses
+/// nothing.
+const CancelInPulseAfter = struct {
+    const Wait = enum { image_check, prompt_image_save, runtime_context };
+
+    cancel_flag: *std.atomic.Value(bool),
+    hooks: *const FakeAgentRuntimeDeps,
+    after: Wait,
+
+    fn run(raw: *anyopaque) anyerror!void {
+        const self: *CancelInPulseAfter = @ptrCast(@alignCast(raw));
+        const waited = switch (self.after) {
+            // A resumed turn checks its images before it first pulses.
+            .image_check => true,
+            .prompt_image_save => self.hooks.prompt_image_saves > 0,
+            .runtime_context => self.hooks.runtime_context_index > 0,
+        };
+        if (waited) self.cancel_flag.store(true, .seq_cst);
+    }
+};
+
+test "FXC-4467: a cancel only the pulse reads, after a resumed turn checks its images, ends the turn at its next check" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "UNEXPECTED_REQUEST_AFTER_CANCEL" }};
+    for ([_]CancelInPulseAfter.Wait{ .image_check, .prompt_image_save, .runtime_context }) |after| {
+        errdefer std.debug.print("failed case: {s}\n", .{@tagName(after)});
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_prompt_image_save = true;
+        hooks.runtime_context_texts = &.{"RUNTIME_CONTEXT_READ"};
+        var fixture = PromptFixture{};
+        var pulse: CancelInPulseAfter = .{ .cancel_flag = &fixture.cancel_flag, .hooks = &hooks, .after = after };
+        hooks.cooperative_transport_pulse = .{ .ctx = &pulse, .run = CancelInPulseAfter.run };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var digest: [64]u8 = undefined;
+        var images = [_]types.ImageAttachment{earlierRunImage(&digest)};
+        // The turn sends it too, so the step checks its id.
+        images[0].id = 1;
+        var job = fixture.job();
+        job.images = &images;
+        // A reply saved whole, which the turn delivers with no request.
+        var checkpoint = earlierRunCheckpoint(job, .delivering_response, .none);
+        checkpoint.user.images = &images;
+        job.resumed.checkpoint = checkpoint;
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        try expectSavedWithEarlierText(&hooks, &gateway, "EARLIER_RUN_TEXT");
+        // The check after each wait ends the turn before the next wait runs.
+        switch (after) {
+            .image_check => try std.testing.expectEqual(@as(usize, 0), hooks.prompt_image_saves),
+            .prompt_image_save => try std.testing.expectEqual(@as(usize, 0), hooks.runtime_context_index),
+            .runtime_context => {},
+        }
+    }
+}
+
 test "a cancel as a resumed turn's first step starts keeps the text its earlier run wrote" {
     const alloc = std.testing.allocator;
     var hooks = FakeAgentRuntimeDeps.init(alloc);
@@ -7144,7 +7203,7 @@ test "a named skill's text stays in the turn once after an in-turn compaction cu
         .name = "requested-workflow",
         .description = "Requested workflow",
         .path = path,
-        .source = .workspace_shared,
+        .source = .workspace_fx,
     }};
     const original_result = "RECENT_ONLY\n" ++ text_utils.repeat("r", 10_000);
     var gateway = FakeGateway.init(alloc, &.{
@@ -8567,7 +8626,7 @@ test "explicit skill loads publish one interactive summary without extra tool ca
         .name = "requested-workflow",
         .description = "Requested workflow",
         .path = path,
-        .source = .workspace_shared,
+        .source = .workspace_fx,
     }};
     const read_call = [_]ToolCall{toolCall("status_read", "read_file", "{\"path\":\"file.txt\"}")};
     var gateway = FakeGateway.init(alloc, &.{
@@ -9245,7 +9304,7 @@ test "processQueuedPrompt prepares each origin skill catalog with its supplied m
                 .name = name,
                 .description = description,
                 .path = try std.Io.Dir.path.join(scratch.allocator(), &.{ case.workspace, "skills", name }),
-                .source = .workspace_shared,
+                .source = .workspace_fx,
             };
         }
         const completions = [_]FakeCompletion{.{ .content = "Final" }};
@@ -15015,6 +15074,47 @@ test "processQueuedPrompt handles Google daily limit on plan and api-key routes 
         try std.testing.expectEqual(@as(?bool, false), hooks.daily_limit_last_offer_api_key);
         try std.testing.expect(logIndex(&hooks, "event:open_model_picker") != null);
     }
+}
+
+test "a subagent's request at a daily limit goes on at once on the model the person picked" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{
+            .status = .too_many_requests,
+            .daily_limit = true,
+            .err_body = "Daily limit reached for gemini-4-hydrogen; resets in 1 s.",
+            .retry_after_seconds = 1,
+        },
+        .{ .content = "Done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    const choices = [_]runtime_deps.DailyLimitChoice{.switch_model};
+    hooks.daily_limit_choices = &choices;
+    hooks.continue_model = switch_claude;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var pick_flag: std.atomic.Value(bool) = .init(false);
+    // The view's picker answers while the card waits
+    // (`session_commands.zig`, `requestRecoveryModelPick`).
+    hooks.continue_on_need_user = &pick_flag;
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_model_pick_flag = &pick_flag;
+    config.origin = .subagent;
+    var job = fixture.job();
+    job.provider = .google;
+    job.credential_source = .gemini_api_key;
+    job.model = @constCast("gemini-4-hydrogen");
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
+    // The resend is the person's pick, not the reset's resend on the model
+    // that hit the limit.
+    try std.testing.expectEqualStrings(switch_claude, gateway.request_models.items[1]);
 }
 
 test "processQueuedPrompt waits for the user when a request is still too long after compacting" {

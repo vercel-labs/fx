@@ -875,21 +875,40 @@ pub fn terminalSafeVisibleWidth(raw: []const u8) usize {
     return width;
 }
 
+/// `text` when it fits in `max_len` columns. Otherwise the characters that
+/// fit in `max_len - 3` columns and "...", written to `buf`. When those
+/// characters and "..." are longer than `buf`, as wide characters can be,
+/// whole characters come off the end until they fit, so the label never
+/// ends inside a character and keeps its "...". A `max_len` too small for
+/// "..." returns a prefix of `text`.
 pub fn clippedLabel(buf: []u8, text: []const u8, max_len: usize) []const u8 {
     if (buf.len == 0 or max_len == 0) return "";
     if (display_width.visibleWidth(text) <= max_len) return text;
 
     const keep_limit = if (max_len > 3) max_len - 3 else 0;
     const prefix = display_width.prefixByWidth(text, keep_limit);
-    const keep = @min(prefix.len, buf.len);
-    if (keep == 0) return display_width.prefixByWidth(text, max_len);
+    if (prefix.len == 0) return display_width.prefixByWidth(text, max_len);
 
+    const keep = wholeCharactersLen(prefix, if (buf.len > 3) buf.len - 3 else buf.len);
     @memcpy(buf[0..keep], prefix[0..keep]);
     if (keep + 3 <= buf.len) {
         @memcpy(buf[keep .. keep + 3], "...");
         return buf[0 .. keep + 3];
     }
     return buf[0..keep];
+}
+
+/// The bytes of the whole characters at the start of `text` that fit in
+/// `max_bytes`: each is a display unit, such as an emoji sequence, with the
+/// zero-width marks after it, so a cut never splits one or leaves a mark off.
+fn wholeCharactersLen(text: []const u8, max_bytes: usize) usize {
+    var end: usize = 0;
+    while (end < text.len) {
+        const next = display_width.zeroWidthMarksEnd(text, end + display_width.displayUnitAt(text, end).byte_len);
+        if (next > max_bytes) break;
+        end = next;
+    }
+    return end;
 }
 
 pub fn sanitizeModelText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
@@ -3281,8 +3300,9 @@ pub fn hasSecretToken(text: []const u8) bool {
 }
 
 /// The starts of the keys and tokens `matchesInlineKey` finds, without
-/// `Bearer `, which holds a space.
-const inline_key_prefixes = [_][]const u8{ "sk-", "sk_live_", "pk_live_", "github_pat_", "xoxb-", "xoxp-" };
+/// `Bearer `, which holds a space. `vck_`, `AIza`, and `xai-` start the keys
+/// of fx's own providers: AI Gateway, Google, and xAI.
+const inline_key_prefixes = [_][]const u8{ "sk-", "sk_live_", "pk_live_", "github_pat_", "xoxb-", "xoxp-", "vck_", "AIza", "xai-" };
 const github_token_prefixes = [_][]const u8{ "ghp_", "gho_", "ghu_", "ghs_", "ghr_" };
 const aws_key_prefixes = [_][]const u8{ "AKIA", "ASIA", "AIDA", "AGPA", "AROA", "ANPA" };
 
@@ -4891,6 +4911,23 @@ test "maskSecrets masks inline tokens" {
     defer if (masked.ptr != input.ptr) alloc.free(masked);
 
     try std.testing.expectEqualStrings("token [redacted] now", masked);
+}
+
+test "maskSecrets masks the keys of fx's own providers, whole or cut short" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // An AI Gateway key, a Google API key, and an xAI key.
+    for ([_][]const u8{ "vck_AbCdEf1234567890abcdef", "AIzaSyAbCdEf1234567890abcdefGHIJKLMNOPQ", "xai-AbCdEf1234567890abcdef" }) |key| {
+        const whole = try arena.print("Invalid key {s} for this team.", .{key});
+        try std.testing.expectEqualStrings("Invalid key [redacted] for this team.", try maskSecrets(arena, whole));
+        const cut = try arena.print("Invalid key {s}... for this team.", .{key[0..12]});
+        try std.testing.expectEqualStrings("Invalid key [redacted]... for this team.", try maskSecretsCutShort(arena, cut));
+    }
+    // A prefix inside a word starts no key, and a short word is no key.
+    for ([_][]const u8{ "header x-xai-token-auth-value-long", "run xai-grok-cli now", "see AIzaWord." }) |text| {
+        try std.testing.expectEqualStrings(text, try maskSecrets(arena, text));
+    }
 }
 
 test "maskSecrets preserves inline-key substrings inside ordinary tokens" {
@@ -6878,6 +6915,29 @@ test "clippedLabel clips by display width with an ellipsis" {
 
     const fits = clippedLabel(&buf, "short", 5);
     try std.testing.expectEqualStrings("short", fits);
+}
+
+// FXC-4463: a label whose kept text was longer than its buffer was cut at the
+// buffer's last byte, inside a character, and lost its "...".
+test "clippedLabel keeps whole characters and its ellipsis when the kept text is longer than its buffer" {
+    var backing: [64]u8 = undefined;
+    const wide = "\u{65e5}";
+    const emoji = "\u{1f600}";
+    const sequence = "\u{1f469}\u{200d}\u{1f4bb}";
+    const accented = "e\u{301}";
+    const Case = struct { buf_len: usize, text: []const u8, max_len: usize, want: []const u8 };
+    for ([_]Case{
+        .{ .buf_len = 16, .text = repeat(wide, 9), .max_len = 12, .want = repeat(wide, 4) ++ "..." },
+        .{ .buf_len = 10, .text = repeat(wide, 9), .max_len = 12, .want = repeat(wide, 2) ++ "..." },
+        .{ .buf_len = 10, .text = repeat(emoji, 8), .max_len = 12, .want = emoji ++ "..." },
+        .{ .buf_len = 32, .text = repeat(sequence, 7), .max_len = 12, .want = repeat(sequence, 2) ++ "..." },
+        .{ .buf_len = 10, .text = repeat(accented, 20), .max_len = 12, .want = repeat(accented, 2) ++ "..." },
+    }) |case| {
+        errdefer std.debug.print("buffer {d}: {s}\n", .{ case.buf_len, case.want });
+        const label = clippedLabel(backing[0..case.buf_len], case.text, case.max_len);
+        try std.testing.expectEqualStrings(case.want, label);
+        try std.testing.expect(label.len <= case.buf_len);
+    }
 }
 
 test "encodeTerminalSafe visibly escapes controls line breaks and invalid UTF-8" {
