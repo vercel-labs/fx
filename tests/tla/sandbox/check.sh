@@ -55,4 +55,10 @@ SandboxProtocol sandbox-protocol-mutant-kill-leaves-running NoOrphanOnExit143
 SandboxProtocol sandbox-protocol-mutant-crash-reports-zero CrashOrBadFrameExits255
 SandboxProtocol sandbox-protocol-mutant-leaks-model-key NoModelKeyInProviderEnv
 SandboxProtocol sandbox-protocol-mutant-sweep-foreign SweepOnlyOwnPrefix
+SandboxProtocol sandbox-protocol-mutant-builtin-fallback NoSilentFallback
+SandboxBase sandbox-base-design -
+SandboxBase sandbox-base-mutant-failed-setup-saves FailedSetupKeepsOldBase
+SandboxBase sandbox-base-mutant-replace-leaves-old ReplacedOwnBaseRemoved
+SandboxBase sandbox-base-mutant-create-foreign NoForeignSnapshotCreate
+SandboxBase sandbox-base-mutant-gone-base-no-refuse GoneBaseStopsBeforeCopy
 VERDICTS

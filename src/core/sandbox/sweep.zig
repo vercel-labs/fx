@@ -70,7 +70,9 @@ fn listRemoteBoxesBounded(
                 if (ce.isProtocolOrCrash()) {
                     return .{ .protocol_failed = try ce.formatForUser(arena, session.name()) };
                 }
-                if (ce == .rpc and std.mem.eql(u8, ce.rpc.message, "cli_missing")) {
+                if (ce == .rpc and (std.mem.eql(u8, ce.rpc.message, "cli_missing") or
+                    std.mem.find(u8, ce.rpc.message, "Vercel CLI (vercel) is not on PATH") != null))
+                {
                     return .cli_missing;
                 }
                 return .{ .failed = try ce.formatForUser(arena, session.name()) };

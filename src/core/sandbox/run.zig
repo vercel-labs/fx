@@ -34,6 +34,7 @@ const used_ms_refresh_interval_ms: i64 = 60 * 1000;
 pub const RunArgs = struct {
     force: bool = false,
     no_copy: bool = false,
+    no_snapshot: bool = false,
     root: ?[]const u8 = null,
     cwd: ?[]const u8 = null,
     extra_env: []const []const u8 = &.{},
@@ -63,6 +64,7 @@ pub fn parseRunArgs(arena: Allocator, rest: []const [:0]const u8) ParseError!Run
 
     var force = false;
     var no_copy = false;
+    var no_snapshot = false;
     var root: ?[]const u8 = null;
     var cwd: ?[]const u8 = null;
     var env_list: std.ArrayList([]const u8) = .empty;
@@ -73,6 +75,7 @@ pub fn parseRunArgs(arena: Allocator, rest: []const [:0]const u8) ParseError!Run
         .option => |match| switch (sync.sandbox_flag_ids[match.index].?) {
             .force => force = true,
             .no_copy => no_copy = true,
+            .no_snapshot => no_snapshot = true,
             .root => {
                 const val = match.value orelse return error.MissingFlagValue;
                 if (val.len == 0) return error.MissingFlagValue;
@@ -99,6 +102,7 @@ pub fn parseRunArgs(arena: Allocator, rest: []const [:0]const u8) ParseError!Run
     return .{
         .force = force,
         .no_copy = no_copy,
+        .no_snapshot = no_snapshot,
         .root = root,
         .cwd = cwd,
         .extra_env = try env_list.toOwnedSlice(arena),
@@ -235,7 +239,7 @@ pub fn execute(
         sync.writeErrFmt(
             arena,
             cb,
-            "fx sandbox run: {s}\nusage: fx sandbox run [--force] [--no-copy] [--root <dir>] [--cwd <dir>] [--env <NAME>]... -- <command>\n",
+            "fx sandbox run: {s}\nusage: fx sandbox run [--force] [--no-copy] [--no-snapshot] [--root <dir>] [--cwd <dir>] [--env <NAME>]... -- <command>\n",
             .{detail},
         );
         return 2;
@@ -303,9 +307,10 @@ pub fn execute(
     };
     defer session.close();
 
-    if (try sync.ensureProviderReady(arena, session, cb)) |code| {
-        return code;
-    }
+    const auth = switch (try sync.ensureProviderReady(arena, session, cb)) {
+        .ok => |a| a,
+        .exit => |code| return code,
+    };
     if (expected_dest) |exp| {
         if (!try verifyExpectedDestination(arena, session, exp, cb)) return 125;
     }
@@ -358,6 +363,7 @@ pub fn execute(
         sync.writeErrFmt(arena, cb, "fx: could not initialize sandbox host-id: {s}\n", .{@errorName(err)});
         return 125;
     };
+    const base_snapshot_id = sync.resolveOwnedCreateSnapshot(arena, policy, args.no_snapshot, &host_id, auth, cb);
     const effective_root = real_root;
     const own_prefix_arr = state.hostPrefix(&host_id);
     const own_prefix: []const u8 = &own_prefix_arr;
@@ -546,7 +552,7 @@ pub fn execute(
             }
         }
         if (existing_box == null) {
-            switch (try sync.prepareFreshBox(alloc, arena, session, fx_home, own_prefix, &state_dir, box_name, owner, copy_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+            switch (try sync.prepareFreshBox(alloc, arena, session, fx_home, own_prefix, &state_dir, box_name, owner, copy_root, base_snapshot_id, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
                 .ok => {},
                 .failed => return if (g_stop_requested.load(.acquire)) 143 else 125,
                 .protocol_failed => return 255,
@@ -595,6 +601,7 @@ pub fn execute(
                     box_name,
                     owner,
                     copy_root,
+                    base_snapshot_id,
                     vcpus,
                     helper_script,
                     helper_sha,
@@ -638,6 +645,7 @@ pub fn execute(
                     box_name,
                     owner,
                     copy_root,
+                    base_snapshot_id,
                     vcpus,
                     helper_script,
                     helper_sha,
@@ -764,7 +772,7 @@ pub fn execute(
                     if (g_stop_requested.load(.acquire)) return 143;
                     if (info.cli_kind == .not_found_or_stopped) {
                         sync.removeSandboxBestEffort(arena, session, box_name);
-                        switch (try sync.prepareFreshBox(alloc, arena, session, fx_home, own_prefix, &state_dir, box_name, owner, effective_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+                        switch (try sync.prepareFreshBox(alloc, arena, session, fx_home, own_prefix, &state_dir, box_name, owner, effective_root, base_snapshot_id, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
                             .ok => {},
                             .failed => return if (g_stop_requested.load(.acquire)) 143 else 125,
                             .protocol_failed => return 255,
@@ -788,6 +796,7 @@ pub fn execute(
                             box_name,
                             owner,
                             effective_root,
+                            base_snapshot_id,
                             vcpus,
                             helper_script,
                             helper_sha,
@@ -814,6 +823,7 @@ pub fn execute(
                             box_name,
                             owner,
                             effective_root,
+                            base_snapshot_id,
                             vcpus,
                             helper_script,
                             helper_sha,
@@ -855,6 +865,7 @@ fn copyWithRecreateRetry(
     box_name: []const u8,
     owner: []const u8,
     effective_root: []const u8,
+    snapshot_id: ?[]const u8,
     vcpus: ?u8,
     helper_script: []const u8,
     helper_sha: []const u8,
@@ -879,7 +890,7 @@ fn copyWithRecreateRetry(
                 }
                 retried = true;
                 sync.removeSandboxBestEffort(arena, session, box_name);
-                switch (try sync.prepareFreshBox(alloc, arena, session, fx_home, own_prefix, state_dir, box_name, owner, effective_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+                switch (try sync.prepareFreshBox(alloc, arena, session, fx_home, own_prefix, state_dir, box_name, owner, effective_root, snapshot_id, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
                     .ok => {},
                     .failed => return .failed,
                     .protocol_failed => return .protocol_failed,
@@ -913,6 +924,7 @@ fn copyPlainWithRecreateRetry(
     box_name: []const u8,
     owner: []const u8,
     effective_root: []const u8,
+    snapshot_id: ?[]const u8,
     vcpus: ?u8,
     helper_script: []const u8,
     helper_sha: []const u8,
@@ -936,7 +948,7 @@ fn copyPlainWithRecreateRetry(
                 }
                 retried = true;
                 sync.removeSandboxBestEffort(arena, session, box_name);
-                switch (try sync.prepareFreshBox(alloc, arena, session, fx_home, own_prefix, state_dir, box_name, owner, effective_root, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
+                switch (try sync.prepareFreshBox(alloc, arena, session, fx_home, own_prefix, state_dir, box_name, owner, effective_root, snapshot_id, vcpus, helper_script, helper_sha, remote_helper_path, cb)) {
                     .ok => {},
                     .failed => return .failed,
                     .protocol_failed => return .protocol_failed,
@@ -1120,22 +1132,28 @@ fn runSingleExec(
     switch (stream_res) {
         .exited => {
             if (!stop_requested and sctx.filter.saw_start and !sctx.filter.saw_exit) {
-                _ = session.sendLegacyHelperKill(arena, params.box_name, params.helper_path, params.nonce, grace_ms);
+                const kill_timeout_ms = @max(@as(i64, 1500), grace_ms - 1000);
+                _ = try session.execCaptured(
+                    arena,
+                    params.box_name,
+                    &.{ "sh", params.helper_path, "kill", params.nonce },
+                    kill_timeout_ms,
+                    4096,
+                    4096,
+                );
             }
         },
         .stopped => |st| {
             stop_requested = true;
-            if (session.isExternalProtocol()) {
-                kill_succeeded = st.kill_confirmed;
-            } else {
-                kill_succeeded = session.sendLegacyHelperKill(arena, params.box_name, params.helper_path, params.nonce, grace_ms);
-            }
+            kill_succeeded = st.kill_confirmed;
         },
         .err => |ce| {
             if (ce.isProtocolOrCrash()) {
                 return .{ .protocol_error = try ce.formatForUser(arena, session.name()) };
             }
-            if (ce == .rpc and std.mem.eql(u8, ce.rpc.message, "cli_missing")) {
+            if (ce == .rpc and (std.mem.eql(u8, ce.rpc.message, "cli_missing") or
+                std.mem.find(u8, ce.rpc.message, "Vercel CLI (vercel) is not on PATH") != null))
+            {
                 return .{ .not_run = .{
                     .reason = .cli_failed,
                     .cli_kind = .other,

@@ -3784,7 +3784,7 @@ fn commandStateIdentity(
 }
 
 /// The team and project (`<orgId>/<projectId>`) a placed command's grant names,
-/// read from `~/.fx/sandbox/vercel/.vercel/project.json`. Changing the linked
+/// read from the active provider's `auth/status`. Changing the linked
 /// team or project changes this destination and resets remote "always" grants.
 fn placementDestination(
     arena: Allocator,
@@ -12432,7 +12432,7 @@ test "copy_consent_admission covered worktree ends in PR 1 refusal without askin
 
     const outcome = try requestPermissionOutcome(input, arena, try runnerRunCall(arena, "zig build", ",\"runner\":\"remote\""), .ask, &.{});
     const text = outcome.tool_failure orelse return error.TestExpectedRefusal;
-    try std.testing.expect(std.mem.find(u8, text, "vercel link") != null);
+    try std.testing.expect(std.mem.find(u8, text, "fx sandbox setup") != null);
     try std.testing.expectEqual(@as(usize, 0), fake_asker.calls);
 }
 
@@ -12494,7 +12494,7 @@ test "copy_consent_admission full-access still requires copy consent and asks th
     const allowed = try requestPermissionOutcome(ask_input, arena, try runnerRunCall(arena, "zig build", ",\"runner\":\"remote\""), .yolo, &.{});
     const allowed_text = allowed.tool_failure orelse return error.TestExpectedRefusal;
     try std.testing.expectEqual(@as(usize, 1), fake_asker.calls);
-    try std.testing.expect(std.mem.find(u8, allowed_text, "vercel link") != null);
+    try std.testing.expect(std.mem.find(u8, allowed_text, "fx sandbox setup") != null);
     try std.testing.expect((try policy.coversWorktree(arena, repo)).covered);
 }
 
@@ -12733,7 +12733,7 @@ test "copy_consent_admission monitor follows placement rules and copy consent, a
     input.copy_consent = .{ .asker = fake_asker.asker(), .session_key = "s1", .turn_id = 1 };
     const after_yes = (try commandCallRefusal(input, arena, remote_monitor)) orelse return error.TestExpectedRefusal;
     try std.testing.expectEqual(@as(usize, 1), fake_asker.calls);
-    try std.testing.expect(std.mem.find(u8, after_yes.model, "vercel link") != null);
+    try std.testing.expect(std.mem.find(u8, after_yes.model, "fx sandbox setup") != null);
     try std.testing.expect((try policy.coversWorktree(arena, repo)).covered);
 
     const remote_ctx = try runCommandContext(input, arena, remote_monitor);

@@ -63,6 +63,8 @@ type Faults = {
   oversized_init?: boolean;
   no_shell?: boolean;
   no_snapshot?: boolean;
+  snapshot_create_fail?: boolean;
+  snapshot_remove_fail?: boolean;
   no_extend?: boolean;
   no_setup?: boolean;
   not_signed_in?: boolean;
@@ -522,10 +524,28 @@ function runServer(): void {
 
       case "sandbox/remove": {
         const names = Array.isArray(params.names) ? params.names.map(String) : [];
+        const deleteOrphanSnapshots = params.deleteOrphanSnapshots === true;
         const removed: string[] = [];
         const failed: Array<{ name: string; message: string }> = [];
         for (const name of names) {
           const dir = boxDir(name);
+          if (deleteOrphanSnapshots) {
+            const snapsRoot = join(stateRoot!, "snapshots");
+            if (existsSync(snapsRoot)) {
+              for (const sid of readdirSync(snapsRoot)) {
+                const sMetaPath = join(snapsRoot, sid, "meta.json");
+                if (!existsSync(sMetaPath)) continue;
+                try {
+                  const sm = JSON.parse(readFileSync(sMetaPath, "utf8")) as Record<string, unknown>;
+                  if (sm.sourceBox === name) {
+                    rmSync(join(snapsRoot, sid), { recursive: true, force: true });
+                  }
+                } catch {
+                  // ignore
+                }
+              }
+            }
+          }
           if (existsSync(dir)) {
             rmSync(dir, { recursive: true, force: true });
           }
@@ -560,6 +580,10 @@ function runServer(): void {
           sendError(id, -32003, "snapshot not supported");
           return;
         }
+        if (faults.snapshot_create_fail) {
+          sendError(id, -32014, "simulated snapshot create failure");
+          return;
+        }
         const sandbox = String(params.sandbox ?? "");
         const meta = readBoxMeta(sandbox);
         if (!meta) {
@@ -570,11 +594,12 @@ function runServer(): void {
         const dst = join(snapDir(snapId), "fs");
         mkdirSync(dst, { recursive: true });
         cpSync(join(boxDir(sandbox), "fs"), dst, { recursive: true });
+        writeFileSync(join(snapDir(snapId), "meta.json"), JSON.stringify({ id: snapId, sourceBox: sandbox }));
         if (params.stop) {
           meta.status = "stopped";
           writeBoxMeta(sandbox, meta);
         }
-        sendResult(id, { snapshot: snapId, sizeBytes: 1024 });
+        sendResult(id, { snapshot: snapId, sizeBytes: 1610612736 });
         return;
       }
 
@@ -583,7 +608,15 @@ function runServer(): void {
           sendError(id, -32003, "snapshot not supported");
           return;
         }
+        if (faults.snapshot_remove_fail) {
+          sendError(id, -32014, "simulated snapshot remove failure");
+          return;
+        }
         const snapId = String(params.snapshot ?? "");
+        if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(snapId) || snapId.includes("..")) {
+          sendError(id, -32602, "invalid snapshot id");
+          return;
+        }
         if (snapId && existsSync(snapDir(snapId))) {
           rmSync(snapDir(snapId), { recursive: true, force: true });
         }

@@ -137,7 +137,7 @@ pub const Client = struct {
 
     /// Spawns the provider executable with a secret-stripped environment and runs
     /// the mandatory `initialize` handshake (pinning `protocolVersion == 1`).
-    pub fn start(
+    pub noinline fn start(
         gpa: Allocator,
         arena: Allocator,
         display_name: []const u8,
@@ -155,6 +155,9 @@ pub const Client = struct {
         };
         const custom_secret_envs = try resolve_mod.readCustomProviderSecretEnvNames(arena, fx_home);
         var env_map = try resolve_mod.buildProviderEnvironMap(arena, &inherited, custom_secret_envs, forbidden_roots);
+        if (fx_home.len > 0) {
+            try env_map.put("FX_HOME", fx_home);
+        }
         const safe_cwd = resolve_mod.safeProviderCwd(arena, fx_home);
 
         const spawned = process_group.spawn(zio, .{
@@ -212,7 +215,7 @@ pub const Client = struct {
         else
             "";
 
-        const init_res = try client.callInitialize(arena, profile_dir);
+        const init_res = try client.callInitialize(arena, profile_dir, forbidden_roots);
         switch (init_res) {
             .ok => |info| {
                 if (info.protocol_version != wire.protocol_version) {
@@ -243,7 +246,7 @@ pub const Client = struct {
 
     /// Closes stdin, waits briefly for graceful exit, then terminates the provider's
     /// process group so no provider process ever outlives fx (R3.9).
-    pub fn close(self: *Client) void {
+    pub noinline fn close(self: *Client) void {
         const zio = io_mod.getIo();
         if (!self.stdin_closed) {
             if (self.child.stdin) |f| {
@@ -325,7 +328,7 @@ pub const Client = struct {
         return id;
     }
 
-    fn sendFrame(self: *Client, frame: []const u8) !void {
+    noinline fn sendFrame(self: *Client, frame: []const u8) !void {
         const f = self.child.stdin orelse return error.BrokenPipe;
         var written: usize = 0;
         while (written < frame.len) {
@@ -364,7 +367,7 @@ pub const Client = struct {
 
     /// Polls provider stdout (and drains stderr) until one `\n`-terminated frame
     /// arrives, EOF occurs, `signal_pipe_r` fires, or `deadline_ms` expires.
-    fn readLine(
+    noinline fn readLine(
         self: *Client,
         arena: Allocator,
         deadline_ms: ?i64,
@@ -492,7 +495,7 @@ pub const Client = struct {
         return arena.dupe(u8, "EOF before response");
     }
 
-    fn waitResponse(
+    noinline fn waitResponse(
         self: *Client,
         arena: Allocator,
         expected_id: i64,
@@ -535,45 +538,61 @@ pub const Client = struct {
         }
     }
 
-    fn callInitialize(self: *Client, arena: Allocator, profile_dir: []const u8) Allocator.Error!CallResult(wire.InitializeResult) {
+    noinline fn sendAndWait(
+        self: *Client,
+        arena: Allocator,
+        id: i64,
+        method: []const u8,
+        frame: []const u8,
+        timeout_ms: i64,
+    ) Allocator.Error!CallResult(std.json.Value) {
+        self.sendFrame(frame) catch return .{ .err = .{ .crashed = "broken stdin pipe during rpc" } };
+        return self.waitResponse(arena, id, method, timeout_ms);
+    }
+
+    noinline fn callInitialize(
+        self: *Client,
+        arena: Allocator,
+        profile_dir: []const u8,
+        forbidden_roots: []const []const u8,
+    ) Allocator.Error!CallResult(wire.InitializeResult) {
         const id = self.allocId();
         var out: std.Io.Writer.Allocating = .init(arena);
         const w = &out.writer;
         wire.writeRequestPrefix(w, id, "initialize") catch return error.OutOfMemory;
-        w.print("{{\"protocolVersion\":{d},\"client\":{{\"name\":\"fx\",\"version\":", .{wire.protocol_version}) catch return error.OutOfMemory;
+        w.writeAll("{\"protocolVersion\":") catch return error.OutOfMemory;
+        wire.writeU64(w, wire.protocol_version) catch return error.OutOfMemory;
+        w.writeAll(",\"client\":{\"name\":\"fx\",\"version\":") catch return error.OutOfMemory;
         text_utils.writeJsonCompact(version_mod.version, w) catch return error.OutOfMemory;
         w.writeAll("},\"profileDir\":") catch return error.OutOfMemory;
         text_utils.writeJsonCompact(profile_dir, w) catch return error.OutOfMemory;
-        w.writeAll("}}\n") catch return error.OutOfMemory;
+        w.writeAll(",\"forbiddenRoots\":[") catch return error.OutOfMemory;
+        for (forbidden_roots, 0..) |r, i| {
+            if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
+            text_utils.writeJsonCompact(r, w) catch return error.OutOfMemory;
+        }
+        w.writeAll("]}}\n") catch return error.OutOfMemory;
 
-        self.sendFrame(out.written()) catch return .{ .err = .{ .crashed = "broken stdin pipe during initialize" } };
-        const resp = try self.waitResponse(arena, id, "initialize", init_timeout_ms);
-        return switch (resp) {
-            .ok => |val| .{ .ok = wire.decodeInitializeResult(val) catch |err| {
-                return .{ .err = .{ .protocol = @errorName(err) } };
-            } },
+        return switch (try self.sendAndWait(arena, id, "initialize", out.written(), init_timeout_ms)) {
+            .ok => |val| .{ .ok = wire.decodeInitializeResult(val) catch |err| return .{ .err = .{ .protocol = wire.parseErrorText(err) } } },
             .err => |e| .{ .err = e },
         };
     }
 
-    pub fn authStatus(self: *Client, arena: Allocator) Allocator.Error!CallResult(wire.AuthStatusResult) {
+    pub noinline fn authStatus(self: *Client, arena: Allocator, probe_cli: bool) Allocator.Error!CallResult(wire.AuthStatusResult) {
         const id = self.allocId();
         var out: std.Io.Writer.Allocating = .init(arena);
         const w = &out.writer;
         wire.writeRequestPrefix(w, id, "auth/status") catch return error.OutOfMemory;
-        w.writeAll("{}}\n") catch return error.OutOfMemory;
+        w.writeAll(if (probe_cli) "{\"probeCli\":true}}\n" else "{\"probeCli\":false}}\n") catch return error.OutOfMemory;
 
-        self.sendFrame(out.written()) catch return .{ .err = .{ .crashed = "broken stdin pipe during auth/status" } };
-        const resp = try self.waitResponse(arena, id, "auth/status", auth_timeout_ms);
-        return switch (resp) {
-            .ok => |val| .{ .ok = wire.decodeAuthStatusResult(arena, val) catch |err| {
-                return .{ .err = .{ .protocol = @errorName(err) } };
-            } },
+        return switch (try self.sendAndWait(arena, id, "auth/status", out.written(), auth_timeout_ms)) {
+            .ok => |val| .{ .ok = wire.decodeAuthStatusResult(arena, val) catch |err| return .{ .err = .{ .protocol = wire.parseErrorText(err) } } },
             .err => |e| .{ .err = e },
         };
     }
 
-    pub fn create(
+    pub noinline fn create(
         self: *Client,
         arena: Allocator,
         box_name: []const u8,
@@ -587,37 +606,38 @@ pub const Client = struct {
         wire.writeRequestPrefix(w, id, "sandbox/create") catch return error.OutOfMemory;
         w.writeAll("{\"name\":") catch return error.OutOfMemory;
         text_utils.writeJsonCompact(box_name, w) catch return error.OutOfMemory;
-        w.print(",\"timeoutMinutes\":{d}", .{timeout_minutes}) catch return error.OutOfMemory;
+        w.writeAll(",\"timeoutMinutes\":") catch return error.OutOfMemory;
+        wire.writeU64(w, timeout_minutes) catch return error.OutOfMemory;
         if (snapshot) |s| {
             w.writeAll(",\"snapshot\":") catch return error.OutOfMemory;
             text_utils.writeJsonCompact(s, w) catch return error.OutOfMemory;
         }
         if (vcpus) |v| {
-            w.print(",\"vcpus\":{d}", .{v}) catch return error.OutOfMemory;
+            w.writeAll(",\"vcpus\":") catch return error.OutOfMemory;
+            wire.writeU64(w, v) catch return error.OutOfMemory;
         }
         w.writeAll(",\"tags\":{\"fx-sandbox\":\"1\"}}}\n") catch return error.OutOfMemory;
 
-        self.sendFrame(out.written()) catch return .{ .err = .{ .crashed = "broken stdin pipe during sandbox/create" } };
-        const resp = try self.waitResponse(arena, id, "sandbox/create", create_timeout_ms);
-        return switch (resp) {
-            .ok => |val| .{ .ok = wire.decodeCreateResult(val) catch |err| {
-                return .{ .err = .{ .protocol = @errorName(err) } };
-            } },
+        return switch (try self.sendAndWait(arena, id, "sandbox/create", out.written(), create_timeout_ms)) {
+            .ok => |val| .{ .ok = wire.decodeCreateResult(val) catch |err| return .{ .err = .{ .protocol = wire.parseErrorText(err) } } },
             .err => |e| .{ .err = e },
         };
     }
 
-    pub fn upload(
-        self: *Client,
-        arena: Allocator,
-        box_name: []const u8,
-        local_path: []const u8,
-        remote_path: []const u8,
-    ) Allocator.Error!CallResult(u64) {
+    pub fn upload(self: *Client, arena: Allocator, box_name: []const u8, local_path: []const u8, remote_path: []const u8) Allocator.Error!CallResult(u64) {
+        return self.transfer(arena, true, box_name, local_path, remote_path);
+    }
+
+    pub fn download(self: *Client, arena: Allocator, box_name: []const u8, remote_path: []const u8, local_path: []const u8) Allocator.Error!CallResult(u64) {
+        return self.transfer(arena, false, box_name, local_path, remote_path);
+    }
+
+    noinline fn transfer(self: *Client, arena: Allocator, is_upload: bool, box_name: []const u8, local_path: []const u8, remote_path: []const u8) Allocator.Error!CallResult(u64) {
         const id = self.allocId();
+        const method = if (is_upload) "fs/upload" else "fs/download";
         var out: std.Io.Writer.Allocating = .init(arena);
         const w = &out.writer;
-        wire.writeRequestPrefix(w, id, "fs/upload") catch return error.OutOfMemory;
+        wire.writeRequestPrefix(w, id, method) catch return error.OutOfMemory;
         w.writeAll("{\"sandbox\":") catch return error.OutOfMemory;
         text_utils.writeJsonCompact(box_name, w) catch return error.OutOfMemory;
         w.writeAll(",\"localPath\":") catch return error.OutOfMemory;
@@ -626,46 +646,13 @@ pub const Client = struct {
         text_utils.writeJsonCompact(remote_path, w) catch return error.OutOfMemory;
         w.writeAll("}}\n") catch return error.OutOfMemory;
 
-        self.sendFrame(out.written()) catch return .{ .err = .{ .crashed = "broken stdin pipe during fs/upload" } };
-        const resp = try self.waitResponse(arena, id, "fs/upload", transfer_timeout_ms);
-        return switch (resp) {
-            .ok => |val| .{ .ok = wire.decodeTransferBytes(val) catch |err| {
-                return .{ .err = .{ .protocol = @errorName(err) } };
-            } },
+        return switch (try self.sendAndWait(arena, id, method, out.written(), transfer_timeout_ms)) {
+            .ok => |val| .{ .ok = wire.decodeTransferBytes(val) catch |err| return .{ .err = .{ .protocol = wire.parseErrorText(err) } } },
             .err => |e| .{ .err = e },
         };
     }
 
-    pub fn download(
-        self: *Client,
-        arena: Allocator,
-        box_name: []const u8,
-        remote_path: []const u8,
-        local_path: []const u8,
-    ) Allocator.Error!CallResult(u64) {
-        const id = self.allocId();
-        var out: std.Io.Writer.Allocating = .init(arena);
-        const w = &out.writer;
-        wire.writeRequestPrefix(w, id, "fs/download") catch return error.OutOfMemory;
-        w.writeAll("{\"sandbox\":") catch return error.OutOfMemory;
-        text_utils.writeJsonCompact(box_name, w) catch return error.OutOfMemory;
-        w.writeAll(",\"remotePath\":") catch return error.OutOfMemory;
-        text_utils.writeJsonCompact(remote_path, w) catch return error.OutOfMemory;
-        w.writeAll(",\"localPath\":") catch return error.OutOfMemory;
-        text_utils.writeJsonCompact(local_path, w) catch return error.OutOfMemory;
-        w.writeAll("}}\n") catch return error.OutOfMemory;
-
-        self.sendFrame(out.written()) catch return .{ .err = .{ .crashed = "broken stdin pipe during fs/download" } };
-        const resp = try self.waitResponse(arena, id, "fs/download", transfer_timeout_ms);
-        return switch (resp) {
-            .ok => |val| .{ .ok = wire.decodeTransferBytes(val) catch |err| {
-                return .{ .err = .{ .protocol = @errorName(err) } };
-            } },
-            .err => |e| .{ .err = e },
-        };
-    }
-
-    pub fn list(
+    pub noinline fn list(
         self: *Client,
         arena: Allocator,
         prefix: []const u8,
@@ -680,27 +667,21 @@ pub const Client = struct {
         wire.writeRequestPrefix(w, id, "sandbox/list") catch return error.OutOfMemory;
         w.writeAll("{\"prefix\":") catch return error.OutOfMemory;
         text_utils.writeJsonCompact(prefix, w) catch return error.OutOfMemory;
-        w.print(",\"includeStopped\":{s},\"limit\":{d}", .{
-            if (include_stopped) "true" else "false",
-            limit,
-        }) catch return error.OutOfMemory;
+        w.writeAll(if (include_stopped) ",\"includeStopped\":true,\"limit\":" else ",\"includeStopped\":false,\"limit\":") catch return error.OutOfMemory;
+        wire.writeU64(w, limit) catch return error.OutOfMemory;
         if (cursor) |c| {
             w.writeAll(",\"cursor\":") catch return error.OutOfMemory;
             text_utils.writeJsonCompact(c, w) catch return error.OutOfMemory;
         }
         w.writeAll("}}\n") catch return error.OutOfMemory;
 
-        self.sendFrame(out.written()) catch return .{ .err = .{ .crashed = "broken stdin pipe during sandbox/list" } };
-        const resp = try self.waitResponse(arena, id, "sandbox/list", timeout_ms);
-        return switch (resp) {
-            .ok => |val| .{ .ok = wire.decodeListResult(arena, val) catch |err| {
-                return .{ .err = .{ .protocol = @errorName(err) } };
-            } },
+        return switch (try self.sendAndWait(arena, id, "sandbox/list", out.written(), timeout_ms)) {
+            .ok => |val| .{ .ok = wire.decodeListResult(arena, val) catch |err| return .{ .err = .{ .protocol = wire.parseErrorText(err) } } },
             .err => |e| .{ .err = e },
         };
     }
 
-    pub fn remove(
+    pub noinline fn remove(
         self: *Client,
         arena: Allocator,
         names: []const []const u8,
@@ -716,38 +697,32 @@ pub const Client = struct {
             if (i > 0) w.writeByte(',') catch return error.OutOfMemory;
             text_utils.writeJsonCompact(n, w) catch return error.OutOfMemory;
         }
-        w.print("],\"deleteOrphanSnapshots\":{s}}}}}\n", .{
-            if (delete_orphan_snapshots) "true" else "false",
-        }) catch return error.OutOfMemory;
+        w.writeAll(if (delete_orphan_snapshots) "],\"deleteOrphanSnapshots\":true}}\n" else "],\"deleteOrphanSnapshots\":false}}\n") catch return error.OutOfMemory;
 
-        self.sendFrame(out.written()) catch return .{ .err = .{ .crashed = "broken stdin pipe during sandbox/remove" } };
-        const resp = try self.waitResponse(arena, id, "sandbox/remove", timeout_ms);
-        return switch (resp) {
-            .ok => |val| .{ .ok = wire.decodeRemoveResult(arena, val) catch |err| {
-                return .{ .err = .{ .protocol = @errorName(err) } };
-            } },
+        return switch (try self.sendAndWait(arena, id, "sandbox/remove", out.written(), timeout_ms)) {
+            .ok => |val| .{ .ok = wire.decodeRemoveResult(arena, val) catch |err| return .{ .err = .{ .protocol = wire.parseErrorText(err) } } },
             .err => |e| .{ .err = e },
         };
     }
 
-    pub fn extend(self: *Client, arena: Allocator, box_name: []const u8, minutes: u32) Allocator.Error!CallResult(void) {
+    pub noinline fn extend(self: *Client, arena: Allocator, box_name: []const u8, minutes: u32) Allocator.Error!CallResult(void) {
         const id = self.allocId();
         var out: std.Io.Writer.Allocating = .init(arena);
         const w = &out.writer;
         wire.writeRequestPrefix(w, id, "sandbox/extend") catch return error.OutOfMemory;
         w.writeAll("{\"sandbox\":") catch return error.OutOfMemory;
         text_utils.writeJsonCompact(box_name, w) catch return error.OutOfMemory;
-        w.print(",\"minutes\":{d}}}}}\n", .{minutes}) catch return error.OutOfMemory;
+        w.writeAll(",\"minutes\":") catch return error.OutOfMemory;
+        wire.writeU64(w, minutes) catch return error.OutOfMemory;
+        w.writeAll("}}\n") catch return error.OutOfMemory;
 
-        self.sendFrame(out.written()) catch return .{ .err = .{ .crashed = "broken stdin pipe during sandbox/extend" } };
-        const resp = try self.waitResponse(arena, id, "sandbox/extend", extend_timeout_ms);
-        return switch (resp) {
+        return switch (try self.sendAndWait(arena, id, "sandbox/extend", out.written(), extend_timeout_ms)) {
             .ok => .{ .ok = {} },
             .err => |e| .{ .err = e },
         };
     }
 
-    pub fn snapshotCreate(
+    pub noinline fn snapshotCreate(
         self: *Client,
         arena: Allocator,
         box_name: []const u8,
@@ -760,21 +735,17 @@ pub const Client = struct {
         wire.writeRequestPrefix(w, id, "snapshot/create") catch return error.OutOfMemory;
         w.writeAll("{\"sandbox\":") catch return error.OutOfMemory;
         text_utils.writeJsonCompact(box_name, w) catch return error.OutOfMemory;
-        w.print(",\"stop\":{s},\"expiration\":", .{if (stop) "true" else "false"}) catch return error.OutOfMemory;
+        w.writeAll(if (stop) ",\"stop\":true,\"expiration\":" else ",\"stop\":false,\"expiration\":") catch return error.OutOfMemory;
         text_utils.writeJsonCompact(expiration, w) catch return error.OutOfMemory;
         w.writeAll("}}\n") catch return error.OutOfMemory;
 
-        self.sendFrame(out.written()) catch return .{ .err = .{ .crashed = "broken stdin pipe during snapshot/create" } };
-        const resp = try self.waitResponse(arena, id, "snapshot/create", snapshot_create_timeout_ms);
-        return switch (resp) {
-            .ok => |val| .{ .ok = wire.decodeSnapshotCreateResult(val) catch |err| {
-                return .{ .err = .{ .protocol = @errorName(err) } };
-            } },
+        return switch (try self.sendAndWait(arena, id, "snapshot/create", out.written(), snapshot_create_timeout_ms)) {
+            .ok => |val| .{ .ok = wire.decodeSnapshotCreateResult(val) catch |err| return .{ .err = .{ .protocol = wire.parseErrorText(err) } } },
             .err => |e| .{ .err = e },
         };
     }
 
-    pub fn snapshotRemove(self: *Client, arena: Allocator, snap_id: []const u8) Allocator.Error!CallResult(bool) {
+    pub noinline fn snapshotRemove(self: *Client, arena: Allocator, snap_id: []const u8) Allocator.Error!CallResult(bool) {
         const id = self.allocId();
         var out: std.Io.Writer.Allocating = .init(arena);
         const w = &out.writer;
@@ -783,17 +754,13 @@ pub const Client = struct {
         text_utils.writeJsonCompact(snap_id, w) catch return error.OutOfMemory;
         w.writeAll("}}\n") catch return error.OutOfMemory;
 
-        self.sendFrame(out.written()) catch return .{ .err = .{ .crashed = "broken stdin pipe during snapshot/remove" } };
-        const resp = try self.waitResponse(arena, id, "snapshot/remove", snapshot_remove_timeout_ms);
-        return switch (resp) {
-            .ok => |val| .{ .ok = wire.decodeSnapshotRemoveResult(val) catch |err| {
-                return .{ .err = .{ .protocol = @errorName(err) } };
-            } },
+        return switch (try self.sendAndWait(arena, id, "snapshot/remove", out.written(), snapshot_remove_timeout_ms)) {
+            .ok => |val| .{ .ok = wire.decodeSnapshotRemoveResult(val) catch |err| return .{ .err = .{ .protocol = wire.parseErrorText(err) } } },
             .err => |e| .{ .err = e },
         };
     }
 
-    pub fn connect(self: *Client, arena: Allocator, box_name: []const u8, workdir: ?[]const u8) Allocator.Error!CallResult(wire.ConnectResult) {
+    pub noinline fn connect(self: *Client, arena: Allocator, box_name: []const u8, workdir: ?[]const u8) Allocator.Error!CallResult(wire.ConnectResult) {
         const id = self.allocId();
         var out: std.Io.Writer.Allocating = .init(arena);
         const w = &out.writer;
@@ -806,17 +773,13 @@ pub const Client = struct {
         }
         w.writeAll("}}\n") catch return error.OutOfMemory;
 
-        self.sendFrame(out.written()) catch return .{ .err = .{ .crashed = "broken stdin pipe during sandbox/connect" } };
-        const resp = try self.waitResponse(arena, id, "sandbox/connect", connect_rpc_timeout_ms);
-        return switch (resp) {
-            .ok => |val| .{ .ok = wire.decodeConnectResult(arena, val) catch |err| {
-                return .{ .err = .{ .protocol = @errorName(err) } };
-            } },
+        return switch (try self.sendAndWait(arena, id, "sandbox/connect", out.written(), connect_rpc_timeout_ms)) {
+            .ok => |val| .{ .ok = wire.decodeConnectResult(arena, val) catch |err| return .{ .err = .{ .protocol = wire.parseErrorText(err) } } },
             .err => |e| .{ .err = e },
         };
     }
 
-    pub fn setupOptions(
+    pub noinline fn setupOptions(
         self: *Client,
         arena: Allocator,
         step: ?[]const u8,
@@ -848,17 +811,13 @@ pub const Client = struct {
         }
         w.writeAll("}}\n") catch return error.OutOfMemory;
 
-        self.sendFrame(out.written()) catch return .{ .err = .{ .crashed = "broken stdin pipe during setup/options" } };
-        const resp = try self.waitResponse(arena, id, "setup/options", setup_timeout_ms);
-        return switch (resp) {
-            .ok => |val| .{ .ok = wire.decodeSetupOptionsResult(arena, val) catch |err| {
-                return .{ .err = .{ .protocol = wire.parseErrorText(err) } };
-            } },
+        return switch (try self.sendAndWait(arena, id, "setup/options", out.written(), setup_timeout_ms)) {
+            .ok => |val| .{ .ok = wire.decodeSetupOptionsResult(arena, val) catch |err| return .{ .err = .{ .protocol = wire.parseErrorText(err) } } },
             .err => |e| .{ .err = e },
         };
     }
 
-    pub fn setupApply(
+    pub noinline fn setupApply(
         self: *Client,
         arena: Allocator,
         selected: []const wire.ConnectEnvPair,
@@ -886,26 +845,32 @@ pub const Client = struct {
         };
     }
 
-    fn sendKillAsync(self: *Client, arena: Allocator, box_name: []const u8, exec_id: i64, grace_ms: i64) Allocator.Error!?i64 {
+    noinline fn sendKillAsync(self: *Client, arena: Allocator, box_name: []const u8, exec_id: i64, grace_ms: i64) Allocator.Error!?i64 {
         const kill_id = self.allocId();
         var out: std.Io.Writer.Allocating = .init(arena);
         const w = &out.writer;
         wire.writeRequestPrefix(w, kill_id, "sandbox/kill") catch return error.OutOfMemory;
         w.writeAll("{\"sandbox\":") catch return error.OutOfMemory;
         text_utils.writeJsonCompact(box_name, w) catch return error.OutOfMemory;
-        w.print(",\"execId\":{d},\"graceMs\":{d}}}}}\n", .{ exec_id, @max(@as(i64, 1000), grace_ms) }) catch return error.OutOfMemory;
+        w.writeAll(",\"execId\":") catch return error.OutOfMemory;
+        wire.writeI64(w, exec_id) catch return error.OutOfMemory;
+        w.writeAll(",\"graceMs\":") catch return error.OutOfMemory;
+        wire.writeI64(w, @max(@as(i64, 1000), grace_ms)) catch return error.OutOfMemory;
+        w.writeAll("}}\n") catch return error.OutOfMemory;
         self.sendFrame(out.written()) catch return null;
         return kill_id;
     }
 
-    fn sendExtendAsync(self: *Client, arena: Allocator, box_name: []const u8, minutes: u32) Allocator.Error!?i64 {
+    noinline fn sendExtendAsync(self: *Client, arena: Allocator, box_name: []const u8, minutes: u32) Allocator.Error!?i64 {
         const ext_id = self.allocId();
         var out: std.Io.Writer.Allocating = .init(arena);
         const w = &out.writer;
         wire.writeRequestPrefix(w, ext_id, "sandbox/extend") catch return error.OutOfMemory;
         w.writeAll("{\"sandbox\":") catch return error.OutOfMemory;
         text_utils.writeJsonCompact(box_name, w) catch return error.OutOfMemory;
-        w.print(",\"minutes\":{d}}}}}\n", .{minutes}) catch return error.OutOfMemory;
+        w.writeAll(",\"minutes\":") catch return error.OutOfMemory;
+        wire.writeU64(w, minutes) catch return error.OutOfMemory;
+        w.writeAll("}}\n") catch return error.OutOfMemory;
         self.sendFrame(out.written()) catch return null;
         return ext_id;
     }
@@ -913,7 +878,7 @@ pub const Client = struct {
     /// Streams `sandbox/exec`, forwarding `exec/output` notifications live and
     /// supporting full-duplex `sandbox/kill` on `signal_pipe_r` / `stop_flag`
     /// (`SandboxProtocol.tla` `NoOrphanOnExit143`, `CrashOrBadFrameExits255`).
-    pub fn execStream(
+    pub noinline fn execStream(
         self: *Client,
         arena: Allocator,
         params: ExecStreamParams,
@@ -1122,7 +1087,7 @@ pub const Client = struct {
 
     /// Runs `sandbox/exec` and captures stdout/stderr up to `max_stdout`/`max_stderr`.
     /// Caller owns `CapturedExec.stdout` and `CapturedExec.stderr` (allocated with `self.gpa`).
-    pub fn execCaptured(
+    pub noinline fn execCaptured(
         self: *Client,
         arena: Allocator,
         box_name: []const u8,

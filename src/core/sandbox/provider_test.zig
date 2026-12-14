@@ -56,7 +56,29 @@ pub const ProviderTestSnapshot = struct {
     checks: []const CheckItem,
 };
 
-pub fn executeTest(
+noinline fn pushCheck(
+    checks: *std.ArrayList(CheckItem),
+    arena: Allocator,
+    name: []const u8,
+    required: bool,
+    status: CheckStatus,
+    detail: []const u8,
+) Allocator.Error!void {
+    try checks.append(arena, .{ .name = name, .required = required, .status = status, .detail = detail });
+}
+
+noinline fn pushCallErr(
+    checks: *std.ArrayList(CheckItem),
+    arena: Allocator,
+    name: []const u8,
+    required: bool,
+    ce: client_mod.CallError,
+    provider_name: []const u8,
+) Allocator.Error!void {
+    try pushCheck(checks, arena, name, required, .fail, try ce.formatForUser(arena, provider_name));
+}
+
+pub noinline fn executeTest(
     alloc: Allocator,
     fx_home: []const u8,
     home: []const u8,
@@ -106,7 +128,7 @@ pub fn executeTest(
     }
 
     const forbidden = try resolve_mod.workspaceForbiddenRoots(arena, null);
-    const resolved = try resolve_mod.resolveProvider(arena, target, home, io_mod.getenv("PATH"), forbidden);
+    const resolved = try resolve_mod.resolveProvider(arena, target, fx_home, home, io_mod.getenv("PATH"), forbidden);
     var launch_display: []const u8 = target;
     var launch_argv: []const []const u8 = &.{};
     switch (resolved) {
@@ -159,37 +181,20 @@ pub fn executeTest(
     defer client.close();
 
     // 1. initialize (already succeeded in Client.start)
-    try checks.append(arena, .{ .name = "initialize", .required = true, .status = .ok });
+    try pushCheck(&checks, arena, "initialize", true, .ok, "");
 
     // 2. auth/status
     var auth_ready = false;
-    switch (try client.authStatus(arena)) {
+    switch (try client.authStatus(arena, true)) {
         .ok => |st| {
             auth_ready = st.ready;
             if (st.ready) {
-                try checks.append(arena, .{
-                    .name = "auth/status",
-                    .required = true,
-                    .status = .ok,
-                    .detail = st.account orelse "",
-                });
+                try pushCheck(&checks, arena, "auth/status", true, .ok, st.account orelse "");
             } else {
-                try checks.append(arena, .{
-                    .name = "auth/status",
-                    .required = true,
-                    .status = .fail,
-                    .detail = st.setup_hint orelse st.login_hint orelse "provider is not signed in or configured",
-                });
+                try pushCheck(&checks, arena, "auth/status", true, .fail, st.setup_hint orelse st.login_hint orelse "provider is not signed in or configured");
             }
         },
-        .err => |ce| {
-            try checks.append(arena, .{
-                .name = "auth/status",
-                .required = true,
-                .status = .fail,
-                .detail = try ce.formatForUser(arena, client.name()),
-            });
-        },
+        .err => |ce| try pushCallErr(&checks, arena, "auth/status", true, ce, client.name()),
     }
 
     const host_id = state.ensureHostId(alloc, fx_home) catch {
@@ -230,38 +235,31 @@ pub fn executeTest(
         switch (try client.create(arena, box_name, null, 15, null)) {
             .ok => {
                 created_box = true;
-                try checks.append(arena, .{ .name = "sandbox/create", .required = true, .status = .ok });
+                try pushCheck(&checks, arena, "sandbox/create", true, .ok, "");
             },
-            .err => |ce| {
-                try checks.append(arena, .{
-                    .name = "sandbox/create",
-                    .required = true,
-                    .status = .fail,
-                    .detail = try ce.formatForUser(arena, client.name()),
-                });
-            },
+            .err => |ce| try pushCallErr(&checks, arena, "sandbox/create", true, ce, client.name()),
         }
     } else {
-        try checks.append(arena, .{ .name = "sandbox/create", .required = true, .status = .fail, .detail = "skipped: auth/status not ready" });
+        try pushCheck(&checks, arena, "sandbox/create", true, .fail, "skipped: auth/status not ready");
     }
 
     // 4. sandbox/create duplicate -> ALREADY_EXISTS (-32010)
     if (created_box) {
         switch (try client.create(arena, box_name, null, 15, null)) {
-            .ok => try checks.append(arena, .{ .name = "sandbox/create duplicate", .required = true, .status = .fail, .detail = "duplicate name succeeded instead of -32010" }),
+            .ok => try pushCheck(&checks, arena, "sandbox/create duplicate", true, .fail, "duplicate name succeeded instead of -32010"),
             .err => |ce| switch (ce) {
                 .rpc => |re| {
                     if (re.code == wire.ErrorCode.already_exists) {
-                        try checks.append(arena, .{ .name = "sandbox/create duplicate", .required = true, .status = .ok });
+                        try pushCheck(&checks, arena, "sandbox/create duplicate", true, .ok, "");
                     } else {
-                        try checks.append(arena, .{ .name = "sandbox/create duplicate", .required = true, .status = .fail, .detail = try arena.print("expected -32010, got {d}", .{re.code}) });
+                        try pushCheck(&checks, arena, "sandbox/create duplicate", true, .fail, try arena.print("expected -32010, got {d}", .{re.code}));
                     }
                 },
-                else => try checks.append(arena, .{ .name = "sandbox/create duplicate", .required = true, .status = .fail, .detail = try ce.formatForUser(arena, client.name()) }),
+                else => try pushCallErr(&checks, arena, "sandbox/create duplicate", true, ce, client.name()),
             },
         }
     } else {
-        try checks.append(arena, .{ .name = "sandbox/create duplicate", .required = true, .status = .fail, .detail = "no sandbox created" });
+        try pushCheck(&checks, arena, "sandbox/create duplicate", true, .fail, "no sandbox created");
     }
 
     // 5. sandbox/list
@@ -272,16 +270,12 @@ pub fn executeTest(
                 for (lr.sandboxes) |e| {
                     if (std.mem.eql(u8, e.name, box_name)) found = true;
                 }
-                if (found) {
-                    try checks.append(arena, .{ .name = "sandbox/list", .required = true, .status = .ok });
-                } else {
-                    try checks.append(arena, .{ .name = "sandbox/list", .required = true, .status = .fail, .detail = "created sandbox not returned" });
-                }
+                try pushCheck(&checks, arena, "sandbox/list", true, if (found) .ok else .fail, if (found) "" else "created sandbox not returned");
             },
-            .err => |ce| try checks.append(arena, .{ .name = "sandbox/list", .required = true, .status = .fail, .detail = try ce.formatForUser(arena, client.name()) }),
+            .err => |ce| try pushCallErr(&checks, arena, "sandbox/list", true, ce, client.name()),
         }
     } else {
-        try checks.append(arena, .{ .name = "sandbox/list", .required = true, .status = .fail, .detail = "no sandbox created" });
+        try pushCheck(&checks, arena, "sandbox/list", true, .fail, "no sandbox created");
     }
 
     // 6. sandbox/exec stdout/stderr separation
@@ -290,32 +284,32 @@ pub fn executeTest(
             .ok => |res| {
                 defer alloc.free(res.stdout);
                 defer alloc.free(res.stderr);
-                if (res.exit_code == 0 and std.mem.eql(u8, res.stdout, "out-data") and std.mem.eql(u8, res.stderr, "err-data")) {
-                    try checks.append(arena, .{ .name = "sandbox/exec streams", .required = true, .status = .ok, .detail = "stdout and stderr separated" });
-                } else {
-                    try checks.append(arena, .{ .name = "sandbox/exec streams", .required = true, .status = .fail, .detail = "stdout/stderr mismatch" });
-                }
+                const ok = res.exit_code == 0 and std.mem.eql(u8, res.stdout, "out-data") and std.mem.eql(u8, res.stderr, "err-data");
+                try pushCheck(&checks, arena, "sandbox/exec streams", true, if (ok) .ok else .fail, if (ok) "stdout and stderr separated" else "stdout/stderr mismatch");
             },
-            .err => |ce| try checks.append(arena, .{ .name = "sandbox/exec streams", .required = true, .status = .fail, .detail = try ce.formatForUser(arena, client.name()) }),
+            .err => |ce| try pushCallErr(&checks, arena, "sandbox/exec streams", true, ce, client.name()),
         }
     } else {
-        try checks.append(arena, .{ .name = "sandbox/exec streams", .required = true, .status = .fail, .detail = "no sandbox created" });
+        try pushCheck(&checks, arena, "sandbox/exec streams", true, .fail, "no sandbox created");
     }
 
     // 7. sandbox/exec exit codes (0, 1, 42)
     if (created_box) {
-        const codes = [_]u8{ 0, 1, 42 };
+        const cases = [_]struct { want: u8, cmd: []const u8 }{
+            .{ .want = 0, .cmd = "exit 0" },
+            .{ .want = 1, .cmd = "exit 1" },
+            .{ .want = 42, .cmd = "exit 42" },
+        };
         var all_ok = true;
         var fail_detail: []const u8 = "";
-        for (codes) |want| {
-            const cmd = try arena.print("exit {d}", .{want});
-            switch (try client.execCaptured(arena, box_name, null, &.{ "sh", "-c", cmd }, &.{}, 15_000, 4096, 4096)) {
+        for (cases) |c| {
+            switch (try client.execCaptured(arena, box_name, null, &.{ "sh", "-c", c.cmd }, &.{}, 15_000, 4096, 4096)) {
                 .ok => |res| {
                     defer alloc.free(res.stdout);
                     defer alloc.free(res.stderr);
-                    if (res.exit_code != want) {
+                    if (res.exit_code != c.want) {
                         all_ok = false;
-                        fail_detail = try arena.print("wanted {d}, got {d}", .{ want, res.exit_code });
+                        fail_detail = try arena.print("wanted {d}, got {d}", .{ c.want, res.exit_code });
                         break;
                     }
                 },
@@ -326,14 +320,9 @@ pub fn executeTest(
                 },
             }
         }
-        try checks.append(arena, .{
-            .name = "sandbox/exec",
-            .required = true,
-            .status = if (all_ok) .ok else .fail,
-            .detail = if (all_ok) "exit codes 0, 1, 42 pass through" else fail_detail,
-        });
+        try pushCheck(&checks, arena, "sandbox/exec", true, if (all_ok) .ok else .fail, if (all_ok) "exit codes 0, 1, 42 pass through" else fail_detail);
     } else {
-        try checks.append(arena, .{ .name = "sandbox/exec", .required = true, .status = .fail, .detail = "no sandbox created" });
+        try pushCheck(&checks, arena, "sandbox/exec", true, .fail, "no sandbox created");
     }
 
     // 8. sandbox/exec env forwarding
@@ -343,115 +332,86 @@ pub fn executeTest(
             .ok => |res| {
                 defer alloc.free(res.stdout);
                 defer alloc.free(res.stderr);
-                if (res.exit_code == 0 and std.mem.eql(u8, res.stdout, "ok-42")) {
-                    try checks.append(arena, .{ .name = "sandbox/exec env", .required = true, .status = .ok });
-                } else {
-                    try checks.append(arena, .{ .name = "sandbox/exec env", .required = true, .status = .fail, .detail = "env var not forwarded" });
-                }
+                const ok = res.exit_code == 0 and std.mem.eql(u8, res.stdout, "ok-42");
+                try pushCheck(&checks, arena, "sandbox/exec env", true, if (ok) .ok else .fail, if (ok) "" else "env var not forwarded");
             },
-            .err => |ce| try checks.append(arena, .{ .name = "sandbox/exec env", .required = true, .status = .fail, .detail = try ce.formatForUser(arena, client.name()) }),
+            .err => |ce| try pushCallErr(&checks, arena, "sandbox/exec env", true, ce, client.name()),
         }
     } else {
-        try checks.append(arena, .{ .name = "sandbox/exec env", .required = true, .status = .fail, .detail = "no sandbox created" });
+        try pushCheck(&checks, arena, "sandbox/exec env", true, .fail, "no sandbox created");
     }
 
     // 9. sandbox/kill during running exec
     if (created_box) {
         const kill_check = try runKillConformanceCheck(arena, client, box_name);
-        try checks.append(arena, kill_check);
+        try pushCheck(&checks, arena, kill_check.name, kill_check.required, kill_check.status, kill_check.detail);
     } else {
-        try checks.append(arena, .{ .name = "sandbox/kill", .required = true, .status = .fail, .detail = "no sandbox created" });
+        try pushCheck(&checks, arena, "sandbox/kill", true, .fail, "no sandbox created");
     }
 
     // 10. fs/upload + fs/download byte-for-byte round-trip
     if (created_box) {
         const xfer_check = try runTransferConformanceCheck(alloc, arena, client, box_name, &nonce);
-        try checks.append(arena, xfer_check);
+        try pushCheck(&checks, arena, xfer_check.name, xfer_check.required, xfer_check.status, xfer_check.detail);
     } else {
-        try checks.append(arena, .{ .name = "fs/upload, download", .required = true, .status = .fail, .detail = "no sandbox created" });
+        try pushCheck(&checks, arena, "fs/upload, download", true, .fail, "no sandbox created");
     }
 
     // Optional: extend
-    if (client.hasFeature(.extend)) {
-        if (created_box) {
-            switch (try client.extend(arena, box_name, 30)) {
-                .ok => try checks.append(arena, .{ .name = "extend", .required = false, .status = .ok }),
-                .err => |ce| try checks.append(arena, .{ .name = "extend", .required = false, .status = .fail, .detail = try ce.formatForUser(arena, client.name()) }),
-            }
-        } else {
-            try checks.append(arena, .{ .name = "extend", .required = false, .status = .fail, .detail = "no sandbox created" });
-        }
-    } else {
-        try checks.append(arena, .{ .name = "extend", .required = false, .status = .skipped, .detail = "not in features" });
+    if (!client.hasFeature(.extend)) {
+        try pushCheck(&checks, arena, "extend", false, .skipped, "not in features");
+    } else if (!created_box) {
+        try pushCheck(&checks, arena, "extend", false, .fail, "no sandbox created");
+    } else switch (try client.extend(arena, box_name, 30)) {
+        .ok => try pushCheck(&checks, arena, "extend", false, .ok, ""),
+        .err => |ce| try pushCallErr(&checks, arena, "extend", false, ce, client.name()),
     }
 
     // Optional: shell (`sandbox/connect`)
-    if (client.hasFeature(.shell)) {
-        if (created_box) {
-            switch (try client.connect(arena, box_name, "/")) {
-                .ok => |conn| {
-                    if (resolve_mod.resolveTrustedExecutable(arena, conn.argv[0], io_mod.getenv("PATH"), forbidden)) |_| {
-                        try checks.append(arena, .{ .name = "shell", .required = false, .status = .ok });
-                    } else |_| {
-                        try checks.append(arena, .{ .name = "shell", .required = false, .status = .fail, .detail = "connect argv[0] is missing or inside workspace" });
-                    }
-                },
-                .err => |ce| try checks.append(arena, .{ .name = "shell", .required = false, .status = .fail, .detail = try ce.formatForUser(arena, client.name()) }),
-            }
-        } else {
-            try checks.append(arena, .{ .name = "shell", .required = false, .status = .fail, .detail = "no sandbox created" });
-        }
-    } else {
-        try checks.append(arena, .{ .name = "shell", .required = false, .status = .skipped, .detail = "not in features" });
+    if (!client.hasFeature(.shell)) {
+        try pushCheck(&checks, arena, "shell", false, .skipped, "not in features");
+    } else if (!created_box) {
+        try pushCheck(&checks, arena, "shell", false, .fail, "no sandbox created");
+    } else switch (try client.connect(arena, box_name, "/")) {
+        .ok => |conn| {
+            const ok = if (resolve_mod.resolveTrustedExecutable(arena, conn.argv[0], io_mod.getenv("PATH"), forbidden)) |_| true else |_| false;
+            try pushCheck(&checks, arena, "shell", false, if (ok) .ok else .fail, if (ok) "" else "connect argv[0] is missing or inside workspace");
+        },
+        .err => |ce| try pushCallErr(&checks, arena, "shell", false, ce, client.name()),
     }
 
     // Optional: setup (`setup/options`)
-    if (client.hasFeature(.setup)) {
-        switch (try client.setupOptions(arena, null, &.{})) {
-            .ok => try checks.append(arena, .{ .name = "setup", .required = false, .status = .ok }),
-            .err => |ce| try checks.append(arena, .{ .name = "setup", .required = false, .status = .fail, .detail = try ce.formatForUser(arena, client.name()) }),
-        }
-    } else {
-        try checks.append(arena, .{ .name = "setup", .required = false, .status = .skipped, .detail = "not in features" });
+    if (!client.hasFeature(.setup)) {
+        try pushCheck(&checks, arena, "setup", false, .skipped, "not in features");
+    } else switch (try client.setupOptions(arena, null, &.{})) {
+        .ok => try pushCheck(&checks, arena, "setup", false, .ok, ""),
+        .err => |ce| try pushCallErr(&checks, arena, "setup", false, ce, client.name()),
     }
 
     // Optional: snapshot (`snapshot/create` + create-from-snapshot + `snapshot/remove`)
-    if (client.hasFeature(.snapshot)) {
-        if (created_box) {
-            const snap_check = try runSnapshotConformanceCheck(alloc, arena, client, box_name, snap_box_name, &created_snap_box, &created_snap_id);
-            try checks.append(arena, snap_check);
-        } else {
-            try checks.append(arena, .{ .name = "snapshot", .required = false, .status = .fail, .detail = "no sandbox created" });
-        }
+    if (!client.hasFeature(.snapshot)) {
+        try pushCheck(&checks, arena, "snapshot", false, .skipped, "not in features");
+    } else if (!created_box) {
+        try pushCheck(&checks, arena, "snapshot", false, .fail, "no sandbox created");
     } else {
-        try checks.append(arena, .{ .name = "snapshot", .required = false, .status = .skipped, .detail = "not in features" });
+        const snap_check = try runSnapshotConformanceCheck(alloc, arena, client, box_name, snap_box_name, &created_snap_box, &created_snap_id);
+        try pushCheck(&checks, arena, snap_check.name, snap_check.required, snap_check.status, snap_check.detail);
     }
 
-    // 11. sandbox/remove (+ idempotent second remove + verify gone from list)
-    if (created_box) {
-        switch (try client.remove(arena, &.{box_name}, true, client_mod.remove_timeout_ms)) {
-            .ok => |rm1| {
-                created_box = false;
-                if (rm1.failed.len > 0) {
-                    try checks.append(arena, .{ .name = "sandbox/remove", .required = true, .status = .fail, .detail = rm1.failed[0].message });
-                } else {
-                    // Idempotent remove of already-deleted box must succeed.
-                    switch (try client.remove(arena, &.{box_name}, true, client_mod.remove_timeout_ms)) {
-                        .ok => |rm2| {
-                            if (rm2.failed.len > 0) {
-                                try checks.append(arena, .{ .name = "sandbox/remove", .required = true, .status = .fail, .detail = "second remove was not idempotent" });
-                            } else {
-                                try checks.append(arena, .{ .name = "sandbox/remove", .required = true, .status = .ok });
-                            }
-                        },
-                        .err => |ce| try checks.append(arena, .{ .name = "sandbox/remove", .required = true, .status = .fail, .detail = try ce.formatForUser(arena, client.name()) }),
-                    }
-                }
-            },
-            .err => |ce| try checks.append(arena, .{ .name = "sandbox/remove", .required = true, .status = .fail, .detail = try ce.formatForUser(arena, client.name()) }),
-        }
-    } else {
-        try checks.append(arena, .{ .name = "sandbox/remove", .required = true, .status = .fail, .detail = "no sandbox created" });
+    // 11. sandbox/remove (+ idempotent second remove)
+    if (!created_box) {
+        try pushCheck(&checks, arena, "sandbox/remove", true, .fail, "no sandbox created");
+    } else switch (try client.remove(arena, &.{box_name}, true, client_mod.remove_timeout_ms)) {
+        .ok => |rm1| {
+            created_box = false;
+            if (rm1.failed.len > 0) {
+                try pushCheck(&checks, arena, "sandbox/remove", true, .fail, rm1.failed[0].message);
+            } else switch (try client.remove(arena, &.{box_name}, true, client_mod.remove_timeout_ms)) {
+                .ok => |rm2| try pushCheck(&checks, arena, "sandbox/remove", true, if (rm2.failed.len == 0) .ok else .fail, if (rm2.failed.len == 0) "" else "second remove was not idempotent"),
+                .err => |ce| try pushCallErr(&checks, arena, "sandbox/remove", true, ce, client.name()),
+            }
+        },
+        .err => |ce| try pushCallErr(&checks, arena, "sandbox/remove", true, ce, client.name()),
     }
 
     var req_total: usize = 0;
@@ -484,7 +444,7 @@ pub fn executeTest(
     return if (snap.passed) 0 else 1;
 }
 
-fn runKillConformanceCheck(arena: Allocator, client: *client_mod.Client, box_name: []const u8) Allocator.Error!CheckItem {
+noinline fn runKillConformanceCheck(arena: Allocator, client: *client_mod.Client, box_name: []const u8) Allocator.Error!CheckItem {
     var stop_flag: std.atomic.Value(bool) = .init(false);
     var pipe_fds: [2]std.posix.fd_t = .{ -1, -1 };
     const rc = std.c.pipe(&pipe_fds);
@@ -543,7 +503,7 @@ fn runKillConformanceCheck(arena: Allocator, client: *client_mod.Client, box_nam
     };
 }
 
-fn runTransferConformanceCheck(
+noinline fn runTransferConformanceCheck(
     alloc: Allocator,
     arena: Allocator,
     client: *client_mod.Client,
@@ -595,7 +555,7 @@ fn runTransferConformanceCheck(
     return .{ .name = "fs/upload, download", .required = true, .status = .ok, .detail = "bytes match" };
 }
 
-fn runSnapshotConformanceCheck(
+noinline fn runSnapshotConformanceCheck(
     alloc: Allocator,
     arena: Allocator,
     client: *client_mod.Client,
@@ -648,21 +608,25 @@ fn runSnapshotConformanceCheck(
     }
 }
 
-pub fn renderTestJson(w: *std.Io.Writer, snap: ProviderTestSnapshot) !void {
+pub noinline fn renderTestJson(w: *std.Io.Writer, snap: ProviderTestSnapshot) !void {
     try w.writeAll("{\"provider\":");
     try text_utils.writeJsonCompact(snap.provider, w);
     try w.writeAll(",\"version\":");
     try text_utils.writeJsonCompact(snap.version, w);
-    try w.print(",\"passed\":{s},\"required_passed\":{d},\"required_total\":{d},\"checks\":[", .{
-        if (snap.passed) "true" else "false",
-        snap.required_passed,
-        snap.required_total,
-    });
+    try w.writeAll(",\"passed\":");
+    try w.writeAll(if (snap.passed) "true" else "false");
+    try w.writeAll(",\"required_passed\":");
+    try wire.writeU64(w, snap.required_passed);
+    try w.writeAll(",\"required_total\":");
+    try wire.writeU64(w, snap.required_total);
+    try w.writeAll(",\"checks\":[");
     for (snap.checks, 0..) |c, i| {
         if (i > 0) try w.writeByte(',');
         try w.writeAll("{\"name\":");
         try text_utils.writeJsonCompact(c.name, w);
-        try w.print(",\"required\":{s},\"status\":", .{if (c.required) "true" else "false"});
+        try w.writeAll(",\"required\":");
+        try w.writeAll(if (c.required) "true" else "false");
+        try w.writeAll(",\"status\":");
         try text_utils.writeJsonCompact(c.status.jsonLabel(), w);
         try w.writeAll(",\"detail\":");
         try text_utils.writeJsonCompact(c.detail, w);
@@ -671,23 +635,29 @@ pub fn renderTestJson(w: *std.Io.Writer, snap: ProviderTestSnapshot) !void {
     try w.writeAll("]}\n");
 }
 
-fn renderTestText(w: *std.Io.Writer, snap: ProviderTestSnapshot) !void {
+noinline fn renderTestText(w: *std.Io.Writer, snap: ProviderTestSnapshot) !void {
     for (snap.checks) |c| {
-        try w.print("{f}", .{text_utils.terminalSafe(c.name)});
+        try text_utils.terminalSafe(c.name).format(w);
         const pad: usize = if (c.name.len < 24) 24 - c.name.len else 2;
         var p: usize = 0;
         while (p < pad) : (p += 1) try w.writeByte(' ');
         try w.writeAll(c.status.label());
         if (c.detail.len > 0) {
             if (c.status == .skipped) {
-                try w.print(" ({f})", .{text_utils.terminalSafe(c.detail)});
+                try w.writeAll(" (");
+                try text_utils.terminalSafe(c.detail).format(w);
+                try w.writeByte(')');
             } else {
-                try w.print("   {f}", .{text_utils.terminalSafe(c.detail)});
+                try w.writeAll("   ");
+                try text_utils.terminalSafe(c.detail).format(w);
             }
         }
         try w.writeByte('\n');
     }
-    try w.print("{d} of {d} required checks pass\n", .{ snap.required_passed, snap.required_total });
+    try wire.writeU64(w, snap.required_passed);
+    try w.writeAll(" of ");
+    try wire.writeU64(w, snap.required_total);
+    try w.writeAll(" required checks pass\n");
 }
 
 test "renderTestJson renders valid JSON matching ProviderTestSnapshot" {
