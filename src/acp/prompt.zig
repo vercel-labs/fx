@@ -1272,8 +1272,8 @@ const AcpContext = struct {
         var tc: tool_runtime.Context = .{
             .observer = self.observer,
             .workspace_root = self.state.workspace_root,
-            .sandbox_policy = if (comptime !host_target.is_wasm) self.state.sandbox_policy else null,
-            .copy_consent_asker = if (comptime !host_target.is_wasm) acpCopyConsentAsker(self) else null,
+            .sandbox_policy = if (comptime !host_target.is_wasm) (if (self.state.cfg.allowsNativeTools()) self.state.sandbox_policy else null) else null,
+            .copy_consent_asker = if (comptime !host_target.is_wasm) (if (self.state.cfg.allowsNativeTools()) acpCopyConsentAsker(self) else null) else null,
             .access_scope = self.state.workspace_access.scope(self.state.workspace_root),
             .ignored_list_entries = self.state.cfg.ignored_list_entries,
             .max_list_entries = self.state.cfg.max_list_entries,
@@ -3025,7 +3025,7 @@ pub fn handlePromptWithInputId(
         .permission_rules = session.permission_rules,
         .subagent_available = state.subagent_host != null,
         .behind_toolbox = state.toolbox_behind.slice(),
-    }, .{ .runner = if (comptime host_target.is_wasm) false else state.sandbox_policy != null });
+    }, .{ .runner = if (comptime host_target.is_wasm) false else (state.cfg.allowsNativeTools() and state.sandbox_policy != null) });
     scope.tool_projection = &tool_projection;
 
     const owned_prompt = try alloc.dupe(
@@ -3445,7 +3445,7 @@ pub fn runSubagentChild(
             .subagent_available = true,
             .behind_toolbox = state.toolbox_behind.slice(),
         },
-        .{ .runner = if (comptime host_target.is_wasm) false else state.sandbox_policy != null },
+        .{ .runner = if (comptime host_target.is_wasm) false else (state.cfg.allowsNativeTools() and state.sandbox_policy != null) },
     ) catch return error.OutOfMemory;
     defer child_projection.deinit(alloc);
     var skill_catalog: skill_runtime.CatalogLease = if (!state.cfg.minimalKernel()) state.skills.acquireCatalog() else .{};
