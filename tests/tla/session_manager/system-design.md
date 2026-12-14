@@ -3218,7 +3218,7 @@ prompt back in the input box):
   two commands; open the session read-only, which fx has no mode for;
   or let `f` edit the search while the row shows, which forks when the
   person meant to search for a word that starts with f.
-- **D121 Decision:** a listing's first page reads the recent file,
+- **D123 Decision:** a listing's first page reads the recent file,
   `.index-recent` in the store's root, never the whole index
   (`src/core/session_manager/recent.zig`, `Catalog.recentPage`). The file
   keeps, for each workspace and for every workspace together, the newest
@@ -3249,10 +3249,14 @@ prompt back in the input box):
   derived: stable 0.0.20 lists only folders in the root and sweeps only
   `.tmp` and `.trash`, so it ignores the file, and when it writes the
   index, the stamp sends a reader to the index until a listing writes
-  the file again. Two limits remain. A missing or damaged file costs one
-  full listing. A log that a crash left ahead of its index line outside
-  the rows a page checks takes its place at the next full listing, as
-  only a stat of every session would find it.
+  the file again. Three limits remain. A missing or damaged file, or
+  more than 128 KiB of index lines that no writer folded in, as an older
+  fx appends them, costs one full listing. A log that a crash left ahead
+  of its index line outside the rows a page checks takes its place at
+  the next full listing, as only a stat of every session would find it.
+  A session folder that a crash left with no index line shows on a first
+  page only once a full listing has seen it, as only a read of every
+  folder would find it; the listing that follows the page shows it.
   `tests/tla/session_manager/RecentPage.tla` models it (`FirstPageExact`),
   and the law test in `catalog.zig` compares the fold with the whole
   index's on random histories. **Why:** the index lists sessions in no
