@@ -4085,27 +4085,27 @@ class PathspecDoorTests(unittest.TestCase):
     def test_git_reads_only_pathspecs(self) -> None:
         # A pathspec built some other way, by `+`, `%`, `format`, or a
         # constant, or a path given to git as it is, is caught by its call:
-        # git lists files only through Tree.files, and every argument it
+        # git lists files only through Tree.listing, and every argument it
         # gets is a pathspec() call or ".", the whole tree.
         tree = ast.parse((ROOT / "scripts" / "check_boundaries.py").read_text())
-        lister = next(node for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.name == "Tree")
-        lister = next(node for node in lister.body if isinstance(node, ast.FunctionDef) and node.name == "files")
-        inside = {id(node) for node in ast.walk(lister)}
+        methods = next(node for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.name == "Tree").body
+        method = {node.name: {id(inner) for inner in ast.walk(node)} for node in methods if isinstance(node, ast.FunctionDef)}
         found = []
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
                 continue
             owner = node.func.value.id if isinstance(node.func.value, ast.Name) else None
-            if node.func.attr == "files":
+            # Tree.files hands its own pathspecs on to Tree.listing.
+            if node.func.attr in ("files", "listing") and id(node) not in method["files"]:
                 for argument in node.args:
                     whole_tree = isinstance(argument, ast.Constant) and argument.value == "."
                     built = isinstance(argument, ast.Call) and isinstance(argument.func, ast.Name) and argument.func.id == "pathspec"
                     if not whole_tree and not built:
-                        found.append(f"{node.lineno}: files() gets {ast.unparse(argument)}")
-                self.assertEqual([], node.keywords, f"{node.lineno}: files() takes only pathspecs")
+                        found.append(f"{node.lineno}: {node.func.attr}() gets {ast.unparse(argument)}")
+                self.assertEqual([], node.keywords, f"{node.lineno}: {node.func.attr}() takes only pathspecs")
             starts = owner in ("child_process", "subprocess") or (owner == "os" and node.func.attr.startswith(("system", "popen", "exec", "spawn", "posix_spawn")))
-            if starts and id(node) not in inside:
-                found.append(f"{node.lineno}: {ast.unparse(node.func)} runs a process outside Tree.files")
+            if starts and id(node) not in method["listing"]:
+                found.append(f"{node.lineno}: {ast.unparse(node.func)} runs a process outside Tree.listing")
         self.assertEqual([], found)
 
     def test_a_front_door_with_a_pattern_in_its_folder_reads_every_other_folder(self) -> None:
@@ -4247,6 +4247,41 @@ class GitFirstTests(unittest.TestCase):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "need_plain" and id(node) not in inside
         ]
         self.assertEqual([], found)
+
+
+    def test_outside_a_repository_a_bad_rule_path_still_shows_git_s_error(self) -> None:
+        # However a form check is written, it cannot come before git's
+        # error: each path field of each kind of rule, with a path no file
+        # matches or a NUL byte, still shows git's error.
+        forms = PlainRulePathAllowTests()
+        rules = {}
+        for rules_of_name in check_boundaries.RULES.values():
+            for rule in rules_of_name:
+                rules.setdefault(type(rule), rule)
+        written = {"place": ("src/ui/", "src/ui\0x"), "file": ("src/main.zig/", "src/main.zig\0")}
+        checked = 0
+        with tempfile.TemporaryDirectory() as folder:
+            for kind, fields in forms.fields.items():
+                for field, holds, width in fields:
+                    bad = ("door.zig/", "door.zig\0") if (kind, field) == (check_boundaries.FrontDoor, "door") else written[holds]
+                    for path in bad:
+                        checked += 1
+                        rule = dataclasses.replace(rules[kind], **{field: forms.value(path, width)})
+                        with self.subTest(f"{kind.__name__}.{field}", path=path):
+                            with self.assertRaisesRegex(check_boundaries.CheckError, "^git ls-files failed"):
+                                forms.scans[kind](check_boundaries.Tree(pathlib.Path(folder)), rule)
+        self.assertEqual(2 * 22, checked)
+
+    def test_a_file_that_cannot_be_read_elsewhere_fails_only_a_rule_that_reads_it(self) -> None:
+        # Asking git first reads nothing in the tree: a link loop outside a
+        # rule's files does not fail a rule that names only its files
+        # (#6321's test review).
+        repo = Repo(self)
+        repo.write({"src/mod/a.zig": 'const std = @import("std");\n'})
+        (repo.path / "src/loop").mkdir()
+        os.symlink("a.zig", repo.path / "src/loop/a.zig")
+        rule = check_boundaries.OwnImports(("src/mod/a.zig",), "only its own files")
+        self.assertEqual([], check_boundaries.own_imports(check_boundaries.Tree(repo.path), rule))
 
 
 if __name__ == "__main__":
