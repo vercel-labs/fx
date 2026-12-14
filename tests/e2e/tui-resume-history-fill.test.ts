@@ -539,7 +539,7 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
     const result = await resumeWithLiveTurn({ lines: 3000, send: "launch", escThenSecond: true, sliceBytes: 4096 });
     expectFacts(result, 3000);
     expect(result.second_rows).toBe(1);
-    expect(result.kept_owed_rewrites).toBeGreaterThan(0);
+    expect(result.anchor_kept_rewrites).toBeGreaterThan(0);
   }, TIMEOUT * 6);
 
   test("Esc during the fill at 21 columns: the shorter \"Cancelled\" never leaves a blank row under the footer", async () => {
@@ -550,7 +550,7 @@ describe.skipIf(!tmuxAvailable())("tui: a resumed history fills scrollback while
     // until the fill ended.
     const result = await resumeWithLiveTurn({ lines: 3000, send: "launch", prompt: "Read the files.", cols: 21, escOnly: true, sliceBytes: 4096 });
     expectFacts(result, 3000);
-    expect(result.kept_owed_rewrites).toBeGreaterThan(0);
+    expect(result.anchor_kept_rewrites).toBeGreaterThan(0);
     expect({ blank_bottom: result.frames.blank_bottom, first_blank_bottom: result.frames.first_blank_bottom })
       .toEqual({ blank_bottom: 0, first_blank_bottom: "" });
   }, TIMEOUT * 6);

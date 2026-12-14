@@ -45,6 +45,12 @@ TuiClose mutant-c-cut-skips-save SessionResumable
 TuiClose mutant-c-two-enders OneCloser
 TuiClose mutant-c-main-gives-up SessionResumable
 TuiClose mutant-c-late-signal-ends ChildrenStopped
+TuiClose mutant-c-begin-before-words LastWords
+TuiClose mutant-c-main-only-intent LastWords
+TuiClose mutant-c-close-during-exit OneCloser
+TuiClose mutant-c-finish-claims-first ChildrenStopped
+TuiClose mutant-c-line-after-words LineClean
+TuiClose mutant-c-end-keeps-line LineClean
 TuiClose limit-c-no-closer ExitWithinBudget
 HangupClose hangup-current RunningResumes
 HangupClose hangup-design-a -
@@ -53,5 +59,7 @@ HangupClose hangup-mutant-close-skips-children RunningResumes
 HangupClose hangup-limit-finished FinishedCommitted
 HangupClose hangup-design-c -
 HangupClose hangup-mutant-c-no-deadline ExitWithinBudget
+HangupClose hangup-mutant-c-begin-before-words LastWords
+HangupClose hangup-mutant-c-close-during-exit OneCloser
 HangupClose hangup-simulate simulate $sim
 EOF

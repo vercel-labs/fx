@@ -32,6 +32,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { runGit } from "./fixtures/shared-helpers";
+import { withoutCallDetails } from "./ask-tool-calls";
 
 const TIMEOUT = 30_000;
 const MODEL = "openai/gpt-5";
@@ -562,13 +563,13 @@ describe("lean auto mode reliability", () => {
       );
 
       expect(result.code).toBe(0);
-      expect(result.stderr.toLowerCase()).not.toContain("permission required");
+      expect(result.stderr.toLowerCase()).not.toContain("fx ask can't ask you");
       expect(gateway.requests).toHaveLength(2);
       expect(gateway.classifierRequests).toHaveLength(0);
       const json = JSON.parse(result.stdout.trim()) as {
         tool_calls: Array<{ name: string; status: string }>;
       };
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({ name: "shell", status: "success" }),
       );
     },
@@ -636,7 +637,7 @@ describe("lean auto mode reliability", () => {
       const json = JSON.parse(result.stdout.trim()) as {
         tool_calls: Array<{ name: string; status: string }>;
       };
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({ name: "shell", status: "success" }),
       );
     },
@@ -777,7 +778,7 @@ describe("lean auto mode reliability", () => {
       const json = JSON.parse(result.stdout.trim()) as {
         tool_calls: Array<{ name: string; status: string }>;
       };
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({ name: "shell", status: "success" }),
       );
     },
@@ -1074,7 +1075,7 @@ describe("lean auto mode reliability", () => {
       const json = JSON.parse(result.stdout.trim()) as {
         tool_calls: Array<{ name: string; status: string }>;
       };
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({ name: "shell", status: "error" }),
       );
       const trace = readFileSync(tracePath, "utf8");
@@ -1149,7 +1150,7 @@ describe("lean auto mode reliability", () => {
       const json = JSON.parse(result.stdout.trim()) as {
         tool_calls: Array<{ name: string; status: string }>;
       };
-      expect(json.tool_calls).toContainEqual(
+      expect(withoutCallDetails(json.tool_calls)).toContainEqual(
         expect.objectContaining({ name: "shell", status: "success" }),
       );
       expect(readFileSync(tracePath, "utf8")).toContain(
@@ -2124,7 +2125,7 @@ describe("lean auto mode reliability", () => {
       );
 
       expect(result.code).toBe(0);
-      expect(result.stderr.toLowerCase()).not.toContain("permission required");
+      expect(result.stderr.toLowerCase()).not.toContain("fx ask can't ask you");
       expect(existsSync(rejectedMarker)).toBe(false);
       expect(gateway.requests).toHaveLength(3);
       expect(gateway.classifierRequests).toHaveLength(1);
@@ -2433,7 +2434,7 @@ describe("lean auto mode reliability", () => {
       );
 
       expect(result.code).toBe(0);
-      expect(result.stderr).not.toContain("permission required");
+      expect(result.stderr).not.toContain("fx ask can't ask you");
       expect(result.stderr).not.toContain("noninteractive_permission_prompt_unavailable");
       expect(gateway.requests).toHaveLength(5);
       expect(gateway.classifierRequests).toHaveLength(1);
@@ -2626,7 +2627,7 @@ describe("lean auto mode reliability", () => {
 
       expect(result.code).toBe(0);
       expect(result.stdout).toBe("");
-      expect(result.stderr).not.toContain("permission required");
+      expect(result.stderr).not.toContain("fx ask can't ask you");
       expect(result.stderr).not.toContain("NonInteractivePermissionRequired");
       expect(gateway.requests).toHaveLength(5);
       expect(gateway.classifierRequests).toHaveLength(1);
@@ -3355,7 +3356,7 @@ describe("lean auto mode reliability", () => {
       await activeSession.sendText("Run the marker command.");
       // A 400 is not sent again: the person sees why and decides.
       await activeSession.waitForText(
-        "Safety review unavailable: the reviewer refused the request (HTTP 400). Allow or reject this action yourself.",
+        "Safety review unavailable: reviewer refused (HTTP 400). Allow or reject this action yourself.",
         TIMEOUT,
       );
       expect(existsSync(marker)).toBe(false);
@@ -3383,7 +3384,7 @@ describe("lean auto mode reliability", () => {
       });
       // The reviewer's error, for each send.
       expect(held!.attempts).toEqual([
-        { result: "permanent_failure", elapsed_ms: expect.any(Number), http_status: 400 },
+        { result: "permanent_failure", elapsed_ms: expect.any(Number), http_status: 400, gateway_reason: "reviewer refused (HTTP 400)" },
       ]);
       expect(held!.risk).toBeUndefined();
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -3438,7 +3439,7 @@ describe("lean auto mode reliability", () => {
       await activeSession.waitForText("Apply this change?", TIMEOUT);
       // The file review screen gives the same reason as the command prompt.
       await activeSession.waitForText(
-        "Safety review unavailable: the reviewer refused the request (HTTP 400). Allow or reject this action yourself.",
+        "Safety review unavailable: reviewer refused (HTTP 400). Allow or reject this action yourself.",
         TIMEOUT,
       );
       expect(readFileSync(startup, "utf8")).toBe(before);
@@ -3534,7 +3535,7 @@ describe("lean auto mode reliability", () => {
       const review = report.all("auto_review").find((entry) => entry.call_id === "trace_review_retried");
       expect(review).toMatchObject({ outcome: "clear", call_id: "trace_review_retried" });
       expect(review!.attempts).toEqual([
-        { result: "transient_failure", elapsed_ms: expect.any(Number), http_status: 503 },
+        { result: "transient_failure", elapsed_ms: expect.any(Number), http_status: 503, gateway_reason: "reviewer busy (HTTP 503)" },
         { result: "answered", elapsed_ms: expect.any(Number) },
       ]);
       expect(readFileSync(stderrPath, "utf8")).toBe("");

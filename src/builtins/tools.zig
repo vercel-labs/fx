@@ -156,19 +156,21 @@ const packed_schemas = model_tool_schema.packMany(.{
             .{ .name = "include", .json_type = .string, .description = "Only search files matching this glob, such as *.py." },
             .{ .name = "case_insensitive", .json_type = .boolean },
             .{ .name = "mode", .json_type = .string, .shape = &.{ .enum_values = &.{ "matches", "files_with_matches", "count" } }, .description = "matches lists lines (default), files_with_matches lists paths, count gives totals." },
-            .{ .name = "context_lines", .json_type = .integer, .description = "Lines to show before and after each match." },
-            .{ .name = "head_limit", .json_type = .integer, .description = "Maximum results." },
-            .{ .name = "offset", .json_type = .integer, .description = "Results to skip, for paging." },
+            .{ .name = "context_lines", .json_type = .integer, .bounds = &.{ .minimum = 0, .maximum = grep_files_impl.context_lines_cap }, .description = "Lines to show before and after each match." },
+            .{ .name = "head_limit", .json_type = .integer, .bounds = &.{ .minimum = 1 }, .description = "Maximum results." },
+            .{ .name = "offset", .json_type = .integer, .bounds = &.{ .minimum = 0 }, .description = "Results to skip, for paging." },
         },
         .required = &.{"pattern"},
+        .additional_properties = false,
     },
     .read_file = model_tool_schema.ObjectSchemaSpec{
         .properties = &.{
             .{ .name = "path", .json_type = .string, .description = path_description },
-            .{ .name = "start_line", .json_type = .integer, .description = "1-based first line." },
-            .{ .name = "line_count", .json_type = .integer },
+            .{ .name = "start_line", .json_type = .integer, .bounds = &.{ .minimum = 1 }, .description = "1-based first line." },
+            .{ .name = "line_count", .json_type = .integer, .bounds = &.{ .minimum = 1 } },
         },
         .required = &.{"path"},
+        .additional_properties = false,
     },
     .write_file = model_tool_schema.ObjectSchemaSpec{
         .properties = &.{
@@ -386,6 +388,7 @@ pub const grep_files = ToolSpec{
     .label_arg_default = "pattern",
     .permission_target_kind = .path_optional_existing,
     .decode = grep_files_impl.decode,
+    .input_rules = grep_files_impl.input_rules,
     .validate = grep_files_impl.validate,
     .call = grep_files_impl.call,
     .reads_only_fn = grep_files_impl.readsOnly,
@@ -409,6 +412,7 @@ pub const read_file = ToolSpec{
     .label_arg_default = "file",
     .permission_target_kind = .path_existing,
     .decode = read_file_impl.decode,
+    .input_rules = read_file_impl.input_rules,
     .validate = read_file_impl.validate,
     .call = read_file_impl.call,
     .reads_only_fn = read_file_impl.readsOnly,
@@ -575,11 +579,13 @@ pub fn shellProcessOnlySpec() ToolSpec {
 }
 
 const monitor_description =
-    "Watch CI, PRs, logs, or deploys: run a command, get new output as messages, or stop on a match. You never poll it with shell or a subagent. Start the monitor as your first step, before any check of your own: it reports errors and the end of the command too. Pass until to stop on the first matching line; every monitor ends after at most 100 events. A command that you run once to read its result belongs to shell, even if it takes a few seconds. A message arrives at most every 10 seconds. Monitors end with fx: start them again after a restart.";
+    "Watch CI, PRs, logs, or deploys, run a command on a schedule, or set a recurring reminder. You never poll it with shell or a subagent. Start the monitor as your first step, before any check of your own: it reports errors and the end of the command too. For start, pass command (stream), every + command (runs on a schedule, waking only when output or exit code changes; 60s per run), or every + prompt (reminder). Pass until on commands to stop on the first matching line; every monitor ends after at most 100 events. One-off commands belong to shell. Monitors end when fx closes; start them again on resume.";
 
 const monitor_properties = [_]model_tool_schema.Property{
     .{ .name = "action", .json_type = .string, .shape = &.{ .enum_values = &.{ "start", "list", "stop" } } },
-    .{ .name = "command", .json_type = .string, .description = "For start: a shell command that prints a line for each event, such as gh pr checks 123 --watch." },
+    .{ .name = "command", .json_type = .string, .description = "For start: shell command to stream, or run on every. Omit for a reminder." },
+    .{ .name = "every", .json_type = .string, .description = "For start: schedule interval from 30s to 30d (whole number + s, m, h, or d, such as 5m or 1d)." },
+    .{ .name = "prompt", .json_type = .string, .description = "For start (with every, no command): reminder text sent each interval, up to 4096 bytes." },
     .{ .name = "until", .json_type = .string, .description = "For start: a case-sensitive regex for one whole line; the first matching line ends the monitor. Literals, . [...] ^ $ ( ) | * + ? \\d \\w \\s; no (?i), \\b, {n} or lookaround." },
     .{ .name = "label", .json_type = .string, .description = "For start: a short name for its messages." },
     .{ .name = "id", .json_type = .string, .description = "For stop: the id start returned." },
@@ -988,9 +994,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "3ee2faf2f6635673d89f80caa5c7aead4a709f515cd1457ad82d20cfa51daae0"
+            "c3b8752f7b7d4a3a97f76a6c9f14401ac887fc039d5afbd40a7c9e22c7dbf7be"
         else
-            "fd2291e3bd854bd957df22cd18fa68a494acafe2833cfebb5f1d5a654c1fb21b",
+            "0088f26bef17383fa105cef9b2731ee0902ea933189cee5d107d6d7fbe77f37a",
         &actual_hex,
     );
 }
@@ -1893,7 +1899,8 @@ test "monitor toolbox menu line fits without truncation and names what it watche
     try std.testing.expect(std.mem.find(u8, line.text, "CI") != null);
     try std.testing.expect(std.mem.find(u8, line.text, "PRs") != null);
     try std.testing.expect(std.mem.find(u8, line.text, "logs") != null);
-    try std.testing.expect(std.mem.find(u8, line.text, "messages") != null);
+    try std.testing.expect(std.mem.find(u8, line.text, "schedule") != null);
+    try std.testing.expect(std.mem.find(u8, line.text, "reminder") != null);
 }
 
 /// Runs intake's validate-then-repair on one call of a real built-in tool.
@@ -1918,6 +1925,62 @@ test "intake uses a repair only when the tool accepts the repaired call" {
     const arena = arena_state.allocator();
     // Agents are names, so "[1]" is no list of them.
     try std.testing.expect(try intakeRepair(arena, subagent, "{\"action\":\"close\",\"agents\":\"[1]\"}") != .repaired);
+}
+
+test "read_file and grep_files advertise exactly the fields their decode takes, closed, with their bounds" {
+    inline for (.{ .{ read_file, &read_file_impl.fields }, .{ grep_files, &grep_files_impl.fields } }) |pair| {
+        const schema = pair[0].model_schema.input_schema;
+        try std.testing.expectEqual(@as(?bool, false), schema.additionalProperties());
+        try std.testing.expectEqual(pair[1].len, schema.propertyCount());
+        for (pair[1], 0..) |name, index| try std.testing.expectEqualStrings(name, schema.propertyName(index));
+    }
+    const read_json = try tool_specs.toolGatewaySchemaJson(std.testing.allocator, read_file);
+    defer std.testing.allocator.free(read_json);
+    try std.testing.expect(std.mem.find(u8, read_json, "\"start_line\":{\"type\":\"integer\",\"minimum\":1,") != null);
+    try std.testing.expect(std.mem.find(u8, read_json, "\"line_count\":{\"type\":\"integer\",\"minimum\":1") != null);
+    const grep_json = try tool_specs.toolGatewaySchemaJson(std.testing.allocator, grep_files);
+    defer std.testing.allocator.free(grep_json);
+    try std.testing.expect(std.mem.find(u8, grep_json, "\"context_lines\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":5,") != null);
+    try std.testing.expect(std.mem.find(u8, grep_json, "\"head_limit\":{\"type\":\"integer\",\"minimum\":1,") != null);
+    try std.testing.expect(std.mem.find(u8, grep_json, "\"offset\":{\"type\":\"integer\",\"minimum\":0,") != null);
+}
+
+test "intake reads limit as the count of read_file and grep_files only when the count field is absent" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Call = struct { tool: ToolSpec, sent: []const u8 };
+    const Case = struct { tool: ToolSpec, sent: []const u8, repaired: []const u8 };
+    for ([_]Case{
+        .{ .tool = read_file, .sent = "{\"path\":\"a.txt\",\"limit\":1}", .repaired = "{\"path\":\"a.txt\",\"line_count\":1}" },
+        .{ .tool = read_file, .sent = "{\"path\":\"a.txt\",\"limit\":\"2\",\"line_count\":null}", .repaired = "{\"path\":\"a.txt\",\"line_count\":2}" },
+        .{ .tool = grep_files, .sent = "{\"pattern\":\"x\",\"limit\":1}", .repaired = "{\"pattern\":\"x\",\"head_limit\":1}" },
+        .{ .tool = grep_files, .sent = "{\"pattern\":\"x\",\"limit\":\"2\",\"offset\":\"2\"}", .repaired = "{\"pattern\":\"x\",\"offset\":2,\"head_limit\":2}" },
+    }) |case| {
+        const outcome = try intakeRepair(arena, case.tool, case.sent);
+        try std.testing.expect(outcome == .repaired);
+        try std.testing.expectEqualStrings(case.repaired, outcome.repaired.arguments_json);
+    }
+    // A typo, an alias beside its field, and an offset of unknown base are
+    // never guessed: the call stays as sent, so decode's correction reaches
+    // the model.
+    for ([_]Call{
+        .{ .tool = read_file, .sent = "{\"path\":\"a.txt\",\"line_cout\":1}" },
+        .{ .tool = read_file, .sent = "{\"path\":\"a.txt\",\"line_count\":2,\"limit\":1}" },
+        .{ .tool = read_file, .sent = "{\"path\":\"a.txt\",\"offset\":5}" },
+        .{ .tool = read_file, .sent = "{\"path\":\"a.txt\",\"limit\":1,\"line_cout\":1}" },
+        .{ .tool = grep_files, .sent = "{\"pattern\":\"x\",\"head_limt\":1}" },
+        .{ .tool = grep_files, .sent = "{\"pattern\":\"x\",\"head_limit\":2,\"limit\":1}" },
+        .{ .tool = grep_files, .sent = "{\"pattern\":\"x\",\"limit\":0}" },
+    }) |case| {
+        try std.testing.expect(try intakeRepair(arena, case.tool, case.sent) == .invalid);
+    }
+    for ([_]Call{
+        .{ .tool = read_file, .sent = "{\"path\":\"a.txt\",\"start_line\":0,\"line_count\":0}" },
+        .{ .tool = grep_files, .sent = "{\"pattern\":\"x\",\"head_limit\":2,\"offset\":4}" },
+    }) |case| {
+        try std.testing.expect(try intakeRepair(arena, case.tool, case.sent) == .valid);
+    }
 }
 
 test "intake unwraps a shell cwd written as a link to itself" {

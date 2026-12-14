@@ -70,8 +70,14 @@ fn characterLeftRange(
     entities: *const registered_entities.State,
 ) ?composer_replacement.Range {
     if (cursor == 0) return null;
+    if (entities.imageWithSeparatorEndingAt(input, cursor)) |image| {
+        return .{ .start = image.span.raw_start, .end = cursor };
+    }
     if (entities.entityEndingAtOrContaining(input, cursor)) |entity| {
-        return .{ .start = entity.span.raw_start, .end = entity.span.raw_end };
+        return .{
+            .start = entity.span.raw_start,
+            .end = entities.atomicDeleteEnd(input, cursor, entity),
+        };
     }
     return .{
         .start = text_boundaries.previousCharacterStart(input, cursor),
@@ -88,7 +94,7 @@ fn characterRightRange(
     if (entities.entityStartingAtOrContaining(input, cursor)) |entity| {
         return .{
             .start = entity.span.raw_start,
-            .end = entities.atomicForwardDeleteEnd(input, cursor, entity),
+            .end = entities.atomicDeleteEnd(input, cursor, entity),
         };
     }
     return .{
@@ -104,7 +110,10 @@ fn wordLeftRange(
 ) ?composer_replacement.Range {
     if (cursor == 0) return null;
     if (entities.entityEndingAtOrContaining(input, cursor)) |entity| {
-        return .{ .start = entity.span.raw_start, .end = entity.span.raw_end };
+        return .{
+            .start = entity.span.raw_start,
+            .end = entities.atomicDeleteEnd(input, cursor, entity),
+        };
     }
 
     const start = horizontal_navigation.previousWordStart(input, cursor, entities);
@@ -121,7 +130,7 @@ fn wordRightRange(
     if (entities.entityStartingAtOrContaining(input, cursor)) |entity| {
         return .{
             .start = entity.span.raw_start,
-            .end = entities.atomicForwardDeleteEnd(input, cursor, entity),
+            .end = entities.atomicDeleteEnd(input, cursor, entity),
         };
     }
 

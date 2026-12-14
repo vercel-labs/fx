@@ -56,7 +56,7 @@ def runs_on_main(workflow: str) -> bool:
     return re.search(r"(?m)^  (?:push|schedule|workflow_run):", triggers) is not None
 
 
-CALLED_WORKFLOW = re.compile(r"(?m)^    uses: \./\.github/workflows/([^\s@]+)[ \t]*(?:#.*)?$")
+CALLED_WORKFLOW = re.compile(r"(?m)^    uses: \./\.github/workflows/([^\s@]+)(?:[ \t]+(?:#.*)?)?$")
 
 
 def workflows_main_runs(workflows: dict[str, str]) -> set[str]:
@@ -113,6 +113,77 @@ def zig_cache_problems(workflows: dict[str, str]) -> list[str]:
     for where, key in restored:
         if key is None or not any(saved_key_matches(name, key) for name in saved if name is not None):
             found.append(f"{where} restores Zig cache {key}, which no job saves on main")
+    return found
+
+
+# macos.yml runs only for pull requests, so macos-zig-cache.yml saves main's
+# entries for its jobs, and must build what they build for the entry to help.
+MACOS = "macos.yml"
+MACOS_FILL = "macos-zig-cache.yml"
+RUN_BLOCK = re.compile(r"(?m)^        run: \|\n((?:(?:          .*)?\n)*)")
+RUN_LINE = re.compile(r"(?m)^(?:        )?run:[ \t]+(?!\|)(.+?)[ \t]*$")
+SHARDS = re.compile(r'(?m)^          - shard: (\d+)\n            label: "([^"]*)"$')
+SHARD_ENV = re.compile(r"(?m)^      (UNIT_SHARD\w*: .*)$")
+
+
+def build_runs(job_text: str) -> list[str]:
+    """The body of each run step in `job_text` that runs zig build."""
+    found = []
+    for step in job_steps(job_text):
+        block = RUN_BLOCK.search(step)
+        body = block.group(1) if block else (RUN_LINE.search(step).group(1) + "\n" if RUN_LINE.search(step) else "")
+        if "zig build" in body:
+            found.append(body)
+    return found
+
+
+def macos_cache_problems(workflows: dict[str, str]) -> list[str]:
+    """Every macos.yml job whose Zig cache no macos-zig-cache.yml job saves
+    by building the same thing, in `workflows`, which maps each workflow's
+    file name to its text: the same zig build steps, word for word, for the
+    same unit shards and shard variables."""
+    def keyed_jobs(text: str) -> dict[str, tuple[list[str], list[tuple[str, str]], list[str]]]:
+        found = {}
+        for job_text in workflow_jobs(text).values():
+            for step in job_steps(job_text):
+                if step_key(step, "uses") == SETUP_ZIG:
+                    found[step_input(step, "cache-key")] = (
+                        build_runs(job_text), SHARDS.findall(job_text), SHARD_ENV.findall(job_text)
+                    )
+        return found
+
+    fill = keyed_jobs(workflows[MACOS_FILL])
+    found = []
+    for key, build in keyed_jobs(workflows[MACOS]).items():
+        if not build[0]:
+            found.append(f"{MACOS} builds nothing with zig build for Zig cache {key}")
+        elif key not in fill:
+            found.append(f"{MACOS_FILL} saves no Zig cache {key}")
+        elif fill[key] != build:
+            found.append(f"{MACOS_FILL} builds something other than {MACOS} for Zig cache {key}")
+    return found
+
+
+MAIN_GUARD = "    if: github.ref == 'refs/heads/main'\n"
+
+
+def macos_fill_problems(workflow: str) -> list[str]:
+    """Every way macos-zig-cache.yml, whose text is `workflow`, could run
+    somewhere other than on main: a trigger other than schedule and
+    workflow_dispatch, and a job without the refs/heads/main guard."""
+    found = []
+    block = header_line("", "on").search(workflow)
+    end = None if block is None else TOP_LEVEL_KEY.search(workflow, block.end())
+    triggers = [] if block is None else re.findall(
+        r"(?m)^  ([A-Za-z_]+):", workflow[block.end() : None if end is None else end.start()]
+    )
+    if sorted(triggers) != ["schedule", "workflow_dispatch"]:
+        found.append(f"{MACOS_FILL} starts on {triggers}, not only on schedule and workflow_dispatch")
+    for job_name, job_text in workflow_jobs(workflow).items():
+        steps = header_line("    ", "steps").search(job_text)
+        before_steps = job_text if steps is None else job_text[: steps.start()]
+        if not job_text.startswith(MAIN_GUARD) and f"\n{MAIN_GUARD}" not in before_steps:
+            found.append(f"{MACOS_FILL}: {job_name} runs without the refs/heads/main guard")
     return found
 
 
@@ -305,6 +376,17 @@ class ZigCacheTests(unittest.TestCase):
             [], zig_cache_problems({"dev-release.yml": dev_release, "dev-build.yml": build, "tla.yml": restorer})
         )
 
+    def test_a_call_with_a_glued_hash_names_another_file(self) -> None:
+        # A `#` glued to the path is part of it, as YAML reads it, so the
+        # call names no workflow here; a comment after whitespace does not.
+        build = "on:\n  workflow_call:\njobs:\n" + job(SETUP.format(key="ci-build") + SAVE, "build")
+        caller = "on:\n  push:\njobs:\n  build:\n    uses: ./.github/workflows/dev-build.yml{}\n"
+        workflows = {"dev-build.yml": build}
+        self.assertEqual({"dev-release.yml"}, workflows_main_runs({**workflows, "dev-release.yml": caller.format("#x")}))
+        self.assertEqual(
+            {"dev-release.yml", "dev-build.yml"}, workflows_main_runs({**workflows, "dev-release.yml": caller.format(" # x")})
+        )
+
     def test_a_key_saved_only_by_a_workflow_no_main_run_calls_fails(self) -> None:
         build = "on:\n  workflow_call:\njobs:\n" + job(SETUP.format(key="ci-build") + SAVE, "build")
         for caller in ("  pull_request:\n", "  workflow_dispatch:\n"):
@@ -319,6 +401,67 @@ class ZigCacheTests(unittest.TestCase):
             ["dev-build.yml: build restores Zig cache ci-build, which no job saves on main"],
             zig_cache_problems({"dev-build.yml": uncalled}),
         )
+
+    def test_the_macos_cache_jobs_build_what_macos_yml_builds(self) -> None:
+        workflows = {path.name: path.read_text(encoding="utf-8") for path in workflow_files()}
+        self.assertEqual([], macos_cache_problems(workflows))
+        # The check reads both jobs that restore a cache, so it cannot pass on none.
+        self.assertIn("cache-key: macos-unit-ReleaseSafe-${{ matrix.shard }}\n", workflows[MACOS])
+        self.assertIn("cache-key: macos-build-ReleaseSafe-baseline\n", workflows[MACOS])
+        self.assertEqual(4, len(SHARDS.findall(workflow_jobs(workflows[MACOS_FILL])["unit"])))
+
+    def test_a_macos_cache_job_that_builds_something_else_fails(self) -> None:
+        workflows = {path.name: path.read_text(encoding="utf-8") for path in workflow_files()}
+        unit = "macos-unit-ReleaseSafe-${{ matrix.shard }}"
+        for old, new, key in (
+            ("zig build -Doptimize=ReleaseSafe -Dcpu=baseline", "zig build -Doptimize=ReleaseSafe", "macos-build-ReleaseSafe-baseline"),
+            ('-Doptimize=ReleaseSafe "${filters[@]}"', '-Doptimize=Debug "${filters[@]}"', unit),
+            ('filters "$UNIT_SHARD" "$UNIT_SHARD_COUNT"', 'filters "$UNIT_SHARD" 4', unit),
+            ('step="test"\n', 'step="test-fx"\n', unit),
+            ('          - shard: 3\n            label: "4/4"\n', "", unit),
+            ("      UNIT_SHARD_COUNT: ${{ strategy.job-total }}\n", "      UNIT_SHARD_COUNT: 4\n", unit),
+        ):
+            with self.subTest(new=new or f"no {old.strip()}"):
+                self.assertIn(old, workflows[MACOS_FILL])
+                changed = {**workflows, MACOS_FILL: workflows[MACOS_FILL].replace(old, new, 1)}
+                self.assertEqual(
+                    [f"{MACOS_FILL} builds something other than {MACOS} for Zig cache {key}"], macos_cache_problems(changed)
+                )
+                # The same change in macos.yml alone fails too.
+                changed = {**workflows, MACOS: workflows[MACOS].replace(old, new, 1)}
+                self.assertEqual(1, len(macos_cache_problems(changed)))
+
+    def test_the_macos_cache_workflow_runs_only_on_main(self) -> None:
+        workflow = {path.name: path.read_text(encoding="utf-8") for path in workflow_files()}[MACOS_FILL]
+        self.assertEqual([], macos_fill_problems(workflow))
+        self.assertEqual(2, workflow.count(MAIN_GUARD))
+        for trigger in ("  push:\n    branches: [main]\n", "  pull_request:\n", "  merge_group:\n"):
+            with self.subTest(trigger=trigger):
+                changed = workflow.replace("  workflow_dispatch:\n", "  workflow_dispatch:\n" + trigger, 1)
+                self.assertEqual(1, len(macos_fill_problems(changed)), macos_fill_problems(changed))
+        for guard in ("", "    if: always()\n", "    if: github.ref != 'refs/heads/main'\n"):
+            with self.subTest(guard=guard):
+                changed = workflow.replace(MAIN_GUARD, guard, 1)
+                self.assertEqual(
+                    [f"{MACOS_FILL}: unit runs without the refs/heads/main guard"], macos_fill_problems(changed)
+                )
+
+    def test_a_deeper_steps_line_does_not_hide_the_main_guard(self) -> None:
+        # The deep review of #6030: a `steps:` line in an env block scalar
+        # cut the job before its guard.
+        on = "on:\n  schedule:\n    - cron: '0 3 * * *'\n  workflow_dispatch:\n"
+        job = f"    runs-on: macos-15\n    env:\n      DOC: |\n        steps:\n{MAIN_GUARD}    steps:\n      - run: real\n"
+        self.assertEqual([], macos_fill_problems(f"{on}jobs:\n  unit:\n{job}"))
+        # A guard after the job's own steps: line is not the job's guard.
+        late = job.replace(MAIN_GUARD, "") + MAIN_GUARD
+        self.assertEqual(
+            [f"{MACOS_FILL}: unit runs without the refs/heads/main guard"], macos_fill_problems(f"{on}jobs:\n  unit:\n{late}")
+        )
+
+    def test_a_macos_cache_no_job_saves_fails(self) -> None:
+        workflows = {path.name: path.read_text(encoding="utf-8") for path in workflow_files()}
+        changed = {**workflows, MACOS: workflows[MACOS].replace("cache-key: macos-unit-ReleaseSafe-${{ matrix.shard }}\n", "cache-key: macos-unit-Debug-${{ matrix.shard }}\n")}
+        self.assertEqual([f"{MACOS_FILL} saves no Zig cache macos-unit-Debug-${{{{ matrix.shard }}}}"], macos_cache_problems(changed))
 
     def test_no_zig_cache_reaches_a_release_binary(self) -> None:
         files = release_files()
