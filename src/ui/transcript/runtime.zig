@@ -5843,8 +5843,12 @@ const full_transcript_snapshot_clone_max_bytes: usize = 8 * 1024 * 1024;
 /// for one: it stops the frame before its write, and the frame that shows
 /// it writes none (KeyBeforeSlices).
 pub const history_bytes_per_frame: usize = 128 * 1024;
-/// The most flow bytes a frame that shows input feeds to find where its
-/// screen proof starts (`TranscriptRuntime.screenProofWire`).
+/// The most flow bytes a frame feeds to find where its screen proof starts
+/// (`TranscriptRuntime.screenProofWire`): enough for any view a frame kept a
+/// state near, far less than a long resumed part, whose feed would start
+/// again in each frame a key stopped.
+const proof_feed_bytes: usize = 1024 * 1024;
+/// The same, for a frame that shows input.
 const proof_feed_bytes_with_input: usize = 16 * 1024;
 /// The smallest per-frame history budget `FX_TEST_HISTORY_SLICE_BYTES` may set.
 pub const min_test_history_bytes_per_frame: usize = 256;
@@ -13249,7 +13253,7 @@ pub const TranscriptRuntime = struct {
         // The state at `start` comes from a feed of the flow since the last
         // kept state: all of it right after a resume, until the history
         // catch-up reaches the view and keeps a state there. A frame feeds
-        // at most one slice budget, and a frame that shows input less; a key
+        // at most `proof_feed_bytes`, and a frame that shows input less; a key
         // that comes stops the feed. A frame that does not feed proves
         // nothing and paints the view (`tests/tla/screen_proof/ScreenProof.tla`
         // Trust), as a catch-up frame does anyway.
@@ -13257,7 +13261,7 @@ pub const TranscriptRuntime = struct {
         const feed_budget = if (self.render_requests.input_awaits_frame)
             proof_feed_bytes_with_input
         else
-            history_bytes_per_frame;
+            proof_feed_bytes;
         if (feed_bytes > feed_budget) return null;
         var at_start = transcript_painter.controlBoundaryAtInterruptible(alloc, flow, cols, start, cached, self.frame_checkpoint) catch |err| switch (err) {
             error.InputPending => return null,
