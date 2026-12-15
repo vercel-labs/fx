@@ -1313,8 +1313,8 @@ test "web_fetch target request diagnostics contain no model usage" {
     try std.testing.expectEqual(@as(usize, 1), n);
     try std.testing.expectEqual(diagnostics.NetworkCallKind.web_fetch_target, calls[0].kind);
     try std.testing.expectEqual(@as(u32, 4), calls[0].response_bytes);
-    try std.testing.expectEqual(@as(u32, 0), calls[0].input_tokens);
-    try std.testing.expectEqual(@as(u32, 0), calls[0].output_tokens);
+    try std.testing.expectEqual(@as(?u32, null), calls[0].input_tokens);
+    try std.testing.expectEqual(@as(?u32, null), calls[0].output_tokens);
 }
 
 test "web_fetch diagnostics omit credentials arguments and response content" {
