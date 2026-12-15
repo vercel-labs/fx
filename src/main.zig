@@ -737,7 +737,7 @@ const App = struct {
     /// built any other way. `rebindAfterInit` checks that no field still
     /// points into that dead local (`checkNoPointerIntoInitLocal`).
     init_address: usize = 0,
-    terminal: TerminalState = .{},
+    terminal: TerminalState = .{ .joins_typeahead_tail = true },
 
     auth: auth_runtime.Runtime = auth_runtime.Runtime.init(
         app_api_key_validator,
@@ -6656,6 +6656,86 @@ test "/theme waits while a handed-off finalize reads the theme, and its last cho
     try std.testing.expectEqualStrings("dark", themes.activeValue());
     try app.collectThemeFacts();
     try std.testing.expectEqualStrings("dark", themes.activeValue());
+}
+
+// From #6627's deep review: a held `/theme` choice applied without the check
+// `/theme` makes, so a file that broke during the hold took the place of the
+// current theme and showed as a theme of the other mode. And a held choice
+// that applied with a warning left the held note in the footer.
+test "a held /theme choice whose file broke keeps the current theme and says why once, and the held note ends with the hold" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const shared_theme = @import("core/shared/theme.zig");
+    const themes = @import("core/themes/themes.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/holdme.json", .data = "{\"type\":\"dark\",\"background\":\"#0b3d0b\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/sunny.json", .data = "{\"type\":\"light\"}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer ui_render.initTheme(false, null);
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.resetTerminalModeForTest();
+
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+    var app = App{ .alloc = alloc, .terminal = .{ .stdin_fd = idle_stdin[0] }, .shell = .{ .stdout_file = written_file, .layout = .{
+        .cols = 80,
+        .rows = 12,
+        .content_bottom = 8,
+        .divider_top_row = 9,
+        .input_row = 10,
+        .divider_bottom_row = 11,
+        .hint_row = 12,
+    } } };
+    defer app.deinit();
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    ui_render.resetTerminalModeForTest();
+    // A dark terminal, where sunny is a theme of the other mode.
+    ui_render.noteTerminalMode(false);
+    ui_render.applyTheme(shared_theme.off(false), null);
+    shared_theme.setSource(null, .off);
+    app.shell.render_requests.request(.first_frame);
+    try flushFrameForTest(&app);
+
+    // After `app.deinit`'s defer, so each hold ends before deinit awaits the
+    // handed-off tasks.
+    var broken_hold: session_persistence.ThemeHoldForTest = .{};
+    broken_hold.begin();
+    defer broken_hold.end();
+    for ("/theme holdme\r") |byte| try app.handleTerminalInputByte(byte);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/holdme.json", .data = "{\"type\":\"dark\",\"colors\":" });
+    broken_hold.end();
+    // The first check after the hold also reads the settings `/theme` saved.
+    try app.collectThemeFacts();
+    try std.testing.expectEqualStrings("off", themes.activeValue());
+    const notices = app.owed_notices.take();
+    try std.testing.expect(std.mem.find(u8, notices, "~/.fx/themes/holdme.json is not valid JSON, so fx keeps off · fix the file") != null);
+    try std.testing.expect(std.mem.find(u8, notices, "not a dark theme") == null);
+    try std.testing.expect(std.mem.find(u8, notices, "settings.json names holdme") == null);
+    try std.testing.expect(std.mem.find(u8, app.status_note.text(io_mod.milliTimestamp()), "applies once") == null);
+
+    var other_mode_hold: session_persistence.ThemeHoldForTest = .{};
+    other_mode_hold.begin();
+    defer other_mode_hold.end();
+    for ("/theme sunny\r") |byte| try app.handleTerminalInputByte(byte);
+    try std.testing.expect(std.mem.find(u8, app.status_note.text(io_mod.milliTimestamp()), "sunny · applies once the session open ends") != null);
+    other_mode_hold.end();
+    try app.collectThemeFacts();
+    try std.testing.expect(std.mem.find(u8, app.owed_notices.take(), "sunny · not a dark theme") != null);
+    try std.testing.expectEqualStrings("", app.status_note.text(io_mod.milliTimestamp()));
 }
 
 test "the /new scrollback handoff keeps the terminal's background while a switch's read waits to ask" {

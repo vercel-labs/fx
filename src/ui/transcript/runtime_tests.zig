@@ -12277,10 +12277,13 @@ test "active tool cancellation is presented immediately without closing lifecycl
     try std.testing.expect(try runtime.presentActiveToolCancellation(alloc));
     try std.testing.expectEqual(@as(usize, 2), runtime.activeToolActivityCount());
 
+    // Both rows show the cancel at once, and the one cancel asks once.
     var rendered = try runtime.prepareTranscriptSource(alloc, null);
     defer rendered.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, rendered.bytes, "├ Cancelled") != null);
+    try std.testing.expect(std.mem.find(u8, rendered.bytes, "└ Cancelled") != null);
     try std.testing.expectEqual(
-        @as(usize, 2),
+        @as(usize, 1),
         std.mem.count(u8, rendered.bytes, "What can fx do differently?"),
     );
     try std.testing.expect(std.mem.find(u8, rendered.bytes, "System:") == null);
@@ -12291,6 +12294,64 @@ test "active tool cancellation is presented immediately without closing lifecycl
         .outcome = .{ .kind = .cancelled, .summary = "Cancelled sleep 30" },
     } });
     try std.testing.expectEqual(@as(usize, 1), runtime.activeToolActivityCount());
+}
+
+test "one cancel over three running commands asks what fx can do differently once" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |terminals_before_finish| {
+        var runtime = lifecycleTestRuntime();
+        defer runtime.deinit(alloc);
+
+        const ids = [_]types.ToolLifecycleId{
+            lifecycleId(1, "first"),
+            lifecycleId(1, "second"),
+            lifecycleId(1, "third"),
+        };
+        const commands = [_][]const u8{ "sleep 71", "sleep 72", "sleep 73" };
+        for (ids, commands) |id, command| {
+            const arguments = try alloc.print("{{\"request\":{{\"action\":\"run\",\"command\":\"{s}\"}}}}", .{command});
+            defer alloc.free(arguments);
+            const cancelled_summary = try alloc.print("Cancelled {s}", .{command});
+            defer alloc.free(cancelled_summary);
+            _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+                .id = id,
+                .reconciles_provisional_call_id = null,
+                .tool_name = "shell",
+                .activity_kind = .command,
+                .arguments_json = arguments,
+                .cancelled_summary = cancelled_summary,
+            } });
+        }
+        try std.testing.expect(try runtime.presentActiveToolCancellation(alloc));
+        if (terminals_before_finish) {
+            for (ids) |id| {
+                _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+                    .id = id,
+                    .outcome = .{ .kind = .cancelled, .summary = "Cancelled" },
+                } });
+            }
+        }
+        _ = try runtime.applyToolLifecycle(alloc, .{ .turn_finished = .{
+            .turn_id = 1,
+            .outcome = .interrupted,
+        } });
+
+        // Each command keeps its own cancelled row, and the one cancel
+        // shows one notice.
+        var rendered = try runtime.prepareTranscriptSource(alloc, null);
+        defer rendered.deinit(alloc);
+        const plain = try plainTextForTest(alloc, rendered.bytes);
+        defer alloc.free(plain);
+        try std.testing.expectEqualStrings(
+            "● 3 tool calls · 3 commands · 3 cancelled\n" ++
+                "├ Cancelled sleep 71\n" ++
+                "├ Cancelled sleep 72\n" ++
+                "└ Cancelled sleep 73\n" ++
+                "\n" ++
+                "▪ Cancelled · What can fx do differently?",
+            std.mem.trim(u8, plain, "\n"),
+        );
+    }
 }
 
 test "a row the cancel key showed cancelled names its call and never changes" {
@@ -12647,13 +12708,20 @@ test "post-cancel sibling settlement keeps the cancelled row and closes the sibl
         } });
 
         // The first row keeps the cancelled end it showed; the sibling,
-        // started after the cancel, shows its own cancelled end.
+        // started after the cancel, shows its own cancelled end. The one
+        // cancel asks once.
         var rendered = try runtime.prepareTranscriptSource(alloc, null);
         defer rendered.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, rendered.bytes, "├ Cancelled") != null);
+        try std.testing.expect(std.mem.find(u8, rendered.bytes, if (sibling_reports_terminal) "└ Search cancelled" else "└ Tool cancelled") != null);
         try std.testing.expectEqual(
-            @as(usize, 2),
+            @as(usize, 1),
             std.mem.count(u8, rendered.bytes, "What can fx do differently?"),
         );
+        // The notice reads as the turn's own, not as the sibling's words.
+        const plain = try plainTextForTest(alloc, rendered.bytes);
+        defer alloc.free(plain);
+        try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, plain, "\n"), "\n\n▪ Cancelled · What can fx do differently?"));
         try std.testing.expectEqual(
             @as(usize, 0),
             std.mem.count(u8, rendered.bytes, "Read first"),
