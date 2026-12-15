@@ -1779,12 +1779,12 @@ fn bashToolRowInfo(arena: Allocator, specs: tool_dispatch.Registry, operation: m
             const display_url = try url_reader.displayAlloc(arena, req.url);
             break :blk .{
                 .tool = "web_fetch",
-                .action = try webRowAction(specs, "web_fetch", try rowPath(arena, display_url)),
+                .action = try webRowAction(specs, "web_fetch", try webRowTarget(arena, display_url)),
             };
         },
         .web_search => |req| .{
             .tool = "web_search",
-            .action = try webRowAction(specs, "web_search", try rowPath(arena, req.query)),
+            .action = try webRowAction(specs, "web_search", try webRowTarget(arena, req.query)),
         },
     };
 }
@@ -2589,6 +2589,11 @@ fn fileToolActivityKind(tool: []const u8) types.ToolActivityKind {
 /// `display_path` comes out the same, since its escapes are printable.
 fn rowPath(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
     return (try text_utils.encodeTerminalSafe(arena, path, max_row_path_bytes)).bytes;
+}
+
+/// A web row's target, a URL or a query: one terminal-safe line, as the row shows it.
+fn webRowTarget(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    return (try text_utils.encodeTerminalSafeInline(arena, text, max_row_path_bytes)).bytes;
 }
 
 /// The arguments a file row carries: the path alone, never the change's content.
