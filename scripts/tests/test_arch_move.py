@@ -731,9 +731,12 @@ class RealMoveTest(unittest.TestCase):
                 if text is not None and rewriter.mention_lines(text):
                     left.append(path)
             self.assertEqual(left, [])
-            # The arch-v2 rules take the result as a `Kind: move` PR.
-            git(repo, "commit", "--quiet", "--no-verify", "-m", "move")
-            self.assertEqual(pr_rules.kind_problems("move", pr_rules.diff_changes(repo, head, "HEAD")), [])
+            # The arch-v2 rules take the result as a `Kind: move` PR. The
+            # commit is made with plumbing: `git commit` can start git's
+            # maintenance in the background, which writes into the clone
+            # while the folder is removed.
+            moved_commit = git(repo, "commit-tree", git(repo, "write-tree").strip(), "-p", head, "-m", "move").strip()
+            self.assertEqual(pr_rules.kind_problems("move", pr_rules.diff_changes(repo, head, moved_commit)), [])
 
 
 if __name__ == "__main__":
