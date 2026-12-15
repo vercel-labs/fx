@@ -1697,6 +1697,10 @@ fn runBridgeSkillList(ctx: Context, arena: Allocator) anyerror!mcp_call_capabili
     return .{ .status = .ok, .bytes = try bash_tool_requests.skillListText(arena, skills, toolbox.max_menu_bytes, description_bytes) };
 }
 
+/// The locations a bridged `skill open` resolves against when the turn has no
+/// skill catalog: none, so a `skill:` location is refused as invalid.
+const no_skill_locations: skill_contract.Locations = .{};
+
 fn runBridgeSkillOpen(
     ctx: Context,
     arena: Allocator,
@@ -1708,7 +1712,8 @@ fn runBridgeSkillOpen(
     var by_location = false;
     var resolved_location: ?[]const u8 = null;
 
-    if (ctx.skill_locations) |locations| {
+    {
+        const locations: *const skill_contract.Locations = ctx.skill_locations orelse &no_skill_locations;
         const maybe_path = locations.resolve(arena, req.name) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return .{ .status = .tool_error, .bytes = try bash_tool_requests.skillOpenFailureText(arena, req.name, req.resource, err) },
