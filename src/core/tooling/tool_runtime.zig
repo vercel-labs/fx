@@ -2087,7 +2087,7 @@ fn imageNotAttachedText(ctx: Context, arena: Allocator, path: []const u8) Alloca
     const bytes = try arena.alloc(u8, read_len);
     const got = file.readPositionalAll(zio, bytes, 0) catch return null;
     const incomplete = stat.size > read_file_impl.max_snapshot_file_bytes;
-    const reason = read_file_impl.imageNotAttachedReason(bytes[0..got], incomplete) orelse return null;
+    const reason = read_file_impl.imageNotAttachedReason("view", bytes[0..got], incomplete) orelse return null;
     return try arena.print("{f}: image not attached ({s}, {d} bytes): {s}. Save a smaller copy with an image tool, then view the copy.", .{
         text_utils.terminalSafe(path),
         mime_type,
