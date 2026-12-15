@@ -130,6 +130,9 @@ pub const RequestRecovery = struct {
     /// Set once fx exits (`Config.exit_flag`): a cancel then leaves a waiting
     /// request for the next launch (`cancel`).
     exit_flag: ?*const std.atomic.Value(bool) = null,
+    /// Set while `waitForSend` waits for a request to be sent again
+    /// (`Config.resend_wait_flag`).
+    resend_wait_flag: ?*std.atomic.Value(bool) = null,
     /// Set by fx while the request waits for a sign-in. Asked about once a
     /// second; a new login answers the wait as the user's continue does.
     sign_in_renewed: ?SignInRenewed = null,
@@ -650,6 +653,8 @@ pub const RequestRecovery = struct {
     /// provider while it waited for them; the caller checks
     /// `budgetExhausted` and `endedForSwitch` before running its cancel path.
     pub fn waitForSend(self: *RequestRecovery) !?Send {
+        if (self.resend_wait_flag) |flag| flag.store(self.waitsToResend(), .seq_cst);
+        defer if (self.resend_wait_flag) |flag| flag.store(false, .seq_cst);
         var next_tick_ms = self.nowMs() +| wait_tick_ms;
         var next_sign_in_check_ms = self.nowMs() +| sign_in_check_ms;
         while (true) {
@@ -734,9 +739,13 @@ pub const RequestRecovery = struct {
     /// Closes a request that waits when fx exits (`cancel`). False for a
     /// request with a send on the wire or no saved record, or whose clean
     /// record does not land: such a request ends as cancelled, as before.
+    /// False too when the person cancelled the turn before the exit: their
+    /// cancel decides the next launch, as for a close (`close`, D108).
     fn leavesForExit(self: *RequestRecovery) bool {
         const exiting = self.exit_flag orelse return false;
-        if (!exiting.load(.seq_cst) or !self.waitsToResend() or !self.recordSaved()) return false;
+        if (!exiting.load(.seq_cst)) return false;
+        if (self.deps.turn_cancel) |turn| if (turn.kept()) return false;
+        if (!self.waitsToResend() or !self.recordSaved()) return false;
         // The turn's start capture is saved first (D98), as for a yield.
         if (self.deps.start_workspace_capture) |capture| capture(self.deps.ctx, false, .settle);
         if (!self.closeForYield()) return false;
@@ -2263,6 +2272,37 @@ test "closing a request of a turn the person cancelled saves no clean record, an
         _ = try request.failed(.{ .kind = .dropped });
         try std.testing.expectEqual(@as(?recovery.Record, null), fake.recovery_record);
         try std.testing.expect(request.sendRecord() == .keep);
+    }
+}
+
+test "an exit leaves a waiting request for the next launch, but not one whose turn the person cancelled (D108)" {
+    defer RequestRecovery.resetClosingForTest();
+    for ([_]bool{ false, true }) |person_cancelled| {
+        var fake = recordingFake();
+        defer fake.deinit();
+        var deps = fake.deps();
+        var marks: @import("../../session/turn_marks.zig").TurnMarks = .{};
+        deps.turn_cancel = .{ .marks = &marks, .turn = 7 };
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var exit_flag = std.atomic.Value(bool).init(false);
+        var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+        defer request.deinit();
+        request.exit_flag = &exit_flag;
+        _ = (try request.start(false, null)).?;
+        _ = request.sendRecord();
+        try std.testing.expectEqual(@as(?Send, null), try request.failed(.{ .kind = .not_sent }));
+        try std.testing.expect(request.waitsToResend() and request.recordSaved());
+        // Esc, then /quit before the wait saw the cancel.
+        if (person_cancelled) marks.request(7);
+        cancel_flag.store(true, .seq_cst);
+        exit_flag.store(true, .seq_cst);
+        if (person_cancelled) {
+            try request.cancel();
+            try std.testing.expect(!request.isClosed());
+        } else {
+            try std.testing.expectError(error.TurnYielded, request.cancel());
+            try std.testing.expect(request.isClosed());
+        }
     }
 }
 
