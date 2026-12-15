@@ -112,6 +112,8 @@ const Lab = struct {
         const Sink = struct {
             fn chunk(ctx: *anyopaque, text: []const u8) void {
                 const buffer: *std.ArrayList(u8) = @ptrCast(@alignCast(ctx));
+                // A chunk lost to memory shows as a reply that is not whole,
+                // which the walk reports as a mismatch.
                 buffer.appendSlice(std.heap.page_allocator, text) catch {};
             }
         };
