@@ -1206,6 +1206,60 @@ describe("toolbox", () => {
     }
   }, 60_000);
 
+  test("a search page with room for no tool offers no cursor, and a cursor from another search fails with what to do", async () => {
+    const root = createRoot();
+    const many = startManyMcpHttpServers({ servers: 1, toolsPerServer: 30 });
+    try {
+      const big = manyMcpServerName(0);
+      const config = JSON.parse(readFileSync(join(root.home, ".fx", "mcp.json"), "utf8")) as { mcp: Record<string, unknown> };
+      config.mcp[big] = { type: "http", url: many.url(0) };
+      writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify(config));
+      const pageOf = (raw: string, id: string) =>
+        JSON.parse(resultValue(body(raw), id) || "{}") as { mcp_tools?: SearchRow[]; next_cursor?: string; total_matches?: { mcp_tools?: number }; mcp_context_limit?: { omitted_count?: number } };
+
+      // A page too small for one row: none, and no cursor that would give it again.
+      gateway = startFakeGateway([
+        fakeGatewayToolCall("tiny_page", "toolbox", { search: "", server: big, limit: 5 }),
+        fakeGatewayFinalText("TOOLBOX_TINY_PAGE_DONE"),
+      ] as never, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+      const tiny = await runFx(["--context-limit", "mcp_search_result_bytes=400", "ask", "--json", "--auto", "--no-save", "List the big server's tools."], {
+        cwd: root.workspace,
+        env: env(root, gateway),
+        timeoutMs: 40_000,
+      });
+      expect(tiny.code).toBe(0);
+      const page = pageOf(modelRequests(gateway).at(-1)!, "tiny_page");
+      expect(page.mcp_tools).toEqual([]);
+      expect(page.next_cursor).toBeUndefined();
+      expect(page.total_matches?.mcp_tools).toBe(30);
+      expect(page.mcp_context_limit?.omitted_count).toBe(5);
+      gateway.stop();
+
+      // A cursor passed with other words than its search's.
+      gateway = startDynamicFakeGateway((raw) => {
+        if (!raw.includes('"toolCallId":"page_one"')) return fakeGatewayToolCall("page_one", "toolbox", { search: "echoes text", server: big, limit: 2 });
+        if (!raw.includes('"toolCallId":"other_search"')) {
+          const cursor = pageOf(raw, "page_one").next_cursor ?? "missing";
+          return fakeGatewayToolCall("other_search", "toolbox", { search: "server number", server: big, limit: 2, cursor });
+        }
+        return fakeGatewayFinalText("TOOLBOX_OTHER_CURSOR_DONE");
+      }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+      const other = await runFx(["ask", "--json", "--auto", "--no-save", "Page through the big server."], {
+        cwd: root.workspace,
+        env: env(root, gateway),
+        timeoutMs: 40_000,
+      });
+      expect(other.code).toBe(0);
+      const last = modelRequests(gateway).at(-1)!;
+      expect(typeof pageOf(last, "page_one").next_cursor).toBe("string");
+      expect(resultValue(body(last), "other_search")).toStartWith("That cursor is not one this search gave.");
+      expect(JSON.parse(toolResultText(body(last), "other_search")).type).toBe("error-text");
+      expect(many.stats.toolsCall).toEqual([]);
+    } finally {
+      many.stop();
+    }
+  }, 90_000);
+
   test("a skill named like a tool or server is opened and decided as the skill, and kind picks the other", async () => {
     const root = createRoot();
     // A skill's name can be a built-in's or a server's. The skill's rules
