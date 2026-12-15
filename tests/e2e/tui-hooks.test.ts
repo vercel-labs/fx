@@ -1552,6 +1552,78 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
+// FXC-4090: when the worker refuses the prompts a hook check held, as a failed allocation does, they keep their
+// records, so the next launch of the session gives them back in the composer, in order, and sends nothing itself.
+test.skipIf(!tmuxAvailable())(
+  "prompts the worker refuses after a hook check come back in the composer when the session reopens",
+  async () => {
+    const fixture = makeFixture();
+    const gate = join(fixture.workspace, "fast-refused-gate-open");
+    const refuse = join(fixture.root, "worker-refuses");
+    const trace = join(fixture.root, "fx-trace.log");
+    writeProjectHooks(fixture, configChangeHooks("fast-waiter", `while [ ! -f '${gate}' ]; do sleep 0.05; done`));
+    await trust(fixture, "fast-waiter");
+    const first = await launchFastCapable(fixture, [fakeGatewayFinalText("earlier answer")], {
+      FX_TRACE_LOG: trace,
+      FX_TEST_WORKER_REFUSES_PROMPT: refuse,
+    });
+    await first.session.waitForText("full access ·", TIMEOUT);
+    await first.session.sendText("earlier prompt");
+    await first.session.waitForReplyAndTurnEnd("earlier answer", TIMEOUT);
+    const id = onlySessionId(fixture.home);
+
+    await first.session.sendText("/fast");
+    await first.session.waitForText("Checking hooks for the setting change", 5_000);
+    await first.session.sendText("first refused prompt");
+    await untilChange(fixture.root, () => traced(trace, "pending_prompt_awaiting_hook_check"));
+    await first.session.sendText("second refused prompt");
+    await first.session.waitForText("┋ second refused prompt", 3_000);
+    writeFileSync(refuse, "");
+    writeFileSync(gate, "");
+    await first.session.waitForPane(
+      (pane) => count(pane.replace(/\s+/g, " "), "was not sent (out of memory). It comes back when you reopen this session.") === 2,
+      TIMEOUT,
+    );
+    expect(first.gateway.requestCount()).toBe(1);
+    expect(openAcceptedTexts(fixture.home, id)).toEqual(["first refused prompt", "second refused prompt"]);
+    await first.session.sendText("/quit");
+    expect(await first.session.waitForSessionEnd(TIMEOUT)).toBe(true);
+    await first.session.kill();
+    first.gateway.stop();
+    shell = null;
+    rmSync(refuse);
+
+    const second = await launchGateway(
+      fixture,
+      startFakeGateway([fakeGatewayFinalText("relaunch answer")], { models: () => fastCatalog }),
+      {},
+      id,
+    );
+    const restored = await second.session.waitForPane(
+      (pane) => pane.includes("2 prompts you sent before fx stopped were not delivered. They are back in the composer."),
+      TIMEOUT,
+    );
+    const rows = restored.split("\n");
+    const firstRow = rows.findIndex((row) => /^┃ first refused prompt\s*$/.test(row));
+    const secondRow = rows.findIndex((row) => /^┃ second refused prompt\s*$/.test(row));
+    expect(firstRow).toBeGreaterThanOrEqual(0);
+    expect(secondRow).toBeGreaterThan(firstRow);
+    expect(second.gateway.requestCount()).toBe(0);
+
+    await second.session.sendKeys("Enter");
+    await second.session.waitForReplyAndTurnEnd("relaunch answer", TIMEOUT);
+    const body = second.gateway.requests[0]!.body;
+    expect(body.indexOf("first refused prompt")).toBeGreaterThanOrEqual(0);
+    expect(body.indexOf("first refused prompt")).toBeLessThan(body.indexOf("second refused prompt"));
+    expect(acceptedLineCounts(fixture.home, id)).toMatchObject({
+      "first refused prompt": { accepted: 1, delivered: 0, withdrawn: 1 },
+      "second refused prompt": { accepted: 1, delivered: 0, withdrawn: 1 },
+    });
+    expect(readFileSync(join(fixture.root, "stderr.log"), "utf8")).toBe("");
+  },
+  TEST_TIMEOUT,
+);
+
 // A full list of prompts held behind a waiting one takes only a few rows (`src/ui/footer/render_input.zig`
 // max_banner_messages), so in 120x40 the waiting prompt's card and the cap notice stay on screen and in the scrollback.
 test.skipIf(!tmuxAvailable())(

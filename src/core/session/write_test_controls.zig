@@ -10,7 +10,8 @@
 //! `tests/tla/drivers/session/write.test.ts`). The cancel mark has three
 //! more (`noteCancelMarkSynced`, `cancelMarkDeferred`, and `holdCancelScan`
 //! for inline tests), a failed tool-call write one (`toolCallsWriteFails`),
-//! and a failed accepted-input write one (`inputAcceptedWriteFails`). Only
+//! a failed accepted-input write one (`inputAcceptedWriteFails`), and one
+//! for a worker that refuses typed prompts (`workerRefusesPrompts`). Only
 //! tests set the controls, so the libfx artifacts leave them out.
 const std = @import("std");
 const builtin = @import("builtin");
@@ -110,6 +111,18 @@ pub fn toolCallsWriteFails() bool {
 pub fn inputAcceptedWriteFails() bool {
     if (comptime build_options.libfx or builtin.is_test) return false;
     const path = io_mod.getenvAbsolutePath("FX_TEST_INPUT_ACCEPTED_FAIL") orelse return false;
+    return pathExists(path);
+}
+
+/// With `FX_TEST_WORKER_REFUSES_PROMPT` set to an absolute path, the worker
+/// refuses each prompt a person typed, as a failed allocation refuses it,
+/// while that file exists, so a test can show what becomes of prompts the
+/// worker turns away (`tests/e2e/tui-hooks.test.ts`, "prompts the worker
+/// refuses after a hook check come back in the composer when the session
+/// reopens").
+pub fn workerRefusesPrompts() bool {
+    if (comptime build_options.libfx or builtin.is_test) return false;
+    const path = io_mod.getenvAbsolutePath("FX_TEST_WORKER_REFUSES_PROMPT") orelse return false;
     return pathExists(path);
 }
 

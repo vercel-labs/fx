@@ -555,6 +555,10 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_WORKER_REFUSES_PROMPT": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_WORKSPACE_CAPTURE_START_HELD": {
       "job": "test",
       "stability": "internal"

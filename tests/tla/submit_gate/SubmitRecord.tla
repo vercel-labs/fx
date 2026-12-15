@@ -15,9 +15,12 @@
 (* queue and writes its item with `input_delivered` in one batch           *)
 (* (`tests/tla/session/AcceptedInput.tla` design "a2").                   *)
 (*                                                                         *)
-(* Ctrl+C or a failure takes the pending prompt away, and the first held   *)
-(* prompt takes its place; a session change, a close, the exit, or a      *)
-(* cancelled sign-in drops every prompt the gate holds, with a notice.    *)
+(* Ctrl+C takes the pending prompt away, and the first held prompt takes   *)
+(* its place; a session change, a close, the exit, or a cancelled sign-in *)
+(* drops every prompt the gate holds, with a notice. A prompt the worker  *)
+(* refuses, the pending one or the held ones after the first it refuses,  *)
+(* leaves memory with a notice but keeps its record, so the next launch   *)
+(* gives it back (FXC-4090).                                              *)
 (* A crash loses everything in memory. The next launch puts each record   *)
 (* that is still open back in the composer, in log order, withdraws it,   *)
 (* and sends nothing: the person sends the composer's text as a new       *)
@@ -66,7 +69,7 @@ CONSTANTS
 
 Mutants == {"none", "record_twice", "keep_on_cancel", "keep_on_drop",
             "withdraw_promoted", "auto_send_restored", "send_unrecorded",
-            "refuse_cannot_hold"}
+            "refuse_cannot_hold", "withdraw_refused"}
 
 ASSUME Design \in {"current", "design"}
 ASSUME Mutant \in Mutants
@@ -215,8 +218,26 @@ Queue ==
        ELSE UNCHANGED <<record, lines>>
   /\ UNCHANGED <<refused, next, busy, delivered, composer, restored, sent, sentNow, left, crashed, crashes>>
 
-(* Ctrl+C, or a failure with its notice, takes the pending prompt away     *)
-(* before the worker has it; the first held prompt takes its place.        *)
+(* The worker takes the first `k` prompts and refuses the one after them,  *)
+(* so the gate hands it no more (`admitHeldPrompts`). The refused ones      *)
+(* leave memory with a notice and keep their records; the planted bug       *)
+(* withdraws them, as fx did before FXC-4090.                               *)
+QueueRefuses ==
+  /\ ~crashed
+  /\ Len(gate) >= 2
+  /\ \E k \in 1..(Len(gate) - 1) :
+       LET taken == SubSeq(gate, 1, k)
+           rest == SubSeq(gate, k + 1, Len(gate))
+       IN /\ queue' = queue \o taken
+          /\ gate' = <<>>
+          /\ IF Design = "current"
+               THEN Accept(record, lines, Range(taken) \ CannotHold)
+               ELSE /\ record' = IF Mutant = "withdraw_refused" THEN Withdraw(Range(rest)) ELSE record
+                    /\ UNCHANGED lines
+  /\ UNCHANGED <<refused, next, busy, delivered, composer, restored, sent, sentNow, left, crashed, crashes>>
+
+(* Ctrl+C takes the pending prompt away before the worker has it; the     *)
+(* first held prompt takes its place.                                      *)
 Cancel ==
   /\ ~crashed
   /\ gate # <<>>
@@ -227,6 +248,17 @@ Cancel ==
                     [] Mutant = "withdraw_promoted" -> Withdraw(Range(gate))
                     [] OTHER -> Withdraw({id})
   /\ UNCHANGED <<refused, next, queue, busy, lines, delivered, composer, restored, sent, sentNow, crashed, crashes>>
+
+(* The worker refuses the pending prompt (`finishPendingSubmissionFailure`): *)
+(* it leaves memory with a notice and keeps its record, and the first held *)
+(* prompt takes its place. The planted bug withdraws its record.           *)
+PendingRefused ==
+  /\ ~crashed
+  /\ gate # <<>>
+  /\ LET id == Head(gate) IN
+     /\ gate' = Tail(gate)
+     /\ record' = IF Design = "design" /\ Mutant = "withdraw_refused" THEN Withdraw({id}) ELSE record
+  /\ UNCHANGED <<refused, next, queue, busy, lines, delivered, composer, restored, sent, sentNow, left, crashed, crashes>>
 
 (* A session change, a close, the exit, or a cancelled sign-in drops every *)
 (* prompt the gate holds, and says how many.                               *)
@@ -306,7 +338,9 @@ Next ==
   \/ Enter
   \/ SendComposer
   \/ Queue
+  \/ QueueRefuses
   \/ Cancel
+  \/ PendingRefused
   \/ Drop
   \/ Deliver
   \/ TurnEnds

@@ -40,10 +40,11 @@
 # again, a Ctrl+C or a drop leaves its record open so a resume gives back a
 # prompt that left, a Ctrl+C withdraws the promoted prompt's record, a
 # resume sends the prompts it gave back on its own, a prompt whose record
-# could not be written is sent without it (FXC-4089), and a prompt the log
-# cannot hold is kept in the composer, where no retry can send it. Every run
-# ends once its prompts and crashes are used up, so these configs pass
-# -deadlock.
+# could not be written is sent without it (FXC-4089), a prompt the log cannot
+# hold is kept in the composer, where no retry can send it, and a prompt the
+# worker refuses loses its record, so no resume gives it back (FXC-4090).
+# Every run ends once its prompts and crashes are used up, so these configs
+# pass -deadlock.
 #
 # The E2E tests "/trace runs while a prompt waits for a skill refresh that mod
 # pin locks hold back", "/new while a prompt waits for a skill refresh says
@@ -101,4 +102,5 @@ SubmitRecord record-mutant-withdraw-promoted KeptAcrossCrash -deadlock
 SubmitRecord record-mutant-auto-send-restored NoAutoSend -deadlock
 SubmitRecord record-mutant-send-unrecorded KeptAcrossCrash -deadlock
 SubmitRecord record-mutant-refuse-cannot-hold CannotHoldNeverRefused -deadlock
+SubmitRecord record-mutant-withdraw-refused KeptAcrossCrash -deadlock
 CHECKS
