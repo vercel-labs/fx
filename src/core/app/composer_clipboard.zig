@@ -20,8 +20,8 @@ const composer_menu = @import("composer_menu.zig");
 pub const Kind = enum { copy, cut };
 
 /// What the status line says when the copy fails, or when a cut keeps its
-/// text.
-const copy_failed_note = "Failed to copy to clipboard.";
+/// text. `/copy` says `copy_failed_note` too.
+pub const copy_failed_note = "Failed to copy to clipboard.";
 pub const cut_failed_note = "Failed to copy to clipboard, so the selection was not cut.";
 pub const changed_note = "The composer changed during the copy, so the selection was not cut. The clipboard has it.";
 
@@ -38,13 +38,25 @@ pub const Selection = struct {
 };
 
 /// What shows over the composer or takes it from the person: the surfaces
-/// open on the screen (`composer_menu.Surface`: the prompts, the sign-in
-/// picker, and the menus, which borrow the composer's text as their query),
-/// the model picker holding the draft aside, and the secret entries that
-/// hold the composer's line, with how many have opened so far
-/// (`provider_picker_runtime.keyEntriesOpened`).
+/// open in the footer's menu block (`composer_menu.Surface`: `/fork`'s
+/// question, the sign-in picker, and the menus, which borrow the composer's
+/// text as their query), a screen or menu that hides the composer, a prompt
+/// that takes the keys, a row under the session picker that waits for a
+/// key, a bracketed paste still arriving, the model picker holding the
+/// draft aside, and the secret entries that hold the composer's line, with
+/// how many have opened so far (`provider_picker_runtime.keyEntriesOpened`).
 pub const Covers = struct {
     surfaces: composer_menu.SurfaceSet = .empty,
+    /// A screen that owns the terminal, such as the full transcript, or a
+    /// compact command menu, which draws in the composer's place. A screen
+    /// also hides the sign-in picker from `surfaces`.
+    composer_hidden: bool = false,
+    /// An approval, a question, a wait card, or `/fork`'s question.
+    prompt_shows: bool = false,
+    /// The session picker's folder question or busy row.
+    picker_row_asks: bool = false,
+    /// Its text lands in the composer when it ends.
+    paste_arriving: bool = false,
     model_picker_holds_draft: bool = false,
     key_entry_holds: bool = false,
     key_entries_opened: u32 = 0,
@@ -53,6 +65,10 @@ pub const Covers = struct {
     /// not count: the person saw it at the key.
     fn openedSince(self: Covers, before: Covers) bool {
         if (!self.surfaces.subsetOf(before.surfaces)) return true;
+        if (self.composer_hidden and !before.composer_hidden) return true;
+        if (self.prompt_shows and !before.prompt_shows) return true;
+        if (self.picker_row_asks and !before.picker_row_asks) return true;
+        if (self.paste_arriving and !before.paste_arriving) return true;
         if (self.model_picker_holds_draft and !before.model_picker_holds_draft) return true;
         if (self.key_entry_holds and !before.key_entry_holds) return true;
         return self.key_entries_opened != before.key_entries_opened;
@@ -188,7 +204,7 @@ test "a cut deletes its selection only when the copy worked and the composer is 
     }
 }
 
-test "a cut keeps its text when a picker, a prompt, a menu, or a key entry opened over the composer since the key" {
+test "a cut keeps its text when a picker, a prompt, a menu, a screen, a paste, or a key entry took the composer since the key" {
     const fork_question_at_key: Covers = .{ .surfaces = .initOne(.fork_question) };
     var press = pressed;
     press.covers = fork_question_at_key;
@@ -199,6 +215,10 @@ test "a cut keeps its text when a picker, a prompt, a menu, or a key entry opene
         .{ .covers = .{ .surfaces = .initMany(&.{ .fork_question, .sign_in }) }, .why = "the sign-in picker opened" },
         .{ .covers = .{ .surfaces = .initMany(&.{ .fork_question, .skills }) }, .why = "a menu that borrows the composer opened" },
         .{ .covers = .{ .surfaces = .initOne(.agents) }, .why = "another surface took the question's place" },
+        .{ .covers = .{ .surfaces = .initOne(.fork_question), .composer_hidden = true }, .why = "the full transcript or a compact menu hid the composer" },
+        .{ .covers = .{ .surfaces = .initOne(.fork_question), .prompt_shows = true }, .why = "an approval, a question, or a wait card opened" },
+        .{ .covers = .{ .surfaces = .initOne(.fork_question), .picker_row_asks = true }, .why = "the session picker's folder question opened" },
+        .{ .covers = .{ .surfaces = .initOne(.fork_question), .paste_arriving = true }, .why = "a bracketed paste started arriving" },
         .{ .covers = .{ .surfaces = .initOne(.fork_question), .model_picker_holds_draft = true }, .why = "the model picker set the draft aside" },
         .{ .covers = .{ .surfaces = .initOne(.fork_question), .key_entry_holds = true, .key_entries_opened = 1 }, .why = "a key field holds the composer" },
         .{ .covers = .{ .surfaces = .initOne(.fork_question), .key_entries_opened = 1 }, .why = "a key field opened and closed" },
@@ -214,6 +234,12 @@ test "a cut keeps its text when a picker, a prompt, a menu, or a key entry opene
     for ([_]Covers{ fork_question_at_key, .{} }) |covers| {
         now.covers = covers;
         try testing.expectEqual(CutLanding.delete, cutLanding(press, now, true));
+    }
+    var all_at_key = press;
+    all_at_key.covers = .{ .composer_hidden = true, .prompt_shows = true, .picker_row_asks = true, .paste_arriving = true };
+    for ([_]Covers{ all_at_key.covers, .{} }) |covers| {
+        now.covers = covers;
+        try testing.expectEqual(CutLanding.delete, cutLanding(all_at_key, now, true));
     }
 }
 
