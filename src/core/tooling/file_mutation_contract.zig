@@ -74,10 +74,10 @@ pub const ControlFile = enum {
     /// fx's `settings.json`: a change needs the person only when it changes a
     /// trust or authority key.
     settings,
-    /// fx cannot check an agent folder or its profile files, so it cannot
-    /// tell which file a profile's symlink leads to: until it can, every
-    /// change needs the person.
-    agents_unchecked,
+    /// fx cannot check where one of its control files leads, such as a
+    /// symlink inside a folder it may not search: until it can, every change
+    /// needs the person.
+    unchecked,
 };
 
 /// Owns the policy-neutral canonical target and filesystem identity proof for
@@ -662,9 +662,10 @@ pub const FileExecutionAuthorization = struct {
     approval_intent: ?FileApprovalIntent = null,
     read_disclosure_required: bool = false,
     edit_failure_detail: EditFailureDetail = .plain,
-    /// The change targets one of fx's control files, so only a person's
-    /// answer lets it run, in every permission mode.
-    control_file: bool = false,
+    /// The control file the change targets, when only a person's answer lets
+    /// it run, in every permission mode; `.none` otherwise. A settings change
+    /// is `.settings` only when it changes an authority key.
+    control_file: ControlFile = .none,
 };
 
 fn sliceEql(comptime T: type, a: []const T, b: []const T) bool {
