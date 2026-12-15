@@ -34,7 +34,8 @@ pub fn decode(
     var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "edit_file" };
     var parsed = args.parse(args_json) catch |err| return .{ .failure = try args.takeFailure(err) };
     defer parsed.deinit();
-    args.onlyFields(parsed.value.object, &fields) catch |err| return .{ .failure = try args.takeFailure(err) };
+    // Every wrong field is named at once, so one corrected call can pass.
+    args.checkFields(parsed.value.object, &fields, &fields) catch |err| return .{ .failure = try args.takeFailure(err) };
     const path = args.requiredString(parsed.value.object, "path") catch |err| return .{ .failure = try args.takeFailure(err) };
     const old = args.requiredString(parsed.value.object, "old_string") catch |err| return .{ .failure = try args.takeFailure(err) };
     const new = args.requiredString(parsed.value.object, "new_string") catch |err| return .{ .failure = try args.takeFailure(err) };
@@ -159,6 +160,38 @@ test "edit_file decodes invalid argument shapes as failures" {
             case.json,
         );
         switch (decoded) {
+            .failure => |reason| {
+                defer std.testing.allocator.free(reason);
+                try std.testing.expectEqualStrings(case.reason, reason);
+            },
+            .input => |input| {
+                input.deinit(std.testing.allocator);
+                return error.TestExpectedDecodeFailure;
+            },
+        }
+    }
+}
+
+test "FXC-4152: edit_file names every wrong field in one failure" {
+    const fields_note = "; its fields are path, old_string, new_string";
+    const cases = [_]struct { json: []const u8, reason: []const u8 }{
+        .{
+            .json = "{\"path\":\"a.txt\",\"old_text\":\"alpha\",\"new_text\":\"beta\"}",
+            .reason = "edit_file has no fields \"old_text\", \"new_text\"; requires string fields \"old_string\", \"new_string\"" ++ fields_note,
+        },
+        .{
+            .json = "{\"file\":\"a.txt\",\"old\":\"alpha\",\"new\":\"beta\"}",
+            .reason = "edit_file has no fields \"file\", \"old\", \"new\"; requires string fields \"path\", \"old_string\", \"new_string\"" ++ fields_note,
+        },
+        .{ .json = "{\"path\":\"a.txt\"}", .reason = "edit_file requires string fields \"old_string\", \"new_string\"" },
+        .{ .json = "{\"path\":1,\"old_string\":2,\"new_string\":\"b\"}", .reason = "edit_file fields \"path\", \"old_string\" must be strings" },
+        .{
+            .json = "{\"path\":\"a.txt\",\"old_string\":1,\"extra\":true}",
+            .reason = "edit_file has no field \"extra\"; requires string field \"new_string\"; field \"old_string\" must be a string" ++ fields_note,
+        },
+    };
+    for (cases) |case| {
+        switch (try decode(.{ .allocator = std.testing.allocator }, case.json)) {
             .failure => |reason| {
                 defer std.testing.allocator.free(reason);
                 try std.testing.expectEqualStrings(case.reason, reason);

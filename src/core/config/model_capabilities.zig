@@ -43,6 +43,11 @@ pub const ResolvedProviderOptions = struct {
     /// `reasoning` holds the session's first effort, and the request writer
     /// prints each turn's saved update before its message (D106).
     effort_updates: ?EffortUpdates = null,
+    /// Asks Anthropic to send the notes the model writes between tool calls
+    /// as text (`thinking.display: "updates"`), which its default leaves
+    /// empty. Set for a model that writes them
+    /// (`vercel_model_policy.writesProgressUpdates`).
+    progress_updates: bool = false,
 };
 
 /// A session's AI Gateway provider routing: the `provider_order` and
