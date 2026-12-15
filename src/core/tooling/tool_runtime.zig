@@ -5894,8 +5894,8 @@ test "a session approval of a bridged view keeps its read grant when the bash se
     try writeBridgeTestFile(tmp, "outside/b.png", &image_data.testPngHeader(4, 4));
     const outside = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "outside");
     defer alloc.free(outside);
-    const first_path = try std.fmt.allocPrint(arena, "{s}/a.png", .{outside});
-    const second_path = try std.fmt.allocPrint(arena, "{s}/b.png", .{outside});
+    const first_path = try arena.print("{s}/a.png", .{outside});
+    const second_path = try arena.print("{s}/b.png", .{outside});
     const Prompter = struct {
         alloc: Allocator,
         grants: std.ArrayList(PermissionGrant) = .empty,
