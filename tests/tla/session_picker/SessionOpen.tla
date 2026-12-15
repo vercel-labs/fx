@@ -723,10 +723,11 @@ Exit ==
     /\ UNCHANGED extra
     /\ UNCHANGED folder
 
-(* The terminal reports a new theme. It waits while the UI replays, or the *)
-(* worker finalizes, a transcript in the current theme                    *)
-(* (`SessionPickerOpen.holdsTheme`). Under BugThemeDuringFinalize it lands *)
-(* at once, as the finalize reads the theme.                              *)
+(* The terminal reports a new theme, or `/theme` or another surface       *)
+(* chooses one. It waits while the UI replays, or the worker finalizes, a *)
+(* transcript in the current theme (`SessionPickerOpen.holdsTheme`);      *)
+(* `/theme` keeps its choice until then. Under BugThemeDuringFinalize it  *)
+(* lands at once, as the finalize reads the theme.                        *)
 ThemeHeld ==
     \/ phase \in {"replaying", "finalizing"}
     \/ /\ task.stage \in {"replay", "finalize"}
