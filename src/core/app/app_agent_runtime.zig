@@ -1718,8 +1718,25 @@ pub fn Runtime(comptime App: type) type {
                 // admitted with `vision` is not offered it.
                 if (!admittedTool(run, "vision")) config.provider_capabilities.vision_fallback = false;
             }
-            const process_result = agent_runtime.processAgentPrompt(&agent.session.agent, &deps, semantic_presentation, lifecycleContext(app, agent), config, job);
-            try process_result;
+            var provider_refusal: ?types.ProviderRefusal = null;
+            deps.provider_refusal = &provider_refusal;
+            agent_runtime.processAgentPrompt(&agent.session.agent, &deps, semantic_presentation, lifecycleContext(app, agent), config, job) catch |err| {
+                if (err == error.ModelError) if (provider_refusal) |*refusal| return endRefusedTurn(agent, refusal);
+                return err;
+            };
+        }
+
+        /// Ends a turn whose request the provider refused with a line that
+        /// says so and names the model, in place of the worker loop's
+        /// generic "Request failed" line.
+        fn endRefusedTurn(agent: *AppAgent, refusal: *const types.ProviderRefusal) anyerror {
+            var buf: [types.ProviderRefusal.line_max_bytes]u8 = undefined;
+            agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &.{
+                .topic = "",
+                .tone = .@"error",
+                .body = refusal.line(&buf),
+            } }) catch |err| return err;
+            return error.ProviderRefusedRequest;
         }
 
         /// `agent`'s session's cache warmer, when the profile keeps it on.

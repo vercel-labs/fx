@@ -598,6 +598,58 @@ pub const ModelFailureDiagnostic = struct {
     }
 };
 
+/// The most of a provider's failure message the notice that ends the turn
+/// shows, in bytes (R3.7). A provider's own words, such as a refusal that
+/// links to where to ask for access, fit whole.
+pub const provider_failure_message_max_bytes: usize = 4096;
+
+/// The most of an error event's detail the Gateway client keeps: more than
+/// the notice shows, so masking a key can't shrink a detail the client cut
+/// below the notice's limit, and the notice makes the one cut, between words.
+pub const provider_failure_detail_max_bytes: usize = 2 * provider_failure_message_max_bytes;
+
+/// A request the provider refused with an error that sending it again cannot
+/// change, such as a policy classifier's block. It holds the model the
+/// request went to, so the turn's last line can name it.
+pub const ProviderRefusal = struct {
+    model_bytes: [durable_model.max_bytes]u8 = @splat(0),
+    model_len: u16 = 0,
+
+    pub fn init(model_id: []const u8) ProviderRefusal {
+        var refusal: ProviderRefusal = .{};
+        const kept = text_utils.utf8PrefixByBytes(model_id, durable_model.max_bytes);
+        @memcpy(refusal.model_bytes[0..kept.len], kept);
+        refusal.model_len = @intCast(kept.len);
+        return refusal;
+    }
+
+    pub fn model(self: *const ProviderRefusal) []const u8 {
+        return self.model_bytes[0..self.model_len];
+    }
+
+    /// The turn's last line, in `buf`.
+    pub fn line(self: *const ProviderRefusal, buf: []u8) []const u8 {
+        if (self.model_len == 0) return provider_refused_line;
+        return std.mem.print(buf, "The provider of {s} refused the request.", .{self.model()}) catch provider_refused_line;
+    }
+
+    const provider_refused_line = "The provider refused the request.";
+    /// Room for `line` with the longest model id.
+    pub const line_max_bytes = durable_model.max_bytes + 64;
+};
+
+test "a provider refusal's line names the model the request went to" {
+    var buf: [ProviderRefusal.line_max_bytes]u8 = undefined;
+    const refusal = ProviderRefusal.init("openai/gpt-6.2-sol");
+    try std.testing.expectEqualStrings("The provider of openai/gpt-6.2-sol refused the request.", refusal.line(&buf));
+    const unnamed: ProviderRefusal = .{};
+    try std.testing.expectEqualStrings("The provider refused the request.", unnamed.line(&buf));
+    const longest: [durable_model.max_bytes + 10]u8 = @splat('m');
+    const long_refusal = ProviderRefusal.init(&longest);
+    try std.testing.expectEqual(durable_model.max_bytes, long_refusal.model().len);
+    try std.testing.expect(std.mem.endsWith(u8, long_refusal.line(&buf), " refused the request."));
+}
+
 /// The words `parseEnvBool` reads, as fx lists them.
 pub const env_bool_words = "1, true, on, yes, 0, false, off, or no";
 

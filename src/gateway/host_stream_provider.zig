@@ -451,7 +451,7 @@ test "a host-managed completed reply keeps the detail its error event sent, whic
 
 /// The Gateway client's cut of a failure detail (`client.zig`
 /// `provider_failure_detail_max_bytes`); the tests below check that it stays.
-const test_gateway_detail_cut = 600;
+const test_gateway_detail_cut = @import("../core/shared/types.zig").provider_failure_detail_max_bytes;
 const test_cut_key = "SECRET_MARK_0123456789";
 
 /// The detail of a completed reply whose error event's message is `message`,
@@ -486,11 +486,25 @@ test "a completed reply's detail cut inside the key it quotes shows none of the 
     };
 }
 
+test "a completed reply's detail is cut between whole characters, never inside one" {
+    const alloc = std.testing.allocator;
+    // Three-byte characters, so the cut falls inside one unless it backs off.
+    const words = try alloc.alloc(u8, 3 * test_gateway_detail_cut);
+    defer alloc.free(words);
+    var index: usize = 0;
+    while (index + 3 <= words.len) : (index += 3) @memcpy(words[index .. index + 3], "中");
+    const detail = try testCompletedDetail(alloc, words[0..index]);
+    defer alloc.free(detail);
+    try std.testing.expect(detail.len <= test_gateway_detail_cut);
+    try std.testing.expect(detail.len + 3 > test_gateway_detail_cut);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(detail));
+}
+
 test "a completed reply's detail with no key near its cut keeps every byte it showed before" {
     const raw_answer_testing = @import("raw_answer_testing.zig");
     const alloc = std.testing.allocator;
     // The key sits near the start and the cut falls in the trailing words.
-    const message = try raw_answer_testing.messageQuotingAt(alloc, test_cut_key, 40, false, 2000);
+    const message = try raw_answer_testing.messageQuotingAt(alloc, test_cut_key, 40, false, 2 * test_gateway_detail_cut);
     defer alloc.free(message);
     const detail = try testCompletedDetail(alloc, message);
     defer alloc.free(detail);

@@ -11964,6 +11964,29 @@ test "processQueuedPrompt ends an invalid request error event after one request"
     try std.testing.expect(std.mem.find(u8, hooks.system_notices.items[0], "invalid_request_error: bad input") != null);
 }
 
+test "processQueuedPrompt shows a provider's whole refusal and reports which model it refused" {
+    // The words an OpenAI model's policy classifier sends when it refuses a
+    // turn, as the Gateway client joins its code and message.
+    const refusal = "cyber_policy: This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. If you’re doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak access via https://platform.openai.com/settings/organization/status-and-access before retrying.";
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .finish_reason = .provider_error, .provider_failure_cause = .non_retryable, .provider_failure_detail = refusal },
+        .{ .content = "must not be requested" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try std.testing.expectError(error.ModelError, runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job()));
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+    try std.testing.expectEqual(@as(usize, 1), hooks.system_notices.items.len);
+    try std.testing.expectEqualStrings(refusal, hooks.system_notices.items[0]);
+    const reported = hooks.provider_refusal orelse return error.TestExpectedRefusal;
+    try std.testing.expectEqualStrings(gateway.request_models.items[0], reported.model());
+}
+
 test "processQueuedPrompt retries a server error event" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
@@ -11980,6 +12003,8 @@ test "processQueuedPrompt retries a server error event" {
     try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
     try expectModuleStatus(&hooks, 0, .waiting, "Gateway error · retrying in ");
     try expectRecovered(&hooks, 2);
+    // A failure fx resends is no refusal.
+    try std.testing.expect(hooks.provider_refusal == null);
 }
 
 test "processQueuedPrompt keeps retrying a TLS setup failure until it connects" {

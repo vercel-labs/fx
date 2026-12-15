@@ -15,7 +15,7 @@ const runtime_profile = @import("../hosts/runtime_profile.zig");
 /// Errors whose notice the turn already showed, so the worker adds no error
 /// line. `CrashLoop` is the crash-loop guard's notice (`recovery.crash_loop_notice`).
 fn isNoticeOnlyError(err: anyerror) bool {
-    return err == error.RouteRecoveryStopped or err == error.CrashLoop;
+    return err == error.RouteRecoveryStopped or err == error.CrashLoop or err == error.ProviderRefusedRequest;
 }
 
 fn compactionErrorHandled(work: worker_runtime.WorkItem, provenance: ?compaction_activity.ErrorProvenance, err: anyerror) bool {

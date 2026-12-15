@@ -505,6 +505,10 @@ pub const AgentRuntimeDeps = struct {
     /// and this text is then the only reason the turn ended
     /// (`tests/tla/acp/AcpNotices.tla` NoTurnEndingNotice).
     push_turn_failure_notice: ?*const fn (ctx: *anyopaque, text: []const u8) anyerror!void = null,
+    /// Call-scoped output, never retained: set when the provider refused the
+    /// turn's request and the turn ends with `error.ModelError`, so a host
+    /// can end the turn with a line that names the model.
+    provider_refusal: ?*?types.ProviderRefusal = null,
     push_interactive_notice: ?*const fn (ctx: *anyopaque, notice: types.SemanticNotice) anyerror!void = null,
     /// Source-limit notices use a session-scoped deduplicating path when the
     /// host provides one; ordinary system notices remain unaffected.
