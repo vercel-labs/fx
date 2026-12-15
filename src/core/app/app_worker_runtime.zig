@@ -2460,7 +2460,7 @@ pub fn Runtime(comptime App: type) type {
             if (!agent.stream.active or update.turn_id != agent.worker.activeTurnId()) return;
             if (update.step_id < agent.stream.phase_step_id) return;
 
-            agent.stream.phase = update.phase;
+            agent.stream.phase = activity_status.shownTurnPhase(agent.stream.phase, update.phase);
             agent.stream.phase_step_id = update.step_id;
             // Also when the phase stays: its first update comes as the turn's
             // first step begins, which ends the turn's wait to start, so the
@@ -4160,6 +4160,25 @@ test "core.app_worker_runtime next admitted model step returns running to thinki
 
     try std.testing.expectEqual(types.TurnPhase.thinking, app.agent().stream.phase);
     try std.testing.expectEqual(@as(u64, 13), app.agent().stream.phase_step_id);
+}
+
+test "core.app_worker_runtime the next step after tools keeps Running until it shows what it does" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+
+    app.agent().worker.processing = true;
+    app.agent().worker.active_turn_id = 7;
+    app.agent().stream = .{ .active = true, .phase = .running, .phase_step_id = 12 };
+    // The step after the tools begins, and its model has done nothing yet.
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .turn_phase_update = .{ .turn_id = 7, .step_id = 13, .phase = .working } });
+    try tickNoop(&app);
+    try std.testing.expectEqual(types.TurnPhase.running, app.agent().stream.phase);
+    try std.testing.expectEqual(@as(u64, 13), app.agent().stream.phase_step_id);
+
+    // It writes: the row says so.
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .turn_phase_update = .{ .turn_id = 7, .step_id = 13, .phase = .generating } });
+    try tickNoop(&app);
+    try std.testing.expectEqual(types.TurnPhase.generating, app.agent().stream.phase);
 }
 
 test "manual compaction schedules initial repaint animation and terminal expiry without a stream" {
