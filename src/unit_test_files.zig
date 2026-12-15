@@ -476,6 +476,9 @@ test {
     _ = @import("core/rex_rule/rex_cli.zig");
     _ = @import("core/rule_updates/rule_updates.zig");
     _ = @import("core/runner/config.zig");
+    _ = @import("core/runner/copy_consent.zig");
+    _ = @import("core/runner/copy_scope.zig");
+    _ = @import("core/runner/copy_writer.zig");
     _ = @import("core/runner/decide.zig");
     _ = @import("core/runner/policy.zig");
     _ = @import("core/session/artifact_digest.zig");

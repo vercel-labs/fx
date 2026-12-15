@@ -195,6 +195,7 @@ pub fn composeInlineApprovalPanelRow(
             projection.encoded.bytes,
             width,
             row_index - action_row,
+            request.yes_no,
         );
     }
     return composeApprovalPanelRow(
@@ -414,6 +415,7 @@ fn composeInlineCommandRow(
     encoded: []const u8,
     width: u16,
     command_row: u16,
+    plain_target: bool,
 ) !std.ArrayList(u8) {
     const segment = (try inlineCommandSegment(encoded, width, command_row)) orelse
         return error.CommandDoesNotFit;
@@ -421,7 +423,7 @@ fn composeInlineCommandRow(
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
     try row.appendSlice(alloc, ui_render.tag_style);
-    try row.appendSlice(alloc, if (command_row == 0) "  $ " else "    ");
+    try row.appendSlice(alloc, if (command_row == 0 and !plain_target) "  $ " else "    ");
     try row.appendSlice(alloc, segment);
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
@@ -1664,12 +1666,13 @@ fn buildApprovalPanelLineWithLabel(
     const explanation = approval.request.explanation;
     const dynamic_mcp = approval.request.tool_arguments_preview != null;
 
+    var q_buf: [192]u8 = undefined;
+    const question = if (approval.request.yes_no) label else approvalQuestion(&q_buf, label, dynamic_mcp);
     if (row_count >= interaction_state.approval_panel_rows_spacious) {
-        var q_buf: [192]u8 = undefined;
         return switch (row_index) {
             0 => "  Permission needed · Choose one",
             1 => "",
-            2 => std.mem.print(buf, "  {s}{s}{s}", .{ b, approvalQuestion(&q_buf, label, dynamic_mcp), r }) catch "  Permission request",
+            2 => std.mem.print(buf, "  {s}{s}{s}", .{ b, question, r }) catch "  Permission request",
             3 => approvalReasonLine(buf, label, target, explanation, dynamic_mcp),
             4 => approvalActionLine(buf, label, target),
             5 => "",
@@ -1682,10 +1685,9 @@ fn buildApprovalPanelLineWithLabel(
         };
     }
 
-    var q_buf: [192]u8 = undefined;
     return switch (row_index) {
         0 => "  Permission needed · Choose one",
-        1 => std.mem.print(buf, "  {s}{s}{s}", .{ b, approvalQuestion(&q_buf, label, dynamic_mcp), r }) catch "  Permission request",
+        1 => std.mem.print(buf, "  {s}{s}{s}", .{ b, question, r }) catch "  Permission request",
         2 => approvalReasonLine(buf, label, target, explanation, dynamic_mcp),
         3 => approvalActionLine(buf, label, target),
         4 => approvalChoiceLine(buf, approval.choice_index == 0, approvalChoiceLabel(approval, 0)),
@@ -1874,8 +1876,8 @@ fn approvalChoiceLabel(approval: ApprovalProjection, choice: u8) []const u8 {
 /// The numbered label of `choice` before the person types an amendment.
 fn requestChoiceLabel(request: permission_request.PermissionRequest, choice: u8) []const u8 {
     if (request.confirmation_only) return switch (choice) {
-        0 => "1. Confirm",
-        1 => "2. Cancel",
+        0 => if (request.yes_no) "1. Yes" else "1. Confirm",
+        1 => if (request.yes_no) "2. No" else "2. Cancel",
         else => "",
     };
     if (request.tool_arguments_preview != null) {
@@ -1994,10 +1996,13 @@ fn composeApprovalHeaderRow(
         "Permission needed · Choose one",
     );
     defer title.deinit(alloc);
-    const kind = approvalKind(
-        label,
-        approval.request.tool_arguments_preview != null,
-    );
+    const kind = if (approval.request.yes_no)
+        "Sandbox"
+    else
+        approvalKind(
+            label,
+            approval.request.tool_arguments_preview != null,
+        );
     const inset_width = 2;
     const right_margin = 2;
     const inner_width = @as(usize, width) -| (inset_width + right_margin);
@@ -2294,6 +2299,10 @@ test "program status permission choices match the prompt's numbered choices" {
     try expectProgramStatusChoices(
         .{ .label = "Remember allow for this saved session", .confirmation_only = true },
         "Remember allow for this saved session [1] Confirm [2] Cancel",
+    );
+    try expectProgramStatusChoices(
+        .{ .label = "Copy this repository to a Vercel Sandbox?", .confirmation_only = true, .yes_no = true },
+        "Copy this repository to a Vercel Sandbox? [1] Yes [2] No",
     );
 
     const preview = diff_mod.FileChangePreview{ .path = "note.txt", .lines = &.{}, .additions = 0, .deletions = 0, .truncated = false };
