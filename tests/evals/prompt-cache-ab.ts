@@ -25,7 +25,15 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { requireAbsoluteExecutableBinary } from "./agent-quality-ab";
-import { awaitBoundedPending, DEFAULT_PROXY_FLUSH_TIMEOUT_MS, fxChildEnv, plainEnv, tapTextStream } from "./eval-helpers";
+import {
+  awaitBoundedPending,
+  DEFAULT_PROXY_FLUSH_TIMEOUT_MS,
+  fxChildEnv,
+  parseStreamToolCalls,
+  plainEnv,
+  tapTextStream,
+  type ResponseToolCall,
+} from "./eval-helpers";
 
 export const DEFAULT_UPSTREAM = "https://ai-gateway.vercel.sh";
 export const DEFAULT_FLUSH_TIMEOUT_MS = DEFAULT_PROXY_FLUSH_TIMEOUT_MS;
@@ -36,6 +44,8 @@ export interface RecordedRequest {
   /** The parsed JSON body of a POST, or null. */
   body: unknown;
   usage: StreamUsage | null;
+  /** The tool calls of the response, as the model streamed them. */
+  responseCalls?: ResponseToolCall[];
 }
 
 /**
@@ -234,6 +244,7 @@ export function startRecordingProxy(upstream = DEFAULT_UPSTREAM): RecordingProxy
       openStreams += 1;
       const { stream: toClient, done } = tapTextStream(response.body, (text) => {
         record.usage = parseStreamUsage(text);
+        record.responseCalls = parseStreamToolCalls(text);
       });
       pending.push(
         done.finally(() => {
@@ -305,7 +316,11 @@ function endsWithWord(text: string, word: string): boolean {
 
 const PINEAPPLE_RULES = "# Sub rules\n\nEvery reply about a file in this folder must end with the word PINEAPPLE.\n";
 
-/** Session ids of shells started before the last turn that the last turn uses again. */
+/**
+ * Session ids of shells started before the last turn that the last turn uses
+ * again: in its requests, and in its last response, whose calls ended the turn
+ * and reach no later request.
+ */
 export function staleShellReuses(run: ScenarioRun): number {
   const agent = run.requests.map((r) => agentPrompt(r.body));
   const lastStart = run.turns.at(-2)?.requestsEnd ?? 0;
@@ -316,20 +331,20 @@ export function staleShellReuses(run: ScenarioRun): number {
       for (const match of JSON.stringify(message.content).matchAll(/session_id\\?"\s*:\s*\\?"(shell-[A-Za-z0-9_-]+)/g)) ids.add(match[1]);
     }
   }
-  const lastTurn = agent.slice(lastStart).filter((p): p is PromptMessage[] => p !== null);
-  const first = lastTurn[0];
+  const lastTurn = run.requests.slice(lastStart).filter((r) => agentPrompt(r.body) !== null);
+  const first = agentPrompt(lastTurn[0]?.body);
   const last = lastTurn.at(-1);
-  if (!first || !last) return 0;
-  let reused = 0;
-  for (const message of last.slice(first.length - 1)) {
+  const lastPrompt = agentPrompt(last?.body);
+  if (!first || !last || !lastPrompt) return 0;
+  const inputs: string[] = [];
+  for (const message of lastPrompt.slice(first.length - 1)) {
     if (message.role !== "assistant" || !Array.isArray(message.content)) continue;
     for (const part of message.content as Array<{ type?: string; input?: unknown }>) {
-      if (part.type !== "tool-call") continue;
-      const input = JSON.stringify(part.input ?? "");
-      if ([...ids].some((id) => input.includes(id))) reused++;
+      if (part.type === "tool-call") inputs.push(JSON.stringify(part.input ?? ""));
     }
   }
-  return reused;
+  for (const call of last.responseCalls ?? []) inputs.push(call.inputRaw);
+  return inputs.filter((input) => [...ids].some((id) => input.includes(id))).length;
 }
 
 export const SCENARIOS: Scenario[] = [

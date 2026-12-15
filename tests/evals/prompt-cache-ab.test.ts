@@ -166,6 +166,12 @@ describe("prompt cache A/B helpers", () => {
     });
     expect(staleShellReuses(run({ action: "interact", session_id: "shell-1" }))).toBe(1);
     expect(staleShellReuses(run({ action: "run", command: "pgrep sleep" }))).toBe(0);
+
+    // The deep review of #6623, FOLLOW-UP 1: a call that ended the turn
+    // reaches no later request, only the last response.
+    const ended = run({ action: "run", command: "pgrep sleep" });
+    ended.requests[3].responseCalls = [{ id: "c", name: "shell", inputRaw: '{"action":"interact","session_id":"shell-1"}', providerExecuted: false }];
+    expect(staleShellReuses(ended)).toBe(1);
   });
 
   test("a summary counts breaks, new tokens and cache reads of agent requests only", () => {
