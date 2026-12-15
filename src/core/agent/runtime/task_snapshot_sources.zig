@@ -252,21 +252,18 @@ fn maskedHead(buffer: []u8, text: []const u8, cap: usize) Cut {
     return .{ .text = text_utils.maskSecretsInto(buffer, kept), .cut = kept.len < text.len };
 }
 
-/// The end of the masked `text`, as much as `buffer` holds. It masks the
-/// last `cap + max_secret_lookback` bytes and keeps the end of the result,
-/// so a secret that the rules find only by words before the last `cap`
-/// bytes, such as `mysql`'s `-p` password, stays masked, and a mask longer
-/// than its source still ends where `text` ends. Its start moves past a
-/// secret it would split, as `safeHeadLen` cuts a start, reading at most
-/// `max_secret_lookback` bytes before it.
+/// The end of `text` within `cap` bytes, as `safeHeadLen` cuts a start,
+/// masked with the `max_secret_lookback` bytes before it read for context,
+/// so a secret the rules find by words before the cut, such as `mysql`'s
+/// `-p` password, stays masked. `buffer` keeps the end of a mask longer
+/// than it, so the result always ends where `text` ends.
 fn maskedTail(buffer: []u8, text: []const u8, cap: usize) Cut {
-    const masked_bytes = cap + text_utils.max_secret_lookback;
-    const window = text[text.len -| (masked_bytes + text_utils.max_secret_lookback)..];
-    var start = window.len -| masked_bytes;
+    const window = text[text.len -| (cap + text_utils.max_secret_lookback)..];
+    var start = window.len -| cap;
     while (start < window.len and window[start] & 0b1100_0000 == 0b1000_0000) start += 1;
     start = text_utils.secretSafeSuffixStart(window, start);
     // The board marks a cut of its own when the masked end is over its cap.
-    return .{ .text = text_utils.maskSecretsTailInto(buffer, window[start..]), .cut = window.len - start < text.len };
+    return .{ .text = text_utils.maskSecretsTailInto(buffer, window, start), .cut = window.len - start < text.len };
 }
 
 const testing = std.testing;
@@ -506,7 +503,9 @@ test "the board keeps the end of the masked output, though masking makes it long
             _ = recordCommand(&board, 1, .{ .id = "exec-1", .command = "bun test", .state = .{ .completed = .{ .exit_code = 1 } }, .output = output[0..len] });
             const kept = factOf(&board, .command, "exec-1").?.output;
             const masked = try text_utils.maskSecrets(arena.allocator(), output[0..len]);
-            try testing.expectEqualStrings(masked[masked.len - task_snapshot.max_output_bytes ..], kept.text());
+            // The cut's start moves past the part of a word it splits.
+            try testing.expect(std.mem.endsWith(u8, masked, kept.text()));
+            try testing.expect(kept.text().len + case.unit.len >= task_snapshot.max_output_bytes);
             try testing.expect(std.mem.endsWith(u8, kept.text(), end));
             try testing.expect(kept.cut);
         }

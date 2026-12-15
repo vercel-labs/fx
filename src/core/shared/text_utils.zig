@@ -983,22 +983,25 @@ pub fn maskSecretsInto(out: []u8, text: []const u8) []const u8 {
     return maskSecretsIntoScan(out, text).masked;
 }
 
-/// The end of what `maskSecrets` returns for `text`: its last `out.len`
-/// bytes, or all of it when it is shorter. Unlike `maskSecretsInto`, it
-/// reads all of `text`, so a caller bounds `text` for a bounded cost. A
-/// result as long as `out` may start inside a marker or a UTF-8 sequence,
-/// and it holds no secret byte. It allocates nothing, takes no lock, and
-/// logs nothing.
-pub fn maskSecretsTailInto(out: []u8, text: []const u8) []const u8 {
+/// The end of what `maskSecrets` returns for `text[from..]`, read with
+/// the words before `from` for context: the last `out.len` bytes, or all of
+/// it when it is shorter. A secret that starts before `from` and runs past
+/// it is left out whole. Unlike `maskSecretsInto`, it reads all of `text`,
+/// so a caller bounds `text` for a bounded cost. A result as long as `out`
+/// may start inside a marker or a UTF-8 sequence, and it holds no secret
+/// byte. It allocates nothing, takes no lock, and logs nothing.
+pub fn maskSecretsTailInto(out: []u8, text: []const u8, from: usize) []const u8 {
     var tail: TailKeeper = .{ .out = out };
     var spans: SecretSpans = .{ .text = text };
     var written: usize = 0;
     while (spans.next()) |span| {
-        tail.write(text[written..span.prefix_end]);
-        tail.write(redaction_marker);
+        if (span.prefix_end >= from) {
+            tail.write(text[@max(written, from)..span.prefix_end]);
+            tail.write(redaction_marker);
+        }
         written = span.prefix_end + span.value_len;
     }
-    tail.write(text[written..]);
+    tail.write(text[@min(@max(written, from), text.len)..]);
     return tail.finish();
 }
 
@@ -1210,10 +1213,24 @@ test "maskSecretsTailInto keeps the end of the masked text at every buffer size"
     for (texts) |text| {
         const want = try maskSecrets(arena_state.allocator(), text);
         for (0..buf.len + 1) |size| {
-            const got = maskSecretsTailInto(buf[0..size], text);
+            const got = maskSecretsTailInto(buf[0..size], text, 0);
             try std.testing.expectEqualStrings(want[want.len -| size..], got);
         }
     }
+}
+
+test "maskSecretsTailInto reads the words before its start, and leaves out a secret the start splits" {
+    var buf: [64]u8 = undefined;
+    const mysql = "mysql -p1 -p2 done";
+    const from = std.mem.find(u8, mysql, " -p2").?;
+    try std.testing.expectEqualStrings(" -p[redacted] done", maskSecretsTailInto(&buf, mysql, from));
+    const assignment = "token=abcdef0123456789 rest";
+    const value_start = std.mem.find(u8, assignment, "=").? + 1;
+    try std.testing.expectEqualStrings("[redacted] rest", maskSecretsTailInto(&buf, assignment, value_start));
+    for (value_start + 1..std.mem.find(u8, assignment, " ").?) |inside| {
+        try std.testing.expectEqualStrings(" rest", maskSecretsTailInto(&buf, assignment, inside));
+    }
+    try std.testing.expectEqualStrings("", maskSecretsTailInto(&buf, assignment, assignment.len));
 }
 
 /// Whether `c` can be part of a run of secret bytes. Keys and tokens are
@@ -5500,7 +5517,7 @@ fn fuzzMaskSecrets(_: void, smith: *std.testing.Smith) !void {
     const masked = try maskSecrets(arena, text);
     var into_buf: [into_size_step_bytes * 255]u8 = undefined;
     try std.testing.expect(std.mem.startsWith(u8, masked, maskSecretsInto(into_buf[0..into_size], text)));
-    try std.testing.expectEqualStrings(masked[masked.len -| into_size..], maskSecretsTailInto(into_buf[0..into_size], text));
+    try std.testing.expectEqualStrings(masked[masked.len -| into_size..], maskSecretsTailInto(into_buf[0..into_size], text, 0));
     if (std.unicode.utf8ValidateSlice(text)) try std.testing.expect(std.unicode.utf8ValidateSlice(masked));
 }
 
