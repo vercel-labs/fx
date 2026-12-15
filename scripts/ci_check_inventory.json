@@ -663,7 +663,7 @@
       "required_by": [
         "Build & Test"
       ],
-      "run": "python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test benchmarks.check_budgets_test benchmarks.ps_deadline_test benchmarks.session_list_pages_test benchmarks.startup_saved_sessions_test"
+      "run": "python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test benchmarks.check_budgets_test benchmarks.ps_deadline_test benchmarks.session_list_pages_test benchmarks.startup_saved_sessions_test benchmarks.agent_capacity_test"
     },
     {
       "job": "checks",
@@ -846,6 +846,20 @@
         "Build & Test"
       ],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" tests/tla/task_snapshot/check.sh"
+    },
+    {
+      "job": "checks-models",
+      "step": "Model-check when a chat's worker thread starts and its planted bugs",
+      "job_if": "",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "Build & Test"
+      ],
+      "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" tests/tla/agents/check.sh"
     },
     {
       "job": "checks-models",
@@ -1171,6 +1185,20 @@
     },
     {
       "job": "drivers",
+      "step": "Walk the TUI's chats and their worker threads along their model",
+      "job_if": "",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "Build & Test"
+      ],
+      "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" bun test ./tests/tla/drivers/agents/"
+    },
+    {
+      "job": "drivers",
       "step": "Walk the TUI's paced reveal along its trace model",
       "job_if": "",
       "if": "",
@@ -1240,6 +1268,21 @@
         "E2E (deterministic)"
       ],
       "run": "scripts/smoke-binary.sh zig-out/bin/fx"
+    },
+    {
+      "job": "build",
+      "step": "Check the binary's static thread-local storage",
+      "job_if": "",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "Build & Test",
+        "E2E (deterministic)"
+      ],
+      "run": "python3 -m scripts.check_static_tls zig-out/bin/fx"
     },
     {
       "job": "ci-need",
@@ -2343,7 +2386,7 @@
       "required_by": [
         "Shellcheck"
       ],
-      "run": "scripts=(\n  benchmarks/startup.sh\n  scripts/check-agents-boundary.sh\n  scripts/check-capability-resolver-boundary.sh\n  scripts/check-child-env-boundary.sh\n  scripts/check-compactor-boundary.sh\n  scripts/check-continuation-boundary.sh\n  scripts/check-gateway-routing-boundary.sh\n  scripts/check-hooks-boundary.sh\n  scripts/check-image-fit-boundary.sh\n  scripts/check-indexer-boundary.sh\n  scripts/check-libfx-boundary.sh\n  scripts/check-live-steering-boundary.sh\n  scripts/check-mods-store-boundary.sh\n  scripts/check-process-door-boundary.sh\n  scripts/check-provider-versions.sh\n  scripts/check-public-surface.sh\n  scripts/check-recovery-boundary.sh\n  scripts/check-request-door-boundary.sh\n  scripts/check-session-log-writer-boundary.sh\n  scripts/check-session-store-boundary.sh\n  scripts/check-session-usage-boundary.sh\n  scripts/check-task-snapshot-boundary.sh\n  scripts/check-team-readiness-boundary.sh\n  scripts/check-thread-start-boundary.sh\n  scripts/check-tmux-door-boundary.sh\n  scripts/check-tool-bridge-boundary.sh\n  scripts/check-toolbox-boundary.sh\n  scripts/check-transcript-derived-boundary.sh\n  scripts/check-transcript-write-boundary.sh\n  scripts/check-turn-settings-boundary.sh\n  scripts/check-unused-imports.sh\n  scripts/check-worker-wait-boundary.sh\n  scripts/ci-diff-base.sh\n  scripts/clean-git.sh\n  scripts/delete-older-caches.sh\n  scripts/detect-ci-need.sh\n  scripts/detect-macos-need.sh\n  scripts/detect-session-compat-need.sh\n  scripts/dev-channel-forward.sh\n  scripts/download-tla2tools.sh\n  scripts/download-verified.sh\n  scripts/pgso/collect-crash-reports.sh\n  scripts/sdk-model-check.sh\n  scripts/sdk-package-size-base.sh\n  scripts/sign-and-notarize-macos.sh\n  scripts/smoke-binary.sh\n  tests/e2e/ci-run-files.sh\n  tests/e2e/session-compat/run.sh\n  tests/tla/acp/check.sh\n  tests/tla/acp_eof/check.sh\n  tests/tla/agent_runtime/check.sh\n  tests/tla/cli_hangup/check.sh\n  tests/tla/compaction_progress/check.sh\n  tests/tla/configured_provider/check.sh\n  tests/tla/gateway_open/check.sh\n  tests/tla/hooks/check.sh\n  tests/tla/live_steering/check.sh\n  tests/tla/managed_execution/check.sh\n  tests/tla/mcp_call/check.sh\n  tests/tla/mods/check.sh\n  tests/tla/recovery/check.sh\n  tests/tla/sdk/check.sh\n  tests/tla/session/check.sh\n  tests/tla/session_title/check.sh\n  tests/tla/session_usage/check.sh\n  tests/tla/subagent/check.sh\n  tests/tla/task_snapshot/check.sh\n  tests/tla/team_readiness/check.sh\n  tests/tla/terminal/check.sh\n  tests/tla/terminal_hangup/check.sh\n  tests/tla/transcript_window/check.sh\n  tests/tla/tui_close/check.sh\n  tests/tla/turn_cancel/check.sh\n  tests/tla/web_fetch_dns/check.sh\n)\n# bash -n parses only its first argument, so check each script.\nfor script in \"${scripts[@]}\"; do\n  bash -n \"$script\"\ndone\n# -x follows the files a script sources.\nshellcheck -x \"${scripts[@]}\""
+      "run": "scripts=(\n  benchmarks/startup.sh\n  scripts/check-agents-boundary.sh\n  scripts/check-capability-resolver-boundary.sh\n  scripts/check-child-env-boundary.sh\n  scripts/check-compactor-boundary.sh\n  scripts/check-continuation-boundary.sh\n  scripts/check-gateway-routing-boundary.sh\n  scripts/check-hooks-boundary.sh\n  scripts/check-image-fit-boundary.sh\n  scripts/check-indexer-boundary.sh\n  scripts/check-libfx-boundary.sh\n  scripts/check-live-steering-boundary.sh\n  scripts/check-mods-store-boundary.sh\n  scripts/check-process-door-boundary.sh\n  scripts/check-provider-versions.sh\n  scripts/check-public-surface.sh\n  scripts/check-recovery-boundary.sh\n  scripts/check-request-door-boundary.sh\n  scripts/check-session-log-writer-boundary.sh\n  scripts/check-session-store-boundary.sh\n  scripts/check-session-usage-boundary.sh\n  scripts/check-task-snapshot-boundary.sh\n  scripts/check-team-readiness-boundary.sh\n  scripts/check-thread-start-boundary.sh\n  scripts/check-tmux-door-boundary.sh\n  scripts/check-tool-bridge-boundary.sh\n  scripts/check-toolbox-boundary.sh\n  scripts/check-transcript-derived-boundary.sh\n  scripts/check-transcript-write-boundary.sh\n  scripts/check-turn-settings-boundary.sh\n  scripts/check-unused-imports.sh\n  scripts/check-worker-wait-boundary.sh\n  scripts/ci-diff-base.sh\n  scripts/clean-git.sh\n  scripts/delete-older-caches.sh\n  scripts/detect-ci-need.sh\n  scripts/detect-macos-need.sh\n  scripts/detect-session-compat-need.sh\n  scripts/dev-channel-forward.sh\n  scripts/download-tla2tools.sh\n  scripts/download-verified.sh\n  scripts/pgso/collect-crash-reports.sh\n  scripts/sdk-model-check.sh\n  scripts/sdk-package-size-base.sh\n  scripts/sign-and-notarize-macos.sh\n  scripts/smoke-binary.sh\n  tests/e2e/ci-run-files.sh\n  tests/e2e/session-compat/run.sh\n  tests/tla/acp/check.sh\n  tests/tla/acp_eof/check.sh\n  tests/tla/agent_runtime/check.sh\n  tests/tla/agents/check.sh\n  tests/tla/cli_hangup/check.sh\n  tests/tla/compaction_progress/check.sh\n  tests/tla/configured_provider/check.sh\n  tests/tla/gateway_open/check.sh\n  tests/tla/hooks/check.sh\n  tests/tla/live_steering/check.sh\n  tests/tla/managed_execution/check.sh\n  tests/tla/mcp_call/check.sh\n  tests/tla/mods/check.sh\n  tests/tla/recovery/check.sh\n  tests/tla/sdk/check.sh\n  tests/tla/session/check.sh\n  tests/tla/session_title/check.sh\n  tests/tla/session_usage/check.sh\n  tests/tla/subagent/check.sh\n  tests/tla/task_snapshot/check.sh\n  tests/tla/team_readiness/check.sh\n  tests/tla/terminal/check.sh\n  tests/tla/terminal_hangup/check.sh\n  tests/tla/transcript_window/check.sh\n  tests/tla/tui_close/check.sh\n  tests/tla/turn_cancel/check.sh\n  tests/tla/web_fetch_dns/check.sh\n)\n# bash -n parses only its first argument, so check each script.\nfor script in \"${scripts[@]}\"; do\n  bash -n \"$script\"\ndone\n# -x follows the files a script sources.\nshellcheck -x \"${scripts[@]}\""
     },
     {
       "job": "e2e_acp_live",

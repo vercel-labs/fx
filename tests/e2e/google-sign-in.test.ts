@@ -34,6 +34,7 @@ import {
 import { endedLogLines } from "./saved-sessions";
 import { spawnFx } from "./fx-spawn";
 import { tapeHoldsText } from "./tape-writes";
+import { PtySession } from "./pty-session";
 
 const HAS_TMUX = tmuxAvailable();
 if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
@@ -650,6 +651,105 @@ test("fx login google accepts manual paste of the full callback URL on stdin", a
   expect(google.tokenChecks).toHaveLength(1);
   expect(google.tokenChecks[0]!.pkceValid).toBe(true);
   expect(google.tokenChecks[0]!.dpopJtiMatchesCodeHash).toBe(true);
+}, TIMEOUT);
+
+// FXC-4585 (vercel-labs/fx/206): on a terminal, fx login google holds
+// bracketed paste mode from the sign-in's start to its end, as fx mod add
+// does, so a paste during the sign-in has markers. What the sign-in reads
+// goes through the same paste tracker, so fx never ends with a paste half
+// read, and a pasted callback URL loses its markers before it is read.
+const GOOGLE_AUTH_URL = /http:\/\/127\.0\.0\.1:\d+\/o\/oauth2\/v2\/auth\?[^\s\x1b]+/;
+
+function googlePtyEnv(home: string, google: ReturnType<typeof startFakeGoogleOAuth>): Record<string, string> {
+  return { HOME: home, PATH: "/usr/bin:/bin", TERM: "xterm-256color", FX_SOUND: "0", FX_AUTO_UPGRADE: "0", ...google.env };
+}
+
+async function waitUntil(check: () => boolean, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) return true;
+    await Bun.sleep(25);
+  }
+  return check();
+}
+
+test("a paste during fx login google, with a closed first line and more lines in transit, reaches no shell", async () => {
+  const home = createIsolatedTestHome("fx-google-paste-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth({ accessDenied: true });
+  cleanups.push(() => google.stop());
+  const dir = join(home, "pty");
+  mkdirSync(dir, { recursive: true });
+  const done = join(dir, "done");
+  const read = join(dir, "read");
+  // After fx ends, the shell waits for the test to send the paste's rest,
+  // then reads what is left in the terminal's input, as its next command
+  // would, and prints it as hex.
+  const left = 'old=$(stty -g); stty -icanon -echo min 0 time 5; left=$(dd bs=256 count=1 2>/dev/null | od -An -tx1 | tr -d " \\n"); stty "$old"';
+  const script = `"$0" login google; status=$?; : > "$1"; while [ ! -e "$2" ]; do sleep 0.01; done; ${left}; printf '\\n__LEFT_[%s]__ __STATUS_[%s]__\\n' "$left" "$status"`;
+  const session = await PtySession.launch({ bin: "/bin/sh", args: ["-c", script, FX_BIN, done, read], env: googlePtyEnv(home, google), cwd: home, dir });
+  cleanups.push(() => session.dispose());
+  expect(await session.waitForOutput((output) => GOOGLE_AUTH_URL.test(output), TIMEOUT)).toBe(true);
+  // A terminal marks a paste only while paste mode is on.
+  const marked = session.output().includes("\x1b[?2004h");
+  session.write(marked ? "\x1b[200~echo A\r" : "echo A\r");
+  // The sign-in reads the paste's first line as a callback URL and asks again.
+  expect(await session.waitForOutput((output) => output.includes("Paste the full callback URL"), TIMEOUT)).toBe(true);
+  // The browser cancels, so the sign-in ends while the paste's rest is still in transit.
+  await fetch(session.output().match(GOOGLE_AUTH_URL)![0], { redirect: "follow" }).catch(() => {});
+  expect(await waitUntil(() => existsSync(done) || session.output().includes("Waiting for the end of a paste"), TIMEOUT)).toBe(true);
+  session.write(marked ? "echo PWNED\r\x1b[201~" : "echo PWNED\r");
+  // The end marker may be forged, so fx reads the line after it to its end
+  // too (vercel-labs/fx/250).
+  expect(await session.waitForOutput((output) => output.includes("Waiting for the end of a line before fx exits. Press Enter to go on."), TIMEOUT)).toBe(true);
+  session.write("\r");
+  expect(await waitUntil(() => existsSync(done), TIMEOUT)).toBe(true);
+  writeFileSync(read, "");
+  expect(await session.waitForOutput((output) => /__STATUS_\[\d+\]__/.test(output), TIMEOUT)).toBe(true);
+  const output = session.output();
+  expect({
+    marked,
+    status: output.match(/__STATUS_\[(\d+)\]__/)?.[1],
+    left: output.match(/__LEFT_\[([0-9a-f]*)\]__/)?.[1],
+  }).toEqual({ marked: true, status: "1", left: "" });
+  expect(output).not.toMatch(/^PWNED/m);
+}, TIMEOUT);
+
+test("fx login google on a terminal holds paste mode while it signs in, and a pasted callback URL still signs in", async () => {
+  const home = createIsolatedTestHome("fx-google-paste-url-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth({ email: "paste-user@example.com", sub: "sub-paste-1" });
+  cleanups.push(() => google.stop());
+  const dir = join(home, "pty");
+  mkdirSync(dir, { recursive: true });
+  const session = await PtySession.launch({ bin: FX_BIN, args: ["login", "google"], env: googlePtyEnv(home, google), cwd: home, dir });
+  cleanups.push(() => session.dispose());
+  expect(await session.waitForOutput((output) => GOOGLE_AUTH_URL.test(output), TIMEOUT)).toBe(true);
+  expect(session.output()).toContain("\x1b[?2004h");
+  const redirect = await fetch(session.output().match(GOOGLE_AUTH_URL)![0], { redirect: "manual" });
+  const callbackUrl = redirect.headers.get("location")!;
+  expect(callbackUrl).toContain("http://127.0.0.1:");
+  // The terminal sends the paste between its markers, then the person presses Enter.
+  session.write(`\x1b[200~${callbackUrl}\x1b[201~\r`);
+  const exit = await session.waitForExit(TIMEOUT);
+  expect(exit?.code).toBe(0);
+  const output = session.output();
+  expect(output).toContain("Google AI Ultra plan connected (paste-user@example.com).");
+  expect(output.lastIndexOf("\x1b[?2004l")).toBeGreaterThan(output.lastIndexOf("\x1b[?2004h"));
+  expect(google.tokenChecks).toHaveLength(1);
+}, TIMEOUT);
+
+test("fx login google without a terminal writes no paste mode bytes", async () => {
+  const home = createIsolatedTestHome("fx-google-no-tty-");
+  cleanups.push(() => cleanupIsolatedTestHome(home));
+  const google = startFakeGoogleOAuth();
+  cleanups.push(() => google.stop());
+  const { urlPromise, closePromise } = spawnFxLoginGoogle({ HOME: home, ...google.env });
+  await fetch(await urlPromise, { redirect: "follow" });
+  const result = await closePromise;
+  expect(result.code).toBe(0);
+  expect(result.stdout).not.toContain("\x1b[?2004");
+  expect(result.stderr).not.toContain("\x1b[?2004");
 }, TIMEOUT);
 
 test("fx logout google --disconnect posts refresh token to /revoke with no DPoP header and queues failed revokes", async () => {

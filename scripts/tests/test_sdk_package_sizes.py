@@ -22,8 +22,16 @@ import tempfile
 import unittest
 import zipfile
 
-from scripts.tests.git_env import PlainGitModule
-from scripts.tests.workflow_text import comment_out, has_line, step_or_empty, step_start, workflow_job, workflow_step
+from scripts.tests.git_env import PlainGitModule, run_git
+from scripts.tests.workflow_text import (
+    comment_out,
+    has_line,
+    permissions_entries,
+    step_or_empty,
+    step_start,
+    workflow_job,
+    workflow_step,
+)
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 CI_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
@@ -33,7 +41,7 @@ DIFF_BASE_SCRIPT = REPO_ROOT / "scripts" / "ci-diff-base.sh"
 CLEAN_GIT_SCRIPT = REPO_ROOT / "scripts" / "clean-git.sh"
 
 JOB = "sdk-package-guards"
-PERMISSIONS = ("contents: read", "actions: read", "pull-requests: read")
+PERMISSIONS = {"contents": "read", "actions": "read", "pull-requests": "read"}
 RULES_STEP = "      - name: Test the package size rules\n"
 BASE_STEP = "      - name: Find the base package sizes\n"
 CHECK_STEP = "      - name: Check package sizes\n"
@@ -41,26 +49,23 @@ UPLOAD_STEP = "      - name: Upload the package sizes of this main commit\n"
 SIZES_FILE = "$RUNNER_TEMP/package-sizes.json"
 
 
-def permissions_block(job: str) -> str:
-    """The lines under the job's `permissions:` key, or an empty string."""
-    found = re.search(r"(?m)^    permissions:(?:[ \t]+(?:#.*)?)?\n((?:      .*\n|[ \t]*#.*\n)*)", job)
-    return "" if found is None else found.group(1)
-
-
-def granted(block: str) -> set[str]:
-    return {line for line in PERMISSIONS + ("contents: write", "actions: write", "pull-requests: write") if has_line(block, line, indent="      ")}
+def job_permissions(job: str) -> dict[str, str]:
+    """The `key: value` entries of the job's `permissions:` block, read with
+    permissions_entries, or an empty dict when the job has none."""
+    return permissions_entries(job, "    ") or {}
 
 
 def problems(ci: str, dev_release: str) -> list[str]:
     found = []
+    wanted = ", ".join(f"{key}: {value}" for key, value in PERMISSIONS.items())
     job = workflow_job(ci, JOB)
-    if granted(permissions_block(job)) != set(PERMISSIONS):
-        found.append(f"{JOB} must have exactly the permissions {', '.join(PERMISSIONS)}")
+    if job_permissions(job) != PERMISSIONS:
+        found.append(f"{JOB} must have exactly the permissions {wanted}")
     if not has_line(job, "fetch-depth: 2"):
         found.append(f"{JOB} must check out 2 commits, so a pull request can diff against its first parent")
-    gate = workflow_job(dev_release, "gate")
-    if not set(PERMISSIONS) <= granted(permissions_block(gate)):
-        found.append(f"dev-release.yml's gate must grant {', '.join(PERMISSIONS)}, or ci.yml cannot start")
+    gate = job_permissions(workflow_job(dev_release, "gate"))
+    if any(gate.get(key) != value for key, value in PERMISSIONS.items()):
+        found.append(f"dev-release.yml's gate must grant {wanted}, or ci.yml cannot start")
 
     if not has_line(step_or_empty(job, RULES_STEP), "run: node sdk/tests/test-package-size-rules.mjs"):
         found.append("a step must run sdk/tests/test-package-size-rules.mjs")
@@ -135,10 +140,36 @@ class WorkflowTests(unittest.TestCase):
         job = workflow_job(self.ci, JOB)
         self.assertIn("    permissions:\n", job)
         broken = self.ci.replace(job, job.replace("    permissions:\n", "    permissions:#note\n", 1))
-        self.assertEqual("", permissions_block(workflow_job(broken, JOB)))
-        self.assertNotEqual([], problems(broken, self.dev_release))
+        with self.assertRaisesRegex(AssertionError, "not a whole permissions: header"):
+            problems(broken, self.dev_release)
         spaced = self.ci.replace(job, job.replace("    permissions:\n", "    permissions: # note\n", 1))
         self.assertEqual([], problems(spaced, self.dev_release))
+
+    def test_a_permissions_block_yaml_refuses_raises(self) -> None:
+        # The deep review of #6384: this reader was a copy of the shared one,
+        # so a key twice, which YAML refuses, read as both values.
+        job = workflow_job(self.ci, JOB)
+        self.assertIn("      contents: read\n", job)
+        twice = self.ci.replace(job, job.replace("      contents: read\n", "      contents: read\n      contents: write\n", 1))
+        with self.assertRaisesRegex(AssertionError, "appears twice"):
+            problems(twice, self.dev_release)
+        gate = workflow_job(self.dev_release, "gate")
+        self.assertIn("      actions: read\n", gate)
+        twice = self.dev_release.replace(gate, gate.replace("      actions: read\n", "      actions: read\n      actions: none\n", 1))
+        with self.assertRaisesRegex(AssertionError, "appears twice"):
+            problems(self.ci, twice)
+
+    def test_the_job_needs_exactly_its_permissions(self) -> None:
+        # Any other permission, or a wider one, fails the job's check; the
+        # gate may grant more, since ci.yml asks for only these.
+        job = workflow_job(self.ci, JOB)
+        wider = self.ci.replace(job, job.replace("      contents: read\n", "      contents: read\n      issues: write\n", 1))
+        self.assertNotEqual([], problems(wider, self.dev_release))
+        written = self.ci.replace(job, job.replace("      actions: read\n", "      actions: write\n", 1))
+        self.assertNotEqual([], problems(written, self.dev_release))
+        gate = workflow_job(self.dev_release, "gate")
+        wide_gate = self.dev_release.replace(gate, gate.replace("      actions: read\n", "      actions: read\n      issues: write\n", 1))
+        self.assertEqual([], problems(self.ci, wide_gate))
 
     def test_a_deeper_copy_of_a_step_line_does_not_stand_for_a_renamed_step(self) -> None:
         # The deep review of #5976: with the real step renamed, a deeper copy
@@ -225,7 +256,7 @@ def tearDownModule() -> None:
 
 
 def git(cwd: pathlib.Path, *args: str) -> str:
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True).stdout.strip()
+    return run_git(cwd, *args).strip()
 
 
 class BaseScriptTests(unittest.TestCase):
@@ -252,7 +283,7 @@ class BaseScriptTests(unittest.TestCase):
         # Like actions/checkout with fetch-depth 2 on a pull request: a merge
         # commit whose first parent is the base.
         self.checkout = root / "checkout"
-        subprocess.run(["git", "clone", "-q", "--depth=1", f"file://{origin}", str(self.checkout)], check=True)
+        run_git(root, "clone", "-q", "--depth=1", f"file://{origin}", str(self.checkout))
         git(self.checkout, "config", "user.email", "ci@example.com")
         git(self.checkout, "config", "user.name", "CI")
         git(self.checkout, "config", "commit.gpgsign", "false")

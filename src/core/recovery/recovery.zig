@@ -263,8 +263,8 @@ pub const State = struct {
     asked_ms: u64 = 0,
     /// The send on the wire is a resend while waiting for a sign-in.
     polling: bool = false,
-    /// The user continued while that resend was on the wire.
-    continue_pending: bool = false,
+    /// What the person answered while that resend was on the wire.
+    pending_answer: ?PendingAnswer = null,
     /// Optional budget in milliseconds from `first_failure_ms` (`fx ask`).
     retry_budget_ms: ?u64 = null,
     /// When the first failure of this request happened, for `retry_budget_ms`.
@@ -285,6 +285,10 @@ const Flags = packed struct(u8) {
 };
 
 const RetryLabel = enum { after_failure, compacting, resuming, after_sign_in, after_user, after_content_filter, without_effort_updates };
+
+/// An answer that waits for a sign-in resend's result. A picked model
+/// changes the request, so it outlasts a continue given with it.
+const PendingAnswer = enum { user_continue, model_picked };
 
 // Policy.
 
@@ -430,7 +434,7 @@ fn onResponding(state: *State) Plan {
     if (state.phase != .sending or state.flowing) return .{};
     state.flowing = true;
     state.polling = false;
-    state.continue_pending = false;
+    state.pending_answer = null;
     if (state.shown == 0) return .{};
     return .{ .status = show(state, .{ .kind = .clear }) };
 }
@@ -449,9 +453,11 @@ fn onFailed(state: *State, failure: Failure, now_ms: u64) Plan {
     if (state.phase != .sending) return .{};
     state.flowing = false;
     const polled = state.polling;
-    const signed_in = state.continue_pending;
+    const answer = state.pending_answer;
     state.polling = false;
-    state.continue_pending = false;
+    state.pending_answer = null;
+    if (polled and answer == .model_picked) return answerPolledPick(state, failure, now_ms);
+    const signed_in = answer == .user_continue;
     return switch (failure.kind) {
         // A sign-in wait's own resend that fails on the way says nothing
         // about the login, so the request waits for the sign-in again and fx
@@ -484,6 +490,23 @@ fn onFailed(state: *State, failure: Failure, now_ms: u64) Plan {
             waitForSignInAgain(state, now_ms)
         else
             askNotSent(state, failure.cause_text, now_ms),
+    };
+}
+
+/// A model picked while a sign-in wait's resend was on the wire answers
+/// that resend's failure, which was the old model's: the request goes out
+/// at once on the picked one, as a pick for a wait does. A failure on the
+/// way still waits first, and a refusal of the effort updates still resends
+/// without them; each sends again on its own (`tests/tla/recovery/Recovery.tla`
+/// PickAnswersPoll).
+fn answerPolledPick(state: *State, failure: Failure, now_ms: u64) Plan {
+    return switch (failure.kind) {
+        .offline, .dropped, .unreadable, .server, .rate_limited, .refused => waitAfter(state, failure, now_ms),
+        .rejected => if (failure.updates_refused and !state.no_effort_updates)
+            resendWithoutEffortUpdates(state, now_ms)
+        else
+            answerWait(state, now_ms),
+        .too_long, .sign_in, .quota, .daily_limit, .content_filter, .not_sent => answerWait(state, now_ms),
     };
 }
 
@@ -577,19 +600,19 @@ fn onSignInClosed(state: *State, now_ms: u64) Plan {
 
 fn onUserContinue(state: *State, now_ms: u64) Plan {
     if (state.phase == .need_user and !needTakesContinue(state.need)) return .{};
-    return onAnswer(state, now_ms);
+    return onAnswer(state, .user_continue, now_ms);
 }
 
 /// A picked model answers every wait a continue answers, and a daily limit.
 fn onModelPicked(state: *State, now_ms: u64) Plan {
-    return onAnswer(state, now_ms);
+    return onAnswer(state, .model_picked, now_ms);
 }
 
-fn onAnswer(state: *State, now_ms: u64) Plan {
+fn onAnswer(state: *State, answer: PendingAnswer, now_ms: u64) Plan {
     // An answer while a sign-in wait's resend is on the wire waits for that
     // resend's answer, which may already be the good one.
     if (state.phase == .sending and state.polling) {
-        state.continue_pending = true;
+        if (state.pending_answer != .model_picked) state.pending_answer = answer;
         return .{};
     }
     if (state.phase != .need_user) return .{};
@@ -756,6 +779,7 @@ fn compactAndSend(state: *State, now_ms: u64) Plan {
 }
 
 fn askDailyLimit(state: *State, reset_after_ms: ?u32, now_ms: u64) Plan {
+    noteCause(state, .daily_limit, null);
     state.phase = .need_user;
     state.need = .daily_limit;
     state.flowing = false;
@@ -767,6 +791,7 @@ fn askDailyLimit(state: *State, reset_after_ms: ?u32, now_ms: u64) Plan {
 
 fn askUser(state: *State, need: Status.Need, now_ms: u64) Plan {
     if (need == .sign_in) return askSignIn(state, now_ms);
+    noteCause(state, needCause(need), null);
     state.phase = .need_user;
     state.need = need;
     state.flowing = false;
@@ -801,6 +826,7 @@ fn askSignIn(state: *State, now_ms: u64) Plan {
 /// Waits for the sign-in again after one of the wait's own resends failed.
 /// It keeps the wait's start, so the status counts the whole wait.
 fn waitForSignInAgain(state: *State, now_ms: u64) Plan {
+    noteCause(state, .sign_in, null);
     state.wait_until_ms = now_ms +| sign_in_poll_ms;
     state.phase = .need_user;
     state.need = .sign_in;
@@ -820,7 +846,7 @@ fn poll(state: *State, now_ms: u64) Plan {
     state.phase = .sending;
     state.need = null;
     state.polling = true;
-    state.continue_pending = false;
+    state.pending_answer = null;
     state.flowing = false;
     state.attempt +|= 1;
     return .{
@@ -863,6 +889,21 @@ fn resendAfterSignIn(state: *State, now_ms: u64) Plan {
     state.need = null;
     state.retry_label = .after_sign_in;
     return sendNow(state, now_ms, .{});
+}
+
+/// The failure a question waits on. Every question records it, so the saved
+/// record names the wait it holds and never an earlier failure, such as a
+/// send fx could not make, which a relaunch sends by itself
+/// (`tests/tla/recovery/Recovery.tla` NotSentResendsOnRelaunch).
+fn needCause(need: Status.Need) Failure.Kind {
+    return switch (need) {
+        .sign_in => .sign_in,
+        .quota => .quota,
+        .content_filter => .content_filter,
+        .rejected => .rejected,
+        .too_long => .too_long,
+        .daily_limit => .daily_limit,
+    };
 }
 
 /// Records the failure the status line names, with fx's own words for it
@@ -1849,15 +1890,59 @@ test "a daily limit takes a model pick at once, and no plain continue" {
     try testing.expectEqual(Plan{}, step(&state, .model_picked, 4_000));
 }
 
-test "a model pick during a sign-in wait's resend sends again at once when the resend fails" {
+/// A request that waits for a sign-in, with its wait's own resend on the
+/// wire at 181 s.
+fn pickDuringSignInResend(state: *State) void {
+    _ = startNew(state, 0, false);
+    _ = fail(state, .sign_in, 1_000);
+    _ = step(state, .tick, 181_000);
+}
+
+test "a model pick during a sign-in wait's resend answers each failure that would ask, and sends at once" {
+    for ([_]Failure.Kind{ .sign_in, .rejected, .quota, .daily_limit, .content_filter, .too_long, .not_sent }) |kind| {
+        var state: State = .{};
+        pickDuringSignInResend(&state);
+        try testing.expect(usesAnswer(&state, .model_picked));
+        const early = step(&state, .model_picked, 181_500);
+        try testing.expect(early.send == null and early.status == null);
+        // The failure was the old model's, so it asks nothing: the request
+        // goes out on the picked one, as a pick for a wait does, and says
+        // nothing of a sign-in the person did not make.
+        const resent = fail(&state, kind, 182_000);
+        try testing.expectEqual(Send{}, resent.send.?);
+        try testing.expectEqualStrings("Retrying (try 3)", resent.status.?.text.slice());
+        try testing.expect(!waitsForUser(&state));
+    }
+}
+
+test "a model pick during a sign-in wait's resend waits out a failure on the way, then sends" {
+    for ([_]Failure.Kind{ .offline, .dropped, .unreadable, .server, .rate_limited, .refused }) |kind| {
+        var state: State = .{};
+        pickDuringSignInResend(&state);
+        _ = step(&state, .model_picked, 181_500);
+        const waited = fail(&state, kind, 182_000);
+        try testing.expect(waited.send == null);
+        try testing.expectEqual(Status.Kind.waiting, waited.status.?.kind);
+        try testing.expect(tickUntilSend(&state, 182_000).plan.send != null);
+    }
+}
+
+test "a model pick during a sign-in wait's resend still resends without refused effort updates" {
     var state: State = .{};
-    _ = startNew(&state, 0, false);
-    _ = fail(&state, .sign_in, 1_000);
-    _ = step(&state, .tick, 181_000);
-    try testing.expect(usesAnswer(&state, .model_picked));
-    const early = step(&state, .model_picked, 181_500);
-    try testing.expect(early.send == null and early.status == null);
-    try testing.expect(fail(&state, .sign_in, 182_000).send != null);
+    pickDuringSignInResend(&state);
+    _ = step(&state, .model_picked, 181_500);
+    const resent = step(&state, .{ .failed = .{ .kind = .rejected, .updates_refused = true } }, 182_000);
+    try testing.expect(resent.send.?.no_effort_updates);
+}
+
+test "a model pick during a sign-in wait's resend outlasts a continue given with it" {
+    for ([_][2]Event{ .{ .model_picked, .user_continue }, .{ .user_continue, .model_picked } }) |answers| {
+        var state: State = .{};
+        pickDuringSignInResend(&state);
+        _ = step(&state, answers[0], 181_500);
+        _ = step(&state, answers[1], 181_600);
+        try testing.expect(fail(&state, .rejected, 182_000).send != null);
+    }
 }
 
 test "a plain continue answers every wait but a daily limit's" {
@@ -2399,6 +2484,36 @@ test "a relaunch sends a request fx could not send once by itself, and asks agai
         const again = step(&resumed, .{ .failed = .{ .kind = .not_sent, .cause_text = "invalid gateway url" } }, 21_000);
         try testing.expect(again.send == null);
         try testing.expectEqual(Status.Kind.need_user, again.status.?.kind);
+    }
+}
+
+test "a question after a send fx could not make is asked again on relaunch, never sent by itself" {
+    const later_failures = [_]Failure{
+        .{ .kind = .rejected },
+        .{ .kind = .quota },
+        .{ .kind = .sign_in },
+        .{ .kind = .daily_limit },
+        .{ .kind = .too_long },
+    };
+    for (later_failures) |later| {
+        var state: State = .{};
+        _ = startNew(&state, 10_000, false);
+        // A request too long asks only once it went out compacted.
+        if (later.kind == .too_long) _ = step(&state, .{ .failed = .{ .kind = .too_long } }, 10_500);
+        _ = step(&state, .{ .failed = .{ .kind = .not_sent, .cause_text = "invalid gateway url" } }, 11_000);
+        try testing.expect(step(&state, .user_continue, 12_000).send != null);
+        const asked = step(&state, .{ .failed = later }, 13_000);
+        try testing.expect(asked.send == null);
+        try testing.expect(waitsForUser(&state));
+        for ([_]Record{ asked.save.?, step(&state, .closing, 14_000).save.? }) |saved| {
+            var resumed: State = .{};
+            const relaunch = step(&resumed, .{ .start = .{ .resume_from = saved } }, 20_000);
+            testing.expect(relaunch.send == null) catch |err| {
+                std.debug.print("a relaunch sent the request that waited on {s}\n", .{@tagName(later.kind)});
+                return err;
+            };
+            try testing.expect(waitsForUser(&resumed));
+        }
     }
 }
 

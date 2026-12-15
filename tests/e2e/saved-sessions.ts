@@ -126,10 +126,20 @@ const crcTable = (() => {
 })();
 
 /// CRC32C, the checksum every log line ends with.
-function crc32c(bytes: Uint8Array): number {
+export function crc32c(bytes: Uint8Array): number {
   let crc = 0xffffffff;
   for (const byte of bytes) crc = crcTable[(crc ^ byte) & 0xff]! ^ (crc >>> 8);
   return (crc ^ 0xffffffff) >>> 0;
+}
+
+/// Ends `head`, a log line's text before its checksum, with its CRC32C.
+function sealLogHead(head: string): string {
+  return `${head},"crc":"${crc32c(Buffer.from(head)).toString(16).padStart(8, "0")}"}\n`;
+}
+
+/// `line` as one log line of fx's: its JSON, sealed with its CRC32C.
+export function sealLogLine(line: object): string {
+  return sealLogHead(JSON.stringify(line).slice(0, -1));
 }
 
 /// Writes session `id`'s log again with `edit` applied to each line's text
@@ -144,7 +154,7 @@ export function rewriteLogLines(home: string, id: string, edit: (head: string) =
     const before = text.slice(0, text.lastIndexOf(marker));
     const head = edit(before);
     expect(Buffer.byteLength(head)).toBe(Buffer.byteLength(before));
-    return `${head}${marker}${crc32c(Buffer.from(head)).toString(16).padStart(8, "0")}"}\n`;
+    return sealLogHead(head);
   });
   writeFileSync(path, sealed.join(""));
 }
@@ -180,10 +190,7 @@ export function rebuildLog(home: string, id: string, edit: (line: any) => any | 
     const edited = edit(line);
     return edited === null ? [] : Array.isArray(edited) ? edited : [edited];
   });
-  const sealed = kept.map((line, index) => {
-    const head = JSON.stringify({ ...line, seq: index + 1 }).slice(0, -1);
-    return `${head},"crc":"${crc32c(Buffer.from(head)).toString(16).padStart(8, "0")}"}\n`;
-  });
+  const sealed = kept.map((line, index) => sealLogLine({ ...line, seq: index + 1 }));
   writeFileSync(path, sealed.join(""));
 }
 
