@@ -128,6 +128,7 @@ export async function sessionsAndTurns(agent: FxAgent): Promise<void> {
   // @ts-expect-error a durable steer carries image data as a base64 string
   known.steer([{ type: "image", data: new Uint8Array(4), mimeType: "image/png" }]);
   await known.cancel();
+  await known.cancel({ messageId: "stored-prompt" });
   const checkpoint = await known.checkpoint();
   assertType<Equal<typeof checkpoint, Uint8Array>>();
   createFxAgent({ checkpoint, durability: memory() });
