@@ -1413,6 +1413,92 @@ test.skipIf(!tmuxAvailable())(
   60_000,
 );
 
+/** Where the pane's first and last command output lines are, as CMD × 10000 + line. */
+function commandLineSpan(pane: string): { first: number; last: number } | null {
+  const lines = [...pane.matchAll(/CMD(\d)_(\d{4})/g)].map((match) => Number(match[1]) * 10_000 + Number(match[2]));
+  if (lines.length === 0) return null;
+  return { first: lines[0]!, last: lines.at(-1)! };
+}
+
+// Each command's trimmed output compacts into one row that costs a whole
+// page, so paging down must move past it rather than build a page that ends
+// one entry later and lands back on the command's first line.
+test.skipIf(!tmuxAvailable())(
+  "Ctrl-O pages up and down through long commands without jumping back",
+  async () => {
+    const paths = makeRoot("long-commands");
+    mkdirSync(join(paths.home, ".fx"), { recursive: true });
+    mkdirSync(paths.workspace);
+    writeFileSync(paths.stderrPath, "");
+    const commands = 4;
+    const lines = 400;
+    const done = "LONG_COMMANDS_DONE";
+    const gateway = startFakeGateway([
+      ...Array.from({ length: commands }, (_, index) =>
+        fakeShellRun(`long-command-${index + 1}`, `seq -f 'CMD${index + 1}_%04g' 1 ${lines}`)
+      ),
+      fakeGatewayFinalText(done),
+    ]);
+    const last = commands * 10_000 + lines;
+    let session: TmuxSession | null = null;
+    try {
+      session = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: paths.workspace,
+        env: { ...gatewayEnv(paths.home, gateway), FX_PERMISSION_MODE: "full-access" },
+        stderrPath: paths.stderrPath,
+        width: 100,
+        height: 32,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Run the four long commands.");
+      await session.waitForReplyAndTurnEnd(done, TIMEOUT);
+      await session.sendHexBytes(CTRL_O);
+      await session.waitForText(FULL_FOOTER, TIMEOUT);
+      let span = commandLineSpan(await session.waitForText(`CMD${commands}_${pad(lines)}`, TIMEOUT))!;
+
+      // A page up shows earlier lines, up to the first command's first line.
+      let presses = 0;
+      while (span.first > 10_001) {
+        expect(++presses).toBeLessThanOrEqual(120);
+        const before = span;
+        await session.sendHexBytes(PAGE_UP);
+        const pane = await session.waitForPane((current) => {
+          const next = commandLineSpan(current);
+          return next !== null && next.first < before.first;
+        }, TIMEOUT);
+        span = commandLineSpan(pane)!;
+        expect(span.last).toBeLessThanOrEqual(before.last);
+      }
+
+      // A page down shows later lines, never one shown before, up to the
+      // last command's last line.
+      presses = 0;
+      while (span.last < last) {
+        expect(++presses).toBeLessThanOrEqual(120);
+        const before = span;
+        await session.sendHexBytes(PAGE_DOWN);
+        const pane = await session.waitForPane((current) => {
+          const next = commandLineSpan(current);
+          return next !== null && (next.last > before.last || next.first < before.first);
+        }, TIMEOUT);
+        span = commandLineSpan(pane)!;
+        expect(span.first).toBeGreaterThanOrEqual(before.first);
+      }
+
+      await session.sendKeys("Escape");
+      await session.waitForComposer(TIMEOUT);
+      expect(session.isAlive()).toBe(true);
+      expect(readFileSync(paths.stderrPath, "utf8")).toBe("");
+    } finally {
+      await session?.kill();
+      gateway.stop();
+      rmSync(paths.root, { recursive: true, force: true });
+    }
+  },
+  120_000,
+);
+
 test.skipIf(!tmuxAvailable())(
   "Ctrl-O fills a viewport taller than the prepared overscan cache",
   async () => {

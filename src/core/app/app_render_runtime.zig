@@ -1518,12 +1518,11 @@ pub fn Runtime(comptime App: type) type {
                     App.startPromptCredentialPrewarm(app);
                 }
             }
-            // MCP servers start once the first frame is on screen, never before.
-            if (comptime @hasDecl(App, "startMcpHostServers")) {
-                if (snapshot.reasons.contains(.first_frame)) App.startMcpHostServers(app);
-            }
             if (comptime @hasDecl(App, "noteFirstFrameForModelCache")) {
                 if (snapshot.reasons.contains(.first_frame)) App.noteFirstFrameForModelCache(app);
+            }
+            if (comptime @hasDecl(App, "noteFirstFrameForMcp")) {
+                if (snapshot.reasons.contains(.first_frame)) App.noteFirstFrameForMcp(app);
             }
             noteApprovalOnTerminal(app, result.approval_receipt);
             if (comptime @hasDecl(App, "notePendingFrameCommitted")) {
