@@ -41,7 +41,9 @@ fn idleFooterGapAppliesTo(kind: ?TranscriptBlockKind) bool {
 }
 
 pub fn initViewport(self: anytype, metrics: *Metrics, requested_start_row: u16) !void {
-    try self.initViewportWithReservedRows(metrics, requested_start_row, 0);
+    // An empty viewport already has a footer. A launch reserves its own rows.
+    const start_row = @min(requested_start_row, self.layout.content_bottom);
+    try self.initViewportWithReservedRows(metrics, start_row, 0);
 }
 
 pub fn initViewportWithReservedRows(self: anytype, metrics: *Metrics, requested_start_row: u16, min_body_rows: u16) !void {
