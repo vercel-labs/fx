@@ -135,6 +135,8 @@ pub const Settings = struct {
     /// `experimental.intercom` held a value that isn't true or false. fx
     /// ignores it alone and loads the rest; the detailed loader reports it.
     intercom_ignored: ?IgnoredValue = null,
+    /// `experimental.respond_style_short`, profile-only: add "respond simply" to each request.
+    experimental_respond_style_short: ?bool = null,
     permission_rules: types.PermissionRuleSet = .{},
     has_permission_rules: bool = false,
     /// Owned absolute directories whose contents symlinked skills may resolve
@@ -3037,6 +3039,10 @@ fn parseProfileOnlyFields(
                 // (`tests/tla/intercom/IntercomSwitch.tla` InvalidValueStillStarts).
                 else => settings.intercom_ignored = .of(value),
             };
+            if (experimental_value.object.get("respond_style_short")) |value| {
+                if (value != .bool) return error.InvalidExperimentalRespondStyleShortType;
+                settings.experimental_respond_style_short = value.bool;
+            }
             // The browser build has no monitor tool, so it reads no such setting.
             if (comptime !host_target.is_wasm) {
                 if (experimental_value.object.get("monitor")) |value| {
@@ -3318,6 +3324,7 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
     if (incoming.experimental_sandbox_execution) |value| target.experimental_sandbox_execution = value;
     if (incoming.experimental_monitor) |value| target.experimental_monitor = value;
     if (incoming.experimental_intercom) |value| target.experimental_intercom = value;
+    if (incoming.experimental_respond_style_short) |value| target.experimental_respond_style_short = value;
 
     if (incoming.has_permission_rules) {
         target.permission_rules.deinit(alloc);
@@ -4578,6 +4585,24 @@ test "setting overrides sit above the files, nest dotted keys, and keep the last
 
     try applySettingOverrides(alloc, &settings, &.{});
     try std.testing.expect(settings.fast_mode.?);
+}
+
+test "--config experimental.respond_style_short overrides the file for one run and keeps the last value" {
+    const alloc = std.testing.allocator;
+    var settings = try parseSettingsJson(alloc, "{\"experimental\":{\"respond_style_short\":false}}");
+    defer settings.deinit(alloc);
+
+    try applySettingOverrides(alloc, &settings, &.{.{ .key = "experimental.respond_style_short", .value = .{ .bool = true } }});
+    try std.testing.expect(settings.experimental_respond_style_short.?);
+
+    try applySettingOverrides(alloc, &settings, &.{
+        .{ .key = "experimental.respond_style_short", .value = .{ .bool = false } },
+        .{ .key = "experimental.respond_style_short", .value = .{ .bool = true } },
+    });
+    try std.testing.expect(settings.experimental_respond_style_short.?);
+
+    try applySettingOverrides(alloc, &settings, &.{.{ .key = "experimental.respond_style_short", .value = .{ .bool = false } }});
+    try std.testing.expectEqual(false, settings.experimental_respond_style_short.?);
 }
 
 test "obsolete web_fetch worker model setting is ignored" {
@@ -7125,6 +7150,26 @@ test "experimental.monitor is read from the profile only and stays off by defaul
     try std.testing.expectEqual(@as(?bool, null), project.experimental_monitor);
     // A value of another type is refused, as for every other switch.
     try std.testing.expectError(error.InvalidExperimentalMonitorType, parseSettingsJson(alloc, "{\"experimental\":{\"monitor\":\"yes\"}}"));
+}
+
+test "experimental.respond_style_short is read from the profile only and stays off by default" {
+    const alloc = std.testing.allocator;
+    var absent = try parseSettingsJson(alloc, "{}");
+    defer absent.deinit(alloc);
+    try std.testing.expectEqual(@as(?bool, null), absent.experimental_respond_style_short);
+    var on = try parseSettingsJson(alloc, "{\"experimental\":{\"respond_style_short\":true}}");
+    defer on.deinit(alloc);
+    try std.testing.expect(on.experimental_respond_style_short.?);
+    var off = try parseSettingsJson(alloc, "{\"experimental\":{\"respond_style_short\":false}}");
+    defer off.deinit(alloc);
+    try std.testing.expectEqual(false, off.experimental_respond_style_short.?);
+    // A repository's committed .fx.json can never turn it on.
+    var project = try parseSettingsJsonForLayer(alloc, "{\"experimental\":{\"respond_style_short\":true}}", .project);
+    defer project.deinit(alloc);
+    try std.testing.expectEqual(@as(?bool, null), project.experimental_respond_style_short);
+    // Only a JSON boolean counts: a string or a number is refused, never read as on.
+    try std.testing.expectError(error.InvalidExperimentalRespondStyleShortType, parseSettingsJson(alloc, "{\"experimental\":{\"respond_style_short\":\"true\"}}"));
+    try std.testing.expectError(error.InvalidExperimentalRespondStyleShortType, parseSettingsJson(alloc, "{\"experimental\":{\"respond_style_short\":1}}"));
 }
 
 test "experimental.sandbox_execution is read from the profile only and stays off by default" {

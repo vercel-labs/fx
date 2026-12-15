@@ -15,6 +15,7 @@ import { startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { bunSpawnFx } from "./fx-spawn";
 import { waitForCondition, waitForPath, withoutEscapes as stripAnsi } from "./fixtures/shared-helpers";
 import { readWholeStdoutFrames } from "./render-lab/tape";
+import { largeSessionQuestion, saveLargeSession } from "./large-session";
 import { copyV1Fixture, rootSessionIds } from "./saved-sessions";
 import {
   composerContains,
@@ -2270,6 +2271,147 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
+// The most log an open reads of one compaction cycle
+// (`max_open_cycle_bytes_default` in src/core/session/session_adapter.zig),
+// and what the screen and the model get in place of the turns before it.
+const OPEN_CYCLE_BYTES = 20 * 1024 * 1024;
+const OPEN_CUT_NOTICE = "This session is too large to load whole: fx shows the newest 20 MB of turns. Older turns stay saved.";
+const OPEN_CUT_MODEL_NOTE = "Older turns of this conversation were not loaded because they are too large. Ask the person if you need them.";
+const LARGE_OPEN_TIMEOUT_MS = 60_000;
+
+test.skipIf(!tmuxAvailable())(
+  "a session whose compaction failed opens at its newest turns, with a notice and a note for the model",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "fx-large-session-"));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(home);
+    mkdirSync(workspace);
+    const requests: string[] = [];
+    const gateway = startFakeGateway(Array.from({ length: 4 }, () => async (body: string) => {
+      requests.push(body);
+      return fakeGatewayFinalText("ANSWERED after the open.");
+    }));
+    let session: TmuxSession | undefined;
+    try {
+      // One cycle more than twice the bound: an open that read it whole
+      // would hold every turn.
+      const saved = await saveLargeSession({
+        home: realpathSync(home),
+        workspace: realpathSync(workspace),
+        logBytes: 2.5 * OPEN_CYCLE_BYTES,
+        answer: "Done.",
+        fileLines: 400,
+      });
+      session = await TmuxSession.create({
+        cmd: `${FX_BIN} --resume ${saved.id}`,
+        cwd: realpathSync(workspace),
+        env: {
+          HOME: realpathSync(home),
+          AI_GATEWAY_API_KEY: "large-session-key",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 120,
+        height: 40,
+        minimumHistoryLines: 200_000,
+      });
+      await session.waitForText(largeSessionQuestion(saved.turns), LARGE_OPEN_TIMEOUT_MS);
+
+      // fx writes the loaded turns to scrollback a slice a frame; the
+      // notice starts them, and the oldest turns stay in the log.
+      await session.waitForScrollbackEscapes((escapes) => stripAnsi(escapes).includes(OPEN_CUT_NOTICE), LARGE_OPEN_TIMEOUT_MS);
+      const scrollback = await session.captureFullScrollback();
+      // Booleans, not the scrollback itself: it holds thousands of rows.
+      expect({ notice: scrollback.includes(OPEN_CUT_NOTICE), oldest: scrollback.includes(largeSessionQuestion(1)) }).toEqual({ notice: true, oldest: false });
+      expect(scrollback.indexOf("┃ Question ")).toBeGreaterThan(scrollback.indexOf(OPEN_CUT_NOTICE));
+
+      // The model reads the note and the newest turns, not the oldest.
+      await session.sendText("What did we do last?");
+      await session.sendKeys("Enter");
+      await session.waitForText("ANSWERED after the open.", LARGE_OPEN_TIMEOUT_MS);
+      const turnRequest = requests.find((body) => body.includes("What did we do last?"));
+      expect(turnRequest).toBeDefined();
+      expect({
+        note: turnRequest!.includes(OPEN_CUT_MODEL_NOTE),
+        newest: turnRequest!.includes(largeSessionQuestion(saved.turns)),
+        oldest: turnRequest!.includes(largeSessionQuestion(1)),
+      }).toEqual({ note: true, newest: true, oldest: false });
+    } finally {
+      await session?.kill();
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  4 * LARGE_OPEN_TIMEOUT_MS,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a session whose compaction failed opens from /resume at its newest turns, with one notice before them",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "fx-large-session-picker-"));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(home);
+    mkdirSync(workspace);
+    const gateway = startFakeGateway([]);
+    let session: TmuxSession | undefined;
+    try {
+      const saved = await saveLargeSession({
+        home: realpathSync(home),
+        workspace: realpathSync(workspace),
+        logBytes: 2.5 * OPEN_CYCLE_BYTES,
+        answer: "Done.",
+        fileLines: 400,
+      });
+      session = await TmuxSession.create({
+        cmd: FX_BIN,
+        cwd: realpathSync(workspace),
+        env: {
+          HOME: realpathSync(home),
+          AI_GATEWAY_API_KEY: "large-session-key",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 120,
+        height: 40,
+        minimumHistoryLines: 200_000,
+      });
+      await session.waitForComposer(LARGE_OPEN_TIMEOUT_MS);
+      await session.sendText("/resume");
+      await session.waitForPane((pane) => stripAnsi(pane).includes("enter resume"), LARGE_OPEN_TIMEOUT_MS);
+      await session.sendKeys("Enter");
+
+      // The screen shows the newest turns first; fx then writes the loaded
+      // turns to scrollback a slice a frame, the notice first.
+      const newestRow = `┃ ${largeSessionQuestion(saved.turns)}`;
+      await session.waitForScrollbackEscapes((escapes) => {
+        const text = stripAnsi(escapes);
+        return text.includes(newestRow) && text.includes(OPEN_CUT_NOTICE);
+      }, LARGE_OPEN_TIMEOUT_MS);
+      const scrollback = await session.captureFullScrollback();
+      const noticeAt = scrollback.indexOf(OPEN_CUT_NOTICE);
+      // Booleans and counts, not the scrollback itself: it holds thousands of rows.
+      expect({
+        notices: scrollback.split(OPEN_CUT_NOTICE).length - 1,
+        firstTurnAfterNotice: noticeAt >= 0 && scrollback.indexOf("┃ Question ") > noticeAt,
+        oldestAfterNotice: scrollback.slice(noticeAt).includes(largeSessionQuestion(1)),
+      }).toEqual({ notices: 1, firstTurnAfterNotice: true, oldestAfterNotice: false });
+    } finally {
+      await session?.kill();
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  4 * LARGE_OPEN_TIMEOUT_MS,
+);
+
 /// Opens the first of two instances' picker, starts the newer row's open,
 /// gives it up while its finalize is held, and closes that instance, which
 /// hands the still-running open off.
@@ -2334,6 +2476,58 @@ test.skipIf(!tmuxAvailable())(
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       passed = true;
     } finally {
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-open artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+// From #6545's deep review: `/theme` rewrote the theme at once while a closed
+// instance's handed-off finalize still read it on its worker.
+test.skipIf(!tmuxAvailable())(
+  "/theme waits while a closed instance's handed-off open still finalizes, and applies once it ends",
+  async () => {
+    const fixture = setup();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    const finalizeRelease = join(fixture.root, "finalize-release");
+    try {
+      writeFileSync(fixture.release, "");
+      const finalizeHeld = join(fixture.root, "finalize-held");
+      Object.assign(fixture.env, {
+        FX_TEST_SESSION_FINALIZE_HELD: finalizeHeld,
+        FX_TEST_SESSION_FINALIZE_RELEASE: finalizeRelease,
+        FX_TRACE_SCOPES: "session,theme,input_loop",
+      });
+      active = await closeInstanceWhileFinalizing(fixture, finalizeHeld);
+
+      await active.sendText("/theme light");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("theme: light"), TIMEOUT);
+      // The theme the finalize reads stays as it is.
+      expect(readFileSync(fixture.tracePath, "utf8")).not.toContain("event=theme_change_redraw");
+      expect(readFileSync(fixture.tracePath, "utf8")).toContain("event=theme_choice_held reason=session_picker_open");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("light · applies once the session open ends"), TIMEOUT);
+      // The choice is saved at once.
+      expect(JSON.parse(readFileSync(join(fixture.home, ".fx", "settings.json"), "utf8")).theme).toBe("light");
+
+      writeFileSync(finalizeRelease, "");
+      const applied = await waitForTrace(fixture.tracePath, "event=theme_change_redraw");
+      expect(applied.indexOf("event=theme_choice_applied")).toBeGreaterThan(applied.indexOf("event=theme_choice_held"));
+      expect(applied.indexOf("event=theme_choice_applied")).toBeLessThan(applied.indexOf("event=theme_change_redraw"));
+      await active.waitForPane((pane) => /theme: light\s*$/m.test(stripAnsi(pane)), TIMEOUT);
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(fixture.tracePath, "utf8")).not.toContain("blocking work on input loop");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      writeFileSync(finalizeRelease, "");
       if (active) await active.kill();
       fixture.gateway.stop();
       if (passed) rmSync(fixture.root, { recursive: true, force: true });
