@@ -13261,7 +13261,9 @@ describe("cli: ask success", () => {
             FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
           },
         });
-        await session.waitForText("(available: low, medium, high)", 30_000);
+        // The notice restarts fx ask's area at the screen's top (FXC-3850),
+        // which moves the notice into the scrollback.
+        await session.waitForScrollbackText("(available: low, medium, high)", 30_000);
         const lines = (await session.captureFullScrollback()).split("\n").map((line) => line.trimEnd());
         // The refusal starts its own row and fits it whole, so no banner text
         // runs into it and the screen's edge cuts nothing.

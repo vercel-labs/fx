@@ -35,6 +35,8 @@ const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
 
 const restore_terminal_sequence = "\x1b[0m\x1b]8;;\x1b\\\x1b[?25h\x1b[?7h\n";
 const prepare_terminal_sequence = "\x1b[0m\x1b]8;;\x1b\\\x1b[?7l";
+/// CAN, which ends a sequence the terminal is inside of.
+const cancel_sequence: u8 = 0x18;
 /// The transient row under the answer: hidden, or the turn's word while its
 /// model works or thinks, as the TUI says it (R1.4).
 const ActivityRow = enum { hidden, working, thinking };
@@ -51,6 +53,11 @@ const giveback = struct {
     var colors = std.atomic.Value(u8).init(0);
     /// A SIGCONT ended a suspend; the next push starts a new live area.
     var resumed = std.atomic.Value(bool).init(false);
+    /// Set from the suspend handler's start until it set `resumed`: other
+    /// threads wake at the SIGCONT too and may take the lock before the
+    /// handler marks the resume, and a frame they drew then would land on
+    /// rows the shell wrote over (`waitOutSuspend`).
+    var suspending = std.atomic.Value(bool).init(false);
     /// A Ctrl+C asked fx ask to stop: a wait for a busy terminal ends at
     /// once, and what the terminal is still owed stays unsent (R2.5).
     var stop_waiting = std.atomic.Value(bool).init(false);
@@ -129,6 +136,7 @@ const giveback = struct {
     /// answers are still owed. Async-signal-safe: atomics, write(2),
     /// tcsetattr(3), sigaction(2), sigprocmask(2), and raise(3).
     fn suspendHandler(_: std.posix.SIG) callconv(.c) void {
+        suspending.store(true, .release);
         giveBackTerminal();
         const default_action = actionOf(std.posix.SIG.DFL);
         std.posix.sigaction(std.posix.SIG.TSTP, &default_action, null);
@@ -145,8 +153,21 @@ const giveback = struct {
         const action = actionOf(suspendHandler);
         std.posix.sigaction(std.posix.SIG.TSTP, &action, null);
         resumed.store(true, .release);
+        suspending.store(false, .release);
     }
 };
+
+/// Waits until a suspend handler that runs on another thread marked the
+/// resume (`giveback.suspending`), so a check of `resumed` after it sees
+/// every SIGCONT that woke the caller. The handler clears it right after the
+/// SIGCONT, and a handler on the caller's own thread runs to its end first.
+/// A signal handler can wake no condition, so the wait polls; while fx is
+/// stopped no thread runs, so it polls only the moments after the SIGCONT.
+fn waitOutSuspend() void {
+    while (giveback.suspending.load(.acquire)) io_mod.sleep(suspend_poll_ns);
+}
+
+const suspend_poll_ns = std.time.ns_per_ms;
 
 /// Ends a wait of fx ask's presentation for a busy terminal at once, and
 /// every later one: a Ctrl+C must end fx ask, also while the terminal does
@@ -439,6 +460,7 @@ pub const Runtime = struct {
                 .frame_presentation = if (no_color) .neutral else .styled,
                 .layout = layout,
                 .notebook = .{ .transcript_release = .{ .policy = .append_only } },
+                .keeps_held_screen = true,
             },
             .no_color = no_color,
             .activity_row = .hidden,
@@ -646,7 +668,7 @@ pub const Runtime = struct {
     /// dropped bytes would have ended, so the terminal reads the restore
     /// bytes whole.
     fn dropReplyAfterCancel(self: *Runtime) !void {
-        if (self.shell.terminal_owed.dropAll("cancel")) try self.writeTerminalBytes("\x18");
+        if (self.shell.terminal_owed.dropAll("cancel")) try self.writeTerminalBytes(&.{cancel_sequence});
     }
 
     fn pushTable(raw: *anyopaque, table: assistant_presentation.TablePayload) !void {
@@ -685,13 +707,16 @@ pub const Runtime = struct {
 
     fn lock(self: *Runtime) void {
         self.mutex.lockUncancelable(io_mod.getIo());
+        waitOutSuspend();
         if (giveback.resumed.swap(false, .acq_rel)) self.restartAfterResume();
     }
 
     /// After a suspend the shell wrote below fx's rows and the terminal has
-    /// its own colors, so fx starts a new live area below the cursor, as
+    /// its own colors, so fx starts a new live area at the screen's top, as
     /// after an outside prompt, whose next frame sets the theme's colors
-    /// again (`tests/tla/theme/TerminalColors.tla` Shows).
+    /// again (`tests/tla/theme/TerminalColors.tla` Shows). The new area
+    /// starts with the rows the terminal never got whole, so each row of the
+    /// reply shows once (FXC-3850).
     fn restartAfterResume(self: *Runtime) void {
         if (self.finished or !self.terminal_prepared) return;
         if (giveback.stopForecast()) |reason| job_stop.trace("ask", reason);
@@ -706,10 +731,24 @@ pub const Runtime = struct {
         // after a Ctrl+C nothing asks the terminal.
         if (self.live_place != .known) return;
         const layout = self.shell.layout;
+        // Read before the owed bytes go: they say which rows the terminal lacks.
+        const lacked = self.shell.lackedRows(self.alloc, &self.metrics) catch |err| blk: {
+            debug_trace.logf("ask", "rows the terminal lacks not found err={s}: the new area starts empty", .{@errorName(err)});
+            break :blk transcript_runtime.TranscriptRuntime.LackedRows{ .bytes = &.{}, .first_row = 0 };
+        };
+        var seed = lacked.bytes;
+        defer if (seed.len > 0) self.alloc.free(seed);
+        // The rest of what the old area owed points at rows the shell has
+        // written over since; the new area writes those rows again.
+        const cut_open = self.shell.terminal_owed.dropAll("resume");
         var terminal = shell_runtime.TerminalState{};
         const cursor = probeTerminal(&terminal, layout, self.no_color, .after_outside_prompt, null);
-        debug_trace.logf("ask", "presentation restarts below the shell after a suspend cursor={d},{d}", .{ cursor.row, cursor.col });
-        self.restartBelow(layout, cursor, .{}) catch |err| self.rememberFailure(err);
+        debug_trace.logf("ask", "presentation restarts at the screen's top after a suspend cursor={d},{d} first_row_lacked={d} bytes={d}", .{ cursor.row, cursor.col, lacked.first_row, seed.len });
+        self.restartAtTop(layout, cursor, .{}, cut_open) catch |err| return self.rememberFailure(err);
+        if (seed.len == 0) return;
+        _ = self.shell.appendRawBytesEntryClassifiedAt(self.alloc, seed, .unknown_raw, io_mod.milliTimestamp()) catch |err| return self.rememberFailure(err);
+        seed = &.{};
+        self.shell.render_requests.request(.transcript);
     }
 
     /// The default text color and background the shadow says the terminal
@@ -740,11 +779,12 @@ pub const Runtime = struct {
     /// Counts the caller as a taker and stops the room task, then holds the
     /// lock, so the caller alone writes to the terminal and waits for it; no
     /// task starts until `releaseTerminal`. A Ctrl+Z that stopped fx ask
-    /// meanwhile restarts below the shell only once the task is stopped.
+    /// meanwhile restarts the area only once the task is stopped.
     fn takeOverTerminal(self: *Runtime) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         self.takers += 1;
         self.stopRoomTask();
+        waitOutSuspend();
         if (giveback.resumed.swap(false, .acq_rel)) self.restartAfterResume();
     }
 
@@ -930,8 +970,9 @@ pub const Runtime = struct {
                 .hung_up => return error.TerminalHungUp,
             }
             // A Ctrl+Z stopped fx ask while it waited: the shell wrote below
-            // the old area, so a new area starts below the cursor, as at the
-            // next lock, and what the old one still owed is not sent there.
+            // the old area, so a new area starts at the screen's top, as at
+            // the next lock, with the rows the old one still owed.
+            waitOutSuspend();
             if (giveback.resumed.swap(false, .acq_rel)) self.restartAfterResume();
             try self.sendWhatWaited();
         }
@@ -974,10 +1015,11 @@ pub const Runtime = struct {
         // `finish` to drop after a Ctrl+C.
         if (self.live_place != .known) return;
         // The TUI's rule (`transcript_io.frameMayGoOut`): owed bytes first,
-        // and no new frame while a busy terminal holds the last one back.
-        // The request stays, and the task sends it once the terminal takes
+        // and no new frame while a busy terminal holds the last one back,
+        // or takes no byte at all (`transcript_io.terminalHasRoom`). The
+        // request stays, and the task sends it once the terminal takes
         // bytes again.
-        if (!try self.shell.frameMayGoOut(&self.metrics)) {
+        if (!try self.shell.frameMayGoOut(&self.metrics) or !self.shell.terminalHasRoom()) {
             self.startRoomWait();
             return;
         }
@@ -1170,9 +1212,10 @@ pub const Runtime = struct {
     }
 
     /// Called after a prompt has read its answers. The rows the prompt wrote
-    /// stay as they are: the presentation starts a new live area below the
-    /// cursor, so it never paints over them; after a Ctrl+C what is pushed
-    /// stays pending. Releases the lock that `beginOutsidePrompt` took.
+    /// stay as they are: the presentation starts a new live area at the
+    /// screen's top once they went to the scrollback (`restartAtTop`), so it
+    /// never paints over them; after a Ctrl+C what is pushed stays pending.
+    /// Releases the lock that `beginOutsidePrompt` took.
     pub fn endOutsidePrompt(self: *Runtime) void {
         defer self.releaseTerminal();
         if (self.finished or !self.terminal_prepared) return;
@@ -1186,10 +1229,10 @@ pub const Runtime = struct {
         const layout = self.shell.layout;
         var terminal = shell_runtime.TerminalState{};
         const cursor = probeTerminal(&terminal, layout, self.no_color, .after_outside_prompt, null);
-        debug_trace.logf("ask", "presentation restarts below an outside prompt cursor={d},{d} layout={d}x{d}", .{ cursor.row, cursor.col, layout.rows, layout.cols });
+        debug_trace.logf("ask", "presentation restarts at the screen's top after an outside prompt cursor={d},{d} layout={d}x{d}", .{ cursor.row, cursor.col, layout.rows, layout.cols });
         // The terminal keeps the text color and background the old area gave
         // it, so the new area gives them back at fx ask's end and on a signal.
-        self.restartBelow(layout, cursor, self.heldColors()) catch |err| self.rememberFailure(err);
+        self.restartAtTop(layout, cursor, self.heldColors(), false) catch |err| self.rememberFailure(err);
     }
 
     /// Called before the prompt of a command's request, which another thread
@@ -1230,8 +1273,9 @@ pub const Runtime = struct {
 
     /// Called after a command's request prompt has read its answer or was
     /// cancelled. The live area that the pushes since `beginRequestPrompt`
-    /// went to starts below the cursor, which comes from the terminal, and
-    /// is drawn; after a Ctrl+C it stays pending.
+    /// went to starts at the screen's top once the rows down to the cursor,
+    /// which comes from the terminal, went to the scrollback, and is drawn;
+    /// after a Ctrl+C it stays pending.
     pub fn endRequestPrompt(self: *Runtime) void {
         self.takeOverTerminal();
         defer self.releaseTerminal();
@@ -1245,9 +1289,40 @@ pub const Runtime = struct {
         const layout = self.shell.layout;
         var terminal = shell_runtime.TerminalState{};
         const cursor = probeTerminal(&terminal, layout, self.no_color, .after_outside_prompt, null);
-        debug_trace.logf("ask", "presentation starts below a request prompt cursor={d},{d} layout={d}x{d}", .{ cursor.row, cursor.col, layout.rows, layout.cols });
-        self.anchorAt(layout, cursor) catch |err| return self.rememberFailure(err);
+        debug_trace.logf("ask", "presentation starts at the screen's top after a request prompt cursor={d},{d} layout={d}x{d}", .{ cursor.row, cursor.col, layout.rows, layout.cols });
+        const top = self.scrollCursorRowToTop(layout, cursor, false) catch |err| return self.rememberFailure(err);
+        self.anchorAt(layout, top) catch |err| return self.rememberFailure(err);
+        self.shell.startEmptyCommittedView(self.alloc, &self.metrics, top.row) catch |err| return self.rememberFailure(err);
         self.renderPending() catch |err| self.rememberFailure(err);
+    }
+
+    /// Scrolls the screen up until the cursor's row is row 1, so what the
+    /// terminal shows above the cursor goes to its scrollback and nothing is
+    /// erased, then clears the rows from there down, which hold nothing
+    /// written since fx stopped or the prompt read its line. A row the cursor
+    /// stands inside goes up too. With `cut_open`, CAN first ends a sequence
+    /// that dropped owed bytes would have ended. Returns the cursor, at row 1.
+    /// A live area that starts there writes its rows top down, and the rows
+    /// it holds above its screen in order (FXC-3850).
+    fn scrollCursorRowToTop(self: *Runtime, layout: types.Layout, cursor: shell_runtime.CursorPosition, cut_open: bool) !shell_runtime.CursorPosition {
+        const start = shell_runtime.normalizeStartCursor(layout, cursor);
+        const scrolls: usize = start.row - 1 + @intFromBool(start.col > 1);
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(self.alloc);
+        if (cut_open) try bytes.append(self.alloc, cancel_sequence);
+        try bytes.print(self.alloc, "\x1b[{d};1H", .{layout.rows});
+        try bytes.appendNTimes(self.alloc, '\n', scrolls);
+        try bytes.appendSlice(self.alloc, "\x1b[1;1H\x1b[J");
+        try self.writeTerminalBytes(bytes.items);
+        return .{ .row = 1, .col = 1 };
+    }
+
+    /// Replaces the live area with an empty one at the screen's top
+    /// (`scrollCursorRowToTop`), on a terminal that holds `held`.
+    fn restartAtTop(self: *Runtime, layout: types.Layout, cursor: shell_runtime.CursorPosition, held: HeldColors, cut_open: bool) !void {
+        try self.restartBelow(layout, .{ .row = 1, .col = 1 }, held);
+        _ = try self.scrollCursorRowToTop(layout, cursor, cut_open);
+        try self.shell.startEmptyCommittedView(self.alloc, &self.metrics, 1);
     }
 
     /// Moves a live area that has drawn nothing yet to `cursor`.
