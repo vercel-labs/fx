@@ -766,8 +766,7 @@ fn storeValueMac(service: []const u8, value: []const u8) Error!void {
         .stderr = .ignore,
     }) catch |err| return writeFailed("spawn", err);
     var child = spawned.child;
-    defer child.kill(io_mod.getIo());
-    defer process_group.release(spawned.slot);
+    defer process_group.killAndReap(&child, spawned.slot, "keychain store");
 
     var input = child.stdin orelse return writeFailed("stdin", error.BrokenPipe);
     child.stdin = null;
@@ -983,7 +982,8 @@ fn writeMcpStoreInputAll(input: std.Io.File, value: []const u8) anyerror!void {
 
 /// Writes `value` to the store child's stdin by `deadline`. A child that
 /// stops reading is killed then, which ends the write; nothing has waited on
-/// it yet, so its pid is still its own. The caller's `child.kill` reaps it.
+/// it yet, so its pid is still its own. The caller's
+/// `process_group.killAndReap` reaps it.
 fn writeMcpStoreInput(
     child: *std.process.Child,
     input: std.Io.File,
@@ -1043,7 +1043,7 @@ fn waitForMcpStoreChild(child: *std.process.Child) anyerror!std.process.Child.Te
 
 /// Cancels the store's wait, then kills and reaps the child unless that wait
 /// already reaped it. A cancelled `child.wait` clears `child.id` without
-/// reaping, so the caller's deferred `child.kill` would leave it running. The
+/// reaping, so the caller's deferred `killAndReap` would leave it running. The
 /// pid cannot have been reused, because nothing has reaped it.
 fn abandonMcpStore(
     select: *std.Io.Select(McpStoreEvent),
@@ -1127,8 +1127,7 @@ fn storeMcpValueMacControlled(
         .stderr = .ignore,
     }) catch |err| return writeFailed("native_spawn", err);
     var child = spawned.child;
-    defer child.kill(io_mod.getIo());
-    defer process_group.release(spawned.slot);
+    defer process_group.killAndReap(&child, spawned.slot, "keychain mcp store");
 
     var input = child.stdin orelse return writeFailed("native_stdin", error.BrokenPipe);
     child.stdin = null;
@@ -1621,6 +1620,19 @@ test "every Keychain child starts through KeychainChild" {
         if (door.sites == 0) continue;
         const at = std.mem.find(u8, source, door.call).?;
         try std.testing.expect(at > helper_start and at < helper_end);
+    }
+}
+
+test "a Keychain store kills a child it left running while the child is still listed" {
+    const source = @embedFile("native_keychain.zig");
+    // Split, so these words are not themselves calls in this file. A
+    // deferred `child.kill` runs after a deferred `release` written below
+    // it, so a close's pass that came between them would miss the child.
+    for ([_][]const u8{ "fn storeValueMac(", "fn storeMcpValueMacControlled(" }) |name| {
+        const start = std.mem.find(u8, source, name).?;
+        const end = start + std.mem.find(u8, source[start..], "\n}\n").?;
+        try std.testing.expect(std.mem.find(u8, source[start..end], "defer child" ++ ".kill(") == null);
+        try std.testing.expect(std.mem.find(u8, source[start..end], "defer process_group" ++ ".killAndReap(&child, spawned.slot, ") != null);
     }
 }
 

@@ -207,6 +207,10 @@ test "a loop job frees a call left at shutdown and one that ends before the exit
     var held_gate: HeldCall.Gate = .{};
     var held: Job(HeldCall) = .{};
     try held.begin(testing.allocator, .{ .gate = &held_gate, .input = 4, .freed = &freed });
+    // Frees the call when a check fails first; its deinit awaits the task,
+    // so the release comes before it.
+    defer held.deinit();
+    defer held_gate.release.set(io);
     held_gate.entered.waitUncancelable(io);
     held.leaveForExit(io_mod.awakeMilliTimestamp());
     try testing.expect(held.running());

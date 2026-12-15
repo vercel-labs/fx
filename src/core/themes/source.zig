@@ -705,7 +705,7 @@ fn checkFile(arena: std.mem.Allocator, dir: []const u8, file_name: []const u8, s
     return result;
 }
 
-const max_theme_name_bytes = 64;
+pub const max_theme_name_bytes = 64;
 
 /// Whether `name` can name a theme file under ~/.fx/themes: 1 to 64 letters,
 /// digits, `-`, `_`, or `.`, and not `.` or `..`.

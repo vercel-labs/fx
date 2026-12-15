@@ -2303,21 +2303,21 @@ for (const provider of ["codex", "grok"] as const) {
 }
 
 // A refresh reply that rotates the refresh token but gives a lifetime fx
-// can't use is a malformed reply: Grok keeps the login with the rotated token,
-// the only one xAI still takes, and the next ask refreshes with it. Codex,
-// which does not decide through src/core/auth/plan.zig yet, retires it. fx
-// used to free the rotated token twice here.
-const unusableLifetimes = [
-  { provider: "codex", lifetime: "an overflowing", extra: ',"expires_in":9223372036854775807' },
-  { provider: "grok", lifetime: "an overflowing", extra: ',"expires_in":9223372036854775807' },
-  { provider: "grok", lifetime: "no", extra: "" },
-  { provider: "grok", lifetime: "a zero", extra: ',"expires_in":0' },
-  { provider: "grok", lifetime: "a negative", extra: ',"expires_in":-1' },
-] as const;
+// can't use is a malformed reply: fx keeps the login with the rotated token,
+// the only one the issuer still takes, and the next ask refreshes with it
+// (src/core/auth/plan.zig afterFailedRefresh). fx used to free the rotated
+// token twice here. The Codex access token carries no exp claim, so a reply
+// without expires_in leaves Codex no lifetime either.
+const unusableLifetimes = (["codex", "grok"] as const).flatMap((provider) => [
+  { provider, lifetime: "an overflowing", extra: ',"expires_in":9223372036854775807' },
+  { provider, lifetime: "no", extra: "" },
+  { provider, lifetime: "a zero", extra: ',"expires_in":0' },
+  { provider, lifetime: "a negative", extra: ',"expires_in":-1' },
+  { provider, lifetime: "a string", extra: ',"expires_in":"3600"' },
+]);
 for (const { provider, lifetime, extra } of unusableLifetimes) {
-  const keepsLogin = provider === "grok";
   test(
-    `a ${provider} refresh that rotates the token with ${lifetime} lifetime ${keepsLogin ? "keeps the login with the rotated token" : "retires the login"}`,
+    `a ${provider} refresh that rotates the token with ${lifetime} lifetime keeps the login with the rotated token`,
     async () => {
       const home = tempHome(`fx-auth-refresh-lifetime-${provider}-e2e-`);
       const fresh = subscriptionAccessToken(provider, "fresh");
@@ -2350,8 +2350,7 @@ for (const { provider, lifetime, extra } of unusableLifetimes) {
         expect(fake.tokenRequests).toHaveLength(1);
         expect(fake.modelRequests).toEqual([]);
         expect(gateway.requests).toHaveLength(0);
-        expect(existsSync(subscriptionAuthPath(home, provider))).toBe(keepsLogin);
-        if (!keepsLogin) return;
+        expect(existsSync(subscriptionAuthPath(home, provider))).toBe(true);
         expect(JSON.parse(result.stdout).error).toBe("CredentialTemporarilyUnavailable");
         const kept = JSON.parse(readFileSync(subscriptionAuthPath(home, provider), "utf8"));
         expect(kept.refresh_token).toBe(`${provider}-refresh-next`);
@@ -2367,7 +2366,10 @@ for (const { provider, lifetime, extra } of unusableLifetimes) {
           expect(second.code, `stdout: ${second.stdout}\nstderr: ${second.stderr}`).toBe(0);
           expect(JSON.parse(second.stdout).output).toContain("SUBSCRIPTION_ASK_DONE");
           expect(next.tokenBodies).toHaveLength(1);
-          expect(next.tokenBodies[0]).toContain(`refresh_token=${provider}-refresh-next`);
+          // Codex sends the refresh as JSON, Grok as a form.
+          expect(next.tokenBodies[0]).toContain(provider === "codex"
+            ? `"refresh_token":"codex-refresh-next"`
+            : "refresh_token=grok-refresh-next");
         } finally {
           next.stop();
         }
@@ -2511,19 +2513,16 @@ for (const { provider, status, keeps } of refreshRefusals) {
         expect(fake.modelRequests).toEqual([]);
         expect(gateway.requests).toHaveLength(0);
         const trace = readFileSync(tracePath, "utf8");
-        // Grok decides through src/core/auth/plan.zig, whose trace names the
-        // plan; Codex does not yet, and says it retires the login.
-        const retired = provider === "grok" ? "saved_login=clear" : "retiring terminal";
+        // Both decide through src/core/auth/plan.zig, whose trace names the plan.
         if (keeps) {
           expect(readFileSync(authPath, "utf8")).toBe(seeded);
           const answer = status < 400 ? "redirected" : "rejected";
           expect(trace).toContain(`refresh request ${answer} status=${status}`);
-          expect(trace).not.toContain("retiring terminal");
           expect(trace).not.toContain("saved_login=clear");
           expect(JSON.parse(result.stdout).error).toBe("CredentialTemporarilyUnavailable");
         } else {
           expect(existsSync(authPath)).toBe(false);
-          expect(trace).toContain(retired);
+          expect(trace).toContain("saved_login=clear");
         }
       } finally {
         gateway.stop();
@@ -2590,6 +2589,64 @@ test(
   },
   TIMEOUT,
 );
+
+// The fx login's issuer rotates the refresh token on every refresh. A reply
+// that rotates it with a lifetime fx can't use keeps the login with the
+// rotated token, the only one the issuer still takes, and the next ask
+// refreshes with it (src/core/auth/plan.zig afterFailedRefresh).
+const fxLoginUnusableLifetimes = [
+  { lifetime: "no", extra: "" },
+  { lifetime: "a null", extra: ',"expires_in":null' },
+  { lifetime: "an overflowing", extra: ',"expires_in":9223372036854775807' },
+  { lifetime: "a string", extra: ',"expires_in":"3600"' },
+] as const;
+for (const { lifetime, extra } of fxLoginUnusableLifetimes) {
+  test(
+    `an fx login refresh that rotates the token with ${lifetime} lifetime keeps the login with the rotated token and the next ask answers`,
+    async () => {
+      const home = tempHome("fx-auth-refresh-fx-login-lifetime-e2e-");
+      let unusable = true;
+      const reply = `{"access_token":"fx-unused-access","refresh_token":"fx-rotated-refresh","scope":"openid offline_access use:ai-gateway","token_type":"Bearer"${extra}}`;
+      const oauth = startFakeOAuth([ISSUER_A_ACCESS_TOKEN], "", undefined, [], () => {
+        if (!unusable) return undefined;
+        unusable = false;
+        return new Response(reply, { headers: { "content-type": "application/json" } });
+      });
+      writeFxLogin(home, oauth.issuerUrl);
+      const gateway = startFakeGateway([fakeGatewayFinalText("FX_LOGIN_ROTATED_ANSWER")]);
+      const env = {
+        HOME: home,
+        AI_GATEWAY_API_KEY: undefined,
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TEST_SKIP_ONBOARDING: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_TEST_OAUTH_ISSUER_URL: oauth.issuerUrl,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+      };
+
+      const first = await runFx(["ask", "--json", "--no-save", "first"], { env, timeoutMs: TIMEOUT });
+      const described = `stdout: ${first.stdout}\nstderr: ${first.stderr}`;
+      expect({ code: first.code, signal: first.signal }, described).toEqual({ code: 1, signal: null });
+      expect(JSON.parse(first.stdout).error, described).toBe("CredentialTemporarilyUnavailable");
+      expect(gateway.requests).toHaveLength(0);
+      const kept = storedKeyedFxLogin(home)!;
+      expect(kept.refresh_token).toBe("fx-rotated-refresh");
+      expect(kept.access_token).toBe("expired-access-token");
+
+      const second = await runFx(["ask", "--json", "--no-save", "second"], { env, timeoutMs: TIMEOUT });
+      expect(second.code, `stdout: ${second.stdout}\nstderr: ${second.stderr}`).toBe(0);
+      expect(JSON.parse(second.stdout).output).toContain("FX_LOGIN_ROTATED_ANSWER");
+      expect(gateway.requests[0].headers.get("authorization")).toBe(`Bearer ${ISSUER_A_ACCESS_TOKEN}`);
+      const tokenRequests = oauth.requests.filter((request) => request.path === "/oauth/token");
+      expect(tokenRequests).toHaveLength(2);
+      expect(tokenRequests[1].body).toContain("refresh_token=fx-rotated-refresh");
+    },
+    TIMEOUT,
+  );
+}
 
 // The same rule for the fx login, whose refresh first reads the issuer's
 // discovery document. Discovery never answers an OAuth error, so a 429 or a

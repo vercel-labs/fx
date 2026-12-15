@@ -304,6 +304,47 @@ fn takeWhenDone(lookup: *Lookup) Result {
     }
 }
 
+/// Whether `lookup` still holds `task`, running or retired, so its deinit
+/// frees it.
+fn holdsTask(lookup: *const Lookup, task: *const Task) bool {
+    if (lookup.task == task) return true;
+    var next = lookup.retired;
+    while (next) |held| : (next = held.next) {
+        if (held == task) return true;
+    }
+    return false;
+}
+
+/// Frees a task that `leaveForExit` left running, once its fake is released.
+/// A task the lookup still holds, as when `leaveForExit` kept it, is left for
+/// the lookup's deinit, so it is freed once.
+fn finishLeftForExit(lookup: *const Lookup, task: *Task) void {
+    if (holdsTask(lookup, task)) return;
+    var result = task.finish();
+    result.deinit();
+}
+
+test "credits lookup cleanup after exit leaves a task the lookup still holds to its deinit, which frees it once" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var retired_fake: HeldCredits = .{};
+    var running_fake: HeldCredits = .{};
+    var lookup: Lookup = .{};
+    defer lookup.deinit();
+    retired_fake.release();
+    running_fake.release();
+
+    try std.testing.expectEqual(Start.started, try lookup.start(retired_fake.provider(), .{ .credential = null, .tenant = null }, null, 0));
+    const retired_task = lookup.task.?;
+    lookup.cancel();
+    try std.testing.expectEqual(Start.started, try lookup.start(running_fake.provider(), .{ .credential = null, .tenant = null }, null, 1));
+    const running_task = lookup.task.?;
+
+    finishLeftForExit(&lookup, retired_task);
+    finishLeftForExit(&lookup, running_task);
+    try std.testing.expect(lookup.retired == retired_task);
+    try std.testing.expect(lookup.task == running_task);
+}
+
 test "credits lookup hands over its finished snapshot once" {
     if (builtin.single_threaded) return error.SkipZigTest;
     var fake: HeldCredits = .{};
@@ -359,9 +400,12 @@ test "credits lookup wakes a waiter when it finishes, and a wait with none runni
     const seen = lookup.wakeCount();
     const releaser = try std.Thread.spawn(.{}, HeldCredits.releaseOnceWaiting, .{ &fake, &lookup.task.?.sleepers, 2 * wait_ms });
     started_ms = io_mod.awakeMilliTimestamp();
-    try lookup.awaitFinish(seen, wait_ms);
+    const waited = lookup.awaitFinish(seen, wait_ms);
     const waited_ms = io_mod.awakeMilliTimestamp() - started_ms;
+    // Joined before the wait's error returns, since the thread reads the
+    // fake and the task, which the deinit frees.
     releaser.join();
+    try waited;
 
     var result = lookup.take() orelse return error.TestExpectedFinished;
     result.deinit();
@@ -372,19 +416,24 @@ test "credits lookup at exit is cancelled and left running instead of waited for
     if (builtin.single_threaded) return error.SkipZigTest;
     var fake: HeldCredits = .{ .ignores_cancel = true };
     var lookup: Lookup = .{};
+    // Frees what the lookup still holds when a check fails before it is left
+    // for exit, after the release below.
+    defer lookup.deinit();
+    defer fake.release();
 
     try std.testing.expectEqual(Start.started, try lookup.start(fake.provider(), .{ .credential = null, .tenant = null }, null, 0));
     while (fake.calls.load(.seq_cst) == 0) std.Thread.yield() catch {};
     const task = lookup.task.?;
     lookup.leaveForExit();
+    // The process would end here; the test lets the task finish and frees it,
+    // also when a check below fails.
+    defer {
+        fake.release();
+        finishLeftForExit(&lookup, task);
+    }
     try std.testing.expect(lookup.task == null);
     try std.testing.expect(task.cancel.load(.seq_cst));
     try std.testing.expect(!task.done.isSet());
-
-    // The process would end here; the test lets the task finish and frees it.
-    fake.release();
-    var result = task.finish();
-    result.deinit();
 }
 
 test "credits lookup frees several retired lookups that ended in one pass, with no wait the guard counts" {
@@ -458,10 +507,8 @@ test "credits lookup at exit frees a retired lookup that ended and leaves the on
     defer {
         running.release();
         current.release();
-        var running_result = running_task.finish();
-        running_result.deinit();
-        var current_result = current_task.finish();
-        current_result.deinit();
+        finishLeftForExit(&lookup, running_task);
+        finishLeftForExit(&lookup, current_task);
     }
     try std.testing.expectEqual(reports, input_loop_guard.reportCountForTest());
     try std.testing.expect(lookup.task == null);

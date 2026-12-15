@@ -88,6 +88,8 @@ Key rules:
 
 * `src/core/live_steering/` decides what fx does with each message a person sends while the main agent works (live steering v2): its receipt, its Fast Talker request, the reply, question, or notice it shows, when it reaches the worker, and what a close saves for the next launch. Each conversation owns one `State`, and `State.step(event)` is the module's only operation: no event reports a tool and no effect holds one, so steering never decides when work starts. Like `src/core/recovery/`, it performs no I/O, reads no clock, never allocates, and imports only the standard library. Outside code imports only its front door, `live_steering.zig`. `tests/tla/live_steering/LiveSteering.tla` models it, `tests/tla/drivers/live_steering/driver.ts` walks it along the model, and `scripts/check-live-steering-boundary.sh` enforces the boundary and the one operation in CI. No host calls it yet.
 
+* `src/core/task_snapshot/` keeps the facts the Fast Talker of live steering v2 reads about the running task, so a status question never reads the session's history or waits for a result: one `Board` per conversation holds the latest request (`user` or `parent`) and the conversation's tool calls (`agent`), commands (`agent`), and subagents (`child`), each `proposed`, `running`, `unknown`, `confirmed`, or `failed`, with bounded texts and the end of their output. The host stamps each report; a final result wins and otherwise the newer stamp wins, a turn's end marks open tool calls `unknown`, and only a report with exit code 0 confirms a command. A full board drops its oldest ended fact and counts it in `omitted`, so a report never waits. `snapshot` returns a plain copy that the host reports to live steering's `observe`. Like `src/core/recovery/`, it performs no I/O, reads no clock, never allocates, and imports only the standard library. Outside code imports only its front door, `task_snapshot.zig`. `src/core/agent/runtime/task_snapshot_sources.zig` masks and reports the worker's observations, managed commands, and subagent states to it. `tests/tla/task_snapshot/TaskSnapshot.tla` models it, `tests/tla/drivers/task_snapshot/driver.ts` walks it along the model, and `scripts/check-task-snapshot-boundary.sh` enforces the boundary in CI. No host calls it yet.
+
 * `src/core/child_env/` owns the variables fx gives a program that its agent starts: every name, such as `AI_AGENT`, and the value each program gets. Captured and direct commands, interactive terminals, and hook processes all take the list from it, and none writes such a name itself. Each passes `Tell`, from the `child_cooperation` experiment: while `experimental.child_cooperation` is off, a program gets no `FX_SESSION_ID`, `FX_AGENT`, `FX_PARENT_SESSION_ID`, or `FX_BIN`, not even an inherited one, and `fx session current`, `fx session info`, and `fx session status` are not commands. It also owns the `fx mcp call` bridge's two names: every program loses the ones it would inherit, and only a command that the bridge registered gets them, from the bridge. Outside code imports only its front door, `child_env.zig`, and the module imports only the standard library. `scripts/check-child-env-boundary.sh` enforces this in CI.
 
 * `src/core/session_usage/` keeps who billed each request of a session: each provider and billing mode's token counts and price evidence, a request counted once by its provider and id, so a repeated confirmation replaces the evidence and adds nothing. It is pure and allocates nothing; the session writer saves it inside the D92 `set usage` value while `experimental.provider_usage` is on (D121). Outside code imports only its front door, `session_usage.zig`, and the module imports only the standard library, so `tests/tla/drivers/session_usage/walk.ts` builds it alone and walks it along `tests/tla/session_usage/SessionUsage.tla`. CI runs both on every pull request, and `scripts/check-session-usage-boundary.sh` enforces the boundary in CI.
@@ -456,7 +458,10 @@ FX_RECORD=/tmp/bug.fxtape ./zig-out/bin/fx
 ./zig-out/bin/fx replay /tmp/bug.fxtape --frames
 ./zig-out/bin/fx replay /tmp/bug.fxtape --json
 ./zig-out/bin/fx replay /tmp/bug.fxtape --golden out.txt
+./zig-out/bin/fx replay /tmp/bug.fxtape --cells
 ```
+
+`--cells` prints the final screen as JSON: each row's text, the runs of cells that carry a style or a link, the cursor, and the terminal modes.
 
 The tape is deterministic — any reviewer can replay it without a TTY, and a golden file can be checked in as a regression test.
 
@@ -483,7 +488,7 @@ The `Startup Latency` job builds a ReleaseSafe binary, measures five CLI paths w
 
 The `Shell command overhead` job runs on every push to `main`, but on a pull request only when the change touches the shell tool, the command runner, `src/core/tooling/`, the `fx mcp call` bridge, the benchmark, or the build.
 
-The long-turn memory and libfx runtime benchmarks run only on request. Start them with `gh workflow run bench.yml --ref <branch> -f long_turn_memory=true` or `-f libfx_runtime=true`.
+The long-turn memory, agent capacity, and libfx runtime benchmarks run only on request. Start them with `gh workflow run bench.yml --ref <branch> -f long_turn_memory=true`, `-f agent_capacity=true`, or `-f libfx_runtime=true`.
 
 The startup benchmark uses `FX_BENCH=1`, an environment variable that runs through arg parsing and CLI dispatch, then exits before TTY initialization. This lives in `src/core/app/app_entry_runtime.zig`.
 
@@ -514,13 +519,16 @@ as on a broken `main`, the check warns and reports no delta instead of failing.
 Each platform check compares the ReleaseSafe binary against its base commit and
 the checked-in ceilings in `scripts/binary-size-ceilings.json`. Per-PR growth
 warns at `+16 KiB` (`16,384` bytes) and records a budget failure at `+32 KiB`
-(`32,768` bytes) unless the pull request carries the `ci:size-growth` label;
-total size warns when remaining headroom drops below `64 KiB` (`0.062500 MiB`)
-and fails over the ceiling, and a ceiling edit must land in a pull request of
-its own. Enforcement starts in warn-only mode behind `ENFORCE_BUDGET = False`
-in `scripts/binary_size.py`. On a Linux growth warning or ceiling breach, the
-workflow retains both binaries and appends symbol-level attribution (top 10
-growing namespaces and top 15 growing functions) to the step summary. The full
+(`32,768` bytes) unless the pull request carries the `ci:size-growth` label,
+which the job reads when it runs, so a re-run sees a label added after a
+failure; total size warns when remaining headroom drops below `64 KiB`
+(`0.062500 MiB`) and fails over the ceiling, and a ceiling edit must land in a
+pull request of its own. Enforcement starts in warn-only mode behind
+`ENFORCE_BUDGET = False` in `scripts/binary_size.py`. On a Linux growth warning
+or ceiling breach, the workflow retains both binaries and appends symbol-level
+attribution (top 10 growing namespaces and top 15 growing functions) to the
+step summary: `scripts/binary_size_attribution.py` builds the base and the head
+once each with `-Dstrip=false`, each with the Zig its commit pins. The full
 macOS arm64, Linux arm64, and Linux x86_64 PGSO release qualifications remain
 authoritative for the production ceilings (8.750 MiB for macOS arm64, 9.000 MiB
 for Linux arm64, and 11.500 MiB for Linux x86_64) and performance gates.

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -16,7 +17,16 @@ from scripts import pgso_size_estimate as estimator
 from scripts.pgso import linux, macos
 from scripts.pgso.model import MIB, PREFERRED_HEADROOM_MIB
 from scripts.pgso_size_estimate import EstimateError, Evidence, TARGETS_BY_NAME, estimate, parse_manifest
-from scripts.tests.workflow_text import comment_out, has_line, step_index, step_start, workflow_job, workflow_jobs, workflow_step
+from scripts.tests.workflow_text import (
+    comment_out,
+    has_line,
+    permissions_entries,
+    step_index,
+    step_start,
+    workflow_job,
+    workflow_jobs,
+    workflow_step,
+)
 
 ESTIMATE_STEP = "      - name: Estimate the PGSO size\n"
 
@@ -29,25 +39,16 @@ def estimate_step(workflow: str) -> str:
 
 def permissions_grant_actions_read(text: str, indent: str) -> bool | None:
     """Whether the `permissions:` key at `indent` in `text` lets a job read
-    Actions artifacts, or None when `text` has no such key. The key's block
-    runs from its whole header line, which may end in a comment after
-    whitespace, to the next line with content at `indent` or less that is not
-    a comment, and must hold `actions: read` or `actions: write`, which
-    GitHub counts as read too, as a whole line two spaces deeper. A one-line
-    value grants it only as `read-all` or `write-all`, with a comment after
-    whitespace. Any other line that starts with the key, such as
-    `permissions:#note`, which YAML does not read as the key, grants
-    nothing, so the workflow's permissions do not stand in for it."""
-    header = re.search(rf"(?m)^{indent}permissions:(?:[ \t]+(.*?))?[ \t]*$\n?", text)
-    if header is None:
-        return False if re.search(rf"(?m)^{indent}permissions:", text) else None
-    value = header.group(1)
-    if value and not value.startswith("#"):
-        return re.split(r"[ \t]+#", value, maxsplit=1)[0].strip() in ("read-all", "write-all")
-    rest = text[header.end() :]
-    end = re.search(rf"(?m)^ {{0,{len(indent)}}}[^ #\n]", rest)
-    block = rest if end is None else rest[: end.start()]
-    return any(has_line(block, f"actions: {level}", f"{indent}  ") for level in ("read", "write"))
+    Actions artifacts, or None when `text` has no such key. The key is read
+    with permissions_entries, which raises on a block YAML refuses. Its block
+    must set `actions: read` or `actions: write`, which GitHub counts as read
+    too, and a one-line value grants it only as `read-all` or `write-all`."""
+    entries = permissions_entries(text, indent)
+    if entries is None:
+        return None
+    if "" in entries:
+        return entries[""] in ("read-all", "write-all")
+    return entries.get("actions") in ("read", "write")
 
 
 def estimate_job_reads_actions(workflow: str) -> bool:
@@ -515,7 +516,6 @@ class WorkflowTests(unittest.TestCase):
             "jobs:\n  compare:\n    permissions: read-all\t# wide\n": True,
             "jobs:\n  compare:\n    permissions: read-all#wide\n": False,
             "jobs:\n  compare:\n    permissions:\n      actions: write#x\n": False,
-            "permissions:\n  actions: read\njobs:\n  compare:\n    permissions:#x\n      actions: read\n": False,
             "jobs:\n  compare:\n    permissions:\t\n      actions: read\n": True,
             "jobs:\n  compare:\n    permissions: {}\n": False,
             "jobs:\n  compare:\n": False,
@@ -523,6 +523,22 @@ class WorkflowTests(unittest.TestCase):
         for head, expected in cases.items():
             with self.subTest(head=head):
                 self.assertEqual(expected, estimate_job_reads_actions(head + step))
+
+    def test_a_permissions_block_yaml_refuses_raises(self) -> None:
+        # The deep review of #6384: this reader was a copy of the shared one,
+        # so a key twice, which YAML refuses, read as its first value. A line
+        # YAML does not read as the job's key, which granted nothing, raises
+        # with the shared reader too.
+        step = f"    steps:\n{ESTIMATE_STEP}        run: x\n"
+        for head, message in (
+            ("jobs:\n  compare:\n    permissions:\n      actions: read\n      actions: none\n", "appears twice"),
+            ("permissions:\n  actions: read\n  actions: none\njobs:\n  compare:\n", "appears twice"),
+            ("permissions:\n  actions: read\npermissions: {}\njobs:\n  compare:\n", "a second permissions: key"),
+            ("permissions:\n  actions: read\njobs:\n  compare:\n    permissions:#x\n      actions: read\n", "not a whole permissions: header"),
+            ("jobs:\n  compare:\n    permissions: read-all\n      actions: none\n", "under a one-line value"),
+        ):
+            with self.subTest(head=head), self.assertRaisesRegex(AssertionError, message):
+                estimate_job_reads_actions(head + step)
 
     def test_the_estimate_step_ends_at_the_next_step(self) -> None:
         # The deep review of #6161: the step was read up to the next named
@@ -557,6 +573,25 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(NIGHT_SHA, payload["nightly_sha"])
             self.assertIn("aarch64-linux", payload["targets"])
             self.assertGreater(payload["targets"]["aarch64-linux"]["ratio"], 0.4)
+
+    def test_an_unwritable_output_json_keeps_the_estimate(self) -> None:
+        # The deep review of #6341: a failed write of the optional file
+        # replaced the whole estimate with a skip.
+        gh, _ = fake_gh(nightly_answers())
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-est-json-") as tmp:
+            root = pathlib.Path(tmp)
+            binary = root / "fx"
+            with binary.open("wb") as stream:
+                stream.truncate(16_900_000)
+            out_json = root / "estimate.json"
+            out_json.mkdir()
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                lines, annotations = estimator.estimate_report(REPO, "aarch64-linux", binary, gh, output_json=out_json)
+            self.assertFalse(any(line.startswith("Skipped:") for line in lines), lines)
+            self.assertIn("- macOS arm64: about 8.514 MiB", "\n".join(lines))
+            self.assertEqual(1, len(annotations))
+            self.assertIn("::notice title=PGSO size estimate::could not write", printed.getvalue())
 
     def test_binary_size_runs_this_test(self) -> None:
         self.assertIn("scripts.tests.test_pgso_size_estimate", self.workflow)
