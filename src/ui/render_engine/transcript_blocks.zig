@@ -955,13 +955,14 @@ pub fn sgrEndsStyles(sequence: []const u8) bool {
             22, 23, 24, 25, 27, 28, 29, 39, 49, 59 => {},
             38, 48, 58 => {
                 // The colon form holds its own operands. `38;5;N` and
-                // `38;2;R;G;B` take theirs when that many follow; any other
-                // form is the introducer alone, which sets no color, and the
-                // parameters after it count on their own.
+                // `38;2;R;G;B` take theirs when that many follow with no
+                // colon in them; any other form is the introducer alone,
+                // which sets no color, and the parameters after it count on
+                // their own.
                 if (std.mem.findScalar(u8, group, ':') != null) {
                     ends = false;
                 } else {
-                    const operands = semicolonColorOperands(groups.rest());
+                    const operands = shared_theme.semicolonColorOperands(groups.rest());
                     if (operands > 0) {
                         ends = false;
                         color_operands = operands;
@@ -972,25 +973,6 @@ pub fn sgrEndsStyles(sequence: []const u8) bool {
         }
     }
     return ends;
-}
-
-/// How many of the parameters in `rest`, the ones after a 38, 48, or 58 with
-/// no colon, belong to its color: 2 for `5;N` and 4 for `2;R;G;B` when that
-/// many are there, and none otherwise. A mode with a colon, such as the `5:1`
-/// of `38;5:1;0`, is no semicolon mode, so the 0 after it resets, as tmux
-/// reads it. It reads at most 4 parameters, however long `rest` is.
-fn semicolonColorOperands(rest: []const u8) usize {
-    var groups = std.mem.splitScalar(u8, rest, ';');
-    const mode = groups.next() orelse return 0;
-    if (std.mem.findScalar(u8, mode, ':') != null) return 0;
-    const operands: usize = switch (sgrParameterValue(mode)) {
-        5 => 2,
-        2 => 4,
-        else => return 0,
-    };
-    var present: usize = 1;
-    while (present < operands and groups.next() != null) present += 1;
-    return if (present == operands) operands else 0;
 }
 
 /// The value of an SGR parameter, before any colon: an empty one is 0, and one
@@ -6061,6 +6043,20 @@ test "an SGR ends styles when it resets them or only turns them off" {
     for ([_][]const u8{ "\x1b[38;5:1;0m", "\x1b[38;2:1;0;0;0m", "\x1b[48;5:1;0m" }) |sequence| {
         errdefer std.debug.print("{s}\n", .{sequence[1..]});
         try std.testing.expect(sgrEndsStyles(sequence));
+    }
+    // From #6539's review: an operand with a colon is no semicolon operand
+    // either, so the 38 or 48 before it takes none, and the 0 after the
+    // colon group resets, as tmux 3.6 and `theme.semicolonColorOperands`
+    // read it.
+    for ([_][]const u8{ "\x1b[38;2;1:2;0;0m", "\x1b[48;2;0;0:1;0m", "\x1b[38;5;1:0;0m" }) |sequence| {
+        errdefer std.debug.print("{s}\n", .{sequence[1..]});
+        try std.testing.expect(sgrEndsStyles(sequence));
+    }
+    // There the 5 of a 38 that takes no operands turns on blink, and the 1
+    // of `1:0` bold.
+    for ([_][]const u8{ "\x1b[38;5;1:0m", "\x1b[58;2;1;2;3:4m" }) |sequence| {
+        errdefer std.debug.print("{s}\n", .{sequence[1..]});
+        try std.testing.expect(!sgrEndsStyles(sequence));
     }
     // A private marker makes it no SGR. A 38 that too few parameters follow
     // sets no color, but the parameters after it count on their own, so the
