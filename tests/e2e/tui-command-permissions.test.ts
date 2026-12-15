@@ -3532,7 +3532,7 @@ describe("effect-aware command permissions", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
-    "TUI trace reports a temp folder it cannot write and a last-shutdown report it cannot read",
+    "TUI trace goes to fx's traces folder when the temp folder fails, names the temp folder when both fail, and reads a damaged last-shutdown report",
     async () => {
       const root = createIsolatedRoot();
       const gateway = startFakeGateway([finalText("TRACE_FAULT_READY")]);
@@ -3559,7 +3559,21 @@ describe("effect-aware command permissions", () => {
       await activeSession.sendText("Say ready.");
       await activeSession.waitForReplyAndTurnEnd("TRACE_FAULT_READY", TIMEOUT);
 
-      // The status line names the cause, and the transcript keeps the folder and the fix.
+      // fx heals a temp folder it cannot write: the trace goes to its own private traces folder.
+      // The helper lists the folder before it sends /trace, so the folder is there, but open to others; fx makes it
+      // private before it writes there.
+      const fallback = join(root.home, ".fx", "traces");
+      mkdirSync(fallback, { mode: 0o755 });
+      const healed = await runTrace(activeSession, fallback, TIMEOUT);
+      expect(healed.path.startsWith(`${fallback}/fx-trace-`)).toBe(true);
+      expect(statSync(fallback).mode & 0o777).toBe(0o700);
+      expect(await activeSession.captureFullScrollback()).not.toContain("Could not create trace");
+      expect(existsSync(tmpDir)).toBe(false);
+
+      // With that folder blocked too, the status line names the temp folder's cause, and the transcript keeps the
+      // folder and the fix.
+      rmSync(fallback, { recursive: true, force: true });
+      writeFileSync(fallback, "not a folder");
       const fix = "Set TMPDIR to a folder that you can write to, then run /trace again.";
       const compact = (text: string) => text.replace(/\s+/g, "");
       await runFailingTrace(activeSession, TIMEOUT);
@@ -3600,7 +3614,7 @@ describe("effect-aware command permissions", () => {
       await activeSession.kill();
       activeSession = null;
     },
-    TIMEOUT * 2,
+    TIMEOUT * 3,
   );
 
   test.skipIf(!tmuxAvailable())(

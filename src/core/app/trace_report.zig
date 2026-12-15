@@ -3971,10 +3971,45 @@ const partial_trace_suffix = ".partial";
 /// writes, so a trace that a closed fx left is removed, and one that runs now is not.
 const stale_partial_trace_age_ms: i64 = 10 * 60 * 1000;
 
-/// Writes `contents` to a new private `fx-trace-<UTC time>-<random>.jsonl.partial` in the temp folder. The caller
-/// publishes it with `publishTrace` or removes it with `discardTrace`.
+/// Writes `contents` to a new private `fx-trace-<UTC time>-<random>.jsonl.partial` in the temp folder, or in fx's own
+/// `traces` folder when fx cannot write the temp folder (`writeTraceFallingBack`). The caller publishes it with
+/// `publishTrace` or removes it with `discardTrace`.
 pub fn writeTrace(alloc: std.mem.Allocator, contents: []const u8) !WrittenTrace {
-    return writeTraceIn(alloc, traceFolder(), contents);
+    const root = profile_paths.activeRoot(alloc, io_mod.getenv("HOME")) catch null;
+    defer if (root) |path| alloc.free(path);
+    return writeTraceFallingBack(alloc, traceFolder(), root, contents);
+}
+
+/// `writeTraceIn` in `folder`. A folder fx cannot write does not stop the trace: fx writes it in its own private
+/// `traces` folder in `fallback_root` (`~/.fx` or `$FX_HOME`) instead, created when missing, and the notice names
+/// where it went. Only when both fail does the error reach the person, as `folder`'s, the folder they can fix.
+fn writeTraceFallingBack(alloc: std.mem.Allocator, folder: []const u8, fallback_root: ?[]const u8, contents: []const u8) !WrittenTrace {
+    return writeTraceIn(alloc, folder, contents) catch |err| {
+        if (err == error.Canceled) return err;
+        const root = fallback_root orelse return err;
+        const fallback = try std.Io.Dir.path.join(alloc, &.{ root, "traces" });
+        defer alloc.free(fallback);
+        if (std.mem.eql(u8, fallback, folder)) return err;
+        openFallbackTraceFolder(root) catch |fallback_err| {
+            debug_trace.logf("core", "trace temp folder failed err={s}; no fallback folder err={s}", .{ @errorName(err), @errorName(fallback_err) });
+            return err;
+        };
+        debug_trace.logf("core", "trace temp folder failed err={s}; writing in fx's traces folder", .{@errorName(err)});
+        return writeTraceIn(alloc, fallback, contents) catch |fallback_err| {
+            if (fallback_err == error.Canceled) return fallback_err;
+            debug_trace.logf("core", "trace fallback folder failed err={s}", .{@errorName(fallback_err)});
+            return err;
+        };
+    };
+}
+
+/// Makes `<root>/traces` a private folder, real and not a symlink, as fx keeps its own folders.
+fn openFallbackTraceFolder(root: []const u8) !void {
+    // Iterable, so the folder's creation can be synced through this handle (`io_mod.syncVerifiedDir`).
+    var root_dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), root, .{ .iterate = true });
+    defer root_dir.close(io_mod.getIo());
+    var traces = try io_mod.openOrCreateVerifiedPrivateDirFromDir(root_dir, "traces");
+    traces.close();
 }
 
 /// The folder `writeTrace` writes in: `TMPDIR` without a trailing slash, or `/tmp`.
@@ -9171,6 +9206,38 @@ test "a trace write names a missing temp folder and a file in its place" {
     try std.testing.expectEqual(WriteFailure.no_permission, WriteFailure.of(error.AccessDenied));
     try std.testing.expectEqual(WriteFailure.disk_full, WriteFailure.of(error.NoSpaceLeft));
     try std.testing.expectEqual(WriteFailure.other, WriteFailure.of(error.InputOutput));
+}
+
+test "a trace that cannot use the temp folder goes to fx's traces folder, and names the temp folder when both fail" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const missing = try alloc.print("{s}/missing", .{dir});
+    defer alloc.free(missing);
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "blocked/.fx");
+    (try tmp.dir.createFile(io_mod.getIo(), "blocked/.fx/traces", .{})).close(io_mod.getIo());
+    const root = try alloc.print("{s}/home/.fx", .{dir});
+    defer alloc.free(root);
+    const blocked_root = try alloc.print("{s}/blocked/.fx", .{dir});
+    defer alloc.free(blocked_root);
+
+    // The temp folder is missing, so the trace goes to a new private traces folder in fx's own folder.
+    var written = try writeTraceFallingBack(alloc, missing, root, "{}\n");
+    defer written.deinit(alloc);
+    const traces = try alloc.print("{s}/traces/", .{root});
+    defer alloc.free(traces);
+    try expectStartsWith(written.final_path, traces);
+    try publishTrace(&written);
+    const stat = try std.Io.Dir.cwd().statFile(io_mod.getIo(), traces, .{});
+    try std.testing.expectEqual(std.Io.File.Kind.directory, stat.kind);
+    if (builtin.target.os.tag != .windows) try std.testing.expectEqual(@as(u32, 0o700), @as(u32, @intCast(stat.permissions.toMode() & 0o777)));
+
+    // With fx's traces folder blocked too, or no folder of fx's own, the error is the temp folder's.
+    try std.testing.expectError(error.FileNotFound, writeTraceFallingBack(alloc, missing, blocked_root, "{}\n"));
+    try std.testing.expectError(error.FileNotFound, writeTraceFallingBack(alloc, missing, null, "{}\n"));
 }
 
 test "trace log tail leaves out a line its read starts inside" {
