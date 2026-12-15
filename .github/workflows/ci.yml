@@ -436,6 +436,9 @@ jobs:
 
       - name: Model-check the task snapshot and its planted bugs
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/task_snapshot/check.sh
+
+      - name: Model-check when a chat's worker thread starts and its planted bugs
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/agents/check.sh
       - name: Model-check one turn with user hooks and its planted bugs
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/hooks/check.sh
 
@@ -541,6 +544,9 @@ jobs:
 
       - name: Walk the TUI's close paths along their model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/tui_close/
+
+      - name: Walk the TUI's chats and their worker threads along their model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/agents/
 
       - name: Walk the TUI's paced reveal along its trace model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/assistant_stream/paced-trace.test.ts
@@ -2073,6 +2079,7 @@ jobs:
             tests/tla/acp/check.sh
             tests/tla/acp_eof/check.sh
             tests/tla/agent_runtime/check.sh
+            tests/tla/agents/check.sh
             tests/tla/cli_hangup/check.sh
             tests/tla/compaction_progress/check.sh
             tests/tla/configured_provider/check.sh

@@ -3668,10 +3668,16 @@ describe("fx ask presentation", () => {
       expect(scrollback).toMatch(/Pane is dead \(signal (2|int),/);
 
       // The restore sequence comes after the last autowrap change, and it turns autowrap on.
+      // The capture can start after fx's last autowrap change before the Ctrl-C.
       const output = await readOutputUntil(outputPath, "\x1b[?25h\x1b[?7h");
       const lastAutowrapOff = output.lastIndexOf("\x1b[?7l");
       expect(output.lastIndexOf("\x1b[?7h")).toBeGreaterThan(lastAutowrapOff);
-      expect(output.slice(lastAutowrapOff)).toContain("\x1b[?25h\x1b[?7h");
+      expect(output.lastIndexOf("\x1b[?25h\x1b[?7h")).toBeGreaterThan(lastAutowrapOff);
+      // After the Ctrl-C, fx starts no new area below the form, which would ask the terminal
+      // for its cursor first (R2.5).
+      const ctrlC = output.indexOf("^C");
+      expect(ctrlC).toBeGreaterThanOrEqual(0);
+      expect(output.slice(ctrlC)).not.toContain("\x1b[?7l");
     },
     MCP_TIMEOUT,
   );
