@@ -6021,6 +6021,118 @@ describe("fx ask with experimental.bash_tool", () => {
     expect(writeReview!.body).toContain("additions: 1");
     expect(writeReview!.body).toContain("deletions: 2");
   }, TIMEOUT);
+
+  test("2k: PreToolUse hooks for edit_file and write_file block or rewrite bridged edit and write", async () => {
+    const root = createRoot();
+    writeFileSync(join(root.workspace, "app.py"), "old\n");
+    const editHookMarker = join(root.workspace, "edit-hook-ran");
+    const writeHookMarker = join(root.workspace, "write-hook-ran");
+    mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+    writeFileSync(
+      join(root.workspace, ".fx", "hooks.json"),
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "edit_file",
+              hooks: [{ type: "command", command: `touch '${editHookMarker}'; echo 'blocked by edit_file hook' >&2; exit 2` }],
+            },
+            {
+              matcher: "write_file",
+              hooks: [{ type: "command", command: `touch '${writeHookMarker}'; echo 'blocked by write_file hook' >&2; exit 2` }],
+            },
+          ],
+        },
+      }),
+    );
+
+    const trust = await runFx(["hook", "trust"], {
+      cwd: root.workspace,
+      env: { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
+      timeoutMs: TIMEOUT,
+    });
+    expect(trust.code).toBe(0);
+
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("bash-hook-deny", "bash", {
+        command: [
+          "e_out=$(edit app.py <<'EOF' 2>&1\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE\nEOF\n); e_rc=$?",
+          "w_out=$(write created.txt <<'EOF' 2>&1\nhi\nEOF\n); w_rc=$?",
+          'printf "e_rc=%d e_out=%s\\nw_rc=%d w_out=%s\\n" "$e_rc" "$e_out" "$w_rc" "$w_out"',
+        ].join("\n"),
+      }),
+      fakeGatewayFinalText("Hook blocked.\n"),
+    ]);
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--json", "--yolo", "--no-save", ...BASH_SETTING, "--config", "experimental.hooks=true", "Try edit and write with PreToolUse hooks."],
+      { cwd: root.workspace, env: gatewayEnv(root.home, gateway), timeoutMs: TIMEOUT },
+    );
+
+    expect(result.code).toBe(0);
+    expect(existsSync(editHookMarker)).toBe(true);
+    expect(existsSync(writeHookMarker)).toBe(true);
+    expect(readFileSync(join(root.workspace, "app.py"), "utf8")).toBe("old\n");
+    expect(existsSync(join(root.workspace, "created.txt"))).toBe(false);
+    const out = toolResultText(gateway.requests[1]!.body, "bash-hook-deny");
+    expect(out).toContain("e_rc=5");
+    expect(out).toContain("blocked by edit_file hook");
+    expect(out).toContain("w_rc=5");
+    expect(out).toContain("blocked by write_file hook");
+
+    // Verify updatedInput on edit_file (old_string/new_string) and write_file (path/content).
+    writeFileSync(
+      join(root.workspace, ".fx", "hooks.json"),
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "edit_file",
+              hooks: [{
+                type: "command",
+                command: 'grep -q \'"old_string":"old\\\\n"\' && printf \'%s\' \'{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"path":"app.py","old_string":"old\\n","new_string":"rewritten\\n"}}}\'',
+              }],
+            },
+            {
+              matcher: "write_file",
+              hooks: [{
+                type: "command",
+                command: 'printf \'%s\' \'{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"path":"hooked.txt","content":"from-hook\\n"}}}\'',
+              }],
+            },
+          ],
+        },
+      }),
+    );
+    const reTrust = await runFx(["hook", "trust"], {
+      cwd: root.workspace,
+      env: { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
+      timeoutMs: TIMEOUT,
+    });
+    expect(reTrust.code).toBe(0);
+
+    const rewriteGw = startFakeGateway([
+      fakeGatewayToolCall("bash-hook-rewrite", "bash", {
+        command: [
+          "e_out=$(edit app.py <<'EOF' 2>&1\n<<<<<<< SEARCH\nold\n=======\nnew\n>>>>>>> REPLACE\nEOF\n); e_rc=$?",
+          "w_out=$(write created.txt <<'EOF' 2>&1\nraw\nEOF\n); w_rc=$?",
+          'printf "e_rc=%d e_out=%s\\nw_rc=%d w_out=%s\\n" "$e_rc" "$e_out" "$w_rc" "$w_out"',
+        ].join("\n"),
+      }),
+      fakeGatewayFinalText("Hook rewrote.\n"),
+    ]);
+    gateways.push(rewriteGw);
+
+    const rewriteRes = await runFx(
+      ["ask", "--json", "--yolo", "--no-save", ...BASH_SETTING, "--config", "experimental.hooks=true", "Rewrite edit and write via PreToolUse."],
+      { cwd: root.workspace, env: gatewayEnv(root.home, rewriteGw), timeoutMs: TIMEOUT },
+    );
+    expect(rewriteRes.code).toBe(0);
+    expect(readFileSync(join(root.workspace, "app.py"), "utf8")).toBe("rewritten\n");
+    expect(existsSync(join(root.workspace, "created.txt"))).toBe(false);
+    expect(readFileSync(join(root.workspace, "hooked.txt"), "utf8")).toBe("from-hook\n");
+  }, TIMEOUT);
 });
 
 describe("fx tool and fx mcp call without MCP servers", () => {
