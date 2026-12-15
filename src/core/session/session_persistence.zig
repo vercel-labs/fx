@@ -4351,6 +4351,7 @@ test "a session's close frees its draft saver, its folder, and its lock" {
     persistence.draft.alloc = std.testing.allocator;
     try persistence.draft.rebind(1, .{ .folder = folder, .kind = .saved_session }, 64, 0);
     // The open may still run: the close hands it off and never waits for it.
+    errdefer drainDraftTasksForTest();
     const reports = input_loop_guard.reportCountForTest();
     input_loop_guard.enter();
     persistence.deinit(std.testing.allocator);
@@ -4768,6 +4769,13 @@ const DraftTestHome = struct {
     }
 };
 
+/// Test-only: on a test's failure, lets a held draft task go and frees
+/// every handed-off task, so the failure stays in its own test.
+fn drainDraftTasksForTest() void {
+    draft_saver.letHeldTaskGoForTest();
+    awaitHandedOffTasks(null);
+}
+
 /// Test-only: takes the saver's task once it ended, as the loop does, each
 /// look after a task's end.
 fn settleDraft(saver: *draft_saver.DraftSaver) void {
@@ -4800,6 +4808,7 @@ test "closing an agent while its draft's write runs hands the write off with no 
     // The person typed `/close` slowly, so its write runs as Enter closes the agent.
     draft_saver.holdNextTaskForTest();
     defer draft_saver.letHeldTaskGoForTest();
+    errdefer drainDraftTasksForTest();
     try startDraftWrite(&persistence.draft, 1, "/close", 1_000);
     draft_saver.waitHeldTaskForTest();
 
@@ -4836,6 +4845,7 @@ fn expectHandedOffWriteKeepsLock(mode: draft_saver.DraftSaver.EndMode) !void {
 
     draft_saver.holdNextTaskForTest();
     defer draft_saver.letHeldTaskGoForTest();
+    errdefer drainDraftTasksForTest();
     try startDraftWrite(&persistence.draft, 2, "two", 2_000);
     draft_saver.waitHeldTaskForTest();
     persistence.endDraft(mode);
@@ -4905,6 +4915,7 @@ test "an agent's close removes the draft its box no longer shows, but the exit's
         try persistence.draft.rebind(1, home.place(), 1024, 3_000);
         settleDraft(&persistence.draft);
         std.testing.allocator.free(persistence.draft.takeOffered().?);
+        errdefer drainDraftTasksForTest();
         persistence.deinit(std.testing.allocator);
         try std.testing.expectEqual(@as(usize, 1), handedOffTasksForTest());
         awaitHandedOffTasks(null);
