@@ -2094,6 +2094,7 @@ const App = struct {
             .animation_visible = self.shell.render_requests.animation_visible,
             .pacer_pending = self.pacer.hasPending(),
             .agent_active = self.anyAgentLoopActive(),
+            .herdr_pending = self.herdr.hasQueuedReports(),
             .input_pending = self.terminal_input_runtime.hasPendingTerminalInput() or
                 self.terminal_input_runtime.native_clear_probe.active() or
                 InputAppRuntime.terminalPasteActive(self),
@@ -4798,6 +4799,7 @@ const App = struct {
         AgentsAppRuntime.announceUnansweredApprovals(self);
         AgentsAppRuntime.reportSubagentStatus(self);
         HerdrAppRuntime.reconcile(self);
+        self.herdr.advance();
         SessionAppRuntime.reportProgramResume(self);
         SessionAppRuntime.noticeRexRule(self);
         // Last: a picker that ended with no key, such as one whose agent

@@ -1,16 +1,17 @@
 stateDiagram-v2
     [*] --> Idle
     Idle --> Queued: fx posts a report
-    Queued --> Sending: sender takes the oldest
+    Queued --> Sending: loop sends the oldest
     Sending --> Sending: fx adds a report or the queue is full
     Sending --> Queued: reply or deadline, more waiting
     Sending --> Idle: reply or deadline, nothing waiting
     Idle --> Closing: quit
     Queued --> Closing: quit
     Sending --> Closing: quit during a send
-    Closing --> Released: sender stopped, release the pane
+    Closing --> Released: close socket, release the pane
     Released --> [*]
     Sending --> Blocked: inline only, listener full (Responsive)
-    Closing --> FreedEarly: early mutant, send in progress (Joined)
+    Closing --> FreedEarly: early mutant, socket still open (ClosedBeforeRelease)
+    Sending --> Blocked: wait mutant, no reply (Responsive)
     Queued --> WrongOrder: reverse mutant, two pending (Ordered)
     %% Omits individual report ids and the number of queued reports.

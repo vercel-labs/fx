@@ -1,7 +1,7 @@
 //! Best-effort lifecycle reporter for the herdr agent multiplexer.
 //!
-//! The main loop posts complete lines. One sender waits for replies so a
-//! later connection cannot overtake an earlier one on a healthy server.
+//! The main loop keeps one request in flight. Each pass checks for a reply
+//! without waiting, so reports stay ordered without a dedicated thread.
 
 const std = @import("std");
 const io_mod = @import("../../core/shared/io.zig");
@@ -17,11 +17,10 @@ pub const State = enum { idle, working, blocked };
 // herdr protocol limits custom status to 32 bytes.
 const custom_status_max = 32;
 const response_wait_ms: i64 = 250;
-const close_check_ms: i64 = 10;
+const close_budget_ms: i64 = 10;
 const max_line_bytes = 1024;
 // Four startup reports and room for a burst of state transitions.
 const queue_capacity = 8;
-const Deadline = std.atomic.Value(i64);
 
 // Third-party reporters use the `custom:` source prefix.
 const source = "custom:fx";
@@ -63,63 +62,76 @@ pub const LastReport = struct {
 };
 
 const Line = struct {
-    bytes: [max_line_bytes]u8 = undefined,
-    len: usize = 0,
+    bytes: []const u8,
     kind: std.meta.Tag(Request),
 };
 
+const Reply = struct {
+    fd: std.posix.fd_t,
+    deadline_ms: i64,
+};
+
 const Sender = struct {
+    alloc: std.mem.Allocator,
     path: []const u8,
     storage: [queue_capacity]Line = undefined,
-    queue: std.Io.Queue(Line) = undefined,
-    task: std.Io.Future(void) = undefined,
-    close_deadline: Deadline = .init(std.math.maxInt(i64)),
+    queue: std.ArrayList(Line) = undefined,
+    reply: ?Reply = null,
 
     fn start(alloc: std.mem.Allocator, path: []const u8) !*Sender {
         const self = try alloc.create(Sender);
-        errdefer alloc.destroy(self);
-        self.* = .{ .path = path };
-        self.queue = .init(&self.storage);
-        self.task = try io_mod.getIo().concurrent(run, .{self});
+        self.* = .{ .alloc = alloc, .path = path };
+        self.queue = .initBuffer(&self.storage);
         return self;
     }
 
-    fn run(self: *Sender) void {
-        const io = io_mod.getIo();
-        while (true) {
-            const line = self.queue.getOne(io) catch return;
-            if (self.closing()) return;
-            self.transmit(&line);
+    fn enqueue(self: *Sender, line: Line) !void {
+        if (self.queue.items.len == queue_capacity) return error.QueueFull;
+        const bytes = try self.alloc.dupe(u8, line.bytes);
+        self.queue.appendAssumeCapacity(.{ .bytes = bytes, .kind = line.kind });
+    }
+
+    fn advance(self: *Sender) void {
+        if (self.reply) |reply| {
+            if (io_mod.awakeMilliTimestamp() < reply.deadline_ms and !responseFinished(reply.fd)) return;
+            std.Io.Threaded.closeFd(reply.fd);
+            self.reply = null;
+        }
+        if (self.queue.items.len == 0) return;
+        const line = self.queue.orderedRemove(0);
+        defer self.alloc.free(line.bytes);
+        const fd = self.transmit(line) orelse return;
+        self.reply = .{ .fd = fd, .deadline_ms = io_mod.awakeMilliTimestamp() + response_wait_ms };
+    }
+
+    fn stop(self: *Sender, deadline_ms: i64) void {
+        if (self.reply) |reply| {
+            drainResponse(reply.fd, @min(deadline_ms, reply.deadline_ms));
+            std.Io.Threaded.closeFd(reply.fd);
+            self.reply = null;
+        }
+        if (self.queue.items.len > 0) {
+            debug_trace.logf("herdr", "dropped {d} queued reports: closing", .{self.queue.items.len});
+            for (self.queue.items) |line| self.alloc.free(line.bytes);
+            self.queue.clearRetainingCapacity();
         }
     }
 
-    fn closing(self: *Sender) bool {
-        return self.close_deadline.load(.acquire) != std.math.maxInt(i64);
-    }
-
-    fn stop(self: *Sender) void {
-        const io = io_mod.getIo();
-        // One shared budget for the last reply and all pane cleanup, not one per report.
-        self.close_deadline.store(io_mod.awakeMilliTimestamp() + close_check_ms, .release);
-        self.queue.close(io);
-        self.task.await(io);
-    }
-
-    fn transmit(self: *Sender, line: *const Line) void {
-        self.writeLine(line.bytes[0..line.len]) catch |err| {
+    /// The caller owns the socket until the reply or deadline.
+    fn transmit(self: *Sender, line: Line) ?std.posix.fd_t {
+        const fd = net_connect.tryConnectUnix(self.path) catch |err| {
             debug_trace.logf("herdr", "send failed kind={s} err={s}", .{ @tagName(line.kind), @errorName(err) });
-            return;
+            return null;
         };
-        debug_trace.logf("herdr", "sent {s}", .{@tagName(line.kind)});
-    }
-
-    fn writeLine(self: *Sender, bytes: []const u8) !void {
-        const fd = try net_connect.tryConnectUnix(self.path);
-        defer std.Io.Threaded.closeFd(fd);
         // Never retry a partial line. Closing this socket discards the incomplete request.
-        const sent = std.c.send(fd, bytes.ptr, bytes.len, std.posix.MSG.NOSIGNAL);
-        if (sent < 0 or sent != bytes.len) return error.WriteFailed;
-        drainResponse(fd, &self.close_deadline);
+        const sent = std.c.send(fd, line.bytes.ptr, line.bytes.len, std.posix.MSG.NOSIGNAL);
+        if (sent != line.bytes.len) {
+            std.Io.Threaded.closeFd(fd);
+            debug_trace.logf("herdr", "send failed kind={s} err=WriteFailed", .{@tagName(line.kind)});
+            return null;
+        }
+        debug_trace.logf("herdr", "sent {s}", .{@tagName(line.kind)});
+        return fd;
     }
 };
 
@@ -181,8 +193,9 @@ pub const Client = struct {
         if (comptime host_target.is_wasm) return;
         const sender = self.sender orelse return;
         const alloc = self.alloc.?;
-        sender.stop();
-        self.release();
+        const deadline_ms = io_mod.awakeMilliTimestamp() + close_budget_ms;
+        sender.stop(deadline_ms);
+        self.release(deadline_ms);
         alloc.destroy(sender);
         alloc.free(self.socket_path);
         alloc.free(self.pane_id);
@@ -224,26 +237,41 @@ pub const Client = struct {
         _ = self.post(.{ .agent_rename = agent_name });
     }
 
-    fn release(self: *Client) void {
+    pub fn hasQueuedReports(self: *const Client) bool {
+        const sender = self.sender orelse return false;
+        return sender.queue.items.len > 0;
+    }
+
+    pub fn advance(self: *Client) void {
+        if (comptime host_target.is_wasm) return;
+        if (self.sender) |sender| sender.advance();
+    }
+
+    fn release(self: *Client, deadline_ms: i64) void {
+        var buffer: [max_line_bytes]u8 = undefined;
         for ([_]Request{ .{ .agent_rename = null }, .clear_authority, .{ .pane_rename = null } }) |request| {
-            const line = self.encode(request) catch continue;
-            self.sender.?.transmit(&line);
+            const line = self.encode(request, &buffer) catch continue;
+            const fd = self.sender.?.transmit(line) orelse continue;
+            defer std.Io.Threaded.closeFd(fd);
+            drainResponse(fd, deadline_ms);
         }
     }
 
     fn post(self: *Client, request: Request) bool {
-        if (comptime host_target.is_wasm) return false;
         const sender = self.sender orelse return false;
-        const line = self.encode(request) catch return true;
-        if ((sender.queue.put(io_mod.getIo(), &.{line}, 0) catch 0) == 1) return true;
-        debug_trace.logf("herdr", "dropped {s}: queue full or closed", .{@tagName(request)});
-        return false;
+        var buffer: [max_line_bytes]u8 = undefined;
+        const line = self.encode(request, &buffer) catch return true;
+        sender.enqueue(line) catch |err| {
+            debug_trace.logf("herdr", "dropped {s}: {s}", .{ @tagName(request), if (err == error.QueueFull) "queue full" else @errorName(err) });
+            return false;
+        };
+        return true;
     }
 
-    fn encode(self: *Client, request: Request) !Line {
+    /// The returned line borrows buffer until enqueue copies it or release writes it.
+    fn encode(self: *Client, request: Request, buffer: *[max_line_bytes]u8) !Line {
         errdefer debug_trace.logf("herdr", "dropped {s}: line too long", .{@tagName(request)});
-        var line = Line{ .kind = request };
-        var writer: std.Io.Writer = .fixed(&line.bytes);
+        var writer: std.Io.Writer = .fixed(buffer);
         const w = &writer;
         const id = self.next_id;
         self.next_id += 1;
@@ -254,8 +282,7 @@ pub const Client = struct {
             .agent_rename => |name| try writeRename(w, id, "agent.rename", "target", self.pane_id, "name", name),
             .clear_authority => try writeClearAuthority(w, id, self.pane_id),
         }
-        line.len = w.buffered().len;
-        return line;
+        return .{ .bytes = w.buffered(), .kind = request };
     }
 };
 
@@ -265,21 +292,28 @@ fn clampStatus(custom_status: ?[]const u8) ?[]const u8 {
     return status[0..@min(status.len, custom_status_max)];
 }
 
-fn drainResponse(socket: std.posix.socket_t, close_deadline: *const Deadline) void {
-    const deadline = io_mod.awakeMilliTimestamp() + response_wait_ms;
+/// Read at most one chunk per pass, even when the peer streams without a newline.
+fn responseFinished(fd: std.posix.fd_t) bool {
     var buffer: [512]u8 = undefined;
+    const count = std.c.recv(fd, &buffer, buffer.len, std.posix.MSG.DONTWAIT);
+    if (count < 0) return switch (std.posix.errno(count)) {
+        .INTR, .AGAIN => false,
+        else => true,
+    };
+    return count == 0 or std.mem.findScalar(u8, buffer[0..@intCast(count)], '\n') != null;
+}
+
+/// Only shutdown waits. The in-flight report and all three cleanup requests share one deadline.
+fn drainResponse(socket: std.posix.socket_t, deadline_ms: i64) void {
     while (true) {
-        const remaining = @min(deadline, close_deadline.load(.acquire)) - io_mod.awakeMilliTimestamp();
+        const remaining = deadline_ms - io_mod.awakeMilliTimestamp();
         if (remaining <= 0) return;
         var fds = [_]std.posix.pollfd{.{ .fd = socket, .events = std.posix.POLL.IN, .revents = 0 }};
-        switch (poll_once.pollOnce(&fds, @min(remaining, close_check_ms)) catch return) {
+        switch (poll_once.pollOnce(&fds, remaining) catch return) {
             .interrupted => continue,
-            .timed_out => continue,
-            .ready => {},
+            .timed_out => return,
+            .ready => if (responseFinished(socket)) return,
         }
-        const count = std.posix.read(socket, &buffer) catch return;
-        if (count == 0) return;
-        if (std.mem.findScalar(u8, buffer[0..count], '\n') != null) return;
     }
 }
 
@@ -373,18 +407,18 @@ test "waiting for herdr's reply ends at its line, at a close, or at the deadline
     // A reply that has arrived ends the wait at once.
     try peer.writeStreamingAll(io_mod.getIo(), "{\"id\":\"1\",\"result\":{}}\n");
     var started = io_mod.milliTimestamp();
-    drainResponse(handles[0], &Deadline.init(std.math.maxInt(i64)));
+    drainResponse(handles[0], io_mod.awakeMilliTimestamp() + response_wait_ms);
     try std.testing.expect(io_mod.milliTimestamp() - started < response_wait_ms);
 
     // A herdr that never answers costs the deadline, and returns.
     started = io_mod.milliTimestamp();
-    drainResponse(handles[0], &Deadline.init(std.math.maxInt(i64)));
+    drainResponse(handles[0], io_mod.awakeMilliTimestamp() + response_wait_ms);
     try std.testing.expect(io_mod.milliTimestamp() - started >= response_wait_ms - 10);
 
     // A herdr that hangs up ends it too.
     _ = std.c.close(handles[1]);
     started = io_mod.milliTimestamp();
-    drainResponse(handles[0], &Deadline.init(std.math.maxInt(i64)));
+    drainResponse(handles[0], io_mod.awakeMilliTimestamp() + response_wait_ms);
     try std.testing.expect(io_mod.milliTimestamp() - started < response_wait_ms);
 }
 
@@ -400,7 +434,7 @@ test "waiting for herdr's reply keeps its deadline while signals interrupt it" {
     try storm.start();
     defer storm.stop();
     const started_ms = io_mod.milliTimestamp();
-    drainResponse(handles[0], &Deadline.init(std.math.maxInt(i64)));
+    drainResponse(handles[0], io_mod.awakeMilliTimestamp() + response_wait_ms);
     const elapsed_ms = io_mod.milliTimestamp() - started_ms;
     std.testing.expect(elapsed_ms < 1_000) catch |err| {
         std.debug.print("the reply wait took {d} ms against its {d} ms deadline\n", .{ elapsed_ms, response_wait_ms });
@@ -408,27 +442,86 @@ test "waiting for herdr's reply keeps its deadline while signals interrupt it" {
     };
 }
 
+test "Herdr keeps the socket across loop passes until the reply ends or expires" {
+    if (comptime host_target.is_wasm) return;
+    const sender = try Sender.start(std.testing.allocator, "unused");
+    defer std.testing.allocator.destroy(sender);
+    defer sender.stop(0);
+    for ([_]bool{ false, true }) |expire| {
+        var handles: [2]std.posix.fd_t = undefined;
+        if (std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &handles) != 0) return error.SocketPairFailed;
+        defer _ = std.c.close(handles[1]);
+        sender.reply = .{ .fd = handles[0], .deadline_ms = std.math.maxInt(i64) };
+        sender.advance();
+        try std.testing.expect(sender.reply != null);
+        const peer: std.Io.File = .{ .handle = handles[1], .flags = .{ .nonblocking = false } };
+        try peer.writeStreamingAll(io_mod.getIo(), "{}");
+        sender.advance();
+        try std.testing.expect(sender.reply != null);
+        if (expire) {
+            sender.reply.?.deadline_ms = 0;
+        } else {
+            try peer.writeStreamingAll(io_mod.getIo(), "\n");
+        }
+        sender.advance();
+        try std.testing.expect(sender.reply == null);
+    }
+}
+
+test "Herdr startup needs no background task" {
+    if (comptime host_target.is_wasm) return;
+    const io = io_mod.getIo();
+    var vtable = io.vtable.*;
+    vtable.concurrent = std.Io.failingConcurrent;
+    const previous = io_mod.replaceIoForTest(.{ .userdata = io.userdata, .vtable = &vtable });
+    defer io_mod.restoreIoForTest(previous);
+    const sender = try Sender.start(std.testing.allocator, "unused");
+    defer std.testing.allocator.destroy(sender);
+    defer sender.stop(0);
+}
+
+test "Herdr startup fits the sender and its four reports in 2 KiB" {
+    if (comptime host_target.is_wasm) return;
+    var memory: [2048]u8 = undefined;
+    var bounded = std.heap.FixedBufferAllocator.init(&memory);
+    const alloc = bounded.allocator();
+    const sender = try Sender.start(alloc, "unused");
+    defer alloc.destroy(sender);
+    defer sender.stop(0);
+    var pane = "w1:p1".*;
+    var client = Client{ .enabled = true, .alloc = alloc, .sender = sender, .pane_id = &pane };
+    client.reportSession("saved-session");
+    client.reportState(.idle, null);
+    client.announce();
+    try std.testing.expectEqual(@as(u64, 5), client.next_id);
+    try std.testing.expectEqual(@as(usize, 4), sender.queue.items.len);
+}
+
 test "a full Herdr queue preserves earlier reports and admits the latest state once space returns" {
-    var sender = Sender{ .path = "unused" };
-    sender.queue = .init(&sender.storage);
-    var client = Client{ .enabled = true, .sender = &sender };
+    const sender = try Sender.start(std.testing.allocator, "unused");
+    defer std.testing.allocator.destroy(sender);
+    defer sender.stop(0);
+    var client = Client{ .enabled = true, .sender = sender };
     var id = "saved-session".*;
     client.reportSession(&id);
     @memset(&id, 'x');
     for (1..queue_capacity) |_| client.reportState(.working, null);
     client.reportStateIfChanged(.idle, null);
     try std.testing.expectEqual(State.working, client.last_report.state.?);
-    const first = try sender.queue.getOne(std.testing.io);
-    try std.testing.expect(std.mem.find(u8, first.bytes[0..first.len], "saved-session") != null);
+    const first = sender.queue.orderedRemove(0);
+    defer std.testing.allocator.free(first.bytes);
+    try std.testing.expect(std.mem.find(u8, first.bytes, "saved-session") != null);
     client.reportStateIfChanged(.idle, null);
-    sender.queue.close(std.testing.io);
+    try std.testing.expectEqual(queue_capacity, sender.queue.items.len);
     try std.testing.expectEqual(State.idle, client.last_report.state.?);
     for (1..queue_capacity) |_| {
-        const line = try sender.queue.getOne(std.testing.io);
-        try std.testing.expect(std.mem.find(u8, line.bytes[0..line.len], "working") != null);
+        const line = sender.queue.orderedRemove(0);
+        defer std.testing.allocator.free(line.bytes);
+        try std.testing.expect(std.mem.find(u8, line.bytes, "working") != null);
     }
-    const last = try sender.queue.getOne(std.testing.io);
-    try std.testing.expect(std.mem.find(u8, last.bytes[0..last.len], "idle") != null);
+    const last = sender.queue.orderedRemove(0);
+    defer std.testing.allocator.free(last.bytes);
+    try std.testing.expect(std.mem.find(u8, last.bytes, "idle") != null);
 }
 
 test "shouldEnable requires both socket path and pane id" {

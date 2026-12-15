@@ -8,7 +8,8 @@ Reporter current-block Responsive
 Reporter design-a -
 Reporter design-b -
 Reporter mutant-order Ordered
-Reporter mutant-join Joined
+Reporter mutant-close ClosedBeforeRelease
+Reporter mutant-wait Responsive
 Reporter simulate-ideal simulate $sim
 Reporter simulate-nonideal simulate $sim
 EOF

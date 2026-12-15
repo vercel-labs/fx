@@ -60,9 +60,9 @@ Ids == <<${ids.join(",")}>>
 Step == IF issued < Limit THEN Post
         ELSE IF pending # <<>> /\\ sending = 0 THEN Start /\\ sending' = Ids[last+1]
         ELSE IF sending # 0 THEN Finish
-        ELSE Close \\/ Join \\/ (Release /\\ last' = Ids[issued+1]) \\/ (phase = "released" /\\ UNCHANGED vars)
+        ELSE Close \\/ CloseSocket \\/ (Release /\\ last' = Ids[issued+1]) \\/ (phase = "released" /\\ UNCHANGED vars)
 ====\n`);
-  writeFileSync(join(artifacts, "trace.cfg"), `INIT Init\nNEXT Step\nCONSTANTS Mode = "fifo" Capacity = 8 Limit = 4 Slow = FALSE\nINVARIANTS Ordered Bounded Joined\n`);
+  writeFileSync(join(artifacts, "trace.cfg"), `INIT Init\nNEXT Step\nCONSTANTS Mode = "fifo" Capacity = 8 Limit = 4 Slow = FALSE\nINVARIANTS Ordered Bounded ClosedBeforeRelease\n`);
   const result = await runTlc(artifacts, "Observed", "trace.cfg", ["Reporter.tla"], join(TLA_ROOT, "herdr"));
   expect(result.exitCode, result.output).toBe(0);
 }, 30_000);
