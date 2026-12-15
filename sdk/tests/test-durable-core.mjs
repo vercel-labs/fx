@@ -10,7 +10,7 @@ import { strict as assert } from "node:assert";
 import { mkdtemp, readdir, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createDurableAgentFactory, extendLogView, foldSessionLog, handoffEntries, memory, wakeHandler } from "../durable.js";
+import { checkpointEntry, createDurableAgentFactory, extendLogView, foldSessionLog, handoffEntries, memory, messageEntries, wakeHandler } from "../durable.js";
 import { world } from "../durable/world.mjs";
 import { burstHarness, burstWord, slowChunkWrites, watchStreamWrites } from "./ui-order-fixtures.mjs";
 
@@ -789,6 +789,114 @@ test("a retried message runs its turn once", async () => {
   assert.equal(ran.length - before, 3, "the retry ran nothing");
   await agent.close();
 });
+
+// A harness whose turns are one record each, with a checkpoint saved after
+// every turn, as fx's engine saves one once its records pass a size: the
+// session's checkpoints then go past every message id a checkpoint lists in
+// order. Each turn it starts is in `turns`, with its input.
+function checkpointingHarness(turns) {
+  return () => ({
+    async open({ store }) {
+      await store.load();
+      let key = 0;
+      const turn = (turnId, input) => {
+        turns.push({ turnId, input });
+        const result = (async () => {
+          const { cursor } = await store.append({ idempotencyKey: `${turnId}:${key++}`, data: encoder.encode(JSON.stringify(input)), marks: [{ start: turnId }, { end: true }] });
+          await store.saveCheckpoint({ through: cursor, data: encoder.encode("[]") });
+          return { stopReason: "end_turn", usage: {} };
+        })();
+        return { result, steer: async () => {}, cancel() {}, async *[Symbol.asyncIterator]() {} };
+      };
+      return {
+        prompt: (input, { turnId }) => turn(turnId, input),
+        resume() { throw new Error("no turn is left open"); },
+        get openTurn() { return null; },
+        settled: async () => {},
+        saveCheckpoint: async () => {},
+        exportCheckpoint: async () => encoder.encode("[]"),
+        close: async () => {},
+      };
+    },
+  });
+}
+
+if (durabilityKind === "memory") {
+  // A checkpoint listed only the newest 256 ids, so a retry of an older one
+  // ran its turn again, and a delivery that looked at the log again once its
+  // id was gone ran a turn with no prompt (`tests/tla/sdk/IdRetention.tla`).
+  test("a retried prompt runs nothing new after any number of turns, before and after a restart", async () => {
+    const turns = [];
+    const createCheckpointing = createDurableAgentFactory({ harness: checkpointingHarness(turns), defaultDurability: async () => memory(), name: "createCheckpointingAgent" });
+    const durability = memory();
+    let agent = createCheckpointing({ durability });
+    try {
+      let session = agent.session("many-turns");
+      const total = 300;
+      for (let index = 0; index < total; index += 1) await session.prompt(`turn ${index}`, { messageId: `m${index}` }).result;
+      const prompts = Array.from({ length: total }, (_, index) => `turn ${index}`);
+      assert.deepEqual(turns.map(({ input }) => input), prompts, "each prompt ran one turn, its own, and no delivery ran an empty one");
+      for (const messageId of ["m0", `m${total - 1}`]) {
+        const again = await session.prompt("changed", { messageId }).result;
+        assert.equal(again.stopReason, "end_turn");
+        assert.equal(again.repeated, true, `a retry of ${messageId} reports its turn's outcome`);
+      }
+      await agent.close();
+      agent = createCheckpointing({ durability });
+      session = agent.session("many-turns");
+      assert.equal((await session.prompt("changed", { messageId: "m0" }).result).repeated, true, "a retry after a restart reports its turn's outcome");
+      assert.deepEqual(turns.map(({ input }) => input), prompts, "no retry ran a turn");
+    } finally {
+      await agent.close();
+    }
+  });
+
+  test("a checkpoint keeps every id the session took, with its kind, and none a turn holds", () => {
+    const entries = [];
+    let head = null;
+    const append = (entry) => {
+      const cursor = String(entries.length + 1);
+      entries.push({ cursor, entry: { ...entry, ...(entry.k === "record" ? { a: head } : {}) } });
+      if (entry.k === "record") head = cursor;
+    };
+    const fold = () => {
+      const last = entries.findLastIndex(({ entry }) => entry.k === "checkpoint");
+      return foldSessionLog(last < 0 ? entries : entries.slice(Number(entries[last].entry.through)));
+    };
+    const input = (type, messageId) => ({ k: "input", key: `${type}:${messageId}`, type, messageId, input: messageId });
+    append(input("steer", "s-old"));
+    append({ k: "record", marks: [{ accepted: "s-old" }, { placed: "s-old" }] });
+    append(input("prompt", "p-old"));
+    append({ k: "record", marks: [{ start: "p-old" }, { end: true }] });
+    append(input("steer", "s-held"));
+    append({ k: "record", marks: [{ start: "open" }, { accepted: "s-held" }] });
+    for (let index = 0; index < 300; index += 1) append({ k: "record", marks: [{ start: `filler-${index}` }] });
+    append(checkpointEntry(fold(), { through: head, data: "", lease: null }));
+    const after = fold();
+    assert.equal(after.recent.includes("p-old"), false, "the old prompt is past the ordered list");
+    assert.equal(after.taken("p-old"), true);
+    assert.equal(after.consumedKind("p-old"), "prompt");
+    assert.equal(after.taken("s-old"), true);
+    assert.equal(after.consumedKind("s-old"), "steer");
+    assert.equal(after.taken("filler-0"), true);
+    assert.equal(after.taken("never-sent"), false);
+    assert.deepEqual(messageEntries(after, { type: "prompt", messageId: "p-old", input: "again" }), [], "a retry of an old prompt writes nothing");
+    assert.equal(after.consumedKind("s-old") === "steer" && after.taken("s-old"), true, "an old steer's id still names a steer");
+    // The held steer is past the ordered list too, yet only `held` keeps it,
+    // so its withdrawal hands it back.
+    assert.deepEqual(after.heldIds, ["s-held"]);
+    append({ k: "record", marks: [{ withdrawn: "s-held" }, { end: true }] });
+    append(checkpointEntry(fold(), { through: head, data: "", lease: null }));
+    const withdrawn = fold();
+    assert.equal(withdrawn.taken("s-held"), false);
+    assert.deepEqual(withdrawn.unconsumed.map(({ messageId }) => messageId), ["s-held"], "the withdrawn steer waits again");
+    // A checkpoint from before `older` was kept still folds, with its list.
+    const { older: _older, olderSteers: _olderSteers, ...plain } = checkpointEntry(after, { through: head, data: "", lease: null });
+    const legacy = foldSessionLog([{ cursor: "1", entry: plain }]);
+    assert.equal(legacy.taken("filler-299"), true);
+    assert.equal(legacy.taken("p-old"), false);
+  });
+}
 
 // A step a test holds until it lets it go.
 function holdStep(word) {
