@@ -319,7 +319,7 @@ pub fn release(slot: Slot) void {
 /// SIGKILL while it is listed, so a pass that came first still finds it,
 /// then its listing ends, then it is reaped, and until then its pid names
 /// only it (`tests/tla/recovery/HeadlessClose.tla` `CloseStop`). SIGKILL
-/// cannot be ignored, so the blocking reap returns. A child that leads a
+/// cannot be ignored, so the wait for its exit returns. A child that leads a
 /// group of its own takes its group with it. No signal goes to a pid that no
 /// longer names the child: a child its caller reaped already (`child.id`
 /// null), or one the kernel collected itself under an inherited ignored
@@ -349,11 +349,29 @@ pub fn killAndReap(child: *std.process.Child, slot: Slot, label: []const u8) voi
         .supervisor, .terminal, .connection => unreachable,
     };
     release(slot);
-    // A failed kill could leave the reap blocked forever, and a child the
-    // kernel collected meanwhile leaves nothing to reap.
-    if (!killed or !namesChild(pid)) return;
+    // A failed kill could leave the wait blocked forever.
+    if (!killed) return;
+    awaitExit(pid);
+    // A child the kernel collected meanwhile leaves nothing to reap.
+    if (!process_tree.exitedChildIsUncollected(pid)) return;
     if (builtin.is_test) if (test_before_reap) |hook| hook(pid);
-    child_wait.reapBlocking(pid);
+    var status: c_int = undefined;
+    var system: child_wait.SystemWaitpid = .{};
+    _ = child_wait.pollExit(pid, &status, &system);
+}
+
+/// Waits, without a cancel, until `pid`, a child of fx, no longer runs, and
+/// collects nothing. While the kernel collects fx's children, macOS answers
+/// a blocking wait for one child only once every child of fx has ended, so
+/// the child is looked at in steps then; otherwise one blocking wait wakes
+/// the moment it exits.
+fn awaitExit(pid: std.posix.pid_t) void {
+    if (process_tree.kernelCollectsExitedChildren()) {
+        while (process_tree.childIsRunning(pid)) pause();
+        return;
+    }
+    // A wait that cannot run finds a child that is gone, which the caller gives up.
+    _ = process_tree.waitUntilExitedUncollected(pid) catch {};
 }
 
 /// Sends SIGKILL to `pid` alone. False when the kill failed for a reason
@@ -394,8 +412,7 @@ pub fn terminateAndReap(child: *std.process.Child, slot: Slot, label: []const u8
             // ESRCH: the child and its group are gone, which the wait below finds.
             std.posix.kill(target, signal) catch |err| debug_trace.logf("process", "{s} child signal failed sig={t} err={s}", .{ label, signal, @errorName(err) });
         }
-        // A wait that cannot run finds a child that is gone, which `killAndReap` gives up.
-        _ = process_tree.waitUntilExitedUncollected(pid) catch {};
+        awaitExit(pid);
     }
     killAndReap(child, slot, label);
 }
@@ -443,15 +460,14 @@ pub fn waitAndReap(io: std.Io, child: *std.process.Child, slot: Slot) (error{Wai
     return reapAndClose(io, child, slot);
 }
 
-/// `waitAndReap` in one blocking wait with no cancel, which wakes the moment
-/// the child exits: for a thread of its own that may wait as long as the
-/// child runs. A stop of the child, or a close's pass that finds it listed,
-/// ends the wait.
+/// `waitAndReap` with no cancel, in one blocking wait that wakes the moment
+/// the child exits (`awaitExit`): for a thread of its own that may wait as
+/// long as the child runs. A stop of the child, or a close's pass that finds
+/// it listed, ends the wait.
 pub fn waitAndReapBlocking(io: std.Io, child: *std.process.Child, slot: Slot) error{WaitFailed}!std.process.Child.Term {
     if (comptime !can_start) return reapAndClose(io, child, slot);
     const pid = child.id orelse return reapAndClose(io, child, slot);
-    // A wait that cannot run finds a child that is gone, which the collect gives up.
-    _ = process_tree.waitUntilExitedUncollected(pid) catch {};
+    awaitExit(pid);
     return reapAndClose(io, child, slot);
 }
 
@@ -1705,6 +1721,15 @@ test "killAndReap sends no signal to a child the kernel collected under an ignor
 
 test "killAndReap ends a running group leader under an ignored SIGCHLD by its group, never by its pid the kernel may free" {
     const io = std.testing.io;
+    // Another child of fx that runs until the test ends it, as fx's terminals
+    // and servers do: while the kernel collects fx's children, macOS answers
+    // a blocking wait for one child only once this one has ended too.
+    const sibling = try spawn(io, .{ .argv = &.{"cat"}, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore }, .{});
+    var sibling_child = sibling.child;
+    defer {
+        killAndReap(&sibling_child, sibling.slot, "test sibling");
+        closePipes(io, &sibling_child);
+    }
     const ignored = IgnoredChildSignal.begin();
     defer ignored.restore();
     const spawned = try spawn(io, sleeperOptions(0), .{});
