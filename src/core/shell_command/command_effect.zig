@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin_commands = @import("../../builtins/commands.zig");
 const command_lex = @import("command_lex.zig");
 const env_settings = @import("../config/env_settings.zig");
+const experiment_build = @import("../config/experiment_build.zig");
 const experiments = @import("../config/experiments.zig");
 const packed_words = @import("../shared/packed_words.zig");
 const safe_git = @import("safe_git.zig");
@@ -120,7 +121,7 @@ fn reversibleAutoStage(raw_tokens: []const command_lex.ArgvToken) bool {
     if (std.mem.eql(u8, executable, "zig")) {
         return words.len > 0 and std.mem.eql(u8, words[0].value, "build");
     }
-    if (std.mem.eql(u8, executable, "fx")) return readsCurrentSession(words) or asksSessionInfo(words) or setsSessionStatus(words);
+    if (experiment_build.included and std.mem.eql(u8, executable, "fx")) return readsCurrentSession(words) or asksSessionInfo(words) or setsSessionStatus(words);
     return false;
 }
 

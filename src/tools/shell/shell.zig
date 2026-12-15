@@ -1138,7 +1138,7 @@ test "only a command that runs on this machine reaches the fx mcp call bridge" {
 fn registerWithBridge(ctx: tool_dispatch.DispatchContext) ?*mcp_call_bridge.Registration {
     if (comptime !mcp_call_bridge.supported) return null;
     const agent = ctx.mcp_call_agent orelse return null;
-    return mcp_call_bridge.register(agent, ctx.mcp_call_row, ctx.mcp_call_root_user_intent_context, .{
+    return mcp_call_bridge.registerForBuild(experiment_build.included, agent, ctx.mcp_call_row, ctx.mcp_call_root_user_intent_context, .{
         .chat = ctx.program_identity.session_id,
         .agent = ctx.program_identity.agent,
         .workspace_root = if (ctx.workspace_root.len > 0) ctx.workspace_root else null,

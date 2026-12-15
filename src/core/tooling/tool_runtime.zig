@@ -52,6 +52,7 @@ const command_replay_store = @import("../session/command_replay_store.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const error_words = @import("../shared/error_words.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
+const experiment_build = @import("../config/experiment_build.zig");
 const experiments = @import("../config/experiments.zig");
 const mcp_access_policy = @import("../mcp/access_policy.zig");
 const tool_admission = @import("tool_admission.zig");
@@ -1023,7 +1024,7 @@ fn executeRegisteredTool(
     // A command reaches the bridge when the session has MCP tools, and with
     // the child_cooperation experiment always, so `fx session info` can ask
     // about its session; its `fx mcp call` then finds no MCP tool.
-    if (has_mcp_tools or experiments.on(.child_cooperation)) {
+    if (has_mcp_tools or (experiment_build.included and experiments.on(.child_cooperation))) {
         dispatch_ctx.mcp_call_agent = ctx.mcp_call_agent;
         dispatch_ctx.mcp_call_root_user_intent_context = ctx.root_user_intent_context;
         dispatch_ctx.mcp_call_row = if (ctx.output_chunk_lifecycle_id) |id|
@@ -1112,7 +1113,7 @@ const McpCallBridgeState = struct {
             .authorize_fn = authorizeBridgeCall,
             .call_fn = runBridgeCall,
             .lookup_fn = lookupBridge,
-            .status_fn = if (self.runtime.on_command_status != null) showBridgeStatus else null,
+            .status_fn = if (experiment_build.included and self.runtime.on_command_status != null) showBridgeStatus else null,
         };
     }
 };
