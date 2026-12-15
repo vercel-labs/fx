@@ -2327,6 +2327,32 @@ if (durabilityKind !== "memory") {
     assert.ok(counts.reads > 0, "reading the view read the stream");
     await agent.close();
   });
+
+  test("a prompt's signal holds no read of the session stream, and its abort still cancels a turn nobody reads", async () => {
+    const [durability, counts] = countingStreamReads(await durabilityFor());
+    const agent = createAgent({ durability });
+    const session = agent.session();
+    const unused = holdStep("alpha-1");
+    const aborted = holdStep("beta-1");
+    try {
+      const first = session.prompt("alpha", { messageId: "turn-a", signal: new AbortController().signal });
+      await unused.holding;
+      assert.equal(counts.reads, 0, "a running turn whose signal never aborts read nothing");
+      unused.release();
+      const controller = new AbortController();
+      const second = session.prompt("beta", { messageId: "turn-b", signal: controller.signal });
+      await aborted.holding;
+      assert.equal(counts.reads, 0, "nothing read the session stream");
+      // The held step ends only when the turn is cancelled.
+      controller.abort();
+      assert.equal((await second.result).stopReason, "cancelled");
+      assert.equal((await first.result).stopReason, "end_turn");
+    } finally {
+      unused.release();
+      aborted.release();
+      await agent.close();
+    }
+  });
 }
 
 // Runs one burst turn on `durability`, with the chunk write of each word in

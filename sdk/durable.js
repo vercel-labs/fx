@@ -2708,6 +2708,9 @@ const retryEndWaitMs = 30_000;
 // the stream; a resume learns its turn from the first one the stream shows.
 // The stream is read only once something reads the view, its events,
 // `readable` or `result`, so a prompt nobody follows holds no read open.
+// `turnEnds` gives each view's outcome without reading it: it settles once a
+// reader of the view saw the turn end, and never while nobody reads.
+const turnEnds = new WeakMap();
 function turnView({ messageId, resumeRequest = null, start }) {
   // A retried turn reports the outcome of the turn its id already ran.
   let repeated = false;
@@ -2819,7 +2822,7 @@ function turnView({ messageId, resumeRequest = null, start }) {
       }
     }
   }
-  return {
+  const view = {
     get messageId() { return id; },
     get result() {
       follow();
@@ -2848,6 +2851,8 @@ function turnView({ messageId, resumeRequest = null, start }) {
       });
     },
   };
+  turnEnds.set(view, result);
+  return view;
 }
 
 /**
@@ -3330,12 +3335,15 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
           if (signal !== undefined && !signal.aborted) {
             // The prompt's own cancel: it stops this turn whether it runs or
             // still waits, and never a later one. A prompt whose send had not
-            // begun is never stored, so it needs none.
+            // begun is never stored, so it needs none. Its listener goes once
+            // a reader of the view saw the turn end; listening reads nothing,
+            // so for a turn nobody reads it stays until the signal aborts, and
+            // a cancel of a turn that ended is spent at once.
             const stop = () => {
               if (progress.sent) void send({ type: "cancel", messageId: newId("cnl"), target: messageId }).catch(() => {});
             };
             signal.addEventListener("abort", stop, { once: true });
-            void turn.result.finally(() => signal.removeEventListener("abort", stop)).catch(() => {});
+            void turnEnds.get(turn).finally(() => signal.removeEventListener("abort", stop)).catch(() => {});
           }
           return turn;
         },
