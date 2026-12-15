@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
+const json_depth = @import("../shared/json_depth.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const pathing = @import("../workspace/pathing.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -13,10 +14,12 @@ const trust_file_name = @import("../hooks_host/hooks_host.zig").trust.trust_file
 
 /// What a file tool's target is. For `settings`, a change needs the person only when it changes a key in
 /// `authority_keys`.
-pub const Control = file_mutation_contract.ControlFile;
+const Control = file_mutation_contract.ControlFile;
 
 /// The keys of `settings.json` that hold trust or limits, read at the top level and under every
-/// `workspaces["<root>"]`. A change to any other key is a preference of the person's and is admitted as before.
+/// `workspaces["<root>"]`: what the agent may do, which hooks and MCP servers run, where prompts, credentials, and
+/// secrets go, where the remote runner copies the repository, and which fx build installs itself. A change to any
+/// other key is a preference of the person's and is admitted as before.
 pub const authority_keys = [_][]const u8{
     "permission_mode",
     "permission",
@@ -33,6 +36,11 @@ pub const authority_keys = [_][]const u8{
     "env_allow",
     "yolo_acknowledged",
     "gateway_endpoint",
+    "credential_source",
+    "sandbox_team",
+    "sandbox_project",
+    "auto_upgrade",
+    "update_channel",
 };
 
 /// The files in fx's folder (`~/.fx`, or `$FX_HOME`) that every change to needs the person.
@@ -320,8 +328,14 @@ fn isInside(folder: []const u8, target: []const u8) bool {
 /// Whether changing `settings.json` from `before` (null when it does not exist) to `after` changes a key in
 /// `authority_keys`, at the top level or under any `workspaces` entry. Text that does not parse as one JSON object
 /// counts as a change on the side that has it: fx cannot tell what such a file would grant, so the person decides.
-/// An unreadable `before` reads as empty, so a new file that sets any of the keys counts as a change.
+/// An unreadable `before` reads as empty, so a new file that sets any of the keys counts as a change. Text on either
+/// side that nests deeper than `json_depth.max_depth` counts as a change: the comparison recurses, so fx does not
+/// compare it, and fx's loader may still read it.
 pub fn settingsChangeNeedsPerson(alloc: std.mem.Allocator, before: ?[]const u8, after: []const u8) !bool {
+    if (json_depth.exceeds(after)) return true;
+    if (before) |text| {
+        if (json_depth.exceeds(text)) return true;
+    }
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -492,6 +506,27 @@ test "a settings change needs the person only when it changes an authority key" 
     ));
 }
 
+test "a settings change to where fx copies the repository, which credential it sends, or which build it installs needs the person" {
+    const alloc = std.testing.allocator;
+    const base =
+        \\{"theme":"dark","workspaces":{"/w":{"effort":"low"}}}
+    ;
+    for ([_][]const u8{ "sandbox_team", "sandbox_project", "credential_source", "auto_upgrade", "update_channel" }) |key| {
+        var top_buffer: [256]u8 = undefined;
+        var top: std.Io.Writer = .fixed(&top_buffer);
+        try top.print("{{\"theme\":\"dark\",\"{s}\":\"x\",\"workspaces\":{{\"/w\":{{\"effort\":\"low\"}}}}}}", .{key});
+        var space_buffer: [256]u8 = undefined;
+        var space: std.Io.Writer = .fixed(&space_buffer);
+        try space.print("{{\"theme\":\"dark\",\"workspaces\":{{\"/w\":{{\"effort\":\"low\",\"{s}\":\"x\"}}}}}}", .{key});
+        for ([_][]const u8{ top.buffered(), space.buffered() }) |after| {
+            std.testing.expect(try settingsChangeNeedsPerson(alloc, base, after)) catch |err| {
+                std.debug.print("after {s}\n", .{after});
+                return err;
+            };
+        }
+    }
+}
+
 test "a change to env_allow needs the person, at the top level and under a workspace" {
     const alloc = std.testing.allocator;
     const base =
@@ -544,6 +579,70 @@ test "a new or unreadable settings file needs the person when fx cannot tell wha
     try std.testing.expect(!try settingsChangeNeedsPerson(alloc, "broken",
         \\{"theme":"dark"}
     ));
+}
+
+test "settings text nested deeper than fx compares counts as a change, on either side, and never crashes fx" {
+    const alloc = std.testing.allocator;
+    const at_limit = "{\"hooks\":" ++ text_utils.repeat("[", json_depth.max_depth - 1) ++ text_utils.repeat("]", json_depth.max_depth - 1) ++ "}";
+    const past_limit = "{\"hooks\":" ++ text_utils.repeat("[", json_depth.max_depth) ++ text_utils.repeat("]", json_depth.max_depth) ++ "}";
+    try std.testing.expect(!try settingsChangeNeedsPerson(alloc, at_limit, at_limit));
+    try std.testing.expect(try settingsChangeNeedsPerson(alloc, past_limit, past_limit));
+    // fx's loader may still read a deep file, so a change that drops its rules is a change too.
+    try std.testing.expect(try settingsChangeNeedsPerson(alloc, past_limit,
+        \\{"theme":"dark"}
+    ));
+
+    // Deep enough to overflow a recursive comparison's stack: a settings.json of under 64 KiB once crashed fx here.
+    const levels = 1_000_000;
+    const deep = try alloc.alloc(u8, "{\"hooks\":".len + 2 * levels + 1);
+    defer alloc.free(deep);
+    @memcpy(deep[0.."{\"hooks\":".len], "{\"hooks\":");
+    @memset(deep["{\"hooks\":".len..][0..levels], '[');
+    @memset(deep["{\"hooks\":".len + levels ..][0..levels], ']');
+    deep[deep.len - 1] = '}';
+    try std.testing.expect(try settingsChangeNeedsPerson(alloc, deep, deep));
+}
+
+/// The most bytes of each settings text that `fuzzSettingsChange` reads: fx's limit for a settings file.
+const control_file_settings_buffer_bytes = 64 * 1024;
+
+/// Reads a settings file's text before a change, then after it. Text that fx cannot read as one object always needs
+/// the person, and the same readable text on both sides never does.
+fn fuzzSettingsChange(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    const before_buffer = try alloc.alloc(u8, control_file_settings_buffer_bytes);
+    defer alloc.free(before_buffer);
+    const after_buffer = try alloc.alloc(u8, control_file_settings_buffer_bytes);
+    defer alloc.free(after_buffer);
+    const before = before_buffer[0..smith.slice(before_buffer)];
+    const after = after_buffer[0..smith.slice(after_buffer)];
+    const needs_person = try settingsChangeNeedsPerson(alloc, before, after);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const readable = !json_depth.exceeds(after) and try parseObject(arena_state.allocator(), after) != null;
+    if (!readable) try std.testing.expect(needs_person);
+    if (readable) try std.testing.expect(!try settingsChangeNeedsPerson(alloc, after, after));
+}
+
+test "a settings change is judged on fuzzed text before and after it, and text fx cannot read needs the person" {
+    const seed = @import("fuzz_seed");
+    const deep = "{\"hooks\":" ++ text_utils.repeat("[", 300) ++ text_utils.repeat("]", 300) ++ "}";
+    try std.testing.fuzz({}, fuzzSettingsChange, .{
+        .corpus = &([_][]const u8{
+            seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "" } }),
+            seed.encode(&.{ .{ .bytes = "{\"theme\":\"dark\"}" }, .{ .bytes = "{\"theme\":\"light\"}" } }),
+            seed.encode(&.{ .{ .bytes = "{\"permission_mode\":\"ask\"}" }, .{ .bytes = "{\"permission_mode\":\"full-access\"}" } }),
+            seed.encode(&.{ .{ .bytes = "{\"workspaces\":{\"/w\":{\"hooks\":{\"a\":1}}}}" }, .{ .bytes = "{\"workspaces\":{\"/w\":{\"hooks\":{\"a\":2}}}}" } }),
+            seed.encode(&.{ .{ .bytes = "{\"workspaces\":[1]}" }, .{ .bytes = "{\"workspaces\":{\"/w\":7}}" } }),
+            seed.encode(&.{ .{ .bytes = "{\"a\":1,\"a\":2}" }, .{ .bytes = "[1]" } }),
+            seed.encode(&.{ .{ .bytes = "{\"experimental\":{\"hooks\":1.5e300}}" }, .{ .bytes = "{\"experimental\":{\"hooks\":123456789012345678901234567890}}" } }),
+            seed.encode(&.{ .{ .bytes = deep }, .{ .bytes = deep } }),
+        } ++ @import("fuzz_corpus").control_file_settings.*),
+    });
+}
+
+test "every saved input of the control_file_settings fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").control_file_settings, control_file_settings_buffer_bytes);
 }
 
 test "profile files and project hooks files are named by their place" {
