@@ -2451,7 +2451,7 @@ fn fileToolActivityKind(tool: []const u8) types.ToolActivityKind {
 /// (RULES.md R4.6), shortened between escapes when long. An already encoded
 /// `display_path` comes out the same, since its escapes are printable.
 fn rowPath(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
-    return (try text_utils.encodeTerminalSafe(arena, path, max_row_path_bytes)).bytes;
+    return (try text_utils.encodeTerminalSafeInline(arena, path, max_row_path_bytes)).bytes;
 }
 
 /// The arguments a file row carries: the path alone, never the change's content.
