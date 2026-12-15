@@ -11997,6 +11997,168 @@ test "compact tool rows keep a second sequence when the last command makes both 
     try checkCompactGroup(92, &.{ pwd, list, read, pwd, list }, false, 4, "└ Ran pwd, ls · 2 calls");
 }
 
+test "compact tool rows join a plain progress command with an earlier running command before paint" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 60, 15, 3);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+
+    const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const first_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "send-1" };
+    const first_cmd = "sh ./rexboard/send.sh 925 \"note\" | tail -1;";
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = first_id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"sh ./rexboard/send.sh 925 \\\"note\\\" | tail -1;\"}",
+    } });
+    try h.shell.setToolCommandMetadata(alloc, first_id, first_cmd, "Ran");
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{
+        .id = first_id,
+        .text = "Running " ++ first_cmd,
+    } });
+    try std.testing.expectEqual(@as(usize, 1), try paintCompactGroup(&h, 1));
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = first_id,
+        .outcome = .{ .kind = .completed, .summary = "Running " ++ first_cmd },
+    } });
+    try std.testing.expectEqual(@as(usize, 1), try paintCompactGroup(&h, 1));
+
+    const second_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "send-2" };
+    const second_cmd = "API_KEY=FAKEVALUE1234567890abc sh ./rexboard/send.sh 926 \"hi\"";
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = second_id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"API_KEY=[redacted] sh ./rexboard/send.sh 926 \\\"hi\\\"\"}",
+        .own_arguments_json = "{\"action\":\"run\",\"command\":\"API_KEY=FAKEVALUE1234567890abc sh ./rexboard/send.sh 926 \\\"hi\\\"\"}",
+    } });
+    try h.shell.setToolCommandMetadata(alloc, second_id, second_cmd, "Ran");
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{
+        .id = second_id,
+        .text = "Running " ++ second_cmd,
+    } });
+    try std.testing.expectEqual(@as(usize, 1), try paintCompactGroup(&h, 1));
+    try expectGridContains(&h, "● Running sh send.sh · 2 calls");
+
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = second_id,
+        .outcome = .{ .kind = .completed, .summary = "Running " ++ second_cmd },
+    } });
+    try std.testing.expectEqual(@as(usize, 1), try paintCompactGroup(&h, 1));
+    try expectGridContains(&h, "● Running sh send.sh · 2 calls");
+}
+
+test "compact tool rows keep a refused command when a different command follows and Ctrl+O shows every attempt" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 92, 20, 3);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+
+    const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const read_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "read-1" };
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = read_id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+        .arguments_json = "{\"path\":\"a.txt\"}",
+    } });
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = read_id,
+        .outcome = .{ .kind = .completed, .summary = "Read a.txt" },
+    } });
+    _ = try paintCompactGroup(&h, 1);
+
+    const refused_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "refused-1" };
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = refused_id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf RETRY_OK\",\"profile\":\"clean\",\"tty\":true}",
+    } });
+    try h.shell.setToolCommandMetadata(alloc, refused_id, "printf RETRY_OK", "Ran");
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = refused_id,
+        .outcome = .{ .kind = .failed, .summary = "Failed printf RETRY_OK · 1 invalid field" },
+        .result = "{\"error\":{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"Choose either profile or shell.\"]}}",
+    } });
+    _ = try paintCompactGroup(&h, 3);
+    try expectGridContains(&h, "Couldn't run printf RETRY_OK");
+
+    const other_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "other-1" };
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = other_id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf OTHER_OK\"}",
+    } });
+    try h.shell.setToolCommandMetadata(alloc, other_id, "printf OTHER_OK", "Ran");
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = other_id,
+        .outcome = .{ .kind = .completed, .summary = "Ran printf OTHER_OK" },
+    } });
+    try std.testing.expectEqual(@as(usize, 4), try paintCompactGroup(&h, 4));
+    try expectGridContains(&h, "├ Couldn't run printf RETRY_OK");
+    try expectGridContains(&h, "└ Ran printf OTHER_OK");
+
+    const retry_id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "retry-1" };
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = retry_id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf RETRY_OK\"}",
+    } });
+    try h.shell.setToolCommandMetadata(alloc, retry_id, "printf RETRY_OK", "Ran");
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = retry_id,
+        .outcome = .{ .kind = .completed, .summary = "Ran printf RETRY_OK" },
+    } });
+    try std.testing.expectEqual(@as(usize, 4), try paintCompactGroup(&h, 4));
+    try expectGridContains(&h, "├ Couldn't run printf RETRY_OK");
+    try expectGridContains(&h, "└ Ran printf · 2 calls");
+
+    var projection = try h.shell.buildFullTranscriptProjection(alloc, null);
+    defer projection.deinit(alloc);
+    const full = try full_transcript_screen.renderProjectionViewportSourceInterruptible(
+        alloc,
+        &projection,
+        null,
+        h.shell.layout.cols,
+        64,
+        0,
+        null,
+    );
+    defer alloc.free(full);
+    var plain: std.ArrayList(u8) = .empty;
+    defer plain.deinit(alloc);
+    var i: usize = 0;
+    while (i < full.len) {
+        const next = display_width.ansiSequenceEnd(full, i);
+        if (next != i) {
+            i = next;
+            continue;
+        }
+        try plain.append(alloc, full[i]);
+        i += 1;
+    }
+    errdefer std.debug.print("full plain:\n{s}\n", .{plain.items});
+    try std.testing.expect(std.mem.find(u8, plain.items, "Failed printf RETRY_OK") != null);
+    try std.testing.expect(std.mem.find(u8, plain.items, "Ran printf OTHER_OK") != null);
+    try std.testing.expect(std.mem.find(u8, plain.items, "Ran printf RETRY_OK") != null);
+}
+
 test "a started call that core has not named yet shows no tool name on the grid" {
     const alloc = std.testing.allocator;
     const edit_args = "{\"path\":\"src/tool_host.zig\",\"old_string\":\"a\",\"new_string\":\"b\"}";

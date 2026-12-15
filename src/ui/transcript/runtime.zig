@@ -1355,6 +1355,20 @@ fn lifecycleLine(alloc: Allocator, text: []const u8) ![]u8 {
     return alloc.print("{s}\n", .{text});
 }
 
+/// Ensures a progress line carries a canonical status marker (`●`) so
+/// compact projection (`entryStatus`) reads plain progress text before
+/// paint, including `fx ask`'s `Running ...` lines.
+fn lifecycleProgressLine(alloc: Allocator, text: []const u8) ![]u8 {
+    const prefix_end = leadingSgrPrefixEnd(text);
+    for ([_][]const u8{ "●", "▪", "■", "⊘", "↻" }) |marker| {
+        if (std.mem.startsWith(u8, text[prefix_end..], marker)) return lifecycleLine(alloc, text);
+    }
+    const body = std.mem.trimStart(u8, text[prefix_end..], " ");
+    const line = try alloc.print("{s}● {s}", .{ text[0..prefix_end], body });
+    defer alloc.free(line);
+    return lifecycleLine(alloc, line);
+}
+
 const LifecycleMarker = struct {
     style: []const u8,
     glyph: []const u8,
@@ -7797,7 +7811,7 @@ pub const TranscriptRuntime = struct {
             traceLateLifecycleEvent(id, "progress");
             return null;
         }
-        const line = try lifecycleLine(alloc, text);
+        const line = try lifecycleProgressLine(alloc, text);
         defer alloc.free(line);
         if (!try self.replacePinnedLifecycleStatus(
             alloc,

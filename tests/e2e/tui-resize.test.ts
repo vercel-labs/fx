@@ -2386,6 +2386,13 @@ describe.skipIf(SKIP)("tui: resize", () => {
     const history = await session.captureFullScrollback();
     expect(history).toContain("├ Searched needle ×3");
     expect(history).toContain("└ Couldn't search needle");
+    await session.resizeWindow(92, 40, 250);
+    await session.sendKeys("C-o");
+    const expanded = await session.waitForText("esc close", TIMEOUT);
+    expect((expanded.match(/Searched needle/g) ?? []).length).toBeGreaterThanOrEqual(3);
+    expect(expanded).toContain("Couldn't search needle");
+    await session.sendKeys("C-o");
+    await session.waitForComposer(TIMEOUT);
     expectEmptyStderr(stderrPath);
   }, TIMEOUT * 3);
 
