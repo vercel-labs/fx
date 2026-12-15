@@ -20,6 +20,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { awaitBoundedPending, DEFAULT_PROXY_FLUSH_TIMEOUT_MS, fxChildEnv, plainEnv, runTeardown, tapTextStream } from "./eval-helpers";
+import { reportedCount, sumOrUnknown } from "./prompt-cache-ab";
 
 const UPSTREAM = "https://ai-gateway.vercel.sh";
 
@@ -159,11 +160,12 @@ export function applyVariant(body: Record<string, unknown>, variant: Variant): v
 // ---------------------------------------------------------------------------
 // Recording proxy
 
+/** Token counts a response reported. A count it left out is null, never 0. */
 export interface Usage {
-  input: number;
-  cacheRead: number;
-  cacheWrite: number;
-  output: number;
+  input: number | null;
+  cacheRead: number | null;
+  cacheWrite: number | null;
+  output: number | null;
 }
 
 export interface RecordedRequest {
@@ -219,6 +221,7 @@ export function parseStreamToolCalls(stream: string): ResponseToolCall[] {
   return [...calls.values()].map(({ final: _, ...call }) => call);
 }
 
+/** The usage the stream's last `finish` part reports, or null when it reports no count. */
 export function parseStreamUsage(stream: string): Usage | null {
   let usage: Usage | null = null;
   for (const line of stream.split("\n")) {
@@ -226,17 +229,40 @@ export function parseStreamUsage(stream: string): Usage | null {
     try {
       const part = JSON.parse(line.slice(6));
       if (part.type !== "finish") continue;
-      const input = part.usage?.inputTokens ?? {};
-      const output = part.usage?.outputTokens ?? {};
-      usage = {
-        input: Number(typeof input === "number" ? input : (input.total ?? 0)),
-        cacheRead: Number(input.cacheRead ?? 0),
-        cacheWrite: Number(input.cacheWrite ?? 0),
-        output: Number(typeof output === "number" ? output : (output.total ?? 0)),
-      };
+      usage = usageOf(part.usage);
     } catch {}
   }
   return usage;
+}
+
+/** The counts of a response's `usage`, in either token shape, or null when it reports none. */
+export function usageOf(usage: unknown): Usage | null {
+  if (!usage || typeof usage !== "object") return null;
+  const { inputTokens, outputTokens } = usage as Record<string, unknown>;
+  const detail = (tokens: unknown, key: string) =>
+    tokens && typeof tokens === "object" ? reportedCount((tokens as Record<string, unknown>)[key]) : null;
+  const total = (tokens: unknown) => (typeof tokens === "number" ? reportedCount(tokens) : detail(tokens, "total"));
+  const counts: Usage = {
+    input: total(inputTokens),
+    cacheRead: detail(inputTokens, "cacheRead"),
+    cacheWrite: detail(inputTokens, "cacheWrite"),
+    output: total(outputTokens),
+  };
+  return Object.values(counts).every((count) => count === null) ? null : counts;
+}
+
+/** A run's token totals; each is null when one of `requests` did not report its part. */
+export function usageTotals(
+  requests: RecordedRequest[],
+): Pick<RunResult, "inputTokens" | "cacheReadTokens" | "cacheWriteTokens" | "outputTokens" | "usageMissing"> {
+  const total = (count: keyof Usage) => sumOrUnknown(requests.map((r) => r.usage?.[count] ?? null));
+  return {
+    inputTokens: total("input"),
+    cacheReadTokens: total("cacheRead"),
+    cacheWriteTokens: total("cacheWrite"),
+    outputTokens: total("output"),
+    usageMissing: requests.filter((r) => r.usage === null).length,
+  };
 }
 
 export function startProxy(
@@ -1425,13 +1451,15 @@ export interface RunResult {
   repairedCalls?: number;
   offSchemaFields: string[];
   agentRequests: number;
-  inputTokens: number;
+  /** Each token total is null when an agent request did not report its part. */
+  inputTokens: number | null;
   /** Input tokens the provider reported reading from or writing to its prompt cache. */
-  cacheReadTokens: number;
-  cacheWriteTokens: number;
-  outputTokens: number;
+  cacheReadTokens: number | null;
+  cacheWriteTokens: number | null;
+  outputTokens: number | null;
   toolsBytes: number;
   toolsHash: string | null;
+  /** Agent requests whose stream reported no usage. */
   usageMissing: number;
   durationMs: number;
   stderrTail: string;
@@ -1570,13 +1598,9 @@ export async function runOne(arm: Arm, model: string, task: Task, trial: number,
       repairedCalls: calls.filter((c) => c.repaired).length,
       offSchemaFields: [...offSchema],
       agentRequests: agent.length,
-      inputTokens: agent.reduce((sum, r) => sum + (r.usage?.input ?? 0), 0),
-      cacheReadTokens: agent.reduce((sum, r) => sum + (r.usage?.cacheRead ?? 0), 0),
-      cacheWriteTokens: agent.reduce((sum, r) => sum + (r.usage?.cacheWrite ?? 0), 0),
-      outputTokens: agent.reduce((sum, r) => sum + (r.usage?.output ?? 0), 0),
+      ...usageTotals(agent),
       toolsBytes: agent[0]?.toolsBytes ?? 0,
       toolsHash: agent[0]?.toolsHash ?? null,
-      usageMissing: agent.filter((r) => r.usage === null).length,
       durationMs: Date.now() - started,
       stderrTail: stderr.slice(-600),
       transformErrors: proxy.transformErrors,
@@ -1661,10 +1685,11 @@ export interface GroupSummary {
   repairedCalls: number;
   missedTarget: number;
   offSchema: number;
-  meanInputTokens: number;
-  meanCacheReadTokens: number;
-  meanCacheWriteTokens: number;
-  meanOutputTokens: number;
+  /** Each token mean is null when one of the group's runs left its total unknown. */
+  meanInputTokens: number | null;
+  meanCacheReadTokens: number | null;
+  meanCacheWriteTokens: number | null;
+  meanOutputTokens: number | null;
   meanRequests: number;
   toolsBytes: number;
 }
@@ -1675,7 +1700,11 @@ export function summarize(results: RunResult[], key: (r: RunResult) => string): 
   const out: Record<string, GroupSummary> = {};
   for (const name of Object.keys(groups).sort()) {
     const rs = groups[name];
-    const mean = (f: (r: RunResult) => number) => Math.round(rs.reduce((s, r) => s + f(r), 0) / rs.length);
+    // A run stored before a total was recorded leaves it unknown.
+    const mean = (f: (r: RunResult) => number | null | undefined) => {
+      const total = sumOrUnknown(rs.map((r) => f(r) ?? null));
+      return total === null ? null : Math.round(total / rs.length);
+    };
     out[name] = {
       group: name,
       runs: rs.length,
@@ -1691,8 +1720,8 @@ export function summarize(results: RunResult[], key: (r: RunResult) => string): 
       missedTarget: rs.filter((r) => r.targetCalls === 0).length,
       offSchema: rs.reduce((s, r) => s + r.offSchemaFields.length, 0),
       meanInputTokens: mean((r) => r.inputTokens),
-      meanCacheReadTokens: mean((r) => r.cacheReadTokens ?? 0),
-      meanCacheWriteTokens: mean((r) => r.cacheWriteTokens ?? 0),
+      meanCacheReadTokens: mean((r) => r.cacheReadTokens),
+      meanCacheWriteTokens: mean((r) => r.cacheWriteTokens),
       meanOutputTokens: mean((r) => r.outputTokens),
       meanRequests: Math.round((rs.reduce((s, r) => s + r.agentRequests, 0) / rs.length) * 10) / 10,
       toolsBytes: Math.max(...rs.map((r) => r.toolsBytes)),
@@ -1706,7 +1735,7 @@ export function table(rows: Record<string, GroupSummary>): string {
   const rule = "|" + " --- |".repeat(19);
   const lines = Object.values(rows).map(
     (s) =>
-      `| ${[s.group, s.runs, s.pass, s.targetCalls, s.targetErrors, s.allErrors, s.rejectedCalls, s.exitedCalls, s.repairedCalls, s.lateCalls, s.lateErrors, s.missedTarget, s.offSchema, s.meanInputTokens, s.meanCacheReadTokens, s.meanCacheWriteTokens, s.meanOutputTokens, s.meanRequests, s.toolsBytes].join(" | ")} |`,
+      `| ${[s.group, s.runs, s.pass, s.targetCalls, s.targetErrors, s.allErrors, s.rejectedCalls, s.exitedCalls, s.repairedCalls, s.lateCalls, s.lateErrors, s.missedTarget, s.offSchema, s.meanInputTokens, s.meanCacheReadTokens, s.meanCacheWriteTokens, s.meanOutputTokens, s.meanRequests, s.toolsBytes].map((cell) => cell ?? "unknown").join(" | ")} |`,
   );
   return [header, rule, ...lines].join("\n");
 }
@@ -1894,13 +1923,7 @@ async function probeOnce(body: Record<string, unknown>, model: string, prompt: s
         return { name: String(p.toolName), input };
       });
     const text = content.filter((p) => p.type === "text").map((p) => String(p.text)).join("");
-    const input = json.usage?.inputTokens;
-    const output = json.usage?.outputTokens;
-    return {
-      calls,
-      text,
-      usage: { input: Number(typeof input === "number" ? input : input?.total), cacheRead: 0, cacheWrite: 0, output: Number(typeof output === "number" ? output : output?.total) },
-    };
+    return { calls, text, usage: usageOf(json.usage) };
   }
 }
 
@@ -1995,7 +2018,7 @@ async function main(): Promise<void> {
               writeFileSync(file, JSON.stringify(result, null, 2));
               const calls = result.calls.map((c) => c.name + (c.error ? "!" : "")).join(",");
               console.log(
-                `${result.pass ? "PASS" : "FAIL"} ${arm.name.padEnd(9)} ${model.padEnd(28)} ${task.id.padEnd(18)} t${trial} in=${result.inputTokens} calls=${calls} ${result.pass ? "" : result.reason}`,
+                `${result.pass ? "PASS" : "FAIL"} ${arm.name.padEnd(9)} ${model.padEnd(28)} ${task.id.padEnd(18)} t${trial} in=${result.inputTokens ?? "unknown"} calls=${calls} ${result.pass ? "" : result.reason}`,
               );
               return result;
             });
@@ -2075,15 +2098,18 @@ async function main(): Promise<void> {
             });
     const results = await pool(jobs, Number(arg("concurrency", "8")));
     writeFileSync(join(outDir, "probe-results.json"), JSON.stringify(results, null, 2));
-    const tally: Record<string, { pass: number; runs: number; input: number }> = {};
+    const tally: Record<string, { pass: number; runs: number; inputs: Array<number | null> }> = {};
     for (const r of results as Array<any>) {
       const key = `${r.arm} ${r.model}`;
-      tally[key] ??= { pass: 0, runs: 0, input: 0 };
+      tally[key] ??= { pass: 0, runs: 0, inputs: [] };
       tally[key].runs++;
       if (r.pass) tally[key].pass++;
-      tally[key].input += r.usage?.input ?? 0;
+      tally[key].inputs.push(r.usage?.input ?? null);
     }
-    for (const [key, t] of Object.entries(tally).sort()) console.log(`${key}: ${t.pass}/${t.runs} pass, mean input ${Math.round(t.input / t.runs)}`);
+    for (const [key, t] of Object.entries(tally).sort()) {
+      const input = sumOrUnknown(t.inputs);
+      console.log(`${key}: ${t.pass}/${t.runs} pass, mean input ${input === null ? "unknown" : Math.round(input / t.runs)}`);
+    }
     return;
   }
 
