@@ -1410,7 +1410,7 @@ fn askStoppedQuestionsAgain(
         // The turn as it stands, with every answer it holds, such as one the
         // control dir gave before the turn was queued or one to a question
         // before this one, so none is lost when fx stops while this one shows.
-        try persistTurnSoFar(deps, finalization, job, within_turn_suffix.items);
+        try persistTurnSoFar(deps, finalization, job, within_turn_suffix.items, .keep);
         debug_trace.logf("agent", "event=stopped_question_asked call={s}", .{call.id});
         const execution = deps.executeToolCall(.{
             .call_allocator = arena,
@@ -6400,8 +6400,7 @@ fn appendTurnPiece(
 ) !void {
     const append = deps.append_turn_piece orelse return;
     try append(deps.ctx, piece);
-    // Every piece carries the prompt.
-    finalization.prompt_unsaved = false;
+    finalization.turn_written = true;
     if (deps.session_log_turns) finalization.turn_saved = true;
 }
 
@@ -6423,26 +6422,28 @@ fn syncBeforeSend(deps: *const AgentRuntimeDeps, step_ctx: TraceContext) !void {
 /// (D98). A resumed turn is already on disk, so callers skip it. A failed
 /// write is traced and left to the turn's later writes, which
 /// write every piece the session lacks, and never fails the turn; the first
-/// send writes it again when no checkpoint does (`prompt_unsaved`).
+/// send writes it again when no checkpoint does (`turn_written`).
 fn persistPromptAtStart(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
     job: QueuedPrompt,
     current_turn_messages: []const ChatMessage,
 ) void {
-    persistTurnSoFar(deps, finalization, job, current_turn_messages) catch |err| {
-        finalization.prompt_unsaved = true;
+    persistTurnSoFar(deps, finalization, job, current_turn_messages, .keep) catch |err| {
         debug_trace.logf("session", "event=prompt_at_start_unsaved err={s}", .{@errorName(err)});
     };
 }
 
 /// Hands the turn as `current_turn_messages` hold it to `append_turn_piece`:
-/// the user's message and every finished step.
+/// the user's message and every finished step, with `record`, the recovery
+/// module's record for the send this write goes before
+/// (`RequestRecovery.sendRecord`), or `.keep`.
 fn persistTurnSoFar(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
     job: QueuedPrompt,
     current_turn_messages: []const ChatMessage,
+    record: types.RecoveryRecordWrite,
 ) !void {
     if (deps.append_turn_piece == null) return;
     var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
@@ -6453,6 +6454,7 @@ fn persistTurnSoFar(
         .user = .{ .text = @constCast(job.prompt), .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
         .execution = try finalization.persistedExecution(arena, execution),
         .saved_execution = finalization.savedExecution(execution),
+        .recovery_record = record,
     });
 }
 
@@ -10460,7 +10462,7 @@ fn processQueuedPromptInner(
     // any tool acts.
     const fresh = !job.delivery.isSteering();
     if (deps.start_workspace_capture) |start| start(deps.ctx, fresh, .begin);
-    if (fresh and !resumed_request and job.resumed.checkpoint == null) {
+    if (!resumed_request and job.resumed.checkpoint == null) {
         persistPromptAtStart(deps, finalization, job, within_turn_suffix.items);
     }
     if (deps.start_workspace_capture) |start| start(deps.ctx, fresh, .capture);
@@ -13438,14 +13440,16 @@ fn processQueuedPromptLoop(
                     step_ctx,
                     request_recovery.sendRecord(),
                 );
-            } else {
-                // No checkpoint goes before this send, so a prompt the turn's
-                // start failed to write goes now, and fails the turn if it
-                // fails again: no request leaves before its prompt is in the
-                // log (`RULES.md` R3.4).
-                if (finalization.prompt_unsaved) try persistTurnSoFar(deps, finalization, job, within_turn_suffix.items);
-                // Its record goes on the turn that write opened.
+            } else if (finalization.turn_written or deps.append_turn_piece == null) {
                 request_recovery.flushRecord();
+            } else {
+                // No checkpoint goes before this send, and no piece of the
+                // turn reached the session in this run, so the turn goes now
+                // with the send's record, and fails if that write fails: no
+                // request leaves before its prompt and its record are in the
+                // log (`RULES.md` R3.4, `tests/tla/recovery/Resume.tla`
+                // `CrashLoopStops`).
+                try persistTurnSoFar(deps, finalization, job, within_turn_suffix.items, request_recovery.sendRecord());
             }
             try syncBeforeSend(deps, step_ctx);
             // The write just made keeps the try of a resend of fx's own, so

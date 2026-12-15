@@ -623,6 +623,42 @@ describe("configured providers", () => {
     } finally { f.close(); }
   }, 35000);
 
+  // A report's turn is a continuation turn. Its prompt reaches the parent's
+  // session log before its request leaves, as an ordinary turn's does, so a
+  // kill -9 while the request is out keeps it (RULES.md R3.4).
+  test("a report's turn on a configured provider is in the parent's session log before its request leaves", async () => {
+    const reportMarker = "child-report-marker-4881";
+    let reportOnDisk: boolean | undefined;
+    const f = fixture(async body => {
+      if (isChildRequest(body)) {
+        const refused = await hold.answer();
+        if (refused) return refused;
+        return completion(body.model, reportMarker);
+      }
+      if (isReportTurn(body)) {
+        const [parent] = rootSessionIds(f.home);
+        reportOnDisk = savedText(f.home, parent!).includes(reportMarker);
+        return completion(body.model, "report handled");
+      }
+      if (body.messages.some((message: any) => message.role === "tool")) {
+        await hold.childAsked();
+        return completion(body.model, "parent reply");
+      }
+      hold.message();
+      return toolCompletion(body.model, "subagent", { request: { action: "message", agent: "helper", message: "child-marker" } });
+    });
+    // The child answers only once the parent has saved the turn that sent its
+    // message, so its report starts the next turn instead of joining that one.
+    const hold = holdChildAnswerInOrder(f.home);
+    try {
+      const result = await runFx(["ask", "--json", "Delegate a task"], { cwd: f.workspace, env: f.env, timeoutMs: 30000 });
+      hold.check(1);
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(JSON.parse(result.stdout).output).toContain("report handled");
+      expect(reportOnDisk).toBe(true);
+    } finally { f.close(); }
+  }, 35000);
+
   test("persistent child capabilities stay bound when the parent changes providers", async () => {
     let callId = 0;
     const f = fixture(async body => {

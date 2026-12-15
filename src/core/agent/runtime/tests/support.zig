@@ -926,9 +926,12 @@ pub const FakeAgentRuntimeDeps = struct {
     /// The next pieces `append_turn_piece` takes fail, as a session log whose
     /// write does not land.
     session_log_piece_failures: usize = 0,
-    /// Wires `sync_session_log`, which returns `session_sync_error` when set.
+    /// Wires `sync_session_log`, which returns `session_sync_error` when set,
+    /// once `session_sync_error_after` syncs have passed.
     enable_session_sync: bool = false,
     session_sync_error: ?anyerror = null,
+    session_sync_error_after: usize = 0,
+    session_syncs: usize = 0,
     /// What reached the session, and each request, in order: `T` a turn
     /// piece, `S` a record the module saved, `Y` a sync of the log, and `R` a
     /// request the gateway took (`FakeGateway.send_order_to`).
@@ -1499,6 +1502,8 @@ pub const FakeAgentRuntimeDeps = struct {
             return error.SessionCommitFailed;
         }
         self.session_log_pieces += 1;
+        // A piece opens the turn on disk, so a record saved after it lands.
+        self.recovery_turn_written = true;
         self.noteSendOrder('T');
         if (progress.recovery_record == .save) {
             self.session_log_record_saves += 1;
@@ -1530,6 +1535,8 @@ pub const FakeAgentRuntimeDeps = struct {
     fn syncSessionLog(raw: *anyopaque) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.noteSendOrder('Y');
+        self.session_syncs += 1;
+        if (self.session_syncs <= self.session_sync_error_after) return;
         if (self.session_sync_error) |err| return err;
     }
 
