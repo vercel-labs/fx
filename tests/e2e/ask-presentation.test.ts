@@ -4573,6 +4573,16 @@ describe("fx ask's late probe answers and pasted text", () => {
     expect(exit).toEqual({ code: 0, signal: null });
   }
 
+  const OPEN_LINE_NOTICE = "Waiting for the end of a line before fx exits. Press Enter to go on.";
+
+  /// A paste's end marker may be forged, so fx ask reads the line after the
+  /// last one it read to its end before it exits (vercel-labs/fx/250): waits
+  /// until fx says so, then presses Enter.
+  async function pressEnterAtLineWait(pty: PtySession) {
+    expect(await pty.waitForOutput((output) => output.includes(OPEN_LINE_NOTICE), TIMEOUT)).toBe(true);
+    pty.write("\r");
+  }
+
   for (const [name, pasted] of [
     ["pasted text", "no thanks\x1b[1;1Ry\r"],
     ["a bracketed paste", "\x1b[200~no thanks\x1b[1;1Ry\r\x1b[201~"],
@@ -4695,6 +4705,7 @@ describe("fx ask's late probe answers and pasted text", () => {
     // A terminal marks a paste only while fx asks for it.
     await ask.pty.waitForOutput((output) => pasteModeOn(output), 5_000);
     paste(ask.pty, "y\r");
+    await pressEnterAtLineWait(ask.pty);
     await exitsZero(ask.pty);
     expect(existsSync(ask.files.approved)).toBe(false);
     expect(ask.trace()).toContain("[cli_ask] approval line came in a paste: bytes=7 counts as no");
@@ -4941,6 +4952,7 @@ describe("fx ask's late probe answers and pasted text", () => {
     // bound (vercel-labs/fx/188).
     ask.pty.write(`\x1b[200~${SHELL_LINES}\x1b[201~`);
     ask.release();
+    await pressEnterAtLineWait(ask.pty);
     await exitsZero(ask.pty);
     expect(leftInInput(ask.pty)).toBe("");
     // The terminal may hand the paste over in parts: then fx waited for the
@@ -4950,7 +4962,7 @@ describe("fx ask's late probe answers and pasted text", () => {
   }, TIMEOUT * 3);
 
   const SIGNAL_STATUS = { SIGTERM: "143", SIGHUP: "129", SIGINT: "130" } as const;
-  for (const [way, signal] of [["its end marker", null], ["a SIGTERM", "SIGTERM"], ["a SIGHUP", "SIGHUP"], ["a Ctrl+C", "SIGINT"]] as const) {
+  for (const [way, signal] of [["its end marker and the next line end", null], ["a SIGTERM", "SIGTERM"], ["a SIGHUP", "SIGHUP"], ["a Ctrl+C", "SIGINT"]] as const) {
     test(`fx ask waits at its end for a paste whose end has not come, and ${way} ends the wait with nothing left for the shell`, async () => {
       const ask = await startOnTestTerminal({ replyOnly: true, printStatus: true });
       await probeGaveUp(ask.trace);
@@ -4960,8 +4972,10 @@ describe("fx ask's late probe answers and pasted text", () => {
       expect(ask.pty.output().split(OPEN_PASTE_NOTICE).length - 1).toBe(1);
       expect(ask.pty.exited()).toBe(null);
       const started = Date.now();
-      if (signal === null) ask.pty.write("echo PWNED-last\r\x1b[201~");
-      else process.kill(fxChildPid(ask.pty.pid), signal);
+      if (signal === null) {
+        ask.pty.write("echo PWNED-last\r\x1b[201~");
+        await pressEnterAtLineWait(ask.pty);
+      } else process.kill(fxChildPid(ask.pty.pid), signal);
       expect(await ask.pty.waitForOutput((output) => LEFT.test(output) && output.includes("__STATUS_["), TIMEOUT)).toBe(true);
       // A signal ends fx at once (R2.5): only the shell's own read of what
       // is left takes time.
@@ -5104,6 +5118,7 @@ describe("fx ask's late probe answers and pasted text", () => {
     // probe ends inside the paste, before its next line (vercel-labs/fx/240).
     ask.pty.write(`\x1b[200~no thanks\x1b[201~${lateAnswers(ask.pty.output())}echo PWNED-probe\r\x1b[201~`);
     ask.release();
+    await pressEnterAtLineWait(ask.pty);
     await exitsZero(ask.pty);
     expect(leftInInput(ask.pty)).toBe("");
   }, TIMEOUT * 3);

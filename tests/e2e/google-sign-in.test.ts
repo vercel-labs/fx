@@ -699,6 +699,10 @@ test("a paste during fx login google, with a closed first line and more lines in
   await fetch(session.output().match(GOOGLE_AUTH_URL)![0], { redirect: "follow" }).catch(() => {});
   expect(await waitUntil(() => existsSync(done) || session.output().includes("Waiting for the end of a paste"), TIMEOUT)).toBe(true);
   session.write(marked ? "echo PWNED\r\x1b[201~" : "echo PWNED\r");
+  // The end marker may be forged, so fx reads the line after it to its end
+  // too (vercel-labs/fx/250).
+  expect(await session.waitForOutput((output) => output.includes("Waiting for the end of a line before fx exits. Press Enter to go on."), TIMEOUT)).toBe(true);
+  session.write("\r");
   expect(await waitUntil(() => existsSync(done), TIMEOUT)).toBe(true);
   writeFileSync(read, "");
   expect(await session.waitForOutput((output) => /__STATUS_\[\d+\]__/.test(output), TIMEOUT)).toBe(true);

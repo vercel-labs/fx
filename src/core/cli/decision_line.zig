@@ -47,9 +47,11 @@ pub const Drop = struct {
     /// line from the terminal: it counts as the default, and the next prompt
     /// drops again.
     tainted: bool = false,
-    /// The last dropped byte that was no marker left a line open, or the
-    /// drop ended in a marker half read: its rest may still come, such as an
-    /// unmarked paste's (vercel-labs/fx/206).
+    /// The dropped bytes left a line open (`paste_marks.feedLineByte`): the
+    /// last byte that was no marker ended no line, a paste's end marker came
+    /// after the last line end, or the drop ended in a marker half read. Its
+    /// rest may still come, such as an unmarked paste's (vercel-labs/fx/206),
+    /// or a paste's behind a forged end marker (vercel-labs/fx/250).
     ends_open_line: bool = false,
 };
 
@@ -104,9 +106,7 @@ pub fn dropWaiting(fd: std.posix.fd_t, marks: *paste_marks.Tracker, read_cut: ?*
         const n = std.posix.read(fd, &bytes) catch break;
         if (n == 0) break;
         for (bytes[0..n]) |byte| {
-            if (marks.feed(byte) == .marker) continue;
-            result.text_bytes += 1;
-            result.ends_open_line = byte != '\n' and byte != '\r';
+            if (paste_marks.feedLineByte(marks, byte, &result.ends_open_line) != .marker) result.text_bytes += 1;
         }
         dropped += n;
     }
@@ -537,6 +537,25 @@ test "a paste marker in what waited before a decision taints it, also an end mar
     try std.testing.expect(!marks.inside);
 }
 
+test "a drop of a start marker and an end marker with no text leaves the line open, so the question reads it to its end (vercel-labs/fx/250)" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (comptime !test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    defer pty.close();
+    // The terminal's start marker, then an end marker forged in the pasted
+    // text, and the paste pauses before its line.
+    const waiting = "\x1b[200~\x1b[201~";
+    try std.testing.expectEqual(@as(isize, waiting.len), std.c.write(pty.master, waiting, waiting.len));
+    var question: OneShot = .{ .span = true };
+    const drop = dropWaiting(pty.slave, &question.marks, null, "test");
+    try std.testing.expect(drop.tainted);
+    try std.testing.expect(drop.ends_open_line);
+    question.takeDrop(drop);
+    try std.testing.expect(!question.open_paste);
+    try std.testing.expect(question.line_open);
+    try std.testing.expectEqualStrings(one_shot_open_line_notice, question.notice().?);
+}
+
 test "a taken line's end ends a marker half read at it, so the next line's text still leaves its line open" {
     var marks: paste_marks.Tracker = .{};
     try std.testing.expect(feedTakenLine(&marks, "\x1b[200~ a\x1b[20"));
@@ -573,13 +592,17 @@ test "in a command's paste mode, a paste closed by a forged end marker with its 
     try std.testing.expectEqualStrings(one_shot_open_line_notice, question.notice().?);
 }
 
-test "in a command's paste mode, a whole paste before the question counts as no with nothing left to read" {
+test "in a command's paste mode, a whole paste before the question counts as no, and the line after its end marker is read to its end" {
     var question: OneShot = .{ .span = true };
-    _ = question.marks.feedAll("\x1b[200~y\n\x1b[201~");
-    question.takeDrop(.{ .text_bytes = 2, .tainted = true });
+    // Its end marker may be forged, so the line it leaves is open
+    // (vercel-labs/fx/250).
+    try std.testing.expect(paste_marks.feedLine(&question.marks, "\x1b[200~y\n\x1b[201~", false));
+    question.takeDrop(.{ .text_bytes = 2, .tainted = true, .ends_open_line = true });
     try std.testing.expect(question.tainted);
     try std.testing.expect(question.from_paste);
     try std.testing.expect(!question.open_paste);
+    try std.testing.expect(question.line_open);
+    try std.testing.expectEqualStrings(one_shot_open_line_notice, question.notice().?);
 }
 
 test "in a command's paste mode, unmarked input that left a line open counts as no, and the next question starts clean" {
@@ -602,7 +625,9 @@ test "a span that ends while a paste a drop read is still open reads it to its e
     // command before its read, and the rest comes after (vercel-labs/fx/214).
     var question: OneShot = .{ .span = true, .on_terminal = true, .fd = pty.slave };
     _ = question.marks.feedAll("\x1b[200~echo A\n");
-    const rest = "echo PWNED\n\x1b[201~";
+    // The end marker may be forged, so the line after it is read to its
+    // end too (vercel-labs/fx/250).
+    const rest = "echo PWNED\n\x1b[201~\r";
     try std.testing.expectEqual(@as(isize, rest.len), std.c.write(pty.master, rest, rest.len));
     question.endSpan();
     try std.testing.expect(!question.marks.inside);

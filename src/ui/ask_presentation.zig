@@ -3309,7 +3309,9 @@ test "an open paste at exit is read to its end marker however late its rest come
             var fds = [_]std.posix.pollfd{.{ .fd = notice_fd, .events = std.posix.POLL.IN, .revents = 0 }};
             // A failed or timed-out poll only acts sooner; the test's checks decide.
             _ = std.posix.poll(&fds, 5_000) catch {};
-            const rest = "echo two\n\x1b[201~";
+            // The end marker may be forged, so the line after it is read
+            // to its end too (vercel-labs/fx/250).
+            const rest = "echo two\n\x1b[201~\r";
             _ = std.c.write(write_fd, rest, rest.len);
         }
     };
@@ -3320,7 +3322,7 @@ test "an open paste at exit is read to its end marker however late its rest come
     try std.testing.expectEqual(.ended, result.end);
     try std.testing.expect(result.waited);
     try std.testing.expect(!marks.inside);
-    try std.testing.expectEqual(@as(usize, "echo two\n\x1b[201~".len), result.dropped);
+    try std.testing.expectEqual(@as(usize, "echo two\n\x1b[201~\r".len), result.dropped);
     var text: [256]u8 = undefined;
     try std.testing.expectEqualStrings(open_paste_notice, testNoticeText(notice[0], &text));
 }

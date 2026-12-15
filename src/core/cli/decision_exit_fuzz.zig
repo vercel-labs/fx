@@ -472,11 +472,29 @@ fn check(case: *const Case, left: *[max_stream_bytes]u8, left_len: *usize) !Outc
     // What fx could know: after the bytes it read, no paste is open, no
     // marker is half read, and no line is open.
     var view: paste_marks.Tracker = .{};
-    const line_open = paste_marks.feedLine(&view, case.stream[0..consumed], false);
+    const line_open = viewLeavesLineOpen(&view, case.stream[0..consumed]);
     if (paste_marks.leftUnfinished(&view, line_open)) return error.FxGaveBackPartOfAUnit;
     if (case.clean[consumed]) return .clean;
     if (case.forged[consumed]) return .forged_end;
     return error.FxGaveBackPartOfAUnit;
+}
+
+/// Whether `bytes`, fed to `view`, leave a line open, by the test's own copy
+/// of the rule, so a bug in fx's (`paste_marks.feedLineByte`) cannot hide
+/// itself: a byte that is no marker leaves a line open unless it ends one,
+/// and a whole end marker leaves one open, since it may be forged
+/// (vercel-labs/fx/250).
+fn viewLeavesLineOpen(view: *paste_marks.Tracker, bytes: []const u8) bool {
+    var open = false;
+    for (bytes) |byte| {
+        const markers = view.markers;
+        if (view.feed(byte) != .marker) {
+            open = byte != '\n' and byte != '\r';
+        } else if (view.markers != markers and !view.inside) {
+            open = true;
+        }
+    }
+    return open;
 }
 
 fn printCase(case: *const Case, left: []const u8) void {

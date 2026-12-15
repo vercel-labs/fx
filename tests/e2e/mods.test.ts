@@ -657,6 +657,14 @@ describe("fx mod add on a live terminal", () => {
     return session.waitForOutput((output) => output.includes("\x1b[?2004h") && session.stderr().includes("Install glm? [y/N]"), 30_000);
   }
 
+  /// A paste's end marker may be forged, so fx reads the line after it to
+  /// its end before it gives the terminal back (vercel-labs/fx/250): waits
+  /// until fx says so, then presses Enter.
+  async function pressEnterAtLineWait(session: PtySession) {
+    expect(await session.waitForOutput((output) => output.includes("Waiting for the end of a line before fx exits. Press Enter to go on."), 30_000)).toBe(true);
+    session.write("\r");
+  }
+
   // Input that waits before the question is no answer: a typed y, or the
   // start of a paste that began before paste mode was on and so has no
   // markers, whose late y would otherwise count (vercel-labs/fx#6281
@@ -770,6 +778,7 @@ describe("fx mod add on a live terminal", () => {
         writeFileSync(git.go, "");
         expect(await waitForInstallQuestion(session)).toBe(true);
         session.write(marked ? "; echo PWNED\r\x1b[201~" : "; echo PWNED\r");
+        await pressEnterAtLineWait(session);
         expect(await session.waitForOutput((output) => /__STATUS_\[\d+\]__/.test(output), 45_000)).toBe(true);
         const output = session.output();
         expect({ marked, status: output.match(/__STATUS_\[(\d+)\]__/)?.[1], left: output.match(/__LEFT_\[([0-9a-f]*)\]__/)?.[1] }).toEqual({ marked: true, status: "1", left: "" });
@@ -805,6 +814,7 @@ describe("fx mod add on a live terminal", () => {
         writeFileSync(git.go, "");
         expect(await waitForInstallQuestion(session)).toBe(true);
         session.write("; echo PWNED\r\x1b[201~");
+        await pressEnterAtLineWait(session);
         expect(await session.waitForOutput((output) => /__STATUS_\[\d+\]__/.test(output), 45_000)).toBe(true);
         const output = session.output();
         expect({ status: output.match(/__STATUS_\[(\d+)\]__/)?.[1], left: output.match(/__LEFT_\[([0-9a-f]*)\]__/)?.[1] }).toEqual({ status: "1", left: "" });
@@ -932,6 +942,7 @@ describe("fx mod add on a live terminal", () => {
         // The terminal sends a paste between its markers, as bracketed paste
         // mode asks (vercel-labs/fx#6281 review F1).
         session.write("\x1b[200~y\r\x1b[201~");
+        await pressEnterAtLineWait(session);
         const exit = await session.waitForExit(45_000);
         expect(exit?.code).toBe(1);
         expect(isModLink(f, "glm")).toBe(false);

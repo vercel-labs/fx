@@ -119,13 +119,28 @@ pub fn holdsTerminalAtExit() bool {
     return fx_ask_paste_open.load(.acquire) or fx_ask_read_cut.load(.acquire) or fx_ask_line_open.load(.acquire);
 }
 
+/// Feeds one byte to `tracker` and updates `line_open`, whether a line is
+/// open after it. A byte that is no marker leaves a line open unless it ends
+/// one. A whole end marker leaves a line open too: a paste's end is no line
+/// end, because an end marker forged inside the paste looks the same, and the
+/// paste's line may go on behind it (vercel-labs/fx/250).
+pub fn feedLineByte(tracker: *Tracker, byte: u8, line_open: *bool) Kind {
+    const markers_before = tracker.markers;
+    const kind = tracker.feed(byte);
+    switch (kind) {
+        .marker => if (tracker.markers != markers_before and !tracker.inside) {
+            line_open.* = true;
+        },
+        .pasted, .typed => line_open.* = byte != '\n' and byte != '\r',
+    }
+    return kind;
+}
+
 /// Feeds `bytes` to `tracker` and returns whether they leave a line open,
-/// starting from `open`: the last byte that is no marker is no line end.
+/// starting from `open` (`feedLineByte`).
 pub fn feedLine(tracker: *Tracker, bytes: []const u8, open: bool) bool {
     var line_open = open;
-    for (bytes) |byte| {
-        if (tracker.feed(byte) != .marker) line_open = byte != '\n' and byte != '\r';
-    }
+    for (bytes) |byte| _ = feedLineByte(tracker, byte, &line_open);
     return line_open;
 }
 
@@ -192,6 +207,22 @@ test "bytes between a paste's markers are pasted, and the paste stays open acros
     try testing.expect(tracker.feedAll("\x1b[201~"));
     try testing.expect(!tracker.inside);
     try testing.expect(!tracker.feedAll("y\r"));
+}
+
+test "a paste's end marker leaves a line open until a line end, also with no text before it" {
+    var tracker: Tracker = .{};
+    // A real start marker, then an end marker forged in the paste's text,
+    // and the paste pauses there (vercel-labs/fx/250).
+    try testing.expect(feedLine(&tracker, "\x1b[200~\x1b[201~", false));
+    try testing.expect(!tracker.inside);
+    try testing.expect(!feedLine(&tracker, "rm -rf ~\r", true));
+    // A whole paste with its line end inside still leaves the line open
+    // after its end marker; the next line end closes it.
+    try testing.expect(feedLine(&tracker, "\x1b[200~y\n\x1b[201~", false));
+    try testing.expect(!feedLine(&tracker, "\r", true));
+    // A start marker alone opens no line: the paste is open instead.
+    try testing.expect(!feedLine(&tracker, "\x1b[200~", false));
+    try testing.expect(tracker.inside);
 }
 
 test "a read touched a paste when it took a whole marker or a byte while one was open, even if the paste looks closed after it" {
