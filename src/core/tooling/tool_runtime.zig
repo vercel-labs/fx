@@ -256,6 +256,12 @@ pub const Context = struct {
     mcp_call_agent: ?mcp_call_capability.AgentCapability = null,
     mcp_progress_ctx: ?*anyopaque = null,
     on_mcp_progress: ?*const fn (*anyopaque, types.ToolLifecycleId, []const u8) void = null,
+    /// Where a command's status line shows (`fx session status`): on the row
+    /// of the shell call `ToolLifecycleId` names, the text cleaned and empty
+    /// to clear it. Called on a bridge task, so it only queues the change.
+    /// Null where the surface shows none.
+    command_status_ctx: ?*anyopaque = null,
+    on_command_status: ?*const fn (*anyopaque, types.ToolLifecycleId, []const u8) void = null,
     tool_progress_ctx: ?*anyopaque = null,
     on_tool_progress: ?*const fn (*anyopaque, types.ToolLifecycleId, []const u8) void = null,
     /// Where a tool call shows rows for tool calls it makes itself: the MCP
@@ -1109,9 +1115,23 @@ const McpCallBridgeState = struct {
             .authorize_fn = authorizeBridgeCall,
             .call_fn = runBridgeCall,
             .lookup_fn = lookupBridge,
+            .status_fn = if (self.runtime.on_command_status != null) showBridgeStatus else null,
         };
     }
 };
+
+/// Shows a command's status line on the row of the shell call that follows
+/// it, which the opening named (`openBridgeRequest`).
+fn showBridgeStatus(raw: *anyopaque, text: []const u8) void {
+    const state: *McpCallBridgeState = @ptrCast(@alignCast(raw));
+    const ctx = state.runtime;
+    const publish = ctx.on_command_status orelse return;
+    const shell_call = ctx.output_chunk_lifecycle_id orelse {
+        debug_trace.logf("mcp-call", "status not shown: the request names no shell call dropped=status bytes={d}", .{text.len});
+        return;
+    };
+    publish(ctx.command_status_ctx orelse ctx.output_chunk_ctx, shell_call, text);
+}
 
 /// The tool context one `fx mcp call` request of an agent runs in, which the
 /// surface that owns the agent built for it from the agent's state at that
