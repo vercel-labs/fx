@@ -139,13 +139,20 @@ fn micros(ns: i128) u64 {
 /// `command_output:41,tool_end:1`, or `none`.
 fn eventSummary(buf: []u8) []const u8 {
     var writer: std.Io.Writer = .fixed(buf);
-    for (pass.event_kinds[0..pass.event_kind_count], pass.event_counts[0..pass.event_kind_count], 0..) |kind, count, index| {
-        if (index > 0) writer.writeByte(',') catch break;
-        writer.print("{s}:{d}", .{ kind, count }) catch break;
-    }
-    if (pass.other_events > 0) writer.print(",other:{d}", .{pass.other_events}) catch {};
+    writeEventSummary(&writer) catch |err| switch (err) {
+        // A full buffer keeps the kinds that fit.
+        error.WriteFailed => {},
+    };
     const written = writer.buffered();
     return if (written.len == 0) "none" else written;
+}
+
+fn writeEventSummary(writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    for (pass.event_kinds[0..pass.event_kind_count], pass.event_counts[0..pass.event_kind_count], 0..) |kind, count, index| {
+        if (index > 0) try writer.writeByte(',');
+        try writer.print("{s}:{d}", .{ kind, count });
+    }
+    if (pass.other_events > 0) try writer.print(",other:{d}", .{pass.other_events});
 }
 
 /// A test's own trace file for the `loop` scope. `read` stops the trace and
@@ -235,4 +242,16 @@ test "event kinds past the limit count as other" {
     for ([_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h" }) |kind| noteEvent(kind);
     var buf: [256]u8 = undefined;
     try std.testing.expectEqualStrings("a:1,b:1,c:1,d:1,e:1,f:1,other:2", eventSummary(&buf));
+}
+
+test "a full summary buffer keeps the kinds that fit" {
+    pass = .{ .on = true };
+    defer pass = .{};
+    for ([_][]const u8{ "command_output", "tool_lifecycle", "model_call" }) |kind| noteEvent(kind);
+    var full_buf: [256]u8 = undefined;
+    const full = eventSummary(&full_buf);
+    var small_buf: [20]u8 = undefined;
+    const small = eventSummary(&small_buf);
+    try std.testing.expect(small.len <= small_buf.len);
+    try std.testing.expect(std.mem.startsWith(u8, full, small));
 }
