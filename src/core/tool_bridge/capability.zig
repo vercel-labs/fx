@@ -1,15 +1,20 @@
-//! What a running tool call lends the `fx mcp call` bridge
-//! (`bridge.zig`): the permission check and the
-//! MCP call of that tool call's own context. A shell command's `fx mcp call`
-//! therefore meets the same rules, prompt, automatic review, and MCP access
-//! as a direct call by the agent that ran the command, a subagent included.
+//! What an agent lends the `fx mcp call` bridge
+//! (`src/core/tool_bridge/bridge.zig`) for its whole life: a permission
+//! check and an MCP call built from the agent's state at the moment of each
+//! request. A shell command's `fx mcp call` therefore meets the same rules,
+//! prompt, automatic review, and MCP access as a direct call the same agent
+//! makes then, a subagent included, whether or not a shell call follows the
+//! command or a turn runs.
 //!
-//! `tool_runtime` builds one for each tool call it dispatches. It is valid
-//! only while that tool call runs.
+//! The surface that owns the agent (the terminal app, an ACP session,
+//! `fx ask`, a subagent's run) makes its `AgentCapability`, and the bridge
+//! opens one `Capability` for each request.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const types = @import("../shared/types.zig");
 const edit_blocks = @import("edit_blocks.zig");
+const io_mod = @import("../shared/io.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -21,7 +26,9 @@ pub const supported = switch (builtin.target.os.tag) {
 };
 
 /// The largest MCP result a bridge call returns: the MCP client's own limit
-/// on one HTTP message (`src/mcp/io/http.zig` `max_message`).
+/// on one message (`src/mcp/io/limits.zig` `max_message_bytes`). One limit
+/// for an item and for the call: a result within it comes whole, and one
+/// over it comes as `too_large`, never cut.
 pub const max_result_bytes: usize = 16 * 1024 * 1024;
 
 /// fx tool's text when fx cannot take a tool call from this command: outside a
@@ -39,6 +46,10 @@ pub const Authorization = union(enum) {
     allow: struct { binding: ?types.McpToolBinding = null, prepared: ?*anyopaque = null },
     /// Why not, for the client: a denial, a held review, or an unknown tool.
     deny: []const u8,
+    /// The check needs a person, and none can answer until a turn of the
+    /// agent starts: an editor that asks only in a prompt turn, or a
+    /// subagent whose parent answers only in the subagent's turn.
+    needs_turn,
 };
 
 /// `fx tool edit PATH`: one or more SEARCH/REPLACE blocks for one file.
@@ -161,8 +172,36 @@ pub const TtyStopRequest = struct {
     session_id: []const u8,
 };
 
-/// `busy`: the handler decided nothing ran, because its target is held by another call.
-pub const CallStatus = enum { ok, tool_error, failed, busy };
+/// How a call ended. `busy`: its MCP server already ran as many calls as it
+/// takes at once for all of `roomWaitMs`, so the call was never sent, or its
+/// target is held by another call.
+/// `too_large`: the tool ran, and its answer was larger than fx takes from
+/// one call (`max_result_bytes`); fx kept none of it.
+pub const CallStatus = enum { ok, tool_error, failed, busy, too_large };
+
+/// How long a request may wait for room: in the bridge's queue for a call in
+/// flight, and then on its MCP server.
+pub const room_wait_ms: u32 = 120_000;
+
+/// `room_wait_ms`, or a shorter wait that `FX_TEST_MCP_CALL_ROOM_WAIT_MS`
+/// names in milliseconds, for a test.
+pub fn roomWaitMs() u32 {
+    return parseRoomWaitMs(io_mod.getenv("FX_TEST_MCP_CALL_ROOM_WAIT_MS"));
+}
+
+fn parseRoomWaitMs(text: ?[]const u8) u32 {
+    const value = text orelse return room_wait_ms;
+    const ms = std.fmt.parseInt(u32, value, 10) catch return room_wait_ms;
+    return if (ms > 0) ms else room_wait_ms;
+}
+
+/// Says how long `ms` is: in minutes or seconds when it is a whole number of
+/// them, else in milliseconds.
+pub fn formatWait(ms: u32, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    if (ms % 60_000 == 0) return fmt_rt.print(writer, "{d} minute{s}", .{ ms / 60_000, if (ms == 60_000) "" else "s" });
+    if (ms % 1000 == 0) return fmt_rt.print(writer, "{d} s", .{ms / 1000});
+    return fmt_rt.print(writer, "{d} ms", .{ms});
+}
 
 pub const CallOutcome = struct {
     status: CallStatus,
@@ -185,10 +224,110 @@ pub const Lookup = union(enum) {
     help: []const u8,
 };
 
+/// Where a call's row shows: the group of the shell call that follows its
+/// command, as a direct call's row shows in its own. A call made while no
+/// shell call follows shows no row.
+pub const RowTarget = struct {
+    shell_call: types.ToolLifecycleId,
+    group: ?types.ToolPresentationGroupId = null,
+};
+
+var next_agent_id: std.atomic.Value(u32) = .init(1);
+
+/// A new agent's id, unique in this process and never reused, so a turn of
+/// an agent that ended can never wake another's requests.
+pub fn nextAgentId() u32 {
+    return next_agent_id.fetchAdd(1, .monotonic);
+}
+
+/// What an agent lends the bridge for its life. `context` outlives every
+/// command the agent runs, and so every registration that holds this; an
+/// agent that ends before its commands, such as an ACP session that closes,
+/// fails each later open with `error.AgentEnded`.
+pub const AgentCapability = struct {
+    context: *anyopaque,
+    /// From `nextAgentId`.
+    id: u32,
+    /// Builds the permission check and call one request uses, from the
+    /// agent's state now. Valid until `arena` is freed. Allocates in `arena`.
+    open_fn: *const fn (context: *anyopaque, arena: Allocator, opening: Opening) anyerror!Capability,
+
+    pub fn open(self: AgentCapability, arena: Allocator, opening: Opening) anyerror!Capability {
+        return self.open_fn(self.context, arena, opening);
+    }
+};
+
+/// What one request's open is given besides the agent.
+pub const Opening = struct {
+    /// The agent's id, so an agent that serves several in turn, such as an
+    /// ACP server's sessions, can tell an ended one.
+    agent_id: u32,
+    /// Where the call's row shows; null while no shell call follows.
+    row: ?RowTarget = null,
+    /// The user's requests as the turn that started the command saw them,
+    /// which automatic review trusts as a direct call in that turn would.
+    root_user_intent_context: []const u8 = "",
+    /// Set when the agent ends (`mcp_call_bridge.agentEnded`): the check
+    /// stops its automatic review and its prompt, so the agent's end, which
+    /// waits for the request, does not wait for them.
+    cancel: ?*std.atomic.Value(bool) = null,
+    /// Whether the request's command is a bash tool program, which may change
+    /// files through `fx tool` (`Facts.file_ops`).
+    file_ops: bool = false,
+    /// The total of the command's bridged searches, which the bash call reads
+    /// when its program ends. Null when no bash call takes the usage.
+    usage: ?*UsageTotal = null,
+};
+
+/// The usage a bash program's bridged searches spent, summed as each one
+/// finishes. The bridge serves each request on its own thread, so each add
+/// takes the lock.
+pub const UsageTotal = struct {
+    lock: std.Io.Mutex = .init,
+    total: ?types.ToolUsage = null,
+
+    pub fn add(self: *UsageTotal, spent: types.ToolUsage) void {
+        const io = io_mod.getIo();
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        self.total = sumUsage(self.total, spent);
+    }
+
+    pub fn read(self: *UsageTotal) ?types.ToolUsage {
+        const io = io_mod.getIo();
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        return self.total;
+    }
+};
+
+/// The sum of two usage totals, where a null one counts as nothing.
+pub fn sumUsage(total: ?types.ToolUsage, spent: types.ToolUsage) types.ToolUsage {
+    var sum = total orelse types.ToolUsage{};
+    sum.input_tokens += spent.input_tokens;
+    sum.output_tokens += spent.output_tokens;
+    sum.web_search_requests += spent.web_search_requests;
+    return sum;
+}
+
+test "a usage total sums its adds, and reads nothing until one" {
+    var total: UsageTotal = .{};
+    try std.testing.expect(total.read() == null);
+    total.add(.{ .input_tokens = 5, .output_tokens = 7, .web_search_requests = 1 });
+    total.add(.{ .input_tokens = 2, .output_tokens = 3 });
+    const sum = total.read().?;
+    try std.testing.expectEqual(@as(u64, 7), sum.input_tokens);
+    try std.testing.expectEqual(@as(u64, 10), sum.output_tokens);
+    try std.testing.expectEqual(@as(u32, 1), sum.web_search_requests);
+}
+
+/// The permission check and call of one request, as `AgentCapability.open`
+/// built them.
 pub const Capability = struct {
     context: *anyopaque,
     /// Decides `tool` with `arguments_json` as call `request_id`. May prompt
-    /// the user and block until they answer. Allocates in `arena`.
+    /// the user and block until they answer, or answer `needs_turn` when no
+    /// one can now. Allocates in `arena`.
     authorize_fn: *const fn (
         context: *anyopaque,
         arena: Allocator,
@@ -255,3 +394,14 @@ pub const Capability = struct {
         return self.lookup_fn(self.context, arena, question, cancel);
     }
 };
+
+test "the room wait is 2 minutes unless a test names a positive one" {
+    try std.testing.expectEqual(room_wait_ms, parseRoomWaitMs(null));
+    try std.testing.expectEqual(@as(u32, 250), parseRoomWaitMs("250"));
+    try std.testing.expectEqual(room_wait_ms, parseRoomWaitMs("0"));
+    try std.testing.expectEqual(room_wait_ms, parseRoomWaitMs("soon"));
+    var buffer: [32]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    try formatWait(room_wait_ms, &writer);
+    try std.testing.expectEqualStrings("2 minutes", writer.buffered());
+}

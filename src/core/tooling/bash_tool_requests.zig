@@ -217,6 +217,10 @@ fn skillOpenField(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 
     return (try text_utils.encodeTerminalSafe(arena, raw, skill_open_field_bytes)).bytes;
 }
 
+/// The text for a skill read that failed after the skill was chosen. Each named
+/// error says what is wrong and what to do next. The last arm names an
+/// unexpected error, so no failure is shown as a bare error name. The text has
+/// no command name: `fx tool` writes `fx tool skill open:` before it.
 pub fn skillOpenFailureText(arena: Allocator, raw_name: []const u8, raw_resource: ?[]const u8, err: anyerror) Allocator.Error![]const u8 {
     const name = try skillOpenField(arena, raw_name);
     const resource = if (raw_resource) |raw| try skillOpenField(arena, raw) else null;
@@ -227,8 +231,7 @@ pub fn skillOpenFailureText(arena: Allocator, raw_name: []const u8, raw_resource
         else
             arena.print("no skill named {s}; run skill list to see the names.", .{name}),
         error.InvalidSkillResourcePath => arena.print("resource {s} is not a valid path in skill {s}; use a relative path inside the skill folder with no .. parts.", .{ shown, name }),
-        error.IsDir => arena.print("resource {s} is a folder, not a file, in skill {s}; name a file inside it.", .{ shown, name }),
-        error.SkillResourceNotRegularFile => arena.print("resource {s} in skill {s} is not a regular file (a folder, a link, a pipe, or a device); name a regular file inside the skill folder.", .{ shown, name }),
+        error.IsDir, error.SymLinkLoop, error.InvalidSkillResource, error.SkillResourceNotRegularFile => arena.print("resource {s} in skill {s} is not a regular file (a folder, a link, a pipe, or a device); name a regular file inside the skill folder.", .{ shown, name }),
         error.InvalidSkillLocation, error.StaleSkillLocation => arena.print("{s} is not a skill location fx can read; use a name from skill list.", .{name}),
         error.AccessDenied => arena.print("resource {s} in skill {s} cannot be read: permission denied; check the file's permissions.", .{ shown, name }),
         error.SkillFileLimitExceeded => arena.print("resource {s} in skill {s} is larger than the skill_file_bytes limit; raise skill_file_bytes to read it.", .{ shown, name }),

@@ -1,5 +1,5 @@
 {
-  "about": "Planted bugs. Each one breaks one guard, and the named property must fail. Spec mutations edit spec/McpCall.tla and run TLC on MCMcpCall.cfg, once with only the named property and once with all of it. Code mutations edit a copy of src/core/tool_bridge/core.zig, rebuild the harness from it, and run both driver directions. Each find string must occur exactly once.",
+  "about": "Planted bugs. Each one breaks one guard, and the named property must fail. Spec mutations edit spec/McpCall.tla and run TLC on their config, MCMcpCall.cfg unless `cfg` names another, once with only the named property and once with the whole config. Code mutations edit a copy of src/core/tool_bridge/core.zig, rebuild the harness from it, and run both driver directions: a spec-to-code sweep of the MCMcpCall.cfg and MCQueue.cfg graphs, and the code-to-spec traces. Each find string must occur exactly once.",
   "spec": [
     {
       "id": "S1",
@@ -17,16 +17,16 @@
     },
     {
       "id": "S3",
-      "breaks": "The capacity check is off by one.",
-      "find": "[] Cardinality(entries) >= MaxInFlight -> \"busy\"",
-      "replace": "[] Cardinality(entries) > MaxInFlight -> \"busy\"",
+      "breaks": "The entry limit check is off by one.",
+      "find": "[] Cardinality(entries) >= MaxEntries -> \"busy\"",
+      "replace": "[] Cardinality(entries) > MaxEntries -> \"busy\"",
       "expect": "Bounded"
     },
     {
       "id": "S4",
       "breaks": "Load is checked before the token, so a client without one learns the bridge is busy.",
-      "find": "[] t \\notin InUse -> \"unauthorized\"\n      [] v # 1 -> \"unsupported_version\"\n      [] Cardinality(entries) >= MaxInFlight -> \"busy\"",
-      "replace": "[] Cardinality(entries) >= MaxInFlight -> \"busy\"\n      [] t \\notin InUse -> \"unauthorized\"\n      [] v # 1 -> \"unsupported_version\"",
+      "find": "[] t \\notin InUse -> \"unauthorized\"\n      [] v # 1 -> \"unsupported_version\"\n      [] Cardinality(entries) >= MaxEntries -> \"busy\"",
+      "replace": "[] Cardinality(entries) >= MaxEntries -> \"busy\"\n      [] t \\notin InUse -> \"unauthorized\"\n      [] v # 1 -> \"unsupported_version\"",
       "expect": "RefusalsAreQuiet"
     },
     {
@@ -41,7 +41,7 @@
       "breaks": "A late allow for a withdrawn prompt still runs the call.",
       "find": "[] Holds(i, {\"abandoned_auth\"}) ->\n              /\\ entries' = Remove(i)\n              /\\ out' = {}",
       "replace": "[] Holds(i, {\"abandoned_auth\"}) ->\n              /\\ entries' = Remove(i)\n              /\\ out' = {[kind |-> \"call\", id |-> i, owner |-> Entry(i).owner]}",
-      "expect": "CallOnlyFromAuthorizing"
+      "expect": "CallOnlyWhenAllowed"
     },
     {
       "id": "S7",
@@ -59,9 +59,9 @@
     },
     {
       "id": "S9",
-      "breaks": "A subagent's end leaves its prompts and calls running.",
-      "find": "/\\ AbandonAll({e \\in entries : e.owner = o})",
-      "replace": "/\\ AbandonAll({})",
+      "breaks": "A command's end leaves its prompts and calls running.",
+      "find": "/\\ registered' = {r \\in registered : r.owner # o}\n            /\\ AbandonAll({e \\in entries : e.owner = o})",
+      "replace": "/\\ registered' = {r \\in registered : r.owner # o}\n            /\\ AbandonAll({})",
       "expect": "LiveWorkHasOwner"
     },
     {
@@ -74,8 +74,8 @@
     {
       "id": "S11",
       "breaks": "A result whose client left is dropped without a log.",
-      "find": "/\\ out' = IF o \\in NoResult THEN {} ELSE {Log(i, \"result_dropped\")}",
-      "replace": "/\\ out' = {}",
+      "find": "Settle(Remove(i), IF o \\in {\"failed\", \"busy\"} THEN {} ELSE {Log(i, \"result_dropped\")})",
+      "replace": "Settle(Remove(i), {})",
       "expect": "DroppedStateIsLogged"
     },
     {
@@ -87,9 +87,9 @@
     },
     {
       "id": "S13",
-      "breaks": "A subagent's call runs with the session's access.",
-      "find": "/\\ out' = {[kind |-> \"call\", id |-> i, owner |-> Entry(i).owner]}",
-      "replace": "/\\ out' = {[kind |-> \"call\", id |-> i, owner |-> \"main\"]}",
+      "breaks": "A command's call runs with the bridge's own access.",
+      "find": "CallsFor(E) == {[kind |-> \"call\", id |-> e.id, owner |-> e.owner]",
+      "replace": "CallsFor(E) == {[kind |-> \"call\", id |-> e.id, owner |-> \"main\"]",
       "expect": "EffectsCarryEntryOwner"
     },
     {
@@ -102,8 +102,8 @@
     {
       "id": "S15",
       "breaks": "A disconnect frees the slot while the prompt or call it started still runs.",
-      "find": "THEN /\\ entries' = {IF e.id = i THEN Abandon(e) ELSE e : e \\in entries}",
-      "replace": "THEN /\\ entries' = Remove(i)",
+      "find": "CASE Holds(i, {\"authorizing\", \"calling\"}) ->\n              /\\ entries' = {IF e.id = i THEN Abandon(e) ELSE e : e \\in entries}",
+      "replace": "CASE Holds(i, {\"authorizing\", \"calling\"}) ->\n              /\\ entries' = Remove(i)",
       "expect": "StagesOnlyAdvance"
     },
     {
@@ -125,7 +125,235 @@
       "breaks": "A withdrawn prompt's answer never frees its slot.",
       "find": "[] Holds(i, {\"abandoned_auth\"}) ->\n              /\\ entries' = Remove(i)",
       "replace": "[] Holds(i, {\"abandoned_auth\"}) ->\n              /\\ entries' = entries",
+      "expect": "Drained",
+      "cfg": "MCDrained.cfg"
+    },
+    {
+      "id": "S19",
+      "breaks": "A check that needs a person waits for a turn even while a turn of its agent runs, so a turn that started during the check is missed.",
+      "find": "IF AgentOf(Entry(i).owner) \\in turning\n",
+      "replace": "IF FALSE\n",
+      "expect": "NoLostTurn"
+    },
+    {
+      "id": "S20",
+      "breaks": "A turn's start leaves its agent's waiting requests waiting, so no person is asked until the wait runs out.",
+      "find": "/\\ entries' = {IF e \\in waiting THEN [e EXCEPT !.stage = \"authorizing\"] ELSE e : e \\in entries}",
+      "replace": "/\\ entries' = entries",
+      "expect": "TurnRechecks"
+    },
+    {
+      "id": "S21",
+      "breaks": "A request whose wait for a turn ran out hears that fx was busy, not that it needed a person.",
+      "find": "/\\ out' = {[kind |-> \"reply\", id |-> i, outcome |-> \"no_turn\"]}",
+      "replace": "/\\ out' = {[kind |-> \"reply\", id |-> i, outcome |-> \"busy\"]}",
+      "expect": "ReplyMatchesOutcome"
+    },
+    {
+      "id": "S22-today-follow-gate",
+      "breaks": "Today's bug (B13): a command's request is refused while nothing of its agent follows it, here while no turn of its agent runs, so a script fails even when its check needs no person.",
+      "find": "[] v # 1 -> \"unsupported_version\"\n",
+      "replace": "[] v # 1 -> \"unsupported_version\"\n      [] TokenOwner(t) # \"main\" /\\ AgentOf(TokenOwner(t)) \\notin turning -> \"busy\"\n",
+      "expect": "RefusalsAreQuiet"
+    },
+    {
+      "id": "S23",
+      "breaks": "The queue starts the newest waiting request first, so a request can wait behind every later one.",
+      "cfg": "MCQueue.cfg",
+      "find": "IN {i \\in q : Cardinality({j \\in q : j < i}) < room}",
+      "replace": "IN {i \\in q : Cardinality({j \\in q : j > i}) < room}",
+      "expect": "FifoPromotion"
+    },
+    {
+      "id": "S24",
+      "breaks": "A reply that ends does not start the next waiting call, so room idles while a request waits.",
+      "find": "THEN Settle(Remove(i), IF delivered THEN {} ELSE {Log(i, \"reply_lost\")})",
+      "replace": "THEN /\\ entries' = Remove(i)\n            /\\ out' = IF delivered THEN {} ELSE {Log(i, \"reply_lost\")}",
+      "expect": "WorkConserving"
+    },
+    {
+      "id": "S25",
+      "breaks": "A request waiting for its permission check counts as a call in flight, so a prompt holds room before the check.",
+      "find": "InFlightStages == {\"calling\", \"replying\", \"abandoned_call\"}",
+      "replace": "InFlightStages == {\"calling\", \"replying\", \"abandoned_call\", \"authorizing\"}",
+      "expect": "WorkConserving"
+    },
+    {
+      "id": "S26",
+      "breaks": "A client that leaves while it waits keeps its place, so its call runs for nobody.",
+      "find": "[] Holds(i, {\"queued\", \"awaiting_turn\"}) ->\n              /\\ entries' = Remove(i)\n              /\\ out' = {}",
+      "replace": "[] Holds(i, {\"queued\", \"awaiting_turn\"}) ->\n              /\\ entries' = entries\n              /\\ out' = {}",
+      "expect": "GoneLetsGo"
+    },
+    {
+      "id": "S27",
+      "breaks": "A request that waited too long hears that its call failed, as if it ran.",
+      "find": "/\\ out' = {[kind |-> \"reply\", id |-> i, outcome |-> \"busy\"]}",
+      "replace": "/\\ out' = {[kind |-> \"reply\", id |-> i, outcome |-> \"failed\"]}",
+      "expect": "ReplyMatchesOutcome"
+    },
+    {
+      "id": "S28",
+      "breaks": "Stopping the bridge leaves requests waiting for room or a turn, so they run after their commands ended.",
+      "find": "[] e.stage \\in {\"queued\", \"awaiting_turn\"} -> [e EXCEPT !.stage = \"answering\"]",
+      "replace": "[] FALSE -> [e EXCEPT !.stage = \"answering\"]",
+      "expect": "LiveWorkHasOwner"
+    },
+    {
+      "id": "S29",
+      "breaks": "A reply that ends never starts the next waiting call, so a queued request waits forever: the queue drains only because room frees, not because of its deadline.",
+      "cfg": "MCDrained.cfg",
+      "find": "THEN Settle(Remove(i), IF delivered THEN {} ELSE {Log(i, \"reply_lost\")})",
+      "replace": "THEN /\\ entries' = Remove(i)\n            /\\ out' = IF delivered THEN {} ELSE {Log(i, \"reply_lost\")}",
       "expect": "Drained"
+    },
+    {
+      "id": "S30",
+      "breaks": "A client that leaves while it waits for a turn keeps its place, so its check runs again for nobody.",
+      "find": "[] Holds(i, {\"queued\", \"awaiting_turn\"}) ->\n              /\\ entries' = Remove(i)",
+      "replace": "[] Holds(i, {\"queued\"}) ->\n              /\\ entries' = Remove(i)",
+      "expect": "GoneLetsGo"
+    },
+    {
+      "id": "S31",
+      "breaks": "A request waiting for a turn counts as a call in flight, so a person's absence holds room another call could use.",
+      "find": "InFlightStages == {\"calling\", \"replying\", \"abandoned_call\"}",
+      "replace": "InFlightStages == {\"calling\", \"replying\", \"abandoned_call\", \"awaiting_turn\"}",
+      "expect": "WorkConserving"
+    },
+    {
+      "id": "S32",
+      "breaks": "The wait for a turn has no deadline, so a request whose agent never gets another turn waits forever.",
+      "find": "/\\ SF_vars(Decide(i)) /\\ SF_vars(EndWait(i))",
+      "replace": "/\\ SF_vars(Decide(i))",
+      "expect": "Drained",
+      "cfg": "MCDrained.cfg"
+    },
+    {
+      "id": "S33",
+      "breaks": "A denied check waits for a turn instead of hearing its denial, so a request waits that no person needs to answer.",
+      "find": "                 [] d = \"deny\" ->\n                      /\\ entries' = SetStage(i, \"answering\")\n                      /\\ out' = {[kind |-> \"reply\", id |-> i, outcome |-> \"denied\"]}",
+      "replace": "                 [] d = \"deny\" ->\n                      /\\ entries' = SetStage(i, \"awaiting_turn\")\n                      /\\ out' = {}",
+      "expect": "WaitOnlyWithoutTurn"
+    },
+    {
+      "id": "S34",
+      "breaks": "A context request goes through a request's checks, load too, so it is refused busy while the table is full.",
+      "find": "LET reason == FirstRefusal(t, v) IN IF reason = \"busy\" THEN \"none\" ELSE reason",
+      "replace": "FirstRefusal(t, v)",
+      "expect": "ContextNeverWaits",
+      "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S35",
+      "breaks": "An answer names the session of the bridge's own owner, so a command in a second session of the process hears about the first.",
+      "find": "session |-> SessionOf(o)",
+      "replace": "session |-> SessionOf(\"main\")",
+      "expect": "ContextNamesOwnSession",
+      "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S36",
+      "breaks": "A status goes to the permission check as an act request would.",
+      "find": "/\\ out' = {[kind |-> \"answer\", op |-> op, owner |-> o, session |-> SessionOf(o), agent |-> AgentOf(o)]}",
+      "replace": "/\\ out' = IF op = \"status\" THEN {[kind |-> \"authorize\", id |-> next, owner |-> o]} ELSE {[kind |-> \"answer\", op |-> op, owner |-> o, session |-> SessionOf(o), agent |-> AgentOf(o)]}",
+      "expect": "ContextNeverActs",
+      "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S37",
+      "breaks": "Each status is added to the ones before instead of replacing them.",
+      "find": "[statuses EXCEPT ![o] = 1]",
+      "replace": "[statuses EXCEPT ![o] = @ + 1]",
+      "expect": "StatusBounded",
+      "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S38",
+      "breaks": "A command's end keeps its status.",
+      "find": "/\\ statuses' = [statuses EXCEPT ![o] = 0]",
+      "replace": "/\\ UNCHANGED statuses",
+      "expect": "StatusBounded",
+      "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S39",
+      "breaks": "A status is set before the checks, so a refused one, such as a forged token's, lands on the bridge's own owner.",
+      "find": "            /\\ UNCHANGED statuses\n       ELSE LET o == TokenOwner(t) IN",
+      "replace": "            /\\ statuses' = IF op = \"status\" THEN [statuses EXCEPT ![TokenOwner(t)] = 1] ELSE statuses\n       ELSE LET o == TokenOwner(t) IN",
+      "expect": "RefusedContextChangesNothing",
+      "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S40",
+      "breaks": "A context request skips the version check, so a client of another protocol version is answered.",
+      "find": "LET reason == FirstRefusal(t, v) IN IF reason = \"busy\" THEN \"none\" ELSE reason",
+      "replace": "LET reason == FirstRefusal(t, 1) IN IF reason = \"busy\" THEN \"none\" ELSE reason",
+      "expect": "ContextAnswersOnlyValid",
+      "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S41",
+      "breaks": "A command's end lets its work go but keeps its token in force.",
+      "find": "THEN /\\ registered' = {r \\in registered : r.owner # o}",
+      "replace": "THEN /\\ registered' = registered",
+      "expect": "CommandEndRevokes"
+    },
+    {
+      "id": "S42",
+      "breaks": "An answered hello also sets its owner's status.",
+      "find": "IF op = \"status\" THEN [statuses EXCEPT ![o] = 1] ELSE statuses",
+      "replace": "IF op \\in {\"status\", \"hello\"} THEN [statuses EXCEPT ![o] = 1] ELSE statuses",
+      "expect": "StatusOnlyFromStatus",
+      "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S43",
+      "breaks": "An answered status sets no status.",
+      "find": "statuses' = IF op = \"status\" THEN [statuses EXCEPT ![o] = 1] ELSE statuses",
+      "replace": "statuses' = statuses",
+      "expect": "StatusOnlyFromStatus",
+      "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S44",
+      "breaks": "A command's end clears every owner's status, not only its own.",
+      "find": "/\\ statuses' = [statuses EXCEPT ![o] = 0]",
+      "replace": "/\\ statuses' = NoStatus",
+      "expect": "StatusOnlyFromStatus",
+      "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S45",
+      "breaks": "A command's end sets the bridge's own owner's status.",
+      "find": "/\\ statuses' = [statuses EXCEPT ![o] = 0]",
+      "replace": "/\\ statuses' = [statuses EXCEPT ![o] = 0, ![\"main\"] = 1]",
+      "expect": "StatusOnlyFromStatus",
+      "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S46",
+      "breaks": "A removal that removes no command, such as the bridge's own owner's, sets that owner's status.",
+      "find": "       ELSE /\\ out' = {}\n            /\\ UNCHANGED <<registered, entries, statuses>>",
+      "replace": "       ELSE /\\ out' = {}\n            /\\ UNCHANGED <<registered, entries>>\n            /\\ statuses' = [statuses EXCEPT ![o] = 1]",
+      "expect": "StatusOnlyFromStatus",
+      "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S47",
+      "breaks": "A stop keeps every status.",
+      "find": "            /\\ AbandonAll(entries)\n            /\\ statuses' = NoStatus",
+      "replace": "            /\\ AbandonAll(entries)\n            /\\ UNCHANGED statuses",
+      "expect": "StatusOnlyFromStatus",
+      "cfg": "MCContext.cfg"
+    },
+    {
+      "id": "S48",
+      "breaks": "A crash keeps every status.",
+      "find": "    /\\ out' = {}\n    /\\ statuses' = NoStatus",
+      "replace": "    /\\ out' = {}\n    /\\ UNCHANGED statuses",
+      "expect": "StatusOnlyFromStatus",
+      "cfg": "MCContext.cfg"
     }
   ],
   "code": [
@@ -145,93 +373,93 @@
     },
     {
       "id": "C3",
-      "breaks": "The capacity check is off by one.",
-      "find": "if (held(state) >= state.capacity) return .busy;",
-      "replace": "if (held(state) > state.capacity) return .busy;",
+      "breaks": "The entry limit check is off by one.",
+      "find": "if (entryCount(state) >= state.entry_limit) return .busy;",
+      "replace": "if (entryCount(state) > state.entry_limit) return .busy;",
       "expect": "Bounded"
     },
     {
       "id": "C4",
       "breaks": "Load is checked before the token, so a client without one learns the bridge is busy.",
-      "find": "    if (owner == null) return .unauthorized;\n    if (version != protocol_version) return .unsupported_version;\n    if (held(state) >= state.capacity) return .busy;\n",
-      "replace": "    if (held(state) >= state.capacity) return .busy;\n    if (owner == null) return .unauthorized;\n    if (version != protocol_version) return .unsupported_version;\n",
+      "find": "    if (contextRefusal(state, owner, version)) |reason| return reason;\n    if (entryCount(state) >= state.entry_limit) return .busy;\n",
+      "replace": "    if (!state.open) return .closed;\n    if (entryCount(state) >= state.entry_limit) return .busy;\n    if (contextRefusal(state, owner, version)) |reason| return reason;\n",
       "expect": "RefusalsAreQuiet"
     },
     {
       "id": "C5",
       "breaks": "An admission does not advance the next id, so ids repeat.",
-      "find": "out.state.next = state.next + 1;",
-      "replace": "out.state.next = state.next;",
+      "find": "state.next += 1;",
+      "replace": "state.next = state.next;",
       "expect": "FreshIds"
     },
     {
       "id": "C6",
       "breaks": "A late allow for a withdrawn prompt still runs the call.",
-      "find": "        .abandoned_auth => out.state.slots[index] = null,\n",
-      "replace": "        .abandoned_auth => {\n            out.state.slots[index] = null;\n            if (decision == .allow) out.push(.{ .call = .{ .id = id, .owner = entry.owner } });\n        },\n",
-      "expect": "CallOnlyFromAuthorizing"
+      "find": "        .abandoned_auth => state.slots[index] = null,\n",
+      "replace": "        .abandoned_auth => {\n            const owner = state.slots[index].?.owner;\n            state.slots[index] = null;\n            if (decision == .allow) out.push(.{ .call = .{ .id = id, .owner = owner } });\n        },\n",
+      "expect": "CallOnlyWhenAllowed"
     },
     {
       "id": "C7",
       "breaks": "A duplicated allow runs the call again.",
-      "find": "        .calling, .replying, .abandoned_call => return logged(state, id, .stale),\n",
-      "replace": "        .calling => out.push(.{ .call = .{ .id = id, .owner = entry.owner } }),\n        .replying, .abandoned_call => return logged(state, id, .stale),\n",
+      "find": "        .awaiting_turn, .queued, .calling, .replying, .answering, .abandoned_call => return logged(id, .stale),\n",
+      "replace": "        .calling => out.push(.{ .call = .{ .id = id, .owner = entry.owner } }),\n        .awaiting_turn, .queued, .replying, .answering, .abandoned_call => return logged(id, .stale),\n",
       "expect": "StaleIsQuiet"
     },
     {
       "id": "C8",
-      "breaks": "Stopping the session leaves prompts and calls running.",
-      "find": "    abandonWhere(&out, null);\n",
-      "replace": "",
+      "breaks": "Stopping the bridge leaves prompts and calls running.",
+      "find": "    abandonWhere(state, &out, null);\n",
+      "replace": "    _ = &out;\n",
       "expect": "LiveWorkHasOwner"
     },
     {
       "id": "C9",
       "breaks": "Stopping the session keeps its tokens.",
-      "find": "    out.state.owners = @splat(null);\n",
-      "replace": "",
+      "find": "    state.open = false;\n    state.owners = @splat(null);\n",
+      "replace": "    state.open = false;\n",
       "expect": "ClosedIsQuiet"
     },
     {
       "id": "C10",
       "breaks": "A result whose client left is dropped without a log.",
-      "find": "            if (outcome != .failed and outcome != .busy) out.push(.{ .log = .{ .id = id, .drop = .result_dropped } });\n",
+      "find": "            if (outcome == .ok or outcome == .tool_error) out.push(.{ .log = .{ .id = id, .drop = .result_dropped } });\n",
       "replace": "",
       "expect": "DroppedStateIsLogged"
     },
     {
       "id": "C11",
       "breaks": "A reply reports success whatever the call's outcome.",
-      "find": "            out.push(.{ .reply = .{ .id = id, .outcome = replyOutcome(outcome) } });\n",
-      "replace": "            out.push(.{ .reply = .{ .id = id, .outcome = .ok } });\n",
+      "find": "            out.push(.{ .reply = .{ .id = id, .outcome = reply } });\n",
+      "replace": "            _ = reply;\n            out.push(.{ .reply = .{ .id = id, .outcome = .ok } });\n",
       "expect": "ReplyMatchesOutcome"
     },
     {
       "id": "C12",
-      "breaks": "A subagent's call runs with the session's access.",
-      "find": "                out.push(.{ .call = .{ .id = id, .owner = entry.owner } });\n",
-      "replace": "                out.push(.{ .call = .{ .id = id, .owner = .main } });\n",
+      "breaks": "A command's call runs with the bridge's own access.",
+      "find": "        out.push(.{ .call = .{ .id = entry.id, .owner = entry.owner } });\n",
+      "replace": "        out.push(.{ .call = .{ .id = entry.id, .owner = .main } });\n",
       "expect": "EffectsCarryEntryOwner"
     },
     {
       "id": "C13",
       "breaks": "A duplicated call end writes a second reply.",
-      "find": "        .authorizing, .replying, .abandoned_auth => return logged(state, id, .stale),\n",
-      "replace": "        .replying => out.push(.{ .reply = .{ .id = id, .outcome = replyOutcome(outcome) } }),\n        .authorizing, .abandoned_auth => return logged(state, id, .stale),\n",
+      "find": "        .authorizing, .awaiting_turn, .queued, .replying, .answering, .abandoned_auth => return logged(id, .stale),\n",
+      "replace": "        .replying => out.push(.{ .reply = .{ .id = id, .outcome = .ok } }),\n        .authorizing, .awaiting_turn, .queued, .answering, .abandoned_auth => return logged(id, .stale),\n",
       "expect": "OneReplyPerRequest"
     },
     {
       "id": "C14",
       "breaks": "A disconnect frees the slot while the prompt or call it started still runs.",
-      "find": "    var out: Output = .{ .state = state };\n    letGo(&out, index);\n    return out;\n",
-      "replace": "    var out: Output = .{ .state = state };\n    letGo(&out, index);\n    out.state.slots[index] = null;\n    return out;\n",
+      "find": "        else => letGo(state, &out, index),\n",
+      "replace": "        else => {\n            letGo(state, &out, index);\n            state.slots[index] = null;\n        },\n",
       "expect": "StagesOnlyAdvance"
     },
     {
       "id": "C15",
-      "breaks": "A subagent's end leaves its prompts and calls running.",
-      "find": "    abandonWhere(&out, owner);\n",
-      "replace": "",
+      "breaks": "A command's end leaves its prompts and calls running.",
+      "find": "    abandonWhere(state, &out, owner);\n",
+      "replace": "    _ = &out;\n",
       "expect": "LiveWorkHasOwner"
     },
     {
@@ -254,6 +482,174 @@
       "find": "    const id: RequestId = @fromBackingInt(state.next);\n",
       "replace": "    const id: RequestId = @fromBackingInt(state.next + 1);\n",
       "expect": "IdsBelowNext"
+    },
+    {
+      "id": "C19",
+      "breaks": "A check that needs a person waits for a turn even while a turn of its agent runs, so a turn that started during the check is missed.",
+      "find": "if (agent != null and agentTurning(state, agent.?)) {",
+      "replace": "if (agent != null and agentTurning(state, agent.?) and !agentTurning(state, agent.?)) {",
+      "expect": "NoLostTurn"
+    },
+    {
+      "id": "C20",
+      "breaks": "A turn's start leaves its agent's waiting requests waiting.",
+      "find": "if (entry.stage != .awaiting_turn or agentOf(state, entry.owner) != agent) continue;",
+      "replace": "if (entry.stage != .awaiting_turn or agentOf(state, entry.owner) != agent or entry.stage == .awaiting_turn) continue;",
+      "expect": "TurnRechecks"
+    },
+    {
+      "id": "C21",
+      "breaks": "A request whose wait for a turn ran out hears that fx was busy, not that it needed a person.",
+      "find": "out.push(.{ .reply = .{ .id = id, .outcome = .no_turn } });",
+      "replace": "out.push(.{ .reply = .{ .id = id, .outcome = .busy } });",
+      "expect": "ReplyMatchesOutcome"
+    },
+    {
+      "id": "C22",
+      "breaks": "The queue starts the newest waiting request first.",
+      "find": "if (first) |current| if (@backingInt(state.slots[current].?.id) < @backingInt(entry.id)) continue;",
+      "replace": "if (first) |current| if (@backingInt(state.slots[current].?.id) > @backingInt(entry.id)) continue;",
+      "expect": "FifoPromotion"
+    },
+    {
+      "id": "C23",
+      "breaks": "A reply that ends does not start the next waiting call.",
+      "find": "    if (delivery == .lost) out.push(.{ .log = .{ .id = id, .drop = .reply_lost } });\n    promote(state, &out);\n",
+      "replace": "    if (delivery == .lost) out.push(.{ .log = .{ .id = id, .drop = .reply_lost } });\n",
+      "expect": "WorkConserving"
+    },
+    {
+      "id": "C24",
+      "breaks": "A request waiting for its permission check counts as a call in flight.",
+      "find": "            .calling, .replying, .abandoned_call => count += 1,\n",
+      "replace": "            .authorizing, .calling, .replying, .abandoned_call => count += 1,\n",
+      "expect": "WorkConserving"
+    },
+    {
+      "id": "C25",
+      "breaks": "A client that leaves while it waits keeps its place, so its call runs for nobody.",
+      "find": "        .queued, .awaiting_turn => state.slots[index] = null,\n        else => letGo(state, &out, index),\n",
+      "replace": "        .queued => {},\n        .awaiting_turn => state.slots[index] = null,\n        else => letGo(state, &out, index),\n",
+      "expect": "GoneLetsGo"
+    },
+    {
+      "id": "C26",
+      "breaks": "A request that waited too long hears that its call failed, as if it ran.",
+      "find": "    out.push(.{ .reply = .{ .id = id, .outcome = .busy } });\n",
+      "replace": "    out.push(.{ .reply = .{ .id = id, .outcome = .failed } });\n",
+      "expect": "ReplyMatchesOutcome"
+    },
+    {
+      "id": "C27",
+      "breaks": "Stopping the bridge leaves requests waiting for room or a turn.",
+      "find": "        .queued, .awaiting_turn => {\n            entry.stage = .answering;\n            out.push(.{ .reply = .{ .id = entry.id, .outcome = .ended } });\n        },\n        .replying, .answering, .abandoned_auth, .abandoned_call => {},\n",
+      "replace": "        .queued, .awaiting_turn, .replying, .answering, .abandoned_auth, .abandoned_call => {},\n",
+      "expect": "LiveWorkHasOwner"
+    },
+    {
+      "id": "C28",
+      "breaks": "A client that leaves while it waits for a turn is answered as if its command ended.",
+      "find": ".queued, .awaiting_turn => state.slots[index] = null,",
+      "replace": ".queued => state.slots[index] = null,",
+      "expect": "ReplyMatchesOutcome"
+    },
+    {
+      "id": "C29",
+      "breaks": "A request waiting for a turn counts as a call in flight, so a person's absence holds room another call could use.",
+      "find": ".calling, .replying, .abandoned_call => count += 1,",
+      "replace": ".calling, .replying, .abandoned_call, .awaiting_turn => count += 1,",
+      "expect": "WorkConserving"
+    },
+    {
+      "id": "C30",
+      "breaks": "A denied check waits for a turn instead of hearing its denial.",
+      "find": "            .deny => {\n                entry.stage = .answering;\n                out.push(.{ .reply = .{ .id = id, .outcome = .denied } });\n            },",
+      "replace": "            .deny => {\n                entry.stage = .awaiting_turn;\n            },",
+      "expect": "WaitOnlyWithoutTurn"
+    },
+    {
+      "id": "C31",
+      "breaks": "A command's end lets its work go but keeps its token in force.",
+      "find": "    state.owners[index] = null;\n    abandonWhere(state, &out, owner);",
+      "replace": "    _ = index;\n    abandonWhere(state, &out, owner);",
+      "expect": "CommandEndRevokes"
+    },
+    {
+      "id": "C32",
+      "breaks": "A command forgets the session it was added in, so every command seems to run in the first chat.",
+      "find": "            slot.* = .{ .id = owner, .token = token, .agent = agent, .session = session };",
+      "replace": "            _ = session;\n            slot.* = .{ .id = owner, .token = token, .agent = agent, .session = main_session };",
+      "expect": "ConformsToSpec"
+    },
+    {
+      "id": "C33",
+      "breaks": "A context request goes through a request's checks, load too, so it is refused busy while the table is full.",
+      "find": "    if (version != protocol_version) return .unsupported_version;\n    return null;\n",
+      "replace": "    if (version != protocol_version) return .unsupported_version;\n    if (entryCount(state) >= state.entry_limit) return .busy;\n    return null;\n",
+      "expect": "ContextNeverWaits"
+    },
+    {
+      "id": "C34",
+      "breaks": "An answer names the session of the bridge's own owner, so a command in a second session of the process hears about the first.",
+      "find": "    out.push(.{ .answer = .{ .op = op, .owner = holder.id, .session = holder.session, .agent = holder.agent } });",
+      "replace": "    out.push(.{ .answer = .{ .op = op, .owner = holder.id, .session = main_session, .agent = holder.agent } });",
+      "expect": "ContextNamesOwnSession"
+    },
+    {
+      "id": "C35",
+      "breaks": "A status goes to the permission check as an act request would.",
+      "find": "    out.push(.{ .answer = .{ .op = op, .owner = holder.id, .session = holder.session, .agent = holder.agent } });",
+      "replace": "    if (op == .status) out.push(.{ .authorize = .{ .id = @fromBackingInt(state.next), .owner = holder.id } }) else out.push(.{ .answer = .{ .op = op, .owner = holder.id, .session = holder.session, .agent = holder.agent } });",
+      "expect": "ContextNeverActs"
+    },
+    {
+      "id": "C36",
+      "breaks": "A status is set before the checks, so a refused one, such as a forged token's, lands on the bridge's own owner.",
+      "find": "    if (contextRefusal(state, asker, version)) |reason| {",
+      "replace": "    if (op == .status and state.owners[0] != null) state.owners[0].?.status = true;\n    if (contextRefusal(state, asker, version)) |reason| {",
+      "expect": "RefusedContextChangesNothing"
+    },
+    {
+      "id": "C37",
+      "breaks": "A context request skips the version check, so a client of another protocol version is answered.",
+      "find": "    if (contextRefusal(state, asker, version)) |reason| {",
+      "replace": "    _ = version;\n    if (contextRefusal(state, asker, protocol_version)) |reason| {",
+      "expect": "ContextAnswersOnlyValid"
+    },
+    {
+      "id": "C38",
+      "breaks": "An answered hello also sets its owner's status.",
+      "find": "    if (op == .status) holder.status = true;",
+      "replace": "    if (op == .status or op == .hello) holder.status = true;",
+      "expect": "StatusOnlyFromStatus"
+    },
+    {
+      "id": "C39",
+      "breaks": "An answered status sets no status.",
+      "find": "    if (op == .status) holder.status = true;\n",
+      "replace": "",
+      "expect": "StatusOnlyFromStatus"
+    },
+    {
+      "id": "C40",
+      "breaks": "A command's end clears every owner's status, not only its own.",
+      "find": "    state.owners[index] = null;\n    abandonWhere(state, &out, owner);",
+      "replace": "    state.owners[index] = null;\n    for (&state.owners) |*slot| {\n        if (slot.*) |*kept| kept.status = false;\n    }\n    abandonWhere(state, &out, owner);",
+      "expect": "StatusOnlyFromStatus"
+    },
+    {
+      "id": "C41",
+      "breaks": "A command's end sets the bridge's own owner's status.",
+      "find": "    state.owners[index] = null;\n    abandonWhere(state, &out, owner);",
+      "replace": "    state.owners[index] = null;\n    if (state.owners[0]) |*bridge_own| bridge_own.status = true;\n    abandonWhere(state, &out, owner);",
+      "expect": "StatusOnlyFromStatus"
+    },
+    {
+      "id": "C42",
+      "breaks": "A removal that removes no command, such as the bridge's own owner's, sets that owner's status.",
+      "find": "    if (owner == .main) return .{};",
+      "replace": "    if (owner == .main) {\n        if (state.owners[0]) |*own| own.status = true;\n        return .{};\n    }",
+      "expect": "StatusOnlyFromStatus"
     }
   ]
 }

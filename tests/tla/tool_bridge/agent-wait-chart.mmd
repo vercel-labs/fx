@@ -6,7 +6,7 @@ stateDiagram-v2
     state "The program is waiting for a subagent, and the bash call is held" as Waiting
     state "A report waits for your turn while fx is inside the bash call" as ReportHeld
     state "The bash call returned still running" as Yielded
-    state "fx waits again for the program (wait_more); the bridge is gone, so a wait is refused at once" as LaterRun
+    state "fx waits again for the program (wait_more); the bridge is still up, so a wait is served" as LaterRun
     state "The program has ended; the bash call returns once its bridge calls end" as GoneHeld
     state "The program ended while its wait was still open" as GoneWaiting
 
@@ -29,8 +29,7 @@ stateDiagram-v2
     GoneHeld --> NoProgram : the bash call returns
 
     note right of Waiting
-        Rule NoYieldWhileHeld breaks here, and only in agent-mutant-yield-while-held, a planted bug.
-        The bash call yields while the wait holds it.
+        The bash call yields here, and the bridge stays up, so the wait goes on.
         Shortest path, the same as the TLC trace: the program starts, sends the wait, then the bash call yields.
         Actions: Run, StartWait, Yield.
     end note

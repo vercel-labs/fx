@@ -1,17 +1,20 @@
 const std = @import("std");
+const fmt_rt = @import("../core/shared/fmt_rt.zig");
 const chatgpt_oauth = @import("../core/auth/chatgpt_oauth.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
+const durable_model = @import("../core/shared/durable_model.zig");
 const secret = @import("../core/auth/secret.zig");
 const types = @import("../core/shared/types.zig");
 const gateway_client = @import("client.zig");
 const versions = @import("../core/gateway/provider_versions.zig");
-const version_lookup = @import("provider_versions.zig");
+const catalog_fetch_failure = @import("catalog_fetch_failure.zig");
+const raw_answer_testing = @import("raw_answer_testing.zig");
 
 const max_catalog_models: usize = 128;
-const max_model_id_bytes: usize = 1024;
+const max_model_id_bytes: usize = durable_model.max_bytes;
 pub const max_catalog_bytes: usize = 4 * 1024 * 1024;
 const fetch_timeout_ms: i64 = 30_000;
 const default_models_endpoint = "https://chatgpt.com/backend-api/codex/models";
@@ -82,16 +85,7 @@ fn fetchCatalogForProvider(
         .clock = .awake,
         .raw = .fromMilliseconds(fetch_timeout_ms),
     });
-    const version = if (request_auth.credential != null)
-        version_lookup.resolve(alloc, .codex, cancel_flag, deadline) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            return .{ .failure = .{
-                .category = if (err == error.Cancelled) .cancellation else .transport,
-                .retryable = err != error.Cancelled,
-            } };
-        }
-    else
-        null;
+    const version: ?[]const u8 = if (request_auth.credential != null) versions.codex_client_version else null;
     const request_url = modelsUrl(alloc, version) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{ .failure = .{ .category = .runtime } };
@@ -112,10 +106,8 @@ fn fetchCatalogForProvider(
         &operation,
     ) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        return .{ .failure = .{
-            .category = if (err == error.Cancelled) .cancellation else .transport,
-            .retryable = err != error.Cancelled,
-        } };
+        if (err == error.CodexModelCatalogTooLarge) return .{ .failure = .{ .category = .malformed_response } };
+        return .{ .failure = catalog_fetch_failure.classify(err) };
     };
     defer response.deinit(alloc);
     if (response.status != .ok) {
@@ -188,7 +180,7 @@ const FetchOperation = struct {
             .accept_encoding = .omit,
         };
         if (self.credential) |credential| {
-            auth_header = try self.alloc.print("Bearer {s}", .{credential});
+            auth_header = try secret.allocPrint(self.alloc, "Bearer {s}", .{credential});
             headers.authorization = .{ .override = auth_header.? };
         }
         const body_buffer = try self.alloc.alloc(u8, max_catalog_bytes + 1);
@@ -204,7 +196,7 @@ const FetchOperation = struct {
         extra_len += 1;
         extra_headers[extra_len] = .{ .name = "accept", .value = "application/json" };
         extra_len += 1;
-        const result = gateway_client.fetchOnOpenJob(.{
+        const result = gateway_client.fetchWholeBodyOnOpenJob(.{
             .location = .{ .url = self.url },
             .method = .GET,
             .headers = headers,
@@ -224,17 +216,18 @@ const FetchOperation = struct {
     }
 };
 
-/// The models endpoint, with the Codex client version when known. Caller owns it.
-pub fn modelsUrl(alloc: std.mem.Allocator, version: ?versions.Version) ![]u8 {
+/// The models endpoint, with the Codex client version when given. Caller owns it.
+pub fn modelsUrl(alloc: std.mem.Allocator, version: ?[]const u8) ![]u8 {
     const base = io_mod.getenv(e2e_models_endpoint_env) orelse default_models_endpoint;
     if (io_mod.getenv(e2e_models_endpoint_env) != null and !gateway_client.isLoopbackHttpUrl(base)) {
         return error.InvalidE2ECodexModelsEndpoint;
     }
     const compatible = version orelse return alloc.dupe(u8, base);
     const separator: u8 = if (std.mem.findScalar(u8, base, '?') == null) '?' else '&';
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "{s}{c}client_version={s}",
-        .{ base, separator, compatible.slice() },
+        .{ base, separator, compatible },
     );
 }
 
@@ -242,7 +235,10 @@ fn parseCatalog(
     alloc: std.mem.Allocator,
     json_text: []const u8,
 ) !std.ArrayList(model_catalog.ModelCatalogEntry) {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_text, .{});
+    // The answer can quote the token the request sent, and the parse copies
+    // its strings, so its blocks go back wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), json_text, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidCodexModelCatalog;
     const models_value = parsed.value.object.get("models") orelse
@@ -371,11 +367,25 @@ test "Codex catalog parser keeps visible API models and live capabilities" {
     try std.testing.expectEqual(@as(u32, 272_000), model.context_window);
 }
 
-test "Codex catalog URL uses the resolved compatibility version" {
-    const url = try modelsUrl(std.testing.allocator, versions.Version.parse("0.999.1").?);
+test "FXC-4107: the Codex catalog parse gives back wiped every block that held a quoted secret" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    // Escaped, the secret is only in the copies the parse decodes.
+    const json =
+        \\{"note":"refused SECRET\u005fMARK","models":[
+        \\  {"slug":"gpt-5.4-mini","visibility":"list","supported_in_api":true,"priority":7,"supported_reasoning_levels":[{"effort":"low"}],"additional_speed_tiers":[],"input_modalities":["text"],"context_window":272000}
+        \\]}
+    ;
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var catalog = try parseCatalog(scan.allocator(), json);
+    try std.testing.expectEqual(@as(usize, 1), catalog.items.len);
+    model_catalog.freeModelCatalog(scan.allocator(), &catalog);
+    try scan.expectWiped();
+}
+
+test "Codex catalog URL carries the pinned client version" {
+    const url = try modelsUrl(std.testing.allocator, versions.codex_client_version);
     defer std.testing.allocator.free(url);
-    try std.testing.expect(std.mem.find(u8, url, "client_version=0.999.1") != null);
-    try std.testing.expect(std.mem.find(u8, url, "client_version=0.148.0") == null);
+    try std.testing.expectEqualStrings("https://chatgpt.com/backend-api/codex/models?client_version=" ++ versions.codex_client_version, url);
 }
 
 test "host-managed Codex catalog auth carries no local headers" {
@@ -387,8 +397,12 @@ test "host-managed Codex catalog auth carries no local headers" {
 test "a Codex catalog fetch stops at once when cancelled during a lookup that hangs" {
     const stuck_lookup_testing = @import("stuck_lookup_testing.zig");
     var stuck = stuck_lookup_testing.StuckLookups.install();
-    defer gateway_client.waitForOwnClientOpenJobs() catch {};
-    defer stuck.deinit();
+    defer {
+        stuck.release();
+        // A job that is still open fails the test's leak check.
+        gateway_client.waitForOwnClientOpenJobs() catch {};
+        stuck.deinit();
+    }
     var cancel = std.atomic.Value(bool).init(false);
     const canceller = try stuck.cancelOnceStuck(&cancel);
     defer canceller.join();
@@ -407,4 +421,98 @@ test "a Codex catalog fetch stops at once when cancelled during a lookup that ha
         &operation,
     ));
     try std.testing.expect(stuck_lookup_testing.elapsedMsSince(started) < 1_000);
+}
+
+const codex_test_access: credentials.CatalogAccess = .{ .authenticated = .{
+    .source = .chatgpt_subscription,
+    .credential = "codex-token",
+    .team_context = null,
+    .account_id = "acct_codex",
+} };
+
+const codex_answer_head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n";
+const codex_reviewer_body = "{\"models\":[{\"slug\":\"" ++ reviewer_model ++ "\",\"visibility\":\"list\",\"supported_in_api\":true}]}";
+
+/// Fetches the Codex catalog through the public provider, from a loopback
+/// server that sends `answer` or from a closed port when `answer` is null. The
+/// result must be a failure with `category` and `retryable`.
+fn expectCodexCatalogFailure(answer: ?[]const u8, category: model_catalog.FailureCategory, retryable: bool) !void {
+    const alloc = std.testing.allocator;
+    var server: ?raw_answer_testing.AnswerServer = null;
+    if (answer) |bytes| server = try raw_answer_testing.AnswerServer.start(alloc, bytes);
+    const url = if (server) |running|
+        try running.url(alloc, "/backend-api/codex/models")
+    else
+        try alloc.dupe(u8, "http://127.0.0.1:1/backend-api/codex/models");
+    defer alloc.free(url);
+    const env = try raw_answer_testing.Env.install(alloc, &[_][2][]const u8{
+        .{ "FX_TEST_OPENAI_CODEX_MODELS_URL", url },
+    });
+    defer env.deinit();
+    const result = try model_catalog_provider.fetch(alloc, .{ .access = codex_test_access, .endpoint = "" });
+    if (server) |running| try running.finish();
+    switch (result) {
+        .failure => |failure| {
+            try std.testing.expectEqual(category, failure.category);
+            try std.testing.expectEqual(retryable, failure.retryable);
+        },
+        .catalog => |catalog| {
+            var unexpected = catalog;
+            model_catalog.freeModelCatalog(alloc, &unexpected);
+            return error.TestExpectedCatalogFailure;
+        },
+    }
+}
+
+test "Codex catalog cut inside its Content-Length is malformed and retryable, even when the reviewer model is kept" {
+    const answer: []const u8 = codex_answer_head ++ codex_reviewer_body;
+    try expectCodexCatalogFailure(answer, .malformed_response, true);
+}
+
+test "Codex catalog gzip that is not gzip is malformed and not retryable" {
+    const answer: []const u8 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"models\":[]}";
+    try expectCodexCatalogFailure(answer, .malformed_response, false);
+}
+
+test "Codex catalog cut inside a chunk is malformed and retryable" {
+    const answer: []const u8 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n40\r\n{\"models\":[";
+    try expectCodexCatalogFailure(answer, .malformed_response, true);
+}
+
+test "Codex catalog refused before it connects is a retryable transport failure" {
+    try expectCodexCatalogFailure(null, .transport, true);
+}
+
+test "Codex catalog body over its size cap is malformed and not retryable" {
+    const alloc = std.testing.allocator;
+    const body = try alloc.alloc(u8, max_catalog_bytes + 1);
+    defer alloc.free(body);
+    @memset(body, ' ');
+    const answer = try alloc.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body });
+    defer alloc.free(answer);
+    try expectCodexCatalogFailure(answer, .malformed_response, false);
+}
+
+test "a Codex catalog fetch gives back wiped every block that held its Bearer header" {
+    const testing_allocator = @import("../core/shared/testing_allocator.zig");
+    const alloc = std.testing.allocator;
+    const answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", codex_reviewer_body);
+    defer alloc.free(answer);
+    var head: raw_answer_testing.AnswerServer.RequestHead = .{};
+    const server = try raw_answer_testing.AnswerServer.startCapturing(alloc, answer, &head);
+    const url = try server.url(alloc, "/backend-api/codex/models");
+    defer alloc.free(url);
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var operation = FetchOperation{
+        .alloc = scan.allocator(),
+        .url = url,
+        .credential = "SECRET_MARK",
+        .account_id = "acct_codex",
+    };
+    const fetched = operation.run();
+    try server.finish();
+    var response = try fetched;
+    response.deinit(scan.allocator());
+    try std.testing.expect(std.mem.find(u8, head.bytes(), "Bearer SECRET_MARK\r\n") != null);
+    try scan.expectWiped();
 }

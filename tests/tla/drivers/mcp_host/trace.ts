@@ -48,6 +48,7 @@ export function traceObs(records: TraceRecord[], constants: Record<string, Value
 
 const substitutions: Record<string, string[]> = {
   HostLifecycle: ["Servers", "Project", "Reachable", "NeedsAuth", "MaxReloads", "MaxLeases"],
+  HostSwap: ["Ops", "MaxSwaps"],
   Credentials: ["Names", "Faults", "InitKinds", "InitEntries", "InitV1"],
   SignIn: ["MaxLogins", "MaxHosts", "MaxLeases", "Bridge", "CheckFirst"],
   ElicitationRouting: ["Versions", "MaxQ", "Slots", "Guard"],

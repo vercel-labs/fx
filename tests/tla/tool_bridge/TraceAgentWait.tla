@@ -73,7 +73,6 @@ TypeOK == MC!TypeOK
 OpenWaitHasNoMail == MC!OpenWaitHasNoMail
 MailKept == MC!MailKept
 NoMailLost == MC!NoMailLost
-NoYieldWhileHeld == MC!NoYieldWhileHeld
 
 \* At the end of a run, a wait whose program is gone has ended.
 WaitEndsWhenGone ==

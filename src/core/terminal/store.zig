@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const contracts = @import("contracts.zig");
 const operation = @import("operation.zig");
@@ -14,7 +15,6 @@ const process_provider_mod = @import(
 const profile_paths = @import("../shared/profile_paths.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
-const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -486,6 +486,19 @@ pub const ProfileStore = struct {
     options: Options,
     mutex: std.Io.Mutex = .init,
     residents: std.ArrayList(*DurableSession) = .empty,
+    /// The ids of this process's starts that have not returned. A start's
+    /// record is on disk before the registry can find its session, so
+    /// `open_terminal` refuses these ids and `ownerCatalog` leaves them out
+    /// (`tests/tla/terminal/TerminalLifecycle.tla` `NoIndexBeforeStartReturns`).
+    starting: std.ArrayList([]u8) = .empty,
+
+    /// The folder above FX_HOME could not be opened. A link to nothing is
+    /// refused as NotDir, as the session store refuses it; a folder that is
+    /// not there stays FileNotFound, since this store does not make parents.
+    fn missingParentError(parent: []const u8) error{ NotDir, FileNotFound } {
+        const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), parent, .{ .follow_symlinks = false }) catch return error.FileNotFound;
+        return if (stat.kind == .sym_link) error.NotDir else error.FileNotFound;
+    }
 
     pub fn init(
         alloc: Allocator,
@@ -502,11 +515,17 @@ pub const ProfileStore = struct {
         options: Options,
     ) !ProfileStore {
         try options.validate();
+        // The folder above FX_HOME may be a link, as macOS's /tmp is, so it is
+        // followed; fx's own folders below it still refuse links (D67).
+        const parent = profile_paths.rootParent(home);
         var home_dir = io_mod.VerifiedDir{
-            .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{
+            .dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), parent, .{
                 .iterate = true,
-                .follow_symlinks = false,
-            }),
+                .follow_symlinks = true,
+            }) catch |err| switch (err) {
+                error.FileNotFound => return missingParentError(parent),
+                else => return err,
+            },
         };
         defer home_dir.close();
         var fx_dir = try io_mod.openOrCreateVerifiedPrivateDir(
@@ -542,6 +561,8 @@ pub const ProfileStore = struct {
     pub fn deinit(self: *ProfileStore) void {
         std.debug.assert(self.residents.items.len == 0);
         self.residents.deinit(self.alloc);
+        for (self.starting.items) |session_id| self.alloc.free(session_id);
+        self.starting.deinit(self.alloc);
         self.alloc.free(self.display_sessions_path);
         for (self.display_outside_paths) |path| self.alloc.free(path);
         self.sessions_dir.close();
@@ -549,10 +570,13 @@ pub const ProfileStore = struct {
         self.* = undefined;
     }
 
+    const RegisterResidentError = Allocator.Error || error{TerminalSessionResident};
+
+    /// `TerminalSessionResident` means another resident already holds the id.
     pub fn register_resident(
         self: *ProfileStore,
         session: *DurableSession,
-    ) Allocator.Error!void {
+    ) RegisterResidentError!void {
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
         defer self.mutex.unlock(zio);
@@ -562,17 +586,60 @@ pub const ProfileStore = struct {
     fn register_resident_locked(
         self: *ProfileStore,
         session: *DurableSession,
-    ) Allocator.Error!void {
+    ) RegisterResidentError!void {
         for (self.residents.items) |resident| {
             if (resident == session) return;
-            std.debug.assert(!std.mem.eql(
+            if (std.mem.eql(
                 u8,
                 resident.record.session_id,
                 session.record.session_id,
-            ));
+            )) return error.TerminalSessionResident;
         }
         try self.residents.append(self.alloc, session);
         session.registered = true;
+    }
+
+    /// Marks `session_id` as a start that has not finished, until `end_start`.
+    /// Returns the profile's own copy of the id, which stays valid until then.
+    pub fn begin_start(
+        self: *ProfileStore,
+        session_id: []const u8,
+    ) Allocator.Error![]const u8 {
+        const owned = try self.alloc.dupe(u8, session_id);
+        errdefer self.alloc.free(owned);
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        try self.starting.append(self.alloc, owned);
+        return owned;
+    }
+
+    /// Ends the mark of `session_id`, which may be the store's own copy or
+    /// the id the start's caller received.
+    pub fn end_start(self: *ProfileStore, session_id: []const u8) void {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        for (self.starting.items, 0..) |owned, index| {
+            if (!std.mem.eql(u8, owned, session_id)) continue;
+            _ = self.starting.swapRemove(index);
+            self.alloc.free(owned);
+            return;
+        }
+    }
+
+    pub fn is_starting(self: *ProfileStore, session_id: []const u8) bool {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        return self.starting_locked(session_id);
+    }
+
+    fn starting_locked(self: *ProfileStore, session_id: []const u8) bool {
+        for (self.starting.items) |owned| {
+            if (std.mem.eql(u8, owned, session_id)) return true;
+        }
+        return false;
     }
 
     pub fn unregister_resident(
@@ -768,6 +835,8 @@ pub const ProfileStore = struct {
         };
     }
 
+    /// Opens a detached copy of a saved terminal. A terminal this process holds
+    /// is refused: a resident, or a start that has not returned.
     pub fn open_terminal(
         self: *ProfileStore,
         terminal_session_id: []const u8,
@@ -776,7 +845,9 @@ pub const ProfileStore = struct {
         self.mutex.lockUncancelable(zio);
         defer self.mutex.unlock(zio);
         try contracts.validate_session_id(terminal_session_id);
-        if (self.resident_by_id(terminal_session_id) != null) {
+        if (self.resident_by_id(terminal_session_id) != null or
+            self.starting_locked(terminal_session_id))
+        {
             return error.TerminalSessionResident;
         }
         var result: ?DurableSession = null;
@@ -837,6 +908,7 @@ pub const ProfileStore = struct {
         defer names.deinit();
         for (names.names) |name| {
             const terminal_id = terminal_id_from_record_name(name) orelse continue;
+            if (self.starting_locked(terminal_id)) continue;
             var record = load_record(self.alloc, &capability, terminal_id) catch continue;
             defer record.deinit(self.alloc);
             if (!std.mem.eql(
@@ -1342,7 +1414,7 @@ pub fn formatOwnerIdentity(
     token: process_identity.ProcessInstanceToken,
 ) error{ NoSpaceLeft, InvalidOwnerIdentity }![]const u8 {
     if (instance_hex.len != owner_instance_hex_len) return error.InvalidOwnerIdentity;
-    return std.mem.print(buffer, "{s}{s}/{d}/{s}", .{
+    return fmt_rt.bufPrint(buffer, "{s}{s}/{d}/{s}", .{
         owner_identity_prefix,
         instance_hex,
         pid,
@@ -1426,7 +1498,7 @@ fn takeover_owner_matches(
     const pid = record.takeover_owner_pid orelse return false;
     const process_token = record.takeover_owner_process_token orelse return false;
     var pid_buffer: [32]u8 = undefined;
-    const owner_pid = std.mem.print(&pid_buffer, "{d}", .{owner.pid}) catch
+    const owner_pid = fmt_rt.bufPrint(&pid_buffer, "{d}", .{owner.pid}) catch
         return false;
     return std.mem.eql(u8, pid, owner_pid) and
         std.mem.eql(u8, process_token, owner.token());
@@ -1777,7 +1849,7 @@ fn record_wire(record: Record) RecordWire {
 fn render_json(alloc: Allocator, value: anytype) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(value, .{}, &out.writer) catch
+    text_utils.writeJsonCompact(value, &out.writer) catch
         return error.OutOfMemory;
     out.writer.writeByte('\n') catch return error.OutOfMemory;
     return out.toOwnedSlice();
@@ -1884,7 +1956,7 @@ fn make_name(
     session_id: []const u8,
     suffix: []const u8,
 ) Allocator.Error![]u8 {
-    return alloc.print("{s}-{s}{s}", .{
+    return fmt_rt.allocPrint(alloc, "{s}-{s}{s}", .{
         prefix,
         session_id,
         suffix,
@@ -1908,7 +1980,8 @@ fn checkpoint_name(
     session_id: []const u8,
     generation: u64,
 ) Allocator.Error![]u8 {
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "checkpoint-{s}-{d}.bin",
         .{ session_id, generation },
     );
@@ -1926,7 +1999,8 @@ fn journal_name(
     session_id: []const u8,
     segment: u64,
 ) Allocator.Error![]u8 {
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "journal-{s}-{d}.bin",
         .{ session_id, segment },
     );
@@ -1958,7 +2032,8 @@ fn event_name(
     session_id: []const u8,
     event_id: u64,
 ) Allocator.Error![]u8 {
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "event-{s}-{d}.json",
         .{ session_id, event_id },
     );
@@ -2124,7 +2199,7 @@ fn verify_owner_catalog_claim(
     defer capability.deinit();
     const key = owner_catalog_key(claim.principal, claim.actor);
     var name_buffer: [96]u8 = undefined;
-    const name = try std.mem.print(
+    const name = try fmt_rt.bufPrint(
         &name_buffer,
         "catalog-authority-{s}.json",
         .{&key},
@@ -2288,19 +2363,19 @@ pub fn loadOrCreateOwnerCatalogClaim(
     try principal.validate();
     const key = owner_catalog_key(principal, input.actor);
     var authority_name_buffer: [96]u8 = undefined;
-    const catalog_authority_name = try std.mem.print(
+    const catalog_authority_name = try fmt_rt.bufPrint(
         &authority_name_buffer,
         "catalog-authority-{s}.json",
         .{&key},
     );
     var proof_name_buffer: [96]u8 = undefined;
-    const catalog_proof_name = try std.mem.print(
+    const catalog_proof_name = try fmt_rt.bufPrint(
         &proof_name_buffer,
         "catalog-proof-{s}",
         .{&key},
     );
     var lock_name_buffer: [96]u8 = undefined;
-    const lock_name = try std.mem.print(
+    const lock_name = try fmt_rt.bufPrint(
         &lock_name_buffer,
         "catalog-{s}.lock",
         .{&key},
@@ -6191,6 +6266,59 @@ fn test_persistence() contracts.StartPersistence {
     };
 }
 
+test "a symlink above FX_HOME is followed, and the profile store makes its folders under the real folder" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(root);
+    try tmp.dir.createDirPath(io, "real");
+    try tmp.dir.symLink(io, "real", "link", .{ .is_directory = true });
+    const fx_home = try std.Io.Dir.path.join(std.testing.allocator, &.{ root, "link", "home" });
+    defer std.testing.allocator.free(fx_home);
+    try profile_paths.useFxHome(fx_home, root);
+    defer profile_paths.resetFxHomeForTest();
+
+    var profile = try ProfileStore.init(std.testing.allocator, root, test_process_provider);
+    defer profile.deinit();
+    var sessions = try tmp.dir.openDir(io, "real/home/sessions", .{});
+    sessions.close(io);
+}
+
+test "a link at FX_HOME's own folder is refused, a link to nothing above FX_HOME is NotDir, and a missing folder above it is FileNotFound" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(root);
+    try tmp.dir.createDirPath(io, "real");
+    try tmp.dir.createDirPath(io, "elsewhere");
+    try tmp.dir.symLink(io, "../elsewhere", "real/home", .{ .is_directory = true });
+    {
+        const fx_home = try std.Io.Dir.path.join(std.testing.allocator, &.{ root, "real", "home" });
+        defer std.testing.allocator.free(fx_home);
+        try profile_paths.useFxHome(fx_home, root);
+        defer profile_paths.resetFxHomeForTest();
+        try std.testing.expectError(error.DurablePathUnsafe, ProfileStore.init(std.testing.allocator, root, test_process_provider));
+    }
+    {
+        const fx_home = try std.Io.Dir.path.join(std.testing.allocator, &.{ root, "missing", "home" });
+        defer std.testing.allocator.free(fx_home);
+        try profile_paths.useFxHome(fx_home, root);
+        defer profile_paths.resetFxHomeForTest();
+        try std.testing.expectError(error.FileNotFound, ProfileStore.init(std.testing.allocator, root, test_process_provider));
+    }
+    {
+        try tmp.dir.symLink(io, "nonexistent", "dangling", .{ .is_directory = true });
+        const fx_home = try std.Io.Dir.path.join(std.testing.allocator, &.{ root, "dangling", "home" });
+        defer std.testing.allocator.free(fx_home);
+        try profile_paths.useFxHome(fx_home, root);
+        defer profile_paths.resetFxHomeForTest();
+        try std.testing.expectError(error.NotDir, ProfileStore.init(std.testing.allocator, root, test_process_provider));
+        try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "nonexistent", .{}));
+    }
+}
+
 fn test_options() Options {
     return .{
         .per_session_limit = 256 * 1024,
@@ -6316,6 +6444,85 @@ test "owner catalog enumerates the exact durable owner without a terminal anchor
     );
 }
 
+fn expect_open_refused(profile: *ProfileStore, terminal_session_id: []const u8) !void {
+    const copy = profile.open_terminal(terminal_session_id) catch |err| {
+        try std.testing.expectEqual(error.TerminalSessionResident, err);
+        return;
+    };
+    profile.release_terminal(copy);
+    return error.TestUnexpectedResult;
+}
+
+test "start in flight: open_terminal refuses it and the owner catalog skips it until the start returns" {
+    const alloc = std.testing.allocator;
+    var fixture = try TestStoreFixture.init(alloc, test_options());
+    defer fixture.deinit();
+    var saved = try fixture.create("terminal-in-flight");
+    defer saved.deinit();
+    var owner = try fixture.owner_capability("terminal-store-owner", .writable);
+    defer owner.deinit();
+    var claim = try loadOrCreateOwnerCatalogClaim(alloc, &owner, .{
+        .profile_user = "profile-user",
+        .durable_session_id = "terminal-store-owner",
+        .workspace_root = "/workspace",
+        .transport_role = .interactive,
+        .actor = .agent,
+    });
+    defer claim.deinit();
+
+    const in_flight = try fixture.profile.begin_start("terminal-in-flight");
+    try std.testing.expect(fixture.profile.is_starting("terminal-in-flight"));
+    try expect_open_refused(&fixture.profile, "terminal-in-flight");
+    {
+        var catalog = try fixture.profile.ownerCatalog(claim.view());
+        defer catalog.deinit();
+        try std.testing.expectEqual(@as(usize, 0), catalog.entries.items.len);
+    }
+
+    fixture.profile.end_start(in_flight);
+    try std.testing.expect(!fixture.profile.is_starting("terminal-in-flight"));
+    {
+        var catalog = try fixture.profile.ownerCatalog(claim.view());
+        defer catalog.deinit();
+        try std.testing.expectEqual(@as(usize, 1), catalog.entries.items.len);
+        try std.testing.expectEqualStrings("terminal-in-flight", catalog.entries.items[0].facts.session_id);
+    }
+    const reopened = try fixture.profile.open_terminal("terminal-in-flight");
+    fixture.profile.release_terminal(reopened);
+}
+
+test "start in flight: ending one start leaves the others in flight" {
+    const alloc = std.testing.allocator;
+    var fixture = try TestStoreFixture.init(alloc, test_options());
+    defer fixture.deinit();
+    const first = try fixture.profile.begin_start("terminal-first");
+    const second = try fixture.profile.begin_start("terminal-second");
+    fixture.profile.end_start(first);
+    try std.testing.expect(!fixture.profile.is_starting("terminal-first"));
+    try std.testing.expect(fixture.profile.is_starting("terminal-second"));
+    fixture.profile.end_start(second);
+    try std.testing.expect(!fixture.profile.is_starting("terminal-second"));
+}
+
+test "start in flight: a second resident with the same id is refused with an error" {
+    const alloc = std.testing.allocator;
+    var fixture = try TestStoreFixture.init(alloc, test_options());
+    defer fixture.deinit();
+    var first = try fixture.create("terminal-twice");
+    defer first.deinit();
+    try fixture.profile.register_resident(&first);
+
+    var copy = try fixture.profile.open_existing("terminal-store-owner", "terminal-twice");
+    defer copy.deinit();
+    try std.testing.expectError(
+        error.TerminalSessionResident,
+        fixture.profile.register_resident(&copy),
+    );
+    try std.testing.expect(!copy.registered);
+    try std.testing.expectEqual(@as(usize, 1), fixture.profile.residents.items.len);
+    try std.testing.expect(fixture.profile.residents.items[0] == &first);
+}
+
 /// Treats only pid 4242 as a running process.
 fn match_only_running_pid(
     _: ?*anyopaque,
@@ -6429,6 +6636,84 @@ test "owner reconcile ends only terminals whose owner process is gone" {
         error.InvalidHolderProof,
         fixture.profile.reconcileOwner(forged, 4),
     );
+}
+
+fn match_unreadable_owner(
+    _: ?*anyopaque,
+    _: Allocator,
+    pid: []const u8,
+    _: process_identity.ProcessInstanceToken,
+) process_identity.TokenMatch {
+    if (std.mem.eql(u8, pid, "4242")) return .unavailable;
+    if (std.mem.eql(u8, pid, "4244")) return .matched;
+    return .missing;
+}
+
+test "an owner whose process cannot be read is not gone, and its terminals stay as they are" {
+    const alloc = std.testing.allocator;
+    var fixture = try TestStoreFixture.init(alloc, test_options());
+    defer fixture.deinit();
+    fixture.profile.process_provider = .{
+        .capture_token_fn = testCaptureToken,
+        .match_token_fn = match_unreadable_owner,
+        .signal_process_fn = testSignalProcess,
+    };
+    const token = try process_identity.ProcessInstanceToken.parse(
+        "macos:00000000000000000000000000000000:1:2",
+    );
+    var unreadable_buffer: [max_owner_identity_bytes]u8 = undefined;
+    const unreadable_owner = try formatOwnerIdentity(&unreadable_buffer, text_utils.repeat("a", 32), 4242, token);
+    var running_buffer: [max_owner_identity_bytes]u8 = undefined;
+    const running_owner = try formatOwnerIdentity(&running_buffer, text_utils.repeat("b", 32), 4244, token);
+    var gone_buffer: [max_owner_identity_bytes]u8 = undefined;
+    const gone_owner = try formatOwnerIdentity(&gone_buffer, text_utils.repeat("c", 32), 4243, token);
+    // The retired daemon wrote a bare instance id, so its records are judged
+    // by their terminal process.
+    const legacy_owner = "0123456789abcdef0123456789abcdef";
+
+    try create_owned_live_terminal(&fixture, "terminal-owner-unreadable", unreadable_owner, test_persistence(), "5000");
+    try create_owned_live_terminal(&fixture, "terminal-owner-running", running_owner, test_persistence(), "5001");
+    try create_owned_live_terminal(&fixture, "terminal-owner-gone", gone_owner, test_persistence(), "5002");
+    try create_owned_live_terminal(&fixture, "terminal-legacy-unreadable", legacy_owner, test_persistence(), "4242");
+    try fixture.reopen();
+
+    const owner_id = "terminal-store-owner";
+    const expected = [_]struct { id: []const u8, liveness: OwnerLiveness }{
+        .{ .id = "terminal-owner-unreadable", .liveness = .unknown },
+        .{ .id = "terminal-owner-running", .liveness = .running },
+        .{ .id = "terminal-owner-gone", .liveness = .gone },
+        .{ .id = "terminal-legacy-unreadable", .liveness = .unknown },
+    };
+    for (expected) |entry| {
+        var session = try fixture.profile.open_existing(owner_id, entry.id);
+        defer session.deinit();
+        try std.testing.expectEqual(
+            entry.liveness,
+            owner_liveness(alloc, fixture.profile.process_provider, session.record),
+        );
+    }
+
+    var owner = try fixture.owner_capability(owner_id, .writable);
+    defer owner.deinit();
+    var claim = try loadOrCreateOwnerCatalogClaim(alloc, &owner, .{
+        .profile_user = "profile-user",
+        .durable_session_id = owner_id,
+        .workspace_root = "/workspace",
+        .transport_role = .interactive,
+        .actor = .agent,
+    });
+    defer claim.deinit();
+    var recovered = try fixture.profile.reconcileOwner(claim.view(), 3);
+    defer recovered.deinit();
+
+    // Only the owner that is gone loses its terminal. An owner that cannot be
+    // read may be running, so nothing of its records is recovered or ended.
+    try std.testing.expectEqual(@as(usize, 1), recovered.sessions.items.len);
+    try std.testing.expect(recovered_session_index(recovered.sessions.items, "terminal-owner-gone") != null);
+    try std.testing.expectEqual(contracts.Lifecycle.lost, try recorded_lifecycle(&fixture, owner_id, "terminal-owner-gone"));
+    for ([_][]const u8{ "terminal-owner-unreadable", "terminal-owner-running", "terminal-legacy-unreadable" }) |id| {
+        try std.testing.expectEqual(contracts.Lifecycle.running, try recorded_lifecycle(&fixture, owner_id, id));
+    }
 }
 
 test "owner identities round trip and reject malformed text" {
@@ -7877,10 +8162,14 @@ test "profile quota serializes concurrent commitments at fixed limits" {
         );
         var first_attempt = ConcurrentAppend{ .session = &first };
         var second_attempt = ConcurrentAppend{ .session = &second };
-        const first_thread = try std.Thread.spawn(.{}, ConcurrentAppend.run, .{&first_attempt});
-        const second_thread = try std.Thread.spawn(.{}, ConcurrentAppend.run, .{&second_attempt});
-        first_thread.join();
-        second_thread.join();
+        // Both threads join once when this block ends, so a failing assertion
+        // below cannot join one twice.
+        {
+            const first_thread = try std.Thread.spawn(.{}, ConcurrentAppend.run, .{&first_attempt});
+            defer first_thread.join();
+            const second_thread = try std.Thread.spawn(.{}, ConcurrentAppend.run, .{&second_attempt});
+            defer second_thread.join();
+        }
         const failures = @as(usize, @intFromBool(first_attempt.result != null)) +
             @as(usize, @intFromBool(second_attempt.result != null));
         try std.testing.expectEqual(@as(usize, 1), failures);
@@ -7910,10 +8199,14 @@ test "profile quota serializes concurrent commitments at fixed limits" {
         defer second.deinit();
         var first_attempt = ConcurrentResize{ .session = &first };
         var second_attempt = ConcurrentResize{ .session = &second };
-        const first_thread = try std.Thread.spawn(.{}, ConcurrentResize.run, .{&first_attempt});
-        const second_thread = try std.Thread.spawn(.{}, ConcurrentResize.run, .{&second_attempt});
-        first_thread.join();
-        second_thread.join();
+        // Both threads join once when this block ends, so a failing assertion
+        // below cannot join one twice.
+        {
+            const first_thread = try std.Thread.spawn(.{}, ConcurrentResize.run, .{&first_attempt});
+            defer first_thread.join();
+            const second_thread = try std.Thread.spawn(.{}, ConcurrentResize.run, .{&second_attempt});
+            defer second_thread.join();
+        }
         const failures = @as(usize, @intFromBool(first_attempt.result != null)) +
             @as(usize, @intFromBool(second_attempt.result != null));
         try std.testing.expectEqual(@as(usize, 1), failures);

@@ -6,9 +6,11 @@
 // `tests/tla/drivers/session/` use it.
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runTeardown, runTeardownSync } from "../evals/eval-helpers";
+import { bunSpawnFxSync } from "./fx-spawn";
 import { infoPanel, panelReports, showsPanel, type InfoPanel, type PanelReport, type PanelTitle } from "./info-panel";
-import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, heldFakeGatewayFinalText, startDynamicFakeGateway, TmuxSession } from "./tmux-helpers";
+import { parseCompleteJsonlLines } from "./saved-sessions";
+import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, heldFakeGatewayFinalText, shellQuote, startDynamicFakeGateway, TmuxSession } from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
 
@@ -30,26 +32,42 @@ export class Profile {
   private readonly answers = new Map<string, string>();
   private readonly held = new Map<string, Held>();
   private readonly scripted = new Map<string, Reply[]>();
+  private readonly routes: Array<{ match: (body: string) => boolean; reply: Reply }> = [];
   private readonly shells: Shell[] = [];
   private blocked = false;
 
   constructor(label: string, readonly bin: string = FX_BIN) {
     this.root = realpathSync(createIsolatedTestHome());
-    this.home = join(this.root, "home");
-    this.workspace = join(this.root, `workspace-${label}`);
-    this.wiring = join(this.root, "wiring.log");
-    mkdirSync(join(this.home, ".fx"), { recursive: true, mode: 0o700 });
-    mkdirSync(this.workspace);
-    this.gateway = startDynamicFakeGateway((body) => {
-      const prompt = [...this.answers.keys(), ...this.held.keys(), ...this.scripted.keys()]
-        .map((text) => [text, body.lastIndexOf(text)] as const)
-        .filter(([, at]) => at >= 0)
-        .sort((a, b) => b[1] - a[1])[0]?.[0];
-      if (prompt === undefined) return fakeGatewayFinalText("UNSCRIPTED PROMPT");
-      const script = this.scripted.get(prompt);
-      if (script) return script.shift()?.() ?? fakeGatewayFinalText("UNSCRIPTED REQUEST");
-      return this.held.get(prompt)?.response ?? fakeGatewayFinalText(this.answers.get(prompt)!);
-    });
+    let gateway: ReturnType<typeof startDynamicFakeGateway> | undefined;
+    try {
+      this.home = join(this.root, "home");
+      this.workspace = join(this.root, `workspace-${label}`);
+      this.wiring = join(this.root, "wiring.log");
+      mkdirSync(join(this.home, ".fx"), { recursive: true, mode: 0o700 });
+      mkdirSync(this.workspace);
+      gateway = startDynamicFakeGateway((body) => {
+        const route = this.routes.find((entry) => entry.match(body));
+        if (route) return route.reply();
+        const prompt = [...this.answers.keys(), ...this.held.keys(), ...this.scripted.keys()]
+          .map((text) => [text, body.lastIndexOf(text)] as const)
+          .filter(([, at]) => at >= 0)
+          .sort((a, b) => b[1] - a[1])[0]?.[0];
+        if (prompt === undefined) return fakeGatewayFinalText("UNSCRIPTED PROMPT");
+        const script = this.scripted.get(prompt);
+        if (script) return script.shift()?.() ?? fakeGatewayFinalText("UNSCRIPTED REQUEST");
+        return this.held.get(prompt)?.response ?? fakeGatewayFinalText(this.answers.get(prompt)!);
+      });
+      this.gateway = gateway;
+    } catch (err) {
+      runTeardownSync(
+        [
+          ["gateway.stop", () => gateway?.stop()],
+          ["cleanupIsolatedTestHome", () => cleanupIsolatedTestHome(this.root)],
+        ],
+        true,
+      );
+      throw err;
+    }
   }
 
   /// Puts a file where `~/.fx/sessions` belongs, so no process started until
@@ -85,6 +103,12 @@ export class Profile {
   /// that calls a tool asks again with its result.
   script(prompt: string, replies: Reply[]) {
     this.scripted.set(prompt, [...replies]);
+  }
+
+  /// The requests `match` picks take `reply`, before any prompt's: a
+  /// subagent's request holds its task, which its parent's requests quote too.
+  route(match: (body: string) => boolean, reply: Reply) {
+    this.routes.push({ match, reply });
   }
 
   /// Writes the profile's `~/.fx/settings.json`.
@@ -154,17 +178,16 @@ export class Profile {
     for (const id of readdirSync(store).sort()) {
       const log = join(store, id, "log.jsonl");
       if (id.startsWith(".") || !existsSync(log)) continue;
-      const text = readFileSync(log, "utf8");
-      // Only whole lines: fx may still be appending.
-      const lines = text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean);
-      saved[id] = lines.filter((line) => JSON.parse(line).kind === "turn_started").length;
+      const lines = parseCompleteJsonlLines(readFileSync(log, "utf8"));
+      saved[id] = lines.filter((line) => line.kind === "turn_started").length;
     }
     return saved;
   }
 
   /// Whether a later fx opens session `id`, as `fx --resume <id>` would.
   async resumable(id: string): Promise<boolean> {
-    const result = Bun.spawnSync([this.bin, "session", "--id", id, "--json"], {
+    const result = bunSpawnFxSync(["session", "--id", id, "--json"], {
+      bin: this.bin,
       cwd: this.workspace,
       env: { PATH: process.env.PATH ?? "", HOME: this.home, FX_SOUND: "0", FX_AUTO_UPGRADE: "0", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1" },
       stdout: "pipe",
@@ -176,10 +199,17 @@ export class Profile {
 
   /// Ends every shell and the gateway. Keeps the files when `keep` is set.
   async close(keep: boolean) {
-    for (const shell of this.shells) await shell.session.kill().catch(() => {});
-    this.gateway.stop();
-    if (keep) console.error(`retained status session artifacts at ${this.root}`);
-    else cleanupIsolatedTestHome(this.root);
+    await runTeardown([
+      ...this.shells.map((shell) => ["shell.session.kill", () => shell.session.kill().catch(() => {})] as const),
+      ["gateway.stop", () => this.gateway.stop()],
+      [
+        "cleanupIsolatedTestHome",
+        () => {
+          if (keep) console.error(`retained status session artifacts at ${this.root}`);
+          else cleanupIsolatedTestHome(this.root);
+        },
+      ],
+    ]);
   }
 }
 
@@ -307,13 +337,15 @@ export class Shell {
   }
 
   /// `/fork` with the prompt `up` rows above the newest selected, and the
-  /// fork it opened. The fork's prompt is left out of the composer.
+  /// fork it opened. The menu opens on the row below the newest prompt
+  /// (D119), so that takes one more Up. The fork's prompt is left out of the
+  /// composer.
   async fork(up: number): Promise<string> {
     return this.switching(async () => {
       await this.session.sendKeys("C-u");
       await this.session.sendText("/fork");
       await this.session.waitForText("enter fork", TIMEOUT);
-      for (let n = 0; n < up; n++) await this.session.sendKeys("Up");
+      for (let n = 0; n <= up; n++) await this.session.sendKeys("Up");
       await this.session.sendKeys("Enter");
       await this.session.waitForText("session forked", TIMEOUT);
       await settled(this.session);
@@ -395,8 +427,4 @@ async function settled(session: TmuxSession): Promise<string> {
     await Bun.sleep(25);
   }
   throw new Error(`pane never settled:\n${previous}`);
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`;
 }

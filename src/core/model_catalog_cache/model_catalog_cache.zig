@@ -1,0 +1,455 @@
+//! The copy of a model catalog that fx keeps on disk, so a launch lists the
+//! models it fetched last time while its own fetch is still out. One file for
+//! each place a catalog is read from and each access to it:
+//! `<fx folder>/model-catalog/<sha256>.json`, private to the user.
+
+const std = @import("std");
+const io_mod = @import("../shared/io.zig");
+const json_decode = @import("../shared/json_decode.zig");
+const profile_paths = @import("../shared/profile_paths.zig");
+const text_utils = @import("../shared/text_utils.zig");
+const types = @import("../shared/types.zig");
+const model_catalog = @import("../gateway/model_catalog.zig");
+
+const Allocator = std.mem.Allocator;
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const Entry = model_catalog.ModelCatalogEntry;
+
+/// AI Gateway's catalog is about 45 KB; a larger copy is neither read nor written.
+pub const max_file_bytes: usize = 4 * 1024 * 1024;
+const max_entries: usize = 10_000;
+const max_text_bytes: usize = 1024;
+const format_version: u32 = 1;
+
+pub const ReadError = error{InvalidCopy};
+pub const WriteError = error{NotStorable};
+
+const StoredEntry = struct {
+    id: []const u8,
+    name: ?[]const u8 = null,
+    model_type: []const u8,
+    released: i64 = 0,
+    has_tool_use: bool = false,
+    has_reasoning: bool = false,
+    reasoning_efforts: []const []const u8 = &.{},
+    supports_fast_mode: bool = false,
+    supports_ultrafast_mode: bool = false,
+    has_vision: bool = false,
+    has_file_input: bool = false,
+    has_web_search: bool = false,
+    has_explicit_caching: bool = false,
+    has_implicit_caching: bool = false,
+    context_window: u32 = 0,
+    max_tokens: u32 = 0,
+    web_search_price: ?[]const u8 = null,
+    fast_variant_of: ?[]const u8 = null,
+    token_pass: bool = false,
+};
+
+const StoredFile = struct {
+    version: u32,
+    models: []const StoredEntry,
+};
+
+/// The file that holds the copy of the catalog read from `scope` with
+/// `access`: `<fx folder>/model-catalog/<sha256>.json`, where the fx folder is
+/// `$FX_HOME` when set and `<home>/.fx` otherwise. The digest covers the scope
+/// and the access, so a copy is never read for another place, team, account,
+/// or kind of access. The caller owns the path.
+pub fn filePath(
+    alloc: Allocator,
+    home: []const u8,
+    scope: []const u8,
+    access: model_catalog.AccessMetadata,
+) Allocator.Error![]u8 {
+    const dir = try profile_paths.modelCatalogDir(alloc, home);
+    defer alloc.free(dir);
+    const digest = scopeDigest(scope, access);
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    return alloc.print("{s}/{s}.json", .{ dir, &hex });
+}
+
+fn scopeDigest(scope: []const u8, access: model_catalog.AccessMetadata) [Sha256.digest_length]u8 {
+    var digest = Sha256.init(.{});
+    digest.update(scope);
+    digest.update(&.{0});
+    digest.update(@tagName(access.level));
+    digest.update(&.{0});
+    digest.update(if (access.source) |source| @tagName(source) else "");
+    digest.update(&.{0});
+    digest.update(if (access.public_only_reason) |reason| @tagName(reason) else "");
+    var sum: [Sha256.digest_length]u8 = undefined;
+    digest.final(&sum);
+    return sum;
+}
+
+/// Writes `entries` as a copy. An entry with an alternate id comes from an
+/// adapter's own table, which a copy cannot point at, so such a catalog is
+/// not stored.
+pub fn encode(alloc: Allocator, writer: *std.Io.Writer, entries: []const Entry) (Allocator.Error || WriteError || std.Io.Writer.Error)!void {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    if (entries.len > max_entries) return error.NotStorable;
+    const stored = try arena.alloc(StoredEntry, entries.len);
+    for (entries, stored) |*entry, *out| {
+        if (entry.alternate_id != null) return error.NotStorable;
+        const efforts = try arena.alloc([]const u8, entry.reasoning_efforts.items.len);
+        for (entry.reasoning_efforts.items, efforts) |*effort, *label| label.* = effort.label();
+        out.* = .{
+            .id = entry.id,
+            .name = entry.name,
+            .model_type = entry.model_type,
+            .released = entry.released,
+            .has_tool_use = entry.has_tool_use,
+            .has_reasoning = entry.has_reasoning,
+            .reasoning_efforts = efforts,
+            .supports_fast_mode = entry.supports_fast_mode,
+            .supports_ultrafast_mode = entry.supports_ultrafast_mode,
+            .has_vision = entry.has_vision,
+            .has_file_input = entry.has_file_input,
+            .has_web_search = entry.has_web_search,
+            .has_explicit_caching = entry.has_explicit_caching,
+            .has_implicit_caching = entry.has_implicit_caching,
+            .context_window = entry.context_window,
+            .max_tokens = entry.max_tokens,
+            .web_search_price = entry.web_search_price,
+            .fast_variant_of = entry.fast_variant_of,
+            .token_pass = entry.token_pass,
+        };
+    }
+    try std.json.Stringify.value(StoredFile{ .version = format_version, .models = stored }, .{}, writer);
+}
+
+/// Reads a copy that `encode` wrote. The caller owns the entries and frees
+/// them with `model_catalog.freeModelCatalog`. Bytes that are not such a copy,
+/// such as another version, a cut file, or text that is not safe to show, are
+/// refused whole.
+pub fn decode(alloc: Allocator, bytes: []const u8) (Allocator.Error || ReadError)!std.ArrayList(Entry) {
+    if (bytes.len > max_file_bytes) return error.InvalidCopy;
+    var parsed = json_decode.text_only.parseFromSlice(StoredFile, alloc, bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidCopy,
+    };
+    defer parsed.deinit();
+    const file = parsed.value;
+    if (file.version != format_version or file.models.len > max_entries) return error.InvalidCopy;
+
+    var entries: std.ArrayList(Entry) = .empty;
+    errdefer model_catalog.freeModelCatalog(alloc, &entries);
+    try entries.ensureTotalCapacity(alloc, file.models.len);
+    for (file.models) |stored| entries.appendAssumeCapacity(try ownedEntry(alloc, stored));
+    return entries;
+}
+
+fn ownedEntry(alloc: Allocator, stored: StoredEntry) (Allocator.Error || ReadError)!Entry {
+    try checkText(stored.id, .required);
+    try checkText(stored.model_type, .required);
+    if (stored.name) |name| try checkText(name, .optional);
+    if (stored.web_search_price) |price| try checkText(price, .optional);
+    if (stored.fast_variant_of) |base| try checkText(base, .required);
+    if (stored.reasoning_efforts.len > types.ReasoningEffort.max_options) return error.InvalidCopy;
+
+    var efforts: std.ArrayList(types.ReasoningEffort) = .empty;
+    errdefer efforts.deinit(alloc);
+    try efforts.ensureTotalCapacity(alloc, stored.reasoning_efforts.len);
+    for (stored.reasoning_efforts) |label| {
+        efforts.appendAssumeCapacity(types.ReasoningEffort.parse(label) orelse return error.InvalidCopy);
+    }
+    const id = try alloc.dupe(u8, stored.id);
+    errdefer alloc.free(id);
+    const model_type = try alloc.dupe(u8, stored.model_type);
+    errdefer alloc.free(model_type);
+    const name = try dupeOptional(alloc, stored.name);
+    errdefer if (name) |value| alloc.free(value);
+    const web_search_price = try dupeOptional(alloc, stored.web_search_price);
+    errdefer if (web_search_price) |value| alloc.free(value);
+    const fast_variant_of = try dupeOptional(alloc, stored.fast_variant_of);
+    return .{
+        .id = id,
+        .name = name,
+        .model_type = model_type,
+        .released = stored.released,
+        .has_tool_use = stored.has_tool_use,
+        .has_reasoning = stored.has_reasoning,
+        .reasoning_efforts = efforts,
+        .supports_fast_mode = stored.supports_fast_mode,
+        .supports_ultrafast_mode = stored.supports_ultrafast_mode,
+        .has_vision = stored.has_vision,
+        .has_file_input = stored.has_file_input,
+        .has_web_search = stored.has_web_search,
+        .has_explicit_caching = stored.has_explicit_caching,
+        .has_implicit_caching = stored.has_implicit_caching,
+        .context_window = stored.context_window,
+        .max_tokens = stored.max_tokens,
+        .web_search_price = web_search_price,
+        .fast_variant_of = fast_variant_of,
+        .token_pass = stored.token_pass,
+    };
+}
+
+const TextRule = enum { required, optional };
+
+/// Catalog text reaches the model picker, so a copy holds only text the
+/// screen can show as it is (`RULES.md` R4.6).
+fn checkText(text: []const u8, rule: TextRule) ReadError!void {
+    if (rule == .required and text.len == 0) return error.InvalidCopy;
+    if (text.len > max_text_bytes or !text_utils.isTerminalSafe(text)) return error.InvalidCopy;
+}
+
+fn dupeOptional(alloc: Allocator, value: ?[]const u8) Allocator.Error!?[]u8 {
+    const text = value orelse return null;
+    return try alloc.dupe(u8, text);
+}
+
+/// The copy at the absolute `path`, or null when there is none. A file that
+/// is not a private regular file of this user's, or that is too large or not
+/// a copy, is refused. The caller owns the entries.
+pub fn read(alloc: Allocator, path: []const u8) !?std.ArrayList(Entry) {
+    const io = io_mod.getIo();
+    var file = std.Io.Dir.openFileAbsolute(io, path, .{ .follow_symlinks = false, .allow_directory = false }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer file.close(io);
+    const stat = try file.stat(io);
+    if (stat.kind != .file or stat.nlink != 1 or (stat.permissions.toMode() & 0o077) != 0 or stat.size > max_file_bytes) return error.InvalidCopy;
+    const bytes = try io_mod.readFileToEnd(alloc, &file, max_file_bytes);
+    defer alloc.free(bytes);
+    return try decode(alloc, bytes);
+}
+
+/// `entries` as the bytes of a copy, owned by the caller, or
+/// `error.NotStorable` when they cannot be one or would be too large.
+pub fn encodeAlloc(alloc: Allocator, entries: []const Entry) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try encode(alloc, &out.writer, entries);
+    if (out.written().len > max_file_bytes) return error.NotStorable;
+    return out.toOwnedSlice();
+}
+
+/// Replaces the copy at the absolute `path` with `entries`, atomically, in a
+/// private folder.
+pub fn write(alloc: Allocator, path: []const u8, entries: []const Entry) !void {
+    const bytes = try encodeAlloc(alloc, entries);
+    defer alloc.free(bytes);
+    try writeBytes(alloc, path, bytes);
+}
+
+/// Replaces the copy at the absolute `path` with `bytes` that `encodeAlloc`
+/// returned. It renames a synced file into place, so a crash leaves the old
+/// copy or the new one, never part of one (`RULES.md` R3.4).
+pub fn writeBytes(alloc: Allocator, path: []const u8, bytes: []const u8) !void {
+    const io = io_mod.getIo();
+    const dir_path = std.Io.Dir.path.dirname(path) orelse return error.NotStorable;
+    try io_mod.makeDirRecursive(dir_path);
+    // `.iterate` matters on Linux: without it the descriptor is O_PATH and
+    // the directory fsync inside durableReplaceVerified fails with EBADF.
+    var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{ .follow_symlinks = false, .iterate = true });
+    defer dir.close(io);
+    try dir.setPermissions(io, .fromMode(0o700));
+    var verified: io_mod.VerifiedDir = .{ .dir = dir };
+    try io_mod.durableReplaceVerified(alloc, &verified, std.Io.Dir.path.basename(path), bytes);
+}
+
+const testing = std.testing;
+const testing_allocator = @import("../shared/testing_allocator.zig");
+
+fn testEntry(alloc: Allocator, id: []const u8) !Entry {
+    const owned_id = try alloc.dupe(u8, id);
+    errdefer alloc.free(owned_id);
+    const model_type = try alloc.dupe(u8, "language");
+    return .{ .id = owned_id, .model_type = model_type };
+}
+
+fn fullCatalog(alloc: Allocator) !std.ArrayList(Entry) {
+    var entries: std.ArrayList(Entry) = .empty;
+    errdefer model_catalog.freeModelCatalog(alloc, &entries);
+    try entries.append(alloc, try testEntry(alloc, "lab/model-a"));
+    var rich = try testEntry(alloc, "lab/model-b");
+    errdefer model_catalog.freeModelCatalogEntry(alloc, rich);
+    rich.name = try alloc.dupe(u8, "Model B");
+    rich.web_search_price = try alloc.dupe(u8, "0.01");
+    rich.fast_variant_of = try alloc.dupe(u8, "lab/model-b-base");
+    try rich.reasoning_efforts.append(alloc, .auto);
+    try rich.reasoning_efforts.append(alloc, types.ReasoningEffort.literal("high"));
+    rich.released = 1_765_000_000;
+    rich.has_tool_use = true;
+    rich.has_reasoning = true;
+    rich.supports_fast_mode = true;
+    rich.supports_ultrafast_mode = true;
+    rich.has_vision = true;
+    rich.has_file_input = true;
+    rich.has_web_search = true;
+    rich.has_explicit_caching = true;
+    rich.has_implicit_caching = true;
+    rich.context_window = 1_000_000;
+    rich.max_tokens = 128_000;
+    rich.token_pass = true;
+    try entries.append(alloc, rich);
+    return entries;
+}
+
+fn expectSameCatalog(want: []const Entry, got: []const Entry) !void {
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |a, b| {
+        try testing.expectEqualStrings(a.id, b.id);
+        try testing.expectEqualStrings(a.model_type, b.model_type);
+        try testing.expectEqualDeep(a.name, b.name);
+        try testing.expectEqualDeep(a.web_search_price, b.web_search_price);
+        try testing.expectEqualDeep(a.fast_variant_of, b.fast_variant_of);
+        try testing.expectEqual(a.reasoning_efforts.items.len, b.reasoning_efforts.items.len);
+        for (a.reasoning_efforts.items, b.reasoning_efforts.items) |x, y| try testing.expect(x.eql(y));
+        try testing.expectEqual(a.released, b.released);
+        try testing.expectEqual(a.has_tool_use, b.has_tool_use);
+        try testing.expectEqual(a.has_reasoning, b.has_reasoning);
+        try testing.expectEqual(a.supports_fast_mode, b.supports_fast_mode);
+        try testing.expectEqual(a.supports_ultrafast_mode, b.supports_ultrafast_mode);
+        try testing.expectEqual(a.has_vision, b.has_vision);
+        try testing.expectEqual(a.has_file_input, b.has_file_input);
+        try testing.expectEqual(a.has_web_search, b.has_web_search);
+        try testing.expectEqual(a.has_explicit_caching, b.has_explicit_caching);
+        try testing.expectEqual(a.has_implicit_caching, b.has_implicit_caching);
+        try testing.expectEqual(a.context_window, b.context_window);
+        try testing.expectEqual(a.max_tokens, b.max_tokens);
+        try testing.expectEqual(a.token_pass, b.token_pass);
+    }
+}
+
+test "a catalog copy reads back every field it was written with" {
+    const alloc = testing.allocator;
+    var entries = try fullCatalog(alloc);
+    defer model_catalog.freeModelCatalog(alloc, &entries);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try encode(alloc, &out.writer, entries.items);
+    var again = try decode(alloc, out.written());
+    defer model_catalog.freeModelCatalog(alloc, &again);
+    try expectSameCatalog(entries.items, again.items);
+}
+
+test "a catalog copy refuses another version, unsafe text, and bad effort names whole" {
+    const alloc = testing.allocator;
+    const refused = [_][]const u8{
+        "",
+        "[]",
+        "{\"version\":2,\"models\":[]}",
+        "{\"version\":1,\"models\":[{\"id\":\"\",\"model_type\":\"language\"}]}",
+        "{\"version\":1,\"models\":[{\"id\":\"a\\u001b[2J\",\"model_type\":\"language\"}]}",
+        "{\"version\":1,\"models\":[{\"id\":\"a\",\"model_type\":\"language\",\"reasoning_efforts\":[\"x y\"]}]}",
+        "{\"version\":1,\"models\":[{\"id\":\"a\",\"model_type\":\"language\"},{\"id\":\"b\"}]}",
+        "{\"version\":1,\"models\":[{\"id\":\"a\",\"model_type\":\"language\",\"fast_variant_of\":\"\"}]}",
+    };
+    for (refused) |bytes| try testing.expectError(error.InvalidCopy, decode(alloc, bytes));
+}
+
+test "a catalog with an adapter's alternate id is not stored" {
+    const alloc = testing.allocator;
+    var entries = try fullCatalog(alloc);
+    defer model_catalog.freeModelCatalog(alloc, &entries);
+    entries.items[0].alternate_id = "model-a";
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try testing.expectError(error.NotStorable, encode(alloc, &out.writer, entries.items));
+}
+
+test "a catalog copy decode frees everything when an allocation fails" {
+    const alloc = testing_allocator.no_resize;
+    var entries = try fullCatalog(alloc);
+    defer model_catalog.freeModelCatalog(alloc, &entries);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try encode(alloc, &out.writer, entries.items);
+    const Decode = struct {
+        fn run(a: Allocator, bytes: []const u8) !void {
+            var got = try decode(a, bytes);
+            model_catalog.freeModelCatalog(a, &got);
+        }
+    };
+    try testing.checkAllAllocationFailures(alloc, Decode.run, .{out.written()});
+}
+
+test "each place, team, and kind of access gets its own copy file" {
+    const alloc = testing.allocator;
+    const authenticated: model_catalog.AccessMetadata = .{ .level = .authenticated, .source = .fx_login, .public_only_reason = null, .private_models_may_be_hidden = false };
+    const public: model_catalog.AccessMetadata = .{ .level = .public_only, .source = null, .public_only_reason = .no_credential, .private_models_may_be_hidden = true };
+    const a = try filePath(alloc, "/home/u", "https://gateway/a\nteam_1", authenticated);
+    defer alloc.free(a);
+    const same = try filePath(alloc, "/home/u", "https://gateway/a\nteam_1", authenticated);
+    defer alloc.free(same);
+    const other_team = try filePath(alloc, "/home/u", "https://gateway/a\nteam_2", authenticated);
+    defer alloc.free(other_team);
+    const other_access = try filePath(alloc, "/home/u", "https://gateway/a\nteam_1", public);
+    defer alloc.free(other_access);
+    try testing.expectEqualStrings(a, same);
+    try testing.expect(!std.mem.eql(u8, a, other_team));
+    try testing.expect(!std.mem.eql(u8, a, other_access));
+    try testing.expect(std.mem.startsWith(u8, a, "/home/u/.fx/model-catalog/"));
+    try testing.expect(std.mem.endsWith(u8, a, ".json"));
+}
+
+test "a written catalog copy is private and reads back, and a copy others can read is refused" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const path = try std.Io.Dir.path.join(alloc, &.{ root, "model-catalog", "copy.json" });
+    defer alloc.free(path);
+
+    try testing.expect((try read(alloc, path)) == null);
+    var entries = try fullCatalog(alloc);
+    defer model_catalog.freeModelCatalog(alloc, &entries);
+    try write(alloc, path, entries.items);
+    var again = (try read(alloc, path)).?;
+    defer model_catalog.freeModelCatalog(alloc, &again);
+    try expectSameCatalog(entries.items, again.items);
+
+    const io = io_mod.getIo();
+    var file = try std.Io.Dir.openFileAbsolute(io, path, .{});
+    const mode = (try file.stat(io)).permissions.toMode();
+    try testing.expectEqual(@as(u32, 0), mode & 0o077);
+    try file.setPermissions(io, .fromMode(0o644));
+    file.close(io);
+    try testing.expectError(error.InvalidCopy, read(alloc, path));
+}
+
+const fuzz_buffer_bytes = 4096;
+
+fn fuzzDecode(_: void, smith: *testing.Smith) anyerror!void {
+    var buffer: [fuzz_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const alloc = testing.allocator;
+    var entries = decode(alloc, buffer[0..len]) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.InvalidCopy => return,
+    };
+    defer model_catalog.freeModelCatalog(alloc, &entries);
+    try testing.expect(entries.items.len <= max_entries);
+    // What reads writes back the same.
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try encode(alloc, &out.writer, entries.items);
+    var again = try decode(alloc, out.written());
+    defer model_catalog.freeModelCatalog(alloc, &again);
+    try expectSameCatalog(entries.items, again.items);
+}
+
+test "a model catalog copy decodes or is refused on fuzzed bytes, and what decodes writes back the same" {
+    try testing.fuzz({}, fuzzDecode, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "{\"version\":1,\"models\":[]}",
+            "{\"version\":1,\"models\":[{\"id\":\"lab/model-a\",\"model_type\":\"language\",\"reasoning_efforts\":[\"auto\",\"high\"],\"context_window\":400000}]}",
+            "{\"version\":1,\"models\":[{\"id\":\"a\",\"model_type\":\"language\",\"name\":\"\\u0000\\ud800\"}]}",
+            "{\"version\":1,\"models\":[{\"id\":\"a\",\"model_type\":\"language\",\"context_window\":-1}]}",
+            "{\"version\":1,\"models\":[{\"id\":\"a\",\"model_type\":\"language\",\"id\":\"b\"}]}",
+            "{\"version\":2,\"models\":[]}",
+        }) ++ @import("fuzz_corpus").model_catalog_copy.*),
+    });
+}
+
+test "every saved input of the model_catalog_copy fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").model_catalog_copy, fuzz_buffer_bytes);
+}

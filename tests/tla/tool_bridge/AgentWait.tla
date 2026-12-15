@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* `fx tool agent wait`, sent by a bash program through the tool bridge.   *)
 (* The subagent wait reads its cancel flag (`tool_host.zig`                *)
-(* `waitForWake`), and the bridge's agent operations call it with each     *)
+(* `awaitPostOrCancel`), and the bridge's agent operations call it with each *)
 (* request's cancel flag (`tool_runtime.zig` `runBridgeAgentCall`).        *)
 (*                                                                         *)
 (* The wait works as the subagent tool's `wait` does: it ends when a child *)
@@ -12,13 +12,13 @@
 (* after the call returns. A post or a child's end ends an open wait in    *)
 (* the same step, because the wait returns at once when it sees either.    *)
 (*                                                                         *)
-(* The bridge serves a program only during its first bash call. Once that  *)
-(* call yields, the bridge is gone, and a later wait is refused at once.   *)
-(* While a bridge call runs, the first call does not yield. The program    *)
-(* can exit or be killed at any step. Its socket then closes, and the      *)
-(* bridge cancels the wait. The bash call returns, and the next program    *)
-(* starts, only after the bridge's calls for the last program have ended,  *)
-(* because the bridge's teardown waits for them.                           *)
+(* The bridge serves a program's calls for as long as the program runs,    *)
+(* through its yields: a yield does not close the socket. A wait sent while *)
+(* the program runs is served. The program can exit or be killed at any    *)
+(* step. Its socket then closes, and the bridge cancels the wait. The bash  *)
+(* call returns, and the next program starts, only after the bridge's calls *)
+(* for the last program have ended, because the bridge's teardown waits for *)
+(* them. The bridge holds no first call and gives no grace.                 *)
 (***************************************************************************)
 EXTENDS Naturals
 
@@ -77,17 +77,11 @@ WaitMore ==
     /\ bash' = "more"
     /\ UNCHANGED <<prog, programs, call, waits, working, posted, queued, joined, lost, told>>
 
-\* The yield time passes. A bridge call that runs holds the first call
-\* (`managed_execution.zig` `yield_hold`). After the yield the bridge is gone.
-\* A held first call waits `bridge_yield_grace_ms` (1,000 ms) after the last
-\* 10 ms poll that saw the hold, so a hold that no poll saw gives no grace.
-\* This model yields at once when no wait holds the call. The timed scenario
-\* in tests/tla/drivers/tool_bridge/agent-timing.ts checks the grace.
+\* The yield time passes. The bash call yields, and the program keeps running.
+\* The bridge stays up, so a wait or a bridge call still in flight goes on.
 Yield ==
     /\ Inside
     /\ prog = "running"
-    /\ \/ call = "none"
-       \/ Mutation = "yield-while-held"
     /\ bash' = "yielded"
     /\ UNCHANGED <<prog, programs, call, waits, working, posted, queued, joined, lost, told>>
 
@@ -105,17 +99,15 @@ Gone ==
     /\ prog' = "gone"
     /\ UNCHANGED <<programs, call, waits, bash, working, posted, queued, joined, lost, told>>
 
-\* The program sends `fx tool agent wait`. After its first call yielded, no
-\* bridge is there, and the client exits at once. Otherwise the wait returns
-\* at once when mail is queued or no child works, as the subagent tool's
-\* wait does, and else it waits.
+\* The program sends `fx tool agent wait`. The bridge serves it, whichever
+\* bash call the program is in. The wait returns at once when mail is queued
+\* or no child works, as the subagent tool's wait does, and else it waits.
 StartWait ==
     /\ prog = "running"
     /\ call = "none"
     /\ waits < MaxWaits
     /\ waits' = waits + 1
-    /\ IF bash # "first" THEN call' = "none" /\ told' = "unavailable"
-       ELSE IF queued > 0 THEN call' = "none" /\ told' = "mail"
+    /\ IF queued > 0 THEN call' = "none" /\ told' = "mail"
        ELSE IF ~working THEN call' = "none" /\ told' = "quiet"
        ELSE call' = "waiting" /\ told' = told
     /\ UNCHANGED <<prog, programs, bash, working, posted, queued, joined, lost>>
@@ -199,11 +191,10 @@ TypeOK ==
     /\ working \in BOOLEAN
     /\ posted \in 0..MaxPosts
     /\ {queued, joined, lost} \subseteq 0..MaxPosts
-    /\ told \in {"none", "mail", "quiet", "canceled", "unavailable"}
+    /\ told \in {"none", "mail", "quiet", "canceled"}
 
-\* A wait runs only for a program that sent it, and only inside the first
-\* bash call, which the bridge belongs to.
-WaitHasProgram == call = "waiting" => prog \in {"running", "gone"} /\ bash = "first"
+\* A wait runs only for a program that sent it, while the bridge belongs to it.
+WaitHasProgram == call = "waiting" => prog \in {"running", "gone"}
 
 \* An open wait holds no mail: a post or a child's end ends it in the same step.
 OpenWaitHasNoMail == call = "waiting" => queued = 0
@@ -213,9 +204,6 @@ MailKept == posted = queued + joined + lost
 
 \* No mail is lost.
 NoMailLost == lost = 0
-
-\* The bash call never yields while a bridge call holds it.
-NoYieldWhileHeld == [][Inside /\ bash' = "yielded" => call = "none"]_vars
 
 \* A wait whose program is gone ends, even when no child ever posts.
 WaitEndsWhenGone == [](call = "waiting" /\ prog = "gone" => <>(call = "none"))
@@ -234,8 +222,5 @@ NeverQuiet == told # "quiet"
 
 \* A wait ended on mail, and the mail later reached the parent model.
 NeverMailAfterWait == ~(told = "mail" /\ joined > 0)
-
-\* A program sent a wait after its first call yielded, and was refused.
-NeverUnavailable == told # "unavailable"
 
 =============================================================================

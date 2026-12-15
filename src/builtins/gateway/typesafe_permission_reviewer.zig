@@ -9,12 +9,18 @@
 //! TYPESAFE_API_KEY; TYPESAFE_BASE_URL overrides the endpoint for tests.
 
 const std = @import("std");
+const text_utils = @import("../../core/shared/text_utils.zig");
 const permission_auto_classifier = @import("../../core/permissions/auto_classifier.zig");
 const types = @import("../../core/shared/types.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const testing_listener = @import("../../core/shared/testing_listener.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const secret = @import("../../core/auth/secret.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const net_proxy = @import("../../core/shared/net_proxy.zig");
 const gateway_client = @import("../../gateway/client.zig");
+const model_capabilities = @import("../../core/config/model_capabilities.zig");
+const refusal_reason = @import("refusal_reason.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -25,6 +31,12 @@ const gateway_model_id = "typesafe-ai/jev";
 const gateway_eval_suffix = "/v4/ai/evaluation-model";
 const gateway_chat_suffix = "/v4/ai/language-model";
 pub const review_model_id = "typesafeai/jev";
+/// The largest jev answer fx reads. The answer is one small JSON body: a
+/// choice, its probabilities and confidence, and two token counts. So it gets
+/// the cap the Gateway client gives its other small JSON answers, such as the
+/// `/usage` one (`usage_response_max_bytes` in `src/gateway/client.zig`). A
+/// larger answer is a failed review, as a malformed one is (`RULES.md` R3.7).
+const jev_answer_max_bytes: usize = 1024 * 1024;
 
 const decision_instructions =
     "You are the security reviewer for one pending coding-agent action. " ++
@@ -92,6 +104,15 @@ fn resolveRoute(direct_api_key: ?[]const u8, direct_base_url: ?[]const u8, gatew
     };
 }
 
+/// Why `route` may not carry the review, or null when it may. AI Gateway's
+/// evaluation endpoint takes no provider list, so under `provider_strict` the
+/// review is unavailable. A direct TypeSafe key is the person's own choice of
+/// service, outside the AI Gateway setting.
+fn routeRefusal(route: Route, routing: model_capabilities.GatewayRouting) ?permission_auto_classifier.InvalidReason {
+    if (route.via_gateway and routing.restricts()) return .routing_restricted;
+    return null;
+}
+
 /// Whether a resolved review-model id selects the TypeSafe Jev reviewer.
 /// Accepts the gateway catalog spelling as an alias.
 pub fn isJevModelId(model: []const u8) bool {
@@ -123,6 +144,10 @@ pub fn review(
         debug_trace.logf("permission", "event=auto_review_typesafe result=permanent_failure reason=missing_reviewer_credential", .{});
         return .{ .invalid = .transport_unconfigured };
     };
+    if (routeRefusal(route, input.gateway_routing)) |reason| {
+        debug_trace.logf("permission", "event=auto_review_typesafe result=permanent_failure reason={t}", .{reason});
+        return .{ .invalid = reason };
+    }
     var config = Config{
         .api_key = route.api_key,
         .endpoint = route.endpoint,
@@ -195,7 +220,7 @@ fn requestBodyJson(
     };
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(body, .{}, &out.writer) catch |err| switch (err) {
+    text_utils.writeJsonCompact(body, &out.writer) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
     return out.toOwnedSlice();
@@ -208,10 +233,13 @@ fn buildReviewBody(
     _: []const u8,
     instructions: []const types.ChatMessage,
     messages: []const types.ChatMessage,
+    follow_up: []const types.ChatMessage,
     target_call_id: []const u8,
     _: std.Io.Clock.Timestamp,
     _: *std.atomic.Value(bool),
 ) anyerror![]u8 {
+    // This reviewer does not read stored answers, so it never gets read turns.
+    if (follow_up.len > 0) return error.ReadTurnsUnsupported;
     return requestBodyJson(alloc, model, instructions, messages, target_call_id);
 }
 
@@ -226,7 +254,10 @@ const JevDecision = struct {
 };
 
 fn parseJevDecision(alloc: Allocator, body: []const u8) error{ Malformed, OutOfMemory }!JevDecision {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| switch (err) {
+    // The answer can quote the key the request sent, and the parse copies its
+    // strings, so its blocks go back wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.Malformed,
     };
@@ -270,12 +301,14 @@ fn parseJevDecision(alloc: Allocator, body: []const u8) error{ Malformed, OutOfM
     if (root.object.get("usage")) |usage| {
         if (usage == .object) {
             // TypeSafe direct uses snake_case; the gateway envelope uses
-            // camelCase.
+            // camelCase. The counts are only reported, never gated on, so a
+            // count that no count can be, such as a negative one, is left
+            // out, as one that is not an integer is.
             if (usage.object.get("input_tokens") orelse usage.object.get("inputTokens")) |value| {
-                if (value == .integer) result.input_tokens = @intCast(value.integer);
+                if (value == .integer) result.input_tokens = std.math.cast(u64, value.integer);
             }
             if (usage.object.get("output_tokens") orelse usage.object.get("outputTokens")) |value| {
-                if (value == .integer) result.output_tokens = @intCast(value.integer);
+                if (value == .integer) result.output_tokens = std.math.cast(u64, value.integer);
             }
         }
     }
@@ -331,6 +364,21 @@ fn deinitOwnedDecision(raw: *anyopaque, alloc: Allocator) void {
     alloc.destroy(owned);
 }
 
+/// How a review whose request failed with `err` ends. A network failure is
+/// sent again (`TransportFailure.ofError`). A proxy that rejects its
+/// credentials (407) is no network failure and rejects them again, so that
+/// review is not.
+fn fetchErrorOutcome(err: anyerror, cancelled: bool) permission_auto_classifier.TransportOutcome {
+    return permission_auto_classifier.TransportOutcome.ofSendError(err, cancelled, gateway_client.networkFailureCause(err));
+}
+
+/// How a review whose answer is larger than `jev_answer_max_bytes` ends: fx
+/// drops the answer unread, as it drops a garbled one.
+fn answerTooLarge() permission_auto_classifier.TransportOutcome {
+    debug_trace.logf("permission", "event=auto_review_typesafe_transport result=failed kind=dropped reason=jev_answer_too_large limit_bytes={d}", .{jev_answer_max_bytes});
+    return .{ .failed = .{ .kind = .dropped, .error_name = "jev_answer_too_large" } };
+}
+
 fn sendReview(
     raw_ctx: *anyopaque,
     alloc: Allocator,
@@ -342,10 +390,10 @@ fn sendReview(
     const config: *Config = @ptrCast(@alignCast(raw_ctx));
     _ = model;
     if (cancel_flag.load(.seq_cst)) return .cancelled;
-    if (config.api_key.len == 0 or config.endpoint.len == 0) return .permanent_failure;
+    if (config.api_key.len == 0 or config.endpoint.len == 0) return .{ .failed = .{ .kind = .sign_in, .error_name = "missing_reviewer_credential" } };
 
-    const auth_header = alloc.print("Bearer {s}", .{config.api_key}) catch |err| return err;
-    defer alloc.free(auth_header);
+    const auth_header = secret.allocPrint(alloc, "Bearer {s}", .{config.api_key}) catch |err| return err;
+    defer secret.zeroAndFree(alloc, auth_header);
 
     var extra_buf: [3]std.http.Header = undefined;
     var extra_len: usize = 0;
@@ -360,10 +408,20 @@ fn sendReview(
         }
     }
 
-    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+    // The client's connection holds the Authorization head, and a refusal's
+    // body can quote the key, so the blocks of both go back wiped.
+    var wiping: secret.Wiping = .init(alloc);
+    var client = net_proxy.newClient(wiping.allocator());
     defer client.deinit();
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    // The room is one byte larger than the cap. An answer that ends when its
+    // server closes the connection, with no Content-Length and no chunks,
+    // asks the room for one more byte before it reads that end, so a room of
+    // exactly the cap would refuse an answer at the cap. An answer one byte
+    // past the cap fills the room and fails the length check below; a larger
+    // one fails the write of its byte past the room.
+    const answer_buffer = try wiping.allocator().alloc(u8, jev_answer_max_bytes + 1);
+    defer wiping.allocator().free(answer_buffer);
+    var out: std.Io.Writer = .fixed(answer_buffer);
 
     debug_trace.logf("permission", "event=auto_review_typesafe_transport_start payload_bytes={d} via_gateway={}", .{ payload.len, config.via_gateway });
     const result = gateway_client.fetchWithClient(&client, .{
@@ -376,34 +434,39 @@ fn sendReview(
             .accept_encoding = .omit,
         },
         .extra_headers = extra_buf[0..extra_len],
-        .response_writer = &out.writer,
+        .response_writer = &out,
         .redirect_behavior = .unhandled,
     }) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        const outcome: permission_auto_classifier.TransportOutcome =
-            if (err == error.Cancelled or cancel_flag.load(.seq_cst)) .cancelled else .transient_failure;
-        debug_trace.logf("permission", "event=auto_review_typesafe_transport result={s} reason=fetch_error error={s}", .{ @tagName(outcome), @errorName(err) });
+        // The full room refused the answer's next byte; a write that failed
+        // with room left was the request's own.
+        if (err == error.WriteFailed and out.end == answer_buffer.len) return answerTooLarge();
+        const outcome = fetchErrorOutcome(err, cancel_flag.load(.seq_cst));
+        debug_trace.logf("permission", "event=auto_review_typesafe_transport result={s} kind={s} reason=fetch_error error={s}", .{
+            @tagName(outcome),
+            if (outcome == .failed) @tagName(outcome.failed.kind) else "none",
+            @errorName(err),
+        });
         return outcome;
     };
     if (cancel_flag.load(.seq_cst)) return .cancelled;
+    if (out.buffered().len > jev_answer_max_bytes) return answerTooLarge();
 
     const status_code: u16 = @backingInt(result.status);
     if (result.status != .ok) {
-        const outcome: permission_auto_classifier.TransportOutcome =
-            if (status_code == 408 or status_code == 425 or status_code == 429 or status_code >= 500)
-                .transient_failure
-            else
-                .permanent_failure;
-        debug_trace.logf("permission", "event=auto_review_typesafe_transport result={s} http_status={d}", .{ @tagName(outcome), status_code });
-        return outcome;
+        var failure = permission_auto_classifier.TransportFailure.ofHttpStatus(status_code, null);
+        // Only AI Gateway's words are a gateway reason; TypeSafe's own server keeps the status alone.
+        if (config.via_gateway) failure.gateway_reason = try refusal_reason.of(alloc, result.status, out.buffered(), config.api_key);
+        debug_trace.logf("permission", "event=auto_review_typesafe_transport result=failed kind={s} http_status={d}", .{ @tagName(failure.kind), status_code });
+        return .{ .failed = failure };
     }
 
-    const body = out.written();
+    const body = out.buffered();
     const jev = parseJevDecision(alloc, body) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Malformed => {
-            debug_trace.logf("permission", "event=auto_review_typesafe_transport result=transient_failure reason=malformed_jev_body body_bytes={d}", .{body.len});
-            return .transient_failure;
+            debug_trace.logf("permission", "event=auto_review_typesafe_transport result=failed kind=dropped reason=malformed_jev_body body_bytes={d}", .{body.len});
+            return .{ .failed = .{ .kind = .dropped, .error_name = "malformed_jev_body" } };
         },
     };
     debug_trace.logf(
@@ -495,12 +558,73 @@ test "jev decision parsing reads the gateway envelope" {
     try std.testing.expect(std.mem.find(u8, args, "confidence=0.940") != null);
 }
 
+test "FXC-4281: a jev answer that quotes a secret gives back wiped every block of its parse" {
+    // Escaped, the secret is only in the copies the parse decodes.
+    const body =
+        \\{"note":"refused SECRET\u005fMARK","answers":{"decision":{"type":"choice","choice":"clear","confidence":0.98}}}
+    ;
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const jev = try parseJevDecision(scan.allocator(), body);
+    try std.testing.expectEqualStrings("clear", jev.decision);
+    try scan.expectWiped();
+}
+
 test "jev decision parsing rejects malformed and out-of-contract bodies" {
     const alloc = std.testing.allocator;
     try std.testing.expectError(error.Malformed, parseJevDecision(alloc, "not json"));
     try std.testing.expectError(error.Malformed, parseJevDecision(alloc, "{}"));
     try std.testing.expectError(error.Malformed, parseJevDecision(alloc, "{\"answers\":{}}"));
     try std.testing.expectError(error.Malformed, parseJevDecision(alloc, "{\"answers\":{\"decision\":{\"choice\":\"banana\"}}}"));
+}
+
+test "a jev answer's token count that no count can be is left out, and its decision stands" {
+    const alloc = std.testing.allocator;
+    // A negative count fits the JSON integer but no count. A count past the
+    // JSON integer's range comes as a number string. A count at either end of
+    // the range, 0 and the JSON integer's largest, is kept.
+    const cases = [_]struct { body: []const u8, decision: []const u8, input: ?u64, output: ?u64 }{
+        .{ .body = "{\"answers\":{\"decision\":{\"choice\":\"clear\"}},\"usage\":{\"input_tokens\":0,\"output_tokens\":9223372036854775807}}", .decision = "clear", .input = 0, .output = 9223372036854775807 },
+        .{ .body = "{\"answers\":{\"decision\":{\"choice\":\"caution\"}},\"usage\":{\"inputTokens\":9223372036854775807,\"outputTokens\":0}}", .decision = "caution", .input = 9223372036854775807, .output = 0 },
+        .{ .body = "{\"answers\":{\"decision\":{\"choice\":\"clear\"}},\"usage\":{\"input_tokens\":-1,\"output_tokens\":71}}", .decision = "clear", .input = null, .output = 71 },
+        .{ .body = "{\"answers\":{\"decision\":{\"choice\":\"caution\"}},\"usage\":{\"inputTokens\":350,\"outputTokens\":-9223372036854775808}}", .decision = "caution", .input = 350, .output = null },
+        .{ .body = "{\"answers\":{\"decision\":{\"choice\":\"clear\"}},\"usage\":{\"input_tokens\":18446744073709551616,\"output_tokens\":9223372036854775808}}", .decision = "clear", .input = null, .output = null },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("body: {s}\n", .{case.body});
+        const jev = try parseJevDecision(alloc, case.body);
+        try std.testing.expectEqualStrings(case.decision, jev.decision);
+        try std.testing.expectEqual(case.input, jev.input_tokens);
+        try std.testing.expectEqual(case.output, jev.output_tokens);
+    }
+}
+
+/// The room the jev_decision fuzz target reads one answer into.
+const jev_decision_buffer_bytes = 4096;
+
+/// Reads fuzzed bytes as a jev answer: it is refused as malformed, or it
+/// names a clear or caution decision, which the decision arguments carry.
+fn fuzzJevDecision(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var body_buf: [jev_decision_buffer_bytes]u8 = undefined;
+    const body = body_buf[0..smith.slice(&body_buf)];
+    const jev = parseJevDecision(alloc, body) catch |err| switch (err) {
+        error.Malformed => return,
+        error.OutOfMemory => return err,
+    };
+    try std.testing.expect(std.mem.eql(u8, jev.decision, "clear") or std.mem.eql(u8, jev.decision, "caution"));
+    const args = try decisionArgumentsJson(alloc, jev);
+    defer alloc.free(args);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, args, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings(jev.decision, parsed.value.object.get("decision").?.string);
+}
+
+test "a jev answer parses to a clear or caution decision or is refused as malformed, on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzJevDecision, .{ .corpus = &(@import("fuzz_seed").slices(.{ "", "{}", "{\"answers\":{\"decision\":{\"choice\":\"caution\"}}}" }) ++ @import("fuzz_corpus").jev_decision.*) });
+}
+
+test "every saved input of the jev_decision fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").jev_decision, jev_decision_buffer_bytes);
 }
 
 test "transport maps a loopback 200 to a permission_decision completion" {
@@ -523,7 +647,7 @@ test "transport maps a loopback 200 to a permission_decision completion" {
     }
 }
 
-test "transport maps a loopback 500 to transient failure and cancel to cancelled" {
+test "transport maps a loopback 500 to a server failure and cancel to cancelled" {
     const alloc = std.testing.allocator;
     var server = try FakeJevServer.init(.internal_error);
     defer server.deinit();
@@ -531,15 +655,137 @@ test "transport maps a loopback 500 to transient failure and cancel to cancelled
     var cancel = std.atomic.Value(bool).init(false);
     var config = Config{ .api_key = "test-key", .endpoint = server.url };
     const deadline: std.Io.Clock.Timestamp = .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(5000) });
-    try std.testing.expectEqual(
-        permission_auto_classifier.TransportOutcome.transient_failure,
-        try sendReview(@ptrCast(&config), alloc, "jev-latest", "{}", deadline, &cancel),
-    );
+    const failed = try sendReview(@ptrCast(&config), alloc, "jev-latest", "{}", deadline, &cancel);
+    try std.testing.expectEqual(permission_auto_classifier.TransportFailure.Kind.server, failed.failed.kind);
+    try std.testing.expectEqual(@as(u16, 500), failed.failed.http_status);
     cancel.store(true, .seq_cst);
     try std.testing.expectEqual(
         permission_auto_classifier.TransportOutcome.cancelled,
         try sendReview(@ptrCast(&config), alloc, "jev-latest", "{}", deadline, &cancel),
     );
+}
+
+test "a jev answer one byte past its cap is a failed review, and one at the cap is read" {
+    const alloc = std.testing.allocator;
+    var cancel = std.atomic.Value(bool).init(false);
+    const deadline: std.Io.Clock.Timestamp = .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(5000) });
+    // With a Content-Length; in chunks, whose reader reads the last chunk only
+    // after the body's last byte; and up to the server's close, whose reader
+    // asks for room for one more byte before it reads the close: a room of
+    // exactly the cap, or a check of the room alone, reads one of these
+    // answers the wrong way.
+    for ([_]FakeJevServer.Framing{ .content_length, .chunked, .close_delimited }) |framing| for ([_]usize{ jev_answer_max_bytes - 1, jev_answer_max_bytes, jev_answer_max_bytes + 1, jev_answer_max_bytes + 2 }) |len| {
+        errdefer std.debug.print("answer bytes: {d} framing: {s}\n", .{ len, @tagName(framing) });
+        var server = try FakeJevServer.init(.padded_ok);
+        defer server.deinit();
+        server.padded_len = len;
+        server.framing = framing;
+        try server.start();
+        var config = Config{ .api_key = "test-key", .endpoint = server.url };
+        switch (try sendReview(@ptrCast(&config), alloc, "jev-latest", "{}", deadline, &cancel)) {
+            .completion => |owned| {
+                var held = owned;
+                held.deinit(alloc);
+                try std.testing.expect(len <= jev_answer_max_bytes);
+            },
+            .failed => |failure| {
+                try std.testing.expect(len > jev_answer_max_bytes);
+                try std.testing.expectEqual(permission_auto_classifier.TransportFailure.Kind.dropped, failure.kind);
+                // Refused by the cap, not as a failed request.
+                try std.testing.expectEqualStrings("jev_answer_too_large", failure.error_name);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+    };
+}
+
+test "a request that fails on a proxy's 407 is not sent again; network failures are" {
+    const Kind = permission_auto_classifier.TransportFailure.Kind;
+    const rejected = fetchErrorOutcome(error.ProxyAuthenticationRequired, false);
+    try std.testing.expectEqual(Kind.rejected, rejected.failed.kind);
+    try std.testing.expect(!rejected.failed.temporary());
+    try std.testing.expectEqual(Kind.dropped, fetchErrorOutcome(error.ProxyConnectFailed, false).failed.kind);
+    try std.testing.expectEqual(Kind.offline, fetchErrorOutcome(error.ConnectionRefused, false).failed.kind);
+    try std.testing.expect(fetchErrorOutcome(error.ProxyAuthenticationRequired, true) == .cancelled);
+    // The transport hands a cancel on from the proxy tunnel as `Canceled`,
+    // while its own paths spell it `Cancelled`. Both are a cancel.
+    try std.testing.expect(fetchErrorOutcome(error.Canceled, false) == .cancelled);
+    try std.testing.expect(fetchErrorOutcome(error.Cancelled, false) == .cancelled);
+}
+
+test "the permission reviewer's request wipes its Authorization copy and its client's blocks" {
+    var server = try FakeJevServer.init(.ok);
+    defer server.deinit();
+    try server.start();
+    var failing = try FakeJevServer.init(.internal_error);
+    defer failing.deinit();
+    try failing.start();
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var cancel = std.atomic.Value(bool).init(false);
+    const deadline: std.Io.Clock.Timestamp = .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(5000) });
+
+    var config = Config{ .api_key = "SECRET_MARK", .endpoint = server.url };
+    const outcome = try sendReview(@ptrCast(&config), scan.allocator(), "jev-latest", "{}", deadline, &cancel);
+    var completed = switch (outcome) {
+        .completion => |owned| owned,
+        else => return error.TestUnexpectedResult,
+    };
+    completed.deinit(scan.allocator());
+    try std.testing.expect(std.mem.find(u8, server.captured(), "authorization: Bearer SECRET_MARK") != null);
+
+    var failing_config = Config{ .api_key = "SECRET_MARK", .endpoint = failing.url };
+    const failed = try sendReview(@ptrCast(&failing_config), scan.allocator(), "jev-latest", "{}", deadline, &cancel);
+    try std.testing.expectEqual(permission_auto_classifier.TransportFailure.Kind.server, failed.failed.kind);
+    try std.testing.expect(std.mem.find(u8, failing.captured(), "authorization: Bearer SECRET_MARK") != null);
+    try scan.expectWiped();
+}
+
+test "the permission reviewer wipes a refusal body that quotes its key" {
+    var server = try FakeJevServer.init(.echoing_unauthorized);
+    defer server.deinit();
+    try server.start();
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var cancel = std.atomic.Value(bool).init(false);
+    const deadline: std.Io.Clock.Timestamp = .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(5000) });
+    var config = Config{ .api_key = "SECRET_MARK", .endpoint = server.url };
+    const refused = try sendReview(@ptrCast(&config), scan.allocator(), "jev-latest", "{}", deadline, &cancel);
+    try std.testing.expectEqual(@as(u16, 401), refused.failed.http_status);
+    try scan.expectWiped();
+}
+
+test "a review AI Gateway refuses keeps its reason, with the key masked" {
+    var cancel = std.atomic.Value(bool).init(false);
+    const deadline: std.Io.Clock.Timestamp = .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(5000) });
+
+    var budget = try FakeJevServer.initWithPath(.budget_refused, "/v4/ai/evaluation-model");
+    defer budget.deinit();
+    try budget.start();
+    var budget_config = Config{ .api_key = "gw-key", .endpoint = budget.url, .via_gateway = true };
+    const spent = try sendReview(@ptrCast(&budget_config), std.testing.allocator, gateway_model_id, "{}", deadline, &cancel);
+    try std.testing.expectEqual(@as(u16, 402), spent.failed.http_status);
+    try std.testing.expectEqualStrings("User budget exceeded. (HTTP 402 · quota_for_entity_exceeded)", spent.failed.gateway_reason.text());
+
+    var echoing = try FakeJevServer.initWithPath(.echoing_unauthorized, "/v4/ai/evaluation-model");
+    defer echoing.deinit();
+    try echoing.start();
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var echoing_config = Config{ .api_key = "SECRET_MARK", .endpoint = echoing.url, .via_gateway = true };
+    const refused = try sendReview(@ptrCast(&echoing_config), scan.allocator(), gateway_model_id, "{}", deadline, &cancel);
+    const reason = refused.failed.gateway_reason.text();
+    try std.testing.expect(std.mem.startsWith(u8, reason, "refused *********** x"));
+    try std.testing.expect(std.mem.find(u8, reason, "SECRET_MARK") == null);
+    try scan.expectWiped();
+}
+
+test "a review that TypeSafe's own server refuses keeps no gateway reason" {
+    var server = try FakeJevServer.init(.budget_refused);
+    defer server.deinit();
+    try server.start();
+    var cancel = std.atomic.Value(bool).init(false);
+    var config = Config{ .api_key = "test-key", .endpoint = server.url };
+    const refused = try sendReview(@ptrCast(&config), std.testing.allocator, "jev-latest", "{}", .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(5000) }), &cancel);
+    try std.testing.expectEqual(@as(u16, 402), refused.failed.http_status);
+    try std.testing.expectEqualStrings("", refused.failed.gateway_reason.text());
 }
 
 test "the fake jev server stops when no client connects" {
@@ -553,15 +799,31 @@ test "the fake jev server stops when no client connects" {
 }
 
 const FakeJevServer = struct {
-    const Mode = enum { ok, internal_error };
+    /// `padded_ok`: `ok_body` and then spaces, `padded_len` bytes in all,
+    /// framed as `framing` says.
+    const Mode = enum { ok, internal_error, echoing_unauthorized, padded_ok, budget_refused };
+    /// How the answer says where its body ends: by its Content-Length, by its
+    /// last chunk, or by the server closing the connection after it.
+    const Framing = enum { content_length, chunked, close_delimited };
+    /// The largest chunk of a chunked `padded_ok` answer.
+    const chunk_bytes = 64 * 1024;
     const ok_body =
         \\{"model":"jev-1.13.0","answers":{"decision":{"type":"choice","choice":"clear","probabilities":{"clear":0.99,"caution":0.01},"confidence":0.98}},"usage":{"input_tokens":100,"output_tokens":10}}
+    ;
+    /// A refusal that quotes the key the test sends, padded by `echoing_body_pad` bytes.
+    const echoing_body_head = "{\"error\":{\"message\":\"refused SECRET_MARK ";
+    const echoing_body_pad = 8 * 1024;
+    /// AI Gateway's answer once the key's user budget is spent.
+    const budget_body =
+        \\{"error":{"code":"quota_for_entity_exceeded","message":"User budget exceeded."}}
     ;
 
     io_backend: std.Io.Threaded = .init_single_threaded,
     server: std.Io.net.Server,
     url: []u8,
     mode: Mode,
+    padded_len: usize = 0,
+    framing: Framing = .content_length,
     path: []const u8 = "/v1/systemone",
     serving: testing_listener.ServerThread = .{},
     failure: ?anyerror = null,
@@ -612,8 +874,21 @@ const FakeJevServer = struct {
     fn serveOne(self: *FakeJevServer) void {
         defer self.serving.done.store(true, .seq_cst);
         self.serveOneFallible() catch |err| {
+            // The client stops reading an answer past its cap and closes the
+            // connection, so a write after that can fail; the test checks
+            // the client's refusal.
+            if (err == error.WriteFailed and self.mode == .padded_ok and self.padded_len > jev_answer_max_bytes) return;
             self.failure = err;
         };
+    }
+
+    /// The length the request head's Content-Length names, or 0 without one.
+    fn requestBodyLength(head: []const u8) usize {
+        const name = "\r\ncontent-length:";
+        const at = std.ascii.findIgnoreCase(head, name) orelse return 0;
+        const rest = head[at + name.len ..];
+        const end = std.mem.findScalar(u8, rest, '\r') orelse return 0;
+        return std.fmt.parseInt(usize, std.mem.trim(u8, rest[0..end], " "), 10) catch 0;
     }
 
     fn serveOneFallible(self: *FakeJevServer) !void {
@@ -639,19 +914,54 @@ const FakeJevServer = struct {
             tail = .{ tail[1], tail[2], tail[3], byte };
             if (std.mem.eql(u8, &tail, "\r\n\r\n")) break;
         }
+        // A close with request bytes still unread resets the connection, and
+        // the client can lose the answer's last bytes to it.
+        reader.interface.discardAll(requestBodyLength(self.captured())) catch |err| switch (err) {
+            error.EndOfStream => {},
+            else => return err,
+        };
         const body: []const u8 = switch (self.mode) {
-            .ok => ok_body,
+            .ok, .padded_ok => ok_body,
             .internal_error => "internal error",
+            .echoing_unauthorized => echoing_body_head,
+            .budget_refused => budget_body,
         };
         const status: []const u8 = switch (self.mode) {
-            .ok => "200 OK",
+            .ok, .padded_ok => "200 OK",
             .internal_error => "500 Internal Server Error",
+            .echoing_unauthorized => "401 Unauthorized",
+            .budget_refused => "402 Payment Required",
         };
-        var response: [2048]u8 = undefined;
-        const written = try std.mem.print(&response, "HTTP/1.1 {s}\r\ncontent-type: application/json\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ status, body.len, body });
+        // The echoing body is long, so the client's buffer grows while it reads it.
+        const pad: usize = switch (self.mode) {
+            .echoing_unauthorized => echoing_body_pad,
+            .padded_ok => self.padded_len - ok_body.len,
+            .ok, .internal_error, .budget_refused => 0,
+        };
+        const body_end: []const u8 = if (self.mode == .echoing_unauthorized) "\"}}" else "";
         var write_buffer: [4096]u8 = undefined;
         var writer = stream.writer(zio, &write_buffer);
-        try writer.interface.writeAll(written);
+        if (self.framing == .chunked) {
+            try writer.interface.print("HTTP/1.1 {s}\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n{x}\r\n{s}\r\n", .{ status, body.len, body });
+            var left = pad;
+            while (left > 0) {
+                const n = @min(left, chunk_bytes);
+                try writer.interface.print("{x}\r\n", .{n});
+                try writer.interface.splatByteAll(' ', n);
+                try writer.interface.writeAll("\r\n");
+                left -= n;
+            }
+            try writer.interface.writeAll("0\r\n\r\n");
+            try writer.interface.flush();
+            return;
+        }
+        try writer.interface.print("HTTP/1.1 {s}\r\ncontent-type: application/json\r\n", .{status});
+        // Without a Content-Length, the body ends where the server closes the
+        // connection, after this function returns.
+        if (self.framing == .content_length) try writer.interface.print("content-length: {d}\r\n", .{body.len + pad + body_end.len});
+        try writer.interface.print("connection: close\r\n\r\n{s}", .{body});
+        try writer.interface.splatByteAll(if (self.mode == .padded_ok) ' ' else 'x', pad);
+        try writer.interface.writeAll(body_end);
         try writer.interface.flush();
     }
 };
@@ -687,6 +997,20 @@ test "route resolution prefers TypeSafe direct and derives the gateway evaluatio
 
     try std.testing.expect(resolveRoute(null, null, "", "https://ai-gateway.vercel.sh/v4/ai/language-model", &buf) == null);
     try std.testing.expect(resolveRoute(null, null, "gw-key", "https://example.test/chat", &buf) == null);
+}
+
+test "under provider_strict the review through AI Gateway is refused and the direct one is not" {
+    var buf: [4096]u8 = undefined;
+    const order = [_][]const u8{"azure"};
+    const strict: model_capabilities.GatewayRouting = .{ .order = &order, .strict = true };
+    const gateway = resolveRoute(null, null, "gw-key", "https://ai-gateway.vercel.sh/v4/ai/language-model", &buf).?;
+    const direct = resolveRoute("ts-key", null, "gw-key", "https://ai-gateway.vercel.sh/v4/ai/language-model", &buf).?;
+
+    try std.testing.expectEqual(permission_auto_classifier.InvalidReason.routing_restricted, routeRefusal(gateway, strict).?);
+    try std.testing.expect(routeRefusal(direct, strict) == null);
+    // The order alone, or strict with no list, sends no `only` list.
+    try std.testing.expect(routeRefusal(gateway, .{ .order = &order }) == null);
+    try std.testing.expect(routeRefusal(gateway, .{ .strict = true }) == null);
 }
 
 test "gateway transport posts to the evaluation-model endpoint with protocol headers" {

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import pathlib
 import sys
@@ -12,7 +14,10 @@ from scripts.pgso.model import PgsoError
 from scripts.pgso.pipeline import (
     FX_CODEGEN_FLAGS,
     PROFILE_PREPARATION_PASSES,
+    ArtifactSpec,
     PipelinePaths,
+    unoptimized_bitcode_argv,
+    zig_build_argv,
 )
 
 
@@ -39,6 +44,14 @@ class TransformedUnitTestsTests(unittest.TestCase):
         path.write_text(f"#!{sys.executable}\n{body}\n")
         path.chmod(0o755)
         return path
+
+    def run_tests_capturing_stdout(self, binary: pathlib.Path) -> tuple[dict[str, object], str]:
+        """A retry that passes prints a workflow command. On the job's own stdout the
+        runner would turn it into a real annotation, so the tests that retry read it here."""
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            summary = unit_tests.run_tests(binary, self.root, self.paths.logs / "unit-tests.json")
+        return summary, stdout.getvalue()
 
     def test_the_unit_test_artifact_has_its_own_layout(self) -> None:
         self.assertEqual("fx-test", self.paths.control_binary.name)
@@ -94,10 +107,26 @@ class TransformedUnitTestsTests(unittest.TestCase):
         self.assertEqual(
             [
                 str(self.root / "ld.lld"), "-static", "-pie", str(crt), str(self.paths.profile_use_object),
-                "-o", str(self.paths.candidate_binary),
+                "--icf=safe", "-o", str(self.paths.candidate_binary),
             ],
             argv,
         )
+
+    def test_unit_test_link_stderr_allows_only_rcrt1_addrsig_warning(self) -> None:
+        unit_tests.check_link_stderr("")
+        unit_tests.check_link_stderr(
+            "ld.lld: warning: /tmp/ut/cache/global/o/abc/rcrt1.o: "
+            "--icf=safe conservatively ignores SHT_LLVM_ADDRSIG [index 8] with sh_link=0 "
+            "(likely created using objcopy or ld -r)\n"
+        )
+        with self.assertRaisesRegex(PgsoError, "unexpected unit test linker stderr"):
+            unit_tests.check_link_stderr(
+                "ld.lld: warning: /tmp/ut/cache/global/o/abc/crt1.o: "
+                "--icf=safe conservatively ignores SHT_LLVM_ADDRSIG [index 7] with sh_link=0 "
+                "(likely created using objcopy or ld -r)\n"
+            )
+        with self.assertRaisesRegex(PgsoError, "unexpected unit test linker stderr"):
+            unit_tests.check_link_stderr("ld.lld: warning: other.o: something else\n")
 
     def test_summary_reads_the_runner_last_line(self) -> None:
         self.assertEqual(
@@ -178,8 +207,9 @@ class TransformedUnitTestsTests(unittest.TestCase):
             "sys.stderr.write('1/2 a...OK\\n2/2 b...OK\\nAll 2 tests passed.\\n')",
         )
 
-        summary = unit_tests.run_tests(binary, self.root, self.paths.logs / "unit-tests.json")
+        summary, stdout = self.run_tests_capturing_stdout(binary)
 
+        self.assertIn("::warning title=Unit tests passed only on retry::b", stdout.splitlines())
         self.assertEqual(2, summary["passed"])
         self.assertTrue(summary["retried"])
         self.assertEqual(["b"], summary["first_attempt"]["failed_tests"])
@@ -188,6 +218,121 @@ class TransformedUnitTestsTests(unittest.TestCase):
         retry = json.loads((self.paths.logs / "unit-tests-retry.json").read_text())
         self.assertEqual(("failed", "passed"), (first["status"], retry["status"]))
         self.assertIn("reached unreachable code", first["stderr"])
+
+    def test_the_retry_warning_shows_a_test_name_escaped_on_one_line(self) -> None:
+        # The deep review of #4639: the names come from the run's stderr and
+        # went into the annotation raw.
+        marker = self.root / "first-run-done"
+        binary = self.write_executable(
+            "fx-test",
+            "import os, pathlib, sys\n"
+            f"marker = pathlib.Path({str(marker)!r})\n"
+            "if not marker.exists():\n"
+            "    marker.touch()\n"
+            "    sys.stderr.write('1/2 a...OK\\n2/2 b\\x1b[2J\\u202ec...FAIL (TestExpectedEqual)\\n1 passed; 0 skipped; 1 failed.\\n')\n"
+            "    sys.exit(1)\n"
+            "sys.stderr.write('1/2 a...OK\\n2/2 b...OK\\nAll 2 tests passed.\\n')",
+        )
+
+        summary, stdout = self.run_tests_capturing_stdout(binary)
+
+        self.assertTrue(summary["retried"])
+        self.assertIn("::warning title=Unit tests passed only on retry::b\\x1b[2J\\u202ec", stdout.splitlines())
+        self.assertNotIn("\x1b", stdout)
+        self.assertNotIn("\u202e", stdout)
+
+    def test_the_retry_warning_shows_the_first_error_escaped_when_no_test_name_was_read(self) -> None:
+        # The deep review of #4661: with no failed test names, the warning
+        # shows the first run's error, which names outside text, such as a
+        # path, and this branch had no test.
+        from unittest import mock
+
+        runs = [PgsoError("fx-test\x1b[2J ended\nearly \u202epath ##[add-mask]x"), {"passed": 2, "skipped": 0, "failed": 0}]
+
+        def run_once(*_args: object) -> dict[str, int]:
+            outcome = runs.pop(0)
+            if isinstance(outcome, PgsoError):
+                raise outcome
+            return outcome
+
+        stdout = io.StringIO()
+        with mock.patch.object(unit_tests, "_run_once", run_once), contextlib.redirect_stdout(stdout):
+            summary = unit_tests.run_tests(self.root / "fx-test", self.root, self.paths.logs / "unit-tests.json")
+
+        self.assertTrue(summary["retried"])
+        self.assertEqual([], summary["first_attempt"]["failed_tests"])
+        warnings = [line for line in stdout.getvalue().splitlines() if line.startswith("::warning")]
+        self.assertEqual(["::warning title=Unit tests passed only on retry::fx-test\\x1b[2J ended\\x0aearly \\u202epath ##\\x5badd-mask]x"], warnings)
+        for raw in ("\x1b", "\u202e"):
+            self.assertNotIn(raw, stdout.getvalue())
+
+    def test_a_test_run_that_fails_twice_keeps_both_runs_notes(self) -> None:
+        # FXC-3525: the error made from both runs' text dropped their notes.
+        from unittest import mock
+
+        runs = []
+        for message, note in (("first run ended", "first note"), ("retry ended", "retry note")):
+            error = PgsoError(message)
+            error.add_note(note)
+            runs.append(error)
+
+        def run_once(*_args: object) -> dict[str, int]:
+            raise runs.pop(0)
+
+        with mock.patch.object(unit_tests, "_run_once", run_once), self.assertRaises(PgsoError) as raised:
+            unit_tests.run_tests(self.root / "fx-test", self.root, self.paths.logs / "unit-tests.json")
+        self.assertIn("unit tests failed twice: first run ended, failed", str(raised.exception))
+        # The notes go with the error once, not also in its message.
+        self.assertNotIn("first note", str(raised.exception))
+        self.assertEqual(["first note", "retry note"], raised.exception.__notes__)
+
+    def test_a_run_that_passes_on_retry_keeps_the_first_errors_notes(self) -> None:
+        # The deep review of #5012: the summary and the warning kept only
+        # str(error), so the first run's notes were dropped.
+        from unittest import mock
+
+        first = PgsoError("first run ended")
+        first.add_note("the first run's log /tmp/u.json could not be removed")
+        runs = [first, {"passed": 2, "skipped": 0, "failed": 0}]
+
+        def run_once(*_args: object) -> dict[str, int]:
+            outcome = runs.pop(0)
+            if isinstance(outcome, PgsoError):
+                raise outcome
+            return outcome
+
+        stdout = io.StringIO()
+        with mock.patch.object(unit_tests, "_run_once", run_once), contextlib.redirect_stdout(stdout):
+            summary = unit_tests.run_tests(self.root / "fx-test", self.root, self.paths.logs / "unit-tests.json")
+        self.assertEqual("first run ended\nthe first run's log /tmp/u.json could not be removed", summary["first_attempt"]["error"])
+        warnings = [line for line in stdout.getvalue().splitlines() if line.startswith("::warning")]
+        self.assertEqual(["::warning title=Unit tests passed only on retry::first run ended\\x0athe first run's log /tmp/u.json could not be removed"], warnings)
+
+    def test_a_retry_warning_with_test_names_keeps_the_first_errors_notes(self) -> None:
+        # The ship gate of #5022: when the first run named its failed tests,
+        # the warning showed only the names and lost the first error's notes.
+        from unittest import mock
+
+        first = PgsoError("first run ended")
+        first.add_note("the first run's log /tmp/u.json could not be removed")
+        runs = [first, {"passed": 2, "skipped": 0, "failed": 0}]
+
+        def run_once(*_args: object) -> dict[str, int]:
+            outcome = runs.pop(0)
+            if isinstance(outcome, PgsoError):
+                raise outcome
+            return outcome
+
+        stdout = io.StringIO()
+        with (
+            mock.patch.object(unit_tests, "_run_once", run_once),
+            mock.patch.object(unit_tests, "failed_tests", return_value=["b", "c"]),
+            contextlib.redirect_stdout(stdout),
+        ):
+            summary = unit_tests.run_tests(self.root / "fx-test", self.root, self.paths.logs / "unit-tests.json")
+        self.assertEqual(["b", "c"], summary["first_attempt"]["failed_tests"])
+        warnings = [line for line in stdout.getvalue().splitlines() if line.startswith("::warning")]
+        self.assertEqual(["::warning title=Unit tests passed only on retry::b, c\\x0athe first run's log /tmp/u.json could not be removed"], warnings)
 
     def test_the_first_run_log_keeps_every_test_of_a_long_run(self) -> None:
         marker = self.root / "first-run-done"
@@ -204,8 +349,9 @@ class TransformedUnitTestsTests(unittest.TestCase):
             "sys.stderr.write('\\n'.join(lines) + '\\nAll 16000 tests passed.\\n')",
         )
 
-        summary = unit_tests.run_tests(binary, self.root, self.paths.logs / "unit-tests.json")
+        summary, stdout = self.run_tests_capturing_stdout(binary)
 
+        self.assertIn("::warning title=Unit tests passed only on retry::an early test", stdout.splitlines())
         first = json.loads((self.paths.logs / "unit-tests.json").read_text())
         self.assertGreater(first["stderr_total_chars"], 1024 * 1024)
         self.assertFalse(first["stderr_truncated"])
@@ -226,6 +372,303 @@ class TransformedUnitTestsTests(unittest.TestCase):
         with self.assertRaisesRegex(PgsoError, "only on Linux"):
             unit_tests.transformed_unit_tests(toolchain, self.root, self.root / "output")
         self.assertFalse((self.root / "output").exists())
+
+    def test_the_outliner_runs_on_four_parts_and_never_on_the_whole_test_module(self) -> None:
+        crt = self.root / "rcrt1.o"
+        crt.write_bytes(b"crt")
+        record = {
+            "argv": ["ld.lld", "-static", "-pie", str(crt), "/cache/test_zcu.o", "-o", "/cache/test"],
+            "zig_object": "/cache/test_zcu.o",
+            "inputs": {str(crt): linux.sha256_file(crt)},
+        }
+        (self.paths.logs / "control-link.json").write_text(json.dumps(record), encoding="utf-8")
+
+        actions = self.root / "actions"
+        opt = self.write_executable(
+            "opt",
+            f"""import pathlib, sys
+with pathlib.Path({str(actions)!r}).open("a") as stream:
+    stream.write("opt " + " ".join(sys.argv[1:]) + "\\n")
+pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"BC\\xc0\\xdeopt")""",
+        )
+        llvm_split = self.write_executable(
+            "llvm-split",
+            f"""import pathlib, sys
+with pathlib.Path({str(actions)!r}).open("a") as stream:
+    stream.write("llvm-split " + " ".join(sys.argv[1:]) + "\\n")
+count = int(sys.argv[sys.argv.index("-j") + 1])
+prefix = sys.argv[sys.argv.index("-o") + 1]
+for index in range(count):
+    pathlib.Path(f"{{prefix}}{{index}}").write_bytes(f"BC\\xc0\\xdepart{{index}}".encode())""",
+        )
+        llvm_link = self.write_executable(
+            "llvm-link",
+            f"""import pathlib, sys
+with pathlib.Path({str(actions)!r}).open("a") as stream:
+    stream.write("llvm-link " + " ".join(sys.argv[1:]) + "\\n")
+pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"BC\\xc0\\xdelinked")""",
+        )
+        llvm_nm = self.write_executable(
+            "llvm-nm",
+            f"""import pathlib, sys
+with pathlib.Path({str(actions)!r}).open("a") as stream:
+    stream.write("llvm-nm\\n")
+sys.stdout.write("main T 0 10\\n")""",
+        )
+        ir_size = self.write_executable(
+            "ir_size.py",
+            f"""import json, pathlib, sys
+args = sys.argv[3:]
+with pathlib.Path({str(actions)!r}).open("a") as stream:
+    stream.write("ir_size " + " ".join(args) + "\\n")
+if args[0] == "dropped-outputs":
+    print(json.dumps({{"callers": [], "instances": [], "outlined_functions": 3}}))
+elif args[0] == "check-outlined":
+    print("{{}}")
+else:
+    pathlib.Path(args[-1]).write_bytes(b"BC\\xc0\\xdeir")
+    print(json.dumps({{"pass": args[0]}}))""",
+        )
+        llc = self.write_executable(
+            "llc",
+            f"""import pathlib, sys
+with pathlib.Path({str(actions)!r}).open("a") as stream:
+    stream.write("llc " + " ".join(sys.argv[1:]) + "\\n")
+pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"obj")""",
+        )
+        ld_lld = self.write_executable(
+            "ld.lld",
+            f"""import pathlib, sys
+with pathlib.Path({str(actions)!r}).open("a") as stream:
+    stream.write("ld.lld " + " ".join(sys.argv[1:]) + "\\n")
+sys.stderr.write(
+    "ld.lld: warning: /cache/rcrt1.o: --icf=safe conservatively ignores "
+    "SHT_LLVM_ADDRSIG [index 8] with sh_link=0 (likely created using objcopy or ld -r)\\n"
+)
+pathlib.Path(sys.argv[sys.argv.index("-o") + 1]).write_bytes(b"exe")""",
+        )
+        ir_merge_similar = self.write_executable(
+            "ir_merge_similar.py",
+            f"""import json, pathlib, sys
+args = sys.argv[3:]
+with pathlib.Path({str(actions)!r}).open("a") as stream:
+    stream.write("merge-similar-cold " + " ".join(args) + "\\n")
+pathlib.Path(args[-1]).write_bytes(b"BC\\xc0\\xdemerged")
+print(json.dumps({{"pass": "merge-similar-cold"}}))""",
+        )
+        libllvm = self.root / "libLLVM.so"
+        libllvm.write_bytes(b"libllvm")
+        toolchain = types.SimpleNamespace(
+            opt=opt,
+            llc=llc,
+            llvm_split=llvm_split,
+            llvm_link=llvm_link,
+            llvm_nm=llvm_nm,
+            ir_size=ir_size,
+            ir_merge_similar=ir_merge_similar,
+            libllvm=libllvm,
+            tools=linux.Tools(ld_lld=ld_lld, readelf=self.root / "llvm-readelf"),
+            platform=linux.ARM64,
+            target=linux.ARM64.TARGET,
+        )
+        self.paths.bitcode.write_bytes(b"BC\xc0\xdeunit-tests")
+
+        passes = unit_tests.build_transformed(toolchain, self.paths)
+
+        self.assertEqual({"pass": "zero-fill-globals"}, passes["zero-fill-globals"])
+        self.assertEqual({"pass": "compact-error-names"}, passes["compact-error-names"])
+        self.assertEqual({"pass": "tail-merge-strings"}, passes["tail-merge-strings"])
+        self.assertEqual({"pass": "cold-memops"}, passes["cold-memops"])
+        self.assertEqual({"pass": "merge-similar-cold"}, passes["merge-similar-cold"])
+        self.assertEqual({"pass": "compress-cold-rodata"}, passes["compress-cold-rodata"])
+        lines = actions.read_text().splitlines()
+        self.assertTrue(any(line.startswith("ir_size tail-merge-strings ") for line in lines), lines)
+        self.assertTrue(any(line.startswith("ir_size cold-memops ") for line in lines), lines)
+        self.assertTrue(any(line.startswith("merge-similar-cold ") for line in lines), lines)
+        self.assertTrue(any(line.startswith("ir_size compress-cold-rodata ") for line in lines), lines)
+        self.assertTrue(
+            any(line.startswith("ld.lld ") and "--icf=safe" in line for line in lines),
+            lines,
+        )
+        outlines = [line for line in lines if line.startswith("opt -passes=iroutliner ")]
+        self.assertEqual(4, len(outlines), lines)
+        base = self.paths.profile_use_base_bitcode
+        widened = base.with_name(base.name + ".widened.bc")
+        self.assertFalse(any(f"-passes=iroutliner {widened} " in line for line in outlines), outlines)
+        split_parts = [base.with_name(f"{self.paths.binary_name}.split.{i}") for i in range(4)]
+        outlined_parts = [base.with_name(f"{self.paths.binary_name}.outlined.{i}.bc") for i in range(4)]
+        self.assertEqual(
+            [f"opt -passes=iroutliner {part} -o {out}" for part, out in zip(split_parts, outlined_parts)],
+            outlines,
+        )
+        splits = [line for line in lines if line.startswith("llvm-split ")]
+        split_prefix = base.with_name(f"{self.paths.binary_name}.split.")
+        self.assertEqual([f"llvm-split -j 4 -o {split_prefix} {widened}"], splits)
+        checks = [line for line in lines if line.startswith("ir_size check-outlined ")]
+        self.assertEqual([f"ir_size check-outlined {part}" for part in outlined_parts], checks)
+        links = [line for line in lines if line.startswith("llvm-link ")]
+        expected_link = "llvm-link " + " ".join(str(part) for part in outlined_parts) + f" -o {self.paths.outlined_bitcode}"
+        self.assertEqual([expected_link], links)
+        self.assertEqual(
+            [True, True, True, True],
+            [(self.paths.logs / f"outline-rounds-unit-tests-part-{i}.json").is_file() for i in range(4)],
+        )
+
+    def test_parse_shard_accepts_one_based_specs_and_rejects_bad_values(self) -> None:
+        self.assertEqual((1, 3), unit_tests.parse_shard("1/3"))
+        self.assertEqual((3, 3), unit_tests.parse_shard("3/3"))
+        self.assertEqual((1, 1), unit_tests.parse_shard("1/1"))
+        for bad in (
+            "",
+            "0/3",
+            "4/3",
+            "1/0",
+            "-1/3",
+            "1",
+            "a/3",
+            "1/b",
+            "1/2/3",
+            "²/³",
+            "①/③",
+            "١/٣",
+            "１/３",
+            "1/10000",
+            "1/" + "9" * 4300,
+            "1/" + "9" * 5000,
+            "9" * 5000 + "/1",
+        ):
+            with self.subTest(bad=bad if len(bad) < 40 else f"len={len(bad)}"), self.assertRaises(PgsoError):
+                unit_tests.parse_shard(bad)
+
+    def test_shard_filters_reject_stale_imports_and_partition_tests(self) -> None:
+        repo = self.root / "repo"
+        (repo / "src" / "alpha").mkdir(parents=True)
+        (repo / "src" / "beta").mkdir(parents=True)
+        (repo / "src" / "alpha" / "a.zig").write_text('test "a1" {}\n')
+        (repo / "src" / "beta" / "b.zig").write_text('test "b1" {}\n')
+
+        with self.assertRaisesRegex(PgsoError, "unit_test_files.zig"):
+            unit_tests.shard_filters(repo, (1, 2))
+
+        from scripts import unit_test_shards
+
+        files = unit_test_shards.test_files(repo / "src")
+        # The shards refuse a list with the answer `unit_test_shards check`
+        # gives CI, the one rule both read.
+        (repo / "src" / unit_test_shards.IMPORTS_FILE).write_text(unit_test_shards.imports_text({"alpha/a": 1}))
+        answer = unit_test_shards.imports_problems(repo / "src")
+        self.assertEqual(1, len(answer), answer)
+        self.assertIn("leaves out 1 file(s)", answer[0])
+        with self.assertRaises(PgsoError) as refused:
+            unit_tests.shard_filters(repo, (1, 2))
+        self.assertIn(answer[0], str(refused.exception))
+
+        # Zig reads the imports in any order, so a complete list in another
+        # order shards as the one `imports` writes does.
+        generated = unit_test_shards.imports_text(files)
+        reordered = generated.replace(
+            '    _ = @import("alpha/a.zig");\n    _ = @import("beta/b.zig");\n',
+            '    _ = @import("beta/b.zig");\n    _ = @import("alpha/a.zig");\n',
+        )
+        self.assertNotEqual(generated, reordered)
+        (repo / "src" / unit_test_shards.IMPORTS_FILE).write_text(reordered)
+        self.assertEqual([], unit_test_shards.imports_problems(repo / "src"))
+        in_other_order = unit_tests.shard_filters(repo, (1, 2))
+
+        (repo / "src" / unit_test_shards.IMPORTS_FILE).write_text(generated)
+        self.assertEqual(in_other_order, unit_tests.shard_filters(repo, (1, 2)))
+
+        first = unit_tests.shard_filters(repo, (1, 2))
+        second = unit_tests.shard_filters(repo, (2, 2))
+        self.assertEqual({"alpha.a.", "beta.b."}, set(first) | set(second))
+        self.assertEqual(set(), set(first) & set(second))
+
+    def test_zig_build_argv_forwards_test_filters_to_install_test_and_pgso_ir(self) -> None:
+        spec = ArtifactSpec(
+            repo_root=self.root,
+            target=linux.ARM64.TARGET,
+            selector=unit_tests.SELECTOR,
+            test_filters=("core.app.", "ui."),
+        )
+        tc = types.SimpleNamespace(zig=self.root / "zig")
+        for emit_ir in (False, True):
+            with self.subTest(emit_ir=emit_ir):
+                argv = zig_build_argv(tc, spec, self.paths, emit_ir=emit_ir)
+                self.assertIn("-Dtest-filter=core.app.", argv)
+                self.assertIn("-Dtest-filter=ui.", argv)
+
+        with self.assertRaisesRegex(PgsoError, "unit_tests"):
+            ArtifactSpec(
+                repo_root=self.root,
+                target=linux.ARM64.TARGET,
+                selector="fx",
+                test_filters=("core.app.",),
+            )
+        for bad_filter in ("", "   "):
+            with self.subTest(bad_filter=bad_filter), self.assertRaisesRegex(PgsoError, "empty"):
+                ArtifactSpec(
+                    repo_root=self.root,
+                    target=linux.ARM64.TARGET,
+                    selector=unit_tests.SELECTOR,
+                    test_filters=(bad_filter,),
+                )
+
+        verbose = (
+            "info(verbose): /opt/zig/zig test -Osafe --test-filter core.app. "
+            "--test-filter ui. -femit-llvm-bc --listen=-\n"
+        )
+        rerun = unoptimized_bitcode_argv(verbose, self.paths.bitcode)
+        self.assertIn("--test-filter", rerun)
+        self.assertIn("core.app.", rerun)
+        self.assertIn("ui.", rerun)
+        self.assertIn("--test-no-exec", rerun)
+
+    def test_transformed_unit_tests_forwards_shard_filters_to_both_builds_and_reports_shard(self) -> None:
+        from unittest import mock
+        from scripts import unit_test_shards
+
+        repo = self.root / "repo"
+        for folder in ("alpha", "beta", "gamma"):
+            (repo / "src" / folder).mkdir(parents=True)
+            (repo / "src" / folder / "mod.zig").write_text(f'test "{folder} works" {{}}\n')
+        files = unit_test_shards.test_files(repo / "src")
+        (repo / "src" / unit_test_shards.IMPORTS_FILE).write_text(unit_test_shards.imports_text(files))
+
+        expected_filters = unit_tests.shard_filters(repo, (1, 3))
+        self.assertEqual(1, len(expected_filters))
+
+        toolchain = types.SimpleNamespace(
+            zig=self.root / "zig",
+            target=linux.ARM64.TARGET,
+        )
+        seen_build_argvs: list[tuple[str, ...]] = []
+
+        def fake_build_control(tc: object, spec: ArtifactSpec, paths: PipelinePaths) -> None:
+            seen_build_argvs.append(zig_build_argv(tc, spec, paths, emit_ir=False))
+
+        def fake_emit_bitcode(tc: object, spec: ArtifactSpec, paths: PipelinePaths) -> None:
+            seen_build_argvs.append(zig_build_argv(tc, spec, paths, emit_ir=True))
+
+        with (
+            mock.patch.object(unit_tests, "build_control", side_effect=fake_build_control),
+            mock.patch.object(unit_tests, "emit_bitcode", side_effect=fake_emit_bitcode),
+            mock.patch.object(unit_tests, "build_transformed", return_value={"zero-fill-globals": {}, "compact-error-names": {}}),
+            mock.patch.object(unit_tests, "run_tests", return_value={"passed": 1, "skipped": 0, "failed": 0, "retried": False}),
+        ):
+            summary = unit_tests.transformed_unit_tests(
+                toolchain,
+                repo,
+                self.root / "sharded-out",
+                shard=(1, 3),
+            )
+
+        self.assertEqual("1/3", summary["shard"])
+        self.assertEqual(2, len(seen_build_argvs))
+        for argv in seen_build_argvs:
+            for item in expected_filters:
+                self.assertIn(f"-Dtest-filter={item}", argv)
+        self.assertIn("install-test", seen_build_argvs[0])
+        self.assertIn("pgso-ir", seen_build_argvs[1])
 
 
 if __name__ == "__main__":

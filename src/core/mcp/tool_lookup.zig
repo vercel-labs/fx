@@ -9,9 +9,12 @@
 //! non-printing characters become visible escapes), and every part is
 //! bounded. Pure: it formats bytes it is given.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
+const collections = @import("../shared/collections.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const tool_args = @import("../tooling/tool_args.zig");
+const tool_search = @import("tool_search.zig");
 
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
@@ -87,11 +90,21 @@ fn pageProblem(arena: Allocator, page: std.json.ObjectMap) Allocator.Error!?[]co
     return (try text_utils.encodeTerminalSafeInline(arena, decoded, max_problem_bytes)).bytes;
 }
 
+/// The variable a page says is unset. Only a page that names one and says no login can help (`"interactive":false`)
+/// is about a variable; any other page of `authentication_required` is a login.
+fn unsetVariable(required: std.json.ObjectMap) ?[]const u8 {
+    const interactive = required.get("interactive") orelse return null;
+    if (interactive != .bool or interactive.bool) return null;
+    const variable = tool_args.optionalStringArg(required, "environment") orelse return null;
+    return if (variable.len > 0) variable else "a variable";
+}
+
 fn pageProblemText(arena: Allocator, page: std.json.ObjectMap) Allocator.Error!?[]const u8 {
     if (page.get("authentication_required")) |required| if (required == .object) {
         const server = tool_args.optionalStringArg(required.object, "server") orelse "this server";
-        const message = tool_args.optionalStringArg(required.object, "message") orelse "it needs a login";
-        return try arena.print("MCP server '{s}' needs a login: {s}", .{ server, message });
+        if (unsetVariable(required.object)) |variable| return try tool_search.missingEnvironmentText(arena, server, variable);
+        // The page the bridge asks for (`Request.login_sentence`) carries the sentence `toolbox {open}` says.
+        return tool_args.optionalStringArg(required.object, "message") orelse try fmt_rt.allocPrint(arena, "MCP server '{s}' needs a login.", .{server});
     };
     if (tool_args.optionalStringArg(page, "error")) |message| return message;
     if (tool_args.optionalStringArg(page, "state")) |state| {
@@ -135,7 +148,7 @@ pub fn writeHelp(arena: Allocator, out: *Writer, schema_json: []const u8) HelpEr
     }
     try out.writeAll("\nArguments, as one JSON object:\n");
     const required = input.object.get("required");
-    var lines: std.ArrayList([]const u8) = .empty;
+    var lines: collections.List([]const u8) = .empty;
     var width: usize = 0;
     var listed: usize = 0;
     var it = properties.?.object.iterator();
@@ -155,14 +168,14 @@ pub fn writeHelp(arena: Allocator, out: *Writer, schema_json: []const u8) HelpEr
         try out.writeAll("  ");
         try out.writeAll(line);
         const description = if (entry.value_ptr.* == .object) tool_args.optionalStringArg(entry.value_ptr.object, "description") else null;
-        if (description) |text| if (text.len > 0) {
+        if (description) |text| if (std.mem.trim(u8, text, &std.ascii.whitespace).len > 0) {
             try out.splatByteAll(' ', @min(width, max_name_column) -| line.len + 2);
             try writeSafe(arena, out, text, max_argument_description_bytes);
         };
         try out.writeByte('\n');
     }
     if (properties.?.object.count() > max_arguments) {
-        try out.print("  … and {d} more\n", .{properties.?.object.count() - max_arguments});
+        try fmt_rt.print(out, "  … and {d} more\n", .{properties.?.object.count() - max_arguments});
     }
 }
 
@@ -182,7 +195,7 @@ fn writeKey(arena: Allocator, out: *Writer, key: []const u8) WriteError!void {
     } else true;
     if (plain) return out.writeAll(key);
     const safe = try text_utils.encodeTerminalSafeInline(arena, key, 128);
-    try std.json.Stringify.value(safe.bytes, .{}, out);
+    try text_utils.writeJsonCompact(safe.bytes, out);
 }
 
 /// A JSON Schema as a short type: `string`, `"a" | "b"`, `number[]`,
@@ -272,7 +285,7 @@ fn writeNamedType(arena: Allocator, out: *Writer, object: std.json.ObjectMap, na
 fn writeLiteral(arena: Allocator, out: *Writer, literal: std.json.Value) WriteError!void {
     var buffer: [max_literal_bytes * 2]u8 = undefined;
     var json: Writer = .fixed(&buffer);
-    std.json.Stringify.value(literal, .{}, &json) catch {};
+    text_utils.writeJsonCompact(literal, &json) catch {};
     const text = json.buffered();
     if (text.len == 0) return out.writeAll("any");
     try writeSafe(arena, out, text, max_literal_bytes);
@@ -290,8 +303,11 @@ fn writeSafe(arena: Allocator, out: *Writer, text: []const u8, max_bytes: usize)
 /// Writes a tool's description line by line, each as `writeSafe` does, at
 /// most `max_help_description_bytes` in all.
 fn writeDescription(arena: Allocator, out: *Writer, text: []const u8) WriteError!void {
+    const trimmed = std.mem.trim(u8, text, &std.ascii.whitespace);
+    // A blank description writes nothing, as a missing one does.
+    if (trimmed.len == 0) return;
     var budget: usize = max_help_description_bytes;
-    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text, " \t\r\n"), '\n');
+    var lines = std.mem.splitScalar(u8, trimmed, '\n');
     while (lines.next()) |line| {
         const safe = try text_utils.encodeTerminalSafeInline(arena, line, budget);
         try out.writeAll(safe.bytes);
@@ -344,7 +360,7 @@ test "an empty page says why: a login, a failed server, or no such server" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const cases = [_]struct { page: []const u8, problem: ?[]const u8 }{
-        .{ .page = "{\"tools\":[],\"count\":0,\"authentication_required\":{\"server\":\"linear\",\"interactive\":true,\"message\":\"Run /mcp login linear, then search again.\"}}", .problem = "MCP server 'linear' needs a login: Run /mcp login linear, then search again." },
+        .{ .page = "{\"tools\":[],\"count\":0,\"authentication_required\":{\"server\":\"linear\",\"interactive\":true,\"message\":\"MCP server 'linear' needs a login. Ask the user to run /mcp login linear, then try again.\"}}", .problem = "MCP server 'linear' needs a login. Ask the user to run /mcp login linear, then try again." },
         .{ .page = "{\"tools\":[],\"state\":\"server_failed\",\"error\":\"MCP server 'devtools' is unavailable: it exited\"}", .problem = "MCP server 'devtools' is unavailable: it exited" },
         .{ .page = "{\"tools\":[],\"state\":\"server_not_found\"}", .problem = "No MCP server by that name is available to this agent." },
         .{ .page = "{\"tools\":[],\"count\":0,\"unavailable\":[\"MCP server 'a' needs a login.\",\"MCP server 'b' failed.\"]}", .problem = "MCP server 'a' needs a login. MCP server 'b' failed." },
@@ -359,6 +375,29 @@ test "an empty page says why: a login, a failed server, or no such server" {
     var out: Writer.Allocating = .init(arena);
     try testing.expectError(error.InvalidSearchPage, writeToolLines(arena, &out.writer, "{\"count\":0}"));
     try testing.expectError(error.InvalidSearchPage, writeToolLines(arena, &out.writer, "not json"));
+}
+
+test "a page for an unset variable names the variable and says nothing of a login" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The page the search writes for a server held back on `${FX_KEY}`, not one typed here.
+    const held = try tool_search.writeAuthenticationRequired(arena, "keyed", .{ .bearer_environment = "FX_KEY" });
+    const cases = [_]struct { page: []const u8, problem: []const u8 }{
+        .{ .page = held, .problem = "MCP server 'keyed' needs FX_KEY set before fx starts." },
+        // A page that names no variable, or says a login can help, is a login.
+        .{ .page = "{\"tools\":[],\"authentication_required\":{\"server\":\"keyed\",\"interactive\":false,\"message\":\"MCP server 'keyed' needs a login. Ask the user to run fx mcp login keyed in a terminal, then try again.\"}}", .problem = "MCP server 'keyed' needs a login. Ask the user to run fx mcp login keyed in a terminal, then try again." },
+        .{ .page = "{\"tools\":[],\"authentication_required\":{\"server\":\"keyed\",\"interactive\":true,\"environment\":\"FX_KEY\",\"message\":\"MCP server 'keyed' needs a login. Ask the user to run fx mcp login keyed in a terminal, then try again.\"}}", .problem = "MCP server 'keyed' needs a login. Ask the user to run fx mcp login keyed in a terminal, then try again." },
+        .{ .page = "{\"tools\":[],\"authentication_required\":{\"server\":\"keyed\",\"environment\":\"FX_KEY\",\"message\":\"MCP server 'keyed' needs a login. Ask the user to run fx mcp login keyed in a terminal, then try again.\"}}", .problem = "MCP server 'keyed' needs a login. Ask the user to run fx mcp login keyed in a terminal, then try again." },
+        .{ .page = "{\"tools\":[],\"authentication_required\":{\"server\":\"keyed\",\"interactive\":false,\"environment\":7}}", .problem = "MCP server 'keyed' needs a login." },
+        // An empty name still says a variable, never a gap.
+        .{ .page = "{\"tools\":[],\"authentication_required\":{\"server\":\"keyed\",\"interactive\":false,\"environment\":\"\"}}", .problem = "MCP server 'keyed' needs a variable set before fx starts." },
+    };
+    for (cases) |case| {
+        var out: Writer.Allocating = .init(arena);
+        const page = try writeToolLines(arena, &out.writer, case.page);
+        try testing.expectEqualStrings(case.problem, page.problem.?);
+    }
 }
 
 test "help spells out each argument's type, and which are optional" {
@@ -439,7 +478,7 @@ test "text the search encoded for the model reads plainly, and stays terminal-sa
     const description = try model_context_encoding.scalarAlloc(arena, "Ask about a repo\nand get an answer & \"more\" <here>\x1b[2J.");
     var page: Writer.Allocating = .init(arena);
     try page.writer.writeAll("{\"tools\":[{\"name\":\"mcp_deepwiki_ask_wiki_question\",\"description\":");
-    try std.json.Stringify.value(description, .{}, &page.writer);
+    try text_utils.writeJsonCompact(description, &page.writer);
     try page.writer.writeAll("}],\"count\":1}");
     var out: Writer.Allocating = .init(arena);
     _ = try writeToolLines(arena, &out.writer, page.written());
@@ -448,7 +487,7 @@ test "text the search encoded for the model reads plainly, and stays terminal-sa
     const reason = try model_context_encoding.scalarAlloc(arena, "MCP server 'say \"hi\"' is unavailable:\n\x1b]52;c;x\x07 it exited");
     var empty: Writer.Allocating = .init(arena);
     try empty.writer.writeAll("{\"tools\":[],\"count\":0,\"unavailable\":[");
-    try std.json.Stringify.value(reason, .{}, &empty.writer);
+    try text_utils.writeJsonCompact(reason, &empty.writer);
     try empty.writer.writeAll("]}");
     var none: Writer.Allocating = .init(arena);
     const result = try writeToolLines(arena, &none.writer, empty.written());
@@ -465,7 +504,7 @@ test "help decodes the description and server instructions, not the arguments" {
     const merged = try arena.print("{s}\n\nServer instructions: {s}", .{ encoded_description, encoded_instructions });
     var schema: Writer.Allocating = .init(arena);
     try schema.writer.writeAll("{\"name\":\"mcp_context7_resolve-library-id\",\"description\":");
-    try std.json.Stringify.value(merged, .{}, &schema.writer);
+    try text_utils.writeJsonCompact(merged, &schema.writer);
     try schema.writer.writeAll(",\"inputSchema\":{\"type\":\"object\",\"required\":[\"query\"],\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Use 'Next.js' &amp; not \\\"nextjs\\\"\"}}}}");
     var out: Writer.Allocating = .init(arena);
     try writeHelp(arena, &out.writer, schema.written());
@@ -481,4 +520,74 @@ test "help decodes the description and server instructions, not the arguments" {
         \\  query: string  Use 'Next.js' &amp; not "nextjs"
         \\
     , out.written());
+}
+
+test "help's description drops a vertical tab or form feed at its end, with no blank line after it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const schemas = [_][]const u8{
+        "{\"name\":\"read\",\"description\":\"Reads a file.\\n\\u000b\",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"read\",\"description\":\"Reads a file.\\r\\n\\u000c\",\"inputSchema\":{\"type\":\"object\"}}",
+    };
+    for (schemas) |schema| {
+        var out: Writer.Allocating = .init(arena);
+        try writeHelp(arena, &out.writer, schema);
+        try testing.expectEqualStrings("read\nReads a file.\n\nArguments: none; pass {} or nothing.\n", out.written());
+    }
+}
+
+test "help's description drops blank lines at its start, with no blank line after the name" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const schemas = [_][]const u8{
+        "{\"name\":\"read\",\"description\":\"\\nReads after a break.\",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"read\",\"description\":\"\\r\\n \\u000b\\nReads after a break.\\n\",\"inputSchema\":{\"type\":\"object\"}}",
+    };
+    for (schemas) |schema| {
+        var out: Writer.Allocating = .init(arena);
+        try writeHelp(arena, &out.writer, schema);
+        try testing.expectEqualStrings("read\nReads after a break.\n\nArguments: none; pass {} or nothing.\n", out.written());
+    }
+}
+
+test "help pads an argument only for a description with words, so a blank one ends its line" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: Writer.Allocating = .init(arena);
+    try writeHelp(arena, &out.writer,
+        \\{"name":"read","description":"Reads a file.","inputSchema":{"type":"object","required":["path","mode"],"properties":{
+        \\"path":{"type":"string","description":"   \n\u000b"},
+        \\"mode":{"type":"string","description":""},
+        \\"text":{"type":"string","description":"The text"}
+        \\}}}
+    );
+    try testing.expectEqualStrings(
+        \\read
+        \\Reads a file.
+        \\
+        \\Arguments, as one JSON object:
+        \\  path: string
+        \\  mode: string
+        \\  text?: string  The text
+        \\
+    , out.written());
+}
+
+test "help writes no line for a blank description, as for none" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const schemas = [_][]const u8{
+        "{\"name\":\"read\",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"read\",\"description\":\"\",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"read\",\"description\":\"   \\n\\u000b\",\"inputSchema\":{\"type\":\"object\"}}",
+    };
+    for (schemas) |schema| {
+        var out: Writer.Allocating = .init(arena);
+        try writeHelp(arena, &out.writer, schema);
+        try testing.expectEqualStrings("read\n\nArguments: none; pass {} or nothing.\n", out.written());
+    }
 }

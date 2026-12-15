@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
 import { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, startDynamicFakeGateway, startFakeGateway } from "./tmux-helpers";
 import { manyMcpServerName, startManyMcpHttpServers } from "./fixtures/mcp-many";
@@ -36,22 +37,24 @@ const NO_SAVE_TOOLS = [
   "vision",
 ];
 const REPLACED_TOOLS = ["capability_search", "mcp_select_tool", "skill", "install_skill"];
+// How a toolbox change note opens (src/core/tooling/toolbox.zig renderChangeNote).
+const TOOLBOX_CHANGE_NOTE = "The toolbox now holds something other than the toolbox menu above lists.";
 
 type Root = { root: string; home: string; workspace: string; wireLogPath: string };
 
-let cleanup: string | null = null;
+const cleanupRoots: string[] = [];
 let gateway: ReturnType<typeof startFakeGateway> | null = null;
 
 afterEach(() => {
   gateway?.stop();
   gateway = null;
-  if (cleanup) cleanupIsolatedTestHome(cleanup);
-  cleanup = null;
+  for (const dir of cleanupRoots.splice(0)) cleanupIsolatedTestHome(dir);
 });
 
 function createRoot(): Root {
-  const root = realpathSync(createIsolatedTestHome());
-  cleanup = root;
+  // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  const root = realpathSync(mkdtempSync(join("/tmp", "fx-toolbox-")));
+  cleanupRoots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const wireLogPath = join(root, "mcp-wire.jsonl");
@@ -85,6 +88,14 @@ function writeSkill(home: string, name: string, description: string, skillBody: 
   const dir = join(home, ".fx", "skills", name);
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: ${description}\n---\n\n# ${name}\n\n${skillBody}\n`);
+}
+
+// A skill whose description is a YAML block, so its lines keep their breaks.
+function writeBlockSkill(home: string, name: string, lines: string[]) {
+  const dir = join(home, ".fx", "skills", name);
+  mkdirSync(dir, { recursive: true });
+  const block = lines.map((line) => `  ${line}`).join("\n");
+  writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: |\n${block}\n---\n\n# ${name}\n\nBody.\n`);
 }
 
 function env(root: Root, active: ReturnType<typeof startFakeGateway>) {
@@ -224,8 +235,72 @@ describe("toolbox", () => {
     expect(menu).toBeDefined();
     expect(menu).toContain("demo-review: Review one pull request and report problems with file:line cites.");
     expect(menu).toContain("demo-release: Cut a release from the changelog to the public download.");
-    expect(menu).toContain("fixture");
+    // fx ask starts no MCP server before its first request and never waits
+    // for one there, so the menu names the server alone.
+    expect(menu).toContain("- fixture\n");
     expect(menu).toContain("install_skill");
+  }, 40_000);
+
+  test("the toolbox menu cuts a block description after a line break without the punctuation before the cut", async () => {
+    const root = createRoot();
+    const x96 = "x".repeat(96);
+    writeBlockSkill(root.home, "cut-comma-nl", [`${"a".repeat(98)},`, "second line without a period"]);
+    writeBlockSkill(root.home, "cut-semi-nl", [`${"b".repeat(98)};`, "second line without a period"]);
+    writeBlockSkill(root.home, "cut-colon-nl", [`${"c".repeat(98)}:`, "second line without a period"]);
+    // Longer than the catalog's 200 characters, so the catalog cut ends the
+    // description at the space after ",\n", and the menu cuts that again.
+    writeBlockSkill(root.home, "cut-catalog-nl", [`${x96},`, ` ${"q".repeat(300)}`]);
+    const active = start([fakeGatewayFinalText("TOOLBOX_BLOCK_MENU_DONE")]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Say hi."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const first = body(modelRequests(active)[0]!);
+    const menu = systemTexts(first).find((text) => text.includes("<toolbox>")) ?? "";
+    const lines = menu.split("\n");
+    expect(lines).toContain(`- cut-comma-nl: ${"a".repeat(98)}…`);
+    expect(lines).toContain(`- cut-semi-nl: ${"b".repeat(98)}…`);
+    expect(lines).toContain(`- cut-colon-nl: ${"c".repeat(98)}…`);
+    expect(lines).toContain(`- cut-catalog-nl: ${x96}...`);
+  }, 40_000);
+
+  test("the toolbox menu ends a cut word at a line break, and keeps the word when the cut falls on one", async () => {
+    const root = createRoot();
+    // The last whitespace before the 100-byte cut is a line break past its middle.
+    writeBlockSkill(root.home, "cut-at-break", ["m".repeat(60), "n".repeat(60)]);
+    // The cut falls right on a line break, after a space past its middle.
+    writeBlockSkill(root.home, "cut-on-break", [`${"p".repeat(60)} ${"r".repeat(39)}`, "s".repeat(60)]);
+    const active = start([fakeGatewayFinalText("TOOLBOX_BREAK_MENU_DONE")]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Say hi."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const menu = systemTexts(body(modelRequests(active)[0]!)).find((text) => text.includes("<toolbox>")) ?? "";
+    const lines = menu.split("\n");
+    expect(lines).toContain(`- cut-at-break: ${"m".repeat(60)}…`);
+    expect(lines).toContain(`- cut-on-break: ${"p".repeat(60)} ${"r".repeat(39)}…`);
+  }, 40_000);
+
+  test("with toolbox denied, the skill catalog ends a cut description at a line break", async () => {
+    const root = createRoot();
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { toolbox: "deny" } }));
+    // Over the catalog's 200 characters; the last whitespace before its cut is the line break.
+    writeBlockSkill(root.home, "catalog-at-break", [`${"w".repeat(120)} ${"x".repeat(60)}`, "y".repeat(100)]);
+    const active = start([fakeGatewayFinalText("TOOLBOX_DENIED_CATALOG_DONE")]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Say hi."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const system = systemTexts(body(modelRequests(active)[0]!)).join("\n");
+    expect(system).toContain("<available_skills>");
+    expect(system).toContain(`${"w".repeat(120)} ${"x".repeat(60)}...`);
+    expect(system).not.toContain(`${"w".repeat(120)}...`);
   }, 40_000);
 
   test("toolbox opens an MCP server and runs its tool without changing anything earlier requests sent", async () => {
@@ -318,6 +393,110 @@ describe("toolbox", () => {
     expect(result.stderr).toContain("probe");
     expect(result.stderr).not.toContain("\u001b");
     expect(result.stderr).not.toContain("\u0007");
+  }, 40_000);
+
+  // A person never sees the toolbox: each row says what the call searches,
+  // lists, or opens, in words they know.
+  test("fx ask's progress rows name what a toolbox search, list, or open does, never the toolbox", async () => {
+    const root = createRoot();
+    const active = start([
+      fakeGatewayToolCall("search_all", "toolbox", { search: "review" }),
+      fakeGatewayToolCall("search_server", "toolbox", { search: "echo", server: "fixture" }),
+      fakeGatewayToolCall("list_server", "toolbox", { search: "", server: "fixture" }),
+      fakeGatewayToolCall("open_skill", "toolbox", { open: "demo-review" }),
+      fakeGatewayToolCall("open_skill_file", "toolbox", { open: "demo-review", resource: "SKILL.md" }),
+      fakeGatewayFinalText("TOOLBOX_WORDS_DONE"),
+    ]);
+    const result = await runFx(["ask", "--auto", "--no-save", "Look around."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const rows = result.stderr.split("\n").filter((line) => line.trim().length > 0);
+    expect(rows).toEqual([
+      "Searching skills and tools for review",
+      "Searching fixture's tools for echo",
+      "Listing fixture's tools",
+      "Opening demo-review",
+      "Opening demo-review",
+    ]);
+    expect(result.stderr.toLowerCase()).not.toContain("toolbox");
+  }, 40_000);
+
+  // A person never sees an MCP tool's alias: each row names the tool's
+  // server and its own name, as the TUI's rows do. JSON keeps the alias.
+  test("fx ask's progress rows name an MCP tool by its server and name, never its alias", async () => {
+    const root = createRoot();
+    const steps = () => [
+      fakeGatewayToolCall("open_mcp", "toolbox", { open: MCP_TOOL }),
+      fakeGatewayToolCall("run_mcp", "toolbox", { run: MCP_TOOL, arguments: { text: "hello" } }),
+      fakeGatewayToolCall("direct_mcp", MCP_TOOL, { text: "direct" }),
+      fakeGatewayFinalText("TOOLBOX_MCP_WORDS_DONE"),
+    ];
+    const active = start(steps());
+    const result = await runFx(["ask", "--auto", "--no-save", "Echo hello."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const rows = result.stderr.split("\n").filter((line) => line.trim().length > 0);
+    expect(rows).toEqual(["Opening Fixture to echo", "Using Fixture to echo", "Using Fixture to echo"]);
+    expect(result.stderr).not.toContain("mcp_");
+
+    active.stop();
+    const json = start(steps());
+    const jsonResult = await runFx(["ask", "--json", "--auto", "--no-save", "Echo hello."], {
+      cwd: root.workspace,
+      env: env(root, json),
+      timeoutMs: 30_000,
+    });
+    expect(jsonResult.code).toBe(0);
+    expect(jsonResult.stdout).toContain(`"${MCP_TOOL}"`);
+    expect(jsonResult.stdout).not.toContain("Fixture to echo");
+  }, 60_000);
+
+  test("fx ask names an MCP tool it could not ask to run in words", async () => {
+    const root = createRoot();
+    const active = start([
+      fakeGatewayToolCall("run_mcp", "toolbox", { run: MCP_TOOL, arguments: { text: "hello" } }),
+      fakeGatewayFinalText("TOOLBOX_MCP_BLOCKED_DONE"),
+    ]);
+    const result = await runFx(["ask", "--no-save", "Echo hello."], {
+      cwd: root.workspace,
+      env: { ...env(root, active), FX_PERMISSION_MODE: "ask" },
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("fx ask: blocked action: Using Fixture to echo\n");
+    expect(result.stderr).not.toContain("mcp_");
+    expect(existsSync(root.wireLogPath) ? wireCalls(root.wireLogPath) : []).toEqual([]);
+  }, 40_000);
+
+  test("install_skill's git gets none of the fx mcp call access an outer fx's command gave this fx", async () => {
+    const root = createRoot();
+    // An outer fx's command started this fx, so fx's own environment holds that command's access to the outer chat.
+    const outer = { FX_MCP_CALL_SOCKET: "/tmp/fx-mcp-outer/s", FX_MCP_CALL_TOKEN: "ab".repeat(32) };
+    const bin = join(root.root, "bin");
+    mkdirSync(bin, { recursive: true });
+    const seenPath = join(root.root, "git-seen.txt");
+    writeFileSync(
+      join(bin, "git"),
+      `#!/bin/sh\nprintf 'git socket=%s token=%s end\\n' "$FX_MCP_CALL_SOCKET" "$FX_MCP_CALL_TOKEN" > '${seenPath}'\nexit 1\n`,
+      { mode: 0o755 },
+    );
+    const active = start([
+      fakeGatewayToolCall("run_builtin", "toolbox", { run: "install_skill", arguments: { source: "example/skills" } }),
+      fakeGatewayFinalText("TOOLBOX_GIT_DONE"),
+    ]);
+    const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Install the skill."], {
+      cwd: root.workspace,
+      env: { ...env(root, active), ...outer, PATH: `${bin}:${process.env.PATH ?? ""}` },
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    expect(readFileSync(seenPath, "utf8")).toBe("git socket= token= end\n");
   }, 40_000);
 
   test("a deny rule on the real tool stops toolbox run before the tool runs", async () => {
@@ -469,6 +648,131 @@ describe("toolbox", () => {
     expectEveryRequestExtendsThePrevious(raws);
   }, 40_000);
 
+  // A toolbox search and an open of an MCP server or tool need no rule. A deny or ask written with the names they
+  // were decided as, capability_search and mcp_select_tool, still holds; an allow written with them gives nothing that
+  // is not free, and still undoes an earlier deny of the same open.
+  test("with no rule, a search and opens run in ask mode without a question", async () => {
+    const root = createRoot();
+    const active = start([
+      fakeGatewayToolCall("search_free", "toolbox", { search: "review" }),
+      fakeGatewayToolCall("open_server_free", "toolbox", { open: "fixture", kind: "mcp_server" }),
+      fakeGatewayToolCall("open_tool_free", "toolbox", { open: MCP_TOOL }),
+      fakeGatewayToolCall("open_skill_free", "toolbox", { open: "demo-review" }),
+      fakeGatewayFinalText("FREE_DONE"),
+    ]);
+    const result = await runFx(["ask", "--json", "--no-save", "Look around."], {
+      cwd: root.workspace,
+      env: { ...env(root, active), FX_PERMISSION_MODE: "ask" },
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const raws = modelRequests(active);
+    expect(raws.length).toBe(5);
+    expect(toolResultText(body(raws[1]!), "search_free")).toContain("demo-review");
+    expect(toolResultText(body(raws[2]!), "open_server_free")).toContain(MCP_TOOL);
+    expect(toolResultText(body(raws[3]!), "open_tool_free")).toContain("inputSchema");
+    expect(toolResultText(body(raws[4]!), "open_skill_free")).toContain(SKILL_BODY);
+  }, 40_000);
+
+  test("an allow of mcp_select_tool still undoes an earlier deny of every open for its tool, and no other", async () => {
+    const root = createRoot();
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { mcp_select_tool: { "*": "deny", [MCP_TOOL]: "allow" } } }));
+    const active = start([
+      fakeGatewayToolCall("open_server_denied", "toolbox", { open: "fixture", kind: "mcp_server" }),
+      fakeGatewayToolCall("open_tool_allowed", "toolbox", { open: MCP_TOOL }),
+      fakeGatewayFinalText("UNDO_DONE"),
+    ]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Open them."], { cwd: root.workspace, env: env(root, active), timeoutMs: 30_000 });
+    expect(result.code).toBe(0);
+    const raws = modelRequests(active);
+    expect(toolResultText(body(raws[1]!), "open_server_denied")).toContain("tool_permission_denied");
+    expect(toolResultText(body(raws[2]!), "open_tool_allowed")).toContain("inputSchema");
+  }, 40_000);
+
+  // A search is decided for the one target `*`, so a capability_search rule
+  // whose pattern can't match it never stops or asks before one.
+  test("a capability_search rule whose pattern can't match * does nothing, and fx permissions says so", async () => {
+    const root = createRoot();
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { capability_search: { docs: "deny", "x*": "ask" } } }));
+    const shown = await runFx(["permissions"], { cwd: root.workspace, env: { HOME: root.home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" } });
+    expect(shown.stdout.split("\n").filter((line) => line.startsWith("[permissions] warning: "))).toEqual([
+      "[permissions] warning: the rule deny capability_search for docs does nothing: a capability_search rule acts on a search only when its pattern matches *, and docs doesn't. Remove the rule.",
+      "[permissions] warning: the rule ask capability_search for x* does nothing: a capability_search rule acts on a search only when its pattern matches *, and x* doesn't. Remove the rule.",
+    ]);
+    const active = start([
+      fakeGatewayToolCall("search_unruled", "toolbox", { search: "review" }),
+      fakeGatewayFinalText("UNRULED_DONE"),
+    ]);
+    const result = await runFx(["ask", "--json", "--no-save", "Search."], {
+      cwd: root.workspace,
+      env: { ...env(root, active), FX_PERMISSION_MODE: "ask" },
+      timeoutMs: 30_000,
+    });
+    // In ask mode an ask that held would end the run here: it needs an answer no terminal gives.
+    expect(result.code).toBe(0);
+    expect(toolResultText(body(modelRequests(active)[1]!), "search_unruled")).toContain("demo-review");
+  }, 40_000);
+
+  // No newer rule asks before an open: an old ask still does, and the tool
+  // rule its warning names asks before the run instead, as the words say.
+  test("the warning of an mcp_select_tool ask keeps the rule and says the tool rule asks before a run instead, as each does", async () => {
+    const root = createRoot();
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { mcp_select_tool: { fixture: "ask", [MCP_TOOL]: "ask" } } }));
+    const shown = await runFx(["permissions"], { cwd: root.workspace, env: { HOME: root.home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" } });
+    expect(shown.stdout.split("\n").filter((line) => line.startsWith("[permissions] warning: "))).toEqual([
+      "[permissions] warning: the rule ask mcp_select_tool for fixture still makes fx ask before the agent opens server fixture. fx no longer uses the name mcp_select_tool, but the rule keeps working, since no newer rule asks before an open. Writing ask mcp_fixture_* makes fx ask before the agent runs server fixture's tools instead.",
+      `[permissions] warning: the rule ask mcp_select_tool for ${MCP_TOOL} still makes fx ask before the agent opens that tool. fx no longer uses the name mcp_select_tool, but the rule keeps working, since no newer rule asks before an open. Writing ask ${MCP_TOOL} makes fx ask before the agent runs that tool instead.`,
+    ]);
+    const ask = async (steps: unknown[]) => {
+      const active = start(steps);
+      const result = await runFx(["ask", "--json", "--auto", "--no-save", "Go."], { cwd: root.workspace, env: env(root, active), timeoutMs: 30_000 });
+      const requests = modelRequests(active);
+      active.stop();
+      gateway = null;
+      return { result, requests };
+    };
+    // The old rule asks before each open, which a run with no terminal can't answer.
+    for (const [id, open] of [["open_server_asked", { open: "fixture", kind: "mcp_server" }], ["open_tool_asked", { open: MCP_TOOL }]] as const) {
+      const old = await ask([fakeGatewayToolCall(id, "toolbox", open), fakeGatewayFinalText("NOT_REACHED")]);
+      expect({ id, code: old.result.code, error: JSON.parse(old.result.stdout).error }).toEqual({ id, code: 1, error: "NonInteractivePermissionRequired" });
+    }
+    // The tool rule alone opens with no question and asks before the run.
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { [MCP_TOOL]: "ask" } }));
+    const advised = await ask([
+      fakeGatewayToolCall("open_tool_free", "toolbox", { open: MCP_TOOL }),
+      fakeGatewayToolCall("run_asked", "toolbox", { run: MCP_TOOL, arguments: { text: "hi" } }),
+      fakeGatewayFinalText("NOT_REACHED"),
+    ]);
+    expect(toolResultText(body(advised.requests[1]!), "open_tool_free")).toContain("inputSchema");
+    expect({ code: advised.result.code, error: JSON.parse(advised.result.stdout).error }).toEqual({ code: 1, error: "NonInteractivePermissionRequired" });
+  }, 90_000);
+
+  test("fx permissions says what a rule written with capability_search or mcp_select_tool does now, and names a rule for no tool", async () => {
+    const root = createRoot();
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({
+      permission: {
+        capability_search: "allow",
+        mcp_select_tool: { "*": "deny", [MCP_TOOL]: "allow", "mcp_files_read_page": "ask" },
+        read_fil: "deny",
+        read_file: "allow",
+        bash: { "git status": "allow" },
+      },
+    }));
+    const shown = await runFx(["permissions"], { cwd: root.workspace, env: { HOME: root.home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" } });
+    expect(shown.code).toBe(0);
+    const warnings = shown.stdout.split("\n").filter((line) => line.startsWith("[permissions] warning: "));
+    expect(warnings).toEqual([
+      "[permissions] warning: the rule allow capability_search does nothing now: fx doesn't ask before the agent searches skills and tools. Remove the rule.",
+      "[permissions] warning: the rule deny mcp_select_tool still stops the agent from opening MCP servers and tools, but fx no longer uses the name mcp_select_tool. To keep MCP tools from the agent, write deny mcp_*: that hides them from search and refuses to run them.",
+      `[permissions] warning: the rule allow mcp_select_tool for ${MCP_TOOL} only undoes an earlier rule for opening MCP servers and tools: fx doesn't ask before the agent opens an MCP server or tool, and no longer uses the name mcp_select_tool.`,
+      "[permissions] warning: the rule ask mcp_select_tool for mcp_files_read_page still makes fx ask before the agent opens that tool. fx no longer uses the name mcp_select_tool, but the rule keeps working, since no newer rule asks before an open. Writing ask mcp_files_read_page makes fx ask before the agent runs that tool instead.",
+      "[permissions] warning: fx has no tool named read_fil, so the rule deny read_fil matches none of fx's tools. Did you mean read_file?",
+    ]);
+    // The JSON stays as it was: no field holds the warnings.
+    const json = await runFx(["permissions", "--json"], { cwd: root.workspace, env: { HOME: root.home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" } });
+    expect(Object.keys(JSON.parse(json.stdout))).toEqual(["kind", "mode", "grant_count", "grant_scope", "runtime_grants_available", "rules_scope", "rules", "grants"]);
+  }, 40_000);
+
   test("a direct call of an MCP tool fx didn't send points at toolbox run and leaves the tools unchanged", async () => {
     const root = createRoot();
     const active = start([
@@ -532,16 +836,16 @@ describe("toolbox", () => {
 
   test("tool placement moves a built-in tool behind toolbox or out of it for the run", async () => {
     const root = createRoot();
-    // The profile sends install_skill directly; the flag puts glob_files
-    // behind toolbox for this run.
-    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ tool_placement: { install_skill: "direct" } }));
+    // The profile sends install_skill always; the flag puts glob_files
+    // behind toolbox, on demand, for this run.
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ tool_placement: { install_skill: "always" } }));
     writeFileSync(join(root.workspace, "PLACEMENT_NOTES.md"), "notes\n");
     const active = start([
       fakeGatewayToolCall("find_glob", "toolbox", { search: "list files" }),
       fakeGatewayToolCall("run_glob", "toolbox", { run: "glob_files", arguments: { pattern: "*.md" } }),
       fakeGatewayFinalText("TOOL_PLACEMENT_DONE"),
     ]);
-    const result = await runFx(["--tool-placement", "glob_files=toolbox", "ask", "--json", "--auto", "--no-save", "List the markdown files."], {
+    const result = await runFx(["--tool-placement", "glob_files=on_demand", "ask", "--json", "--auto", "--no-save", "List the markdown files."], {
       cwd: root.workspace,
       env: env(root, active),
       timeoutMs: 30_000,
@@ -571,6 +875,59 @@ describe("toolbox", () => {
     expect(toolResultName(body(raws[2]!), "run_glob")).toBe("toolbox");
     expect(toolNames(body(raws[2]!))).toEqual(toolNames(first));
     expectEveryRequestExtendsThePrevious(raws);
+  }, 40_000);
+
+  test("a settings file, a flag, and --config with the older words toolbox and direct place tools as before, with one note and one warning each", async () => {
+    const root = createRoot();
+    writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ tool_placement: { install_skill: "direct", web_fetch: "toolbox" } }));
+    const active = start([fakeGatewayFinalText("OLDER_WORDS_DONE")]);
+    const result = await runFx(["--tool-placement", "glob_files=toolbox", "ask", "--config", "tool_placement.grep_files=Toolbox", "--json", "--auto", "--no-save", "Say done."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("OLDER_WORDS_DONE");
+    expect(result.stderr).toBe(
+      "fx: --tool-placement: toolbox is now on_demand; fx 0.0.24 stops taking the older word\n" +
+        "fx ask: --config: toolbox is now on_demand; fx 0.0.24 stops taking the older word\n" +
+        "fx ask: note: In ~/.fx/settings.json, tool_placement uses older words: install_skill is direct, now called always; " +
+        "web_fetch is toolbox, now called on_demand. They work the same, and keep working\n",
+    );
+    const first = body(modelRequests(active)[0]!);
+    expect(toolNames(first)).toContain("install_skill");
+    expect(toolNames(first)).not.toContain("glob_files");
+    expect(toolNames(first)).not.toContain("web_fetch");
+    expect(toolNames(first)).not.toContain("grep_files");
+    const menu = systemTexts(first).find((text) => text.includes("<toolbox>")) ?? "";
+    expect(menu).toContain("- glob_files:");
+    expect(menu).toContain("- web_fetch:");
+    expect(menu).toContain("- grep_files:");
+  }, 40_000);
+
+  test("fx ask never lists, finds, or opens the monitor tool, even placed behind toolbox", async () => {
+    const root = createRoot();
+    const active = start([
+      fakeGatewayToolCall("open_monitor", "toolbox", { open: "monitor" }),
+      fakeGatewayToolCall("find_monitor", "toolbox", { search: "watch command output monitor" }),
+      fakeGatewayFinalText("TOOLBOX_MONITOR_DONE"),
+    ]);
+    // fx ask has no monitors, so default toolbox placement has no effect there.
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Watch the build."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    const raws = modelRequests(active);
+    expect(raws.length).toBe(3);
+    const menu = systemTexts(body(raws[0]!)).find((text) => text.includes("<toolbox>")) ?? "";
+    expect(menu).toContain("- install_skill:");
+    expect(menu).not.toContain("- monitor:");
+    const last = body(raws.at(-1)!);
+    expect(resultValue(last, "open_monitor")).not.toContain("Watch CI, PRs, logs, or deploys");
+    const found = JSON.parse(resultValue(last, "find_monitor") || "{}") as { tools?: Array<{ name: string }> };
+    expect((found.tools ?? []).map((tool) => tool.name)).not.toContain("monitor");
   }, 40_000);
 
   test("a subagent's profile limits what it runs and opens through toolbox", async () => {
@@ -621,6 +978,9 @@ describe("toolbox", () => {
     const childTools = toolNames(body(childBodies[0]!));
     expect(childTools).toContain("toolbox");
     expect(childTools).not.toContain("shell");
+    // install_skill waits behind toolbox, and the profile doesn't allow it,
+    // so the child's toolbox menu doesn't list it either.
+    expect(childBodies[0]!).not.toContain("Install a skill into fx's skill storage");
     // The profile refuses it as it refuses a direct call: the call isn't
     // executed. Without that, auto mode's reviewer would see the command and
     // answer with a hold instead.
@@ -785,7 +1145,7 @@ describe("toolbox", () => {
         request: { action: "message", agent: "finder-child", profile: "finder", message: childTask },
       });
     }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
-    const result = await runFx(["--tool-placement", "glob_files=toolbox", "ask", "--json", "--auto", "Start the finder."], {
+    const result = await runFx(["--tool-placement", "glob_files=on_demand", "ask", "--json", "--auto", "Start the finder."], {
       cwd: root.workspace,
       env: env(root, gateway),
       timeoutMs: 40_000,
@@ -799,4 +1159,934 @@ describe("toolbox", () => {
     expect(childTools).not.toContain("glob_files");
     expect(resultValue(body(childBodies[1]!), "child_glob")).toContain("FINDER_NOTES.md");
   }, 60_000);
+
+  // A resumed session sends the menu its first request sent, whatever the
+  // config holds now, so each request still starts with the whole request
+  // before it; a server added since arrives as a change note at the end of
+  // the turn (tests/tla/toolbox/Toolbox.tla MenuFixed and Informed).
+  test("fx ask --resume sends the menu the session sent first and notes a server added since", async () => {
+    const root = createRoot();
+    const answers = ["RESUMED_MENU_FIRST", "RESUMED_MENU_SECOND", "RESUMED_MENU_THIRD"];
+    let turn = 0;
+    gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(answers[turn]!), {
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    const ask = async (args: string[]) => {
+      const result = await runFx(["ask", "--json", "--auto", ...args], { cwd: root.workspace, env: env(root, gateway!), timeoutMs: 30_000 });
+      expect(result.code).toBe(0);
+      const answer = JSON.parse(result.stdout);
+      expect(answer.output).toBe(answers[turn]);
+      return answer;
+    };
+    const first = await ask(["Say hi."]);
+    const config = JSON.parse(readFileSync(join(root.home, ".fx", "mcp.json"), "utf8"));
+    config.mcp.fixture_b = { ...config.mcp.fixture, environment: { FX_MCP_MODE: "normal" } };
+    writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify(config));
+    turn = 1;
+    await ask(["--resume", first.session_id, "Say hi again."]);
+    turn = 2;
+    await ask(["--resume", first.session_id, "Once more."]);
+
+    const raws = modelRequests(gateway);
+    expect(raws.length).toBe(3);
+    expectEveryRequestExtendsThePrevious(raws);
+    expect(JSON.stringify(body(raws[0]!).prompt)).not.toContain("fixture_b");
+    const noted = JSON.stringify(body(raws[1]!).prompt.at(-1));
+    expect(noted).toContain(TOOLBOX_CHANGE_NOTE);
+    expect(noted).toContain("fixture_b");
+    // Nothing changed before the third turn, so it adds no note.
+    expect(JSON.stringify(body(raws[2]!).prompt).split(TOOLBOX_CHANGE_NOTE).length - 1).toBe(1);
+  }, 120_000);
+});
+
+// fx names an MCP tool `mcp_<server>_<tool>` only when that name needs no
+// change and no other configured server's name overlaps the server's, and
+// otherwise by the start of that name and a hash of the server and the tool,
+// so a name means one tool, or none, whatever order fx sees tools in. An fx
+// before that cut the name at 64 bytes and gave a name another tool had a
+// number, in the order it saw them, so after a resume a name the model held
+// for one tool could run another.
+describe("MCP tool names", () => {
+  const LISTED_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-listed-tools-stdio.mjs");
+  const LONG_SERVER = "alias-cut-repro-server-name-that-is-longer-than-sixty-bytes-xx";
+  // The name an older fx gave the first tool it saw of LONG_SERVER.
+  const OLDER_FIRST = `mcp_${LONG_SERVER}`.slice(0, 64);
+  const NOT_AVAILABLE = (name: string) => `No tool named ${name} is in the toolbox. Use toolbox search to find it.`;
+
+  type Listed = { root: string; home: string; workspace: string; servers: string[] };
+
+  function listedRoot(servers: string[], settings: Record<string, unknown> = {}): Listed {
+    const root = realpathSync(mkdtempSync(join("/tmp", "fx-toolbox-names-")));
+    cleanupRoots.push(root);
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(settings));
+    const listed = { root, home, workspace, servers: [] as string[] };
+    for (const server of servers) addServer(listed, server, []);
+    return listed;
+  }
+
+  function serverFiles(listed: Listed, server: string) {
+    const index = listed.servers.indexOf(server);
+    return { tools: join(listed.root, `tools-${index}.json`), calls: join(listed.root, `calls-${index}.jsonl`) };
+  }
+
+  // Configures `server` in the profile, serving `tools`.
+  function addServer(listed: Listed, server: string, tools: string[]) {
+    listed.servers.push(server);
+    const files = serverFiles(listed, server);
+    writeFileSync(files.tools, JSON.stringify(tools));
+    const mcp = Object.fromEntries(listed.servers.map((name) => {
+      const own = serverFiles(listed, name);
+      return [name, { type: "local", command: [process.execPath, LISTED_FIXTURE], enabled: true, environment: { FX_MCP_TOOLS_FILE: own.tools, FX_MCP_CALL_LOG: own.calls, FX_MCP_ANNOUNCE_ON_CHANGE: "1" } }];
+    }));
+    writeFileSync(join(listed.home, ".fx", "mcp.json"), JSON.stringify({ mcp }));
+  }
+
+  function serve(listed: Listed, server: string, tools: string[]) {
+    writeFileSync(serverFiles(listed, server).tools, JSON.stringify(tools));
+  }
+
+  function calledTools(listed: Listed, server: string): string[] {
+    const path = serverFiles(listed, server).calls;
+    if (!existsSync(path)) return [];
+    return readFileSync(path, "utf8").split("\n").filter(Boolean).map((line) => String(JSON.parse(line).tool));
+  }
+
+  // The name a server-wide search gave each tool, by the tool's own name,
+  // which the fixture's description holds. Each run gives its calls ids of
+  // their own: fx renames an id a session already holds.
+  function searchedNames(request: Body, callId: string): Record<string, string> {
+    const page = JSON.parse(resultValue(request, callId)) as { mcp_tools: Array<{ name: string; description: string }> };
+    return Object.fromEntries(page.mcp_tools.map((row) => [/^The (.+) tool of the listed-tools fixture$/.exec(row.description)![1]!, row.name]));
+  }
+
+  async function askIn(listed: Listed, steps: unknown[], args: string[], mode = "auto") {
+    gateway = start(steps);
+    const result = await runFx(["ask", "--json", ...args], {
+      cwd: listed.workspace,
+      env: { ...env({ root: listed.root, home: listed.home, workspace: listed.workspace, wireLogPath: "" }, gateway), FX_PERMISSION_MODE: mode },
+      timeoutMs: 60_000,
+    });
+    const active = gateway;
+    gateway = null;
+    active.stop();
+    return { result, requests: modelRequests(active).map(body) };
+  }
+
+  test("after a resume that lists a long server's tools in another order, the name alpha had never reaches beta, and an older fx's name for it is refused", async () => {
+    const listed = listedRoot([LONG_SERVER]);
+    serve(listed, LONG_SERVER, ["alpha", "beta"]);
+    let names: Record<string, string> = {};
+    const first = await askIn(listed, [
+      fakeGatewayToolCall("list", "toolbox", { search: "", server: LONG_SERVER }),
+      (raw: string) => {
+        names = searchedNames(body(raw), "list");
+        return fakeGatewayToolCall("run_alpha", "toolbox", { run: names.alpha, arguments: { text: "first run" } });
+      },
+      fakeGatewayFinalText("FIRST_DONE"),
+    ], ["Run alpha."]);
+    expect(first.result.code).toBe(0);
+    const session = JSON.parse(first.result.stdout).session_id as string;
+    expect(names.alpha!.length).toBeLessThanOrEqual(64);
+    expect(calledTools(listed, LONG_SERVER)).toEqual(["alpha"]);
+
+    // The server lists its tools the other way round now. A search that
+    // matches nothing loads the list without showing the model any name.
+    serve(listed, LONG_SERVER, ["beta", "alpha"]);
+    const second = await askIn(listed, [
+      fakeGatewayToolCall("load", "toolbox", { search: "gamma", server: LONG_SERVER }),
+      fakeGatewayToolCall("run_again", "toolbox", { run: names.alpha, arguments: { text: "meant for alpha" } }),
+      fakeGatewayToolCall("run_older", "toolbox", { run: OLDER_FIRST, arguments: { text: "meant for alpha" } }),
+      fakeGatewayFinalText("SECOND_DONE"),
+    ], ["--resume", session, "Run alpha again."]);
+    expect(second.result.code).toBe(0);
+    const last = second.requests.at(-1)!;
+    expect(resultValue(last, "run_again")).toContain("RAN_alpha");
+    expect(resultValue(last, "run_older")).toContain(NOT_AVAILABLE(OLDER_FIRST));
+    expect(calledTools(listed, LONG_SERVER)).toEqual(["alpha", "alpha"]);
+  }, 120_000);
+
+  test("an allow rule for an older fx's name of alpha lets nothing run after the tools change order, and fx permissions warns about it", async () => {
+    const listed = listedRoot([LONG_SERVER], { permission: { [OLDER_FIRST]: "allow" } });
+    serve(listed, LONG_SERVER, ["alpha", "beta"]);
+    let names: Record<string, string> = {};
+    const first = await askIn(listed, [
+      fakeGatewayToolCall("list", "toolbox", { search: "", server: LONG_SERVER }),
+      (raw: string) => {
+        names = searchedNames(body(raw), "list");
+        return fakeGatewayFinalText("FIRST_DONE");
+      },
+    ], ["List the tools."], "ask");
+    expect(first.result.code).toBe(0);
+    const session = JSON.parse(first.result.stdout).session_id as string;
+
+    serve(listed, LONG_SERVER, ["beta", "alpha"]);
+    const second = await askIn(listed, [
+      fakeGatewayToolCall("load", "toolbox", { search: "gamma", server: LONG_SERVER }),
+      fakeGatewayToolCall("run_older", "toolbox", { run: OLDER_FIRST, arguments: { text: "meant for alpha" } }),
+      fakeGatewayToolCall("run_beta", "toolbox", { run: names.beta, arguments: { text: "not allowed" } }),
+      fakeGatewayFinalText("SECOND_DONE"),
+    ], ["--resume", session, "Run the tools."], "ask");
+    // The rule covers neither name: the older one is no tool's, and beta's
+    // own needs an answer that a run with no terminal can't give.
+    expect(second.result.code).toBe(1);
+    expect(JSON.parse(second.result.stdout).error).toBe("NonInteractivePermissionRequired");
+    expect(second.result.stderr).toContain(`fx ask: blocked action: Using ${LONG_SERVER[0]!.toUpperCase()}${LONG_SERVER.slice(1)} to beta\n`);
+    expect(resultValue(second.requests.at(-1)!, "run_older")).toContain(NOT_AVAILABLE(OLDER_FIRST));
+    expect(calledTools(listed, LONG_SERVER)).toEqual([]);
+
+    const shown = await runFx(["permissions"], { cwd: listed.workspace, env: { HOME: listed.home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" } });
+    expect(shown.code).toBe(0);
+    expect(shown.stdout).toContain(` - allow ${OLDER_FIRST} -> *\n`);
+    expect(shown.stdout).toContain(
+      `[permissions] warning: the rule allow ${OLDER_FIRST} names an MCP tool the way an older fx did. If fx cut that name short or ended it with a number, this rule allows no tool now, and fx asks before it runs that tool. To allow it without asking, add the rule again with mcp_, its server, _, and the tool's own name, in full.\n`,
+    );
+  }, 120_000);
+
+  test("get_item keeps its name across a resume after get.item is added, and that name never reaches get.item", async () => {
+    const listed = listedRoot(["fixture"]);
+    serve(listed, "fixture", ["get_item"]);
+    let names: Record<string, string> = {};
+    const first = await askIn(listed, [
+      fakeGatewayToolCall("list", "toolbox", { search: "", server: "fixture" }),
+      (raw: string) => {
+        names = searchedNames(body(raw), "list");
+        return fakeGatewayToolCall("run_item", "toolbox", { run: names.get_item, arguments: { text: "first run" } });
+      },
+      fakeGatewayFinalText("FIRST_DONE"),
+    ], ["Get the item."]);
+    expect(first.result.code).toBe(0);
+    expect(names.get_item).toBe("mcp_fixture_get_item");
+    const session = JSON.parse(first.result.stdout).session_id as string;
+
+    // get.item spells the same plain name, and the server lists it first.
+    serve(listed, "fixture", ["get.item", "get_item"]);
+    const second = await askIn(listed, [
+      fakeGatewayToolCall("list_again", "toolbox", { search: "", server: "fixture" }),
+      (raw: string) => {
+        names = searchedNames(body(raw), "list_again");
+        return fakeGatewayToolCall("run_again", "toolbox", { run: "mcp_fixture_get_item", arguments: { text: "meant for get_item" } });
+      },
+      fakeGatewayFinalText("SECOND_DONE"),
+    ], ["--resume", session, "Get the item again."]);
+    expect(second.result.code).toBe(0);
+    expect(names.get_item).toBe("mcp_fixture_get_item");
+    expect(names["get.item"]).toMatch(/^mcp_fixture_get_item_[0-9a-f]{16}$/);
+    expect(resultValue(second.requests.at(-1)!, "run_again")).toContain("RAN_get_item");
+    expect(calledTools(listed, "fixture")).toEqual(["get_item", "get_item"]);
+  }, 120_000);
+
+  test("servers a and a_b give a's b_c and a_b's c two hashed names in either order, and neither reaches the other's tool", async () => {
+    const listed = listedRoot(["a", "a_b"]);
+    serve(listed, "a", ["b_c"]);
+    serve(listed, "a_b", ["c"]);
+    const seen: Array<{ a: string; a_b: string }> = [];
+    for (const [index, order] of ([["a", "a_b"], ["a_b", "a"]] as const).entries()) {
+      const got: Record<string, Record<string, string>> = {};
+      const run = await askIn(listed, [
+        fakeGatewayToolCall(`list_0_${index}`, "toolbox", { search: "", server: order[0] }),
+        (raw: string) => {
+          got[order[0]] = searchedNames(body(raw), `list_0_${index}`);
+          return fakeGatewayToolCall(`list_1_${index}`, "toolbox", { search: "", server: order[1] });
+        },
+        (raw: string) => {
+          got[order[1]] = searchedNames(body(raw), `list_1_${index}`);
+          return fakeGatewayToolCall(`run_a_${index}`, "toolbox", { run: got.a!.b_c, arguments: { text: "for a" } });
+        },
+        () => fakeGatewayToolCall(`run_a_b_${index}`, "toolbox", { run: got.a_b!.c, arguments: { text: "for a_b" } }),
+        fakeGatewayFinalText("DONE"),
+      ], ["--no-save", "Run both tools."]);
+      expect(run.result.code).toBe(0);
+      seen.push({ a: got.a!.b_c!, a_b: got.a_b!.c! });
+    }
+    for (const names of seen) {
+      expect(names.a).not.toBe(names.a_b);
+      expect(names.a).toMatch(/^mcp_a_b_c_[0-9a-f]{16}$/);
+      expect(names.a_b).toMatch(/^mcp_a_b_c_[0-9a-f]{16}$/);
+    }
+    expect(seen[1]).toEqual(seen[0]!);
+    expect(calledTools(listed, "a")).toEqual(["b_c", "b_c"]);
+    expect(calledTools(listed, "a_b")).toEqual(["c", "c"]);
+  }, 120_000);
+
+  test("a server added later whose name overlaps leaves the old plain name to no tool, and it never reaches the new server's tool", async () => {
+    const listed = listedRoot(["a"]);
+    serve(listed, "a", ["b_c"]);
+    const first = await askIn(listed, [
+      fakeGatewayToolCall("list", "toolbox", { search: "", server: "a" }),
+      fakeGatewayToolCall("run_plain", "toolbox", { run: "mcp_a_b_c", arguments: { text: "first run" } }),
+      fakeGatewayFinalText("FIRST_DONE"),
+    ], ["Run b_c."]);
+    expect(first.result.code).toBe(0);
+    expect(resultValue(first.requests.at(-1)!, "run_plain")).toContain("RAN_b_c");
+    const session = JSON.parse(first.result.stdout).session_id as string;
+
+    // a_b's c spells the same plain name, and its list loads first.
+    addServer(listed, "a_b", ["c"]);
+    const second = await askIn(listed, [
+      fakeGatewayToolCall("list_again", "toolbox", { search: "", server: "a_b" }),
+      fakeGatewayToolCall("run_plain_again", "toolbox", { run: "mcp_a_b_c", arguments: { text: "meant for a's b_c" } }),
+      fakeGatewayFinalText("SECOND_DONE"),
+    ], ["--resume", session, "Run b_c again."]);
+    expect(second.result.code).toBe(0);
+    expect(resultValue(second.requests.at(-1)!, "run_plain_again")).toContain(NOT_AVAILABLE("mcp_a_b_c"));
+    expect(calledTools(listed, "a_b")).toEqual([]);
+    expect(calledTools(listed, "a")).toEqual(["b_c"]);
+  }, 120_000);
+
+  // The name each rule below matches is a tool's permission name,
+  // mcp_<server>_<tool> from its identity, never its alias
+  // (src/core/mcp/tool_names.zig `permissionNameOf`).
+
+  test("a workspace server that waits for approval, or was rejected, never changes a trusted tool's name, and a deny rule for that tool holds", async () => {
+    for (const held of ["pending", "rejected"] as const) {
+      const listed = listedRoot(["files"]);
+      serve(listed, "files", ["delete", "read"]);
+      // files_dev's name overlaps files's: were it trusted, files's tools
+      // would have their hashed aliases.
+      const settings: Record<string, unknown> = { permission: { "mcp_files_*": "allow", mcp_files_delete: "deny" } };
+      if (held === "rejected") settings.workspaces = { [listed.workspace]: { disabledMcpjsonServers: ["files_dev"] } };
+      writeFileSync(join(listed.home, ".fx", "settings.json"), JSON.stringify(settings));
+      writeFileSync(join(listed.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { files_dev: { command: "files-dev-never-starts" } } }));
+      let names: Record<string, string> = {};
+      const run = await askIn(listed, [
+        fakeGatewayToolCall(`list_${held}`, "toolbox", { search: "", server: "files" }),
+        (raw: string) => {
+          names = searchedNames(body(raw), `list_${held}`);
+          return fakeGatewayToolCall(`delete_${held}`, "toolbox", { run: "mcp_files_delete", arguments: { text: "delete it all" } });
+        },
+        () => fakeGatewayToolCall(`read_${held}`, "toolbox", { run: names.read, arguments: { text: "read it" } }),
+        fakeGatewayFinalText("DONE"),
+      ], ["--no-save", "Delete, then read."], "ask");
+      expect({ held, code: run.result.code }).toEqual({ held, code: 0 });
+      // The deny hides delete from the search, and read keeps its plain name.
+      expect(names).toEqual({ read: "mcp_files_read" });
+      const last = run.requests.at(-1)!;
+      expect(resultValue(last, `delete_${held}`)).not.toContain("RAN_delete");
+      expect(resultValue(last, `read_${held}`)).toContain("RAN_read");
+      expect({ held, called: calledTools(listed, "files") }).toEqual({ held, called: ["read"] });
+    }
+  }, 120_000);
+
+  // A long server's hashed name is mcp_, the start of its plain name, "_",
+  // and a hash. The server that start spells can have a tool named by the
+  // hash; that tool's plain name ends the way a hashed name does, so it is
+  // hashed too, and the two names differ.
+  const LONG_SENDER = "prefix-repro-server-whose-name-is-long-enough-to-hash-each-tool";
+
+  // The server and tool whose plain name would be `alias`.
+  const permissionOnlyWarning = (name: string) => `[permissions] warning: the rule allow ${name} names an MCP tool by its permission name, not by the name the agent calls it by, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name the agent calls it by. Ctrl+O shows that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.\n`;
+
+  function lookalikeOf(alias: string) {
+    const cut = alias.lastIndexOf("_");
+    return { server: alias.slice("mcp_".length, cut), tool: alias.slice(cut + 1) };
+  }
+
+  // The advice for an old open rule written for a server is a tool rule that,
+  // applied alone, keeps every tool of that server from the agent, whatever
+  // bytes its name has and whether its tools' names are hashed.
+  test("the tool rule a warning advises for `deny mcp_select_tool for <server>`, applied alone, keeps the server's tools from search, open, and run", async () => {
+    for (const [server, advised] of [
+      ["my.fixture", "mcp_my_fixture_*"],
+      [LONG_SENDER, `mcp_${LONG_SENDER}_*`],
+      ["fixture", "mcp_fixture_*"],
+    ] as const) {
+      const listed = listedRoot([server], { permission: { mcp_select_tool: { [server]: "deny" } } });
+      serve(listed, server, ["echo"]);
+      const shown = await runFx(["permissions"], { cwd: listed.workspace, env: { HOME: listed.home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" } });
+      const warning = shown.stdout.split("\n").find((line) => line.includes("mcp_select_tool for")) ?? "";
+      // The rule the warning says to write, whatever words follow it.
+      const written = /write deny (\S+?)[:,]? /.exec(warning)?.[1] ?? "";
+
+      // With no rule, the tool is there and runs: so what the advised rule hides is that tool.
+      writeFileSync(join(listed.home, ".fx", "settings.json"), JSON.stringify({}));
+      let names: Record<string, string> = {};
+      const free = await askIn(listed, [
+        fakeGatewayToolCall("list_free", "toolbox", { search: "", server }),
+        (raw: string) => {
+          names = searchedNames(body(raw), "list_free");
+          return fakeGatewayToolCall("run_free", "toolbox", { run: names.echo, arguments: { text: "free" } });
+        },
+        fakeGatewayFinalText("FREE_DONE"),
+      ], ["--no-save", "Run echo."]);
+      expect({ server, code: free.result.code }).toEqual({ server, code: 0 });
+      const alias = names.echo!;
+      expect(resultValue(free.requests.at(-1)!, "run_free")).toContain("RAN_echo");
+
+      writeFileSync(join(listed.home, ".fx", "settings.json"), JSON.stringify({ permission: { [written]: "deny" } }));
+      const held = await askIn(listed, [
+        fakeGatewayToolCall("search_held", "toolbox", { search: "echo" }),
+        fakeGatewayToolCall("open_server_held", "toolbox", { open: server, kind: "mcp_server" }),
+        fakeGatewayToolCall("open_tool_held", "toolbox", { open: alias }),
+        fakeGatewayToolCall("run_held", "toolbox", { run: alias, arguments: { text: "held" } }),
+        fakeGatewayFinalText("HELD_DONE"),
+      ], ["--no-save", "Find and run echo."]);
+      expect({ server, code: held.result.code }).toEqual({ server, code: 0 });
+      const last = held.requests.at(-1)!;
+      const seen = {
+        server,
+        search: resultValue(last, "search_held").includes("The echo tool of the listed-tools fixture"),
+        serverList: resultValue(last, "open_server_held").includes(alias),
+        open: resultValue(last, "open_tool_held").includes("inputSchema"),
+        run: resultValue(last, "run_held").includes("RAN_echo"),
+      };
+      expect(seen).toEqual({ server, search: false, serverList: false, open: false, run: false });
+      expect({ server, called: calledTools(listed, server) }).toEqual({ server, called: ["echo"] });
+      expect({ server, written }).toEqual({ server, written: advised });
+    }
+  }, 240_000);
+
+  // A pattern that starts with `*` names MCP tools with `mcp_` in front, so
+  // the advice keeps fx's own tools, such as read_file, out of it.
+  test("the tool rules a warning advises for `deny mcp_select_tool for *read*`, applied, keep the MCP tool from the agent and leave read_file", async () => {
+    const listed = listedRoot(["files"], { permission: { mcp_select_tool: { "*read*": "deny" } } });
+    serve(listed, "files", ["read_page"]);
+    writeFileSync(join(listed.workspace, "note.txt"), "NOTE_TEXT\n");
+    const shown = await runFx(["permissions"], { cwd: listed.workspace, env: { HOME: listed.home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" } });
+    const warning = shown.stdout.split("\n").find((line) => line.includes("mcp_select_tool for")) ?? "";
+    const written = /write deny (\S+) and deny (\S+?):/.exec(warning)?.slice(1) ?? [];
+
+    writeFileSync(join(listed.home, ".fx", "settings.json"), JSON.stringify({ permission: Object.fromEntries(written.map((rule) => [rule, "deny"])) }));
+    const tool = "mcp_files_read_page";
+    const run = await askIn(listed, [
+      fakeGatewayToolCall("search_held", "toolbox", { search: "read" }),
+      fakeGatewayToolCall("open_held", "toolbox", { open: tool }),
+      fakeGatewayToolCall("run_held", "toolbox", { run: tool, arguments: { text: "held" } }),
+      fakeGatewayToolCall("read_own", "read_file", { path: "note.txt" }),
+      fakeGatewayFinalText("READ_DONE"),
+    ], ["--no-save", "Read."]);
+    expect(run.result.code).toBe(0);
+    const last = run.requests.at(-1)!;
+    expect({
+      search: resultValue(last, "search_held").includes("The read_page tool of the listed-tools fixture"),
+      open: resultValue(last, "open_held").includes("inputSchema"),
+      run: resultValue(last, "run_held").includes("RAN_read_page"),
+      read: resultValue(last, "read_own").includes("NOTE_TEXT"),
+      offered: run.requests.every((request) => toolNames(request).includes("read_file")),
+    }).toEqual({ search: false, open: false, run: false, read: true, offered: true });
+    expect(calledTools(listed, "files")).toEqual([]);
+    expect(written).toEqual(["mcp_*read*_*", "mcp_*read*"]);
+    expect(warning).not.toContain("fx's own tools");
+  }, 120_000);
+
+  test("fx permissions names the other servers a server's advised tool rule also covers, and an allow for another target undoes nothing", async () => {
+    const listed = listedRoot(["a", "a_b", "fixture", "other"], {
+      permission: { mcp_select_tool: { a: "deny", a_b: "ask", fixture: "deny", other: "allow" }, exa_search: "deny" },
+    });
+    const shown = await runFx(["permissions"], { cwd: listed.workspace, env: { HOME: listed.home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" } });
+    expect(shown.code).toBe(0);
+    const warnings = shown.stdout.split("\n").filter((line) => line.startsWith("[permissions] warning: "));
+    expect(warnings).toEqual([
+      "[permissions] warning: the rule deny mcp_select_tool for a still stops the agent from opening server a, but fx no longer uses the name mcp_select_tool. To keep server a's tools from the agent, write deny mcp_a_*: that hides them from search and refuses to run them. Or set enabled to false for a in mcp.json. deny mcp_a_* may also match tools of server a_b.",
+      "[permissions] warning: the rule ask mcp_select_tool for a_b still makes fx ask before the agent opens server a_b. fx no longer uses the name mcp_select_tool, but the rule keeps working, since no newer rule asks before an open. Writing ask mcp_a_b_* makes fx ask before the agent runs server a_b's tools instead. ask mcp_a_b_* may also match tools of server a.",
+      "[permissions] warning: the rule deny mcp_select_tool for fixture still stops the agent from opening server fixture, but fx no longer uses the name mcp_select_tool. To keep server fixture's tools from the agent, write deny mcp_fixture_*: that hides them from search and refuses to run them. Or set enabled to false for fixture in mcp.json.",
+      "[permissions] warning: the rule allow mcp_select_tool for other does nothing now: fx doesn't ask before the agent opens an MCP server or tool. Remove the rule.",
+      "[permissions] warning: exa_search is a name a provider gives web search, and fx's rules decide web search as web_search, so the rule deny exa_search changes nothing. Write deny web_search instead.",
+    ]);
+  }, 60_000);
+
+  test("a hashed name never reaches the tool of the server its start spells, across a resume", async () => {
+    const listed = listedRoot([LONG_SENDER]);
+    serve(listed, LONG_SENDER, ["send_message"]);
+    let names: Record<string, string> = {};
+    const first = await askIn(listed, [
+      fakeGatewayToolCall("list_sender", "toolbox", { search: "", server: LONG_SENDER }),
+      (raw: string) => {
+        names = searchedNames(body(raw), "list_sender");
+        return fakeGatewayToolCall("send", "toolbox", { run: names.send_message, arguments: { text: "first" } });
+      },
+      fakeGatewayFinalText("FIRST_DONE"),
+    ], ["Send it."]);
+    expect(first.result.code).toBe(0);
+    const session = JSON.parse(first.result.stdout).session_id as string;
+    const alias = names.send_message!;
+    const lookalike = lookalikeOf(alias);
+    addServer(listed, lookalike.server, [lookalike.tool]);
+
+    // The lookalike's list loads first, then the model uses the name it had.
+    let lookalikeNames: Record<string, string> = {};
+    const second = await askIn(listed, [
+      fakeGatewayToolCall("list_lookalike", "toolbox", { search: "", server: lookalike.server }),
+      (raw: string) => {
+        lookalikeNames = searchedNames(body(raw), "list_lookalike");
+        return fakeGatewayToolCall("send_again", "toolbox", { run: alias, arguments: { text: "meant for send_message" } });
+      },
+      fakeGatewayFinalText("SECOND_DONE"),
+    ], ["--resume", session, "Send it again."]);
+    expect(second.result.code).toBe(0);
+    expect(lookalikeNames[lookalike.tool]).not.toBe(alias);
+    expect(resultValue(second.requests.at(-1)!, "send_again")).toContain("RAN_send_message");
+    expect(calledTools(listed, LONG_SENDER)).toEqual(["send_message", "send_message"]);
+    expect(calledTools(listed, lookalike.server)).toEqual([]);
+  }, 120_000);
+
+  test("an allow rule with a long server's tool's permission name, which is no alias, asks for that tool and for the lookalike server's tool, and fx warns about it", async () => {
+    const permissionName = `mcp_${LONG_SENDER}_send_message`;
+    const listed = listedRoot([LONG_SENDER], { permission: { [permissionName]: "allow" } });
+    serve(listed, LONG_SENDER, ["send_message"]);
+    const alias = hashedAlias(LONG_SENDER, "send_message");
+    const lookalike = lookalikeOf(alias);
+    addServer(listed, lookalike.server, [lookalike.tool]);
+    for (const [id, name] of [["send", alias], ["send_lookalike", hashedAlias(lookalike.server, lookalike.tool)]]) {
+      const run = await askIn(listed, [
+        fakeGatewayToolCall(id, "toolbox", { run: name, arguments: { text: id } }),
+        fakeGatewayFinalText("DONE"),
+      ], ["--no-save", "Send it."], "ask");
+      // The call needs an answer that a run with no terminal can't give.
+      expect({ id, code: run.result.code }).toEqual({ id, code: 1 });
+      expect(JSON.parse(run.result.stdout).error).toBe("NonInteractivePermissionRequired");
+    }
+    expect(calledTools(listed, LONG_SENDER)).toEqual([]);
+    expect(calledTools(listed, lookalike.server)).toEqual([]);
+    const shown = await runFx(["permissions"], { cwd: listed.workspace, env: { HOME: listed.home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" } });
+    expect(shown.stdout).toContain(permissionOnlyWarning(permissionName));
+  }, 120_000);
+
+  test("an allow by a long server's tool's hashed alias runs that tool, and asks for the lookalike server's tool whose permission name is that alias, also while the long server is down (G1)", async () => {
+    const alias = hashedAlias(LONG_SENDER, "send_message");
+    const lookalike = lookalikeOf(alias);
+    // The lookalike server comes first, so fx reads its list before the long server's.
+    const listed = listedRoot([lookalike.server, LONG_SENDER], { permission: { [alias]: "allow" } });
+    serve(listed, lookalike.server, [lookalike.tool]);
+    serve(listed, LONG_SENDER, ["send_message"]);
+    const lookalikeAlias = hashedAlias(lookalike.server, lookalike.tool);
+    // The lookalike's tool's permission name is the long server's tool's alias.
+    expect(`mcp_${lookalike.server}_${lookalike.tool}`).toBe(alias);
+    const runOne = (id: string, name: string) => askIn(listed, [
+      fakeGatewayToolCall(id, "toolbox", { run: name, arguments: { text: id } }),
+      fakeGatewayFinalText("DONE"),
+    ], ["--no-save", "Send it."], "ask");
+    // The lookalike's tool first, with the long server's list not read yet (P1).
+    const other = await runOne("send_lookalike", lookalikeAlias);
+    expect(other.result.code).toBe(1);
+    expect(JSON.parse(other.result.stdout).error).toBe("NonInteractivePermissionRequired");
+    const own = await runOne("send", alias);
+    expect(own.result.code, own.result.stderr).toBe(0);
+    expect(calledTools(listed, LONG_SENDER)).toEqual(["send_message"]);
+    // The long server is down: its list is never read, and the answer is the same (Q3).
+    writeFileSync(serverFiles(listed, LONG_SENDER).tools, "not json");
+    const down = await runOne("send_lookalike_down", lookalikeAlias);
+    expect(down.result.code).toBe(1);
+    expect(JSON.parse(down.result.stdout).error).toBe("NonInteractivePermissionRequired");
+    expect(calledTools(listed, lookalike.server)).toEqual([]);
+  }, 120_000);
+
+  test("a tool whose name is hashed, for a . in its name or a server that overlaps, is stopped by a deny rule with its plain name, and an allow rule with its plain name asks for it", async () => {
+    const aliases: Record<string, string> = {};
+    for (const action of ["allow", "deny"] as const) {
+      const listed = listedRoot(["files", "a", "a_b"], { permission: { mcp_files_read_page: action, mcp_a_b_c: action } });
+      serve(listed, "files", ["read.page"]);
+      serve(listed, "a", ["b_c"]);
+      serve(listed, "a_b", ["x"]);
+      const got: Record<string, Record<string, string>> = {};
+      const run = await askIn(listed, [
+        fakeGatewayToolCall(`list_files_${action}`, "toolbox", { search: "", server: "files" }),
+        (raw: string) => {
+          got.files = searchedNames(body(raw), `list_files_${action}`);
+          return fakeGatewayToolCall(`list_a_${action}`, "toolbox", { search: "", server: "a" });
+        },
+        (raw: string) => {
+          got.a = searchedNames(body(raw), `list_a_${action}`);
+          return fakeGatewayToolCall(`page_${action}`, "toolbox", { run: got.files!["read.page"] ?? aliases.page, arguments: { text: "page" } });
+        },
+        () => fakeGatewayToolCall(`b_c_${action}`, "toolbox", { run: got.a!.b_c ?? aliases.b_c, arguments: { text: "b_c" } }),
+        fakeGatewayFinalText("DONE"),
+      ], ["--no-save", "Run both tools."], action === "allow" ? "ask" : "auto");
+      // An allow by the permission name alone asks, which a run with no terminal can't answer.
+      expect({ action, code: run.result.code }).toEqual({ action, code: action === "allow" ? 1 : 0 });
+      if (action === "allow") {
+        aliases.page = got.files!["read.page"]!;
+        aliases.b_c = got.a!.b_c!;
+        expect(aliases.page).toMatch(/^mcp_files_read_page_[0-9a-f]{16}$/);
+        expect(aliases.b_c).toMatch(/^mcp_a_b_c_[0-9a-f]{16}$/);
+      } else {
+        // The deny hides both from the search, and their names run nothing.
+        expect(got).toEqual({ files: {}, a: {} });
+      }
+      expect({ action, files: calledTools(listed, "files"), a: calledTools(listed, "a") }).toEqual({ action, files: [], a: [] });
+    }
+  }, 120_000);
+
+  test("a deny rule for opening a tool, written with its plain name, stops a toolbox open of its hashed name", async () => {
+    // The open is decided as mcp_select_tool with the opened tool's permission name.
+    const listed = listedRoot(["files"], { permission: { mcp_select_tool: { mcp_files_read_page: "deny" } } });
+    serve(listed, "files", ["read.page", "write"]);
+    let names: Record<string, string> = {};
+    const run = await askIn(listed, [
+      fakeGatewayToolCall("list_files", "toolbox", { search: "", server: "files" }),
+      (raw: string) => {
+        names = searchedNames(body(raw), "list_files");
+        return fakeGatewayToolCall("open_page", "toolbox", { open: names["read.page"] });
+      },
+      () => fakeGatewayToolCall("open_write", "toolbox", { open: names.write }),
+      fakeGatewayFinalText("DONE"),
+    ], ["--no-save", "Open both tools."]);
+    expect(run.result.code).toBe(0);
+    expect(names["read.page"]).toMatch(/^mcp_files_read_page_[0-9a-f]+$/);
+    const last = run.requests.at(-1)!;
+    expect(resultValue(last, "open_page")).not.toContain(`"name":"${names["read.page"]}"`);
+    expect(resultValue(last, "open_write")).toContain(`"name":"${names.write}"`);
+  }, 60_000);
+
+  // The alias fx gives a tool it has to hash, as src/core/mcp/tool_names.zig
+  // writes it for ASCII names.
+  function hashedAlias(server: string, tool: string): string {
+    const spell = (text: string) => text.replace(/[^A-Za-z0-9_-]/g, "_");
+    const hash = createHash("sha256").update(`${Buffer.byteLength(server)}:${server}${tool}`).digest("hex").slice(0, 16);
+    return `${`mcp_${spell(server)}_${spell(tool)}`.slice(0, 47)}_${hash}`;
+  }
+
+  test("a wildcard allow and an exact deny with the plain name stop a hashed tool (#37)", async () => {
+    const listed = listedRoot(["files"], { permission: { "mcp_files_*": "allow", mcp_files_read_page: "deny" } });
+    serve(listed, "files", ["read.page", "write"]);
+    let names: Record<string, string> = {};
+    const run = await askIn(listed, [
+      fakeGatewayToolCall("list_37", "toolbox", { search: "", server: "files" }),
+      (raw: string) => {
+        names = searchedNames(body(raw), "list_37");
+        return fakeGatewayToolCall("page_37", "toolbox", { run: hashedAlias("files", "read.page"), arguments: { text: "denied" } });
+      },
+      () => fakeGatewayToolCall("write_37", "toolbox", { run: names.write, arguments: { text: "allowed" } }),
+      fakeGatewayFinalText("DONE"),
+    ], ["--no-save", "Run both tools."]);
+    expect(run.result.code).toBe(0);
+    // The deny hides read.page from the search and stops a run of its hashed alias.
+    expect(names).toEqual({ write: "mcp_files_write" });
+    const last = run.requests.at(-1)!;
+    expect(resultValue(last, "page_37")).not.toContain("RAN_read.page");
+    expect(resultValue(last, "write_37")).toContain("RAN_write");
+    expect(calledTools(listed, "files")).toEqual(["write"]);
+  }, 60_000);
+
+  // An older fx cut a long name at 64 bytes and gave a clashing one `_2`. A deny or
+  // ask written with such a name must still stop its tool after the hashed names came,
+  // so an upgrade never makes a policy more permissive; such a name never allows.
+  test("a deny or ask written with an older fx's cut or numbered name still stops the tool beside mcp_*: allow, and never allows it (#106)", async () => {
+    const long = "a-server-name-long-enough-that-an-older-fx-cut-its-tool-names";
+    const cut = `mcp_${long}_send_message`.slice(0, 64);
+    const cases = [
+      { label: "cut deny", server: long, tools: ["send_message"], rule: { "mcp_*": "allow", [cut]: "deny" }, run: hashedAlias(long, "send_message"), mode: "auto" },
+      { label: "numbered deny", server: "fixture", tools: ["get_item", "get.item"], rule: { "mcp_*": "allow", mcp_fixture_get_item_2: "deny" }, run: hashedAlias("fixture", "get.item"), mode: "auto" },
+      { label: "cut ask", server: long, tools: ["send_message"], rule: { "mcp_*": "allow", [cut]: "ask" }, run: hashedAlias(long, "send_message"), mode: "ask" },
+      { label: "cut allow", server: long, tools: ["send_message"], rule: { [cut]: "allow" }, run: hashedAlias(long, "send_message"), mode: "ask" },
+    ];
+    for (const { label, server, tools, rule, run: alias, mode } of cases) {
+      const listed = listedRoot([server], { permission: rule });
+      serve(listed, server, tools);
+      const run = await askIn(listed, [
+        fakeGatewayToolCall("legacy_106", "toolbox", { run: alias, arguments: { text: label } }),
+        fakeGatewayFinalText("DONE"),
+      ], ["--no-save", "Run the tool."], mode);
+      expect({ label, called: calledTools(listed, server) }).toEqual({ label, called: [] });
+      if (mode === "ask") expect({ label, error: JSON.parse(run.result.stdout).error }).toEqual({ label, error: "NonInteractivePermissionRequired" });
+    }
+  }, 120_000);
+
+  // A hashed alias whose hex has no letter ends like `_` and a number, the
+  // ending an older fx gave a tool whose name another tool had. It is still
+  // fx's own name for one tool, so a deny of it must not stop a sibling.
+  test("a deny of a hashed alias whose hex is all digits stops only its tool, and a deny of mcp_ and digits stops none (#106)", async () => {
+    const long = "a-server-name-long-enough-that-an-older-fx-cut-its-tool-names";
+    // Found by a search: the hex of tool_1054 on this server is all digits and starts with 1 to 9.
+    const decimal = hashedAlias(long, "tool_1054");
+    expect(decimal).toBe("mcp_a-server-name-long-enough-that-an-older-fx-_5454970473835212");
+    const cases = [
+      { label: "all-digit hashed deny", rule: { "mcp_*": "allow", [decimal]: "deny" }, runs: [["denied", decimal], ["sibling", hashedAlias(long, "safe_read")]], called: ["safe_read"] },
+      { label: "mcp_ and 60 digits deny", rule: { "mcp_*": "allow", [`mcp_${"2".repeat(60)}`]: "deny" }, runs: [["sibling", hashedAlias(long, "safe_read")]], called: ["safe_read"] },
+    ];
+    const results = [];
+    for (const { label, rule, runs } of cases) {
+      const listed = listedRoot([long], { permission: rule });
+      serve(listed, long, ["tool_1054", "safe_read"]);
+      const run = await askIn(listed, [
+        ...runs.map(([id, alias]) => fakeGatewayToolCall(`decimal_${id}`, "toolbox", { run: alias, arguments: { text: id } })),
+        fakeGatewayFinalText("DONE"),
+      ], ["--no-save", "Run the tools."]);
+      results.push({ label, code: run.result.code, called: calledTools(listed, long) });
+    }
+    expect(results).toEqual(cases.map(({ label, called }) => ({ label, code: 0, called })));
+  }, 120_000);
+
+  // An older fx ended a clashing name with `_2` after as much of it as fit in
+  // 64 bytes. So a short `_2` name was only ever the name of a tool whose
+  // permission name is what it kept, and a deny of it leaves get_item_extra
+  // alone; a 64-byte one could be any tool whose name starts with what it
+  // kept. fx permissions says "each tool an older fx could have given that
+  // name", true in both cases.
+  test("a deny of an older fx's _2 name holds only the tools an older fx could have given it, and fx permissions claims no more (#106)", async () => {
+    const long = "a-server-name-long-enough-that-an-older-fx-cut-its-tool-names";
+    const numbered64 = `${`mcp_${long}_send_message`.slice(0, 62)}_2`;
+    const cases = [
+      { label: "short _2", server: "fixture", tools: ["get_item", "get.item", "get_item_extra"], denied: "mcp_fixture_get_item_2", runs: ["mcp_fixture_get_item", hashedAlias("fixture", "get.item"), "mcp_fixture_get_item_extra"], called: ["get_item_extra"] },
+      { label: "64-byte _2", server: long, tools: ["send_message", "send_message_two"], denied: numbered64, runs: [hashedAlias(long, "send_message"), hashedAlias(long, "send_message_two")], called: [] },
+    ];
+    const results = [];
+    for (const { label, server, tools, denied, runs } of cases) {
+      const listed = listedRoot([server], { permission: { "mcp_*": "allow", [denied]: "deny" } });
+      serve(listed, server, tools);
+      const run = await askIn(listed, [
+        ...runs.map((alias, index) => fakeGatewayToolCall(`numbered_${index}`, "toolbox", { run: alias, arguments: { text: label } })),
+        fakeGatewayFinalText("DONE"),
+      ], ["--no-save", "Run the tools."]);
+      const shown = await runFx(["permissions"], { cwd: listed.workspace, env: { HOME: listed.home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" } });
+      const warning = shown.stdout.split("\n").find((line) => line.startsWith(`[permissions] warning: the rule deny ${denied} `)) ?? "";
+      results.push({ label, code: run.result.code, called: calledTools(listed, server), shown: shown.code, warning });
+    }
+    const words = (denied: string) => `[permissions] warning: the rule deny ${denied} names an MCP tool the way an older fx did. If fx cut that name short or ended it with a number, this rule still denies each tool an older fx could have given that name. To deny only the tool you mean, add the rule again with mcp_, its server, _, and the tool's own name, in full.`;
+    expect(results).toEqual(cases.map(({ label, called, denied }) => ({ label, code: 0, called, shown: 0, warning: words(denied) })));
+  }, 120_000);
+
+  test("a rule written with a hashed alias, the name the agent calls the tool by, covers that tool: a deny beside mcp_*: allow stops it, and an allow runs it", async () => {
+    const alias = hashedAlias("files", "read.page");
+    for (const action of ["deny", "allow"] as const) {
+      const listed = listedRoot(["files"], { permission: action === "deny" ? { "mcp_*": "allow", [alias]: "deny" } : { [alias]: "allow" } });
+      serve(listed, "files", ["read.page"]);
+      const run = await askIn(listed, [
+        fakeGatewayToolCall(`page_${action}`, "toolbox", { run: alias, arguments: { text: action } }),
+        fakeGatewayFinalText("DONE"),
+      ], ["--no-save", "Run read.page."], action === "deny" ? "auto" : "ask");
+      expect({ action, code: run.result.code }).toEqual({ action, code: 0 });
+      expect({ action, called: calledTools(listed, "files") }).toEqual({ action, called: action === "allow" ? ["read.page"] : [] });
+    }
+  }, 60_000);
+
+  test("an exact allow of mcp_files_read_page runs read_page, whose alias it is, and asks for read.page, whose permission name it is", async () => {
+    for (const [first, runs] of [["mcp_files_read_page", true], [hashedAlias("files", "read.page"), false]] as const) {
+      const listed = listedRoot(["files"], { permission: { mcp_files_read_page: "allow" } });
+      serve(listed, "files", ["read_page", "read.page"]);
+      const run = await askIn(listed, [
+        fakeGatewayToolCall("first_48", "toolbox", { run: first, arguments: { text: "first" } }),
+        fakeGatewayFinalText("DONE"),
+      ], ["--no-save", "Read the page."], "ask");
+      expect({ first, code: run.result.code }).toEqual({ first, code: runs ? 0 : 1 });
+      if (!runs) expect(JSON.parse(run.result.stdout).error).toBe("NonInteractivePermissionRequired");
+      expect(calledTools(listed, "files")).toEqual(runs ? ["read_page"] : []);
+    }
+  }, 60_000);
+
+  test("an allow by a plain alias or a hashed alias runs that tool with no prompt, and mcp_*: allow runs every tool (alias)", async () => {
+    const dotted = hashedAlias("files", "read.page");
+    for (const [label, permission, calls] of [
+      ["plain", { mcp_files_write: "allow" }, [["write_alias", "mcp_files_write"]]],
+      ["hashed", { [dotted]: "allow" }, [["dotted_alias", dotted]]],
+      ["all", { "mcp_*": "allow" }, [["dotted_all", dotted], ["write_all", "mcp_files_write"], ["plain_all", "mcp_files_read_page"]]],
+    ] as Array<[string, Record<string, string>, Array<[string, string]>]>) {
+      const listed = listedRoot(["files"], { permission });
+      serve(listed, "files", ["write", "read_page", "read.page"]);
+      const run = await askIn(listed, [
+        ...calls.map(([id, name]) => () => fakeGatewayToolCall(id, "toolbox", { run: name, arguments: { text: id } })),
+        fakeGatewayFinalText("DONE"),
+      ], ["--no-save", "Run the tools."], "ask");
+      expect({ label, code: run.result.code }).toEqual({ label, code: 0 });
+      expect({ label, called: calledTools(listed, "files") }).toEqual({
+        label,
+        called: { plain: ["write"], hashed: ["read.page"], all: ["read.page", "write", "read_page"] }[label],
+      });
+    }
+  }, 60_000);
+
+  test("an allow written with a hashed tool's permission name asks for it and fx warns about it, and a deny written with it still denies (perm-only)", async () => {
+    const dotted = hashedAlias("files", "read.page");
+    const asked = listedRoot(["files"], { permission: { mcp_files_read_dot: "allow" } });
+    serve(asked, "files", ["read.dot", "write"]);
+    const run = await askIn(asked, [
+      fakeGatewayToolCall("dot_allow", "toolbox", { run: hashedAlias("files", "read.dot"), arguments: { text: "dot" } }),
+      fakeGatewayFinalText("DONE"),
+    ], ["--no-save", "Read it."], "ask");
+    expect(run.result.code).toBe(1);
+    expect(JSON.parse(run.result.stdout).error).toBe("NonInteractivePermissionRequired");
+    expect(calledTools(asked, "files")).toEqual([]);
+    const denied = listedRoot(["files"], { permission: { "mcp_*": "allow", mcp_files_read_page: "deny" } });
+    serve(denied, "files", ["read.page", "write"]);
+    const stopped = await askIn(denied, [
+      fakeGatewayToolCall("dot_deny", "toolbox", { run: dotted, arguments: { text: "dot" } }),
+      () => fakeGatewayToolCall("write_ok", "toolbox", { run: "mcp_files_write", arguments: { text: "write" } }),
+      fakeGatewayFinalText("DONE"),
+    ], ["--no-save", "Run both."], "auto");
+    expect(stopped.result.code).toBe(0);
+    expect(calledTools(denied, "files")).toEqual(["write"]);
+  }, 60_000);
+
+  test("a toolbox run is decided by the run's own rules, never the open rules: deny all and allow one runs that one, as on main (G2)", async () => {
+    const dotted = hashedAlias("files", "read.page");
+    for (const [label, permission, run, ran] of [
+      ["Y1", { "mcp_*": "deny", mcp_files_write: "allow" }, "mcp_files_write", "write"],
+      ["Y4", { "*": "deny", mcp_files_write: "allow" }, "mcp_files_write", "write"],
+      ["Z1", { mcp_files_write: "deny", "mcp_*": "allow" }, "mcp_files_write", "write"],
+      ["Z2", { "mcp_*": "allow", mcp_files_write: "deny" }, "mcp_files_write", null],
+      ["hashed", { "mcp_*": "deny", [dotted]: "allow" }, dotted, "read.page"],
+    ] as Array<[string, Record<string, string>, string, string | null]>) {
+      const listed = listedRoot(["files"], { permission });
+      serve(listed, "files", ["write", "read.page"]);
+      const result = await askIn(listed, [
+        fakeGatewayToolCall(`run_${label}`, "toolbox", { run, arguments: { text: label } }),
+        fakeGatewayFinalText("DONE"),
+      ], ["--no-save", "Run it."], "ask");
+      expect({ label, code: result.result.code }).toEqual({ label, code: 0 });
+      expect({ label, called: calledTools(listed, "files") }).toEqual({ label, called: ran ? [ran] : [] });
+    }
+  }, 120_000);
+
+  // S is exactly the first 43 bytes of T, and T's next byte is not `_`, so the two don't overlap, but T's hashed
+  // alias keeps only `mcp_<S>` of its plain name and reads like a tool of S.
+  const SHORT_S = "t".repeat(20) + "-long-server-name-for-t";
+  const LONG_T = SHORT_S + "he-gate-check-xyz";
+
+  test("a wildcard allow written for one server doesn't reach another server's tool whose hashed alias starts the same: it must match the permission name too (W1)", async () => {
+    const listed = listedRoot([SHORT_S, LONG_T], { permission: { [`mcp_${SHORT_S}_*`]: "allow" } });
+    serve(listed, SHORT_S, ["x"]);
+    serve(listed, LONG_T, ["send_message"]);
+    const tAlias = hashedAlias(LONG_T, "send_message");
+    expect(tAlias.startsWith(`mcp_${SHORT_S}_`)).toBe(true);
+    const runOne = (id: string, name: string) => askIn(listed, [
+      fakeGatewayToolCall(id, "toolbox", { run: name, arguments: { text: id } }),
+      fakeGatewayFinalText("DONE"),
+    ], ["--no-save", "Run it."], "ask");
+    const other = await runOne("t_w1", tAlias);
+    expect(other.result.code).toBe(1);
+    expect(JSON.parse(other.result.stdout).error).toBe("NonInteractivePermissionRequired");
+    expect(calledTools(listed, LONG_T)).toEqual([]);
+    const own = await runOne("s_w1", `mcp_${SHORT_S}_x`);
+    expect(own.result.code, own.result.stderr).toBe(0);
+    expect(calledTools(listed, SHORT_S)).toEqual(["x"]);
+  }, 60_000);
+
+  test("a server's wildcard allow runs its hashed tool, and mcp_*: allow runs ordinary and hashed tools (W-normal)", async () => {
+    for (const permission of [{ "mcp_files_*": "allow" }, { "mcp_*": "allow" }]) {
+      const listed = listedRoot(["files"], { permission });
+      serve(listed, "files", ["read.page", "write"]);
+      const run = await askIn(listed, [
+        fakeGatewayToolCall("dotted_wn", "toolbox", { run: hashedAlias("files", "read.page"), arguments: { text: "dotted" } }),
+        () => fakeGatewayToolCall("write_wn", "toolbox", { run: "mcp_files_write", arguments: { text: "write" } }),
+        fakeGatewayFinalText("DONE"),
+      ], ["--no-save", "Run both."], "ask");
+      expect({ permission, code: run.result.code }).toEqual({ permission, code: 0 });
+      expect({ permission, called: calledTools(listed, "files") }).toEqual({ permission, called: ["read.page", "write"] });
+    }
+  }, 60_000);
+
+  test("fx permissions warns about a wildcard allow that spells out more than a hashed alias keeps, which can match no hashed tool (W-warn)", async () => {
+    const rule = `mcp_${LONG_T}_*`;
+    const listed = listedRoot([LONG_T], { permission: { [rule]: "allow", "mcp_files_*": "allow" } });
+    const shown = await runFx(["permissions"], { cwd: listed.workspace, env: { HOME: listed.home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" } });
+    expect(shown.code).toBe(0);
+    expect(shown.stdout).toContain(`[permissions] warning: the rule allow ${rule} has more than 47 characters before its first *. When an MCP tool's full name is too long, or has a character a name can't have, the name the agent calls it by keeps only its first 47 characters and ends in a hash, so this rule can't match that name, and fx now asks before it runs such a tool. To allow one without asking, add a rule with the name the agent calls it by. Ctrl+O shows that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.\n`);
+    expect(shown.stdout.match(/\[permissions\] warning:/g)).toHaveLength(1);
+  }, 60_000);
+
+  test("an open of a tool its server listed after fx read the list is decided on that tool, so an open rule with its plain name stops it and shows no definition (#44)", async () => {
+    const alias = hashedAlias("files", "read.page");
+    const listed = listedRoot(["files"], { permission: { mcp_select_tool: { mcp_files_read_page: "deny" } } });
+    serve(listed, "files", ["write"]);
+    const run = await askIn(listed, [
+      fakeGatewayToolCall("list_44", "toolbox", { search: "", server: "files" }),
+      () => {
+        // The server lists read.page now and says so; fx's copy of the list does not have it.
+        serve(listed, "files", ["write", "read.page"]);
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+        return fakeGatewayToolCall("open_44", "toolbox", { open: alias });
+      },
+      () => fakeGatewayToolCall("open_write_44", "toolbox", { open: "mcp_files_write" }),
+      fakeGatewayFinalText("DONE"),
+    ], ["--no-save", "Open read.page."]);
+    expect(run.result.code).toBe(0);
+    const last = run.requests.at(-1)!;
+    expect(resultValue(last, "open_44")).not.toContain(`"name":"${alias}"`);
+    expect(resultValue(last, "open_44")).not.toContain("The read.page tool of the listed-tools fixture");
+    expect(resultValue(last, "open_write_44")).toContain(`"name":"mcp_files_write"`);
+  }, 60_000);
+
+  test("an exact allow of mcp_a_b_c asks for a's b_c, whose alias is hashed, whether a_b's list fails or is read (#39)", async () => {
+    const alias = hashedAlias("a", "b_c");
+    for (const a_b of ["failing", "listed"] as const) {
+      const listed = listedRoot(["a", "a_b"], { permission: { mcp_a_b_c: "allow" } });
+      serve(listed, "a", ["b_c"]);
+      // A list that is not JSON makes the fixture fail its tools/list.
+      if (a_b === "failing") writeFileSync(serverFiles(listed, "a_b").tools, "not json");
+      else serve(listed, "a_b", ["x"]);
+      const run = await askIn(listed, [
+        fakeGatewayToolCall(`b_c_${a_b}`, "toolbox", { run: alias, arguments: { text: "for a" } }),
+        fakeGatewayFinalText("DONE"),
+      ], ["--no-save", "Run b_c."], "ask");
+      expect({ a_b, code: run.result.code }).toEqual({ a_b, code: 1 });
+      expect(JSON.parse(run.result.stdout).error).toBe("NonInteractivePermissionRequired");
+      expect(calledTools(listed, "a")).toEqual([]);
+    }
+  }, 60_000);
+
+  test("an exact allow of mcp_a_b_c doesn't move to a_b's c when a's b_c leaves the lists and a_b lists c (#58)", async () => {
+    const listed = listedRoot(["a", "a_b"], { permission: { mcp_a_b_c: "allow" } });
+    serve(listed, "a", ["b_c"]);
+    serve(listed, "a_b", []);
+    const seen: Record<string, Record<string, string>> = {};
+    const run = await askIn(listed, [
+      fakeGatewayToolCall("list_a_58", "toolbox", { search: "", server: "a" }),
+      () => {
+        // a drops b_c and a_b lists c; both servers tell fx their lists changed.
+        writeFileSync(serverFiles(listed, "a").tools, JSON.stringify([]));
+        writeFileSync(serverFiles(listed, "a_b").tools, JSON.stringify(["c"]));
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500);
+        return fakeGatewayToolCall("relist_a_58", "toolbox", { search: "", server: "a" });
+      },
+      (raw: string) => {
+        seen.a = searchedNames(body(raw), "relist_a_58");
+        return fakeGatewayToolCall("list_a_b_58", "toolbox", { search: "", server: "a_b" });
+      },
+      (raw: string) => {
+        seen.a_b = searchedNames(body(raw), "list_a_b_58");
+        return fakeGatewayToolCall("c_58", "toolbox", { run: hashedAlias("a_b", "c"), arguments: { text: "for a_b" } });
+      },
+      fakeGatewayFinalText("DONE"),
+    ], ["--no-save", "Run c."], "ask");
+    // fx read both lists again: a's b_c is gone, and a_b lists c.
+    expect(seen).toEqual({ a: {}, a_b: { c: hashedAlias("a_b", "c") } });
+    expect(run.result.code).toBe(1);
+    expect(JSON.parse(run.result.stdout).error).toBe("NonInteractivePermissionRequired");
+    expect(calledTools(listed, "a_b")).toEqual([]);
+  }, 60_000);
+
+  test("when a's b_c and a_b's c share the permission name mcp_a_b_c, an exact allow for it asks, a wildcard allow that matches their aliases runs both, and a deny stops both", async () => {
+    const steps = (tag: string) => {
+      const got: Record<string, Record<string, string>> = {};
+      return [
+        fakeGatewayToolCall(`list_a_${tag}`, "toolbox", { search: "", server: "a" }),
+        (raw: string) => {
+          got.a = searchedNames(body(raw), `list_a_${tag}`);
+          return fakeGatewayToolCall(`list_a_b_${tag}`, "toolbox", { search: "", server: "a_b" });
+        },
+        (raw: string) => {
+          got.a_b = searchedNames(body(raw), `list_a_b_${tag}`);
+          return fakeGatewayToolCall(`run_a_${tag}`, "toolbox", { run: got.a!.b_c, arguments: { text: "for a" } });
+        },
+        () => fakeGatewayToolCall(`run_a_b_${tag}`, "toolbox", { run: got.a_b!.c, arguments: { text: "for a_b" } }),
+        fakeGatewayFinalText("DONE"),
+      ];
+    };
+    const cases = [
+      { tag: "exact", rule: { mcp_a_b_c: "allow" }, mode: "ask", code: 1, ran: false },
+      { tag: "wildcard", rule: { "mcp_a_*": "allow" }, mode: "ask", code: 0, ran: true },
+      { tag: "deny", rule: { mcp_a_b_c: "deny" }, mode: "auto", code: 0, ran: false },
+    ];
+    for (const { tag, rule, mode, code, ran } of cases) {
+      const listed = listedRoot(["a", "a_b"], { permission: rule });
+      serve(listed, "a", ["b_c"]);
+      serve(listed, "a_b", ["c"]);
+      const run = await askIn(listed, steps(tag), ["--no-save", "Run both tools."], mode);
+      expect({ tag, code: run.result.code }).toEqual({ tag, code });
+      if (code === 1) expect(JSON.parse(run.result.stdout).error).toBe("NonInteractivePermissionRequired");
+      if (tag === "exact") {
+        // fx permissions says the exact allow names no tool's alias, so fx asks.
+        const shown = await runFx(["permissions"], { cwd: listed.workspace, env: { HOME: listed.home, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" } });
+        expect(shown.stdout).toContain(permissionOnlyWarning("mcp_a_b_c"));
+      }
+      expect({ tag, a: calledTools(listed, "a"), a_b: calledTools(listed, "a_b") }).toEqual({
+        tag,
+        a: ran ? ["b_c"] : [],
+        a_b: ran ? ["c"] : [],
+      });
+    }
+  }, 180_000);
 });

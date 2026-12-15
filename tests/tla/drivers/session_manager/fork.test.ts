@@ -10,11 +10,12 @@ import { expect, test } from "bun:test";
 import assert from "node:assert/strict";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { artifacts, binary, shellQuote, targetHelpers, testEnvironment } from "../lib/context";
+import { artifacts, binary, shellQuote, targetHelpers, targetModule, testEnvironment } from "../lib/context";
 import { inspectRuntime, requireAccepted, type Model, type RuntimeEvidence } from "./bridge";
 
 const { TmuxSession, startDynamicFakeGateway, fakeGatewayFinalText, fakeGatewayToolCall, heldFakeGatewayFinalText, FAKE_GATEWAY_MODEL, tmuxAvailable } =
   await targetHelpers();
+const { endedJsonlLineTexts, firstCompleteJsonlLine, parseEndedJsonlLines } = await targetModule("saved-sessions.ts");
 const TIMEOUT = 20_000;
 
 type Reply = (body: string) => Response | Promise<Response>;
@@ -67,8 +68,12 @@ function fixture(label: string) {
       if (!existsSync(sessionsRoot)) return [];
       return readdirSync(sessionsRoot).filter(id => !id.startsWith(".") && existsSync(join(sessionsRoot, id, "log.jsonl"))).sort();
     },
+    /// Session `id`'s records. Read only after `quit`: fx ended on its own, so a torn last line is a bug.
     log(id: string): any[] {
-      return readFileSync(join(sessionsRoot, id, "log.jsonl"), "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
+      return parseEndedJsonlLines(readFileSync(join(sessionsRoot, id, "log.jsonl"), "utf8"));
+    },
+    firstLine(id: string): any {
+      return firstCompleteJsonlLine(readFileSync(join(sessionsRoot, id, "log.jsonl"), "utf8"));
     },
     /// TLC's verdict on the run: `ids` (default every saved session) under
     /// `models`, against this run's sessions and wiring trace.
@@ -125,7 +130,9 @@ async function settled(app: App): Promise<string> {
   throw new Error(`pane never settled:\n${previous}`);
 }
 
-/// Opens /fork, moves `up` rows from the newest prompt, and forks there.
+/// Opens /fork, moves `up` rows up from the row below the newest prompt,
+/// where the menu opens (D119), and forks there: 0 forks the session as it
+/// stands, 1 before the newest prompt.
 /// When the session had subagents there, fx asks whether the fork takes
 /// copies of them (D97); `bring` answers.
 async function fork(app: App, up: number, bring = false) {
@@ -155,7 +162,7 @@ scenario("a fork before the middle prompt holds the turns before it, and the sou
   await prompts(app, ANSWERS, ["Fork prompt one.", "Fork prompt two.", "Fork prompt three."]);
   const [source] = f.sessions();
   const before = readFileSync(join(f.sessionsRoot, source!, "log.jsonl"));
-  await fork(app, 1);
+  await fork(app, 2);
   expect(await app.session.capturePane()).toContain("Fork prompt two.");
   await app.session.sendKeys("C-u");
   await prompts(app, ANSWERS, ["A new prompt in the fork."]);
@@ -174,7 +181,7 @@ scenario("a fork before the first prompt holds no turn and puts that prompt in t
   f.script(byLatestPrompt(ANSWERS));
   const app = await f.app();
   await prompts(app, ANSWERS, ["Fork prompt one.", "Fork prompt two."]);
-  await fork(app, 1);
+  await fork(app, 2);
   expect(await app.session.capturePane()).toContain("Fork prompt one.");
   await f.quit(app);
   const ids = f.sessions();
@@ -189,10 +196,10 @@ scenario("a fork of a fork is a third session, titled with one fork mark", async
   await prompts(app, ANSWERS, ["Fork prompt one.", "Fork prompt two."]);
   await app.session.sendText("/rename Fork source");
   await app.session.waitForText('renamed to "Fork source"', TIMEOUT);
-  await fork(app, 0);
+  await fork(app, 1);
   await app.session.sendKeys("C-u");
   await prompts(app, ANSWERS, ["A new prompt in the fork."]);
-  await fork(app, 0);
+  await fork(app, 1);
   await f.quit(app);
   const ids = f.sessions();
   expect(ids).toHaveLength(3);
@@ -202,12 +209,38 @@ scenario("a fork of a fork is a third session, titled with one fork mark", async
   requireAccepted(await f.judge(["turns", "wiring", "fork"]));
 });
 
+// D119: the row below the newest prompt forks the session as it stands:
+// every turn with its reply, and the title set after the last one. The
+// copied lines still end where no turn is open (ForkLog AtBoundary), and
+// the composer stays empty.
+scenario("a fork as the session stands holds every turn and the lines after them, and the source is unchanged", async f => {
+  f.script(byLatestPrompt(ANSWERS));
+  const app = await f.app();
+  await prompts(app, ANSWERS, ["Fork prompt one.", "Fork prompt two."]);
+  await app.session.sendText("/rename Fork source");
+  await app.session.waitForText('renamed to "Fork source"', TIMEOUT);
+  await app.session.waitForStableComposer(TIMEOUT);
+  const [source] = f.sessions();
+  const before = readFileSync(join(f.sessionsRoot, source!, "log.jsonl"));
+  await fork(app, 0);
+  await app.session.waitForStableComposer(TIMEOUT);
+  await prompts(app, ANSWERS, ["A new prompt in the fork."]);
+  await f.quit(app);
+  const forkId = f.sessions().find(id => id !== source)!;
+  const after = readFileSync(join(f.sessionsRoot, source!, "log.jsonl"));
+  expect(after.subarray(0, before.length).equals(before)).toBe(true);
+  expect(turnsIn(f.log(forkId))).toBe(3);
+  // The rename after the last turn is copied, then the fork's own title.
+  expect(titles(f.log(forkId)).slice(-2)).toEqual(["Fork source", "Fork source (fork)"]);
+  requireAccepted(await f.judge(["turns", "wiring", "fork"]));
+});
+
 scenario("/fork while a turn runs waits for it and forks nothing", async f => {
   const held = heldFakeGatewayFinalText();
   f.script(body => body.includes("A slow prompt.") ? held.response : fakeGatewayFinalText("UNSCRIPTED"));
   const app = await f.app();
   await app.session.sendText("A slow prompt.");
-  await app.session.waitForText("Thinking", TIMEOUT);
+  await app.session.waitForText("Working", TIMEOUT);
   await app.session.sendText("/fork");
   await app.session.waitForText("/fork is available once the current turn finishes", TIMEOUT);
   held.release("SLOW_DONE");
@@ -245,8 +278,8 @@ scenario("/fork while a subagent works asks about it, stops its work, and passes
   await app.session.sendText("Answer now.");
   await app.session.waitForText("STEERED", TIMEOUT);
   await app.session.waitForStableComposer(TIMEOUT);
-  const [source] = f.sessions().filter(id => f.log(id)[0].role === "root");
-  await fork(app, 0, false);
+  const [source] = f.sessions().filter(id => f.firstLine(id)?.role === "root");
+  await fork(app, 1, false);
   await app.session.waitForText("stopped 1 running subagent task", TIMEOUT);
   await f.quit(app);
   child.release("TOO_LATE");
@@ -260,7 +293,7 @@ scenario("a crash right after a fork leaves the fork and its source whole", asyn
   const first = await f.app();
   await prompts(first, ANSWERS, ["Fork prompt one.", "Fork prompt two."]);
   const [source] = f.sessions();
-  await fork(first, 0);
+  await fork(first, 1);
   await f.crash(first);
   const forkId = f.sessions().find(id => id !== source)!;
   for (const id of [forkId, source!]) {
@@ -313,6 +346,7 @@ scenario("a fork that takes a copy of a subagent passes the fork, children and w
   // Before the plain prompt, which goes back into the composer.
   await app.session.sendText("/fork");
   await app.session.waitForText("enter fork", TIMEOUT);
+  await app.session.sendKeys("Up");
   await app.session.sendKeys("Enter");
   await app.session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
   await app.session.sendKeys("Enter");
@@ -428,7 +462,8 @@ test.skipIf(!tmuxAvailable())("planted: a fork moved inside a turn is rejected",
 test.skipIf(!tmuxAvailable())("planted: a fork whose copied line differs from its source is rejected", async () => {
   const verdict = await plantedVerdict(["fork"], copy => {
     const path = join(copy.sessions, kept!.fork, "log.jsonl");
-    const lines = readFileSync(path, "utf8").trimEnd().split("\n");
+    // fx quit before this, so the kept fork's log is read strictly.
+    const lines: string[] = endedJsonlLineTexts(readFileSync(path, "utf8"));
     const at = lines.findIndex(line => line.includes("Fork prompt one."));
     assert(at > 0, "the kept fork copied the first prompt");
     lines[at] = resealed(lines[at]!, "Fork prompt one.", "Fork prompt ONE.");

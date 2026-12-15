@@ -3,6 +3,11 @@ const Allocator = std.mem.Allocator;
 
 pub const TableColumnAlign = enum { left, right, center };
 
+/// Where a rendered table cell starts a new line: a model's `<br>`, since a
+/// GFM row holds no newline of its own. It is the only control a rendered
+/// cell holds, so every table drawer takes it as a line break.
+pub const table_cell_line_break = '\n';
+
 pub const TableRow = struct {
     cells: [][]u8,
 };

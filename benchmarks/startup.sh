@@ -14,7 +14,7 @@
 
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+REPO_ROOT="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 FX_BIN="${REPO_ROOT}/zig-out/bin/fx"
 RESULTS_DIR="${REPO_ROOT}/benchmarks/results"
 SESSION_FIXTURE_ROOT="${TMPDIR:-/tmp}/fx-session-list-benchmark-$$"
@@ -46,7 +46,7 @@ esac
 
 if [ "$SKIP_BUILD" = false ]; then
   echo "Building fx (ReleaseSafe)..."
-  (cd "$REPO_ROOT" && zig build -Doptimize=ReleaseSafe)
+  (CDPATH='' cd -- "$REPO_ROOT" && zig build -Doptimize=ReleaseSafe)
 fi
 
 if [ ! -x "$FX_BIN" ]; then
@@ -60,7 +60,7 @@ mkdir -p "$SESSION_FIXTURE_HOME" "$SESSION_FIXTURE_WORKSPACE" "$GENERAL_FIXTURE_
 mkdir -p "$GENERAL_FIXTURE_HOME/.fx"
 chmod 700 "$GENERAL_FIXTURE_HOME/.fx"
 printf '%s\n' \
-  '{"model":"openai/gpt-5.4","effort":"high","fast_mode":false,"startup_scrollback":true,"prompt_history":{"enabled":true},"statusLine":{"sandbox":true,"context":true},"permission":{"bash":{"git status *":"allow"}}}' \
+  '{"model":"openai/gpt-5.4","effort":"high","fast_mode":false,"prompt_history":{"enabled":true},"statusLine":{"sandbox":true,"context":true},"permission":{"bash":{"git status *":"allow"}}}' \
   > "$GENERAL_FIXTURE_HOME/.fx/settings.json"
 chmod 600 "$GENERAL_FIXTURE_HOME/.fx/settings.json"
 python3 "${REPO_ROOT}/benchmarks/session_list_fixture.py" \

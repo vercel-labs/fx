@@ -72,7 +72,7 @@ const Run = struct {
     unregister_mutex: std.Io.Mutex = .init,
     unregister_cond: std.Io.Condition = .init,
     unregister_release: bool = false,
-    registration: ?*tool_bridge.Registration = null,
+    registration: ?*tool_bridge.bridge.Registration = null,
     socket_path: []const u8 = "",
     token: tool_bridge.core.Token = @splat(0),
     prepared: ?managed.PreparedSnapshot = null,
@@ -903,7 +903,7 @@ const Harness = struct {
         self.armQueuedAskIfAny(k);
         if (self.reqs[k].elicit) |elicit| elicit.escaped.store(true, .release);
         self.cancelled = true;
-        self.worker.requestInteractiveCancel();
+        self.worker.requestInteractiveCancel(.ask);
         try self.worker.submitQuestionBatchAnswer(std.heap.c_allocator, null, null);
         const started = io_mod.milliTimestamp();
         while (!self.reqDone(k)) {

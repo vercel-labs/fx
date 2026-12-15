@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
@@ -23,13 +24,13 @@ pub const Record = struct {
 /// Session-scoped in-memory index of files read by the agent.
 pub const ReadTracker = struct {
     alloc: Allocator,
-    entries: std.StringHashMap(Record),
+    entries: collections.StringArrayMap(Record),
 
     /// Initializes an empty tracker. Call deinit to free owned path keys.
     pub fn init(alloc: Allocator) ReadTracker {
         return .{
             .alloc = alloc,
-            .entries = std.StringHashMap(Record).init(alloc),
+            .entries = .empty,
         };
     }
 
@@ -38,7 +39,7 @@ pub const ReadTracker = struct {
         const owned_path = try self.alloc.dupe(u8, path);
         errdefer self.alloc.free(owned_path);
 
-        const entry = try self.entries.getOrPut(owned_path);
+        const entry = try self.entries.getOrPut(self.alloc, owned_path);
         if (entry.found_existing) {
             self.alloc.free(owned_path);
         }
@@ -54,7 +55,7 @@ pub const ReadTracker = struct {
     pub fn deinit(self: *ReadTracker) void {
         var keys = self.entries.keyIterator();
         while (keys.next()) |key| self.alloc.free(key.*);
-        self.entries.deinit();
+        self.entries.deinit(self.alloc);
         self.* = undefined;
     }
 };

@@ -1,36 +1,50 @@
 const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
-const mcp_contract = @import("mcp_contract.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const ToolIdentity = struct {
     name: []u8,
     server_name: []u8,
+    /// The name the permission rules match for the tool
+    /// (`src/core/mcp/tool_names.zig` `permissionNameOf`); null when the
+    /// host that made the view did not say, and then `name` stands for it.
+    permission_name: ?[]u8 = null,
+    /// `{server byte length}:{server}{tool}`, the exact identity an MCP
+    /// session grant names; null when the host that made the view did not say.
+    identity: ?[]u8 = null,
 
     pub fn deinit(self: *ToolIdentity, alloc: Allocator) void {
         alloc.free(self.name);
         alloc.free(self.server_name);
+        if (self.permission_name) |permission| alloc.free(permission);
+        if (self.identity) |identity| alloc.free(identity);
         self.* = undefined;
     }
 
     fn clone(self: ToolIdentity, alloc: Allocator) !ToolIdentity {
         const name = try alloc.dupe(u8, self.name);
         errdefer alloc.free(name);
+        const server_name = try alloc.dupe(u8, self.server_name);
+        errdefer alloc.free(server_name);
+        const permission_name = if (self.permission_name) |permission| try alloc.dupe(u8, permission) else null;
+        errdefer if (permission_name) |permission| alloc.free(permission);
         return .{
             .name = name,
-            .server_name = try alloc.dupe(u8, self.server_name),
+            .server_name = server_name,
+            .permission_name = permission_name,
+            .identity = if (self.identity) |identity| try alloc.dupe(u8, identity) else null,
         };
+    }
+
+    /// The name the permission rules match for this tool.
+    pub fn permissionName(self: ToolIdentity) []const u8 {
+        return self.permission_name orelse self.name;
     }
 };
 
 pub const ServerIdentity = struct {
     name: []u8,
-    source: mcp_contract.ConfigSource,
-    scope: mcp_contract.ConfigScope,
-    connection_generation: u64,
-    catalog_generation: u64,
-    auth_generation: u64,
 
     pub fn deinit(self: *ServerIdentity, alloc: Allocator) void {
         alloc.free(self.name);
@@ -40,11 +54,6 @@ pub const ServerIdentity = struct {
     fn clone(self: ServerIdentity, alloc: Allocator) !ServerIdentity {
         return .{
             .name = try alloc.dupe(u8, self.name),
-            .source = self.source,
-            .scope = self.scope,
-            .connection_generation = self.connection_generation,
-            .catalog_generation = self.catalog_generation,
-            .auth_generation = self.auth_generation,
         };
     }
 };
@@ -117,101 +126,6 @@ pub const View = struct {
     }
 };
 
-/// Stable witness for only the authority that can affect MCP access. Child
-/// lifecycle revisions are deliberately excluded; ownership, permission-
-/// filtered visibility, and every runtime/catalog/auth identity are included.
-pub fn authorityGeneration(view: View) u64 {
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update("fx.mcp.access-authority.v1\x00");
-    hashU64(&hash, view.runtime_generation);
-    hashString(&hash, view.owner_id);
-    hashString(&hash, view.parent_id);
-    for (view.servers) |server_identity| {
-        hashString(&hash, server_identity.name);
-        hashU64(&hash, @backingInt(server_identity.source));
-        hashU64(&hash, @backingInt(server_identity.scope));
-        hashU64(&hash, server_identity.connection_generation);
-        hashU64(&hash, server_identity.catalog_generation);
-        hashU64(&hash, server_identity.auth_generation);
-    }
-    for (view.tools) |tool_identity| {
-        hashString(&hash, tool_identity.name);
-        hashString(&hash, tool_identity.server_name);
-    }
-    var digest: [32]u8 = undefined;
-    hash.final(&digest);
-    const value = std.mem.readInt(u64, digest[0..8], .little);
-    return if (value == 0) 1 else value;
-}
-
-fn hashString(hash: *std.crypto.hash.sha2.Sha256, value: []const u8) void {
-    hashU64(hash, value.len);
-    hash.update(value);
-}
-
-fn hashU64(hash: *std.crypto.hash.sha2.Sha256, value: u64) void {
-    var bytes: [8]u8 = undefined;
-    std.mem.writeInt(u64, &bytes, value, .little);
-    hash.update(&bytes);
-}
-
-test "MCP authority generation changes with every captured identity" {
-    const alloc = std.testing.allocator;
-    var captured = View{
-        .runtime_generation = 7,
-        .owner_id = try alloc.dupe(u8, "session"),
-        .parent_id = try alloc.dupe(u8, "parent"),
-        .servers = try alloc.alloc(ServerIdentity, 1),
-        .tools = try alloc.alloc(ToolIdentity, 1),
-    };
-    captured.servers[0] = .{
-        .name = try alloc.dupe(u8, "docs"),
-        .source = .profile,
-        .scope = .profile,
-        .connection_generation = 2,
-        .catalog_generation = 3,
-        .auth_generation = 4,
-    };
-    captured.tools[0] = .{
-        .name = try alloc.dupe(u8, "docs_search"),
-        .server_name = try alloc.dupe(u8, "docs"),
-    };
-    defer captured.deinit(alloc);
-    var live = try captured.clone(alloc);
-    defer live.deinit(alloc);
-    const base = authorityGeneration(captured);
-    try std.testing.expectEqual(base, authorityGeneration(live));
-
-    live.owner_id[0] = 'x';
-    try std.testing.expect(authorityGeneration(live) != base);
-    live.owner_id[0] = 's';
-    live.parent_id[0] = 'x';
-    try std.testing.expect(authorityGeneration(live) != base);
-    live.parent_id[0] = 'p';
-    live.runtime_generation += 1;
-    try std.testing.expect(authorityGeneration(live) != base);
-    live.runtime_generation -= 1;
-    live.servers[0].source = .acp;
-    try std.testing.expect(authorityGeneration(live) != base);
-    live.servers[0].source = .profile;
-    live.servers[0].scope = .acp_session;
-    try std.testing.expect(authorityGeneration(live) != base);
-    live.servers[0].scope = .profile;
-    live.servers[0].connection_generation += 1;
-    try std.testing.expect(authorityGeneration(live) != base);
-    live.servers[0].connection_generation -= 1;
-    live.servers[0].catalog_generation += 1;
-    try std.testing.expect(authorityGeneration(live) != base);
-    live.servers[0].catalog_generation -= 1;
-    live.servers[0].auth_generation += 1;
-    try std.testing.expect(authorityGeneration(live) != base);
-    live.servers[0].auth_generation -= 1;
-    live.tools[0].name[0] = 'x';
-    try std.testing.expect(authorityGeneration(live) != base);
-    live.tools[0].name[0] = 'd';
-    try std.testing.expectEqual(base, authorityGeneration(live));
-}
-
 test "MCP view clone cleans up every partial allocation" {
     try std.testing.checkAllAllocationFailures(
         testing_allocator.no_resize,
@@ -230,15 +144,12 @@ fn checkViewCloneAllocationFailures(alloc: Allocator) !void {
     };
     source.servers[0] = .{
         .name = try std.testing.allocator.dupe(u8, "server"),
-        .source = .profile,
-        .scope = .profile,
-        .connection_generation = 1,
-        .catalog_generation = 2,
-        .auth_generation = 3,
     };
     source.tools[0] = .{
         .name = try std.testing.allocator.dupe(u8, "mcp_server_tool"),
         .server_name = try std.testing.allocator.dupe(u8, "server"),
+        .permission_name = try std.testing.allocator.dupe(u8, "mcp_server_tool"),
+        .identity = try std.testing.allocator.dupe(u8, "6:servertool"),
     };
     defer source.deinit(std.testing.allocator);
     var cloned = try source.clone(alloc);

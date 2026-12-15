@@ -27,6 +27,17 @@ comptime {
     if (command_description.len > model_tool_schema.description_max_bytes) @compileError("bash command description exceeds the tool description limit");
 }
 
+const command_input_schema = model_tool_schema.ObjectSchema.pack(.{
+    .properties = &.{.{
+        .name = "command",
+        .json_type = .string,
+        .bounds = &.{ .max_length = @intCast(terminal_contracts.max_command_bytes) },
+        .description = command_description,
+    }},
+    .required = &.{"command"},
+    .additional_properties = false,
+});
+
 test "the bash description says to change files with edit and write, not with sed or a redirect" {
     try std.testing.expect(std.mem.find(u8, bash_description, "change files only with edit PATH (SEARCH/REPLACE blocks on stdin) and write PATH (the whole file on stdin), never with sed -i, perl -pi, or a > redirect, so fx can show and undo each change") != null);
     try std.testing.expect(std.mem.find(u8, bash_description, "python3, or a heredoc") == null);
@@ -57,16 +68,7 @@ const bash = tool_dispatch.Tool{
     .model_schema = .{
         .name = tool_name,
         .description = bash_description,
-        .input_schema = .{
-            .properties = &.{.{
-                .name = "command",
-                .json_type = .string,
-                .bounds = &.{ .max_length = @intCast(terminal_contracts.max_command_bytes) },
-                .description = command_description,
-            }},
-            .required = &.{"command"},
-            .additional_properties = false,
-        },
+        .input_schema = command_input_schema,
     },
     .executor_kind = .terminal,
     .activity_kind = .command,
@@ -128,8 +130,9 @@ test "every projected tool names its schema and keeps its descriptions within th
         try std.testing.expectEqualStrings(tool.name, tool.model_schema.name);
         try std.testing.expectEqualStrings(tool.description, tool.model_schema.description);
         try std.testing.expect(tool.description.len <= model_tool_schema.description_max_bytes);
-        for (tool.model_schema.input_schema.properties) |property| {
-            try std.testing.expect(property.description.len <= model_tool_schema.description_max_bytes);
+        const schema = tool.model_schema.input_schema;
+        for (0..schema.propertyCount()) |index| {
+            try std.testing.expect(schema.propertyDescription(index).len <= model_tool_schema.description_max_bytes);
         }
     }
 }
@@ -137,13 +140,12 @@ test "every projected tool names its schema and keeps its descriptions within th
 test "the bash spec keeps its command contract: one closed command property, run in the session" {
     const spec = registry.lookup("bash").?;
     const schema = spec.model_schema.input_schema;
-    try std.testing.expectEqual(@as(usize, 1), schema.properties.len);
-    try std.testing.expectEqualStrings("command", schema.properties[0].name);
-    try std.testing.expectEqual(@as(u32, 64 * 1024), schema.properties[0].bounds.?.max_length);
-    try std.testing.expectEqualStrings(command_description, schema.properties[0].description);
-    try std.testing.expectEqual(@as(usize, 1), schema.required.len);
-    try std.testing.expectEqualStrings("command", schema.required[0]);
-    try std.testing.expectEqual(@as(?bool, false), schema.additional_properties);
+    try std.testing.expectEqual(@as(usize, 1), schema.propertyCount());
+    try std.testing.expectEqualStrings("command", schema.propertyName(0));
+    try std.testing.expectEqual(@as(u32, 64 * 1024), schema.propertyBounds(0).?.max_length);
+    try std.testing.expectEqualStrings(command_description, schema.propertyDescription(0));
+    try std.testing.expect(schema.requires("command"));
+    try std.testing.expectEqual(@as(?bool, false), schema.additionalProperties());
 
     try std.testing.expect(spec.executor_kind == .terminal);
     try std.testing.expect(spec.activity_kind == .command);

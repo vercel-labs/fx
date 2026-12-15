@@ -4,12 +4,11 @@
 //! The driver copies this file to the root of a work folder that holds a copy
 //! of src/, so each import below is a real file of this tree. The program's
 //! first call is managed_execution's `startCaptured` and its `wait_more` is
-//! `waitOrYield`, both with the real `yield_hold` and the real steering yield.
+//! `waitOrYield`, both with the real steering yield.
 //! The subagent wait is the host's `waitForMail` with a cancel flag, and the
 //! child's mail goes through the host's real message path into the parent's
 //! worker queue. The harness drives the wait directly, not through the bridge
-//! handler, which unit and E2E tests cover, so three things are glue: the hold
-//! is raised and lowered where bridge.zig raises it for a request, the cancel
+//! handler, which unit and E2E tests cover, so two things are glue: the cancel
 //! flag is set as the bridge's watch sets it when the client is gone, and the
 //! parent's turn takes the queued mail (`join`).
 //!
@@ -47,14 +46,11 @@ const max_programs = 2;
 const max_waits = 2;
 /// How long a late answer may take before the state is read: a wait that the
 /// model enables returns within this window, and a yield the model enables
-/// lands within the bridge grace plus this window.
+/// lands within this window.
 const answer_window_ms = 1500;
 /// How long a wait that should still be waiting is watched before the state is
 /// read. A wait that returns on its own in this time is reported as returned.
 const still_waiting_probe_ms = 50;
-/// How long a yield is watched while a bridge call holds the first call. The
-/// held first call must not yield in that time, so a yield that does is seen.
-const held_yield_probe_ms = 400;
 /// How long the end of input waits for the calls to return, after the program ends.
 const shutdown_limit_ms = 5000;
 const admit_limit_ms = 2000;
@@ -130,7 +126,6 @@ fn firstMain(self: *Harness, run: *Run, id: []const u8) void {
         .command_artifact_dir = null,
         .yield_time_ms = contract.max_yield_time_ms,
         .tool_yield_flag = &self.steer,
-        .yield_hold = &self.hold,
         .cancel_flag = &run.cancel,
     };
     input.authority = authorityFor(input);
@@ -148,8 +143,6 @@ fn moreMain(self: *Harness, run: *Run, id: []const u8) void {
 
 fn waitMain(self: *Harness, call: *WaitCall) void {
     call.told = self.waitOnce(call);
-    _ = self.hold.fetchSub(1, .acq_rel);
-    self.hold_dropped_ms = io_mod.milliTimestamp();
     call.done.store(true, .seq_cst);
 }
 
@@ -238,12 +231,8 @@ const Harness = struct {
     parent: *Parent,
     root: *tool_host.Runtime,
     worker: *worker_runtime.WorkerRuntime,
-    hold: std.atomic.Value(u32) = .init(0),
     steer: std.atomic.Value(bool) = .init(false),
     child_release: std.atomic.Value(bool) = .init(false),
-    /// When the last wait dropped its hold, read by the next yield's note. Zero
-    /// once that yield has been noted.
-    hold_dropped_ms: i64 = 0,
     first: ?*Run = null,
     more: ?*Run = null,
     call: ?*WaitCall = null,
@@ -396,23 +385,15 @@ const Harness = struct {
     }
 
     /// The model's Yield: the running call returns, as a steering yield does.
-    /// While a bridge call holds it, the call must not return, so the window is
-    /// short; without a bridge call the window covers the bridge grace. The
-    /// note gives the time from the last hold drop to the yield, for the timed
-    /// scenario in agent-timing.ts.
+    /// The bridge stays up across it, so a wait in flight goes on.
     fn doYield(self: *Harness) !void {
         const bash_now = self.bash();
         const in_bash = std.mem.eql(u8, bash_now, "first") or std.mem.eql(u8, bash_now, "more");
         if (!in_bash or self.prog != .running) return self.refuse("yield");
         const active = self.more orelse self.first orelse return self.refuse("yield");
-        const window: i64 = if (self.call != null) held_yield_probe_ms else answer_window_ms;
         self.steer.store(true, .seq_cst);
-        _ = waitDone(&active.done, window);
+        _ = waitDone(&active.done, answer_window_ms);
         self.steer.store(false, .seq_cst);
-        if (self.hold_dropped_ms != 0) {
-            try self.note(try self.alloc.print("yield {d} ms after the hold dropped", .{io_mod.milliTimestamp() - self.hold_dropped_ms}));
-            self.hold_dropped_ms = 0;
-        }
         if (active.done.load(.seq_cst)) {
             if (active.prepared) |prepared| {
                 if (prepared.snapshot.state == .running) {
@@ -460,19 +441,14 @@ const Harness = struct {
         self.prog = .gone;
     }
 
-    /// The model's StartWait: a bridge request starts the subagent wait. Once a
-    /// call has yielded the bridge is gone, and the request is refused.
+    /// The model's StartWait: a bridge request starts the subagent wait. The
+    /// bridge serves it while the program runs, yielded or not.
     fn doStartWait(self: *Harness) !void {
         if (self.prog != .running or self.call != null or self.waits >= max_waits) return self.refuse("start_wait");
         self.waits += 1;
-        if (!std.mem.eql(u8, self.bash(), "first")) {
-            self.told = .unavailable;
-            return;
-        }
         const call = try self.alloc.create(WaitCall);
         call.* = .{ .id = try self.invocation("agent-wait") };
         self.call = call;
-        _ = self.hold.fetchAdd(1, .acq_rel);
         const thread = try std.Thread.spawn(.{}, waitMain, .{ self, call });
         thread.detach();
         const should_return = self.worker.queuedPromptCount() > 0 or !self.working();

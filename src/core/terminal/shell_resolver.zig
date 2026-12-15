@@ -1,9 +1,13 @@
 const std = @import("std");
+const cold_blob = @import("../shared/cold_blob.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const contracts = @import("contracts.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const bash_session = @import("../bash_session/bash_session.zig");
+const io_mod = @import("../shared/io.zig");
+const child_env = @import("../child_env/child_env.zig");
+const experiments = @import("../config/experiments.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -25,15 +29,68 @@ pub fn shellKind(path: []const u8) ?ShellKind {
     return null;
 }
 
+/// Candidates for the shell that runs when the login shell is neither Bash nor
+/// Zsh, in the order fx tries them. Only fixed system paths belong here: the
+/// login shell's directory and `PATH` are never searched (`RULES.md` R4.4).
+/// The last entry covers NixOS hosts without `/bin/bash`.
+const bash_fallbacks = [_][]const u8{
+    "/bin/bash",
+    "/usr/bin/bash",
+    "/run/current-system/sw/bin/bash",
+};
+const zsh_fallbacks = [_][]const u8{
+    "/bin/zsh",
+    "/usr/bin/zsh",
+    "/run/current-system/sw/bin/zsh",
+};
+
+fn fallbackCandidates() []const []const u8 {
+    return if (builtin.target.os.tag == .macos) &zsh_fallbacks else &bash_fallbacks;
+}
+
+/// Reports whether `path` names a file that fx can run as a shell.
+const FallbackProbe = *const fn (path: []const u8) bool;
+
+/// Returns the first candidate that `is_executable` accepts. When none does,
+/// returns the first candidate, so the failure is the same as before. Windows
+/// and WASI never probe the filesystem.
+fn fallbackLoginShellFrom(candidates: []const []const u8, is_executable: FallbackProbe) []const u8 {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return candidates[0];
+    for (candidates) |candidate| {
+        if (is_executable(candidate)) return candidate;
+    }
+    return candidates[0];
+}
+
+/// A usable candidate is a regular file, following symlinks, that the current
+/// user may execute. Any stat or access error means it is not usable.
+fn isExecutableRegularFile(path: []const u8) bool {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return false;
+    const io = io_mod.getIo();
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    if (stat.kind != .file) return false;
+    std.Io.Dir.accessAbsolute(io, path, .{ .execute = true }) catch return false;
+    return true;
+}
+
+/// The fallback shell on this host.
 fn fallbackLoginShell() []const u8 {
-    return if (builtin.target.os.tag == .macos) "/bin/zsh" else "/bin/bash";
+    return fallbackLoginShellFrom(fallbackCandidates(), isExecutableRegularFile);
 }
 
 fn supportedLoginShell(configured_login_shell: ?[]const u8) ResolveError![]const u8 {
+    return supportedLoginShellWithProbe(configured_login_shell, fallbackCandidates(), isExecutableRegularFile);
+}
+
+fn supportedLoginShellWithProbe(
+    configured_login_shell: ?[]const u8,
+    candidates: []const []const u8,
+    is_executable: FallbackProbe,
+) ResolveError![]const u8 {
     const path = configured_login_shell orelse return error.MissingLoginShell;
     if (!std.Io.Dir.path.isAbsolute(path)) return error.RelativeShellPath;
     if (shellKind(path) != null) return path;
-    return fallbackLoginShell();
+    return fallbackLoginShellFrom(candidates, is_executable);
 }
 
 pub const Invocation = struct {
@@ -213,6 +270,18 @@ const bash_unshadow_builtin = "\\unset -f builtin; ";
 /// turns the option off right before the command, after startup files or a
 /// snapshot replay have run.
 const zsh_command_prelude = zsh_unshadow_builtin ++ "\\builtin unsetopt equals; ";
+
+const runner_launch_shell = "/bin/sh";
+
+/// The runner launch kind (spec L3): `/bin/sh -c` without `-l`. A non-interactive
+/// POSIX shell reads no startup file, and the runner keeps fx's own environment, so
+/// there is no clean start, no zsh prelude and no snapshot replay.
+pub fn runnerLaunch(command: []const u8) Invocation {
+    var invocation = Invocation{ .path = runner_launch_shell };
+    invocation.append(runner_launch_shell);
+    invocation.setCommand(command);
+    return invocation;
+}
 
 /// Builds the argv for a captured command. `after_startup` is shell text that
 /// runs before `command` in the same shell, after the user's startup
@@ -409,70 +478,6 @@ pub const snapshot_marker_prefix = "FXSNAP:";
 // helper that a startup file defines, such as the one a `pnpm` wrapper
 // calls, is replayed. zsh before 5.4 has no `functions_source`, so it leaves
 // out every `_` function.
-const zsh_capture_script =
-    \\{
-    \\\builtin zmodload zsh/parameter 2>/dev/null
-    \\\builtin printf 'FXSNAP:@NONCE@:ENV\0'
-    \\/usr/bin/env -0
-    \\\builtin printf 'FXSNAP:@NONCE@:NAMES\0'
-    \\\builtin printf '%s\0' ${(k)aliases} ${(k)galiases} ${(k)saliases} ${(k)functions}
-    \\\builtin printf 'FXSNAP:@NONCE@:REPLAY\0'
-    \\\builtin print -r -- '\builtin unalias -a; \builtin unalias -as'
-    \\\builtin typeset -p fpath
-    \\for __fx_snapshot_name in ${(ko)functions}; do
-    \\  case $__fx_snapshot_name in (prompt_*|__fx_snapshot_*) continue;; esac
-    \\  if [[ $__fx_snapshot_name == _* ]]; then
-    \\    __fx_snapshot_file=${functions_source[$__fx_snapshot_name]-}
-    \\    if [[ -z $__fx_snapshot_file || ${__fx_snapshot_file:t} == "$__fx_snapshot_name" ]]; then continue; fi
-    \\  fi
-    \\  \builtin functions -- $__fx_snapshot_name
-    \\done
-    \\\builtin alias -L
-    \\\builtin alias -sL
-    \\for __fx_snapshot_name in extendedglob globdots nullglob nomatch kshglob shglob globstarshort bareglobqual caseglob numericglobsort rcexpandparam shwordsplit ksharrays magicequalsubst braceccl rcquotes shortloops cshnullglob globsubst; do
-    \\  if [[ -o $__fx_snapshot_name ]]; then
-    \\    \builtin print -r -- "\\builtin setopt $__fx_snapshot_name"
-    \\  else
-    \\    \builtin print -r -- "\\builtin unsetopt $__fx_snapshot_name"
-    \\  fi
-    \\done
-    \\\builtin printf '\0FXSNAP:@NONCE@:END\0'
-    \\} 2>/dev/null
-;
-
-// bash has no autoload. bash-completion and git's completion script define
-// their `_` functions in files whose path contains `completion`, so the
-// replay leaves out a `_` function only when `declare -F`, with `extdebug`
-// on, reports such a file; the name alone does not decide. Under `extdebug`
-// a DEBUG trap that fails skips the next command, so the trap is cleared
-// first. bash parses a function's patterns when it reads the definition, so
-// the replay sets options such as `extglob` before the functions that use
-// them.
-const bash_capture_script =
-    \\{
-    \\\unset -f builtin
-    \\\builtin printf 'FXSNAP:@NONCE@:ENV\0'
-    \\/usr/bin/env -0
-    \\\builtin printf 'FXSNAP:@NONCE@:NAMES\0'
-    \\\builtin printf '%s\0' $(\builtin compgen -a) $(\builtin compgen -A function)
-    \\\builtin printf 'FXSNAP:@NONCE@:REPLAY\0'
-    \\for __fx_snapshot_name in extglob nullglob dotglob globstar nocaseglob failglob nocasematch globasciiranges; do
-    \\  \builtin shopt -p "$__fx_snapshot_name" 2>/dev/null
-    \\done
-    \\\builtin trap - DEBUG
-    \\\builtin shopt -s extdebug
-    \\__fx_snapshot_sources=$(\builtin declare -F $(\builtin compgen -A function))
-    \\\builtin shopt -u extdebug
-    \\while \builtin read -r __fx_snapshot_name __fx_snapshot_line __fx_snapshot_file; do
-    \\  case $__fx_snapshot_name in __fx_snapshot_*|'') continue;; esac
-    \\  case $__fx_snapshot_name in _*) case $__fx_snapshot_file in *completion*) continue;; esac;; esac
-    \\  \builtin declare -f -- "$__fx_snapshot_name"
-    \\done <<< "$__fx_snapshot_sources"
-    \\\builtin alias -p
-    \\\builtin printf '\0FXSNAP:@NONCE@:END\0'
-    \\} 2>/dev/null
-;
-
 /// Builds the script a login shell runs once to capture its state as a
 /// NUL-delimited payload: exported environment, alias and function names, and
 /// a replay of functions, aliases, and selected options. Every section marker
@@ -484,10 +489,10 @@ pub fn snapshotCaptureScript(
     nonce: []const u8,
 ) Allocator.Error![]u8 {
     for (nonce) |byte| std.debug.assert(std.ascii.isHex(byte));
-    const template = switch (kind) {
-        .zsh => zsh_capture_script,
-        .bash => bash_capture_script,
-    };
+    const template = cold_blob.shell_capture.slice(switch (kind) {
+        .zsh => 0,
+        .bash => 1,
+    });
     return std.mem.replaceOwned(u8, alloc, template, "@NONCE@", nonce);
 }
 
@@ -517,11 +522,32 @@ pub fn buildBootstrap(
     control_path: []const u8,
     nonce: []const u8,
     command_path: ?[]const u8,
+    identity: child_env.Identity,
+    variables: []const contracts.EnvironmentVariable,
 ) Allocator.Error![]u8 {
     var output: std.ArrayList(u8) = .empty;
     errdefer output.deinit(alloc);
 
-    try output.appendSlice(alloc, "set +x; export AI_AGENT=fx; ");
+    // Its own first line: a shell echoes each line it reads under `set -v`, so
+    // the line that holds the values is read only after verbose and xtrace
+    // are off, and no value, such as the `fx mcp call` token, reaches the
+    // terminal (`tests/e2e/mcp-stdio.test.ts` "a tty command's fx mcp call
+    // token never shows, even when the shell's startup files set -v").
+    try output.appendSlice(alloc, "set +x +v\n");
+    // The shell's startup files run before this text, so each value here
+    // wins over one they set, and a value fx has none for is unset.
+    for (child_env.variables(identity, .{ .identity = experiments.on(.child_cooperation) })) |variable| {
+        // fx has no value of its own, so the shell's own stands.
+        if (variable.keep_inherited) continue;
+        if (variable.value) |value| {
+            try appendExport(&output, alloc, variable.name, value);
+        } else {
+            try output.appendSlice(alloc, "unset ");
+            try output.appendSlice(alloc, variable.name);
+            try output.appendSlice(alloc, "; ");
+        }
+    }
+    for (variables) |variable| try appendExport(&output, alloc, variable.name, variable.value);
     if (command_path) |path| {
         try output.appendSlice(alloc, "fx_terminal_command=$(< ");
         try appendShellWord(&output, alloc, path);
@@ -552,6 +578,19 @@ pub fn buildBootstrap(
         try output.appendSlice(alloc, " || exit 125\n");
     }
     return output.toOwnedSlice(alloc);
+}
+
+fn appendExport(
+    output: *std.ArrayList(u8),
+    alloc: Allocator,
+    name: []const u8,
+    value: []const u8,
+) Allocator.Error!void {
+    try output.appendSlice(alloc, "export ");
+    try output.appendSlice(alloc, name);
+    try output.append(alloc, '=');
+    try appendShellWord(output, alloc, value);
+    try output.appendSlice(alloc, "; ");
 }
 
 pub fn buildSourceCommand(
@@ -600,6 +639,181 @@ fn appendShellWord(
         }
     }
     try output.append(alloc, '\'');
+}
+
+fn skipWithoutProbing() !void {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+}
+
+fn isOneOf(path: []const u8, candidates: []const []const u8) bool {
+    for (candidates) |candidate| {
+        if (std.mem.eql(u8, candidate, path)) return true;
+    }
+    return false;
+}
+
+/// Test double for a `FallbackProbe`: `executable` lists the paths it accepts,
+/// and `asked` records each path it was asked about, in order. Tests run one
+/// at a time, so the state is reset at the start of each test.
+const FakeProbe = struct {
+    var executable: []const []const u8 = &.{};
+    var asked: [8][]const u8 = undefined;
+    var asked_count: usize = 0;
+
+    fn reset(executable_paths: []const []const u8) void {
+        executable = executable_paths;
+        asked_count = 0;
+    }
+
+    fn probe(path: []const u8) bool {
+        if (asked_count < asked.len) asked[asked_count] = path;
+        asked_count += 1;
+        return isOneOf(path, executable);
+    }
+
+    fn askedPaths() []const []const u8 {
+        return asked[0..@min(asked_count, asked.len)];
+    }
+};
+
+fn expectOnlyFixedCandidates(candidates: []const []const u8, asked_paths: []const []const u8) !void {
+    for (asked_paths) |asked_path| {
+        try std.testing.expect(isOneOf(asked_path, candidates));
+    }
+}
+
+fn writeTestFile(dir: std.Io.Dir, io: std.Io, name: []const u8, mode: std.posix.mode_t) !void {
+    const file = try dir.createFile(io, name, .{});
+    defer file.close(io);
+    try file.setPermissions(io, std.Io.File.Permissions.fromMode(mode));
+}
+
+test "shell fallback keeps the platform default when it is executable" {
+    try skipWithoutProbing();
+    const platform_default = fallbackCandidates()[0];
+    const executable = [_][]const u8{platform_default};
+    FakeProbe.reset(&executable);
+    try std.testing.expectEqualStrings(platform_default, fallbackLoginShellFrom(fallbackCandidates(), FakeProbe.probe));
+    try std.testing.expectEqual(@as(usize, 1), FakeProbe.asked_count);
+    try std.testing.expectEqualStrings(platform_default, FakeProbe.askedPaths()[0]);
+}
+
+test "shell fallback picks the next executable when the default is missing" {
+    try skipWithoutProbing();
+    const executable = [_][]const u8{"/usr/bin/bash"};
+    FakeProbe.reset(&executable);
+    try std.testing.expectEqualStrings("/usr/bin/bash", fallbackLoginShellFrom(&bash_fallbacks, FakeProbe.probe));
+    try std.testing.expectEqual(@as(usize, 2), FakeProbe.asked_count);
+    try std.testing.expectEqualStrings("/bin/bash", FakeProbe.askedPaths()[0]);
+}
+
+test "shell fallback finds NixOS system bash for store and profile nushell" {
+    try skipWithoutProbing();
+    const executable = [_][]const u8{"/run/current-system/sw/bin/bash"};
+    const logins = [_][]const u8{
+        "/run/current-system/sw/bin/nu",
+        "/nix/store/abc123-nushell-0.1/bin/nu",
+    };
+    for (logins) |login| {
+        FakeProbe.reset(&executable);
+        const picked = try supportedLoginShellWithProbe(login, &bash_fallbacks, FakeProbe.probe);
+        try std.testing.expectEqualStrings("/run/current-system/sw/bin/bash", picked);
+        try expectOnlyFixedCandidates(&bash_fallbacks, FakeProbe.askedPaths());
+    }
+}
+
+test "shell fallback skips candidates that are not executable" {
+    try skipWithoutProbing();
+    const executable = [_][]const u8{"/run/current-system/sw/bin/bash"};
+    FakeProbe.reset(&executable);
+    try std.testing.expectEqualStrings(
+        "/run/current-system/sw/bin/bash",
+        fallbackLoginShellFrom(&bash_fallbacks, FakeProbe.probe),
+    );
+    try std.testing.expectEqual(@as(usize, 3), FakeProbe.asked_count);
+}
+
+test "shell fallback returns the default when no candidate is executable" {
+    try skipWithoutProbing();
+    FakeProbe.reset(&.{});
+    try std.testing.expectEqualStrings("/bin/bash", fallbackLoginShellFrom(&bash_fallbacks, FakeProbe.probe));
+    try std.testing.expectEqual(bash_fallbacks.len, FakeProbe.asked_count);
+}
+
+test "shell fallback never probes for bash, zsh, or relative login shells" {
+    try skipWithoutProbing();
+    FakeProbe.reset(&.{});
+    try std.testing.expectEqualStrings(
+        "/bin/bash",
+        try supportedLoginShellWithProbe("/bin/bash", &bash_fallbacks, FakeProbe.probe),
+    );
+    try std.testing.expectEqualStrings(
+        "/run/current-system/sw/bin/bash",
+        try supportedLoginShellWithProbe("/run/current-system/sw/bin/bash", &bash_fallbacks, FakeProbe.probe),
+    );
+    try std.testing.expectEqualStrings(
+        "/nix/profile/bin/zsh",
+        try supportedLoginShellWithProbe("/nix/profile/bin/zsh", &bash_fallbacks, FakeProbe.probe),
+    );
+    try std.testing.expectError(
+        error.RelativeShellPath,
+        supportedLoginShellWithProbe("nu", &bash_fallbacks, FakeProbe.probe),
+    );
+    try std.testing.expectError(
+        error.MissingLoginShell,
+        supportedLoginShellWithProbe(null, &bash_fallbacks, FakeProbe.probe),
+    );
+    try std.testing.expectEqual(@as(usize, 0), FakeProbe.asked_count);
+}
+
+test "shell fallback orders macOS zsh candidates" {
+    try skipWithoutProbing();
+    const system_zsh = [_][]const u8{ "/usr/bin/zsh", "/run/current-system/sw/bin/zsh" };
+    FakeProbe.reset(&system_zsh);
+    try std.testing.expectEqualStrings("/usr/bin/zsh", fallbackLoginShellFrom(&zsh_fallbacks, FakeProbe.probe));
+
+    const nixos_zsh = [_][]const u8{"/run/current-system/sw/bin/zsh"};
+    FakeProbe.reset(&nixos_zsh);
+    try std.testing.expectEqualStrings(
+        "/run/current-system/sw/bin/zsh",
+        fallbackLoginShellFrom(&zsh_fallbacks, FakeProbe.probe),
+    );
+
+    FakeProbe.reset(&.{});
+    try std.testing.expectEqualStrings("/bin/zsh", fallbackLoginShellFrom(&zsh_fallbacks, FakeProbe.probe));
+}
+
+test "isExecutableRegularFile accepts only executable regular files" {
+    try skipWithoutProbing();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const io = std.testing.io;
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+
+    try tmp.dir.createDirPath(io, "dir");
+    try writeTestFile(tmp.dir, io, "plain", 0o644);
+    try writeTestFile(tmp.dir, io, "exec", 0o755);
+    try tmp.dir.symLink(io, "exec", "link", .{});
+    try tmp.dir.symLink(io, "missing", "dangling", .{});
+    try tmp.dir.symLink(io, "loop_b", "loop_a", .{});
+    try tmp.dir.symLink(io, "loop_a", "loop_b", .{});
+
+    const expectations = [_]struct { name: []const u8, usable: bool }{
+        .{ .name = "missing", .usable = false },
+        .{ .name = "dir", .usable = false },
+        .{ .name = "plain", .usable = false },
+        .{ .name = "exec", .usable = true },
+        .{ .name = "link", .usable = true },
+        .{ .name = "dangling", .usable = false },
+        .{ .name = "loop_a", .usable = false },
+    };
+    for (expectations) |expectation| {
+        const path = try alloc.print("{s}/{s}", .{ root, expectation.name });
+        try std.testing.expectEqual(expectation.usable, isExecutableRegularFile(path));
+    }
 }
 
 test "resolver builds Bash and zsh interactive argv" {
@@ -696,7 +910,7 @@ test "login shell resolution falls back without accepting explicit unsupported s
     } else {
         try std.testing.expectEqualSlices(
             []const u8,
-            &.{ "/bin/bash", "--login", "-i" },
+            &.{ fallbackLoginShell(), "--login", "-i" },
             fallback.argv(),
         );
     }
@@ -924,6 +1138,27 @@ test "unsupported login shell profiles fall back for captured and persistent exe
     );
 }
 
+test "while child_cooperation is off, a terminal's shell unsets the chat, agent, outer chat, and fx path" {
+    experiments.forceForTest(.child_cooperation, false);
+    defer experiments.forceForTest(.child_cooperation, true);
+    const bootstrap = try buildBootstrap(
+        std.testing.allocator,
+        .bash,
+        "/tmp/fx",
+        "/tmp/control",
+        "nonce",
+        null,
+        .{ .session_id = "chat-1", .agent = "reviewer", .parent_session_id = "outer-chat", .executable = "/opt/fx/bin/fx" },
+        &.{},
+    );
+    defer std.testing.allocator.free(bootstrap);
+    try std.testing.expectEqualStrings(
+        "set +x +v\nexport AI_AGENT='fx'; unset FX_SESSION_ID; unset FX_AGENT; unset FX_PARENT_SESSION_ID; unset FX_BIN; unset FX_MCP_CALL_SOCKET; unset FX_MCP_CALL_TOKEN; '/tmp/fx' '--fx-internal-terminal-control' " ++
+            "'/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
+        bootstrap,
+    );
+}
+
 test "bootstrap quotes private paths and separates command completion" {
     const commandless = try buildBootstrap(
         std.testing.allocator,
@@ -932,12 +1167,49 @@ test "bootstrap quotes private paths and separates command completion" {
         "/tmp/control",
         "nonce",
         null,
+        .{},
+        &.{},
     );
     defer std.testing.allocator.free(commandless);
     try std.testing.expectEqualStrings(
-        "set +x; export AI_AGENT=fx; '/tmp/fx'\"'\"'bin' '--fx-internal-terminal-control' " ++
+        "set +x +v\nexport AI_AGENT='fx'; unset FX_SESSION_ID; unset FX_AGENT; unset FX_PARENT_SESSION_ID; unset FX_BIN; unset FX_MCP_CALL_SOCKET; unset FX_MCP_CALL_TOKEN; '/tmp/fx'\"'\"'bin' '--fx-internal-terminal-control' " ++
             "'/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
         commandless,
+    );
+
+    const empty_session = try buildBootstrap(
+        std.testing.allocator,
+        .bash,
+        "/tmp/fx",
+        "/tmp/control",
+        "nonce",
+        null,
+        .{ .session_id = "" },
+        &.{},
+    );
+    defer std.testing.allocator.free(empty_session);
+    try std.testing.expectEqualStrings(
+        "set +x +v\nexport AI_AGENT='fx'; unset FX_SESSION_ID; unset FX_AGENT; unset FX_PARENT_SESSION_ID; unset FX_BIN; unset FX_MCP_CALL_SOCKET; unset FX_MCP_CALL_TOKEN; '/tmp/fx' '--fx-internal-terminal-control' " ++
+            "'/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
+        empty_session,
+    );
+
+    const with_session = try buildBootstrap(
+        std.testing.allocator,
+        .zsh,
+        "/tmp/fx",
+        "/tmp/control",
+        "nonce",
+        null,
+        .{ .session_id = "chat'1", .agent = "reviewer/helper", .parent_session_id = "outer'chat", .executable = "/opt/fx'bin" },
+        &.{},
+    );
+    defer std.testing.allocator.free(with_session);
+    try std.testing.expectEqualStrings(
+        "set +x +v\nexport AI_AGENT='fx'; export FX_SESSION_ID='chat'\"'\"'1'; export FX_AGENT='reviewer/helper'; " ++
+            "export FX_PARENT_SESSION_ID='outer'\"'\"'chat'; export FX_BIN='/opt/fx'\"'\"'bin'; unset FX_MCP_CALL_SOCKET; unset FX_MCP_CALL_TOKEN; '/tmp/fx' '--fx-internal-terminal-control' " ++
+            "'/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
+        with_session,
     );
 
     const command = try buildBootstrap(
@@ -947,6 +1219,8 @@ test "bootstrap quotes private paths and separates command completion" {
         "/tmp/control",
         "nonce",
         "/tmp/command",
+        .{},
+        &.{},
     );
     defer std.testing.allocator.free(command);
     try std.testing.expect(
@@ -966,6 +1240,8 @@ test "bootstrap quotes private paths and separates command completion" {
         "/tmp/control",
         "nonce",
         "/tmp/command",
+        .{},
+        &.{},
     );
     defer std.testing.allocator.free(bash_command);
     try std.testing.expect(
@@ -984,6 +1260,29 @@ test "bootstrap quotes private paths and separates command completion" {
     );
 }
 
+test "bootstrap exports the start's own variables, quoted, after the agent's, so a command in the terminal can reach the fx mcp call bridge" {
+    const bootstrap = try buildBootstrap(
+        std.testing.allocator,
+        .bash,
+        "/tmp/fx",
+        "/tmp/control",
+        "nonce",
+        null,
+        .{ .session_id = "chat-1" },
+        &.{
+            .{ .name = "FX_MCP_CALL_SOCKET", .value = "/tmp/fx-mcp call'1/sock" },
+            .{ .name = "FX_MCP_CALL_TOKEN", .value = "00ff" },
+        },
+    );
+    defer std.testing.allocator.free(bootstrap);
+    try std.testing.expectEqualStrings(
+        "set +x +v\nexport AI_AGENT='fx'; export FX_SESSION_ID='chat-1'; unset FX_AGENT; unset FX_PARENT_SESSION_ID; unset FX_BIN; unset FX_MCP_CALL_SOCKET; unset FX_MCP_CALL_TOKEN; " ++
+            "export FX_MCP_CALL_SOCKET='/tmp/fx-mcp call'\"'\"'1/sock'; export FX_MCP_CALL_TOKEN='00ff'; " ++
+            "'/tmp/fx' '--fx-internal-terminal-control' '/tmp/control' 'nonce' 'shell-ready' || exit 125\n",
+        bootstrap,
+    );
+}
+
 fn checkBootstrapAllocationFailures(alloc: Allocator) !void {
     const bootstrap = try buildBootstrap(
         alloc,
@@ -992,6 +1291,8 @@ fn checkBootstrapAllocationFailures(alloc: Allocator) !void {
         "/tmp/control",
         "nonce",
         "/tmp/command",
+        .{ .session_id = "child-session-1" },
+        &.{.{ .name = "FX_MCP_CALL_TOKEN", .value = "00ff" }},
     );
     defer alloc.free(bootstrap);
     const source = try buildSourceCommand(alloc, "/tmp/bootstrap");
@@ -1004,4 +1305,23 @@ test "bootstrap construction cleans every allocation failure" {
         checkBootstrapAllocationFailures,
         .{},
     );
+}
+
+test "the runner launch is /bin/sh -c with the exec text unchanged, without a login flag" {
+    // The text `launch.invocation` writes for a runner whose root has a space, a single
+    // quote and a dollar, and whose command has a quote and a dollar.
+    const text = "exec /opt/fx/fx __fx_runner__ run --root '/Users/example/my repo'\\''s $x' -- 'echo '\\''a b'\\'' $HOME'";
+    const invocation = runnerLaunch(text);
+    try std.testing.expectEqualStrings("/bin/sh", invocation.path);
+    const argv = invocation.argv();
+    try std.testing.expectEqual(@as(usize, 3), argv.len);
+    try std.testing.expectEqualStrings("/bin/sh", argv[0]);
+    try std.testing.expectEqualStrings("-c", argv[1]);
+    try std.testing.expectEqualStrings(text, argv[2]);
+    for (argv) |word| try std.testing.expect(!std.mem.eql(u8, word, "-l"));
+}
+
+test "shell_resolver capture scripts inflate byte for byte" {
+    try std.testing.expectEqualStrings(@embedFile("capture_zsh_script.txt"), cold_blob.shell_capture.slice(0));
+    try std.testing.expectEqualStrings(@embedFile("capture_bash_script.txt"), cold_blob.shell_capture.slice(1));
 }

@@ -1,6 +1,8 @@
 //! FX_RECORD tape writer and replay reader.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -95,8 +97,19 @@ fn resolve_startup_policy(input: StartupPolicyInput) StartupPolicy {
 }
 
 fn nowMs() i64 {
+    if (comptime builtin.is_test) {
+        if (test_clock_ms) |clock| {
+            clock.* += test_clock_step_ms;
+            return clock.*;
+        }
+    }
     return io_mod.milliTimestamp();
 }
+
+/// A clock for tests that moves `test_clock_step_ms` on every read, so a
+/// test sees which reads a tape's times come from.
+var test_clock_ms: if (builtin.is_test) ?*i64 else void = if (builtin.is_test) null else {};
+const test_clock_step_ms = 10;
 
 pub const CaptureStatus = union(enum) {
     inactive,
@@ -125,6 +138,7 @@ pub const StartFailure = error{
     RecordingFileTooBig,
     RecordingAccessDenied,
     RecordingReadOnly,
+    RecordingPathUnsafe,
 };
 
 pub fn startFailure(err: anyerror) StartFailure {
@@ -135,6 +149,8 @@ pub fn startFailure(err: anyerror) StartFailure {
         // the terminal's privacy settings.
         error.AccessDenied, error.PermissionDenied => error.RecordingAccessDenied,
         error.ReadOnlyFileSystem => error.RecordingReadOnly,
+        // The path is a FIFO, a device, a folder, or a link that is not a regular file.
+        error.DurablePathUnsafe => error.RecordingPathUnsafe,
         else => error.RecordingStartFailed,
     };
 }
@@ -216,7 +232,7 @@ fn configureAutomatic(
         var random_bytes: [6]u8 = undefined;
         io_mod.getIo().random(&random_bytes);
         const random_hex = std.fmt.bytesToHex(random_bytes, .lower);
-        const path = try alloc.print("{s}/fx-record-{d}-{s}.fxtape", .{ root, nowMs(), random_hex });
+        const path = try fmt_rt.allocPrint(alloc, "{s}/fx-record-{d}-{s}.fxtape", .{ root, nowMs(), random_hex });
         defer alloc.free(path);
 
         configureWithOptions(alloc, path, initial_cols, initial_rows, fx_version, true, true, show_inline_notice) catch |err| switch (err) {
@@ -252,13 +268,15 @@ fn configureWithOptions(
     const owned_path = try alloc.dupe(u8, path);
     errdefer alloc.free(owned_path);
 
-    const header = buildHeader(initial_cols, initial_rows, fx_version);
+    // The header's start time is the time every frame's delta counts from,
+    // so a reader that adds the deltas to it gets each frame's real time.
+    const now = nowMs();
+    const header = buildHeader(initial_cols, initial_rows, fx_version, now);
     try file.writeStreamingAll(zio, &header.fixed);
     if (header.version_tail.len > 0) {
         try file.writeStreamingAll(zio, header.version_tail);
     }
 
-    const now = nowMs();
     state = .{
         .enabled = true,
         .show_inline_notice = show_inline_notice,
@@ -271,6 +289,15 @@ fn configureWithOptions(
 
 fn openTape(path: []const u8, exclusive: bool, private: bool) !std.Io.File {
     const zio = io_mod.getIo();
+    if (!exclusive) {
+        // The append open never waits on a FIFO and refuses anything that is not a
+        // regular file. The tape then starts empty, as a truncating create would.
+        var file = try io_mod.openRegularFileForAppendAbsolute(path, .follow);
+        errdefer file.close(zio);
+        try file.setLength(zio, 0);
+        return file;
+    }
+    // Exclusive: O_CREAT|O_EXCL refuses an existing path, a FIFO included, without opening it.
     if (std.Io.Dir.path.isAbsolute(path)) {
         if (private) {
             return std.Io.Dir.createFileAbsolute(zio, path, .{
@@ -296,7 +323,7 @@ const Header = struct {
     version_tail: []const u8,
 };
 
-fn buildHeader(initial_cols: u16, initial_rows: u16, fx_version: []const u8) Header {
+fn buildHeader(initial_cols: u16, initial_rows: u16, fx_version: []const u8, start_ms: i64) Header {
     var header: Header = .{
         .fixed = undefined,
         .version_tail = fx_version,
@@ -307,7 +334,7 @@ fn buildHeader(initial_cols: u16, initial_rows: u16, fx_version: []const u8) Hea
     idx += 2;
     std.mem.writeInt(u16, header.fixed[idx..][0..2], initial_rows, .little);
     idx += 2;
-    std.mem.writeInt(i64, header.fixed[idx..][0..8], nowMs(), .little);
+    std.mem.writeInt(i64, header.fixed[idx..][0..8], start_ms, .little);
     idx += 8;
     header.fixed[idx] = @intCast(@min(fx_version.len, @as(usize, 255)));
     return header;
@@ -471,7 +498,8 @@ pub const Parser = struct {
         const kind_raw = self.bytes[self.pos + 4];
         const payload_len = std.mem.readInt(u32, self.bytes[self.pos + 5 ..][0..4], .little);
         const start = self.pos + 9;
-        const end = start + payload_len;
+        // On a 32-bit target, a length near 4 GiB passes the end of `usize`.
+        const end = std.math.add(usize, start, payload_len) catch return error.TruncatedFramePayload;
         if (end > self.bytes.len) return error.TruncatedFramePayload;
 
         self.pos = end;
@@ -544,6 +572,35 @@ test "header construction round-trips" {
     try testing.expect(parser.header.epoch_ms > 0);
     try testing.expectEqualStrings("1.2.3", parser.header.version);
     try testing.expect((try parser.next()) == null);
+}
+
+test "a frame's time is the header's start time plus the deltas before it" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tapePath(alloc, tmp.dir, "times.fxtape");
+    defer alloc.free(path);
+
+    var clock: i64 = 1_000;
+    test_clock_ms = &clock;
+    defer test_clock_ms = null;
+    shutdown();
+    defer shutdown();
+    try configure(alloc, path, 80, 24, "v");
+    recordStdout("first");
+    const first_at = clock;
+    recordStdout("second");
+    const second_at = clock;
+    shutdown();
+
+    const bytes = try readFile(alloc, path);
+    defer alloc.free(bytes);
+    var parser = try Parser.init(bytes);
+    var at = parser.header.epoch_ms;
+    at += (try parser.next()).?.delta_ms;
+    try testing.expectEqual(first_at, at);
+    at += (try parser.next()).?.delta_ms;
+    try testing.expectEqual(second_at, at);
 }
 
 test "writer helper frames parse back through Parser" {
@@ -682,6 +739,24 @@ test "Parser.next returns TruncatedFramePayload for non-overflowing truncated pa
     std.mem.writeInt(i32, frame_header[0..4], 0, .little);
     frame_header[4] = @backingInt(Kind.stdout);
     std.mem.writeInt(u32, frame_header[5..9], 5, .little);
+    try bytes.appendSlice(testing.allocator, &frame_header);
+    try bytes.appendSlice(testing.allocator, "ab");
+
+    var parser = try Parser.init(bytes.items);
+    try testing.expectError(error.TruncatedFramePayload, parser.next());
+}
+
+test "Parser.next returns TruncatedFramePayload for a payload length past the end of the address space" {
+    // From #5509's review (FXC-3983): on a 32-bit target, the frame's start
+    // plus a payload length near 4 GiB wrapped past the end of `usize`.
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(testing.allocator);
+
+    try appendHeader(&bytes, testing.allocator, 80, 24, 123, "");
+    var frame_header: [9]u8 = undefined;
+    std.mem.writeInt(i32, frame_header[0..4], 0, .little);
+    frame_header[4] = @backingInt(Kind.stdout);
+    std.mem.writeInt(u32, frame_header[5..9], std.math.maxInt(u32), .little);
     try bytes.appendSlice(testing.allocator, &frame_header);
     try bytes.appendSlice(testing.allocator, "ab");
 
@@ -1034,4 +1109,62 @@ test "an unusable recording path stops a debug recording, and a plain one runs o
 
     io_mod.setEnvironMap(&debug);
     try testing.expect(std.meta.isError(configureFromEnv(alloc, 80, 24, "vtest")));
+}
+
+test "explicit recording refuses a FIFO with no reader instead of blocking" {
+    const alloc = testing.allocator;
+    io_mod.resetEnvironForTest();
+    defer io_mod.resetEnvironForTest();
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const path = try std.Io.Dir.path.join(alloc, &.{ dir, "tape.fxtape" });
+    defer alloc.free(path);
+    const path_z = try alloc.allocSentinel(u8, path.len, 0);
+    defer alloc.free(path_z);
+    @memcpy(path_z, path);
+    try testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(path_z, 0o600));
+
+    shutdown();
+    defer shutdown();
+    // The explicit FX_RECORD path is non-exclusive and not private. Opening a
+    // FIFO with no reader used to block here forever; it must be refused at once.
+    try testing.expectError(error.DurablePathUnsafe, configure(alloc, path, 80, 24, "vtest"));
+    try testing.expect(!state.enabled);
+}
+
+test "a FIFO named by FX_RECORD fails a strict start as RecordingPathUnsafe" {
+    const alloc = testing.allocator;
+    io_mod.resetEnvironForTest();
+    defer io_mod.resetEnvironForTest();
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const path = try std.Io.Dir.path.join(alloc, &.{ dir, "strict.fxtape" });
+    defer alloc.free(path);
+    const path_z = try alloc.allocSentinel(u8, path.len, 0);
+    defer alloc.free(path_z);
+    @memcpy(path_z, path);
+    try testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(path_z, 0o600));
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("FX_RECORD", path);
+    try env.put("FX_DEBUG_RECORD", "1");
+    io_mod.setEnvironMap(&env);
+
+    shutdown();
+    defer shutdown();
+    // FX_DEBUG_RECORD makes the start strict, so the refusal reaches the caller.
+    // startFailure is what app_lifecycle maps it through for the startup message.
+    try testing.expectError(error.DurablePathUnsafe, configureFromEnv(alloc, 80, 24, "vtest"));
+    try testing.expect(startFailure(error.DurablePathUnsafe) == error.RecordingPathUnsafe);
 }

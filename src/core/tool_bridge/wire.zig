@@ -2,7 +2,8 @@
 //! and the session's bridge (`bridge.zig`), over one Unix socket
 //! connection per call.
 //!
-//! The client sends one request line, a call or a lookup:
+//! The client sends one request line, a call, a lookup, or a question about
+//! its own session:
 //!
 //!   {"v":1,"token":"<64 hex digits>","op":"call","tool":"mcp_linear_list_issues","arguments":{...}}
 //!   {"v":1,"token":"<64 hex digits>","op":"list","server":"linear"}
@@ -10,6 +11,8 @@
 //!   {"v":1,"token":"<64 hex digits>","op":"help","tool":"mcp_linear_list_issues"}
 //!   {"v":1,"token":"<64 hex digits>","op":"edit","path":"f.txt","blocks":[{"search":"a\n","replace":"b\n"}]}
 //!   {"v":1,"token":"<64 hex digits>","op":"write","path":"f.txt","content":"..."}
+//!   {"v":1,"token":"<64 hex digits>","op":"hello"}
+//!   {"v":1,"token":"<64 hex digits>","op":"info"}
 //!
 //! and the bridge answers with one header line and the bytes it announces:
 //!
@@ -17,21 +20,62 @@
 //!
 //! `status` is `ok` (the bytes are the tool's data), `tool_error` (the
 //! tool's error), `failed` or `denied` (what went wrong), `busy` (nothing ran,
-//! because another call holds the target; the bytes say so), or `refused`, with
-//! `reason` naming the refusal. Pure: no I/O, so it is tested on bytes.
+//! because another call holds the target or no room came; the bytes say so),
+//! or `refused`, with `reason` naming the refusal. The format is pure, with no
+//! I/O, so it is tested on bytes. One function here does I/O: `openLiveFile`,
+//! the open of the bridge's live file that the socket sweep and the client share.
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const capability_mod = @import("capability.zig");
 const edit_blocks = @import("edit_blocks.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const mcp_call = @import("core.zig");
+const server_json_depth = @import("../mcp/server_json_depth.zig");
+const child_env = @import("../child_env/child_env.zig");
+const io_mod = @import("../shared/io.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The bridge's socket, for commands the session's shell tool runs.
-pub const socket_env = "FX_MCP_CALL_SOCKET";
-/// The token of the shell call that ran the command.
-pub const token_env = "FX_MCP_CALL_TOKEN";
+/// The bridge's socket, for commands the session's shell tool runs. `child_env`
+/// owns the name, and removes it from every program the bridge did not register.
+pub const socket_env = child_env.bridge_socket_name;
+/// The token of the command that runs `fx mcp call`, valid until that command ends.
+pub const token_env = child_env.bridge_token_name;
+/// The file beside the socket that the bridge holds an exclusive lock on while
+/// it runs. The system lets the lock go when fx ends, even when it is killed,
+/// so a client that is refused can tell a dead fx from a full listen queue.
+pub const live_file = "live";
+
+/// The path of the live file beside the socket at `socket_path`, written in
+/// `buffer`, or null when the socket path has no directory or does not fit.
+pub fn livePath(buffer: []u8, socket_path: []const u8) ?[]const u8 {
+    const dir = std.Io.Dir.path.dirname(socket_path) orelse return null;
+    var writer: std.Io.Writer = .fixed(buffer);
+    fmt_rt.print(&writer, "{s}/{s}", .{ dir, live_file }) catch return null;
+    return writer.buffered();
+}
+
+/// Opens the live file `sub_path` in `dir` in one step, without following a
+/// link and without waiting, and keeps it only when it is a regular file with
+/// no other name. A FIFO that no process writes would make a plain open wait
+/// forever (`tests/tla/tool_bridge/SocketSweep.tla` NeverStuck), and a link or
+/// a second name would lead its reader to the lock of a file outside the
+/// folder (`HostileUntouched`). The kind and the links are read from the open
+/// file itself, so no swap of the name between a check and the open gets past
+/// them. A bridge's own live file has one name, from its create until its
+/// stop removes it.
+pub fn openLiveFile(io: std.Io, dir: std.Io.Dir, sub_path: []const u8) !std.Io.File {
+    var flags: std.posix.O = .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true };
+    if (@hasField(std.posix.O, "NOCTTY")) flags.NOCTTY = true;
+    const fd = try io_mod.openat(dir.handle, sub_path, flags, 0);
+    const live: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+    errdefer live.close(io);
+    const stat = try live.stat(io);
+    if (stat.kind != .file) return error.NotRegularFile;
+    if (stat.nlink != 1) return error.OtherNames;
+    return live;
+}
 
 /// The longest request line the bridge reads.
 pub const max_request_bytes: usize = 1024 * 1024;
@@ -39,11 +83,12 @@ pub const max_request_bytes: usize = 1024 * 1024;
 pub const max_header_bytes: usize = 4 * 1024;
 /// The longest reply notice the bridge sends, after it is encoded as one terminal-safe line.
 pub const max_notice_bytes: usize = 1024;
-/// Deepest nesting a request line may have, counted on its raw text once the
-/// line has parsed, before any field is read or written back. The envelope
-/// object is level 1, so `arguments` keeps the depth `json_depth.max_depth`
-/// allows when it is counted from its own object.
-const max_line_depth: usize = json_depth.max_depth + 1;
+/// The deepest arguments object a call may carry: the same limit fx puts on any JSON from an MCP server,
+/// so every writer on the way to the server can write it.
+pub const max_arguments_depth: usize = server_json_depth.max_server_json_depth;
+/// The deepest request line: the outer request object plus its arguments. The check runs before the parse
+/// because std.json.Stringify aborts past 256 levels, and the arguments are written back out with it.
+pub const max_request_depth: usize = max_arguments_depth + 1;
 
 pub const token_hex_len = 2 * @sizeOf(mcp_call.Token);
 
@@ -91,14 +136,31 @@ pub const Operation = union(enum) {
     tty_send: capability_mod.TtySendRequest,
     /// `fx tool tty stop ID`: stop a running terminal session.
     tty_stop: capability_mod.TtyStopRequest,
+    /// The protocol, this fx's version, and the operations and limits of
+    /// the token (`mcp_call.ContextOp.hello`).
+    hello,
+    /// `hello`'s answer and the session and agent the token's command acts
+    /// for (`mcp_call.ContextOp.info`).
+    info,
 
-    /// The lookup this operation is, or null for a change or a call.
+    /// The lookup this operation is, or null for a change, a call, or a context op.
     pub fn lookup(self: Operation) ?capability_mod.Lookup {
         return switch (self) {
-            .call, .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .view, .ask, .tty_start, .tty_send, .tty_stop => null,
+            .call, .edit, .write, .hello, .info, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .view, .ask, .tty_start, .tty_send, .tty_stop => null,
             .list => |server| .{ .list = server },
             .search => |query| .{ .search = query },
             .help => |tool| .{ .help = tool },
+        };
+    }
+
+    /// The context request this operation is, or null: it asks about the
+    /// token's own session, and the bridge answers it at once
+    /// (`tests/tla/mcp_call/spec/McpCall.tla` ContextNeverWaits).
+    pub fn context(self: Operation) ?mcp_call.ContextOp {
+        return switch (self) {
+            .hello => .hello,
+            .info => .info,
+            .call, .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .view, .ask, .tty_start, .tty_send, .tty_stop, .list, .search, .help => null,
         };
     }
 
@@ -123,6 +185,7 @@ pub const Operation = union(enum) {
             .tty_send => |value| value.session_id,
             .tty_stop => |value| value.session_id,
             .list, .search, .help => |text| text,
+            .hello, .info => "",
         };
     }
 };
@@ -139,11 +202,11 @@ pub const RequestError = error{ MalformedRequest, OutOfMemory };
 /// Parses one request line. The result borrows from `arena`.
 pub fn parseRequest(arena: Allocator, line: []const u8) RequestError!Request {
     if (line.len > max_request_bytes) return error.MalformedRequest;
+    if (json_depth.exceedsDepth(line, max_request_depth)) return error.MalformedRequest;
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.MalformedRequest,
     };
-    if (json_depth.exceedsDepth(line, max_line_depth)) return error.MalformedRequest;
     if (value != .object) return error.MalformedRequest;
     const object = value.object;
     const version = object.get("v") orelse return error.MalformedRequest;
@@ -158,7 +221,7 @@ pub fn parseRequest(arena: Allocator, line: []const u8) RequestError!Request {
             const arguments = object.get("arguments") orelse return error.MalformedRequest;
             if (arguments != .object) return error.MalformedRequest;
             var out: std.Io.Writer.Allocating = .init(arena);
-            std.json.Stringify.value(arguments, .{}, &out.writer) catch return error.OutOfMemory;
+            text_utils.writeJsonCompact(arguments, &out.writer) catch return error.OutOfMemory;
             break :blk .{ .call = .{ .tool = try nonEmptyString(object, "tool"), .arguments_json = out.written() } };
         },
         .list => .{ .list = try nonEmptyString(object, "server") },
@@ -191,6 +254,8 @@ pub fn parseRequest(arena: Allocator, line: []const u8) RequestError!Request {
         .tty_start => .{ .tty_start = .{ .command = try nonEmptyString(object, "command"), .cwd = try nonEmptyString(object, "cwd") } },
         .tty_send => .{ .tty_send = .{ .session_id = try nonEmptyString(object, "session_id"), .keys = try stringField(object, "keys") } },
         .tty_stop => .{ .tty_stop = .{ .session_id = try nonEmptyString(object, "session_id") } },
+        .hello => .hello,
+        .info => .info,
     };
     return .{
         .version = @intCast(version.integer),
@@ -287,11 +352,11 @@ fn parseEditBlocks(arena: Allocator, object: std.json.ObjectMap) RequestError![]
 /// Writes one request line. A call's `arguments_json` must be a JSON object.
 pub fn writeRequest(writer: *std.Io.Writer, token: mcp_call.Token, operation: Operation) std.Io.Writer.Error!void {
     const hex = tokenHex(token);
-    try writer.print("{{\"v\":{d},\"token\":\"{s}\",\"op\":\"{s}\"", .{ mcp_call.protocol_version, &hex, @tagName(operation) });
+    try fmt_rt.print(writer, "{{\"v\":{d},\"token\":\"{s}\",\"op\":\"{s}\"", .{ mcp_call.protocol_version, &hex, @tagName(operation) });
     switch (operation) {
         .call => |value| {
             try writer.writeAll(",\"tool\":");
-            try std.json.Stringify.value(value.tool, .{}, writer);
+            try text_utils.writeJsonCompact(value.tool, writer);
             try writer.writeAll(",\"arguments\":");
             try writer.writeAll(value.arguments_json);
         },
@@ -353,13 +418,14 @@ pub fn writeRequest(writer: *std.Io.Writer, token: mcp_call.Token, operation: Op
             if (value.allowed_domains.len > 0) try writeStringList(writer, "allowed_domains", value.allowed_domains);
             if (value.blocked_domains.len > 0) try writeStringList(writer, "blocked_domains", value.blocked_domains);
         },
+        .hello, .info => {},
     }
     try writer.writeAll("}\n");
 }
 
 fn writeField(writer: *std.Io.Writer, comptime key: []const u8, text: []const u8) std.Io.Writer.Error!void {
     try writer.writeAll(",\"" ++ key ++ "\":");
-    try std.json.Stringify.value(text, .{}, writer);
+    try text_utils.writeJsonCompact(text, writer);
 }
 
 fn writeStringList(writer: *std.Io.Writer, comptime key: []const u8, domains: []const []const u8) std.Io.Writer.Error!void {
@@ -374,7 +440,9 @@ fn writeStringList(writer: *std.Io.Writer, comptime key: []const u8, domains: []
 pub const Status = enum { ok, tool_error, failed, denied, refused, busy };
 
 /// Why the bridge refused a request: the core's refusals, and the two the
-/// shell decides before the core sees a request.
+/// shell decides before the core sees a request. fx v0.0.18's client knows
+/// only these reasons and reads any other as a lost connection, so a request
+/// whose wait for a turn ran out goes out as `unauthorized` with its own words.
 pub const Reason = enum {
     closed,
     unauthorized,
@@ -401,6 +469,10 @@ pub const Reason = enum {
 pub const Header = struct {
     status: Status,
     reason: ?Reason = null,
+    /// With `failed`: the tool ran, and its answer was larger than fx takes
+    /// from one call, so none of it came. A client from before this key
+    /// ignores it and reads a failure with the same words.
+    too_large: bool = false,
     bytes: u64,
     /// A one-line diagnostic for stderr, already bounded by `boundedNotice`.
     notice: ?[]const u8 = null,
@@ -413,19 +485,21 @@ pub fn boundedNotice(arena: Allocator, raw: []const u8) error{OutOfMemory}![]con
 }
 
 pub fn writeHeader(writer: *std.Io.Writer, header: Header) std.Io.Writer.Error!void {
-    try writer.print("{{\"v\":{d},\"status\":\"{s}\"", .{ mcp_call.protocol_version, @tagName(header.status) });
-    if (header.reason) |reason| try writer.print(",\"reason\":\"{s}\"", .{@tagName(reason)});
+    try fmt_rt.print(writer, "{{\"v\":{d},\"status\":\"{s}\"", .{ mcp_call.protocol_version, @tagName(header.status) });
+    if (header.reason) |reason| try fmt_rt.print(writer, ",\"reason\":\"{s}\"", .{@tagName(reason)});
+    if (header.too_large) try writer.writeAll(",\"too_large\":true");
     if (header.notice) |notice| {
         try writer.writeAll(",\"notice\":");
         try std.json.Stringify.value(notice, .{}, writer);
     }
-    try writer.print(",\"bytes\":{d}}}\n", .{header.bytes});
+    try fmt_rt.print(writer, ",\"bytes\":{d}}}\n", .{header.bytes});
 }
 
 pub const HeaderError = error{ MalformedReply, UnsupportedReply, OutOfMemory };
 
 /// Parses a reply header line, without its newline.
 pub fn parseHeader(arena: Allocator, line: []const u8) HeaderError!Header {
+    if (json_depth.exceeds(line)) return error.MalformedReply;
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.MalformedReply,
@@ -446,12 +520,37 @@ pub fn parseHeader(arena: Allocator, line: []const u8) HeaderError!Header {
         if (raw != .string) return error.MalformedReply;
         break :blk raw.string;
     } else null;
+    const too_large = if (value.object.get("too_large")) |raw| blk: {
+        if (raw != .bool) return error.MalformedReply;
+        break :blk raw.bool;
+    } else false;
     return .{
         .status = std.meta.stringToEnum(Status, status.string) orelse return error.MalformedReply,
         .reason = reason,
+        .too_large = too_large,
         .bytes = @intCast(bytes.integer),
         .notice = notice,
     };
+}
+
+test "a result too large is a failure that says so, which a client that knows no such key reads as a failure" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try writeHeader(&out.writer, .{ .status = .failed, .too_large = true, .bytes = 42 });
+    const line = out.written();
+    try std.testing.expectEqualStrings("{\"v\":1,\"status\":\"failed\",\"too_large\":true,\"bytes\":42}\n", line);
+    const parsed = try parseHeader(arena, line[0 .. line.len - 1]);
+    try std.testing.expectEqual(Status.failed, parsed.status);
+    try std.testing.expect(parsed.too_large);
+    try std.testing.expectEqual(@as(u64, 42), parsed.bytes);
+    // Every other reply leaves the key out, so its line is as before.
+    out.clearRetainingCapacity();
+    try writeHeader(&out.writer, .{ .status = .failed, .bytes = 3 });
+    try std.testing.expectEqualStrings("{\"v\":1,\"status\":\"failed\",\"bytes\":3}\n", out.written());
+    try std.testing.expect(!(try parseHeader(arena, "{\"v\":1,\"status\":\"failed\",\"bytes\":3}")).too_large);
+    try std.testing.expectError(error.MalformedReply, parseHeader(arena, "{\"v\":1,\"status\":\"failed\",\"too_large\":\"yes\",\"bytes\":3}"));
 }
 
 test "a request line round-trips, and a bad token parses as no token" {
@@ -471,6 +570,29 @@ test "a request line round-trips, and a bad token parses as no token" {
 
     const forged = try parseRequest(arena, "{\"v\":1,\"token\":\"nothex\",\"op\":\"call\",\"tool\":\"t\",\"arguments\":{}}");
     try std.testing.expect(forged.token == null);
+}
+
+test "hello and info round-trip with no fields, and are context requests, not lookups" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const token: mcp_call.Token = @splat(0x02);
+    for ([_]Operation{ .hello, .info }, [_]mcp_call.ContextOp{ .hello, .info }) |operation, op| {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try writeRequest(&out.writer, token, operation);
+        const line = out.written();
+        try std.testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ "{\"v\":1,\"token\":\"", &tokenHex(token), "\",\"op\":\"", @tagName(op), "\"}\n" }), line);
+        const parsed = try parseRequest(arena, line[0 .. line.len - 1]);
+        try std.testing.expectEqual(op, parsed.operation.context().?);
+        try std.testing.expect(parsed.operation.lookup() == null);
+    }
+    // Calls and lookups are not context requests.
+    for ([_]Operation{ .{ .list = "linear" }, .{ .call = .{ .tool = "t", .arguments_json = "{}" } } }) |operation| {
+        try std.testing.expect(operation.context() == null);
+    }
+    // A field a context request does not take is not read.
+    const extra = try parseRequest(arena, "{\"v\":1,\"token\":\"nothex\",\"op\":\"info\",\"tool\":\"x\"}");
+    try std.testing.expectEqual(mcp_call.ContextOp.info, extra.operation.context().?);
 }
 
 test "each lookup round-trips with its text, quotes included" {
@@ -724,6 +846,121 @@ test "an ask request with a wrong shape is malformed" {
     }) |line| try std.testing.expectError(error.MalformedRequest, parseRequest(arena, line));
 }
 
+/// An arguments object nested `levels` deep: `{}` at the core, one `{"a":` around it per level.
+fn nestedArguments(comptime levels: usize) []const u8 {
+    return text_utils.repeat("{\"a\":", levels - 1) ++ "{}" ++ text_utils.repeat("}", levels - 1);
+}
+
+/// A call's request line whose arguments are `arguments`.
+fn callLine(comptime arguments: []const u8) []const u8 {
+    return "{\"v\":1,\"token\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"op\":\"call\",\"tool\":\"mcp_s_t\",\"arguments\":" ++ arguments ++ "}";
+}
+
+/// A reply header whose extra field nests `levels` deep, counting the header's own object.
+fn headerNested(comptime levels: usize) []const u8 {
+    return "{\"v\":1,\"status\":\"ok\",\"bytes\":0,\"x\":" ++ text_utils.repeat("[", levels - 1) ++ text_utils.repeat("]", levels - 1) ++ "}";
+}
+
+test "a request whose arguments nest 128 levels parses and keeps its arguments text" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const arguments = comptime nestedArguments(128);
+    const parsed = try parseRequest(arena, comptime callLine(arguments));
+    try std.testing.expectEqualStrings(arguments, parsed.operation.call.arguments_json);
+}
+
+test "a request whose arguments nest 129 levels is malformed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try std.testing.expectError(error.MalformedRequest, parseRequest(arena_state.allocator(), comptime callLine(nestedArguments(129))));
+}
+
+test "a request whose arguments nest 300 levels is refused before the parse" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try std.testing.expectError(error.MalformedRequest, parseRequest(arena_state.allocator(), comptime callLine(nestedArguments(300))));
+}
+
+test "a reply header nested 65 levels is malformed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try std.testing.expectError(error.MalformedReply, parseHeader(arena_state.allocator(), headerNested(65)));
+}
+
+test "a reply header nested 64 levels still parses" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const header = try parseHeader(arena_state.allocator(), headerNested(64));
+    try std.testing.expectEqual(Status.ok, header.status);
+}
+
+test "fx mcp call's request and reply lines parse or are refused on fuzzed bytes, and what parses keeps its laws" {
+    try std.testing.fuzz({}, fuzzWireLines, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            callLine("{\"team\":\"ENG\"}"),
+            "{\"v\":1,\"token\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"op\":\"list\",\"server\":\"linear\"}",
+            "{\"v\":1,\"token\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"op\":\"search\",\"query\":\"open issues\"}",
+            "{\"v\":1,\"token\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"op\":\"help\",\"tool\":\"mcp_s_t\"}",
+            "{\"v\":1,\"token\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"op\":\"hello\"}",
+            "{\"v\":1,\"token\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"op\":\"info\"}",
+            callLine(nestedArguments(128)),
+            callLine(nestedArguments(300)),
+            callLine(nestedArguments(129)),
+            "{\"v\":1,\"status\":\"ok\",\"bytes\":1234}",
+            "{\"v\":1,\"status\":\"failed\",\"too_large\":true,\"bytes\":42}",
+            headerNested(65),
+        }) ++ @import("fuzz_corpus").mcp_call_wire_lines.*),
+    });
+}
+
+test "every saved input of the mcp_call_wire_lines fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_call_wire_lines, fuzz_wire_line_bytes);
+}
+
+/// The most bytes of a line the `mcp_call_wire_lines` fuzz target reads.
+const fuzz_wire_line_bytes = 4096;
+
+/// Whatever the bytes, `parseRequest` and `parseHeader` each return a value or refuse, and never panic.
+/// A call that parses keeps arguments that are a JSON object within the limit. A header that parses
+/// writes back to the same status, reason, byte count, and too-large mark.
+fn fuzzWireLines(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [fuzz_wire_line_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const line = buffer[0..len];
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    if (parseRequest(arena, line)) |request| {
+        switch (request.operation) {
+            .call => |call| {
+                const arguments = try std.json.parseFromSliceLeaky(std.json.Value, arena, call.arguments_json, .{});
+                try std.testing.expect(arguments == .object);
+                try std.testing.expect(!json_depth.exceedsDepth(call.arguments_json, max_arguments_depth));
+            },
+            else => {},
+        }
+    } else |err| switch (err) {
+        error.MalformedRequest => {},
+        error.OutOfMemory => return err,
+    }
+
+    if (parseHeader(arena, line)) |header| {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try writeHeader(&out.writer, header);
+        const written = out.written();
+        const again = try parseHeader(arena, written[0 .. written.len - 1]);
+        try std.testing.expectEqual(header.status, again.status);
+        try std.testing.expectEqual(header.reason, again.reason);
+        try std.testing.expectEqual(header.bytes, again.bytes);
+        try std.testing.expectEqual(header.too_large, again.too_large);
+    } else |err| switch (err) {
+        error.MalformedReply, error.UnsupportedReply => {},
+        error.OutOfMemory => return err,
+    }
+}
+
 test "an edit line keeps its path and its blocks in order, quotes and newlines included" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -928,7 +1165,7 @@ fn expectSameOperation(want: Operation, got: Operation) !void {
             try std.testing.expectEqualStrings(w.path, got.write.path);
             try std.testing.expectEqualStrings(w.content, got.write.content);
         },
-        .skill_list, .agent_wait => {},
+        .skill_list, .agent_wait, .hello, .info => {},
         .skill_open => |w| {
             try std.testing.expectEqualStrings(w.name, got.skill_open.name);
             try expectOptionalStrings(w.resource, got.skill_open.resource);
@@ -984,7 +1221,7 @@ test "a call request whose arguments nest deeper than the limit is refused, not 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    for ([_]usize{ 300, json_depth.max_depth }) |array_levels| {
+    for ([_]usize{ 300, max_arguments_depth }) |array_levels| {
         const line = try nestedCallLine(arena, array_levels);
         try std.testing.expectError(error.MalformedRequest, parseRequest(arena, line));
     }
@@ -1007,8 +1244,8 @@ test "a call request whose arguments nest at the limit parses and round-trips" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // `arguments` itself is level 1, plus `json_depth.max_depth - 1` array levels.
-    const line = try nestedCallLine(arena, json_depth.max_depth - 1);
+    // `arguments` itself is level 1, plus `max_arguments_depth - 1` array levels.
+    const line = try nestedCallLine(arena, max_arguments_depth - 1);
     const parsed = try parseRequest(arena, line);
     const token = parsed.token orelse return error.TestExpectedToken;
     var out: std.Io.Writer.Allocating = .init(arena);
@@ -1025,7 +1262,7 @@ test "a request line nested one level past the limit is refused, even outside ar
 
     // The envelope object is level 1 of the line, so the line takes
     // `json_depth.max_depth` array levels after it, and one more is refused.
-    for ([_]usize{ json_depth.max_depth, json_depth.max_depth + 1 }) |array_levels| {
+    for ([_]usize{ max_request_depth - 1, max_request_depth }) |array_levels| {
         var out: std.Io.Writer.Allocating = .init(arena);
         const hex = tokenHex(@splat(0xab));
         try out.writer.print("{{\"v\":1,\"token\":\"{s}\",\"op\":\"list\",\"server\":\"s\",\"extra\":", .{&hex});
@@ -1033,7 +1270,7 @@ test "a request line nested one level past the limit is refused, even outside ar
         try out.writer.splatByteAll(']', array_levels);
         try out.writer.writeAll("}");
         const line = out.written();
-        if (array_levels == json_depth.max_depth) {
+        if (array_levels == max_request_depth - 1) {
             _ = try parseRequest(arena, line);
         } else {
             try std.testing.expectError(error.MalformedRequest, parseRequest(arena, line));

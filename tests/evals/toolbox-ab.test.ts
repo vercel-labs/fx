@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RecordedRequest } from "./prompt-cache-ab";
@@ -8,12 +8,15 @@ import {
   TASKS,
   loadToolboxAbConfigFromEnv,
   mainAgentRequests,
+  runTask,
   runToolboxAbComparison,
   sideTotals,
   summarizeConversation,
+  taskEnvs,
   writeTaskFixture,
   type ConversationSummary,
 } from "./toolbox-ab";
+import { buildTmuxLaunchCommand } from "../e2e/tmux-helpers";
 
 const tools = (...names: string[]) => names.map((name) => ({ name, description: `${name} tool` }));
 let seq = 0;
@@ -121,6 +124,130 @@ describe("toolbox A/B helpers", () => {
     expect(config.models).toEqual(["a/b", "c/d"]);
     expect(config.tasks.map((t) => t.name)).toEqual(["skill", "many"]);
     expect(config.timeoutMs).toBe(400000);
+  });
+
+  test("a credential that the task sets itself wins over the shell's, for the TUI task as for fx ask", () => {
+    const shell = { PATH: "/usr/bin", AI_GATEWAY_API_KEY: "shell-key", VERCEL_OIDC_TOKEN: "shell-oidc", FX_TEST_RUNNER_CANARY: "1" };
+    const env = taskEnvs({ HOME: "/tmp/example", AI_GATEWAY_API_KEY: "own-key" }, shell);
+    expect(env.tui.AI_GATEWAY_API_KEY).toBe("own-key");
+    expect(env.ask.AI_GATEWAY_API_KEY).toBe("own-key");
+    // A credential the task does not set still comes from the shell.
+    expect(env.tui.VERCEL_OIDC_TOKEN).toBe("shell-oidc");
+    expect(env.ask.VERCEL_OIDC_TOKEN).toBe("shell-oidc");
+    expect(env.tui.FX_PERMISSION_MODE).toBe("auto");
+  });
+
+  test("the TUI task's launch script holds only the task's own names, and fx ask's env is fxChildEnv's", () => {
+    const shell = {
+      PATH: "/usr/bin",
+      OTHER_SHELL_SECRET: "leak-sentinel-value",
+      AI_GATEWAY_API_KEY: "shell-gateway-key",
+      FX_TEST_RUNNER_CANARY: "1",
+    };
+    const own = { HOME: "/tmp/example", NO_COLOR: "1", FX_MODEL: "fake/model" };
+    const env = taskEnvs(own, shell);
+    const built = buildTmuxLaunchCommand({
+      cmd: "/bin/true",
+      cwd: "/tmp/example",
+      env: env.tui,
+      exitStatusPath: "/tmp/example.exit",
+      launchScriptPath: "/tmp/example.launch.sh",
+      inheritedEnv: shell,
+    });
+    // The launch script stays in the temp folder if the test process dies.
+    expect(built.launchScript).not.toContain("OTHER_SHELL_SECRET");
+    expect(built.launchScript).not.toContain("leak-sentinel-value");
+    expect(built.launchScript).not.toContain("PATH=/usr/bin");
+    expect(built.launchScript).toContain("FX_PERMISSION_MODE=auto");
+    expect(built.launchScript).toContain("FX_MODEL=fake/model");
+    // A live model needs the shell's key, which goes to tmux, never to the script.
+    expect(built.launchScript).not.toContain("shell-gateway-key");
+    expect(built.sessionEnvArgs).toEqual(["-e", "AI_GATEWAY_API_KEY=shell-gateway-key"]);
+    // fx ask starts through node's spawn, so it gets the whole environment.
+    expect(env.ask).toMatchObject({
+      PATH: "/usr/bin",
+      OTHER_SHELL_SECRET: "leak-sentinel-value",
+      AI_GATEWAY_API_KEY: "shell-gateway-key",
+      HOME: "/tmp/example",
+      FX_MODEL: "fake/model",
+    });
+    expect(env.ask.FX_PERMISSION_MODE).toBeUndefined();
+  });
+
+  test("runTask removes its /tmp root and stops any started proxy when setup throws", async () => {
+    const prefix = "fx-toolbox-ab-many-";
+    const before = new Set(readdirSync("/tmp").filter((name) => name.startsWith(prefix)));
+    const manyTask = TASKS.find((t) => t.name === "many")!;
+
+    await expect(
+      runTask(manyTask, {
+        binary: "/nonexistent",
+        side: "test",
+        model: "fake/model",
+        timeoutMs: 1_000,
+        get manyUrl(): string {
+          throw new Error("forced-toolbox-setup-throw");
+        },
+      }),
+    ).rejects.toThrow("forced-toolbox-setup-throw");
+
+    await expect(
+      runTask(manyTask, {
+        binary: "/nonexistent",
+        side: "test",
+        manyUrl: "http://127.0.0.1:1/s/0/mcp",
+        timeoutMs: 1_000,
+        get model(): string {
+          throw new Error("forced-toolbox-post-proxy-throw");
+        },
+      }),
+    ).rejects.toThrow("forced-toolbox-post-proxy-throw");
+
+    const leaked = readdirSync("/tmp").filter((name) => name.startsWith(prefix) && !before.has(name));
+    expect(leaked).toEqual([]);
+  });
+
+  test("runTask removes its /tmp root and preserves original error when proxy.stop throws", async () => {
+    const prefix = "fx-toolbox-ab-many-";
+    const before = new Set(readdirSync("/tmp").filter((name) => name.startsWith(prefix)));
+    const manyTask = TASKS.find((t) => t.name === "many")!;
+    const origServe = Bun.serve;
+    let stopCalls = 0;
+    (Bun as unknown as { serve: typeof Bun.serve }).serve = ((...args: Parameters<typeof Bun.serve>) => {
+      const server = origServe(...args);
+      return new Proxy(server, {
+        get(target, prop) {
+          if (prop === "stop") {
+            return (...stopArgs: Parameters<typeof server.stop>) => {
+              stopCalls += 1;
+              target.stop(...stopArgs);
+              throw new Error(`forced-toolbox-proxy-stop-${stopCalls}`);
+            };
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    }) as typeof Bun.serve;
+
+    try {
+      await expect(
+        runTask(manyTask, {
+          binary: "/nonexistent",
+          side: "test",
+          manyUrl: "http://127.0.0.1:1/s/0/mcp",
+          timeoutMs: 1_000,
+          get model(): string {
+            throw new Error("orig-toolbox-err");
+          },
+        }),
+      ).rejects.toThrow("orig-toolbox-err");
+    } finally {
+      (Bun as unknown as { serve: typeof Bun.serve }).serve = origServe;
+    }
+
+    expect(stopCalls).toBe(1);
+    expect(readdirSync("/tmp").filter((name) => name.startsWith(prefix) && !before.has(name))).toEqual([]);
   });
 });
 

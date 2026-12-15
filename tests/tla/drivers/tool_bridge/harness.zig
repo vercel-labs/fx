@@ -3,11 +3,12 @@
 //! tests/tla/drivers/tool_bridge/.
 //!
 //! The driver copies this file to the root of a work folder that holds a copy
-//! of src/, so each import below is a real file of this tree. The bridge core
+//! of src/, so each import below is a real file of this tree; it builds with
+//! a `build_options` module that the driver writes. The bridge core
 //! (`core.zig`), the file change (`file_mutation.zig` prepare and apply, with
 //! its file-changed check), and the change tracker (`change_tracker.zig`) run
 //! as written. The rest is glue that stands where `bridge.zig` (the prompt
-//! re-check in `authorizeGated`, the withdraw and cancel effects) and
+//! re-check in `gatedCheck`, the withdraw and cancel effects) and
 //! `tool_runtime.zig` (the file authorization and the publish after a commit)
 //! stand, and the environment of the model: the program's own writes, another
 //! process's write, the program's end or kill, and the socket hang-up.
@@ -36,6 +37,10 @@ const file_name = "app.txt";
 const token_main: core.Token = @splat(0x11);
 const token_child: core.Token = @splat(0x22);
 const child_owner: core.OwnerId = @fromBackingInt(@intCast(1));
+/// The bridge's own registration acts for agent 0, which no agent gets, as
+/// in `bridge.zig`; the program acts for agent 1, in the bridge's own chat.
+const main_agent: core.AgentId = @fromBackingInt(0);
+const child_agent: core.AgentId = @fromBackingInt(1);
 
 const Stage = enum { none, sent, prepared, prompt, allowed, denied, applied, stale, dropped };
 const Prog = enum { running, ended, killed };
@@ -121,9 +126,14 @@ const Harness = struct {
     }
 
     fn runCore(self: *Harness, event: core.Event) anyerror!void {
-        const out = core.step(self.state, event);
-        self.state = out.state;
+        const out = core.step(&self.state, event);
         for (out.effects()) |effect| try self.onEffect(effect);
+    }
+
+    /// Whether the request still waits for its permission check, as
+    /// `bridge.zig` `gatedCheck` asks before it opens a prompt.
+    fn awaitingPermission(self: *const Harness, id: core.RequestId) bool {
+        return core.stageOf(&self.state, id) == .authorizing;
     }
 
     /// The shell's side of each effect the core returns.
@@ -142,12 +152,14 @@ const Harness = struct {
             },
             .reply => |reply| try self.runCore(.{ .reply_done = .{ .id = reply.id, .delivery = .delivered } }),
             .log => |log| try self.note("dropped: {s}", .{@tagName(log.drop)}),
+            // The harness sends no context request, so no answer is due.
+            .answer => return error.UnexpectedAnswer,
         }
     }
 
     fn start(self: *Harness) anyerror!void {
-        try self.runCore(.{ .started = token_main });
-        try self.runCore(.{ .owner_added = .{ .owner = child_owner, .token = token_child } });
+        try self.runCore(.{ .started = .{ .token = token_main, .agent = main_agent } });
+        try self.runCore(.{ .owner_added = .{ .owner = child_owner, .token = token_child, .agent = child_agent, .session = core.main_session } });
     }
 
     fn denyLeft(self: *Harness, k: usize) anyerror!void {
@@ -169,7 +181,7 @@ const Harness = struct {
     /// file authorization does after the bridge's prompt re-check.
     fn prepare(self: *Harness, k: usize) anyerror!bool {
         if (self.reqs[k].stage != .sent) return false;
-        if (!core.awaitingPermission(&self.state, self.reqs[k].core_id.?)) {
+        if (!self.awaitingPermission(self.reqs[k].core_id.?)) {
             try self.denyLeft(k);
             return true;
         }
@@ -218,7 +230,7 @@ const Harness = struct {
     /// The shell opens the prompt only if the request still waits for it.
     fn ask(self: *Harness, k: usize) anyerror!bool {
         if (self.reqs[k].stage != .prepared or self.prompt != 0) return false;
-        if (!core.awaitingPermission(&self.state, self.reqs[k].core_id.?)) {
+        if (!self.awaitingPermission(self.reqs[k].core_id.?)) {
             try self.denyLeft(k);
             return true;
         }
@@ -455,7 +467,7 @@ pub fn main(init: std.process.Init) !void {
         .alloc = arena,
         .root = root,
         .path = try std.Io.Dir.path.join(arena, &.{ root, file_name }),
-        .state = core.State.init(core.default_capacity),
+        .state = core.State.init(core.default_capacity, core.max_entries),
     };
 
     var in_buffer: [64 * 1024]u8 = undefined;

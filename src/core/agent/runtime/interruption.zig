@@ -49,10 +49,14 @@ pub fn persistInterruptedTurnOnce(
     );
 }
 
-pub fn persistCompactionInterruptedTurnOnce(
+/// Persists a turn the person cancelled while `origin` ran, such as its
+/// compaction, with the reply text it showed.
+pub fn persistCancelledTurnOnce(
     hooks: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
     job: QueuedPrompt,
+    partial_assistant: []const u8,
+    origin: types.CancellationOrigin,
     completed_tool_names: [][]u8,
     persisted: *bool,
     trace_ctx: TraceContext,
@@ -64,7 +68,7 @@ pub fn persistCompactionInterruptedTurnOnce(
         hooks,
         finalization,
         job,
-        null,
+        partial_assistant,
         null,
         completed_tool_names,
         persisted,
@@ -74,7 +78,7 @@ pub fn persistCompactionInterruptedTurnOnce(
         terminal_materializing,
         null,
         null,
-        .compaction,
+        origin,
     );
 }
 
@@ -145,6 +149,13 @@ pub fn persistInterruptedWaitTurnOnce(
     );
 }
 
+/// What the person's cancel of this turn decided its "Cancelled" line asks,
+/// so the saved turn shows the same line on resume.
+fn cancelQuestion(hooks: *const AgentRuntimeDeps, finalization: *const TurnFinalizationGuard) types.CancelQuestion {
+    const decided = hooks.cancel_question orelse return .ask;
+    return decided(hooks.ctx, finalization.turn_id);
+}
+
 fn persistInterruptedTurnWithPresentation(
     hooks: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
@@ -192,7 +203,7 @@ fn persistInterruptedTurnWithPresentation(
         );
         defer if (assistant.presentation) |text| std.heap.c_allocator.free(text);
         const turn: HistoryTurn = .{ .interrupted = .{
-            .user = .{ .text = job.prompt, .images = job.images, .work_id = job.work_id, .author = job.author },
+            .user = .{ .text = job.prompt, .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
             .assistant = @constCast(assistant.history),
             .tool_call = durable_active_tool_call,
             .completed_tool_names = completed_tool_names,
@@ -200,6 +211,8 @@ fn persistInterruptedTurnWithPresentation(
             .cancelled_command = cancelled_command,
             .cancelled_wait = cancelled_wait,
             .cancellation_origin = cancellation_origin,
+            .cancel_question = cancelQuestion(hooks, finalization),
+            .saved_execution = finalization.savedExecution(full_execution),
         } };
         const finished = try types.dupeFinishedPrompt(
             std.heap.c_allocator,
@@ -216,6 +229,7 @@ fn persistInterruptedTurnWithPresentation(
             propagation_error = err;
         };
         try traceInterruptedPersistence(
+            std.heap.c_allocator,
             job,
             assistant.history,
             active_tool_call,
@@ -236,7 +250,7 @@ fn persistInterruptedTurnWithPresentation(
 
     persisted.* = true;
     const turn: HistoryTurn = .{ .interrupted = .{
-        .user = .{ .text = job.prompt, .images = job.images, .work_id = job.work_id, .author = job.author },
+        .user = .{ .text = job.prompt, .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
         .assistant = if (partial_assistant) |text| if (text.len > 0) @constCast(text) else null else null,
         .tool_call = durable_active_tool_call,
         .completed_tool_names = completed_tool_names,
@@ -244,6 +258,8 @@ fn persistInterruptedTurnWithPresentation(
         .cancelled_command = cancelled_command,
         .cancelled_wait = cancelled_wait,
         .cancellation_origin = cancellation_origin,
+        .cancel_question = cancelQuestion(hooks, finalization),
+        .saved_execution = finalization.savedExecution(full_execution),
     } };
 
     var propagation_error: ?anyerror = null;
@@ -251,6 +267,7 @@ fn persistInterruptedTurnWithPresentation(
         propagation_error = err;
     };
     try traceInterruptedPersistence(
+        std.heap.c_allocator,
         job,
         partial_assistant,
         active_tool_call,
@@ -274,8 +291,26 @@ pub fn persistFailedPartialTurnOnce(
     current_turn_messages: []const types.ChatMessage,
     terminal_materializing: *bool,
 ) !void {
-    if (persisted.*) return;
     if (partial_assistant.len == 0) return;
+    try persistFailedTurnOnce(hooks, finalization, job, partial_assistant, persisted, trace_ctx, current_turn_messages, terminal_materializing);
+}
+
+/// Saves the turn as interrupted with a failed terminal reason, with or
+/// without partial text, and with the user's message and the turn's steps so
+/// far, so no launch finds it open. A turn that failed before the model wrote
+/// anything saves none; the crash-loop guard saves the text its earlier run
+/// wrote, as a cancel before the first step does.
+pub fn persistFailedTurnOnce(
+    hooks: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    job: QueuedPrompt,
+    partial_assistant: []const u8,
+    persisted: *bool,
+    trace_ctx: TraceContext,
+    current_turn_messages: []const types.ChatMessage,
+    terminal_materializing: *bool,
+) !void {
+    if (persisted.*) return;
 
     const full_execution = try runtime_execution_memory.buildInterruptedExecutionMemory(
         std.heap.c_allocator,
@@ -312,10 +347,11 @@ fn persistFailedTurn(
     terminal_materializing.* = true;
 
     const turn: HistoryTurn = .{ .interrupted = .{
-        .user = .{ .text = job.prompt, .images = job.images, .work_id = job.work_id, .author = job.author },
+        .user = .{ .text = job.prompt, .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id },
         .assistant = if (std.mem.trim(u8, partial_assistant, " \t\r\n").len > 0) @constCast(partial_assistant) else null,
         .execution = execution,
         .terminal_reason = .failed,
+        .saved_execution = finalization.savedExecution(full_execution),
     } };
     const finished = try types.dupeFinishedPrompt(
         std.heap.c_allocator,
@@ -349,14 +385,16 @@ fn persistFailedTurn(
 }
 
 fn traceInterruptedPersistence(
+    alloc: Allocator,
     job: QueuedPrompt,
     partial_assistant: ?[]const u8,
     active_tool_call: ?ToolCall,
     completed_tool_names: [][]u8,
     trace_ctx: TraceContext,
 ) !void {
-    const completed_tool_names_text = try runtime_telemetry.formatCompletedToolNamesCompact(std.heap.c_allocator, completed_tool_names);
-    defer std.heap.c_allocator.free(completed_tool_names_text);
+    if (!debug_trace.isScopeEnabled("agent") and !debug_trace.isScopeEnabled("interrupt")) return;
+    const completed_tool_names_text = try runtime_telemetry.formatCompletedToolNamesCompact(alloc, completed_tool_names);
+    defer alloc.free(completed_tool_names_text);
     debug_trace.logf("agent", "interrupted marker persisted prompt_bytes={d} partial_assistant_bytes={d} active_tool={s} completed_tool_count={d} completed_tool_names={s}", .{
         job.prompt.len,
         if (partial_assistant) |text| text.len else 0,
@@ -420,4 +458,131 @@ fn interruptPersistenceReason(partial_assistant: ?[]const u8, active_tool_call: 
         if (text.len > 0) return "partial_assistant_only";
     }
     return "no_assistant_output";
+}
+
+test "eb03: persistInterruptedTurnOnce and persistFailedPartialTurnOnce carry job.input_id to UserTurn.input_id" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    var fake = support.FakeAgentRuntimeDeps.init(alloc);
+    defer fake.deinit();
+    const deps = fake.deps();
+
+    const job: QueuedPrompt = .{
+        .author = .user,
+        .turn_id = 1,
+        .input_id = 91,
+        .prompt = @constCast("interrupted prompt"),
+        .images = &.{},
+        .model = @constCast("model"),
+        .api_key = @constCast("key"),
+        .permission_mode = .auto,
+        .history = &.{},
+        .grants = &.{},
+    };
+    const lc = support.testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, "/tmp");
+
+    // 1. retained_candidate branch
+    {
+        var guard = TurnFinalizationGuard.init(&deps, 1, lc);
+        defer guard.deinit();
+        var persisted = false;
+        var materializing = false;
+        try persistInterruptedTurnOnce(&deps, &guard, job, "partial", null, &.{}, &persisted, .{}, &.{}, "candidate", &materializing);
+    }
+    // 2. fallback branch (no retained_candidate)
+    {
+        var guard = TurnFinalizationGuard.init(&deps, 2, lc);
+        defer guard.deinit();
+        var persisted = false;
+        var materializing = false;
+        try persistInterruptedTurnOnce(&deps, &guard, job, "partial", null, &.{}, &persisted, .{}, &.{}, null, &materializing);
+    }
+    // 3. persistFailedPartialTurnOnce
+    {
+        var guard = TurnFinalizationGuard.init(&deps, 3, lc);
+        defer guard.deinit();
+        var persisted = false;
+        var materializing = false;
+        try persistFailedPartialTurnOnce(&deps, &guard, job, "partial", &persisted, .{}, &.{}, &materializing);
+    }
+
+    try std.testing.expectEqual(@as(usize, 3), fake.history_turns.items.len);
+    for (fake.history_turns.items) |turn| {
+        try std.testing.expectEqual(@as(?u64, 91), turn.interrupted.user.input_id);
+    }
+    try std.testing.expectEqual(@as(usize, 3), fake.finish_event_count);
+    try std.testing.expectEqual(@as(?u64, 91), fake.finish_user_input_id);
+}
+
+test "traceInterruptedPersistence skips formatting when off or filtered and gates agent vs interrupt" {
+    const io_mod = @import("../../shared/io.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const filtered_path = try std.Io.Dir.path.join(alloc, &.{ root, "filtered.log" });
+    defer alloc.free(filtered_path);
+    const agent_path = try std.Io.Dir.path.join(alloc, &.{ root, "agent.log" });
+    defer alloc.free(agent_path);
+    const interrupt_path = try std.Io.Dir.path.join(alloc, &.{ root, "interrupt.log" });
+    defer alloc.free(interrupt_path);
+
+    const job: QueuedPrompt = .{
+        .author = .user,
+        .turn_id = 4,
+        .input_id = 12,
+        .prompt = @constCast("interrupted prompt"),
+        .images = &.{},
+        .model = @constCast("model"),
+        .api_key = @constCast("key"),
+        .permission_mode = .auto,
+        .history = &.{},
+        .grants = &.{},
+    };
+    var tool_name = "shell".*;
+    var completed_names = [_][]u8{&tool_name};
+    const active_tool: ToolCall = .{
+        .id = @constCast("call_1"),
+        .name = @constCast("read_file"),
+        .arguments_json = @constCast("{}"),
+    };
+    const ctx: TraceContext = .{ .turn_id = 4, .step_id = 1 };
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    // Off: skips formatting allocation.
+    try traceInterruptedPersistence(std.testing.failing_allocator, job, "partial", active_tool, &completed_names, ctx);
+
+    // Unrelated scope: skips formatting allocation and writes nothing.
+    try debug_trace.configureForTestWithScopes(alloc, filtered_path, "mcp");
+    try traceInterruptedPersistence(std.testing.failing_allocator, job, "partial", active_tool, &completed_names, ctx);
+    debug_trace.shutdown();
+    const filtered_trace = try tmp.dir.readFileAlloc(std.testing.io, "filtered.log", alloc, .limited(1 << 16));
+    defer alloc.free(filtered_trace);
+    try std.testing.expectEqualStrings("", filtered_trace);
+
+    // agent only: emits [agent] lines and zero [interrupt] lines.
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, agent_path, "agent");
+    try traceInterruptedPersistence(alloc, job, "partial", active_tool, &completed_names, ctx);
+    debug_trace.shutdown();
+    const agent_trace = try tmp.dir.readFileAlloc(std.testing.io, "agent.log", alloc, .limited(1 << 16));
+    defer alloc.free(agent_trace);
+    try std.testing.expect(std.mem.find(u8, agent_trace, "[agent] interrupted marker persisted ") != null);
+    try std.testing.expect(std.mem.find(u8, agent_trace, "[agent] aborted tool output persisted call_id=call_1 name=read_file") != null);
+    try std.testing.expect(std.mem.find(u8, agent_trace, "[interrupt]") == null);
+
+    // interrupt only: emits [interrupt] lines and zero [agent] lines.
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, interrupt_path, "interrupt");
+    try traceInterruptedPersistence(alloc, job, "partial", active_tool, &completed_names, ctx);
+    debug_trace.shutdown();
+    const interrupt_trace = try tmp.dir.readFileAlloc(std.testing.io, "interrupt.log", alloc, .limited(1 << 16));
+    defer alloc.free(interrupt_trace);
+    try std.testing.expect(std.mem.find(u8, interrupt_trace, "[interrupt] event=interrupted_history_persisted ") != null);
+    try std.testing.expect(std.mem.find(u8, interrupt_trace, "[interrupt] event=interrupt_persisted ") != null);
+    try std.testing.expect(std.mem.find(u8, interrupt_trace, "[interrupt] event=aborted_tool_persisted ") != null);
+    try std.testing.expect(std.mem.find(u8, interrupt_trace, "[agent]") == null);
 }

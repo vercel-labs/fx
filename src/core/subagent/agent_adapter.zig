@@ -1,10 +1,11 @@
 const std = @import("std");
-const skill_contract = @import("../skills/skill_contract.zig");
 const skill_invocation = @import("../skills/skill_invocation.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
+const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
+const oauth_transport = @import("../auth/oauth_transport.zig");
 const secret = @import("../auth/secret.zig");
 const model_provider = @import("../config/model_provider.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
@@ -28,6 +29,7 @@ const gateway_error_format = @import("../shared/gateway_error_format.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const types = @import("../shared/types.zig");
+const session_usage = @import("../session_usage/session_usage.zig");
 const io_mod = @import("../shared/io.zig");
 const diff_mod = @import("../output/diff.zig");
 const domain = @import("domain.zig");
@@ -38,20 +40,11 @@ const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const tool_host = @import("tool_host.zig");
 const child_state = @import("child_state.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
+const permission_request = @import("../permissions/permission_request.zig");
+const mcp_call_capability = @import("../tool_bridge/tool_bridge.zig").capability;
+const mcp_call_bridge = @import("../tool_bridge/tool_bridge.zig").bridge;
 
 const Allocator = std.mem.Allocator;
-
-// A parent disable caps resumed children too; durable child opt-ins cannot bypass it.
-fn childUltrafastMode(parent_requested: bool, child_preference: bool) bool {
-    return parent_requested and child_preference;
-}
-
-test "Ultrafast parent disable caps durable child opt-ins" {
-    try std.testing.expect(childUltrafastMode(true, true));
-    try std.testing.expect(!childUltrafastMode(false, true));
-    try std.testing.expect(!childUltrafastMode(true, false));
-    try std.testing.expect(!childUltrafastMode(false, false));
-}
 
 fn childModelCapabilityResolver(
     parent: ?model_capabilities.Resolver,
@@ -67,7 +60,7 @@ pub const Config = struct {
     model_prompt_overlay: ?[]const u8 = null,
     skill_catalog: skill_invocation.Catalog = .{ .skills = &.{} },
     /// The built-in tools the parent offers through toolbox; the child offers
-    /// the same.
+    /// those of them its profile allows.
     toolbox_behind: []const []const u8 = &toolbox.default_behind,
     advertised_tool_names: []const []const u8 = &.{},
     advertised_functions: []const model_tool_schema.FunctionSchema = &.{},
@@ -79,6 +72,45 @@ pub const Config = struct {
     /// The parent's capture target while `experimental.workspace_capture` is
     /// on; the child's own session receives its captures (D98).
     workspace_capture: ?turn_capture.Target = null,
+    /// The parent's hooks runtime, or null when hooks run nowhere on this surface.
+    user_hooks: ?*runtime_lifecycle.UserHooksRuntime = null,
+    /// Whether only hooks a person trusted may run here. Always true in production; the default is the safe value.
+    hooks_trust_required: bool = true,
+    /// The surface's rule for the credential of a child's route, the one its
+    /// main agent uses. Without one, a child whose parent's credential does
+    /// not authorize its route reads that route's own sign-in.
+    route_credential: ?RouteCredential = null,
+    /// When the parent's credential in `tool_context` is due for a refresh;
+    /// null when never. Only `route_credential` reads it.
+    credential_refresh_after_ms: ?i64 = null,
+};
+
+pub const RouteCredentialError = auth_runtime.CredentialPreparationError || error{ProviderCredentialUnavailable};
+
+/// A credential a turn would send as it is.
+pub const CredentialInUse = struct {
+    source: ?types.CredentialSource,
+    token: []const u8,
+    refresh_after_ms: ?i64,
+};
+
+/// The credential for a child's route. ACP gives its main agent's rule
+/// (`server.prepareChildCredentialForRoute`), so a libfx child sends the host
+/// marker on a route its host manages and the host's key on Gateway.
+pub const RouteCredential = struct {
+    context: *anyopaque,
+    /// `copy` is the parent's credential as the child holds it, the one it
+    /// sends unless its route needs another; null keeps it. A value is the
+    /// caller's, allocated with `alloc`. A sign-in refresh goes through
+    /// `transport`, which the child's cancel stops.
+    /// `error.ProviderCredentialUnavailable` means the route has no credential.
+    prepare_fn: *const fn (
+        context: *anyopaque,
+        alloc: Allocator,
+        transport: oauth_transport.Provider,
+        provider: model_provider.ProviderId,
+        copy: CredentialInUse,
+    ) RouteCredentialError!?credentials.Credential,
 };
 
 const Context = struct {
@@ -91,6 +123,12 @@ const Context = struct {
     output_tokens: u64 = 0,
     turn_outcome: ?types.TurnPresentationOutcome = null,
     refreshed_credential: ?credentials.Credential = null,
+    /// Guards the sign-in in `config.tool_context`, which a refresh on the
+    /// run's thread replaces while a command's `fx mcp call` reads it.
+    credential_mutex: std.Io.Mutex = .init,
+    /// This run as the agent its commands' `fx mcp call` acts for, or 0
+    /// where no bridge exists (`McpCallRun`).
+    mcp_call: McpCallRun = .{},
 
     fn toolContext(self: *Context) tool_runtime.Context {
         var result = self.config.tool_context;
@@ -106,17 +144,15 @@ const Context = struct {
         result.permission_state_override = &self.admission.permission_state;
         result.advertised_dynamic_tool_names = self.admission.integration_names;
         result.mcp_access = if (self.admission.mcp_view) |*view|
-            .{ .scoped = .{
-                .captured = view,
-                .admission_authority_generation = self.admission.authority_generation,
-                .live = .{ .context = self, .resolve_fn = resolveLiveMcpView },
-            } }
+            .{ .scoped = .{ .captured = view } }
         else
             .disabled;
         result.subagent_host = self.config.host;
         result.subagent_caller_id = self.turn.child_id;
         result.session_child_capability = self.turn.childCapability() catch null;
         result.interactive = false;
+        result.questions_go_to_parent = true;
+        result.remote_setup_allowed = false;
         result.output_chunk_ctx = self;
         result.on_output_chunk = pushLiveOutputChunk;
         // A child's tool calls are no rows of the parent's, so neither are
@@ -136,16 +172,108 @@ const Context = struct {
             .session_id = self.turn.child_id,
             .subagent_id = self.subagent_id,
         };
+        // Every child of this engine is in the one host of the chat's agent
+        // (`subagent_host` above), so its own name is its whole path.
+        result.program_identity = .{
+            .session_id = self.config.tool_context.programIdentity().session_id,
+            .agent = self.turn.child_name,
+        };
+        result.agent_trace = .{ .kind = .subagent, .parent_session_id = self.admission.parent_id };
+        if (childProfile(self.turn.live_authority, self.turn.child_id)) |profile| {
+            result.profile_allows_skill = profiles.allowsTool(profile, "skill", self.config.toolbox_behind);
+            result.profile_allows_edit_file = profiles.allowsTool(profile, "edit_file", self.config.toolbox_behind);
+            result.profile_allows_write_file = profiles.allowsTool(profile, "write_file", self.config.toolbox_behind);
+            result.profile_allows_web_fetch = profiles.allowsTool(profile, "web_fetch", self.config.toolbox_behind);
+            result.profile_allows_web_search = profiles.allowsTool(profile, "web_search", self.config.toolbox_behind);
+            result.profile_allows_read_file = profiles.allowsTool(profile, "read_file", self.config.toolbox_behind);
+            result.profile_allows_ask_user_question = profiles.allowsTool(profile, "ask_user_question", self.config.toolbox_behind);
+        }
+        // Never the parent's: the child's commands act for the child.
+        result.mcp_call_agent = if (self.mcp_call.id != 0)
+            .{ .context = @ptrCast(self), .id = self.mcp_call.id, .open_fn = openMcpCall }
+        else
+            null;
         return result;
     }
+};
 
-    fn resolveLiveMcpView(
+/// A subagent's run outside the terminal app, as the agent its commands'
+/// `fx mcp call` acts for. The child is checked by its parent only inside a
+/// run, whose context lives as long as the run, so each run is an agent of
+/// its own: during it, a command's call is checked as the child's own direct
+/// call then, and asks the parent as such a call does; when it ends, the
+/// bridge lets the calls of its commands go, and a later call is refused.
+const McpCallRun = struct {
+    id: u32 = 0,
+    /// Set when the run ends, before the bridge hears it.
+    ended: std.atomic.Value(bool) = .init(false),
+    /// Requests that ask the parent now.
+    asking: std.atomic.Value(u32) = .init(0),
+
+    fn start(self: *McpCallRun) void {
+        if (comptime !mcp_call_bridge.supported) return;
+        self.id = mcp_call_capability.nextAgentId();
+    }
+
+    /// The run ends: a request that asks the parent hears no answer, and this
+    /// returns once no request of the run's commands uses the run.
+    fn end(self: *McpCallRun, turn: *execution.TurnContext) void {
+        if (comptime !mcp_call_bridge.supported) return;
+        if (self.id == 0) return;
+        self.ended.store(true, .seq_cst);
+        if (self.asking.load(.seq_cst) > 0) {
+            debug_trace.logf("mcp-call", "subagent run ended while a command's fx mcp call asked its parent; the question is dropped dropped=bridge_approval", .{});
+            // The run's own work is done, and the run's worker ends with it.
+            // A hosted run's worker is the app's child agent's, which the
+            // app's own end of the agent stops.
+            if (turn.hosted_worker == null) turn.worker.requestStop();
+        }
+        mcp_call_bridge.agentEnded(self.id);
+    }
+};
+
+/// Runs on a bridge thread: one request's check and call, built from the
+/// run's context now, with its own copy of the sign-in.
+fn openMcpCall(raw: *anyopaque, arena: Allocator, opening: mcp_call_capability.Opening) anyerror!mcp_call_capability.Capability {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    if (context.mcp_call.ended.load(.seq_cst)) return error.AgentEnded;
+    var ctx = blk: {
+        context.credential_mutex.lockUncancelable(io_mod.getIo());
+        defer context.credential_mutex.unlock(io_mod.getIo());
+        var ctx = context.toolContext();
+        ctx.api_key = try arena.dupe(u8, ctx.api_key);
+        ctx.gateway_team = if (ctx.gateway_team) |team| try arena.dupe(u8, team) else null;
+        ctx.account_id = if (ctx.account_id) |id| try arena.dupe(u8, id) else null;
+        break :blk ctx;
+    };
+    // Its prompts go to the parent, as the child's own direct calls' do.
+    const asker = try arena.create(RunAsker);
+    asker.* = .{ .context = context };
+    ctx.permission_prompter = .{ .context = @ptrCast(asker), .request_fn = RunAsker.request };
+    // No command of its own, and no part of the run's cancel.
+    ctx.mcp_call_agent = null;
+    ctx.cancel_flag = null;
+    return tool_runtime.openBridgeRequest(arena, .{ .ctx = ctx }, opening);
+}
+
+/// The child's prompter, which a run's end can stop (`McpCallRun.end`).
+const RunAsker = struct {
+    context: *Context,
+
+    fn request(
         raw: *anyopaque,
         alloc: Allocator,
-    ) !tool_mcp_runtime.ResolvedLiveView {
-        const self: *Context = @ptrCast(@alignCast(raw));
-        var authority = try self.turn.resolveLiveAuthority(alloc);
-        return execution.liveMcpViewFrom(alloc, &authority);
+        request_value: permission_request.PermissionRequest,
+        call: types.ToolCall,
+        review: ?*const diff_mod.FileReview,
+        grants: ?[]const types.PermissionGrant,
+    ) anyerror!permission_request.OwnedPermissionResponse {
+        const self: *RunAsker = @ptrCast(@alignCast(raw));
+        const bridge_run = &self.context.mcp_call;
+        _ = bridge_run.asking.fetchAdd(1, .seq_cst);
+        defer _ = bridge_run.asking.fetchSub(1, .seq_cst);
+        if (bridge_run.ended.load(.seq_cst)) return error.PermissionPromptUnavailable;
+        return self.context.turn.permissionPrompter().request(alloc, request_value, call, review, grants);
     }
 };
 
@@ -166,34 +294,70 @@ pub fn run(
     routed_config.tool_context.agent_stream_provider = provider.agent_stream_or_unavailable();
     routed_config.tool_context.permission_reviewer_provider = provider.permission_reviewer;
     routed_config.tool_context.auto_classifier = auto_classifier.Classifier.disabled();
-    if (admission.provider == .configured or !model_provider.authorizesCredential(
+    // The child's cancel ends its refresh before the refresh sends.
+    var transport: oauth_transport.Cancellable = .{
+        .inner = config.tool_context.oauth_transport,
+        .cancel_flag = cancel,
+        .cancel_until_sent = true,
+    };
+    if (config.route_credential) |rule| {
+        const copy: CredentialInUse = .{
+            .source = config.tool_context.credential_source,
+            .token = config.tool_context.api_key,
+            .refresh_after_ms = config.credential_refresh_after_ms,
+        };
+        routed_credential = rule.prepare_fn(rule.context, turn.alloc, transport.provider(), admission.provider, copy) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Cancelled => return error.Cancelled,
+            error.ProviderCredentialUnavailable => {
+                turn.setFailureDiagnostic("model_credential_missing", admission.model);
+                return error.ProviderFailed;
+            },
+            else => {
+                turn.setFailureDiagnostic("model_credential_resolution_failed", @errorName(err));
+                return error.ProviderFailed;
+            },
+        };
+    } else if (admission.provider == .configured or !model_provider.authorizesCredential(
         admission.provider,
         config.tool_context.credential_source,
     )) {
         routed_credential = auth_runtime.prepareCredential(
             turn.alloc,
-            config.tool_context.oauth_transport,
+            transport.provider(),
             config.tool_context.secret_store,
             admission.provider,
             config.tool_context.credential_source,
         ) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (err == error.Cancelled) return error.Cancelled;
             turn.setFailureDiagnostic("model_credential_resolution_failed", @errorName(err));
             return error.ProviderFailed;
         };
-        const credential = if (routed_credential) |*value| value else {
+        if (routed_credential == null) {
             turn.setFailureDiagnostic("model_credential_missing", admission.model);
             return error.ProviderFailed;
-        };
+        }
+    }
+    if (routed_credential) |*credential| {
         routed_config.tool_context.api_key = credential.token;
         routed_config.tool_context.gateway_team = credential.gatewayTeam();
         routed_config.tool_context.credential_source = credential.source;
         routed_config.tool_context.account_id = credential.accountId();
     }
-    const ultrafast_mode = childUltrafastMode(config.tool_context.ultrafast_mode, admission.ultrafast_mode);
+    // The child's turn starts from its parent's settings, with the effort its
+    // admission chose; it has no fast mode of its own here, so it keeps its
+    // parent's. A parent without ultrafast caps a resumed child's saved
+    // choice of it. The copy owns its lists, in the run's arena.
+    const parent_settings = config.tool_context.agent_settings;
+    const child_settings = try worker_runtime.AgentTurnSettings.forChild(arena, parent_settings, .{
+        .effort = admission.effort,
+        .fast_mode = parent_settings.fast_mode,
+        .ultrafast_allowed = admission.ultrafast_mode,
+    });
     routed_config.tool_context.model = admission.model;
     routed_config.tool_context.provider = admission.provider;
-    routed_config.tool_context.ultrafast_mode = ultrafast_mode;
+    routed_config.tool_context.agent_settings = child_settings;
     routed_config.tool_context.provider_capabilities = config.provider_set.select(admission.provider).capabilities;
     debug_trace.logf(
         "subagent",
@@ -217,6 +381,11 @@ pub fn run(
         return error.ProviderFailed;
     }
     defer turn.workerRuntime().finishProcessing();
+    // The run's worker runs only this work, and its begin spent the worker's
+    // own cancel: a stop that came first still holds the work's flag, so
+    // the turn begins stopped (R2.4). The child's session keeps the stop
+    // by the slot's flag (`watchChildCancel`).
+    if (cancel.load(.seq_cst)) turn.workerRuntime().requestCancel();
     var context = Context{
         .config = routed_config,
         .turn = turn,
@@ -224,7 +393,14 @@ pub fn run(
         .cancel = cancel,
         .subagent_id = trace_context.subagent_id,
     };
+    // The parent's runtime outlives this frame, as the one `fx acp` holds does, so a command this run
+    // yielded must not call back into `context` after return.
     defer if (context.refreshed_credential) |*credential| credential.deinit(turn.alloc);
+    // Declared after the deinit above, so it runs first: no field of `context` changes before it is detached.
+    defer if (routed_config.tool_context.managed_executions) |runtime| runtime.detachOutputContext(@ptrCast(&context));
+    context.mcp_call.start();
+    // Declared last, so it runs first: the calls of the run's commands use `context`.
+    defer context.mcp_call.end(turn);
     turn.workspace_capture = config.workspace_capture;
     turn.capture_cancel = cancel;
     turn.beginTurn() catch |err| {
@@ -235,41 +411,33 @@ pub fn run(
     // The child has done work in this run, whatever its replies report: the
     // run's `subagents` result lists it (`usage_ledger.zig`).
     if (turn.child_id) |child_id| try config.host.noteChildTurnStarted(child_id, turn.child_name);
-    const history = turn.sessionRuntime().snapshotHistory(arena) catch return error.OutOfMemory;
+    const history = try turn.sessionRuntime().snapshotHistory(arena);
     const prompt = worker_runtime.QueuedPrompt{
         .turn_id = trace_context.turn_id,
-        .prompt = arena.dupe(u8, message.content) catch return error.OutOfMemory,
+        // The parent's message opens the child's turn. The child trusts only
+        // the user's words the parent passes down in the config below.
+        .author = .parent,
+        .prompt = try arena.dupe(u8, message.content),
         .images = &.{},
-        .model = arena.dupe(u8, admission.model) catch return error.OutOfMemory,
+        .model = try arena.dupe(u8, admission.model),
+        // The child's own provider decides its routing, not its parent's
+        // (`AgentTurnSettings.gatewayRouting`).
         .provider = admission.provider,
-        .api_key = arena.dupe(u8, routed_config.tool_context.api_key) catch return error.OutOfMemory,
+        .api_key = try arena.dupe(u8, routed_config.tool_context.api_key),
         .gateway_team = if (routed_config.tool_context.gateway_team) |team|
-            arena.dupe(u8, team) catch return error.OutOfMemory
+            try arena.dupe(u8, team)
         else
             null,
         .credential_source = routed_config.tool_context.credential_source,
         .account_id = if (routed_config.tool_context.account_id) |account_id|
-            arena.dupe(u8, account_id) catch return error.OutOfMemory
+            try arena.dupe(u8, account_id)
         else
             null,
         .permission_mode = admission.permission_mode,
         .history = history,
         .unversioned_history_count = turn.sessionRuntime().unversionedHistoryEnd(),
-        .root_user_intent_context = if (message.root_user_intent_context.len > 0)
-            arena.dupe(u8, message.root_user_intent_context) catch return error.OutOfMemory
-        else
-            &.{},
-        .grants = types.dupePermissionGrantSlice(arena, admission.grants) catch return error.OutOfMemory,
-        .agent_settings = .{
-            .max_tool_result_bytes = config.tool_context.max_tool_result_bytes,
-            .auto_compact_percent = config.tool_context.auto_compact_percent,
-            .first_call_tool_choice = config.tool_context.first_call_tool_choice,
-            .fast_mode = config.tool_context.fast_mode,
-            .ultrafast_mode = ultrafast_mode,
-            .effort = admission.effort,
-            .provider_order = if (admission.provider == .gateway) config.tool_context.provider_order else &.{},
-            .provider_strict = admission.provider == .gateway and config.tool_context.provider_strict,
-        },
+        .grants = try types.dupePermissionGrantSlice(arena, admission.grants),
+        .agent_settings = child_settings,
     };
     // The profile the child started in, cached when its admission resolved.
     // The child is shown only the built-in tools it allows, the ones its live
@@ -287,15 +455,23 @@ pub fn run(
         config.tool_context.tool_registry,
         .{ .profile = .{ .value = profile, .behind = config.toolbox_behind } },
     );
+    // Its toolbox lists, finds, and opens only the tools behind it that the
+    // profile allows, as it is sent only those it allows directly.
+    const child_behind = try childToolNames(
+        arena,
+        config.toolbox_behind,
+        config.tool_context.tool_registry,
+        .{ .profile = .{ .value = profile, .behind = config.toolbox_behind } },
+    );
     // This engine never gives a child subagents of its own, so main
     // started every child it runs.
-    const child_system_prompt = childSystemPrompt(
+    const child_system_prompt = try childSystemPrompt(
         arena,
         profile,
         config.system_prompt,
         .{ .name = turn.child_name orelse turn.child_id orelse "subagent", .parent = profiles.main_name },
         message.system_prompt_overlay,
-    ) catch return error.OutOfMemory;
+    );
     debug_trace.eventf(
         "subagent",
         "trace_identity",
@@ -325,12 +501,20 @@ pub fn run(
                 .subagent_id = trace_context.subagent_id,
             },
             .outcome_allocator = turn.alloc,
+            .user_hooks = config.user_hooks,
+            .trust_required = config.hooks_trust_required,
+            .parent_session_id = admission.parent_id,
+            // The same chat and name as the child's programs get (`Context.toolContext`).
+            .program_identity = .{
+                .session_id = config.tool_context.programIdentity().session_id,
+                .agent = turn.child_name,
+            },
         },
         .{
             .system_prompt = child_system_prompt,
             .model_prompt_overlay = config.model_prompt_overlay,
             .skill_catalog = config.skill_catalog,
-            .toolbox_behind = config.toolbox_behind,
+            .toolbox_behind = child_behind,
             .toolbox_mcp_servers = try viewServerNames(
                 arena_for_toolbox,
                 if (admission.mcp_view) |*view| view else null,
@@ -342,19 +526,11 @@ pub fn run(
             .provider_capabilities = config.provider_set.select(admission.provider).capabilities,
             .custom_tool_guidance = config.custom_tool_guidance,
             .agent_step_limit = config.tool_context.agent_step_limit,
-            .max_tool_result_bytes = config.tool_context.max_tool_result_bytes,
-            .auto_compact_percent = config.tool_context.auto_compact_percent,
             .cancel_flag = cancel,
-            .fast_mode = config.tool_context.fast_mode,
-            .ultrafast_mode = ultrafast_mode,
-            .effort = admission.effort,
-            .provider_order = if (admission.provider == .gateway) config.tool_context.provider_order else &.{},
-            .provider_strict = admission.provider == .gateway and config.tool_context.provider_strict,
-            .first_call_tool_choice = config.tool_context.first_call_tool_choice,
             .workspace_root = config.tool_context.workspace_root,
             .access_scope = config.tool_context.access_scope,
             .origin = .subagent,
-            .root_user_intent_context = prompt.root_user_intent_context,
+            .root_user_intent_context = message.root_user_intent_context,
             .root_user_messages = message.root_user_messages,
             .root_user_evidence_complete = message.root_user_evidence_complete,
             .session_child_capability = turn.childCapability() catch null,
@@ -425,8 +601,9 @@ pub fn childSystemPrompt(
         "{s}\n\n<subagent_role>\nYou are the subagent \"{s}\", started by \"{s}\". When work it gives you " ++
             "ends, your output reaches it on its own as your report. To message it sooner, for example when the " ++
             "user asks you to tell {s} something, call the subagent tool with action \"message\" and agent " ++
-            "\"parent\", if you have that tool.\n</subagent_role>",
-        .{ base_prompt, role.name, role.parent, role.parent },
+            "\"parent\", if you have that tool. Your questions go to {s}, never the user: ask_user_question sends " ++
+            "them to it, and its answer comes back as a message.\n</subagent_role>",
+        .{ base_prompt, role.name, role.parent, role.parent, role.parent },
     );
     if (overlay.len == 0) return with_role;
     return alloc.print(
@@ -501,22 +678,29 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .resolve_model_capabilities = resolveModelCapabilities,
         .finalize_turn = finalizeTurn,
         .take_steering_boundary = takeChildSteeringBoundary,
+        .admit_model_request = admitChildModelRequest,
+        .deliver_model_request = deliverChildModelRequest,
+        .withdraw_model_request = withdrawChildModelRequest,
+        .confirm_model_request = confirmChildModelRequest,
         .release_agent_terminal_lease = releaseAgentTerminalLease,
         .live_tool_authority = context.turn.liveToolAuthorityProvider(),
         .tool_activity_recorder = context.turn.toolActivityRecorder(),
         .append_runtime_context = appendRuntimeContext,
         .append_static_context = appendStaticContext,
-        .validate_tool_call = validateToolCall,
+        .validate_tool_call_texts = validateToolCallTexts,
         .snapshot_mcp_definition = snapshotMcpDefinition,
         .check_tool_availability = checkToolAvailability,
         .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
         .request_tool_permission = requestToolPermission,
+        .instruction_read_allowed = instructionReadAllowed,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermission,
         .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
+        .resolve_command_placement = resolveCommandPlacement,
         .describe_tool_action = describeToolAction,
-        .describe_tool_action_completed = describeToolAction,
+        .describe_tool_action_completed = describeToolActionCompleted,
         .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
+        .mcp_permission_for_call = mcpPermissionForCall,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
@@ -537,7 +721,21 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .format_tool_execution_error = formatToolExecutionError,
         .report_usage = reportUsage,
         .record_usage = recordUsage,
+        .turn_cancel = watchChildCancel(context),
     };
+}
+
+/// The child's own session writes the cancel's durable mark, in the child's
+/// log, by its work's record (D108): a stop or a cancel that came before the
+/// turn began asked for the mark of the work's turn, and the slot that holds
+/// the record outlives the session. A hosted run's child agent saves its
+/// turns, and wires its own.
+fn watchChildCancel(context: *Context) ?agent_runtime.AgentRuntimeDeps.TurnCancel {
+    const child = context.turn.child orelse return null;
+    const marks = context.turn.turn_marks orelse return null;
+    child.watchTurns(marks);
+    child.turnBegins(context.turn.host_turn);
+    return .{ .marks = marks, .turn = context.turn.host_turn };
 }
 
 fn startWorkspaceCapture(raw: *anyopaque, fresh: bool, step: agent_runtime.AgentRuntimeDeps.WorkspaceCaptureStep) void {
@@ -645,7 +843,7 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
                 .on_output_chunk = Fixture.output,
                 .cancel_flag = &parent_cancel,
             },
-            .provider_set = .{ .gateway = .{ .model_catalog = .{ .context = &fixture, .fetch_fn = Fixture.fetch } }, .codex = .{}, .grok = .{} },
+            .provider_set = .{ .gateway = .{ .model_catalog = .{ .context = &fixture, .fetch_fn = Fixture.fetch } }, .codex = .{}, .grok = .{}, .google = .{} },
             .system_prompt = "",
             .context_registry = registry,
             .context_enabled = false,
@@ -655,7 +853,22 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
         .cancel = &cancel,
         .subagent_id = 1,
     };
+    // The work's slot holds its cancels (`managed_owner.zig` Slot.turn_marks).
+    const session_adapter = @import("../session/session_adapter.zig");
+    var work_marks: session_adapter.TurnMarks = .{};
+    turn.turn_marks = &work_marks;
+    turn.host_turn = 3;
     const deps = runtimeDeps(&context);
+    // The child's session and the turn's request read the work's record,
+    // never the worker's in the turn's context: that is freed before the
+    // child's session closes. Both read the work's turn, which a stop that
+    // came before the turn began already named (D108).
+    try std.testing.expectEqual(@as(?*const session_adapter.TurnMarks, &work_marks), deps.turn_cancel.?.marks);
+    try std.testing.expectEqual(@as(u64, 3), deps.turn_cancel.?.turn);
+    try std.testing.expectEqual(@as(?*session_adapter.TurnMarks, &work_marks), child.turn_marks.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 3), child.writer_turn.load(.seq_cst));
+    // A child's tool context never starts remote setup (spec U2).
+    try std.testing.expect(!context.toolContext().remote_setup_allowed);
     const fallback = model_capabilities.capabilitiesForModel("legacy-fast");
     try model_capabilities.expectCapabilitiesEqualForTest(fallback, deps.available_model_capabilities(deps.ctx, "legacy-fast"));
     try model_capabilities.expectCapabilitiesEqualForTest(fallback, try deps.resolve_model_capabilities(deps.ctx, alloc, "legacy-fast"));
@@ -689,6 +902,26 @@ fn takeChildSteeringBoundary(
     return context.turn.workerRuntime().takeSteeringBoundaryInto(context.turn.alloc, arena, turn_id, kind);
 }
 
+fn admitChildModelRequest(raw: *anyopaque, turn_id: u64) bool {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    return context.turn.workerRuntime().admitModelRequest(turn_id);
+}
+
+fn deliverChildModelRequest(raw: *anyopaque, turn_id: u64) bool {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    return context.turn.workerRuntime().deliverModelRequest(turn_id);
+}
+
+fn withdrawChildModelRequest(raw: *anyopaque, turn_id: u64) void {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    context.turn.workerRuntime().withdrawModelRequest(turn_id);
+}
+
+fn confirmChildModelRequest(raw: *anyopaque, turn_id: u64) void {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    context.turn.workerRuntime().confirmModelRequest(turn_id);
+}
+
 fn releaseAgentTerminalLease(raw: *anyopaque, session_id: []const u8) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     return tool_runtime.release_agent_terminal_lease(context.toolContext(), session_id);
@@ -707,8 +940,13 @@ fn refreshGatewayCredential(
         debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
         return null;
     }
+    var transport: oauth_transport.Cancellable = .{
+        .inner = context.config.tool_context.oauth_transport,
+        .cancel_flag = context.cancel,
+        .cancel_until_sent = true,
+    };
     var refreshed = (try auth_runtime.refreshCredentialForAccount(
-        context.config.tool_context.oauth_transport,
+        transport.provider(),
         context.turn.alloc,
         source,
         mode,
@@ -731,6 +969,9 @@ fn refreshGatewayCredential(
 
     const worker_token = try alloc.dupe(u8, refreshed.token);
     errdefer secret.zeroAndFree(alloc, worker_token);
+    // A command's `fx mcp call` copies the sign-in under this lock.
+    context.credential_mutex.lockUncancelable(io_mod.getIo());
+    defer context.credential_mutex.unlock(io_mod.getIo());
     if (context.refreshed_credential) |*current| current.deinit(context.turn.alloc);
     context.refreshed_credential = refreshed;
     refreshed.token = &.{};
@@ -753,22 +994,32 @@ fn optionalCredentialFieldEqual(left: ?[]const u8, right: ?[]const u8) bool {
 
 fn finalizeTurn(
     raw: *anyopaque,
-    _: u64,
+    turn_id: u64,
     outcome: types.TurnPresentationOutcome,
-    _: ?types.ProviderCompletionDisposition,
+    disposition: ?types.ProviderCompletionDisposition,
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     context.turn_outcome = outcome;
+    // The parent hears why, such as a reply cut off at the output limit, in
+    // place of `agent_turn_failed`; a failure set earlier stays first.
+    if (context.turn.failureDiagnostic() == null) {
+        if (types.turnFailureFor(.{ .turn_id = turn_id, .outcome = outcome, .disposition = disposition })) |failure| {
+            context.turn.failure_diagnostic = failure;
+        }
+    }
 }
 
-fn appendRuntimeContext(raw: *anyopaque, arena: Allocator, messages: *std.ArrayList(types.ChatMessage)) !void {
+fn appendRuntimeContext(raw: *anyopaque, arena: Allocator, model: []const u8, messages: *std.ArrayList(types.ChatMessage)) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     const tool_ctx = context.toolContext();
     try context.config.context_registry.appendDefaultTransient(.{
         .workspace_root = tool_ctx.workspace_root,
         .access_scope = tool_ctx.access_scope,
         .interactive = false,
-        .permission_mode = context.admission.permission_mode,
+        // The mode the child's tool calls resolve now, as its hooks report
+        // it, so a change during the turn reaches the model at its next step.
+        .permission_mode = context.turn.liveToolAuthorityProvider().livePermissionMode(arena) orelse context.admission.permission_mode,
+        .model = model,
     }, arena, messages);
 }
 
@@ -803,18 +1054,8 @@ test "a subagent's toolbox lists every server in its captured view" {
     defer arena_state.deinit();
     var servers = [_]mcp_access.ServerIdentity{ .{
         .name = @constCast("chrome-devtools"),
-        .source = .profile,
-        .scope = .profile,
-        .connection_generation = 1,
-        .catalog_generation = 2,
-        .auth_generation = 3,
     }, .{
         .name = @constCast("later"),
-        .source = .profile,
-        .scope = .profile,
-        .connection_generation = 0,
-        .catalog_generation = 0,
-        .auth_generation = 0,
     } };
     const view = mcp_access.View{
         .runtime_generation = 1,
@@ -857,9 +1098,9 @@ fn snapshotMcpDefinition(raw: *anyopaque, arena: Allocator, name: []const u8, kn
     return tool_runtime.snapshotMcpDefinition(context.toolContext(), arena, name, known);
 }
 
-fn validateToolCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall) !agent_runtime.ToolCallValidationResult {
+fn validateToolCallTexts(raw: *anyopaque, arena: Allocator, call: types.ToolCall) !agent_runtime.ToolCallValidationTexts {
     const context: *Context = @ptrCast(@alignCast(raw));
-    return tool_runtime.validateToolCall(context.toolContext(), arena, call);
+    return tool_runtime.validateToolCallTexts(context.toolContext(), arena, call);
 }
 
 /// An MCP tool the child's request didn't send, for a toolbox run that carries
@@ -920,6 +1161,22 @@ fn requestToolPermission(
     );
 }
 
+/// The agent loop has resolved the child's live authority, mode, and grants
+/// for this read (`InstructionReadCheck`); admission judges it as the child's
+/// own `read_file`.
+fn instructionReadAllowed(
+    raw: *anyopaque,
+    arena: Allocator,
+    path: []const u8,
+    mode: types.PermissionMode,
+    grants: []const types.PermissionGrant,
+    live: ?agent_runtime.LiveToolAuthority,
+) !bool {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    const tool_ctx = admissionContext(context, &.{}, null);
+    return tool_admission.instructionReadAllowed(tool_ctx.admissionInputWithLiveAuthority(live), arena, path, mode, grants);
+}
+
 fn requestPreparedFileMutationPermission(
     raw: *anyopaque,
     arena: Allocator,
@@ -947,9 +1204,10 @@ fn describeToolAction(raw: *anyopaque, arena: Allocator, call: types.ToolCall, f
     const context: *Context = @ptrCast(@alignCast(raw));
     return tool_presentation.formatPlainAction(arena, .{
         .tool_registry = context.config.tool_context.tool_registry,
-        .call = call,
+        .call = try tool_runtime.withMcpToolName(context.toolContext(), arena, call),
         .workspace_root = context.config.tool_context.workspace_root,
         .display_target = file_path,
+        .command_placement = call.command_placement,
     });
 }
 
@@ -965,9 +1223,34 @@ fn resolveToolActionDisplayTarget(raw: *anyopaque, arena: Allocator, call: types
     );
 }
 
+fn resolveCommandPlacement(raw: *anyopaque, arena: Allocator, call: types.ToolCall) !?types.CommandPlacement {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    return tool_admission.runCommandPlacement(context.toolContext().admissionInput(), arena, call);
+}
+
+/// A call of an MCP tool reads in an MCP call's words, as `fx ask` names
+/// it: "Used Fixture to echo".
+fn describeToolActionCompleted(raw: *anyopaque, arena: Allocator, call: types.ToolCall, file_path: ?[]const u8, dynamic_names: []const []const u8) ![]const u8 {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    const named = try tool_runtime.withMcpToolName(context.toolContext(), arena, call);
+    if (try tool_presentation.formatMcpCallPlainAction(arena, context.config.tool_context.tool_registry, named, .completed)) |line| return line;
+    return describeToolAction(raw, arena, call, file_path, dynamic_names);
+}
+
+/// A call of an MCP tool reads in an MCP call's words, as `fx ask` names
+/// it: "Didn't use Fixture to echo · denied".
 fn describeToolActionDenied(raw: *anyopaque, arena: Allocator, call: types.ToolCall, file_path: ?[]const u8, label: []const u8, dynamic_names: []const []const u8) ![]const u8 {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    const named = try tool_runtime.withMcpToolName(context.toolContext(), arena, call);
+    if (try tool_presentation.formatMcpCallPlainAction(arena, context.config.tool_context.tool_registry, named, .{ .ended = label })) |line| return line;
     const action = try describeToolAction(raw, arena, call, file_path, dynamic_names);
     return arena.print("{s}: {s}", .{ label, action });
+}
+
+fn mcpPermissionForCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall, dynamic_names: []const []const u8) !?types.McpPermission {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    const tool_ctx = tool_runtime.withAdvertisedDynamicToolNames(context.toolContext(), dynamic_names);
+    return tool_admission.mcpPermissionForCall(tool_ctx.admissionInput(), arena, call);
 }
 
 fn permissionTargetForCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall, dynamic_names: []const []const u8) ![]const u8 {
@@ -1015,14 +1298,14 @@ fn reportUsage(raw: *anyopaque, usage: types.Usage) void {
 
 /// Saves each reply's usage in the child's own log, as the root saves its
 /// own (D92). The parent's total leaves the child's out.
-fn recordUsage(raw: *anyopaque, usage: types.Usage) !void {
+fn recordUsage(raw: *anyopaque, reply: session_usage.Reply) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     // The reply was billed whether or not it is saved, so the run's result
     // counts it first (`usage_ledger.zig`).
-    if (context.turn.child_id) |child_id| context.config.host.noteChildUsage(child_id, usage);
+    if (context.turn.child_id) |child_id| context.config.host.noteChildUsage(child_id, reply.usage);
     // A hosted run has no session here; its own agent saves its usage.
     const child = context.turn.child orelse return;
-    try child.recordUsage(usage);
+    try child.recordUsage(reply);
 }
 
 /// Saves a recovery status in the child's own log, as the root saves its
@@ -1042,15 +1325,15 @@ fn formatToolExecutionError(_: *anyopaque, arena: Allocator, tool_name: []const 
     return tool_result_errors.formatToolExecutionErrorJson(arena, tool_name, err);
 }
 
-fn discardGrant(_: *anyopaque, _: []const u8, _: []const u8) !void {}
+fn discardGrant(_: *anyopaque, _: []const u8, _: []const u8, _: u64) !void {}
 fn pushLiveText(raw: *anyopaque, emission: agent_runtime.TextEmission) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     switch (emission) {
         .assistant_started => {},
-        .assistant_source => {},
+        .assistant_source, .answer_break => {},
         .assistant_rendered => |text| context.turn.appendLiveText(text),
         .assistant_restarted => |text| context.turn.appendLiveText(text),
-        .operational => |text| context.turn.appendLiveText(text),
+        .operational, .turn_failure, .saved_reply => |text| context.turn.appendLiveText(text),
     }
 }
 fn pushLiveNotice(raw: *anyopaque, text: []const u8) !void {
@@ -1064,12 +1347,12 @@ fn pushLiveToolLifecycle(
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     noteCallActivity(context, event);
-    context.turn.appendLiveEvent(.{ .tool_lifecycle = event });
+    context.turn.appendLiveEvent(.{ .tool_lifecycle = &event });
 }
 
 /// Keeps the turn's current call, with the label its own rows use, for the
-/// parent's status and agent list, and relays a shell command that crossed
-/// the quiet limit to the parent (`Runtime.noteChildQuiet`).
+/// parent's status, and relays a shell command that crossed the quiet limit
+/// to the parent (`Runtime.noteChildQuiet`).
 fn noteCallActivity(context: *Context, event: types.ToolLifecycleEvent) void {
     switch (event) {
         .authoritative_started => |started| {
@@ -1080,6 +1363,7 @@ fn noteCallActivity(context: *Context, event: types.ToolLifecycleEvent) void {
                 .id = started.id.call_id,
                 .name = started.tool_name,
                 .arguments_json = started.arguments_json orelse "{}",
+                .mcp_tool = started.mcp_tool,
             };
             const target = resolveToolActionDisplayTarget(context, arena.allocator(), call) catch null;
             const label = describeToolAction(context, arena.allocator(), call, target, &.{}) catch started.tool_name;
@@ -1102,7 +1386,7 @@ fn pushLiveDiff(
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     defer diff_mod.freeDiffEntryPayload(std.heap.c_allocator, payload);
-    context.turn.appendLiveEvent(.{ .diff_block = payload });
+    context.turn.appendLiveEvent(.{ .diff_block = &payload });
 }
 
 fn pushLiveCommandOutputComplete(
@@ -1120,7 +1404,7 @@ fn pushLiveRouteRecoveryStatus(
     status: types.RouteRecoveryStatus,
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
-    context.turn.appendLiveEvent(.{ .route_recovery_status = status });
+    context.turn.appendLiveEvent(.{ .route_recovery_status = &status });
 }
 
 fn captureHttpError(
@@ -1168,7 +1452,8 @@ test "a child's system prompt names it and who started it, then wraps the run's 
     const expected_role = "<subagent_role>\nYou are the subagent \"reviewer\", started by \"main\". When work it " ++
         "gives you ends, your output reaches it on its own as your report. To message it sooner, for example when " ++
         "the user asks you to tell main something, call the subagent tool with action \"message\" and agent " ++
-        "\"parent\", if you have that tool.\n</subagent_role>";
+        "\"parent\", if you have that tool. Your questions go to main, never the user: ask_user_question sends " ++
+        "them to it, and its answer comes back as a message.\n</subagent_role>";
     try std.testing.expectEqualStrings(
         "base prompt\n\n" ++ expected_role,
         try childSystemPrompt(arena.allocator(), null, "base prompt", role, ""),
@@ -1187,4 +1472,827 @@ test "a profile that replaces the system prompt still leaves a child its role" {
     try std.testing.expect(std.mem.startsWith(u8, prompt, "Review only.\n\n<subagent_role>\n"));
     try std.testing.expect(std.mem.find(u8, prompt, "You are the subagent \"helper\", started by \"lead\".") != null);
     try std.testing.expect(std.mem.find(u8, prompt, "base prompt") == null);
+}
+
+test "a yielded command that prints after its subagent's run returns never reaches the run's context" {
+    const agent_stream = @import("../agent/stream_provider.zig");
+    const authority = @import("authority.zig");
+    const builtin_tools = @import("../../builtins/tools.zig");
+    const managed_execution = @import("../execution/managed_execution.zig");
+    const Hooks = struct {
+        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+            return authority.HostAuthority.capture(alloc, &.{"shell"}, &.{}, .{}, &.{});
+        }
+        fn output(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, _: []const u8) anyerror!void {}
+    };
+    // The model's first reply calls shell; once that call yields, its second reply ends the turn.
+    const YieldingModel = struct {
+        managed: *managed_execution.Runtime,
+        call: types.ToolCall,
+        captured: ?*anyopaque = null,
+        turns: usize = 0,
+
+        fn stream(raw: ?*anyopaque, _: Allocator, request: agent_stream.ModelRequest) anyerror!agent_stream.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            self.turns += 1;
+            if (self.turns == 1) {
+                return .{ .completed = .{
+                    .completion = .{
+                        .content = "",
+                        .tool_calls = (&self.call)[0..1],
+                        .finish_reason = .tool_calls,
+                    },
+                } };
+            }
+            // The command has yielded and still waits for the gate file, so it is the run's output target now.
+            self.captured = commandOutputTarget(self.managed) orelse return error.TestNoCommandTarget;
+            try std.testing.expect(self.managed.commandRunningForOutputContext(self.captured.?, self.call.id));
+            return .{ .completed = .{
+                .completion = .{
+                    .content = "done",
+                    .finish_reason = .stop,
+                },
+            } };
+        }
+
+        fn commandOutputTarget(managed: *managed_execution.Runtime) ?*anyopaque {
+            const io = io_mod.getIo();
+            managed.mutex.lockUncancelable(io);
+            defer managed.mutex.unlock(io);
+            for (managed.entries) |slot| {
+                const entry = slot orelse continue;
+                entry.output_mutex.lockUncancelable(io);
+                defer entry.output_mutex.unlock(io);
+                if (entry.output_chunk_ctx) |target| return target;
+            }
+            return null;
+        }
+    };
+
+    // Last, after the run, its command, and the managed runtime ended: with
+    // the child_cooperation experiment on, the run's command registers with
+    // the bridge, and its end ends the bridge's last registration, whose stop
+    // the test's end collects, as the bridge's owner does at its end.
+    defer if (comptime mcp_call_bridge.supported) {
+        if (!mcp_call_bridge.leaveStopForExit(io_mod.awakeMilliTimestamp() + 5_000)) std.debug.panic("the fx mcp call bridge did not settle after the subagent's command", .{});
+    };
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "w");
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "w");
+    defer alloc.free(dir);
+    const gate = try std.Io.Dir.path.join(arena, &.{ dir, "gate" });
+    // The command prints only after the test makes the gate file, which is after run returns.
+    const command = try arena.print(
+        "PATH=/usr/bin:/bin; until [ -f '{s}' ]; do sleep 0.05; done; printf 'LATE-OUTPUT\\n'",
+        .{gate},
+    );
+    var arguments: std.Io.Writer.Allocating = .init(arena);
+    try arguments.writer.writeAll("{\"action\":\"run\",\"yield_time_ms\":100,\"timeout_ms\":30000,\"command\":");
+    try std.json.Stringify.value(command, .{}, &arguments.writer);
+    try arguments.writer.writeAll("}");
+    const call: types.ToolCall = .{
+        .id = "shell-yield",
+        .name = "shell",
+        .arguments_json = try arguments.toOwnedSlice(),
+    };
+
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Hooks.resolve }, .{});
+    defer host.deinit();
+    const session_adapter = @import("../session/session_adapter.zig");
+    const child = try session_adapter.Session.openChild(alloc, &parent.store, parent.parent.id(), "yielding-child", parent.home, parent.seed(""));
+    defer child.close();
+    var turn = try execution.TurnContext.init(alloc, child, 0);
+    defer turn.deinit();
+    turn.active_work_id = "work-yield";
+    const store = parent.stateStore();
+    var child_registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer child_registry.deinit(alloc);
+    var work = child_state.ActiveWork{
+        .id = try alloc.dupe(u8, "work-yield"),
+        .message = try alloc.dupe(u8, "run the command"),
+        .permission_mode = .yolo,
+        .created_at_ms = 1,
+    };
+    defer work.deinit(alloc);
+    try child_registry.appendPersistent(alloc, "yielding-child", "worker", "", work);
+    try store.save(alloc, child_registry);
+    var resolver = authority.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{ .resolve_fn = Hooks.resolve },
+    };
+    turn.live_authority = &resolver;
+    turn.child_id = "yielding-child";
+    var admission = try domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = "parent-model",
+        .effort = .auto,
+        .permission_mode = .yolo,
+    });
+    defer admission.deinit(alloc);
+    // The parent's runtime outlives this run, as the one `fx acp` holds does.
+    var managed = managed_execution.Runtime.init(alloc);
+    defer managed.deinit();
+
+    var model = YieldingModel{ .managed = &managed, .call = call };
+    var cancel = std.atomic.Value(bool).init(false);
+    var parent_cancel = std.atomic.Value(bool).init(false);
+    const registry = context_contract.Registry{ .default_provider = context_contract.empty_provider };
+    const config = Config{
+        .host = host,
+        .tool_context = .{
+            .workspace_root = dir,
+            .ignored_list_entries = &.{},
+            .max_list_entries = 100,
+            .max_read_file_bytes = 65536,
+            .max_read_file_lines = 400,
+            .max_read_file_line_len = 2000,
+            .max_command_output_bytes = 65536,
+            .api_key = "",
+            .model = "parent-model",
+            .provider = .gateway,
+            .credential_source = .host_managed,
+            .gateway_retry_count = 1,
+            .gateway_chat_url = "",
+            .agent_step_limit = 8,
+            .permission_mode = .yolo,
+            .permission_grants = &.{},
+            .permission_rules = .{},
+            .worker = turn.workerRuntime(),
+            .session = turn.sessionRuntime(),
+            .context_registry = registry,
+            .tool_registry = builtin_tools.registry,
+            .managed_executions = &managed,
+            .output_chunk_ctx = undefined,
+            .on_output_chunk = Hooks.output,
+            .cancel_flag = &parent_cancel,
+        },
+        .provider_set = .{
+            .gateway = .{ .agent_stream = .{ .context = &model, .stream_fn = YieldingModel.stream } },
+            .codex = .{},
+            .grok = .{},
+            .google = .{},
+        },
+        .system_prompt = "",
+        .advertised_tool_names = &.{"shell"},
+        .context_registry = registry,
+        .context_enabled = false,
+    };
+    const message: domain.QueuedMessage = .{
+        .id = @constCast("yield-message"),
+        .source_id = @constCast("parent"),
+        .content = @constCast("run the command"),
+        .created_at_ms = 0,
+    };
+
+    const outcome = try run(config, &turn, message, admission, &cancel);
+    try std.testing.expectEqual(execution.RunOutcome.completed, outcome);
+    const captured = model.captured orelse return error.TestNoCommandTarget;
+    // The command still runs, because the gate file does not exist yet, but run's detach already unbound it.
+    const bound_to_run_context = managed.commandRunningForOutputContext(captured, call.id);
+    try std.testing.expect(!bound_to_run_context);
+
+    // Read the execution while the command waits for the gate file: `list` skips an entry that has ended.
+    const items = try managed.list(arena);
+    try std.testing.expectEqual(@as(usize, 1), items.len);
+    var gate_file = try tmp.dir.createFile(io_mod.getIo(), "w/gate", .{});
+    gate_file.close(io_mod.getIo());
+    var finished = try managed.wait(alloc, items[0].execution_id, 30_000, null);
+    defer finished.deinit(alloc);
+    try std.testing.expect(std.meta.activeTag(finished.snapshot.state) == .completed);
+    try std.testing.expect(std.mem.find(u8, finished.snapshot.output_delta, "LATE-OUTPUT") != null);
+}
+
+test "a cancel during a child's expired Codex login refresh ends the run as a cancel" {
+    const authority = @import("authority.zig");
+    const profile_paths = @import("../shared/profile_paths.zig");
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const builtin_tools = @import("../../builtins/tools.zig");
+    const Hooks = struct {
+        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+            return authority.HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
+        }
+        /// Sets the child's cancel while the refresh waits before its send, as
+        /// a Ctrl-C does, and ends the refresh through its gate.
+        fn execute(raw: ?*anyopaque, _: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+            const cancel: *std.atomic.Value(bool) = @ptrCast(@alignCast(raw.?));
+            const gate = request.send_gate orelse return error.TestUnexpectedResult;
+            cancel.store(true, .seq_cst);
+            if (gate.cancelBeforeSend()) return error.Cancelled;
+            return error.TestUnexpectedResult;
+        }
+        fn output(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, _: []const u8) anyerror!void {}
+    };
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = ".fx/" ++ profile_paths.chatgpt_auth_file_name,
+        .data = "{\"version\":1,\"access_token\":\"expired-access\",\"refresh_token\":\"saved-refresh\",\"expires_at_ms\":1,\"account_id\":\"acct_fixture\"}",
+        .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+    });
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Hooks.resolve }, .{});
+    defer host.deinit();
+    const child = try parent.openChild("cancelled-refresh-child", &.{});
+    defer child.close();
+    var turn = try execution.TurnContext.init(alloc, child, 0);
+    defer turn.deinit();
+    var admission = try domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = "gpt-5.4-mini",
+        .effort = .auto,
+        .permission_mode = .yolo,
+        .provider = .codex,
+    });
+    defer admission.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(false);
+    var parent_cancel = std.atomic.Value(bool).init(false);
+    const registry = context_contract.Registry{ .default_provider = context_contract.empty_provider };
+    const config = Config{
+        .host = host,
+        .tool_context = .{
+            .workspace_root = "/tmp/workspace",
+            .ignored_list_entries = &.{},
+            .max_list_entries = 100,
+            .max_read_file_bytes = 65536,
+            .max_read_file_lines = 400,
+            .max_read_file_line_len = 2000,
+            .max_command_output_bytes = 65536,
+            .api_key = "",
+            .model = "parent-model",
+            .provider = .gateway,
+            // Unauthorized for Codex, so run asks for the Codex login.
+            .credential_source = .ai_gateway_api_key,
+            .gateway_retry_count = 1,
+            .gateway_chat_url = "",
+            .agent_step_limit = 8,
+            .permission_mode = .yolo,
+            .permission_grants = &.{},
+            .permission_rules = .{},
+            .worker = turn.workerRuntime(),
+            .session = turn.sessionRuntime(),
+            .context_registry = registry,
+            .tool_registry = builtin_tools.registry,
+            .output_chunk_ctx = undefined,
+            .on_output_chunk = Hooks.output,
+            .cancel_flag = &parent_cancel,
+            .oauth_transport = .{ .context = &cancel, .execute_fn = Hooks.execute },
+        },
+        .provider_set = .{
+            .gateway = .{},
+            .codex = .{},
+            .grok = .{},
+            .google = .{},
+        },
+        .system_prompt = "",
+        .advertised_tool_names = &.{"shell"},
+        .context_registry = registry,
+        .context_enabled = false,
+    };
+    const message: domain.QueuedMessage = .{
+        .id = @constCast("cancel-message"),
+        .source_id = @constCast("parent"),
+        .content = @constCast("hello"),
+        .created_at_ms = 0,
+    };
+
+    try std.testing.expectError(error.Cancelled, run(config, &turn, message, admission, &cancel));
+}
+
+test "a cancel during a mid-turn Codex login refresh ends the refresh as a cancel" {
+    const authority = @import("authority.zig");
+    const profile_paths = @import("../shared/profile_paths.zig");
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const builtin_tools = @import("../../builtins/tools.zig");
+    const Hooks = struct {
+        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+            return authority.HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
+        }
+        fn execute(raw: ?*anyopaque, _: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+            const cancel: *std.atomic.Value(bool) = @ptrCast(@alignCast(raw.?));
+            const gate = request.send_gate orelse return error.TestUnexpectedResult;
+            cancel.store(true, .seq_cst);
+            if (gate.cancelBeforeSend()) return error.Cancelled;
+            return error.TestUnexpectedResult;
+        }
+        fn output(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, _: []const u8) anyerror!void {}
+    };
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = ".fx/" ++ profile_paths.chatgpt_auth_file_name,
+        .data = "{\"version\":1,\"access_token\":\"expired-access\",\"refresh_token\":\"saved-refresh\",\"expires_at_ms\":1,\"account_id\":\"acct_fixture\"}",
+        .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+    });
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Hooks.resolve }, .{});
+    defer host.deinit();
+    const child = try parent.openChild("mid-turn-refresh-child", &.{});
+    defer child.close();
+    var turn = try execution.TurnContext.init(alloc, child, 0);
+    defer turn.deinit();
+    var admission = try domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = "gpt-5.4-mini",
+        .effort = .auto,
+        .permission_mode = .yolo,
+        .provider = .codex,
+    });
+    defer admission.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(false);
+    var parent_cancel = std.atomic.Value(bool).init(false);
+    const registry = context_contract.Registry{ .default_provider = context_contract.empty_provider };
+    const config = Config{
+        .host = host,
+        .tool_context = .{
+            .workspace_root = "/tmp/workspace",
+            .ignored_list_entries = &.{},
+            .max_list_entries = 100,
+            .max_read_file_bytes = 65536,
+            .max_read_file_lines = 400,
+            .max_read_file_line_len = 2000,
+            .max_command_output_bytes = 65536,
+            .api_key = "",
+            .model = "parent-model",
+            .provider = .gateway,
+            .credential_source = .ai_gateway_api_key,
+            .gateway_retry_count = 1,
+            .gateway_chat_url = "",
+            .agent_step_limit = 8,
+            .permission_mode = .yolo,
+            .permission_grants = &.{},
+            .permission_rules = .{},
+            .worker = turn.workerRuntime(),
+            .session = turn.sessionRuntime(),
+            .context_registry = registry,
+            .tool_registry = builtin_tools.registry,
+            .output_chunk_ctx = undefined,
+            .on_output_chunk = Hooks.output,
+            .cancel_flag = &parent_cancel,
+            .oauth_transport = .{ .context = &cancel, .execute_fn = Hooks.execute },
+        },
+        .provider_set = .{
+            .gateway = .{},
+            .codex = .{},
+            .grok = .{},
+            .google = .{},
+        },
+        .system_prompt = "",
+        .advertised_tool_names = &.{"shell"},
+        .context_registry = registry,
+        .context_enabled = false,
+    };
+    var context: Context = .{
+        .config = config,
+        .turn = &turn,
+        .admission = admission,
+        .cancel = &cancel,
+        .subagent_id = 0,
+    };
+    try std.testing.expectError(error.Cancelled, refreshGatewayCredential(&context, alloc, .chatgpt_subscription, .force, null, null));
+}
+
+/// What a child's model request carried, and how often its run reached the
+/// OAuth transport or the secret store.
+const RoutedChildForTest = struct {
+    source: ?types.CredentialSource = null,
+    secret_buf: [64]u8 = undefined,
+    secret_len: usize = 0,
+    requests: usize = 0,
+    transport_calls: usize = 0,
+    store_calls: usize = 0,
+    /// Why the run failed, when it did.
+    failure: ?types.ModelFailureDiagnostic = null,
+    /// The error the run returned: `ProviderFailed` or `Cancelled`.
+    run_error: ?execution.ServiceError = null,
+    rule_calls: usize = 0,
+    rule_saw_raw_transport: bool = false,
+
+    fn secret(self: *const RoutedChildForTest) []const u8 {
+        return self.secret_buf[0..self.secret_len];
+    }
+
+    fn stream(raw: ?*anyopaque, _: Allocator, request: @import("../agent/stream_provider.zig").ModelRequest) anyerror!@import("../agent/stream_provider.zig").Result {
+        const self: *RoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        try request.admission.admit();
+        self.requests += 1;
+        self.source = request.credential.credentialSource();
+        const bytes = request.credential.secret() orelse "";
+        self.secret_len = @min(bytes.len, self.secret_buf.len);
+        @memcpy(self.secret_buf[0..self.secret_len], bytes[0..self.secret_len]);
+        return .{ .completed = .{ .completion = .{ .content = "done", .finish_reason = .stop } } };
+    }
+
+    fn execute(raw: ?*anyopaque, _: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+        const self: *RoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        self.transport_calls += 1;
+        return error.TestUnexpectedResult;
+    }
+
+    fn storePresence(raw: ?*anyopaque) @import("../hosts/host.zig").SecretStorePresence {
+        const self: *RoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        self.store_calls += 1;
+        return .missing;
+    }
+
+    fn storeLoad(raw: ?*anyopaque, _: Allocator) @import("../hosts/host.zig").SecretStoreLoadError!?[]u8 {
+        const self: *RoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        self.store_calls += 1;
+        return null;
+    }
+
+    fn storeWrite(raw: ?*anyopaque, _: Allocator, _: []const u8) @import("../hosts/host.zig").SecretStoreWriteError!void {
+        const self: *RoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        self.store_calls += 1;
+    }
+
+    fn storeInteractive(raw: ?*anyopaque) @import("../hosts/host.zig").SecretStoreWriteError!bool {
+        const self: *RoutedChildForTest = @ptrCast(@alignCast(raw.?));
+        self.store_calls += 1;
+        return false;
+    }
+
+    fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) @import("authority.zig").HostResolveError!@import("authority.zig").HostAuthority {
+        return @import("authority.zig").HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
+    }
+
+    fn output(_: *anyopaque, _: ?types.ToolLifecycleId, _: command_output_content.Stream, _: []const u8) anyerror!void {}
+
+    const configured_provider = @import("../config/configured_provider.zig");
+    const definitions = [_]configured_provider.Definition{.{
+        .id = "local-llama",
+        .protocol = .@"openai-chat-completions",
+        .base_url = "http://127.0.0.1:1",
+        .auth = .none,
+    }};
+
+    fn configuredBundle(raw: ?*anyopaque, _: *const configured_provider.Definition) provider_set.Bundle {
+        return .{ .agent_stream = .{ .context = raw, .stream_fn = stream } };
+    }
+};
+
+/// One routed child's turn: its route and the parent it runs under.
+const RoutedChildCase = struct {
+    provider: model_provider.ProviderId,
+    model: []const u8,
+    /// A libfx parent on a route its host manages holds the host marker
+    /// instead of a Gateway key.
+    parent_holds_host_marker: bool = false,
+    /// Gives the child a libfx host's route rule, as ACP's does; without it,
+    /// the child takes the CLI's.
+    host_rule: bool = false,
+    /// The Gateway key the libfx host hands fx, if any.
+    host_gateway_key: ?[]const u8 = "host-gateway-key",
+    /// A test's own route rule, in place of the host's.
+    rule: ?RouteCredential = null,
+    /// When the parent's credential is due for a refresh; null when never.
+    credential_refresh_after_ms: ?i64 = null,
+};
+
+/// A refresh time long past, so the parent's credential is due now.
+const refresh_long_past_ms: i64 = 1;
+/// A refresh time in 2100, so the parent's credential is not yet due.
+const refresh_far_future_ms: i64 = 4102444800000;
+
+/// A route rule that keeps the child's copy until its refresh time and then
+/// makes a new credential, as ACP's `server.credentialFits` does. It records
+/// the copy it got.
+const RefreshingRuleForTest = struct {
+    calls: usize = 0,
+    seen_refresh_after_ms: ?i64 = null,
+
+    fn rule(self: *RefreshingRuleForTest) RouteCredential {
+        return .{ .context = self, .prepare_fn = prepare };
+    }
+
+    fn prepare(
+        raw: *anyopaque,
+        alloc: Allocator,
+        _: oauth_transport.Provider,
+        _: model_provider.ProviderId,
+        copy: CredentialInUse,
+    ) RouteCredentialError!?credentials.Credential {
+        const self: *RefreshingRuleForTest = @ptrCast(@alignCast(raw));
+        self.calls += 1;
+        self.seen_refresh_after_ms = copy.refresh_after_ms;
+        const refresh_after_ms = copy.refresh_after_ms orelse return null;
+        if (refresh_after_ms > io_mod.milliTimestamp()) return null;
+        return .{ .token = try alloc.dupe(u8, "refreshed-key"), .source = copy.source.? };
+    }
+};
+
+/// A route rule that fails with `err`.
+const FailingRuleForTest = struct {
+    err: RouteCredentialError,
+
+    fn rule(self: *FailingRuleForTest) RouteCredential {
+        return .{ .context = self, .prepare_fn = prepare };
+    }
+
+    fn prepare(
+        raw: *anyopaque,
+        _: Allocator,
+        _: oauth_transport.Provider,
+        _: model_provider.ProviderId,
+        _: CredentialInUse,
+    ) RouteCredentialError!?credentials.Credential {
+        const self: *FailingRuleForTest = @ptrCast(@alignCast(raw));
+        return self.err;
+    }
+};
+
+/// A libfx host's rule for a child's route, in the shape of ACP's
+/// `server.prepareChildCredentialForRoute`: the host marker on a route the
+/// host manages, the child's copy when it is ready for the route, and the
+/// host's Gateway key on Gateway.
+const HostRouteRuleForTest = struct {
+    gateway_key: ?[]const u8,
+    /// The transport the parent's tool context holds, which the rule must not get raw.
+    raw_transport: *anyopaque,
+    calls: usize = 0,
+    raw_transport_seen: bool = false,
+
+    fn rule(self: *HostRouteRuleForTest) RouteCredential {
+        return .{ .context = self, .prepare_fn = prepare };
+    }
+
+    fn prepare(
+        raw: *anyopaque,
+        alloc: Allocator,
+        transport: oauth_transport.Provider,
+        provider: model_provider.ProviderId,
+        copy: CredentialInUse,
+    ) RouteCredentialError!?credentials.Credential {
+        const self: *HostRouteRuleForTest = @ptrCast(@alignCast(raw));
+        self.calls += 1;
+        if (transport.context == self.raw_transport) self.raw_transport_seen = true;
+        if (model_provider.hostManagesRoute(provider, true)) return .{ .token = &.{}, .source = .host_managed };
+        if (model_provider.authorizesCredential(provider, copy.source) and copy.token.len > 0) return null;
+        const key = self.gateway_key orelse return error.ProviderCredentialUnavailable;
+        return .{ .token = try alloc.dupe(u8, key), .source = .ai_gateway_api_key };
+    }
+};
+
+/// Runs one child turn as `case` says, with a stored Grok and Codex login in
+/// HOME that `prepareCredential` would read.
+fn runRoutedChildForTest(case: RoutedChildCase) !RoutedChildForTest {
+    const provider = case.provider;
+    const model = case.model;
+    const profile_paths = @import("../shared/profile_paths.zig");
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    const login = "{\"version\":1,\"access_token\":\"stored-access\",\"refresh_token\":\"saved-refresh\",\"expires_at_ms\":4102444800000,\"account_id\":\"acct_fixture\"}";
+    for ([_][]const u8{ profile_paths.grok_auth_file_name, profile_paths.chatgpt_auth_file_name }) |file_name| {
+        var path_buf: [128]u8 = undefined;
+        try home.tmp.dir.writeFile(io_mod.getIo(), .{
+            .sub_path = try std.mem.print(&path_buf, ".fx/{s}", .{file_name}),
+            .data = login,
+            .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+        });
+    }
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const host = try tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = RoutedChildForTest.resolve }, .{});
+    defer host.deinit();
+    const session_adapter = @import("../session/session_adapter.zig");
+    const child = try session_adapter.Session.openChild(alloc, &parent.store, parent.parent.id(), "routed-child", parent.home, parent.seed(""));
+    defer child.close();
+    var turn = try execution.TurnContext.init(alloc, child, 0);
+    defer turn.deinit();
+    turn.active_work_id = "routed-work";
+    var child_registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer child_registry.deinit(alloc);
+    var work = child_state.ActiveWork{
+        .id = try alloc.dupe(u8, "routed-work"),
+        .message = try alloc.dupe(u8, "hello"),
+        .permission_mode = .yolo,
+        .created_at_ms = 1,
+    };
+    defer work.deinit(alloc);
+    try child_registry.appendPersistent(alloc, "routed-child", "worker", "", work);
+    try parent.stateStore().save(alloc, child_registry);
+    var resolver = @import("authority.zig").Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{ .resolve_fn = RoutedChildForTest.resolve },
+    };
+    turn.live_authority = &resolver;
+    turn.child_id = "routed-child";
+    var admission = try domain.captureAdmission(alloc, .{
+        .parent_id = parent.parent.id(),
+        .source_id = parent.parent.id(),
+        .model = model,
+        .effort = .auto,
+        .permission_mode = .yolo,
+        .provider = provider,
+    });
+    defer admission.deinit(alloc);
+    var observed: RoutedChildForTest = .{};
+    const fake_stream: @import("../gateway/provider_set.zig").Bundle = .{
+        .agent_stream = .{ .context = &observed, .stream_fn = RoutedChildForTest.stream },
+    };
+    const parent_key: []const u8 = if (case.parent_holds_host_marker) "" else "gateway-key";
+    const parent_source: types.CredentialSource = if (case.parent_holds_host_marker) .host_managed else .ai_gateway_api_key;
+    var host_rule: HostRouteRuleForTest = .{
+        .gateway_key = case.host_gateway_key,
+        .raw_transport = &observed,
+    };
+    var cancel = std.atomic.Value(bool).init(false);
+    var parent_cancel = std.atomic.Value(bool).init(false);
+    const registry = context_contract.Registry{ .default_provider = context_contract.empty_provider };
+    const config = Config{
+        .host = host,
+        .tool_context = .{
+            .workspace_root = "/tmp/workspace",
+            .ignored_list_entries = &.{},
+            .max_list_entries = 100,
+            .max_read_file_bytes = 65536,
+            .max_read_file_lines = 400,
+            .max_read_file_line_len = 2000,
+            .max_command_output_bytes = 65536,
+            .api_key = parent_key,
+            .model = "parent-model",
+            .provider = if (case.parent_holds_host_marker) .grok else .gateway,
+            .credential_source = parent_source,
+            .gateway_retry_count = 1,
+            .gateway_chat_url = "",
+            .agent_step_limit = 8,
+            .permission_mode = .yolo,
+            .permission_grants = &.{},
+            .permission_rules = .{},
+            .worker = turn.workerRuntime(),
+            .session = turn.sessionRuntime(),
+            .context_registry = registry,
+            .output_chunk_ctx = undefined,
+            .on_output_chunk = RoutedChildForTest.output,
+            .cancel_flag = &parent_cancel,
+            .oauth_transport = .{ .context = &observed, .execute_fn = RoutedChildForTest.execute },
+            .secret_store = .{
+                .context = &observed,
+                .backend_label = "counting store",
+                .presence_fn = RoutedChildForTest.storePresence,
+                .load_fn = RoutedChildForTest.storeLoad,
+                .store_fn = RoutedChildForTest.storeWrite,
+                .store_interactive_fn = RoutedChildForTest.storeInteractive,
+            },
+        },
+        .provider_set = .{
+            .gateway = fake_stream,
+            .codex = fake_stream,
+            .grok = fake_stream,
+            .google = fake_stream,
+            .definitions = &RoutedChildForTest.definitions,
+            .configured_fn = RoutedChildForTest.configuredBundle,
+            .configured_context = &observed,
+        },
+        .system_prompt = "",
+        .context_registry = registry,
+        .context_enabled = false,
+        .route_credential = case.rule orelse if (case.host_rule) host_rule.rule() else null,
+        .credential_refresh_after_ms = case.credential_refresh_after_ms,
+    };
+    const message: domain.QueuedMessage = .{
+        .id = @constCast("routed-message"),
+        .source_id = @constCast("parent"),
+        .content = @constCast("hello"),
+        .created_at_ms = 0,
+    };
+    const outcome = run(config, &turn, message, admission, &cancel) catch |err| switch (err) {
+        error.ProviderFailed, error.Cancelled => {
+            observed.run_error = err;
+            observed.failure = turn.failureDiagnostic();
+            return observed;
+        },
+        else => return err,
+    };
+    try std.testing.expectEqual(execution.RunOutcome.completed, outcome);
+    observed.rule_calls = host_rule.calls;
+    observed.rule_saw_raw_transport = host_rule.raw_transport_seen;
+    return observed;
+}
+
+test "a child on a route the host manages sends the host-managed credential and reads no login" {
+    for ([_]struct { provider: model_provider.ProviderId, model: []const u8 }{
+        .{ .provider = .grok, .model = "grok-4.5" },
+        .{ .provider = .codex, .model = "gpt-5.4-mini" },
+        .{ .provider = .google, .model = "gemini-3-pro" },
+        .{ .provider = model_provider.parse("local-llama").?, .model = "llama" },
+    }) |case| {
+        const observed = try runRoutedChildForTest(.{ .provider = case.provider, .model = case.model, .host_rule = true });
+        try std.testing.expectEqual(@as(usize, 1), observed.requests);
+        try std.testing.expectEqual(types.CredentialSource.host_managed, observed.source.?);
+        try std.testing.expectEqualStrings("", observed.secret());
+        try std.testing.expectEqual(@as(usize, 0), observed.transport_calls);
+        try std.testing.expectEqual(@as(usize, 0), observed.store_calls);
+        try std.testing.expectEqual(@as(usize, 1), observed.rule_calls);
+    }
+}
+
+test "a child's Gateway route in a host-managed host and its Grok route elsewhere keep their own credentials" {
+    const gateway = try runRoutedChildForTest(.{ .provider = .gateway, .model = "parent-model", .host_rule = true });
+    try std.testing.expectEqual(types.CredentialSource.ai_gateway_api_key, gateway.source.?);
+    try std.testing.expectEqualStrings("gateway-key", gateway.secret());
+    try std.testing.expectEqual(@as(usize, 0), gateway.transport_calls);
+
+    const grok = try runRoutedChildForTest(.{ .provider = .grok, .model = "grok-4.5" });
+    try std.testing.expectEqual(types.CredentialSource.grok_subscription, grok.source.?);
+    try std.testing.expectEqualStrings("stored-access", grok.secret());
+}
+
+test "a Gateway child under a parent that holds the host marker sends the host's Gateway key" {
+    const gateway = try runRoutedChildForTest(.{
+        .provider = .gateway,
+        .model = "parent-model",
+        .parent_holds_host_marker = true,
+        .host_rule = true,
+    });
+    try std.testing.expectEqual(@as(usize, 1), gateway.requests);
+    try std.testing.expectEqual(types.CredentialSource.ai_gateway_api_key, gateway.source.?);
+    try std.testing.expectEqualStrings("host-gateway-key", gateway.secret());
+    try std.testing.expectEqual(@as(usize, 0), gateway.transport_calls);
+    try std.testing.expectEqual(@as(usize, 0), gateway.store_calls);
+    // The rule's refresh goes through the child's cancel, not the parent's raw transport.
+    try std.testing.expect(!gateway.rule_saw_raw_transport);
+}
+
+test "a child whose route rule finds no credential fails as a missing credential and sends nothing" {
+    const gateway = try runRoutedChildForTest(.{
+        .provider = .gateway,
+        .model = "parent-model",
+        .parent_holds_host_marker = true,
+        .host_rule = true,
+        .host_gateway_key = null,
+    });
+    try std.testing.expectEqual(@as(usize, 0), gateway.requests);
+    try std.testing.expectEqualStrings("model_credential_missing: parent-model", gateway.failure.?.view());
+}
+
+test "a child whose parent's credential is due for a refresh sends a new one, and keeps it before then" {
+    var due: RefreshingRuleForTest = .{};
+    const refreshed = try runRoutedChildForTest(.{
+        .provider = .gateway,
+        .model = "parent-model",
+        .rule = due.rule(),
+        .credential_refresh_after_ms = refresh_long_past_ms,
+    });
+    try std.testing.expectEqual(@as(usize, 1), due.calls);
+    try std.testing.expectEqual(@as(?i64, refresh_long_past_ms), due.seen_refresh_after_ms);
+    try std.testing.expectEqual(@as(usize, 1), refreshed.requests);
+    try std.testing.expectEqualStrings("refreshed-key", refreshed.secret());
+
+    var not_due: RefreshingRuleForTest = .{};
+    const kept = try runRoutedChildForTest(.{
+        .provider = .gateway,
+        .model = "parent-model",
+        .rule = not_due.rule(),
+        .credential_refresh_after_ms = refresh_far_future_ms,
+    });
+    try std.testing.expectEqual(@as(?i64, refresh_far_future_ms), not_due.seen_refresh_after_ms);
+    try std.testing.expectEqual(@as(usize, 1), kept.requests);
+    try std.testing.expectEqualStrings("gateway-key", kept.secret());
+}
+
+test "a cancel during a child's route credential ends the run as a cancel with no failure" {
+    var cancelled: FailingRuleForTest = .{ .err = error.Cancelled };
+    const observed = try runRoutedChildForTest(.{ .provider = .grok, .model = "grok-4.5", .rule = cancelled.rule() });
+    try std.testing.expectEqual(@as(?execution.ServiceError, error.Cancelled), observed.run_error);
+    try std.testing.expect(observed.failure == null);
+    try std.testing.expectEqual(@as(usize, 0), observed.requests);
+}
+
+test "a child whose route credential fails names the error and sends nothing" {
+    for ([_]RouteCredentialError{ error.CredentialTemporarilyUnavailable, error.CredentialStorageUnavailable }) |err| {
+        var failing: FailingRuleForTest = .{ .err = err };
+        const observed = try runRoutedChildForTest(.{ .provider = .grok, .model = "grok-4.5", .rule = failing.rule() });
+        try std.testing.expectEqual(@as(?execution.ServiceError, error.ProviderFailed), observed.run_error);
+        var expected_buf: [128]u8 = undefined;
+        const expected = try std.mem.print(&expected_buf, "model_credential_resolution_failed: {s}", .{@errorName(err)});
+        const failure = observed.failure orelse return error.TestExpectedFailureDiagnostic;
+        try std.testing.expectEqualStrings(expected, failure.view());
+        try std.testing.expectEqual(@as(usize, 0), observed.requests);
+    }
 }

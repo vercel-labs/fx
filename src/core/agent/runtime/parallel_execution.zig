@@ -1,13 +1,17 @@
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const skill_contract = @import("../../skills/skill_contract.zig");
 const types = @import("../../shared/types.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
+const tool_projection = @import("../../tooling/tool_projection.zig");
 const io_mod = @import("../../shared/io.zig");
 
 const runtime_deps = @import("deps.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
+const agent_stream_provider = @import("../stream_provider.zig");
+const AgentTurnSettings = @import("../worker_runtime.zig").AgentTurnSettings;
 
 const Allocator = std.mem.Allocator;
 const json_decode = @import("../../shared/json_decode.zig");
@@ -47,17 +51,45 @@ fn isSubagentCall(registry: tool_dispatch.Registry, call: ToolCall) bool {
 
 /// The subagent a subagent call goes to: `none` for a call that names none,
 /// such as a wait, and `unknown` when its arguments can't be read.
-const SubagentTarget = union(enum) { none, named: []const u8, unknown };
+const SubagentTarget = union(enum) { none, named: []const u8, many: []const []const u8, unknown };
 
 fn subagentTarget(arena: Allocator, call: ToolCall) SubagentTarget {
     if (call.argument_integrity != .valid) return .unknown;
-    const Arguments = struct { request: ?struct { agent: ?[]const u8 = null } = null };
+    const Arguments = struct {
+        request: ?struct {
+            agent: ?[]const u8 = null,
+            agents: ?[]const []const u8 = null,
+        } = null,
+    };
     const parsed = json_decode.parseFromSliceLeaky(Arguments, arena, call.arguments_json, .{ .ignore_unknown_fields = true }) catch return .unknown;
     const request = parsed.request orelse return .unknown;
+    if (request.agent != null and request.agents != null) return .unknown;
+    if (request.agents) |agents| {
+        if (agents.len == 0) return .unknown;
+        for (agents) |name| {
+            if (name.len == 0) return .unknown;
+        }
+        return .{ .many = agents };
+    }
     // An empty name is no name. A status or a wait reads an empty `agent` as
     // none, and any other call with one is refused before it acts.
     const agent = request.agent orelse return .none;
     return if (agent.len == 0) .none else .{ .named = agent };
+}
+
+fn appendUniqueNames(
+    arena: Allocator,
+    seen: *std.ArrayList([]const u8),
+    names: []const []const u8,
+) bool {
+    for (names) |name| {
+        if (tool_projection.containsName(seen.items, name)) return false;
+    }
+    for (names) |name| {
+        if (tool_projection.containsName(seen.items, name)) continue;
+        seen.append(arena, name) catch return false;
+    }
+    return true;
 }
 
 /// Leading subagent calls that may run together. Calls to one subagent run
@@ -75,10 +107,8 @@ fn parallelSubagentPrefixLen(alloc: Allocator, registry: tool_dispatch.Registry,
         switch (subagentTarget(arena, calls[len])) {
             .none => {},
             .unknown => return if (len == 0) 1 else len,
-            .named => |name| {
-                for (named.items) |seen| if (std.mem.eql(u8, seen, name)) return len;
-                named.append(arena, name) catch return if (len == 0) 1 else len;
-            },
+            .named => |name| if (!appendUniqueNames(arena, &named, &.{name})) return if (len == 0) 1 else len,
+            .many => |names| if (!appendUniqueNames(arena, &named, names)) return if (len == 0) 1 else len,
         }
     }
     return len;
@@ -156,7 +186,7 @@ pub const ParallelHookExecContext = struct {
     session_grants: []const PermissionGrant,
     permission_mode: types.PermissionMode,
     advertised_dynamic_tool_names: []const []const u8,
-    max_tool_result_bytes: usize,
+    agent_settings: AgentTurnSettings,
     toolbox_behind: []const []const u8 = &.{},
     toolbox_mcp_servers: []const []const u8 = &.{},
     classification_complete: []const bool = &.{},
@@ -178,6 +208,9 @@ pub const ParallelRunOptions = struct {
     format_ctx: *anyopaque,
     format_error: ParallelFormatErrorFn,
     cancel_flag: ?*std.atomic.Value(bool) = null,
+    /// A one-thread host's pulse, which `runSequentialCalls` runs before each
+    /// call: such a host learns of a cancel that came during a call only there.
+    cooperative_pulse: ?agent_stream_provider.CooperativePulse = null,
     attempt_observer: ?ParallelAttemptObserver = null,
 };
 
@@ -200,7 +233,7 @@ pub fn runSequentialCalls(
     alloc: Allocator,
     calls: []const ToolCall,
     options: ParallelRunOptions,
-) Allocator.Error!ParallelRunResult {
+) anyerror!ParallelRunResult {
     const attempts = try alloc.alloc(ParallelToolAttempt, calls.len);
     var initialized: usize = 0;
     errdefer {
@@ -210,14 +243,26 @@ pub fn runSequentialCalls(
 
     var first_cancelled_index: ?usize = null;
     for (calls, 0..) |call, index| {
-        const attempt: ParallelToolAttempt = if (cancelRequested(options.cancel_flag)) cancelled: {
+        // Once a call is cancelled, every later one is too, with no pulse:
+        // a pulse error then would fail a run that is already cancelled.
+        const attempt: ParallelToolAttempt = if (first_cancelled_index != null or try turnCancelled(options)) cancelled: {
             if (first_cancelled_index == null) first_cancelled_index = index;
             break :cancelled .cancelled;
         } else completed: {
+            // Freed only after the result below copies it.
+            var failure_output: ?[]const u8 = null;
+            defer if (failure_output) |output| alloc.free(output);
             const execution = options.execute(options.exec_ctx, alloc, call, index) catch |err| blk: {
+                // A call the turn's cancel ended is cancelled, as in
+                // `runParallelCalls`; a host's tool can end before its pulse
+                // has read that cancel.
+                if (err == error.Cancelled and try turnCancelled(options)) {
+                    first_cancelled_index = index;
+                    break :completed .cancelled;
+                }
                 const output = options.format_error(options.format_ctx, alloc, call.name, err) catch
-                    try alloc.print("Tool execution failed: {s}", .{@errorName(err)});
-                defer alloc.free(output);
+                    try fmt_rt.allocPrint(alloc, "Tool execution failed: {s}", .{@errorName(err)});
+                failure_output = output;
                 break :blk ToolExecutionResult{
                     .status = .failure,
                     .model_output = output,
@@ -364,7 +409,8 @@ fn materializeParallelAttempt(
     const execution: ToolExecutionResult = if (slot.err) |err| .{
         .status = .failure,
         .model_output = blk: {
-            const output = options.format_error(options.format_ctx, alloc, call.name, err) catch |format_err| try alloc.print(
+            const output = options.format_error(options.format_ctx, alloc, call.name, err) catch |format_err| try fmt_rt.allocPrint(
+                alloc,
                 "Tool execution failed: {s}; additionally failed to format error: {s}",
                 .{ @errorName(err), @errorName(format_err) },
             );
@@ -390,6 +436,12 @@ fn cancelRequested(cancel_flag: ?*std.atomic.Value(bool)) bool {
     return if (cancel_flag) |flag| flag.load(.seq_cst) else false;
 }
 
+/// Whether the turn was cancelled, read after the one-thread host's pulse.
+fn turnCancelled(options: ParallelRunOptions) anyerror!bool {
+    const flag = options.cancel_flag orelse return false;
+    return agent_stream_provider.cancelledAfterPulse(flag, options.cooperative_pulse);
+}
+
 pub fn parallelHookExecute(ctx: *anyopaque, alloc: Allocator, call: ToolCall, index: usize) !ToolExecutionResult {
     const exec_ctx: *ParallelHookExecContext = @ptrCast(@alignCast(ctx));
     return exec_ctx.hooks.executeToolCall(.{
@@ -403,7 +455,7 @@ pub fn parallelHookExecute(ctx: *anyopaque, alloc: Allocator, call: ToolCall, in
         .current_turn_messages = exec_ctx.current_turn_messages,
         .session_grants = exec_ctx.session_grants,
         .advertised_dynamic_tool_names = exec_ctx.advertised_dynamic_tool_names,
-        .max_tool_result_bytes = exec_ctx.max_tool_result_bytes,
+        .agent_settings = exec_ctx.agent_settings,
         .toolbox_behind = exec_ctx.toolbox_behind,
         .toolbox_mcp_servers = exec_ctx.toolbox_mcp_servers,
         .classification_complete = index < exec_ctx.classification_complete.len and
@@ -618,7 +670,7 @@ fn updateMaxInFlight(max_in_flight: *std.atomic.Value(usize), candidate: usize) 
 }
 
 fn parallelTestFormatError(_: *anyopaque, alloc: Allocator, tool_name: []const u8, err: anyerror) ![]const u8 {
-    return alloc.print("{s} failed with {s}", .{ tool_name, @errorName(err) });
+    return fmt_rt.allocPrint(alloc, "{s} failed with {s}", .{ tool_name, @errorName(err) });
 }
 
 fn toolCall(id: []const u8, name: []const u8, args: []const u8) ToolCall {
@@ -1008,6 +1060,143 @@ test "parallel read-only execution reports no active call when cancellation foll
     try std.testing.expect(run.attempts[1] == .completed);
 }
 
+/// Sets the cancel flag in the first pulse after a call ran, as a one-thread
+/// host's pulse does once it reads a cancel that came during that call.
+const CancelAfterCallPulse = struct {
+    fixture: *ParallelTestFixture,
+    runs: usize = 0,
+
+    fn run(raw: *anyopaque) anyerror!void {
+        const self: *CancelAfterCallPulse = @ptrCast(@alignCast(raw));
+        self.runs += 1;
+        if (self.fixture.max_in_flight.load(.seq_cst) > 0) self.fixture.cancel_flag.store(true, .seq_cst);
+    }
+};
+
+test "FXC-3795: a sequential run pulses before each call, and a cancel the pulse learns of starts no next call" {
+    // The turn's arena, as the orchestrator passes: it also holds each call's
+    // own result after the run copies it.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const calls = [_]ToolCall{
+        toolCall("first", "read_file", "{\"path\":\"a\"}"),
+        toolCall("second", "grep_files", "{\"pattern\":\"b\"}"),
+    };
+    const plans = [_]ParallelTestPlan{
+        .{ .output = "first output" },
+        .{ .output = "must not execute" },
+    };
+    var fixture = ParallelTestFixture{ .plans = &plans };
+    var pulse: CancelAfterCallPulse = .{ .fixture = &fixture };
+
+    const run = try runSequentialCalls(alloc, &calls, .{
+        .exec_ctx = &fixture,
+        .execute = parallelTestExecute,
+        .format_ctx = &fixture,
+        .format_error = parallelTestFormatError,
+        .cancel_flag = &fixture.cancel_flag,
+        .cooperative_pulse = .{ .ctx = &pulse, .run = CancelAfterCallPulse.run },
+    });
+
+    try std.testing.expectEqual(@as(usize, 2), pulse.runs);
+    try std.testing.expectEqualStrings("first output", run.attempts[0].completed.execution.model_output);
+    try std.testing.expect(run.attempts[1] == .cancelled);
+    try std.testing.expectEqual(@as(?usize, 1), run.first_cancelled_index);
+}
+
+/// Sets the cancel flag in the first pulse after a call ran, and fails every
+/// pulse after the cancel, as a host whose pulse breaks once it was cancelled.
+const FailingAfterCancelPulse = struct {
+    fixture: *ParallelTestFixture,
+    runs: usize = 0,
+
+    fn run(raw: *anyopaque) anyerror!void {
+        const self: *FailingAfterCancelPulse = @ptrCast(@alignCast(raw));
+        self.runs += 1;
+        if (self.fixture.cancel_flag.load(.seq_cst)) return error.TestPulseAfterCancel;
+        if (self.fixture.max_in_flight.load(.seq_cst) > 0) self.fixture.cancel_flag.store(true, .seq_cst);
+    }
+};
+
+test "FXC-4240: a sequential run pulses no more after a call is cancelled, so a later pulse error cannot fail it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    const calls = [_]ToolCall{
+        toolCall("first", "read_file", "{\"path\":\"a\"}"),
+        toolCall("second", "grep_files", "{\"pattern\":\"b\"}"),
+        toolCall("third", "glob_files", "{\"pattern\":\"c\"}"),
+    };
+    const plans = [_]ParallelTestPlan{
+        .{ .output = "first output" },
+        .{ .output = "must not execute" },
+        .{ .output = "must not execute" },
+    };
+    var fixture = ParallelTestFixture{ .plans = &plans };
+    var pulse: FailingAfterCancelPulse = .{ .fixture = &fixture };
+
+    const run = try runSequentialCalls(alloc, &calls, .{
+        .exec_ctx = &fixture,
+        .execute = parallelTestExecute,
+        .format_ctx = &fixture,
+        .format_error = parallelTestFormatError,
+        .cancel_flag = &fixture.cancel_flag,
+        .cooperative_pulse = .{ .ctx = &pulse, .run = FailingAfterCancelPulse.run },
+    });
+
+    // One pulse before the first call and one that learns of the cancel.
+    try std.testing.expectEqual(@as(usize, 2), pulse.runs);
+    try std.testing.expectEqualStrings("first output", run.attempts[0].completed.execution.model_output);
+    try std.testing.expect(run.attempts[1] == .cancelled);
+    try std.testing.expect(run.attempts[2] == .cancelled);
+    try std.testing.expectEqual(@as(?usize, 1), run.first_cancelled_index);
+}
+
+test "FXC-4370: a sequential call the turn's cancel ended is cancelled, and an ordinary error.Cancelled stays a failure" {
+    for ([_]bool{ true, false }) |turn_cancelled| {
+        errdefer std.debug.print("failed case: turn_cancelled={}\n", .{turn_cancelled});
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const alloc = arena_state.allocator();
+        const calls = [_]ToolCall{
+            toolCall("first", "read_file", "{\"path\":\"a\"}"),
+            toolCall("second", "grep_files", "{\"pattern\":\"b\"}"),
+        };
+        // The host ends the first call with error.Cancelled; only the pulse
+        // after it reads the turn's cancel, when there is one.
+        const plans = [_]ParallelTestPlan{
+            .{ .err = error.Cancelled },
+            .{ .output = "second output" },
+        };
+        var fixture = ParallelTestFixture{ .plans = &plans };
+        var pulse: CancelAfterCallPulse = .{ .fixture = &fixture };
+
+        const run = try runSequentialCalls(alloc, &calls, .{
+            .exec_ctx = &fixture,
+            .execute = parallelTestExecute,
+            .format_ctx = &fixture,
+            .format_error = parallelTestFormatError,
+            .cancel_flag = &fixture.cancel_flag,
+            .cooperative_pulse = if (turn_cancelled) .{ .ctx = &pulse, .run = CancelAfterCallPulse.run } else null,
+        });
+
+        if (turn_cancelled) {
+            // One pulse before the first call and one after its error.
+            try std.testing.expectEqual(@as(usize, 2), pulse.runs);
+            try std.testing.expect(run.attempts[0] == .cancelled);
+            try std.testing.expect(run.attempts[1] == .cancelled);
+            try std.testing.expectEqual(@as(?usize, 0), run.first_cancelled_index);
+        } else {
+            try std.testing.expectEqual(.failure, run.attempts[0].completed.execution.status);
+            // The error text lives until the result copies it.
+            try std.testing.expectEqualStrings("read_file failed with Cancelled", run.attempts[0].completed.execution.model_output);
+            try std.testing.expectEqualStrings("second output", run.attempts[1].completed.execution.model_output);
+            try std.testing.expect(run.first_cancelled_index == null);
+        }
+    }
+}
+
 fn checkParallelRunAllocationFailures(alloc: Allocator) !void {
     const calls = [_]ToolCall{
         toolCall("first", "read_file", "{\"path\":\"a\"}"),
@@ -1112,9 +1301,20 @@ test "fuzzed subagent calls never run two calls to one subagent at once" {
             "\x03\x00\x07\x04\x0b\x0f",
             // Two waits that name an empty agent run together, as two that name none.
             "\x06\x06",
+            // Batch close with duplicate names: input 0x1b selects batch close,
+            // and 0x0a selects ["a2", "a2"] to hit the duplicate skip.
+            "\x1b\x0a",
         }) ++ @import("fuzz_corpus").subagent_parallel_groups.*),
     });
 }
+
+test "every saved input of the subagent_parallel_groups fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").subagent_parallel_groups, subagent_parallel_groups_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzSubagentGroups` reads. A saved input past it
+/// reads as empty.
+const subagent_parallel_groups_buffer_bytes = 64;
 
 /// Each byte is one call of a step. Its low two bits pick a message (0) or a
 /// stop (1) to agent `a0`..`a3` named by the next two bits, a wait (2) that
@@ -1132,9 +1332,9 @@ fn fuzzSubagentGroups(_: void, smith: *std.testing.Smith) anyerror!void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var calls: std.ArrayList(ToolCall) = .empty;
-    const Target = union(enum) { none, named: []const u8, unknown, other };
+    const Target = union(enum) { none, named: []const u8, many: []const []const u8, unknown, other };
     var targets: std.ArrayList(Target) = .empty;
-    var bytes: [64]u8 = undefined;
+    var bytes: [subagent_parallel_groups_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&bytes));
     const input = bytes[0..len];
     for (input, 0..) |byte, index| {
@@ -1147,7 +1347,21 @@ fn fuzzSubagentGroups(_: void, smith: *std.testing.Smith) anyerror!void {
             else => switch ((byte >> 2) & 3) {
                 0 => .{ toolCall(id, "subagent", "{\"request\":"), .unknown },
                 1 => .{ toolCall(id, "subagent", "{\"request\":{\"action\":\"message\",\"agent\":\"a\\u0031\",\"message\":\"m\"}}"), .{ .named = "a1" } },
-                2 => .{ toolCall(id, "subagent", "{\"request\":{\"action\":\"message\",\"agent\":\"parent\",\"message\":\"m\"}}"), .{ .named = "parent" } },
+                2 => if (byte & 16 == 0)
+                    .{ toolCall(id, "subagent", "{\"request\":{\"action\":\"message\",\"agent\":\"parent\",\"message\":\"m\"}}"), .{ .named = "parent" } }
+                else blk: {
+                    // Use the next input byte (or index-mixed bits) so all a0..a3
+                    // pairs and duplicates like input &.{ 0x1b, 0x0a } -> ["a2", "a2"]
+                    // are reachable without overlapping the case-selection bits.
+                    const name_bits = if (index + 1 < input.len) input[index + 1] else byte +% @as(u8, @truncate(index *% 5));
+                    const first = try arena.print("a{d}", .{name_bits & 3});
+                    const second = try arena.print("a{d}", .{(name_bits >> 2) & 3});
+                    const pair = try arena.dupe([]const u8, &.{ first, second });
+                    break :blk .{
+                        toolCall(id, "subagent", try arena.print("{{\"request\":{{\"action\":\"close\",\"agents\":[\"{s}\",\"{s}\"]}}}}", .{ first, second })),
+                        .{ .many = pair },
+                    };
+                },
                 else => .{ toolCall(id, "read_file", "{\"path\":\"README.md\"}"), .other },
             },
         };
@@ -1169,10 +1383,50 @@ fn fuzzSubagentGroups(_: void, smith: *std.testing.Smith) anyerror!void {
                 for (named.items) |seen| if (std.mem.eql(u8, seen, name)) break :group;
                 try named.append(arena, name);
             },
+            .many => |names| {
+                for (names) |name| {
+                    for (named.items) |seen| if (std.mem.eql(u8, seen, name)) break :group;
+                }
+                for (names) |name| {
+                    var dup = false;
+                    for (named.items) |seen| {
+                        if (std.mem.eql(u8, seen, name)) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) try named.append(arena, name);
+                }
+            },
         }
         expected = index + 1;
     }
     const group = leadingParallelGroup(std.testing.allocator, registry, calls.items);
     try std.testing.expectEqual(GroupKind.subagent, group.kind);
     try std.testing.expectEqual(expected, group.len);
+}
+
+test "a batch close prevents parallel execution with any call naming one of its agents" {
+    const builtin_tools = @import("../../../builtins/tools.zig");
+    const tools = [_]tool_dispatch.Tool{ builtin_tools.subagent, builtin_tools.read_file };
+    const registry = tool_dispatch.Registry{ .tools = &tools };
+
+    const close_ab = toolCall("c1", "subagent", "{\"request\":{\"action\":\"close\",\"agents\":[\"alpha\",\"beta\"]}}");
+    const msg_beta = toolCall("c2", "subagent", "{\"request\":{\"action\":\"message\",\"agent\":\"beta\",\"message\":\"hi\"}}");
+    const msg_gamma = toolCall("c3", "subagent", "{\"request\":{\"action\":\"message\",\"agent\":\"gamma\",\"message\":\"hi\"}}");
+
+    const overlap_after = [_]ToolCall{ close_ab, msg_beta };
+    const g1 = leadingParallelGroup(std.testing.allocator, registry, &overlap_after);
+    try std.testing.expectEqual(GroupKind.subagent, g1.kind);
+    try std.testing.expectEqual(@as(usize, 1), g1.len);
+
+    const overlap_before = [_]ToolCall{ msg_beta, close_ab };
+    const g2 = leadingParallelGroup(std.testing.allocator, registry, &overlap_before);
+    try std.testing.expectEqual(GroupKind.subagent, g2.kind);
+    try std.testing.expectEqual(@as(usize, 1), g2.len);
+
+    const disjoint = [_]ToolCall{ close_ab, msg_gamma };
+    const g3 = leadingParallelGroup(std.testing.allocator, registry, &disjoint);
+    try std.testing.expectEqual(GroupKind.subagent, g3.kind);
+    try std.testing.expectEqual(@as(usize, 2), g3.len);
 }

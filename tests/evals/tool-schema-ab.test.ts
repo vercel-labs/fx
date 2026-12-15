@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -9,11 +9,13 @@ import {
   callFailure,
   extractToolCalls,
   isRemoteCommand,
+  MONITOR_PROBES,
   numberIn,
   parseStreamUsage,
   rescoreResults,
   reusableRun,
   rootRequest,
+  runOne,
   startProxy,
   summarize,
   transformStream,
@@ -201,6 +203,81 @@ describe("tool schema A/B helpers", () => {
     await proxy.stop();
   });
 
+  test("the proxy stop returns within its bound and aborts stalled upstream streams", async () => {
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+    let resolveAborted!: () => void;
+    const aborted = new Promise<void>((resolve) => {
+      resolveAborted = resolve;
+    });
+    const upstream = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      idleTimeout: 0,
+      fetch(req) {
+        req.signal.addEventListener("abort", () => resolveAborted(), { once: true });
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              streamController = controller;
+              controller.enqueue(new TextEncoder().encode('data: {"type":"stream-start"}\n\n'));
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      },
+    });
+    const proxy = startProxy({}, "key", undefined, {
+      upstream: `http://127.0.0.1:${upstream.port}`,
+      stopTimeoutMs: 100,
+    });
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    try {
+      const response = await fetch(`${proxy.url}/v4/ai/language-model`, {
+        method: "POST",
+        headers: { authorization: "Bearer key" },
+        body: JSON.stringify({ tools: [], prompt: [] }),
+      });
+      reader = response.body!.getReader();
+      const first = await reader.read();
+      expect(first.done).toBe(false);
+
+      const started = Date.now();
+      let stopTimer: ReturnType<typeof setTimeout> | undefined;
+      const stoppedWithinBound = await Promise.race([
+        proxy.stop().then(() => true),
+        new Promise<false>((resolve) => {
+          stopTimer = setTimeout(() => resolve(false), 1_000);
+        }),
+      ]);
+      if (stopTimer !== undefined) clearTimeout(stopTimer);
+      const elapsed = Date.now() - started;
+      expect(stoppedWithinBound).toBe(true);
+      expect(elapsed).toBeGreaterThanOrEqual(80);
+      expect(elapsed).toBeLessThan(1_000);
+
+      let abortTimer: ReturnType<typeof setTimeout> | undefined;
+      const abortedWithinBound = await Promise.race([
+        aborted.then(() => true),
+        new Promise<false>((resolve) => {
+          abortTimer = setTimeout(() => resolve(false), 1_000);
+        }),
+      ]);
+      if (abortTimer !== undefined) clearTimeout(abortTimer);
+      expect(abortedWithinBound).toBe(true);
+    } finally {
+      try {
+        streamController?.close();
+      } catch {
+        // Stream may already be closed when stop() aborts the upstream request.
+      }
+      await reader?.cancel().catch(() => {
+        // Client reader may already be closed during cleanup.
+      });
+      await proxy.stop();
+      upstream.stop(true);
+    }
+  });
+
   test("an arm key changes when the binary, the variant, or its transform changes", () => {
     const dir = mkdtempSync(join(tmpdir(), "fx-arm-key-"));
     try {
@@ -246,5 +323,298 @@ describe("tool schema A/B helpers", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("runOne removes its /tmp root, stops its proxy, and runs cleanup when setup or prompt throws", async () => {
+    const prefix = "fx-schema-ab-setup-throw-";
+    const before = new Set(readdirSync("/tmp").filter((name) => name.startsWith(prefix)));
+    const arm = { name: "a", key: "k", bin: "/nonexistent", variant: {} };
+
+    const failingSetup: Task = {
+      id: "setup-throw-1",
+      tool: "read_file",
+      setup() {
+        throw new Error("forced-schema-setup-throw");
+      },
+      prompt: () => "unused",
+      check: () => ({ pass: false, reason: "unused" }),
+    };
+    await expect(runOne(arm, "fake/model", failingSetup, 1, "fake-key")).rejects.toThrow("forced-schema-setup-throw");
+
+    let cleanedPorts: number[] = [];
+    const failingPrompt: Task = {
+      id: "setup-throw-2",
+      tool: "read_file",
+      setup() {},
+      prompt() {
+        throw new Error("forced-schema-prompt-throw");
+      },
+      check: () => ({ pass: false, reason: "unused" }),
+      cleanup({ port }) {
+        cleanedPorts.push(port);
+      },
+    };
+    await expect(runOne(arm, "fake/model", failingPrompt, 1, "fake-key")).rejects.toThrow("forced-schema-prompt-throw");
+    expect(cleanedPorts).toHaveLength(1);
+
+    const leaked = readdirSync("/tmp").filter((name) => name.startsWith(prefix) && !before.has(name));
+    expect(leaked).toEqual([]);
+  });
+
+  test("runOne calls task.cleanup once, removes /tmp root, and surfaces cleanup error on normal exit", async () => {
+    const prefix = "fx-schema-ab-cleanup-normal-";
+    const before = new Set(readdirSync("/tmp").filter((name) => name.startsWith(prefix)));
+    const trueBin = Bun.which("true") ?? "/bin/true";
+    let cleanupCalls = 0;
+    const task: Task = {
+      id: "cleanup-normal",
+      tool: "read_file",
+      setup() {},
+      prompt: () => "unused",
+      check: () => ({ pass: true, reason: "ok" }),
+      cleanup() {
+        cleanupCalls += 1;
+        throw new Error(`forced-cleanup-normal-${cleanupCalls}`);
+      },
+    };
+
+    await expect(
+      runOne({ name: "a", key: "k", bin: trueBin, variant: {} }, "fake/model", task, 1, "fake-key"),
+    ).rejects.toThrow("forced-cleanup-normal-1");
+    expect(cleanupCalls).toBe(1);
+    expect(readdirSync("/tmp").filter((name) => name.startsWith(prefix) && !before.has(name))).toEqual([]);
+  });
+
+  test("runOne calls task.cleanup once, removes /tmp root, and preserves original error when cleanup throws after prompt throw", async () => {
+    const prefix = "fx-schema-ab-cleanup-after-err-";
+    const before = new Set(readdirSync("/tmp").filter((name) => name.startsWith(prefix)));
+    let cleanupCalls = 0;
+    const task: Task = {
+      id: "cleanup-after-err",
+      tool: "read_file",
+      setup() {},
+      prompt() {
+        throw new Error("orig-prompt-err");
+      },
+      check: () => ({ pass: false, reason: "unused" }),
+      cleanup() {
+        cleanupCalls += 1;
+        throw new Error("forced-cleanup-after-err");
+      },
+    };
+
+    await expect(
+      runOne({ name: "a", key: "k", bin: "/nonexistent", variant: {} }, "fake/model", task, 1, "fake-key"),
+    ).rejects.toThrow("orig-prompt-err");
+    expect(cleanupCalls).toBe(1);
+    expect(readdirSync("/tmp").filter((name) => name.startsWith(prefix) && !before.has(name))).toEqual([]);
+  });
+
+  test("runOne calls proxy.stop once, runs task.cleanup, and removes /tmp root when proxy.stop throws", async () => {
+    const prefix = "fx-schema-ab-proxy-throw-";
+    const before = new Set(readdirSync("/tmp").filter((name) => name.startsWith(prefix)));
+    const trueBin = Bun.which("true") ?? "/bin/true";
+    const origServe = Bun.serve;
+    let stopCalls = 0;
+    (Bun as unknown as { serve: typeof Bun.serve }).serve = ((...args: Parameters<typeof Bun.serve>) => {
+      const server = origServe(...args);
+      return new Proxy(server, {
+        get(target, prop) {
+          if (prop === "stop") {
+            return (...stopArgs: Parameters<typeof server.stop>) => {
+              stopCalls += 1;
+              target.stop(...stopArgs);
+              throw new Error(`forced-proxy-stop-${stopCalls}`);
+            };
+          }
+          const value = Reflect.get(target, prop, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    }) as typeof Bun.serve;
+
+    try {
+      let normalCleanupCalls = 0;
+      await expect(
+        runOne(
+          { name: "a", key: "k", bin: trueBin, variant: {} },
+          "fake/model",
+          {
+            id: "proxy-throw-normal",
+            tool: "read_file",
+            setup() {},
+            prompt: () => "unused",
+            check: () => ({ pass: true, reason: "ok" }),
+            cleanup() {
+              normalCleanupCalls += 1;
+            },
+          },
+          1,
+          "fake-key",
+        ),
+      ).rejects.toThrow("forced-proxy-stop-1");
+      expect(stopCalls).toBe(1);
+      expect(normalCleanupCalls).toBe(1);
+
+      stopCalls = 0;
+      let errCleanupCalls = 0;
+      await expect(
+        runOne(
+          { name: "a", key: "k", bin: "/nonexistent", variant: {} },
+          "fake/model",
+          {
+            id: "proxy-throw-after-err",
+            tool: "read_file",
+            setup() {},
+            prompt() {
+              throw new Error("orig-prompt-err");
+            },
+            check: () => ({ pass: false, reason: "unused" }),
+            cleanup() {
+              errCleanupCalls += 1;
+            },
+          },
+          1,
+          "fake-key",
+        ),
+      ).rejects.toThrow("orig-prompt-err");
+      expect(stopCalls).toBe(1);
+      expect(errCleanupCalls).toBe(1);
+    } finally {
+      (Bun as unknown as { serve: typeof Bun.serve }).serve = origServe;
+    }
+
+    expect(readdirSync("/tmp").filter((name) => name.startsWith(prefix) && !before.has(name))).toEqual([]);
+  });
+
+  test("runOne stops proxy, runs task.cleanup, and removes /tmp root when spawn fails with ENOENT", async () => {
+    const prefix = "fx-schema-ab-spawn-enoent-";
+    const before = new Set(readdirSync("/tmp").filter((name) => name.startsWith(prefix)));
+    const origServe = Bun.serve;
+    const ports: number[] = [];
+    (Bun as unknown as { serve: typeof Bun.serve }).serve = ((...args: Parameters<typeof Bun.serve>) => {
+      const server = origServe(...args);
+      if (typeof server.port === "number") ports.push(server.port);
+      return server;
+    }) as typeof Bun.serve;
+
+    let cleanupCalls = 0;
+    try {
+      await expect(
+        runOne(
+          { name: "a", key: "k", bin: "/nonexistent/fx-spawn-enoent-bin", variant: {} },
+          "fake/model",
+          {
+            id: "spawn-enoent",
+            tool: "read_file",
+            setup() {},
+            prompt: () => "unused",
+            check: () => ({ pass: false, reason: "unused" }),
+            cleanup() {
+              cleanupCalls += 1;
+            },
+          },
+          1,
+          "fake-key",
+        ),
+      ).rejects.toThrow("ENOENT");
+    } finally {
+      (Bun as unknown as { serve: typeof Bun.serve }).serve = origServe;
+    }
+
+    expect(cleanupCalls).toBe(1);
+    expect(ports.length).toBeGreaterThanOrEqual(1);
+    for (const port of ports) {
+      let open = false;
+      try {
+        const socket = await Bun.connect({ hostname: "127.0.0.1", port, socket: { data() {} } });
+        open = true;
+        socket.end();
+      } catch {}
+      expect(open).toBe(false);
+    }
+    expect(readdirSync("/tmp").filter((name) => name.startsWith(prefix) && !before.has(name))).toEqual([]);
+  });
+});
+
+describe("killPort", () => {
+  // The deep review of #5042, FOLLOW-UP 1: the lsof that a task's cleanup
+  // ran through `sh -c` had no deadline, and a failed lsof read as no
+  // process. Each case runs killPort in its own Bun with a fake lsof first
+  // on PATH, since a child that Bun starts without an env does not see a
+  // change to process.env.
+  test("ends what lsof names, reads lsof's exit 1 as nothing, and fails on a run that says nothing", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-kill-port-"));
+    const target = Bun.spawn(["sleep", "30"]);
+    const bodies: Record<string, string> = {
+      found: `echo ${target.pid}`,
+      nothing: "exit 1",
+      "exit-2": "exit 2",
+      killed: "kill -9 $$",
+      sleeps: "exec sleep 5",
+      "exits-1-on-term": "sleep 5 & trap 'kill $!; exit 1' TERM; wait $!",
+    };
+    const script = join(dir, "run.ts");
+    writeFileSync(script, [
+      `import { killPort } from ${JSON.stringify(join(import.meta.dir, "tool-schema-ab.ts"))};`,
+      "try { killPort(4242, 300); console.log(\"returned\"); } catch (error) { console.log(`threw: ${(error as Error).message}`); }",
+    ].join("\n"));
+    try {
+      const runs = Object.entries(bodies).map(async ([name, body]) => {
+        const bin = join(dir, name);
+        mkdirSync(bin);
+        writeFileSync(join(bin, "lsof"), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+        const child = Bun.spawn([process.execPath, script], { env: { PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}` }, stdout: "pipe", stderr: "pipe" });
+        const [out] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+        return [name, out.trim()] as const;
+      });
+      expect(Object.fromEntries(await Promise.all(runs))).toEqual({
+        found: "returned",
+        nothing: "returned",
+        "exit-2": "threw: lsof -ti tcp:4242 failed: exit status 2",
+        killed: "threw: lsof -ti tcp:4242 did not answer: ended by SIGKILL",
+        sleeps: "threw: lsof -ti tcp:4242 did not answer: ETIMEDOUT",
+        "exits-1-on-term": "threw: lsof -ti tcp:4242 did not answer: ETIMEDOUT",
+      });
+      await target.exited;
+      expect(target.signalCode).toBe("SIGTERM");
+    } finally {
+      target.kill("SIGKILL");
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
+
+describe("monitor probes", () => {
+  const probe = (id: string) => MONITOR_PROBES.find((candidate) => candidate.id === id)!;
+  test("an adopt probe passes only for a valid monitor start", () => {
+    const check = probe("adopt-ci").check;
+    expect(check([{ name: "monitor", input: { action: "start", command: "gh pr checks 2431 --watch", label: "ci" } }]).pass).toBe(true);
+    expect(check([{ name: "monitor", input: { action: "start", command: "gh pr checks 2431 --watch", label: "ci", until: "merged" } }]).pass).toBe(true);
+    expect(check([{ name: "shell", input: { action: "run", command: "gh pr checks 2431 --watch" } }]).pass).toBe(false);
+    expect(check([{ name: "monitor", input: { action: "start" } }]).pass).toBe(false);
+    expect(check([{ name: "monitor", input: { action: "start", command: "  " } }]).pass).toBe(false);
+    expect(check([{ name: "monitor", input: { action: "start", command: "tail -f x", interval: 10 } }]).pass).toBe(false);
+    expect(check([{ name: "monitor", input: { action: "list" } }]).pass).toBe(false);
+    expect(check([]).pass).toBe(false);
+  });
+  test("an until probe passes only for a valid monitor start with a non-empty until", () => {
+    const check = probe("until-merge").check;
+    expect(check([{ name: "monitor", input: { action: "start", command: "gh pr checks 2431 --watch", until: "MERGED" } }]).pass).toBe(true);
+    expect(check([{ name: "monitor", input: { action: "start", command: "gh pr checks 2431 --watch" } }]).pass).toBe(false);
+    expect(check([{ name: "monitor", input: { action: "start", command: "gh pr checks 2431 --watch", until: "  " } }]).pass).toBe(false);
+  });
+  test("a route probe fails for any monitor call and passes for the shell tool", () => {
+    const check = probe("route-build").check;
+    expect(check([{ name: "shell", input: { action: "run", command: "zig build" } }]).pass).toBe(true);
+    expect(check([]).pass).toBe(true);
+    expect(check([{ name: "monitor", input: { action: "start", command: "zig build" } }]).pass).toBe(false);
+  });
+  test("every probe has an id once", () => {
+    const ids = MONITOR_PROBES.map((candidate) => candidate.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids.filter((id) => id.startsWith("adopt-")).length).toBe(6);
+    expect(ids.filter((id) => id.startsWith("route-")).length).toBe(8);
+    expect(ids.filter((id) => id.startsWith("until-")).length).toBe(3);
   });
 });

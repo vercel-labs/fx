@@ -5,7 +5,6 @@
 // mcp-stdio.test.ts.
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { contentText } from "./conditional-guidance-oracle";
 import { SMALL_RESULT, SMALL_TOOL } from "./mcp-rules-paths";
@@ -55,7 +54,8 @@ function turn(n: number, final: string, got: Record<string, string>): Responder[
 }
 
 async function launch(mode: "full-access" | "auto", settings: Record<string, unknown>, responders: Responder[]): Promise<void> {
-  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-mcp-rules-")));
+  // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
+  root = realpathSync(mkdtempSync(join("/tmp", "fx-tui-mcp-rules-")));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(join(home, ".fx"), { recursive: true });
@@ -132,6 +132,43 @@ test.skipIf(!tmuxAvailable())("in the TUI a mode change takes effect at the next
   expect(got.run_3).toContain(SMALL_RESULT);
 }, 240_000);
 
+/** The first model request's prompt, as JSON text, so a menu line is matched with its `\n`. */
+function firstPromptJson(): string {
+  return JSON.stringify((JSON.parse(gateway!.requests[0]!.body) as { prompt: unknown }).prompt);
+}
+
+/** Waits until /mcp shows the fixture's list held, then closes it, so the next prompt's menu can name the tool. */
+async function waitForFixtureList(): Promise<void> {
+  await tui!.sendText("/mcp");
+  await tui!.waitForText("ready · 1 tool", STEP);
+  await tui!.sendKeys("Escape");
+  // Typed before the menu closes, the prompt's first key would follow Escape
+  // as Alt plus that key.
+  await tui!.waitForPane((pane) => !pane.includes("esc close"), STEP);
+  await tui!.waitForStableComposer(STEP);
+}
+
+// A server shown by name alone tells the model nothing of what it is for
+// (tests/evals/mcp-routing.test.ts), so the menu names the tools of a list fx
+// already holds, never waiting for one (src/core/mcp_host/model.zig menuTools).
+test.skipIf(!tmuxAvailable())("in the TUI the first menu names the tools of a server whose list fx holds", async () => {
+  await launch("auto", {}, [fakeGatewayFinalText("MENU_TOOLS_DONE")]);
+  await waitForFixtureList();
+  await tui!.sendText("Say hi.");
+  await tui!.waitForText("MENU_TOOLS_DONE", 45_000);
+  expect(firstPromptJson()).toContain("- fixture (1 tool): echo\\n");
+}, 120_000);
+
+test.skipIf(!tmuxAvailable())("in the TUI the menu leaves out a tool a deny rule hides, and names its server alone", async () => {
+  await launch("auto", { permission: { [SMALL_TOOL]: "deny" } }, [fakeGatewayFinalText("MENU_DENY_DONE")]);
+  await waitForFixtureList();
+  await tui!.sendText("Say hi.");
+  await tui!.waitForText("MENU_DENY_DONE", 45_000);
+  const prompt = firstPromptJson();
+  expect(prompt).toContain("- fixture\\n");
+  expect(prompt).not.toContain("- fixture (1 tool)");
+}, 120_000);
+
 // A rule saved for the session cannot name an MCP tool: /permissions remember
 // refuses it, so no saved rule reaches an MCP path, and full access runs the
 // tool as it does without one.
@@ -139,7 +176,7 @@ test.skipIf(!tmuxAvailable())("in the TUI a deny rule cannot be saved for an MCP
   const got: Record<string, string> = {};
   await launch("full-access", {}, [fakeGatewayFinalText("SESSION_SAVED"), ...turn(1, "SAVED_RULE_DONE", got)]);
   await tui!.sendText("Save this session first.");
-  await tui!.waitForText("SESSION_SAVED", 45_000);
+  await tui!.waitForReplyAndTurnEnd("SESSION_SAVED", 45_000);
   await tui!.waitForStableComposer(STEP);
   await tui!.sendText(`/permissions remember deny ${SMALL_TOOL} ${JSON.stringify({ text: "hello" })}`);
   await tui!.waitForText("could not prepare that exact permission action without executing it", STEP);

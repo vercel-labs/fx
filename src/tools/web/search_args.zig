@@ -1,4 +1,8 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
+const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 
 const Allocator = std.mem.Allocator;
@@ -17,8 +21,9 @@ pub const Input = struct {
 };
 
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    var parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, args_json, .{}) catch {
-        return .{ .failure = try ctx.allocator.dupe(u8, "web_search arguments must be valid JSON") };
+    var parsed = std.json.parseFromSlice(std.json.Value, ctx.scratch_allocator, args_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .failure = try ctx.allocator.dupe(u8, "web_search arguments must be valid JSON") },
     };
     defer parsed.deinit();
 
@@ -26,7 +31,8 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
         return .{ .failure = try ctx.allocator.dupe(u8, "web_search arguments must be an object") };
     }
     if (unknownField(parsed.value.object)) |field| {
-        return .{ .failure = try ctx.allocator.print("web_search field \"{s}\" is not supported", .{field}) };
+        const failure = try tool_dispatch.failureWithScalar(ctx, "web_search field \"{f}\" is not supported", .{model_context_encoding.scalar(field)});
+        return .{ .failure = failure.failure };
     }
 
     const query_value = parsed.value.object.get("query") orelse {
@@ -128,7 +134,7 @@ const DecodeOwned = struct {
 fn decodeOptionalStrings(ctx: tool_dispatch.DispatchContext, object: std.json.ObjectMap, field: []const u8) tool_dispatch.DispatchError!OptionalStringsDecodeResult {
     const value = object.get(field) orelse return .{ .strings = null };
     if (value != .array) {
-        return .{ .failure = try ctx.allocator.print("web_search field \"{s}\" must be an array of strings", .{field}) };
+        return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "web_search field \"{s}\" must be an array of strings", .{field}) };
     }
 
     const strings = try ctx.allocator.alloc([]u8, value.array.items.len);
@@ -143,7 +149,7 @@ fn decodeOptionalStrings(ctx: tool_dispatch.DispatchContext, object: std.json.Ob
 
     for (value.array.items, 0..) |item, index| {
         if (item != .string) {
-            return .{ .failure = try ctx.allocator.print("web_search field \"{s}\" item {d} must be a string", .{ field, index }) };
+            return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "web_search field \"{s}\" item {d} must be a string", .{ field, index }) };
         }
         strings[index] = try ctx.allocator.dupe(u8, item.string);
         initialized += 1;
@@ -256,4 +262,94 @@ test "web_search validation allows one populated filter and one empty filter" {
     defer input.deinit(alloc);
 
     try std.testing.expect((try validate(.{ .allocator = alloc }, input)) == null);
+}
+
+test "web_search decode encodes control bytes and quotes in unsupported field names" {
+    const alloc = std.testing.allocator;
+    const decoded = try decode(.{ .allocator = alloc }, "{\"query\":\"zig\",\"bad\\u001b[31m\\u0007\\n\\\"key\":1}");
+    switch (decoded) {
+        .failure => |body| {
+            defer alloc.free(body);
+            try std.testing.expect(std.mem.findScalar(u8, body, 0x1b) == null);
+            try std.testing.expect(std.mem.findScalar(u8, body, 0x07) == null);
+            try std.testing.expect(std.mem.findScalar(u8, body, '\n') == null);
+            try std.testing.expectEqualStrings(
+                "web_search field \"bad&#x1b;[31m&#x07;&#x0a;&quot;key\" is not supported",
+                body,
+            );
+        },
+        .input => |input| {
+            defer input.deinit(alloc);
+            return error.TestExpectedEqual;
+        },
+    }
+}
+
+test "FXC-2206: decode returns OutOfMemory instead of invalid JSON on parse OOM" {
+    const alloc = testing_allocator.no_resize;
+    const FailOnce = struct {
+        backing: Allocator,
+        armed: bool = true,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = allocFn, .resize = resizeFn, .remap = remapFn, .free = freeFn } };
+        }
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.armed) {
+                self.armed = false;
+                return null;
+            }
+            return self.backing.rawAlloc(len, alignment, ret_addr);
+        }
+        fn resizeFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(mem, alignment, new_len, ret_addr);
+        }
+        fn remapFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawRemap(mem, alignment, new_len, ret_addr);
+        }
+        fn freeFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(mem, alignment, ret_addr);
+        }
+    };
+    var fail_once = FailOnce{ .backing = alloc };
+    const decoded = decode(.{ .allocator = alloc, .scratch_allocator = fail_once.allocator() }, "{\"query\":\"zig\"}");
+    if (decoded) |res| {
+        switch (res) {
+            .failure => |body| alloc.free(body),
+            .input => |input| input.deinit(alloc),
+        }
+        return error.TestUnexpectedResult;
+    } else |err| {
+        try std.testing.expectEqual(error.OutOfMemory, err);
+    }
+
+    const bad = try decode(.{ .allocator = alloc }, "{not json");
+    switch (bad) {
+        .failure => |body| {
+            defer alloc.free(body);
+            try std.testing.expectEqualStrings("web_search arguments must be valid JSON", body);
+        },
+        .input => |input| {
+            input.deinit(alloc);
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
+test "web_search decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
+    const lines = text_utils.repeat("a line\\n", 4096);
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, "{\"query\":\"" ++ lines ++ "\"}")) {
+        .input => |value| value.as(Input),
+        .failure => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(@as(usize, 4096), std.mem.count(u8, input.query, "a line\n"));
+    // The turn keeps the input's copy. The parse, another copy, went back
+    // when decode returned.
+    try std.testing.expect(turn.requested_bytes < input.query.len + 4096);
 }

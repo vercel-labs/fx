@@ -63,12 +63,13 @@ Opt(S) == S \cup {None}
 EmptyRec == [todayDay |-> None, todayAt |-> None, finDay |-> None]
 Recs == [todayDay : Opt(Days), todayAt : Opt(Times), finDay : Opt(Days)]
 
-\* view.build: today counts only on its own UTC day; finished rows count
-\* whatever their day (the 7d row is finished + today).
+\* view.buildParts: today counts only on its own UTC day; a finished day counts
+\* only when it is not after w's day (cache.finishedBy). The 7d row is the
+\* finished total, plus today only when the finished day is today.
 ViewOf(r, i, w) ==
     [ident |-> i,
      today |-> IF r.todayDay = Day(w) THEN r.todayAt ELSE None,
-     fin |-> r.finDay]
+     fin |-> IF r.finDay # None /\ r.finDay <= Day(w) THEN r.finDay ELSE None]
 
 Hidden == [ident |-> None, today |-> None, fin |-> None]
 
@@ -84,9 +85,10 @@ Newer(x, y, w) ==
         todayAt |-> IF takeY THEN y.todayAt ELSE IF xToday THEN x.todayAt ELSE None,
         finDay |-> IF yFin # None /\ (xFin = None \/ yFin >= xFin) THEN yFin ELSE xFin]
 
-\* What reloadEntryLocked leaves in memory for identity i: the newer of
-\* memory and a readable file; a missing or unreadable file keeps memory.
-Reload(m, i) == IF corrupt[i] \/ cache[i] = EmptyRec THEN m ELSE Newer(m, cache[i], Wall)
+\* What reloadEntryLocked leaves in memory for identity i at wall time w: the
+\* newer of memory and a readable file; a missing or unreadable file keeps
+\* memory. w is the time of the reload, which a clock correction moves.
+Reload(m, i, w) == IF corrupt[i] \/ cache[i] = EmptyRec THEN m ELSE Newer(m, cache[i], w)
 
 TypeOK ==
     /\ now \in Times
@@ -141,12 +143,12 @@ StartFetch(p, m) ==
 \* A redraw of every open dashboard at wall time w (minute turned, clock
 \* moved): each reloads, then renders.
 RedrawOpen(w) ==
-    /\ mem' = [p \in Procs |-> IF open[p] THEN Reload(mem[p], ident[p]) ELSE mem[p]]
-    /\ shown' = [p \in Procs |-> IF open[p] THEN ViewOf(Reload(mem[p], ident[p]), ident[p], w) ELSE shown[p]]
+    /\ mem' = [p \in Procs |-> IF open[p] THEN Reload(mem[p], ident[p], w) ELSE mem[p]]
+    /\ shown' = [p \in Procs |-> IF open[p] THEN ViewOf(Reload(mem[p], ident[p], w), ident[p], w) ELSE shown[p]]
 
 \* One process reloads and redraws.
 RedrawOne(p) ==
-    LET m == Reload(mem[p], ident[p]) IN
+    LET m == Reload(mem[p], ident[p], Wall) IN
     /\ mem' = [mem EXCEPT ![p] = m]
     /\ shown' = [shown EXCEPT ![p] = ViewOf(m, ident[p], Wall)]
 
@@ -158,7 +160,7 @@ Tick ==
     /\ UNCHANGED <<skew, ident, open, inflight, lastStart, owed, failedAt, cache, corrupt, finCount, corruptions, faults>>
 
 Open(p) ==
-    LET m == Reload(mem[p], ident[p]) IN
+    LET m == Reload(mem[p], ident[p], Wall) IN
     /\ ~open[p]
     /\ open' = [open EXCEPT ![p] = TRUE]
     /\ mem' = [mem EXCEPT ![p] = m]
@@ -174,9 +176,9 @@ Close(p) ==
     /\ shown' = [shown EXCEPT ![p] = Hidden]
     /\ UNCHANGED <<now, skew, ident, inflight, lastStart, owed, failedAt, cache, corrupt, mem, finCount, corruptions, faults>>
 
-\* `r`: fetches whenever nothing is in flight; the floor never holds it.
+\* Ctrl+R: fetches whenever nothing is in flight; the floor never holds it.
 Manual(p) ==
-    LET m == Reload(mem[p], ident[p]) IN
+    LET m == Reload(mem[p], ident[p], Wall) IN
     /\ open[p]
     /\ inflight[p] = None
     /\ StartFetch(p, m)
@@ -190,7 +192,7 @@ TimerDue(p) ==
     /\ Since(lastStart[p], TIMER)
 
 Timer(p) ==
-    LET m == Reload(mem[p], ident[p]) IN
+    LET m == Reload(mem[p], ident[p], Wall) IN
     /\ TimerDue(p)
     /\ StartFetch(p, m)
     /\ RedrawOne(p)
@@ -270,7 +272,7 @@ ClockBack ==
 \* A new sign-in: installCredentialLocked reads the new identity's file,
 \* clears the floor (it is per sign-in), and owes the first fetch.
 Switch(p, j) ==
-    LET m == IF corrupt[j] THEN EmptyRec ELSE cache[j] IN
+    LET m == Reload(EmptyRec, j, Wall) IN
     /\ j # ident[p]
     /\ ident' = [ident EXCEPT ![p] = j]
     /\ mem' = [mem EXCEPT ![p] = m]
@@ -281,7 +283,7 @@ Switch(p, j) ==
 
 \* Dashboard.tick: an owed first fetch starts once nothing is in flight.
 OwedStart(p) ==
-    LET m == Reload(mem[p], ident[p]) IN
+    LET m == Reload(mem[p], ident[p], Wall) IN
     /\ open[p]
     /\ owed[p]
     /\ FloorClear(p)
@@ -319,12 +321,17 @@ ShowsOwnIdentity == \A p \in Procs : open[p] => shown[p].ident = ident[p]
 \* nothing is in flight, it may start.
 OwedNeverWaitsOnFloor == \A p \in Procs : open[p] /\ owed[p] /\ inflight[p] = None => FloorClear(p)
 
-\* `r` always works while /usage is open and nothing is in flight.
+\* Ctrl+R always works while /usage is open and nothing is in flight.
 RAlwaysWorks == \A p \in Procs : open[p] /\ inflight[p] = None => ENABLED Manual(p)
 
 \* Today on screen belongs to the wall clock's current UTC day.
 TodayIsToday ==
     \A p \in Procs : open[p] /\ shown[p].today # None => Day(shown[p].today) = Day(Wall)
+
+\* A finished day on screen is never after the wall clock's day: ViewOf hides
+\* a day that a backward clock correction left in the future.
+FinishedNotFuture ==
+    \A p \in Procs : open[p] /\ shown[p].fin # None => shown[p].fin <= Day(Wall)
 
 \* A process reads an identity's finished days at most once per UTC day,
 \* plus once per time the file was made unreadable, plus once after the

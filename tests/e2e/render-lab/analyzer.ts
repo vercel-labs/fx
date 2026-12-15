@@ -4,6 +4,7 @@ import {
   findFooterBlocks,
   isInputRow as isRenderedInputRow,
 } from "../tui-render-assertions";
+import { firstFrameCommitEnd, frameIndexAt, joinStdout, sequenceOffsets } from "./joined-stdout";
 import { stdoutFrames } from "./tape";
 import type {
   RenderLabFailure,
@@ -19,6 +20,11 @@ export const EXPANDED_TERMINAL_TOOL_MARKER = "Ran sleep 1; i=1";
 const ACTIVE_TOOL_FINAL_MARKER = "RENDER_LAB_LOCAL_GATEWAY_OK";
 const OBSERVABILITY_PERMISSION_PROMPT = "Would you like to run the following command?";
 const OBSERVABILITY_PERMISSION_REVIEW = "Permission needed";
+// fx folds the gauntlet's approved command into this row when it ends; the
+// command's output shows only in Ctrl+O's full transcript.
+export const OBSERVABILITY_TOOL_MARKER = "Ran printf, touch";
+// The shell prompt the scenarios print before each fx launch.
+export const PROMPT_TEXT = "FX_RENDER_LAB%";
 
 export function commandMoreCount(text: string): number | null {
   const match = text.match(/│ … (\d+) (?:(?:line|lines) more \(ctrl(?:\+| )o to view\)|more \(ctrl(?:\+| )o\)|more)/);
@@ -71,6 +77,7 @@ export function analyzeRun(manifest: RenderLabManifest) {
       input_rows.push(footers.find((footer) => footer.multiline)!.input);
     }
     const logoRows = findLogoRows(frame.grid);
+    const activeLogoRows = logoRows.filter((row) => row >= activeRegionStart(frame.grid, footers[0]));
     const expectsChrome = expectsFxChrome(frame, manifest, logoRows, input_rows);
     const viewerFooterPresent = hasTranscriptViewerFooter(frame.grid);
 
@@ -87,7 +94,7 @@ export function analyzeRun(manifest: RenderLabManifest) {
     assertUserCardResizeScenario(failures, frame, manifest);
     assertTuiObservabilityFrame(failures, frame, manifest);
 
-    if (countLogoBlocks(frame.grid, logoRows) > 1) {
+    if (countLogoBlocks(frame.grid, activeLogoRows) > 1) {
       push(failures, "single-active-logo", frame, "more than one active fx logo block is visible");
     }
 
@@ -163,7 +170,7 @@ export function analyzeRun(manifest: RenderLabManifest) {
       }
     }
 
-    const fxBand = findFxBand(frame.grid, logoRows, footers[0]);
+    const fxBand = findFxBand(frame.grid, activeLogoRows, footers[0]);
     if (fxBand) {
       for (const marker of manifest.markers.shell) {
         const badRows = frame.grid
@@ -240,7 +247,7 @@ export function analyzeRun(manifest: RenderLabManifest) {
     }
   }
   if (traceFrame && isStartupOverflowScenario(manifest.scenario)) {
-    assertStartupOverflowTrace(failures, traceFrame, manifest, trace);
+    assertStartupOverflowTrace(failures, traceFrame, trace);
     assertStartupOverflowTape(failures, traceFrame, manifest);
   }
   if (traceFrame && manifest.scenario === "tui-observability-gauntlet") {
@@ -379,7 +386,7 @@ export function findLogoRows(grid: string[]): number[] {
 function assertActivitySpacing(failures: RenderLabFailure[], frame: RenderLabFrame, footer: Footer | undefined): void {
   const footerTop = footer ? footerStartRow(footer) : frame.grid.length;
   for (let rowIndex = 0; rowIndex < frame.grid.length; rowIndex += 1) {
-    if (!isThinkingRow(frame.grid[rowIndex] ?? "")) continue;
+    if (!isTurnWordRow(frame.grid[rowIndex] ?? "")) continue;
 
     let after = rowIndex + 1;
     let blankAfter = 0;
@@ -838,7 +845,7 @@ function assertTuiObservabilityFrame(
         "OBSERVABILITY_TRANSCRIPT_HEAD",
         "OBSERVABILITY_TRANSCRIPT_TAIL",
         ...(frame.event === "observability-tool-completed"
-          ? ["OBSERVABILITY_TOOL_OUTPUT"]
+          ? [OBSERVABILITY_TOOL_MARKER]
           : []),
       ],
     );
@@ -860,7 +867,7 @@ function assertTuiObservabilityFrame(
       ...manifest.markers.submitted,
       "OBSERVABILITY_TRANSCRIPT_HEAD",
       "OBSERVABILITY_TRANSCRIPT_TAIL",
-      "OBSERVABILITY_TOOL_OUTPUT",
+      OBSERVABILITY_TOOL_MARKER,
       "OBSERVABILITY_FINAL_RESPONSE",
     ];
     assertObservabilityScrollbackMarkers(failures, frame, orderedMarkers);
@@ -894,7 +901,15 @@ function assertObservabilityMarkerOrder(
   let previous = -1;
   for (const marker of markers) {
     const index = frame.scrollback.indexOf(marker);
-    if (index < 0) return;
+    if (index < 0) {
+      push(
+        failures,
+        "observability-scrollback-order",
+        frame,
+        `marker ${JSON.stringify(marker)} is missing, so its transcript order cannot be checked`,
+      );
+      return;
+    }
     if (index <= previous) {
       push(
         failures,
@@ -1011,8 +1026,8 @@ function assertMarkerCount(
   }
 }
 
-function isThinkingRow(line: string): boolean {
-  return /^(?:• )?thinking(?:\s+\(\d+s\))?(?:\s+\(↑\d+(?:\.\d+)?k?\s+↓\d+(?:\.\d+)?k?\))?$/i.test(
+function isTurnWordRow(line: string): boolean {
+  return /^(?:• )?(?:working|thinking)(?:\s+\(\d+s\))?(?:\s+\(↑\d+(?:\.\d+)?k?\s+↓\d+(?:\.\d+)?k?\))?$/i.test(
     semanticText(line).trim(),
   );
 }
@@ -1032,6 +1047,16 @@ function isSemanticBlank(line: string): boolean {
 function semanticText(line: string): string {
   if (line.startsWith("|") && line.endsWith("|")) return line.slice(1, -1);
   return line;
+}
+
+// The active fx starts below the last shell prompt above its footer. Output
+// from an earlier fx session sits above that prompt, so it is not part of the band.
+function activeRegionStart(grid: string[], footer: Footer | undefined): number {
+  const end = footer ? footer.input : grid.length;
+  for (let index = end - 1; index >= 0; index -= 1) {
+    if (semanticText(grid[index] ?? "").trimStart().startsWith(PROMPT_TEXT)) return index + 1;
+  }
+  return 0;
 }
 
 function findFxBand(grid: string[], logoRows: number[], footer: Footer | undefined): { start: number; end: number } | null {
@@ -1145,10 +1170,7 @@ function capturesFullScrollback(manifest: RenderLabManifest): boolean {
 }
 
 function isStartupOverflowScenario(scenario: string): boolean {
-  return (
-    scenario === "startup-scrollback-disabled-overflow" ||
-    scenario === "startup-scrollback-enabled-overflow"
-  );
+  return scenario === "startup-overflow";
 }
 
 export function multilineInputMarkersForFrame(
@@ -1163,7 +1185,6 @@ export function multilineInputMarkersForFrame(
 function assertStartupOverflowTrace(
   failures: RenderLabFailure[],
   frame: RenderLabFrame,
-  manifest: RenderLabManifest,
   trace: string,
 ): void {
   if (!trace.includes("[frame_layout] fixed_point iteration=")) {
@@ -1175,20 +1196,11 @@ function assertStartupOverflowTrace(
   if (!/\[frame_commit\] terminal_movement .*materialized_rows=[1-9]\d*/.test(trace)) {
     push(failures, "document-materialization-trace", frame, "trace has no physically materialized transcript rows");
   }
-  if (manifest.scenario === "startup-scrollback-disabled-overflow") {
-    if (!/\[scroll\] preserved_row_release .*accepted=[1-9]\d*/.test(trace)) {
-      push(failures, "progressive-release-trace", frame, "trace has no accepted preserved-row release");
-    }
-    if (!/\[scroll\] preserved_row_release .*owned_top=1(?:\s|$)/.test(trace)) {
-      push(failures, "progressive-release-row-one", frame, "trace never releases ownership through row 1");
-    }
-  } else {
-    if (/\[scroll\] preserved_row_release .*accepted=[1-9]\d*/.test(trace)) {
-      push(failures, "eager-startup-progressive-release", frame, "eager startup unexpectedly released preserved rows");
-    }
-    if (!/\[frame_layout\] fixed_point .*prior_owned_top=1 post_scroll_owned_top=1/.test(trace)) {
-      push(failures, "eager-startup-row-one", frame, "eager startup did not begin from row 1 ownership");
-    }
+  if (!/\[scroll\] preserved_row_release .*accepted=[1-9]\d*/.test(trace)) {
+    push(failures, "progressive-release-trace", frame, "trace has no accepted preserved-row release");
+  }
+  if (!/\[scroll\] preserved_row_release .*owned_top=1(?:\s|$)/.test(trace)) {
+    push(failures, "progressive-release-row-one", frame, "trace never releases ownership through row 1");
   }
 }
 
@@ -1245,13 +1257,20 @@ function assertStartupOverflowTape(
     "\x18\x1b]8;;\x1b\\\x1b[0m\x1b[?25h",
     "\x18\x1b]8;;\x1b\\\x1b[0m\x1b[?2026l\x1b[?25h",
   ]);
-  let seenFrameCommit = false;
+  // The checks below start with the write after the one that ends the first
+  // frame commit, read over the joined writes so a commit that two writes
+  // split still counts (FXC-4005).
+  const joined = joinStdout(frames);
+  const commitEnd = firstFrameCommitEnd(joined);
+  // Also over the joined writes, so a CSI 3 J that two writes split is found
+  // (FXC-4009). It names the write that holds its first byte.
+  for (const clear of sequenceOffsets(joined, "\x1b[3J")) {
+    push(failures, "tape-no-clear-scrollback", frame, `stdout tape frame ${frames[frameIndexAt(joined, clear)]!.index} contains CSI 3 J`);
+  }
   for (let index = 0; index < frames.length; index += 1) {
+    const seenFrameCommit = joined.starts[index]! >= commitEnd;
     const payload = frames[index]!.payload.toString("binary");
     const previous = index > 0 ? frames[index - 1]!.payload.toString("binary") : "";
-    if (payload.includes("\x1b[3J")) {
-      push(failures, "tape-no-clear-scrollback", frame, `stdout tape frame ${frames[index]!.index} contains CSI 3 J`);
-    }
     if (seenFrameCommit && /^\x1b\[\d+;1H$/.test(previous) && /^\n+$/.test(payload)) {
       push(failures, "tape-no-split-scroll", frame, `stdout tape frames ${frames[index - 1]!.index}-${frames[index]!.index} split terminal scrolling`);
     }
@@ -1260,9 +1279,6 @@ function assertStartupOverflowTape(
     }
     if (payload.startsWith("\x18") && !cleanupBytes.has(payload)) {
       push(failures, "tape-cleanup-bytes", frame, `stdout tape frame ${frames[index]!.index} contains unexpected cleanup bytes`);
-    }
-    if (payload.includes("\x1b[?2026h\x1b[?25l")) {
-      seenFrameCommit = true;
     }
   }
 }

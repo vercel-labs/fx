@@ -16,6 +16,10 @@ pub const Kind = enum {
     held_lines_dropped,
     /// The index named a session whose folder is gone; the entry was removed.
     index_healed,
+    /// The index named a session whose folder or log could not be read, so
+    /// its entry could not be checked against the log. The listing goes on
+    /// with the entry as it stands (D107).
+    index_unreadable,
     /// Rebuild removed `count` leftover `.tmp` or `.trash` entries.
     rebuild_swept,
     /// An index write failed after the session change it records had
@@ -24,6 +28,19 @@ pub const Kind = enum {
     /// The folded state did not fit in one line, so no snapshot was written;
     /// resume folds from the previous one. `count`: the encoded state bytes.
     snapshot_skipped,
+    /// A snapshot could not be written: one after an append's or an
+    /// import's batch, or one written to keep what a load found (what an
+    /// older one lacked, D114, or where the report lines start, D115). The
+    /// log was cut back to where the snapshot began, and the session went
+    /// on; a later snapshot writes it again. `count`: the line's bytes.
+    /// `err`: why the write failed.
+    snapshot_write_failed,
+    /// A snapshot's place for the report lines (D115) was dropped, and the
+    /// open reads them from line 1: its shape can't be read
+    /// (`unreadable_shape`), it names a line at or before a fork's fork
+    /// point (`fork_point`), or a line at or past the snapshot
+    /// (`past_snapshot`). `err`: that reason. `offset`: the snapshot's end.
+    reports_from_dropped,
 };
 
 pub const Event = struct {
@@ -32,6 +49,9 @@ pub const Event = struct {
     session_id: []const u8,
     count: u64 = 0,
     offset: u64 = 0,
+    /// The error's name, for an event a failed call caused, or why a drop
+    /// was made; else empty.
+    err: []const u8 = "",
 };
 
 pub const Sink = struct {

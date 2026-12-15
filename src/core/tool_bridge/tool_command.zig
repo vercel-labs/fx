@@ -461,7 +461,10 @@ pub fn writeUsage(w: *Writer, err: ParseError, args: []const []const u8) Writer.
             error.MissingArgument, error.MissingPath => try w.print("fx tool skill {s}: missing required argument.\n{s}", .{ sub, usage_line }),
             error.TooManyArguments => try w.print("fx tool skill {s}: too many arguments.\n{s}", .{ sub, usage_line }),
             error.UnknownOption, error.PathIsOption => try w.print("fx tool skill {s}: unexpected option.\n{s}", .{ sub, usage_line }),
-            else => try w.print("fx tool skill: unknown subcommand {f}.\n{s}", .{ text_utils.terminalSafe(sub), usage_line }),
+            else => if (sub.len == 0)
+                try w.writeAll(usage_line)
+            else
+                try w.print("fx tool skill: unknown subcommand {f}.\n{s}", .{ text_utils.terminalSafe(sub), usage_line }),
         }
         return;
     }
@@ -485,7 +488,10 @@ pub fn writeUsage(w: *Writer, err: ParseError, args: []const []const u8) Writer.
             error.InvalidReport => try w.print("fx tool agent message: --report must be final, every_turn, or never.\n{s}", .{usage_line}),
             error.TooManyArguments => try w.print("fx tool agent {s}: too many arguments.\n{s}", .{ sub, usage_line }),
             error.InvalidOptionCount => try w.print("fx tool agent {s}: invalid usage.\n{s}", .{ sub, usage_line }),
-            error.UnknownCommand => try w.print("fx tool agent: unknown subcommand {f}.\n{s}", .{ text_utils.terminalSafe(sub), usage_line }),
+            error.UnknownCommand => if (sub.len == 0)
+                try w.writeAll(usage_line)
+            else
+                try w.print("fx tool agent: unknown subcommand {f}.\n{s}", .{ text_utils.terminalSafe(sub), usage_line }),
             error.QueryTooShort, error.InvalidQuery, error.BothDomainKinds, error.TooManyDomains => try w.print("fx tool agent {s}: invalid usage.\n{s}", .{ sub, usage_line }),
         }
         return;
@@ -809,7 +815,7 @@ const FakeBridge = struct {
             .write => |write| self.written = write.content,
             .web_fetch => |value| self.fetched = value,
             .web_search => |value| self.searched = value,
-            .call, .list, .search, .help, .view, .ask, .tty_start, .tty_send, .tty_stop, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close => {},
+            else => {},
         }
         return self.reply;
     }
@@ -1450,5 +1456,22 @@ test "skill and agent send prints stdout on ok and exits 5 or 6 on denial or too
         try std.testing.expectEqual(client.exit.tool_error, code);
         try std.testing.expectEqualStrings("", out.written());
         try std.testing.expectEqualStrings("fx tool skill open: not found\n", err.written());
+    }
+}
+
+test "bare skill and agent commands print usage without unknown subcommand" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try writeUsage(&out.writer, error.UnknownCommand, &.{"skill"});
+        try std.testing.expectEqualStrings("Usage: fx tool skill list | fx tool skill open NAME [FILE]\n", out.written());
+    }
+    {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try writeUsage(&out.writer, error.UnknownCommand, &.{"agent"});
+        try std.testing.expectEqualStrings("Usage: fx tool agent <message|wait|status|stop|close> ...\n", out.written());
     }
 }

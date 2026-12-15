@@ -5,7 +5,6 @@
  * freshly built fx binary in tmux, arms one observer checkpoint, releases one
  * fixture transition, and saves terminal plus replay artifacts for review.
  */
-import { execFileSync } from "node:child_process";
 import {
   copyFileSync,
   existsSync,
@@ -18,7 +17,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN } from "../evals/eval-helpers";
+import { FX_BIN, runTeardownSync } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -27,8 +26,11 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  shellQuote,
+  tmuxShellCommand,
 } from "./tmux-helpers";
-import { readTapeFrames } from "./render-lab/tape";
+import { readWholeTape } from "./render-lab/tape";
+import { execFxSync } from "./fx-spawn";
 
 const TIMEOUT_MS = 20_000;
 
@@ -148,19 +150,24 @@ function isScenarioName(value: string | undefined): value is ScenarioName {
 
 function createFixtureRoot(autoPermissions = false) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-ui-observer-fixture-")));
-  const home = join(root, "home");
-  const workspace = join(root, "workspace");
-  mkdirSync(join(home, ".fx"), { recursive: true });
-  mkdirSync(workspace, { recursive: true });
-  writeFileSync(
-    join(home, ".fx", "settings.json"),
-    JSON.stringify({
-      sandbox: "none",
-      permission_mode: autoPermissions ? "auto" : "ask",
-      permission: {},
-    }),
-  );
-  return { root, home: realpathSync(home), workspace: realpathSync(workspace) };
+  try {
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(
+      join(home, ".fx", "settings.json"),
+      JSON.stringify({
+        sandbox: "none",
+        permission_mode: autoPermissions ? "auto" : "ask",
+        permission: {},
+      }),
+    );
+    return { root, home: realpathSync(home), workspace: realpathSync(workspace) };
+  } catch (err) {
+    runTeardownSync([["rmSync(root)", () => rmSync(root, { recursive: true, force: true })]], true);
+    throw err;
+  }
 }
 
 function createArtifactDir(keep: boolean): string {
@@ -280,11 +287,11 @@ async function captureArtifacts(
   const marker = `ui-observer:${scenario}:${context.checkpoint}:frame:${sequence}`;
   const tapePath = join(context.artifactDir, "session.fxtp");
   const replayDir = join(context.artifactDir, "replay");
-  execFileSync(FX_BIN, ["replay", tapePath, "--frames-dir", replayDir], {
+  execFxSync(["replay", tapePath, "--frames-dir", replayDir], {
     cwd: context.artifactDir,
     stdio: "pipe",
   });
-  const markerFrame = readTapeFrames(tapePath).find(
+  const markerFrame = (await readWholeTape(tapePath, TIMEOUT_MS)).find(
     (frame) => frame.kind === 5 && frame.payload.toString("utf8") === marker,
   );
   if (!markerFrame) throw new Error(`replay marker not found: ${marker}`);
@@ -601,7 +608,7 @@ async function setupScenario(
   }
 
   const session = await TmuxSession.create({
-    cmd: FX_BIN,
+    cmd: shellQuote(FX_BIN),
     cwd: fixture.workspace,
     env: gatewayEnv(fixture, gateway, artifactDir),
     width: size.width,
@@ -716,7 +723,11 @@ async function run() {
     console.log(`observer artifacts: ${artifactDir}`);
     console.log(`tmux session: ${context.session.name}`);
     if (args.hold) {
-      console.log(`attach: tmux attach -t ${context.session.name}`);
+      // The session runs on the test's own server, under the runner's
+      // TMUX_TMPDIR when it set one.
+      const attach = tmuxShellCommand(["attach", "-t", context.session.name], context.session.server);
+      const folder = process.env.TMUX_TMPDIR ? `TMUX_TMPDIR=${shellQuote(process.env.TMUX_TMPDIR)} ` : "";
+      console.log(`attach: ${folder}${attach}`);
       console.log(`release: touch ${join(artifactDir, "release")}`);
       await new Promise<never>(() => {});
     }
