@@ -43,10 +43,14 @@
 #                           the refresh token xAI had spent              RotatedTokenKept
 #   today-failed-save-spent a Grok refresh whose replacement's save failed kept
 #                           the spent refresh token, not the rotated one RotatedTokenKept
-#   mutation-keep-login     a Codex refresh that fails keeps the saved login  BadReplySignsOut
+#   today-codex-clears      a Codex refresh that failed for any reason, an
+#                           unusable lifetime after a rotation too, deleted
+#                           the saved login                                   ClearOnlyWithCause
+#   mutation-keep-refused   the plan keeps a login whose refresh brought
+#                           another account's token                           ClearOnlyWithCause
 #   mutation-old-token      a refresh that rotated the token saves the old one RotatedTokenSaved
-#   mutation-drop-rotated   a kept Grok login leaves out the rotated refresh
-#                           token, which xAI then refuses                     RotatedTokenKept
+#   mutation-drop-rotated   a kept login leaves out the rotated refresh
+#                           token, which the issuer then refuses              RotatedTokenKept
 #   mutation-wrap-skew      the sum wraps instead of stopping at the limit, so
 #                           the largest skew reads a live login as not due    SendReadsExpiry
 #
@@ -161,7 +165,8 @@ SubscriptionRefresh refresh-today-plain-skew NoAbort
 SubscriptionRefresh refresh-today-grok-clears ClearOnlyWithCause
 SubscriptionRefresh refresh-today-lifetime-after-take RotatedTokenKept
 SubscriptionRefresh refresh-today-failed-save-spent RotatedTokenKept
-SubscriptionRefresh refresh-mutation-keep-login BadReplySignsOut
+SubscriptionRefresh refresh-today-codex-clears ClearOnlyWithCause
+SubscriptionRefresh refresh-mutation-keep-refused ClearOnlyWithCause
 SubscriptionRefresh refresh-mutation-old-token RotatedTokenSaved
 SubscriptionRefresh refresh-mutation-drop-rotated RotatedTokenKept
 SubscriptionRefresh refresh-mutation-wrap-skew SendReadsExpiry

@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { FX_BIN, REPO_ROOT, runFx } from "../evals/eval-helpers";
 import { closeStatusPanel, waitForStatusPanel } from "./info-panel";
 import {
+  droppedPath,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   hasEmptyComposer,
@@ -1333,7 +1334,7 @@ tmuxTest(
     session = active;
     await active.waitForComposer(READY_TIMEOUT);
 
-    await typeLiteral(active, scopedImage);
+    await typeLiteral(active, droppedPath(scopedImage));
     await active.sendKeys("Enter");
     await active.waitForPane(
       (pane) => pane.includes("IMAGE_TYPED_OK") && hasEmptyComposer(pane),
@@ -1344,7 +1345,7 @@ tmuxTest(
     expect(localGateway.requests[0]?.body).not.toContain(scopedImage);
     expectScopedContext(localGateway.requests[0]!.body);
 
-    await active.pasteText(scopedImage);
+    await active.pasteText(droppedPath(scopedImage));
     await waitForActiveFooter(
       active,
       (footer) => footer.includes("[Image 2]"),
@@ -1359,7 +1360,7 @@ tmuxTest(
     expect(localGateway.requests[1]?.body).not.toContain(scopedImage);
     expectScopedContext(localGateway.requests[1]!.body);
 
-    await typeLiteral(active, `/image ${scopedImage}`);
+    await typeLiteral(active, `/image ${droppedPath(scopedImage)}`);
     await active.sendKeys("Enter");
     await waitForActiveFooter(
       active,
