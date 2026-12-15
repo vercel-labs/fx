@@ -1289,6 +1289,8 @@ fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, childr
     };
     // A child whose profile lists a tool kept behind toolbox keeps toolbox.
     state.subagent_host.?.authority_resolver.toolbox_behind = &state.toolbox_behind;
+    // The client's person answers main's prompts, so a child's change that only a person may allow can reach them.
+    state.subagent_host.?.managed.person_at_root = true;
     state.subagent_host.?.report_sink = .{ .context = state, .post_fn = postAcpReport };
     state.subagent_host.?.quiet_wake = catalog_update.subagentsQuietWakeFd(state);
     state.subagent_v2_children = children;
@@ -3599,6 +3601,16 @@ pub fn noteSteeringPhase(state: *ServerState, step: u64, phase: libfx_steering.P
     const active = if (state.active_session) |*session| session else return;
     if (active.steering.notePhase(step, phase, &active.cancel_flag)) {
         debug_trace.logf("acp", "queued libfx steer interrupts the streaming reply step={d}", .{step});
+    }
+}
+
+/// Records that the running libfx turn's step `step` no longer works on the
+/// tool calls its model streamed, which decides whether a queued steer
+/// interrupts it.
+pub fn noteSteeringToolsPhaseEnded(state: *ServerState, step: u64) void {
+    const active = if (state.active_session) |*session| session else return;
+    if (active.steering.noteToolsPhaseEnded(step, &active.cancel_flag)) {
+        debug_trace.logf("acp", "queued libfx steer interrupts the step once its tools phase ends step={d}", .{step});
     }
 }
 

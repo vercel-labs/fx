@@ -29,6 +29,7 @@ const gateway_error_format = @import("../shared/gateway_error_format.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const types = @import("../shared/types.zig");
+const session_usage = @import("../session_usage/session_usage.zig");
 const io_mod = @import("../shared/io.zig");
 const diff_mod = @import("../output/diff.zig");
 const domain = @import("domain.zig");
@@ -153,8 +154,10 @@ const Context = struct {
         result.output_chunk_ctx = self;
         result.on_output_chunk = pushLiveOutputChunk;
         // A child's tool calls are no rows of the parent's, so neither are
-        // the calls its commands make.
+        // the calls its commands make, nor their status lines.
         result.nested_tool_lifecycle = null;
+        result.command_status_ctx = null;
+        result.on_command_status = null;
         result.web_search_progress_ctx = null;
         result.on_web_search_progress = null;
         result.web_fetch_progress_ctx = null;
@@ -1022,7 +1025,7 @@ fn appendStaticContext(raw: *anyopaque, arena: Allocator, messages: *std.ArrayLi
 
 /// The names of the MCP servers in the child's captured view, for its
 /// toolbox menu. `alloc` owns the slice and each name.
-fn viewServerNames(alloc: Allocator, maybe_view: ?*const mcp_access.View) ![]const []const u8 {
+pub fn viewServerNames(alloc: Allocator, maybe_view: ?*const mcp_access.View) ![]const []const u8 {
     const view = maybe_view orelse return &.{};
     const names = try alloc.alloc([]const u8, view.servers.len);
     var initialized: usize = 0;
@@ -1286,14 +1289,14 @@ fn reportUsage(raw: *anyopaque, usage: types.Usage) void {
 
 /// Saves each reply's usage in the child's own log, as the root saves its
 /// own (D92). The parent's total leaves the child's out.
-fn recordUsage(raw: *anyopaque, usage: types.Usage) !void {
+fn recordUsage(raw: *anyopaque, reply: session_usage.Reply) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     // The reply was billed whether or not it is saved, so the run's result
     // counts it first (`usage_ledger.zig`).
-    if (context.turn.child_id) |child_id| context.config.host.noteChildUsage(child_id, usage);
+    if (context.turn.child_id) |child_id| context.config.host.noteChildUsage(child_id, reply.usage);
     // A hosted run has no session here; its own agent saves its usage.
     const child = context.turn.child orelse return;
-    try child.recordUsage(usage);
+    try child.recordUsage(reply);
 }
 
 /// Saves a recovery status in the child's own log, as the root saves its
