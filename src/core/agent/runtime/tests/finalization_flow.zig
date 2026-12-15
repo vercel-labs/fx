@@ -2750,7 +2750,6 @@ const WorkerTurn = struct {
         defer alloc.free(log);
         const needle = try std.mem.concat(alloc, u8, &.{ "\"last_assistant_message\":\"", reply, "\"" });
         defer alloc.free(needle);
-        errdefer std.debug.print("user Stop hook inputs:\n{s}\n", .{log});
         try std.testing.expectEqual(runs, countNeedle(log, needle));
     }
 
