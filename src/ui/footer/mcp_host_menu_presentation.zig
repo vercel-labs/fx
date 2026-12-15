@@ -608,7 +608,8 @@ fn serverLine(alloc: Allocator, arena: Allocator, p: Projection, s: ServerScreen
         try row_text.appendSingleLineEllipsized(alloc, &row, cs[at].label(), room);
         if (width >= 56) {
             try row_text.appendSpacesToColumn(alloc, &row, 16);
-            const command = try arena.print("/mcp {s} {s}", .{ cs[at].verb(), r.status.name });
+            const runs = menu.commandOf(cs[at], r);
+            const command = try arena.print("/mcp {s}", .{try std.mem.join(arena, " ", runs.words())});
             try row_text.appendTerminalSafeSingleLine(alloc, &row, command, @as(usize, width) -| 16);
         }
         try row.appendSlice(alloc, ui_render.reset_style);
@@ -1394,7 +1395,7 @@ test "a server's screen: facts, choices with their commands, then tools" {
         \\  protocol  2025-11-25
         \\
         \\  Log out       /mcp logout github
-        \\  Remove        /mcp remove github
+        \\  Remove        /mcp remove --global github
         \\
         \\  Tools
         \\  create_issue          Create a new issue.
@@ -1404,6 +1405,21 @@ test "a server's screen: facts, choices with their commands, then tools" {
     // On a tool, Enter does nothing, so the hint doesn't offer it.
     p.state.cursor = 2;
     try testing.expectEqualStrings("↑↓ navigate     esc back", hintVariants(p)[0]);
+}
+
+test "Remove on a server's screen shows the command it runs, with the file it edits" {
+    // `/mcp remove NAME` alone refuses a name that both files define, so
+    // the row names the file its server comes from, as the menu runs it.
+    var proj = testStatus("proj", .ready);
+    proj.source = .workspace;
+    const rows = [_]menu.Row{.{ .status = proj, .target = "https://p/mcp" }};
+    var p: Projection = .{ .rows = &rows, .tools = .{ .ready = &.{} } };
+    menu.open(&p.state);
+    _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
+    const text = try render(p, 88);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.find(u8, text, "\n  Reject        /mcp reject proj\n") != null);
+    try testing.expect(std.mem.find(u8, text, "\n  Remove        /mcp remove --project proj\n") != null);
 }
 
 test "a tool filter on a server's screen keeps the panel's height" {
@@ -2742,7 +2758,7 @@ test "a login under way says so until its address comes" {
         \\  status    • needs login
         \\
         \\  Log in        /mcp login linear
-        \\  Remove        /mcp remove linear
+        \\  Remove        /mcp remove --global linear
         \\
         \\  • Signing in…
         \\
@@ -2906,7 +2922,7 @@ test "a loading server's screen blinks the marker on its status and on Loading t
         \\  file      ~/.fx/mcp.json
         \\  status    • connecting
         \\
-        \\  Remove        /mcp remove slow
+        \\  Remove        /mcp remove --global slow
         \\
         \\  • loading tools…
         \\
@@ -3042,7 +3058,7 @@ test "a server that needs a login says so, once" {
         \\  status    needs login
         \\
         \\  Log in        /mcp login linear
-        \\  Remove        /mcp remove linear
+        \\  Remove        /mcp remove --global linear
         \\
         \\  its tools show here once you log in.
         \\

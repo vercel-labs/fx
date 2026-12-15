@@ -1654,7 +1654,7 @@ describe("/mcp in the shell", () => {
     await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 5_000);
     await tui.sendKeys("Enter");
     await tui.waitForText("Echo text through the modern MCP fixture", 15_000);
-    await tui.waitForText("  Remove        /mcp remove fixture", 5_000);
+    await tui.waitForText("  Remove        /mcp remove --global fixture", 5_000);
     // Typing filters its tools, by name or description; the list's filter waits.
     await tui.sendLiteral("zz");
     await tui.waitForText("no matching tools.", 5_000);
@@ -1718,14 +1718,14 @@ describe("/mcp in the shell", () => {
     await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 3, 5_000);
     // Approved, proj works and sorts between fixture and web.
     await tui.sendKeys("Down Enter");
-    await tui.waitForText("  Remove        /mcp remove web", 5_000);
+    await tui.waitForText("  Remove        /mcp remove --global web", 5_000);
     await tui.sendKeys("Enter");
     // It asks on Remove's own row, with its answers; the hint line says its keys.
     await tui.waitForText("  Remove web from ~/.fx/mcp.json?   yes  no", 5_000);
     await tui.waitForText("←→ choose     enter confirm     esc cancel", 5_000);
     // → chooses no, and Enter on no keeps the server.
     await tui.sendKeys("Right Enter");
-    await tui.waitForText("  Remove        /mcp remove web", 5_000);
+    await tui.waitForText("  Remove        /mcp remove --global web", 5_000);
     await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
     expect(JSON.parse(readFileSync(root.profilePath, "utf8")).mcpServers.web).toBeDefined();
     await tui.sendKeys("Enter");
@@ -1736,6 +1736,34 @@ describe("/mcp in the shell", () => {
     expect(JSON.parse(readFileSync(root.profilePath, "utf8")).mcpServers.web).toBeUndefined();
     expect(await tui.captureFullScrollback()).not.toContain("Removed web");
   }, 90_000);
+
+  test.skipIf(!tmuxAvailable())("/mcp: Remove takes a server out of the file its question names, also when both files have it", async () => {
+    // `/mcp remove dup` alone refuses a name both files define, so the menu runs it with the file.
+    const root = createRoot({ mcpServers: { dup: fixtureServer() } }, { mcpServers: { dup: { command: "node", args: ["proj.js"] } } });
+    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true,
+      cwd: root.workspace,
+      width: 100,
+      height: 36,
+      env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+    });
+    await tui.waitForComposer(15_000);
+
+    await tui.sendText("/mcp");
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
+    await tui.sendKeys("Enter");
+    // The row shows the command the menu runs.
+    await tui.waitForText("  Remove        /mcp remove --global dup", 10_000);
+    await tui.sendKeys("Enter");
+    await tui.waitForText("  Remove dup from ~/.fx/mcp.json?   yes  no", 5_000);
+    await tui.sendKeys("Enter");
+    // Gone from ~/.fx/mcp.json, the project's dup shows in its place.
+    await tui.waitForText(/dup +waiting for approval +project/, 10_000);
+    expect(JSON.parse(readFileSync(root.profilePath, "utf8")).mcpServers.dup).toBeUndefined();
+    expect(JSON.parse(readFileSync(root.projectPath, "utf8")).mcpServers.dup).toBeDefined();
+    expect(await tui.captureFullScrollback()).not.toContain("Add --global or --project");
+  }, 60_000);
 
   test.skipIf(!tmuxAvailable())("/mcp: past 256 servers, Enter opens the server the list shows selected", async () => {
     // In config order s000 to s255, then aaa, which sorts first.
