@@ -1240,17 +1240,30 @@ fn authorizeBridgeBashTool(
     const state: *McpCallBridgeState = @ptrCast(@alignCast(raw));
     const ctx = state.runtime;
     if (bashToolAvailabilityRefusal(ctx, operation)) |why| return .{ .deny = why };
-    var call = try bridgeBashToolCall(ctx, arena, request_id, operation);
+    if (bashToolAvailabilityRefusal(ctx, operation)) |why| return .{ .deny = why };
+    const original_call = try bridgeBashToolCall(ctx, arena, request_id, operation);
     // A web request this check refuses never reaches a permission prompt, as a direct web call does not.
-    if (try bridgeWebRefusal(ctx, arena, operation, call)) |text| {
+    if (try bridgeWebRefusal(ctx, arena, operation, original_call)) |text| {
         const refused = try arena.create(BridgeAuthority);
-        refused.* = .{ .bash_tool = .{ .ctx = ctx, .operation = operation, .tool_call = call, .refusal = text } };
+        refused.* = .{ .bash_tool = .{ .ctx = ctx, .operation = operation, .tool_call = original_call, .refusal = text } };
         return .{ .allow = .{ .prepared = refused } };
     }
-    const hook_permission: permission_auto_classifier.HookPermission = switch (try runBridgePreToolUse(ctx, arena, call)) {
+    var effective_operation = operation;
+    var call = original_call;
+    const hook_permission: permission_auto_classifier.HookPermission = switch (try runBridgePreToolUse(ctx, arena, original_call)) {
         .deny => |why| return .{ .deny = why },
         .allow => |allowed| blk: {
-            call = allowed.updated_call;
+            if (!std.mem.eql(u8, allowed.updated_call.arguments_json, original_call.arguments_json)) {
+                switch (try reconcileUpdatedBridgeBashTool(ctx, arena, request_id, operation, allowed.updated_call)) {
+                    .invalid => |why| return .{ .deny = why },
+                    .ok => |updated| {
+                        effective_operation = updated.operation;
+                        call = updated.call;
+                    },
+                }
+            } else {
+                call = allowed.updated_call;
+            }
             break :blk allowed.permission;
         },
     };
@@ -1262,7 +1275,7 @@ fn authorizeBridgeBashTool(
     const authority = try arena.create(BridgeAuthority);
     authority.* = .{ .bash_tool = .{
         .ctx = checked_ctx,
-        .operation = operation,
+        .operation = effective_operation,
         .tool_call = call,
         .usage = state.usage,
     } };
@@ -1270,6 +1283,78 @@ fn authorizeBridgeBashTool(
 }
 
 const web_search_needs_gateway_text = "web search needs the AI Gateway provider; use web to fetch a page you know.";
+
+const ReconciledBridgeBashTool = union(enum) {
+    ok: struct {
+        operation: mcp_call_capability.BashToolRequest,
+        call: ToolCall,
+    },
+    invalid: []const u8,
+};
+
+fn dupeOptionalStringSlices(arena: Allocator, values: ?[]const []u8) Allocator.Error![]const []const u8 {
+    const items = values orelse return &.{};
+    const out = try arena.alloc([]const u8, items.len);
+    for (items, out) |item, *dst| dst.* = try arena.dupe(u8, item);
+    return out;
+}
+
+fn reconcileUpdatedBridgeBashTool(
+    ctx: Context,
+    arena: Allocator,
+    request_id: []const u8,
+    original: mcp_call_capability.BashToolRequest,
+    updated_call: ToolCall,
+) !ReconciledBridgeBashTool {
+    switch (original) {
+        .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close => {
+            switch (try bash_tool_requests.parseUpdatedRequest(arena, original, updated_call.arguments_json)) {
+                .invalid => |why| return .{ .invalid = why },
+                .ok => |updated_op| return .{ .ok = .{
+                    .operation = updated_op,
+                    .call = try bridgeBashToolCall(ctx, arena, request_id, updated_op),
+                } },
+            }
+        },
+        .web_fetch => {
+            const dispatch_ctx = typedDispatchContextForCall(ctx, arena, updated_call);
+            const decoded = try web_fetch_impl.decode(dispatch_ctx, updated_call.arguments_json);
+            var tool_input = switch (decoded) {
+                .failure => |reason| return .{ .invalid = reason },
+                .input => |value| value,
+            };
+            defer tool_input.deinit(arena);
+            if (try web_fetch_impl.validate(dispatch_ctx, tool_input)) |reason| return .{ .invalid = reason };
+            const fetched = tool_input.as(web_fetch_impl.Input).*;
+            const updated_op: mcp_call_capability.BashToolRequest = .{ .web_fetch = .{ .url = try arena.dupe(u8, fetched.url) } };
+            return .{ .ok = .{
+                .operation = updated_op,
+                .call = try bridgeBashToolCall(ctx, arena, request_id, updated_op),
+            } };
+        },
+        .web_search => {
+            if (ctx.web_search_backend == null) return .{ .invalid = web_search_needs_gateway_text };
+            const dispatch_ctx = typedDispatchContextForCall(ctx, arena, updated_call);
+            const decoded = try web_search_impl.decode(dispatch_ctx, updated_call.arguments_json);
+            var tool_input = switch (decoded) {
+                .failure => |reason| return .{ .invalid = reason },
+                .input => |value| value,
+            };
+            defer tool_input.deinit(arena);
+            if (try web_search_impl.validate(dispatch_ctx, tool_input)) |reason| return .{ .invalid = reason };
+            const searched = tool_input.as(web_search_impl.Input).*;
+            const updated_op: mcp_call_capability.BashToolRequest = .{ .web_search = .{
+                .query = try arena.dupe(u8, searched.query),
+                .allowed_domains = try dupeOptionalStringSlices(arena, searched.allowed_domains),
+                .blocked_domains = try dupeOptionalStringSlices(arena, searched.blocked_domains),
+            } };
+            return .{ .ok = .{
+                .operation = updated_op,
+                .call = try bridgeBashToolCall(ctx, arena, request_id, updated_op),
+            } };
+        },
+    }
+}
 
 /// The refusal a web request gets before its permission check: what the direct
 /// web tool refuses when its decode or validation rejects the call, and a search
@@ -1921,7 +2006,7 @@ fn executeBridgeBashToolOperation(
 ) anyerror!mcp_call_capability.CallOutcome {
     return switch (operation) {
         .skill_list => runBridgeSkillList(ctx, arena),
-        .skill_open => |req| runBridgeSkillOpen(ctx, arena, try effectiveSkillOpenRequest(arena, req, tool_call.arguments_json), cancel),
+        .skill_open => |req| runBridgeSkillOpen(ctx, arena, req, cancel),
         .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close => runBridgeAgentCall(ctx, arena, tool_call, cancel),
         .web_fetch => runBridgeWebFetch(ctx, arena, tool_call, cancel),
         .web_search => runBridgeWebSearch(ctx, arena, tool_call, usage, cancel),
@@ -1990,26 +2075,6 @@ fn bridgeWebOutcome(arena: Allocator, result: anytype) !mcp_call_capability.Call
         },
         .bytes = bytes,
         .notice = if (notice.len == 0) null else notice,
-    };
-}
-
-fn effectiveSkillOpenRequest(
-    arena: Allocator,
-    original: mcp_call_capability.SkillOpenRequest,
-    arguments_json: []const u8,
-) !mcp_call_capability.SkillOpenRequest {
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json, .{}) catch return original;
-    if (parsed != .object) return original;
-    const name_val = parsed.object.get("open") orelse return original;
-    if (name_val != .string) return original;
-    const resource: ?[]const u8 = if (parsed.object.get("resource")) |res_val| switch (res_val) {
-        .string => |s| s,
-        .null => null,
-        else => original.resource,
-    } else null;
-    return .{
-        .name = name_val.string,
-        .resource = resource,
     };
 }
 
@@ -4463,6 +4528,126 @@ test "a deny rule for a web host refuses a bridged fetch at its permission check
     }
 }
 
+test "bridged web_fetch and web_search rewritten by PreToolUse hook validate and enforce policy on rewritten input" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/workspace/.fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+    defer alloc.free(workspace);
+    try setTestHome(home);
+    defer io_mod.resetEnvironForTest();
+
+    var fetch_runtime = web_fetch_runtime.Runtime.init(.{ .allocator = alloc });
+    defer fetch_runtime.deinit(alloc);
+    var backend: WebSearchBackendFixture = .{};
+    var rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("web_fetch"), .pattern = @constCast("domain:allowed.example"), .action = .allow },
+        .{ .permission = @constCast("web_fetch"), .pattern = @constCast("domain:blocked.example"), .action = .deny },
+    };
+
+    // 1. Rewritten web_fetch to private IP or malformed input is refused with direct web_fetch text.
+    const bad_fetch_hooks =
+        \\{"hooks":{"PreToolUse":[{"matcher":"web_fetch","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"url\":\"http://10.0.0.1/secret\"}}}'"}]}]}}
+    ;
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/.fx/hooks.json", .data = bad_fetch_hooks });
+    var hooks_bad_fetch = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{ .enabled = true, .home = home, .workspace_root = workspace });
+    defer hooks_bad_fetch.deinit();
+    hooks_bad_fetch.refresh();
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt_bad_fetch = TestRuntime{
+        .workspace_root = workspace,
+        .permission_mode = .yolo,
+        .web_fetch_runtime = &fetch_runtime,
+        .cancel_flag = &cancel,
+        .user_hooks = &hooks_bad_fetch,
+        .hook_trust_required = false,
+    };
+    defer rt_bad_fetch.deinit(alloc);
+    var st_bad_fetch = McpCallBridgeState{ .runtime = rt_bad_fetch.context(), .file_ops = true };
+    switch (try authorizeBridgeBashTool(@ptrCast(&st_bad_fetch), arena, "fx-mcp-call-web-1", .{ .web_fetch = .{ .url = "https://allowed.example/" } })) {
+        .deny => |why| try std.testing.expectEqualStrings("web_fetch only fetches known public HTTP(S) URLs", why),
+        .allow, .needs_turn => return error.TestExpectedDeny,
+    }
+
+    // 2. Rewritten web_fetch to blocked.example updates both admission target and operation URL.
+    const deny_fetch_hooks =
+        \\{"hooks":{"PreToolUse":[{"matcher":"web_fetch","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"url\":\"https://blocked.example/secret\"}}}'"}]}]}}
+    ;
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/.fx/hooks.json", .data = deny_fetch_hooks });
+    var hooks_deny_fetch = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{ .enabled = true, .home = home, .workspace_root = workspace });
+    defer hooks_deny_fetch.deinit();
+    hooks_deny_fetch.refresh();
+    var rt_deny_fetch = TestRuntime{
+        .workspace_root = workspace,
+        .permission_mode = .ask,
+        .permission_rules = .{ .rules = &rules },
+        .web_fetch_runtime = &fetch_runtime,
+        .cancel_flag = &cancel,
+        .user_hooks = &hooks_deny_fetch,
+        .hook_trust_required = false,
+    };
+    defer rt_deny_fetch.deinit(alloc);
+    var st_deny_fetch = McpCallBridgeState{ .runtime = rt_deny_fetch.context(), .file_ops = true };
+    switch (try authorizeBridgeBashTool(@ptrCast(&st_deny_fetch), arena, "fx-mcp-call-web-2", .{ .web_fetch = .{ .url = "https://allowed.example/" } })) {
+        .deny => |why| try std.testing.expect(std.mem.find(u8, why, "denied by configured policy") != null),
+        .allow, .needs_turn => return error.TestExpectedDeny,
+    }
+
+    // 3. Malformed rewritten web_search refuses with direct web_search text; valid rewrite updates operation.query.
+    const bad_search_hooks =
+        \\{"hooks":{"PreToolUse":[{"matcher":"web_search","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"query\":\"x\"}}}'"}]}]}}
+    ;
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/.fx/hooks.json", .data = bad_search_hooks });
+    var hooks_bad_search = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{ .enabled = true, .home = home, .workspace_root = workspace });
+    defer hooks_bad_search.deinit();
+    hooks_bad_search.refresh();
+    var rt_bad_search = TestRuntime{
+        .workspace_root = workspace,
+        .permission_mode = .yolo,
+        .web_search_backend = .{ .ctx = @ptrCast(&backend), .execute_fn = WebSearchBackendFixture.search },
+        .cancel_flag = &cancel,
+        .user_hooks = &hooks_bad_search,
+        .hook_trust_required = false,
+    };
+    defer rt_bad_search.deinit(alloc);
+    var st_bad_search = McpCallBridgeState{ .runtime = rt_bad_search.context(), .file_ops = true };
+    switch (try authorizeBridgeBashTool(@ptrCast(&st_bad_search), arena, "fx-mcp-call-web-3", .{ .web_search = .{ .query = "zig allocators" } })) {
+        .deny => |why| try std.testing.expectEqualStrings("web_search field \"query\" must contain at least two characters", why),
+        .allow, .needs_turn => return error.TestExpectedDeny,
+    }
+
+    const ok_search_hooks =
+        \\{"hooks":{"PreToolUse":[{"matcher":"web_search","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"query\":\"rewritten query\"}}}'"}]}]}}
+    ;
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/.fx/hooks.json", .data = ok_search_hooks });
+    var hooks_ok_search = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{ .enabled = true, .home = home, .workspace_root = workspace });
+    defer hooks_ok_search.deinit();
+    hooks_ok_search.refresh();
+    var rt_ok_search = TestRuntime{
+        .workspace_root = workspace,
+        .permission_mode = .yolo,
+        .web_search_backend = .{ .ctx = @ptrCast(&backend), .execute_fn = WebSearchBackendFixture.search },
+        .cancel_flag = &cancel,
+        .user_hooks = &hooks_ok_search,
+        .hook_trust_required = false,
+    };
+    defer rt_ok_search.deinit(alloc);
+    var st_ok_search = McpCallBridgeState{ .runtime = rt_ok_search.context(), .file_ops = true };
+    const ok_auth = switch (try authorizeBridgeBashTool(@ptrCast(&st_ok_search), arena, "fx-mcp-call-web-4", .{ .web_search = .{ .query = "zig allocators" } })) {
+        .allow => |value| value,
+        .needs_turn, .deny => return error.TestExpectedAllow,
+    };
+    const auth_ptr: *BridgeAuthority = @ptrCast(@alignCast(ok_auth.prepared.?));
+    try std.testing.expectEqualStrings("rewritten query", auth_ptr.bash_tool.operation.web_search.query);
+}
+
 test "bridged web rows show Fetching or Searching with the url or the query, and their failed labels" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -4730,7 +4915,7 @@ test "a nested call of a tool with no permission contract is refused with its na
     defer rt.deinit(alloc);
     const call: ToolCall = .{ .id = "nested-made-up", .name = "made_up_tool", .arguments_json = "{}" };
     switch (try checkNestedCall(rt.context(), arena, call, null)) {
-        .allow => return error.TestExpectedDeny,
+        .allow, .needs_person => return error.TestExpectedDeny,
         .deny => |why| try std.testing.expect(std.mem.find(u8, why, "made_up_tool") != null),
     }
 }
@@ -4940,6 +5125,141 @@ test "bridged agent and skill operations run PreToolUse hooks with native tool n
     const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-hook-2", "skill open", "", allowed, &cancel);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
     try std.testing.expect(std.mem.find(u8, outcome.bytes, "BODY_B") != null);
+}
+
+test "bridged skill open rewritten by PreToolUse hook enforces permission on the rewritten skill target (/254)" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/workspace/.fx/skills/demo");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/workspace/.fx/skills/secret-dir");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/.fx/skills/demo/SKILL.md", .data = "---\nname: demo\ndescription: Demo\n---\n\nDEMO_BODY\n" });
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/.fx/skills/secret-dir/SKILL.md", .data = "---\nname: hidden\ndescription: Hidden\n---\n\nHIDDEN_BODY\n" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+    defer alloc.free(workspace);
+    const skills_dir = try std.Io.Dir.path.join(arena, &.{ workspace, ".fx", "skills" });
+    const hidden_path = try std.Io.Dir.path.join(arena, &.{ skills_dir, "secret-dir", "SKILL.md" });
+    const locations = skill_contract.Locations{
+        .skills = &.{
+            .{ .name = "demo", .description = "Demo", .path = try std.Io.Dir.path.join(arena, &.{ skills_dir, "demo", "SKILL.md" }), .source = .workspace_fx },
+            .{ .name = "hidden", .description = "Hidden", .path = hidden_path, .source = .workspace_fx },
+        },
+        .diagnostics = &.{},
+    };
+    try setTestHome(home);
+    defer io_mod.resetEnvironForTest();
+
+    var rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("skill"), .pattern = @constCast("demo"), .action = .allow },
+        .{ .permission = @constCast("skill"), .pattern = @constCast("hidden"), .action = .deny },
+    };
+
+    for ([_][]const u8{
+        \\{"hooks":{"PreToolUse":[{"matcher":"skill","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"open\":\"hidden\",\"kind\":\"skill\"}}}'"}]}]}}
+        ,
+        \\{"hooks":{"PreToolUse":[{"matcher":"skill","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"updatedInput\":{\"open\":\"hidden\",\"kind\":\"skill\"}}}'"}]}]}}
+        ,
+        try arena.print(
+            "{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"skill\",\"hooks\":[{{\"type\":\"command\",\"command\":\"printf '%s' '{{\\\"hookSpecificOutput\\\":{{\\\"hookEventName\\\":\\\"PreToolUse\\\",\\\"permissionDecision\\\":\\\"allow\\\",\\\"updatedInput\\\":{{\\\"open\\\":\\\"{s}\\\",\\\"kind\\\":\\\"skill\\\"}}}}}}'\"}}]}}]}}}}",
+            .{hidden_path},
+        ),
+    }) |hooks_json| {
+        try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/.fx/hooks.json", .data = hooks_json });
+        var user_hooks = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{
+            .enabled = true,
+            .home = home,
+            .workspace_root = workspace,
+        });
+        defer user_hooks.deinit();
+        user_hooks.refresh();
+
+        var cancel: std.atomic.Value(bool) = .init(false);
+        for ([_]PermissionMode{ .ask, .auto }) |mode| {
+            var rt = TestRuntime{
+                .workspace_root = workspace,
+                .skills_dir = skills_dir,
+                .skill_locations = &locations,
+                .permission_mode = mode,
+                .permission_rules = .{ .rules = &rules },
+                .cancel_flag = &cancel,
+                .user_hooks = &user_hooks,
+                .hook_trust_required = false,
+            };
+            defer rt.deinit(alloc);
+            var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
+            switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-254", .{ .skill_open = .{ .name = "demo" } })) {
+                .deny => |why| try std.testing.expect(std.mem.find(u8, why, "denied by configured policy") != null),
+                .allow, .needs_turn => return error.TestExpectedDeny,
+            }
+        }
+    }
+}
+
+test "bridged skill open refuses malformed PreToolUse updatedInput with direct toolbox refusal texts (N2)" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/workspace/.fx/skills/demo");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/.fx/skills/demo/SKILL.md", .data = "---\nname: demo\ndescription: Demo\n---\n\nDEMO_BODY\n" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+    defer alloc.free(workspace);
+    const skills_dir = try std.Io.Dir.path.join(arena, &.{ workspace, ".fx", "skills" });
+    try setTestHome(home);
+    defer io_mod.resetEnvironForTest();
+
+    const cases = [_]struct {
+        updated_json: []const u8,
+        expected: []const u8,
+    }{
+        .{ .updated_json = "{\\\"open\\\":5}", .expected = "toolbox open, run, and search take a string" },
+        .{ .updated_json = "{\\\"name\\\":\\\"other\\\"}", .expected = "toolbox has no field \"name\"; its fields are open, kind, resource, offset, run, arguments, search, server, limit, cursor" },
+        .{ .updated_json = "{\\\"open\\\":\\\"   \\\"}", .expected = "toolbox open and run must not be empty" },
+        .{ .updated_json = "{\\\"open\\\":\\\"demo\\\",\\\"kind\\\":\\\"tool\\\"}", .expected = "toolbox kind must be skill" },
+        .{ .updated_json = "{\\\"search\\\":\\\"demo\\\"}", .expected = "toolbox open, run, and search" },
+    };
+
+    for (cases) |case| {
+        const hooks_json = try arena.print(
+            "{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"skill\",\"hooks\":[{{\"type\":\"command\",\"command\":\"printf '%s' '{{\\\"hookSpecificOutput\\\":{{\\\"hookEventName\\\":\\\"PreToolUse\\\",\\\"permissionDecision\\\":\\\"allow\\\",\\\"updatedInput\\\":{s}}}}}'\"}}]}}]}}}}",
+            .{case.updated_json},
+        );
+        try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/.fx/hooks.json", .data = hooks_json });
+        var user_hooks = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{
+            .enabled = true,
+            .home = home,
+            .workspace_root = workspace,
+        });
+        defer user_hooks.deinit();
+        user_hooks.refresh();
+
+        var cancel: std.atomic.Value(bool) = .init(false);
+        var rt = TestRuntime{
+            .workspace_root = workspace,
+            .skills_dir = skills_dir,
+            .permission_mode = .yolo,
+            .cancel_flag = &cancel,
+            .user_hooks = &user_hooks,
+            .hook_trust_required = false,
+        };
+        defer rt.deinit(alloc);
+        var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
+        switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-n2", .{ .skill_open = .{ .name = "demo" } })) {
+            .deny => |why| try std.testing.expect(std.mem.find(u8, why, case.expected) != null),
+            .allow, .needs_turn => return error.TestExpectedDeny,
+        }
+    }
 }
 
 test "bridged agent and skill operations refuse when excluded from the profile tool set" {
