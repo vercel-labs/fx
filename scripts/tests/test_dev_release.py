@@ -10,7 +10,7 @@ import textwrap
 import unittest
 
 from scripts.tests.test_ci_modules import ci_runs_module
-from scripts.tests.workflow_text import comment_out, has_line, step_start, top_level_block
+from scripts.tests.workflow_text import comment_out, has_line, step_start, top_level_block, trigger_blocks, workflow_jobs
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -126,10 +126,11 @@ for page in pages if paginate else pages[:1]:
 '''
 
 
-def jobs(workflow: str) -> dict[str, str]:
-    body = top_level_block(workflow, "jobs")
-    parts = re.split(r"^  ([A-Za-z0-9_-]+):(?: .*)?$\n?", body, flags=re.MULTILINE)
-    return dict(zip(parts[1::2], parts[2::2]))
+def has_dev_gate_input(workflow: str) -> bool:
+    """Whether the workflow's workflow_call trigger, read with trigger_blocks,
+    takes a boolean `dev_gate` input."""
+    call = trigger_blocks(workflow).get("workflow_call", "")
+    return re.search(r"dev_gate:\n\s+.*\n?(?:\s+.*\n)*?\s+type: boolean", call) is not None
 
 
 def job_key(job: str, key: str) -> str:
@@ -172,7 +173,7 @@ class WorkflowJobsTests(unittest.TestCase):
         )
         self.assertEqual(
             {"plain": "    runs-on: a\n", "spaced": "    runs-on: b\n", "commented": "    runs-on: c\n"},
-            jobs(workflow),
+            workflow_jobs(workflow),
         )
 
     def test_jobs_reads_a_commented_jobs_line_and_an_empty_last_job(self) -> None:
@@ -185,8 +186,17 @@ class WorkflowJobsTests(unittest.TestCase):
         )
         self.assertEqual(
             {"first": "    runs-on: a\n# a comment at column 0 does not end the jobs block\n", "last": ""},
-            jobs(workflow),
+            workflow_jobs(workflow),
         )
+
+    def test_jobs_refuses_a_line_that_is_no_job_header(self) -> None:
+        # The deep review of #6384: `  publish:#note`, which YAML does not
+        # read as job publish, folded into the job above, so a check of that
+        # job read publish's lines as its own.
+        with self.assertRaisesRegex(AssertionError, "no job header"):
+            workflow_jobs("jobs:\n  a:\n    runs-on: x\n  publish:#note\n    runs-on: y\n")
+        with self.assertRaisesRegex(AssertionError, "no job at two-space indent"):
+            workflow_jobs("jobs:\n# none yet\non:\n  push:\n")
 
     def test_top_level_block_reads_a_header_with_a_trailing_space_or_a_comment(self) -> None:
         for name, header in (("a trailing space", "concurrency: \n"), ("a comment", "concurrency:  # one at a time\n")):
@@ -198,7 +208,7 @@ class WorkflowJobsTests(unittest.TestCase):
 class DevReleaseScheduleTests(unittest.TestCase):
     def setUp(self) -> None:
         self.workflow = DEV_RELEASE_PATH.read_text(encoding="utf-8")
-        self.jobs = jobs(self.workflow)
+        self.jobs = workflow_jobs(self.workflow)
 
     def test_runs_twice_an_hour_instead_of_after_ci(self) -> None:
         triggers = top_level_block(self.workflow, "on")
@@ -294,7 +304,7 @@ class DevReleaseScheduleTests(unittest.TestCase):
 
     def test_the_dev_build_builds_its_ref_and_prefixes_its_artifacts(self) -> None:
         dev_build = DEV_BUILD_PATH.read_text(encoding="utf-8")
-        build_jobs = jobs(dev_build)
+        build_jobs = workflow_jobs(dev_build)
         self.assertEqual(set(build_jobs), {"build", "web"})
         for name, job in build_jobs.items():
             self.assertTrue(has_line(job, "ref: ${{ inputs.ref }}"), name)
@@ -417,7 +427,7 @@ class DevReleaseScheduleTests(unittest.TestCase):
             self.assert_reads_the_channel_before_deciding(decoy)
 
     def test_a_commented_out_permission_is_not_granted(self) -> None:
-        publish = jobs(DEV_RELEASE_PATH.read_text(encoding="utf-8"))["publish"]
+        publish = workflow_jobs(DEV_RELEASE_PATH.read_text(encoding="utf-8"))["publish"]
         for scope in ("actions: read", "contents: read"):
             with self.subTest(scope):
                 # Comment out the publish job's own line, not an earlier one.
@@ -490,13 +500,22 @@ class EvaluateTests(unittest.TestCase):
 class CiDevGateTests(unittest.TestCase):
     def setUp(self) -> None:
         self.workflow = CI_PATH.read_text(encoding="utf-8")
-        self.jobs = jobs(self.workflow)
+        self.jobs = workflow_jobs(self.workflow)
 
     def test_ci_can_be_called_with_a_dev_gate_input(self) -> None:
-        triggers = top_level_block(self.workflow, "on")
-        call = re.search(r"  workflow_call:\n((?:    .*\n)+)", triggers)
-        self.assertIsNotNone(call)
-        self.assertRegex(call.group(1), r"dev_gate:\n\s+.*\n?(?:\s+.*\n)*?\s+type: boolean")
+        self.assertTrue(has_dev_gate_input(self.workflow))
+
+    def test_the_dev_gate_reader_reads_only_the_whole_trigger_header(self) -> None:
+        # The deep review of #6384: the workflow_call block was read from
+        # `  workflow_call:\n` anywhere in on:, so a comment after the header
+        # failed a workflow GitHub reads well. A `#` glued to the colon is no
+        # trigger, as YAML reads it.
+        self.assertIn("\n  workflow_call:\n", self.workflow)
+        self.assertTrue(has_dev_gate_input(self.workflow.replace("\n  workflow_call:\n", "\n  workflow_call: # Dev Release\n", 1)))
+        with self.assertRaisesRegex(AssertionError, "no trigger header"):
+            has_dev_gate_input(self.workflow.replace("\n  workflow_call:\n", "\n  workflow_call:#Dev Release\n", 1))
+        input_only = "on:\n  workflow_dispatch:\n    inputs:\n      dev_gate:\n        type: boolean\njobs:\n  a:\n    runs-on: x\n"
+        self.assertFalse(has_dev_gate_input(input_only))
 
     def test_dev_gate_runs_exactly_the_approved_jobs(self) -> None:
         ran = {name for name, job in self.jobs.items() if "!inputs.dev_gate" not in job_key(job, "if")}
@@ -528,7 +547,7 @@ class CiDevGateTests(unittest.TestCase):
 
 class DevReleaseStepTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.jobs = jobs(DEV_RELEASE_PATH.read_text(encoding="utf-8"))
+        self.jobs = workflow_jobs(DEV_RELEASE_PATH.read_text(encoding="utf-8"))
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = pathlib.Path(temp.name)
