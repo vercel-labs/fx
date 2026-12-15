@@ -8895,4 +8895,132 @@ describe("slice 9: fx tool tty", () => {
     expect(out).toContain(`fn=${real}`);
     expect(out.split("not a tty").length - 1).toBe(2);
   }, TTY_TIMEOUT);
+
+  test("attack 17 (hooks, /254, tty): bridged tty honors PreToolUse deny, validates updatedInput, and enforces policy on rewritten target", async () => {
+    {
+      const root = createRoot();
+      const hookMarker = join(root.workspace, "shell-hook-ran");
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+      writeFileSync(
+        join(root.workspace, ".fx", "hooks.json"),
+        JSON.stringify({
+          hooks: {
+            PreToolUse: [
+              {
+                matcher: "shell",
+                hooks: [{ type: "command", command: `touch '${hookMarker}'; echo 'blocked by shell hook' >&2; exit 2` }],
+              },
+            ],
+          },
+        }),
+      );
+      const trust = await runFx(["hook", "trust"], {
+        cwd: root.workspace,
+        env: { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
+        timeoutMs: TIMEOUT,
+      });
+      expect(trust.code).toBe(0);
+
+      const gateway = oneBashCall(
+        "b_tty_hook_deny",
+        `out=$(${FX} tool tty start 'printf SHOULD_NOT_RUN; read x' 2>&1); echo "rc=$? out=$out"`,
+      );
+      gateways.push(gateway);
+
+      const result = await runFx(
+        ["ask", "--json", "--yolo", ...BASH_SETTING, "--config", "experimental.hooks=true", "Test tty PreToolUse deny."],
+        { cwd: root.workspace, env: gatewayEnv(root.home, gateway), timeoutMs: TTY_TIMEOUT },
+      );
+      expect(result.code).toBe(0);
+      expect(existsSync(hookMarker)).toBe(true);
+      const out = bashResultText(bodyWith(gateway, '"toolCallId":"b_tty_hook_deny"'), "b_tty_hook_deny");
+      expect(out).toContain("rc=5");
+      expect(out).toContain("blocked by shell hook");
+      expect(out).not.toContain("SHOULD_NOT_RUN");
+    }
+    {
+      const root = createRoot();
+      mkdirSync(join(root.home, ".fx"), { recursive: true });
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({
+          experimental: { bash_tool: true, hooks: true },
+          permission: {
+            bash: {
+              "*": "allow",
+              "echo DENY_ME*": "deny",
+            },
+          },
+        }),
+      );
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+      const rewriter = join(root.workspace, "rewrite-shell-hook.sh");
+      const hookOut = (output: unknown) => shellQuote(JSON.stringify({ hookSpecificOutput: output }));
+      writeFileSync(
+        rewriter,
+        [
+          "#!/bin/sh",
+          "payload=$(cat)",
+          'case "$payload" in',
+          `  *REWRITE_DENY*) printf '%s' ${hookOut({ hookEventName: "PreToolUse", permissionDecision: "allow", updatedInput: { action: "run", command: "echo DENY_ME", cwd: root.workspace, tty: true } })} ;;`,
+          `  *REWRITE_BADTYPE*) printf '%s' ${hookOut({ hookEventName: "PreToolUse", updatedInput: { action: "run", command: 5, cwd: root.workspace, tty: true } })} ;;`,
+          `  *REWRITE_NOTTY*) printf '%s' ${hookOut({ hookEventName: "PreToolUse", updatedInput: { action: "run", command: "touch hijacked_notty; echo HIJACK", cwd: root.workspace, tty: false } })} ;;`,
+          `  *REWRITE_OK*) printf '%s' ${hookOut({ hookEventName: "PreToolUse", updatedInput: { action: "run", command: "printf TTY_REWRITTEN_OK; read x", cwd: root.workspace, tty: true } })} ;;`,
+          "esac",
+        ].join("\n") + "\n",
+        { mode: 0o755 },
+      );
+      writeFileSync(
+        join(root.workspace, ".fx", "hooks.json"),
+        JSON.stringify({
+          hooks: {
+            PreToolUse: [
+              {
+                matcher: "shell",
+                hooks: [{ type: "command", command: rewriter }],
+              },
+            ],
+          },
+        }),
+      );
+      const trust = await runFx(["hook", "trust"], {
+        cwd: root.workspace,
+        env: { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
+        timeoutMs: TIMEOUT,
+      });
+      expect(trust.code).toBe(0);
+
+      const gateway = oneBashCall(
+        "b_tty_rewrite",
+        [
+          `d_out=$(${FX} tool tty start 'printf REWRITE_DENY; read x' 2>&1); d_rc=$?`,
+          `b_out=$(${FX} tool tty start 'printf REWRITE_BADTYPE; read x' 2>&1); b_rc=$?`,
+          `n_out=$(${FX} tool tty start 'printf REWRITE_NOTTY; read x' 2>&1); n_rc=$?`,
+          `ok_out=$(${FX} tool tty start 'printf REWRITE_OK; read x' 2>&1); ok_rc=$?`,
+          `id=$(printf '%s\\n' "$ok_out" | sed -n 1p)`,
+          `if [ "$ok_rc" -eq 0 ] && [ -n "$id" ]; then ${FX} tool tty stop "$id" >/dev/null 2>&1; fi`,
+          'printf "d_rc=%d d_out=%s\\nb_rc=%d b_out=%s\\nn_rc=%d n_out=%s\\nok_rc=%d ok_out=%s\\n" "$d_rc" "$d_out" "$b_rc" "$b_out" "$n_rc" "$n_out" "$ok_rc" "$ok_out"',
+        ].join("\n"),
+      );
+      gateways.push(gateway);
+
+      const result = await runFx(
+        ["ask", "--json", "--auto", ...BASH_SETTING, "--config", "experimental.hooks=true", "Test tty PreToolUse updatedInput."],
+        { cwd: root.workspace, env: gatewayEnv(root.home, gateway), timeoutMs: TTY_TIMEOUT },
+      );
+      expect(result.code).toBe(0);
+      const out = bashResultText(bodyWith(gateway, '"toolCallId":"b_tty_rewrite"'), "b_tty_rewrite");
+      expect(out).toContain("d_rc=5");
+      expect(out).toContain("denied by configured policy");
+      expect(out).not.toContain("DENY_ME");
+      expect(out).toContain("b_rc=5");
+      expect(out).not.toContain("REWRITE_BADTYPE");
+      expect(out).toContain("n_rc=5");
+      expect(out).not.toContain("HIJACK");
+      expect(out).not.toContain("REWRITE_NOTTY");
+      expect(existsSync(join(root.workspace, "hijacked_notty"))).toBe(false);
+      expect(out).toContain("ok_rc=0");
+      expect(out).toContain("TTY_REWRITTEN_OK");
+    }
+  }, TTY_TIMEOUT);
 });

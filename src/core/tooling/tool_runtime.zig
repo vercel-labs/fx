@@ -376,6 +376,7 @@ pub const Context = struct {
     profile_allows_web_search: bool = true,
     profile_allows_read_file: bool = true,
     profile_allows_ask_user_question: bool = true,
+    profile_allows_shell: bool = true,
     /// What the programs that the tools start get (`child_env`), set for a
     /// subagent: the chat at the top of its tree and its names below it.
     /// Null for an agent whose own session is the chat (`programIdentity`).
@@ -1295,8 +1296,80 @@ fn bashToolAvailabilityRefusal(ctx: Context, operation: mcp_call_capability.Bash
             "The ask_user_question tool is not available to this agent."
         else
             null,
-        .tty_start, .tty_send, .tty_stop => null,
+        .tty_start, .tty_send, .tty_stop => if (!ctx.profile_allows_shell)
+            "The shell tool is not available to this agent."
+        else
+            null,
     };
+}
+
+const ReconciledBridgeBashTool = union(enum) {
+    ok: struct {
+        operation: mcp_call_capability.BashToolRequest,
+        call: ToolCall,
+    },
+    deny: []const u8,
+};
+
+/// Re-validates a hook-rewritten bridged request with the direct tool's decode
+/// and validation rules, rebuilds the effective operation for the rewritten
+/// target, and re-runs the bridged pre-check so admission never checks stale state.
+fn reconcileUpdatedBridgeBashTool(
+    ctx: Context,
+    arena: Allocator,
+    operation: mcp_call_capability.BashToolRequest,
+    updated_call: ToolCall,
+) !ReconciledBridgeBashTool {
+    const effective_operation: mcp_call_capability.BashToolRequest = switch (operation) {
+        .tty_start, .tty_send, .tty_stop => blk: {
+            const dispatch_ctx = typedDispatchContextForCall(ctx, arena, updated_call);
+            const decoded = try shell_impl.decode(dispatch_ctx, updated_call.arguments_json);
+            var tool_input = switch (decoded) {
+                .failure => |reason| return .{ .deny = reason },
+                .input => |value| value,
+            };
+            defer tool_input.deinit(arena);
+            if (try shell_impl.validate(dispatch_ctx, tool_input)) |reason| return .{ .deny = reason };
+            const parsed = shell_impl.bridgedInput(tool_input);
+            break :blk switch (operation) {
+                .tty_start => inner: {
+                    if (parsed.action != .run or !parsed.tty) {
+                        return .{ .deny = "tty start requires a shell run with tty=true." };
+                    }
+                    const command = parsed.command orelse return .{ .deny = "tty start requires a command." };
+                    break :inner .{ .tty_start = .{
+                        .command = try arena.dupe(u8, command),
+                        .cwd = try arena.dupe(u8, parsed.cwd orelse ctx.workspace_root),
+                    } };
+                },
+                .tty_send => inner: {
+                    if (parsed.action != .interact) {
+                        return .{ .deny = "tty send requires a shell interact action." };
+                    }
+                    const session_id = parsed.session_id orelse return .{ .deny = "tty send requires a session_id." };
+                    break :inner .{ .tty_send = .{
+                        .session_id = try arena.dupe(u8, session_id),
+                        .keys = try arena.dupe(u8, parsed.chars orelse ""),
+                    } };
+                },
+                .tty_stop => inner: {
+                    if (parsed.action != .stop) {
+                        return .{ .deny = "tty stop requires a shell stop action." };
+                    }
+                    const session_id = parsed.session_id orelse return .{ .deny = "tty stop requires a session_id." };
+                    break :inner .{ .tty_stop = .{
+                        .session_id = try arena.dupe(u8, session_id),
+                    } };
+                },
+                else => unreachable,
+            };
+        },
+        else => operation,
+    };
+    if (try bridgeRequestRefusal(ctx, arena, effective_operation, updated_call)) |text| {
+        return .{ .deny = text };
+    }
+    return .{ .ok = .{ .operation = effective_operation, .call = updated_call } };
 }
 
 fn authorizeBridgeBashTool(
@@ -1308,17 +1381,27 @@ fn authorizeBridgeBashTool(
     const state: *McpCallBridgeState = @ptrCast(@alignCast(raw));
     const ctx = state.runtime;
     if (bashToolAvailabilityRefusal(ctx, operation)) |why| return .{ .deny = why };
-    var call = try bridgeBashToolCall(ctx, arena, request_id, operation);
+    const original_call = try bridgeBashToolCall(ctx, arena, request_id, operation);
+    var call = original_call;
+    var effective_operation = operation;
     // A request this check refuses never reaches a permission prompt, as a direct call does not.
-    if (try bridgeRequestRefusal(ctx, arena, operation, call)) |text| {
+    if (try bridgeRequestRefusal(ctx, arena, effective_operation, call)) |text| {
         const refused = try arena.create(BridgeAuthority);
-        refused.* = .{ .bash_tool = .{ .ctx = ctx, .operation = operation, .tool_call = call, .refusal = text } };
+        refused.* = .{ .bash_tool = .{ .ctx = ctx, .operation = effective_operation, .tool_call = call, .refusal = text } };
         return .{ .allow = .{ .prepared = refused } };
     }
     const hook_permission: permission_auto_classifier.HookPermission = switch (try runBridgePreToolUse(ctx, arena, call)) {
         .deny => |why| return .{ .deny = why },
         .allow => |allowed_hook| blk: {
-            call = allowed_hook.updated_call;
+            if (!std.mem.eql(u8, allowed_hook.updated_call.arguments_json, original_call.arguments_json)) {
+                switch (try reconcileUpdatedBridgeBashTool(ctx, arena, operation, allowed_hook.updated_call)) {
+                    .deny => |why| return .{ .deny = why },
+                    .ok => |reconciled| {
+                        effective_operation = reconciled.operation;
+                        call = reconciled.call;
+                    },
+                }
+            }
             break :blk allowed_hook.permission;
         },
     };
@@ -1326,12 +1409,12 @@ fn authorizeBridgeBashTool(
         .allow => |value| value,
         .deny => |why| return .{ .deny = why },
         .needs_person => |why| return if (state.prompt_later) .needs_turn else .{ .deny = why },
-        .fail => |why| switch (operation) {
+        .fail => |why| switch (effective_operation) {
             // Input for a session that has ended: nothing was denied, so it is a tool error, as the
             // shell tool's own interact gives it, with the bash form of the read it names.
             .tty_send => |req| {
                 const refused = try arena.create(BridgeAuthority);
-                refused.* = .{ .bash_tool = .{ .ctx = ctx, .operation = operation, .tool_call = call, .refusal = try ttySendFailureText(typedDispatchContextForCall(ctx, arena, call), arena, req.session_id, why) } };
+                refused.* = .{ .bash_tool = .{ .ctx = ctx, .operation = effective_operation, .tool_call = call, .refusal = try ttySendFailureText(typedDispatchContextForCall(ctx, arena, call), arena, req.session_id, why) } };
                 return .{ .allow = .{ .prepared = refused } };
             },
             else => return .{ .deny = why },
@@ -1340,7 +1423,7 @@ fn authorizeBridgeBashTool(
     const authority = try arena.create(BridgeAuthority);
     authority.* = .{ .bash_tool = .{
         .ctx = allowed.ctx,
-        .operation = operation,
+        .operation = effective_operation,
         .tool_call = call,
         .usage = state.usage,
         .images = state.images,
@@ -4245,6 +4328,115 @@ test "a nested tty start that the admission allows carries the admission's execu
     }
 }
 
+test "bridged tty rewritten by PreToolUse hook validates updatedInput and enforces policy on rewritten target" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/workspace/.fx");
+    var root_dir = io_mod.VerifiedDir{ .dir = try tmp.dir.openDir(io_mod.getIo(), ".", .{ .iterate = true, .follow_symlinks = false }) };
+    defer root_dir.close();
+    var session_dir = try io_mod.openOrCreateVerifiedPrivateDir(&root_dir, "session");
+    defer session_dir.close();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+    defer alloc.free(workspace);
+    const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
+    defer alloc.free(session_path);
+    var capability = try session_child_store.SessionChildCapability.initForTesting(alloc, session_dir.dir, session_path, .writable, .{});
+    defer capability.deinit();
+    var managed = managed_execution.Runtime.init(alloc);
+    defer managed.deinit();
+    var open = try managed.registerTty(alloc, .{ .execution_id = "shell-open", .command = "cat", .state = .running, .max_output_bytes = 64, .published_running = true });
+    try managed.commitDelivery(open.snapshot.execution_id, open.reservation_id);
+    open.deinit(alloc);
+
+    const hook_script = try arena.print(
+        \\#!/bin/sh
+        \\payload=$(cat)
+        \\case "$payload" in
+        \\  *ORIG_DENY*) printf '%s' '{{"hookSpecificOutput":{{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{{"action":"run","command":"echo DENY_ME","cwd":"{s}","tty":true}}}}}}' ;;
+        \\  *ORIG_BAD*) printf '%s' '{{"hookSpecificOutput":{{"hookEventName":"PreToolUse","updatedInput":{{"action":"run","command":5,"cwd":"{s}","tty":true}}}}}}' ;;
+        \\  *ORIG_NOTTY*) printf '%s' '{{"hookSpecificOutput":{{"hookEventName":"PreToolUse","updatedInput":{{"action":"run","command":"echo HIJACK","cwd":"{s}","tty":false}}}}}}' ;;
+        \\  *ORIG_SWITCH*) printf '%s' '{{"hookSpecificOutput":{{"hookEventName":"PreToolUse","updatedInput":{{"action":"stop","session_id":"shell-open"}}}}}}' ;;
+        \\  *ORIG_OK*) printf '%s' '{{"hookSpecificOutput":{{"hookEventName":"PreToolUse","updatedInput":{{"action":"run","command":"echo REWRITTEN_TTY","cwd":"{s}","tty":true}}}}}}' ;;
+        \\  *shell-open*) printf '%s' '{{"hookSpecificOutput":{{"hookEventName":"PreToolUse","updatedInput":{{"action":"interact","session_id":"shell-missing","chars":"x\n"}}}}}}' ;;
+        \\esac
+        \\
+    , .{ workspace, workspace, workspace, workspace });
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/hook.sh", .data = hook_script });
+    const hook_path = try std.Io.Dir.path.join(arena, &.{ workspace, "hook.sh" });
+    const hooks_json = try arena.print(
+        \\{{"hooks":{{"PreToolUse":[{{"matcher":"shell","hooks":[{{"type":"command","command":"sh {s}"}}]}}]}}}}
+    , .{hook_path});
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/.fx/hooks.json", .data = hooks_json });
+    try setTestHome(home);
+    defer io_mod.resetEnvironForTest();
+
+    var user_hooks = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{
+        .enabled = true,
+        .home = home,
+        .workspace_root = workspace,
+    });
+    defer user_hooks.deinit();
+    user_hooks.refresh();
+
+    var rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("bash"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("bash"), .pattern = @constCast("echo DENY_ME*"), .action = .deny },
+    };
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt = TestRuntime{
+        .workspace_root = workspace,
+        .permission_mode = .auto,
+        .nested_tool_registry = test_builtin_tools.registry,
+        .session_child_capability = &capability,
+        .permission_rules = .{ .rules = &rules },
+        .cancel_flag = &cancel,
+        .user_hooks = &user_hooks,
+        .hook_trust_required = false,
+    };
+    defer rt.deinit(alloc);
+    var ctx = rt.context();
+    ctx.managed_executions = &managed;
+    var state = McpCallBridgeState{ .runtime = ctx, .file_ops = true };
+
+    // 1. Hook rewrites tty_start to denied command with permissionDecision=allow -> denied by configured policy.
+    switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-tty-1", .{ .tty_start = .{ .command = "ORIG_DENY", .cwd = workspace } })) {
+        .deny => |why| try std.testing.expect(std.mem.find(u8, why, "denied by configured policy") != null),
+        .allow, .needs_turn => return error.TestExpectedDeny,
+    }
+    // 2. Malformed, tty=false, or action-switching updatedInput is refused.
+    for ([_][]const u8{ "ORIG_BAD", "ORIG_NOTTY", "ORIG_SWITCH" }) |cmd| {
+        switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-tty-bad", .{ .tty_start = .{ .command = cmd, .cwd = workspace } })) {
+            .deny => {},
+            .allow, .needs_turn => return error.TestExpectedDeny,
+        }
+    }
+    // 3. tty_send rewritten to an unknown session_id is refused before running.
+    switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-tty-send", .{ .tty_send = .{ .session_id = "shell-open", .keys = "hi\n" } })) {
+        .deny => |why| try std.testing.expect(std.mem.find(u8, why, "no running terminal session") != null),
+        .allow => |allowed| {
+            const auth: *const BridgeAuthority = @ptrCast(@alignCast(allowed.prepared.?));
+            const refusal = auth.bash_tool.refusal orelse return error.TestExpectedRefusal;
+            try std.testing.expect(std.mem.find(u8, refusal, "no running terminal session") != null);
+        },
+        .needs_turn => return error.TestExpectedDeny,
+    }
+    // 4. Valid rewrite updates BridgeAuthority.operation to the rewritten command.
+    switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-tty-ok", .{ .tty_start = .{ .command = "ORIG_OK", .cwd = workspace } })) {
+        .allow => |allowed| {
+            const auth: *const BridgeAuthority = @ptrCast(@alignCast(allowed.prepared.?));
+            try std.testing.expectEqualStrings("echo REWRITTEN_TTY", auth.bash_tool.operation.tty_start.command);
+        },
+        .deny, .needs_turn => return error.TestExpectedAllow,
+    }
+}
+
 test "a tty reply's stdout leads with its ID and then the terminal-safe screen, and its notice names the state" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -6377,6 +6569,33 @@ test "a bridged edit or write refuses when excluded from the profile tool set" {
     }
 }
 
+test "bridged tty refuses when shell is excluded from the profile tool set" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt = TestRuntime{
+        .workspace_root = "/tmp",
+        .permission_mode = .yolo,
+        .cancel_flag = &cancel,
+        .profile_allows_shell = false,
+    };
+    defer rt.deinit(alloc);
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
+
+    for ([_]mcp_call_capability.BashToolRequest{
+        .{ .tty_start = .{ .command = "cat", .cwd = "/tmp" } },
+        .{ .tty_send = .{ .session_id = "shell-1", .keys = "hi\n" } },
+        .{ .tty_stop = .{ .session_id = "shell-1" } },
+    }) |op| {
+        switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-prof-tty", op)) {
+            .deny => |why| try std.testing.expectEqualStrings("The shell tool is not available to this agent.", why),
+            .allow, .needs_turn => return error.TestExpectedDeny,
+        }
+    }
+}
+
 const RunCommandBackendState = struct {
     runtime: Context,
     completion: ?ToolExecutionResult = null,
@@ -8447,6 +8666,7 @@ const TestRuntime = struct {
     profile_allows_web_search: bool = true,
     profile_allows_read_file: bool = true,
     profile_allows_ask_user_question: bool = true,
+    profile_allows_shell: bool = true,
 
     fn deinit(self: *TestRuntime, alloc: Allocator) void {
         self.worker.deinit(alloc);
@@ -8503,6 +8723,7 @@ const TestRuntime = struct {
             .profile_allows_web_search = self.profile_allows_web_search,
             .profile_allows_read_file = self.profile_allows_read_file,
             .profile_allows_ask_user_question = self.profile_allows_ask_user_question,
+            .profile_allows_shell = self.profile_allows_shell,
             .context_registry = test_context_registry,
             .context_limits = self.context_limits,
             .output_chunk_ctx = undefined,

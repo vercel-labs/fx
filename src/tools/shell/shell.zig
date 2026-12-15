@@ -967,6 +967,11 @@ pub fn callBridgedTty(
     };
 }
 
+/// Returns the decoded shell input held by `erased` (which must come from `decode`).
+pub fn bridgedInput(erased: tool_dispatch.ToolInput) Input {
+    return erased.as(OwnedInput).value;
+}
+
 fn callRun(
     ctx: tool_dispatch.DispatchContext,
     input: Input,
@@ -2089,6 +2094,7 @@ fn recordSetupRefusal(
 fn sandboxRefusal(
     ctx: tool_dispatch.DispatchContext,
     command: []const u8,
+    runner: ?sandbox_runner.Request,
 ) tool_dispatch.DispatchError!?tool_dispatch.ToolResult {
     if (comptime host_target.is_wasm) return null;
     const sandbox = ctx.sandbox_policy orelse return null;
@@ -2099,7 +2105,7 @@ fn sandboxRefusal(
         sandbox,
         ctx.workspace_root,
         command,
-        .{ .tty = true },
+        .{ .tty = true, .runner = runner },
         true,
     )) orelse return null;
     tool_admission.traceRefusal("sandbox", refusal.display orelse refusal.model);
@@ -2116,7 +2122,7 @@ fn callTtyRun(
     bridged: ?*BridgeTty,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     if (input.command) |command| {
-        if (try sandboxRefusal(ctx, command)) |refusal| return refusal;
+        if (try sandboxRefusal(ctx, command, runner)) |refusal| return refusal;
     }
     const runtime = ctx.managed_executions orelse return unavailable(ctx);
     const owner = ctx.session_child_capability orelse return unavailable(ctx);

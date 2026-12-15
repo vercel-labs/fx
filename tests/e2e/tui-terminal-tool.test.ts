@@ -3387,3 +3387,104 @@ test.skipIf(!tmuxAvailable())(
   },
   90_000,
 );
+
+test.skipIf(!tmuxAvailable())(
+  "TUI bash attack 9 (profile, tty): profile leaving out shell refuses bridged tty ops in yolo and ask mode while allowing shell permits them",
+  async () => {
+    for (const mode of ["yolo", "ask"] as const) {
+      const fixture = createFixture(`fx-tui-bash-tty-profile-${mode}-`, {
+        permission_mode: mode,
+        experimental: { bash_tool: true },
+        permission: { bash: "allow" },
+      });
+      const profileDir = join(fixture.home, ".fx", "agents", "bashonly");
+      mkdirSync(profileDir, { recursive: true });
+      writeFileSync(
+        join(profileDir, "profile.json"),
+        JSON.stringify({ description: "Bash only", tools: ["bash"] }) + "\n",
+      );
+      writeFileSync(
+        join(fixture.workspace, "run-tty-profile.sh"),
+        [
+          't_out=$(tty start "printf SHOULD_NOT_RUN; read x" 2>&1); t_rc=$?',
+          'printf "t_rc=%d t_out=%s\\n" "$t_rc" "$t_out"',
+        ].join("\n") + "\n",
+      );
+
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall(`tui_tty_prof_${mode}`, "bash", {
+          command: ". ./run-tty-profile.sh",
+        }),
+        fakeGatewayFinalText(`TTY_PROFILE_${mode.toUpperCase()}_DONE`),
+      ]);
+      gateways.push(gateway);
+      const active = await launch(
+        fixture,
+        gateway,
+        `${shellQuote(FX_BIN)} --profile bashonly`,
+        { FX_PERMISSION_MODE: mode },
+      );
+
+      await active.sendText("Run tty profile test.");
+      await active.waitForText(`TTY_PROFILE_${mode.toUpperCase()}_DONE`, TIMEOUT);
+
+      expect(gateway.requests).toHaveLength(2);
+      const out = toolResultText(gateway.requests[1]!.body, `tui_tty_prof_${mode}`);
+      expect(out).toContain("t_rc=5");
+      expect(out).toContain("The shell tool is not available to this agent.");
+      expect(out).not.toContain("SHOULD_NOT_RUN");
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    }
+    {
+      const fixture = createFixture("fx-tui-bash-tty-profile-shellok-", {
+        permission_mode: "yolo",
+        experimental: { bash_tool: true },
+        permission: { bash: "allow" },
+      });
+      const profileDir = join(fixture.home, ".fx", "agents", "shellok");
+      mkdirSync(profileDir, { recursive: true });
+      writeFileSync(
+        join(profileDir, "profile.json"),
+        JSON.stringify({ description: "Bash and shell", tools: ["bash", "shell"] }) + "\n",
+      );
+      writeFileSync(
+        join(fixture.workspace, "run-tty-ok.sh"),
+        [
+          'out=$(tty start "printf TTY_ALLOWED_OK; read x" 2>&1); rc=$?',
+          'id=$(printf "%s\\n" "$out" | sed -n 1p)',
+          'if [ "$rc" -eq 0 ] && [ -n "$id" ]; then tty stop "$id" >/dev/null 2>&1; fi',
+          'printf "rc=%d out=%s\\n" "$rc" "$out"',
+        ].join("\n") + "\n",
+      );
+
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("tui_tty_prof_ok", "bash", {
+          command: ". ./run-tty-ok.sh",
+        }),
+        fakeGatewayFinalText("TTY_PROFILE_OK_DONE"),
+      ]);
+      gateways.push(gateway);
+      const active = await launch(
+        fixture,
+        gateway,
+        `${shellQuote(FX_BIN)} --profile shellok`,
+        { FX_PERMISSION_MODE: "yolo" },
+      );
+
+      await active.sendText("Run tty allowed profile test.");
+      await active.waitForText("TTY_PROFILE_OK_DONE", TIMEOUT);
+
+      const out = toolResultText(gateway.requests[1]!.body, "tui_tty_prof_ok");
+      expect(out).toContain("rc=0");
+      expect(out).toContain("TTY_ALLOWED_OK");
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    }
+  },
+  90_000,
+);
