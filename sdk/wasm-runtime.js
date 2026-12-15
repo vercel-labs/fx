@@ -35,11 +35,10 @@ function validWorkspacePath(path) {
   return path.slice(1).split("/").every((part) => part && part !== "." && part !== "..");
 }
 
-// A reader from a custom fetch may refuse the cancel, and the stream is gone
-// either way, so its failure is dropped, as `cancelResponseBody` drops one.
+// A custom reader may lack a cancel.
 async function cancelReader(reader) {
   try {
-    await reader.cancel();
+    await reader?.cancel();
   } catch {}
 }
 
@@ -367,12 +366,7 @@ function createRuntime(options) {
       redirect: "manual",
       signal: controller.signal,
     })).then((response) => {
-      // A fetch that ignores the signal can answer after a cancel or a close,
-      // and no read will ever take its body.
-      if (controller.signal.aborted) {
-        void cancelResponseBody(response);
-        return;
-      }
+      if (controller.signal.aborted) return void cancelResponseBody(response);
       const hidden = redirectStatus(response) === 0;
       state.response = response;
       state.status = hidden ? 0 : response.status;
@@ -459,15 +453,12 @@ function createRuntime(options) {
     });
   }
 
-  // The core closes a stream it stopped reading, so the host cancels its
-  // reader, as the native host does (`sdk/node.js` `pumpFetch`): a fetch
-  // that ignores the abort would otherwise keep the body open.
+  // A fetch that ignores the abort keeps its body open.
   function streamClose(handle) {
     const state = streams.get(handle);
-    if (!state) return;
     streams.delete(handle);
-    state.controller.abort(abortReason);
-    if (state.reader) void cancelReader(state.reader);
+    state?.controller.abort(abortReason);
+    void cancelReader(state?.reader);
   }
 
   function httpRequest(methodPtr, methodLen, urlPtr, urlLen, headersPtr, headersLen, bodyPtr, bodyLen, statusOut, responsePtr, responseCap) {
