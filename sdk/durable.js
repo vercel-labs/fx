@@ -299,36 +299,54 @@ async function readRunningSteers(store, sessionId) {
 
 // The prompts in this process that wait to hear their turn ended, by store,
 // session and turn: a worker here calls each once the turn's end is on the
-// stream, so a prompt nobody reads lets its signal go. It holds them weakly,
-// so each lives only while its signal does.
-const turnEndWatchers = (globalThis[Symbol.for("libfx.turnEndWatchers")] ??= new Map());
-const collectedWatchers = new FinalizationRegistry(({ key, ref }) => dropTurnEndWatcher(key, ref));
+// stream, so a prompt nobody reads lets its signal go. A World's store is its
+// name, which every agent on that store shares; a store with no name, such as
+// a memory(), is its backend itself, so two of them never meet. It holds the
+// prompts weakly, so each lives only while its signal does.
+const turnEndWatchers = (globalThis[Symbol.for("libfx.turnEndWatchers")] ??= { named: new Map(), unnamed: new WeakMap() });
+const collectedWatchers = new FinalizationRegistry(({ watchers, key, ref }) => dropTurnEndWatcher(watchers, key, ref));
 
-function dropTurnEndWatcher(key, ref) {
-  const refs = turnEndWatchers.get(key);
-  if (!refs) return;
-  refs.delete(ref);
-  if (refs.size === 0) turnEndWatchers.delete(key);
+// The watchers of `backend`'s store, by session and turn; null when it has
+// none and `create` is false.
+function storeWatchers(backend, create) {
+  const named = typeof backend.store === "string";
+  const stores = named ? turnEndWatchers.named : turnEndWatchers.unnamed;
+  const id = named ? backend.store : backend;
+  let watchers = stores.get(id);
+  if (!watchers && create) {
+    watchers = new Map();
+    stores.set(id, watchers);
+  }
+  return watchers ?? null;
 }
 
-function watchTurnEnd(store, sessionId, messageId, ended) {
-  const key = JSON.stringify([store, sessionId, messageId]);
+function dropTurnEndWatcher(watchers, key, ref) {
+  const refs = watchers.get(key);
+  if (!refs) return;
+  refs.delete(ref);
+  if (refs.size === 0) watchers.delete(key);
+}
+
+function watchTurnEnd(backend, sessionId, messageId, ended) {
+  const watchers = storeWatchers(backend, true);
+  const key = JSON.stringify([sessionId, messageId]);
   const ref = new WeakRef(ended);
-  const refs = turnEndWatchers.get(key) ?? new Set();
+  const refs = watchers.get(key) ?? new Set();
   refs.add(ref);
-  turnEndWatchers.set(key, refs);
-  collectedWatchers.register(ended, { key, ref }, ref);
+  watchers.set(key, refs);
+  collectedWatchers.register(ended, { watchers, key, ref }, ref);
   return () => {
     collectedWatchers.unregister(ref);
-    dropTurnEndWatcher(key, ref);
+    dropTurnEndWatcher(watchers, key, ref);
   };
 }
 
-function turnEnded(store, sessionId, messageId) {
-  const key = JSON.stringify([store, sessionId, messageId]);
-  const refs = turnEndWatchers.get(key);
+function turnEnded(backend, sessionId, messageId) {
+  const watchers = storeWatchers(backend, false);
+  const key = JSON.stringify([sessionId, messageId]);
+  const refs = watchers?.get(key);
   if (!refs) return;
-  turnEndWatchers.delete(key);
+  watchers.delete(key);
   for (const ref of refs) {
     collectedWatchers.unregister(ref);
     ref.deref()?.();
@@ -2253,7 +2271,7 @@ class SessionWorker {
       if (state.lastLease?.holder !== this.holder) return "fenced";
       cut = state.cut;
     }
-    const ui = uiWriter(log, (error) => agent.emit("ui.error", { sessionId: this.sessionId, error: error?.name ?? "Error" }), lease.epoch, (messageId) => turnEnded(this.backend.store, this.sessionId, messageId));
+    const ui = uiWriter(log, (error) => agent.emit("ui.error", { sessionId: this.sessionId, error: error?.name ?? "Error" }), lease.epoch, (messageId) => turnEnded(this.backend, this.sessionId, messageId));
     // When the lease runs out, as this worker last renewed it.
     let leaseExpiresAt = lease.expiresAt;
     // An image read that threw while the engine opened.
@@ -3302,7 +3320,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
               const fresh = type === "prompt" && !aborted() && minted.delete(sessionId) && typeof log.fresh === "function" && await log.fresh();
               const queue = () => {
                 if (progress) {
-                  progress.watch?.(created.store, sessionId);
+                  progress.watch?.(created, sessionId);
                   progress.sent = true;
                 }
                 return send(message, { inRequest: type === "prompt", fresh: fresh ? log : null });
@@ -3459,8 +3477,8 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
               if (progress.sent) void send({ type: "cancel", messageId: newId("cnl"), target: messageId }).catch(() => {});
             };
             // Set before the send begins, so a turn that ends at once is heard.
-            progress.watch = (store, sessionId) => {
-              if (!forgotten) unwatch = watchTurnEnd(store, sessionId, messageId, forget);
+            progress.watch = (backend, sessionId) => {
+              if (!forgotten) unwatch = watchTurnEnd(backend, sessionId, messageId, forget);
             };
             signal.addEventListener("abort", stop, { once: true });
             void turnEnds.get(turn).finally(forget).catch(() => {});
