@@ -737,7 +737,7 @@ const App = struct {
     /// built any other way. `rebindAfterInit` checks that no field still
     /// points into that dead local (`checkNoPointerIntoInitLocal`).
     init_address: usize = 0,
-    terminal: TerminalState = .{},
+    terminal: TerminalState = .{ .joins_typeahead_tail = true },
 
     auth: auth_runtime.Runtime = auth_runtime.Runtime.init(
         app_api_key_validator,
