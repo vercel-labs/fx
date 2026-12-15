@@ -1520,9 +1520,13 @@ describe("fx ask presentation", () => {
       expect(scrollback).not.toContain("Run /help for commands");
       expect(scrollback).not.toContain("Inspect fixture.txt and render the response.");
       // Each group's only call is its header, and the failed read is marked.
-      expect(pane).toContain("● Reading fixture.txt");
-      expect(pane).toContain("Between groups.");
-      expect(pane).toContain("● Failed: Reading missing.txt: Path not found: missing.txt");
+      // These rows came before the resize, and the reply after it starts on
+      // the window's bottom row, so they can be above the screen now: each
+      // shows once in the scrollback (FXC-3849).
+      const once = (text: string) => scrollback.split(text).length - 1;
+      expect(once("● Reading fixture.txt")).toBe(1);
+      expect(once("Between groups.")).toBe(1);
+      expect(once("● Failed: Reading missing.txt: Path not found: missing.txt")).toBe(1);
       expect(pane).toContain("Ask presentation");
       expect(pane).toContain("bold and docs");
       expect(pane).toContain("first item");
@@ -4643,6 +4647,28 @@ describe("fx ask's late probe answers and pasted text", () => {
     const exit = await pty.waitForExit(TIMEOUT);
     expect(exit).toEqual({ code: 0, signal: null });
   }
+
+  // A resize splits fx ask's live area without a question to the terminal,
+  // so it reads no input: a paste that started before it keeps its start
+  // marker for the paste guard, and a "y" in the paste's late rest answers
+  // no question (vercel-labs/fx/246, FXC-3849).
+  test("a paste that starts before a resize and ends after the approval prompt shows approves nothing", async () => {
+    const ask = await startOnTestTerminal();
+    await answerProbe(ask.pty);
+    // The header comes after the startup probe's read, so the paste reaches
+    // no probe.
+    expect(await ask.pty.waitForOutput((output) => output.includes("fx ask --help"), TIMEOUT)).toBe(true);
+    ask.pty.write("\x1b[200~pasted words ");
+    ask.pty.resize(60, 20);
+    ask.release();
+    expect(await waitForCondition(() => ask.pty.stderr().includes("Approve? [y/N]"), TIMEOUT)).toBe(true);
+    ask.pty.write("y\r\x1b[201~");
+    await exitsZero(ask.pty);
+    expect(existsSync(ask.files.approved)).toBe(false);
+    // The only cursor questions are the startup probe's and the one after
+    // the prompt: the resize asked none.
+    expect(ask.pty.output().split("\x1b[6n").length - 1).toBe(2);
+  });
 
   for (const [name, pasted] of [
     ["pasted text", "no thanks\x1b[1;1Ry\r"],

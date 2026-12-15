@@ -1180,7 +1180,7 @@ pub const Runtime = struct {
     /// moved the rows the terminal holds. Those rows stay as the terminal
     /// moved them, and fx ask never draws them again. It erases what is
     /// below them, from the cursor that rests there (`Rest`), never the
-    /// screen or its scrollback, and goes on there at the new size with the
+    /// screen or its scrollback, and goes on at the new size with the
     /// transcript that is not finished. Called once the terminal took the
     /// last frame (`tests/e2e/ask-presentation.test.ts` "a resize while the
     /// stopped terminal owes a cut frame keeps every row once and in order").
@@ -1191,18 +1191,18 @@ pub const Runtime = struct {
             .last_finished_row => "\x1b[0m\r\n\x1b[0J",
         };
         try self.writeTerminalBytes(erase);
-        // A busy terminal would read the probe's question before the erase,
-        // so the area then starts on the bottom row, below every row the
-        // erase leaves.
-        const cursor = if (self.shell.owedOutputHandle() == null) blk: {
-            var terminal = shell_runtime.TerminalState{};
-            break :blk probeTerminal(&terminal, layout, self.no_color, .after_outside_prompt, null);
-        } else shell_runtime.CursorPosition{ .row = layout.rows, .col = 1 };
-        debug_trace.logf("ask", "split at a resize rest={s} kept_entry={d} kept_offset={d} cursor={d},{d} layout={d}x{d}->{d}x{d}", .{
-            @tagName(self.split.rest), self.split.kept.entry_id, self.split.kept.text_offset, cursor.row,  cursor.col,
-            self.shell.layout.cols,    self.shell.layout.rows,   layout.cols,                 layout.rows,
+        // The new area starts on the bottom row, below every row the erase
+        // leaves, so it never asks the terminal where the cursor went: a
+        // question would make the draw wait for an answer (R2.1) and read
+        // input outside the paste guard (vercel-labs/fx/246). When the
+        // answer does not fill the window, blank rows stay above the area.
+        const start = shell_runtime.CursorPosition{ .row = layout.rows, .col = 1 };
+        debug_trace.logf("ask", "split at a resize rest={s} kept_entry={d} kept_offset={d} layout={d}x{d}->{d}x{d}", .{
+            @tagName(self.split.rest), self.split.kept.entry_id, self.split.kept.text_offset,
+            self.shell.layout.cols,    self.shell.layout.rows,   layout.cols,
+            layout.rows,
         });
-        var next = try initBare(self.alloc, self.no_color, self.shell.stdout_file, layout, cursor, self.shell.sync_updates_enabled, self.heldColors(), &self.shell.terminal_owed);
+        var next = try initBare(self.alloc, self.no_color, self.shell.stdout_file, layout, start, self.shell.sync_updates_enabled, self.heldColors(), &self.shell.terminal_owed);
         errdefer next.shell.deinit(self.alloc);
         try next.shell.takeTranscriptFrom(self.alloc, &self.shell, self.split.kept);
         self.shell.deinit(self.alloc);
