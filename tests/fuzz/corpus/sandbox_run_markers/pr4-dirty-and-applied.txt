@@ -1,0 +1,9 @@
+$ sh /tmp/fx-sandbox/helper-abc.sh apply 0123456789abcdef
+fxdirty:0123456789abcdef:M	src/main.zig
+fxdirtycount:0123456789abcdef:23
+fxapplied:0123456789abcdef:2:0123456789abcdef0123456789abcdef01234567:1
+fxchanged:0123456789abcdef
+fxfiles:0123456789abcdef:A	out.txt
+fxpatchdone:0123456789abcdef:abcdef0123456789abcdef0123456789abcdef01
+fxtardone:0123456789abcdef:/tmp/fx-sandbox/out/0123456789abcdef.tgz
+fxmarked:0123456789abcdef:ok

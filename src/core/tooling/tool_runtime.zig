@@ -2987,22 +2987,32 @@ fn toolRunCommand(
                     },
                     .allowed => {},
                 }
-                if ((try sandbox_mod.readLink(arena, policy_ptr.fxHome())) == null) {
-                    const msg = try sandbox_mod.unlinkedAgentMessage(arena, policy_ptr.fxHome());
+                if (try sandbox_mod.checkReadyForAdmission(arena, policy_ptr.fxHome(), ctx.workspace_root)) |msg| {
                     tool_admission.traceRefusal("tool_run_command_unlinked", msg);
                     return .{
                         .status = .failure,
-                        .model_output = msg,
+                        .model_output = try arena.dupe(u8, msg),
                     };
                 }
+                const launch_cmd = sandbox_mod.buildRemoteLaunch(arena, .{
+                    .workspace_root = ctx.workspace_root,
+                    .cwd = cwd,
+                    .command = command,
+                    .env_names = policy_ptr.envNames(),
+                    .expected_destination = if (command_ctx.placement_destination.len > 0) command_ctx.placement_destination else null,
+                }) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.FxNotFound => {
+                        const msg = "fx: could not locate a trusted fx executable outside the workspace to launch the sandbox command.";
+                        tool_admission.traceRefusal("tool_run_command_fx_not_found", msg);
+                        return .{
+                            .status = .failure,
+                            .model_output = try arena.dupe(u8, msg),
+                        };
+                    },
+                };
                 remote_launch = .{
-                    .run_command = try sandbox_mod.buildRemoteLaunch(arena, .{
-                        .workspace_root = ctx.workspace_root,
-                        .cwd = cwd,
-                        .command = command,
-                        .env_names = policy_ptr.envNames(),
-                        .expected_destination = if (command_ctx.placement_destination.len > 0) command_ctx.placement_destination else null,
-                    }),
+                    .run_command = launch_cmd,
                     .termination_grace_ms = @intCast(policy_ptr.graceMs()),
                     .expected_destination = command_ctx.placement_destination,
                 };

@@ -1,0 +1,2 @@
+$ sh /tmp/fx-sandbox/helper-abc.sh apply-plain 0123456789abcdef0123456789abcdef
+fxneedfull:0123456789abcdef0123456789abcdef

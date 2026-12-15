@@ -4492,8 +4492,34 @@ fn sandboxWriteStderr(ctx: ?*anyopaque, bytes: []const u8) anyerror!void {
 
 fn isSandboxHelpRequest(rest: []const [:0]const u8) bool {
     if (rest.len == 1 and (std.mem.eql(u8, rest[0], "--help") or std.mem.eql(u8, rest[0], "-h"))) return true;
-    if (rest.len == 2 and std.mem.eql(u8, rest[0], "run") and
-        (std.mem.eql(u8, rest[1], "--help") or std.mem.eql(u8, rest[1], "-h")))
+    if (rest.len == 2 and (std.mem.eql(u8, rest[1], "--help") or std.mem.eql(u8, rest[1], "-h"))) {
+        const sub: []const u8 = rest[0];
+        if (std.mem.eql(u8, sub, "run") or
+            std.mem.eql(u8, sub, "push") or
+            std.mem.eql(u8, sub, "diff") or
+            std.mem.eql(u8, sub, "pull") or
+            std.mem.eql(u8, sub, "list") or
+            std.mem.eql(u8, sub, "ls") or
+            std.mem.eql(u8, sub, "status") or
+            std.mem.eql(u8, sub, "setup") or
+            std.mem.eql(u8, sub, "remove") or
+            std.mem.eql(u8, sub, "rm") or
+            std.mem.eql(u8, sub, "shell") or
+            std.mem.eql(u8, sub, "snapshot") or
+            std.mem.eql(u8, sub, "provider"))
+        {
+            return true;
+        }
+    }
+    if (rest.len == 3 and std.mem.eql(u8, rest[0], "snapshot") and
+        (std.mem.eql(u8, rest[1], "save") or std.mem.eql(u8, rest[1], "remove") or std.mem.eql(u8, rest[1], "rm")) and
+        (std.mem.eql(u8, rest[2], "--help") or std.mem.eql(u8, rest[2], "-h")))
+    {
+        return true;
+    }
+    if (rest.len == 3 and std.mem.eql(u8, rest[0], "provider") and
+        (std.mem.eql(u8, rest[1], "new") or std.mem.eql(u8, rest[1], "test") or std.mem.eql(u8, rest[1], "serve")) and
+        (std.mem.eql(u8, rest[2], "--help") or std.mem.eql(u8, rest[2], "-h")))
     {
         return true;
     }

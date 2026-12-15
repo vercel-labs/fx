@@ -113,15 +113,37 @@ pub fn decideAfterAsk(answer: Answer) AfterAsk {
     };
 }
 
-pub const question_prompt = "Copy this repository to a Vercel Sandbox?";
-pub const question_explanation =
-    "Copies tracked and unignored files to a Vercel Sandbox. Yes adds this folder to \"copy\" in ~/.fx/sandbox/config.json.";
+pub const default_provider_name = "vercel";
 
 pub const refusal_prefix = "fx did not run this command: ";
-pub const refusal_declined =
-    refusal_prefix ++ "the person declined copying this repository to a Vercel Sandbox. Do not retry in this turn.";
 pub const refusal_timed_out =
     refusal_prefix ++ "the remote copy question was not answered in 15 minutes. Do not retry in this turn.";
+
+fn effectiveProvider(provider_name: []const u8) []const u8 {
+    return if (provider_name.len > 0) provider_name else default_provider_name;
+}
+
+/// Formats the copy-consent question title naming the active provider (already
+/// terminal-safe when passed by the host). Returned slice lives in `arena`.
+pub fn formatPrompt(arena: Allocator, provider_name: []const u8) Allocator.Error![]u8 {
+    return arena.print("Copy this repository to a sandbox on {s}?", .{effectiveProvider(provider_name)});
+}
+
+/// Formats the copy-consent explanation naming the active provider.
+pub fn formatExplanation(arena: Allocator, provider_name: []const u8) Allocator.Error![]u8 {
+    return arena.print(
+        "Copies tracked and unignored files to a sandbox on {s}. Yes adds this folder to \"copy\" in ~/.fx/sandbox/config.json.",
+        .{effectiveProvider(provider_name)},
+    );
+}
+
+/// Formats the person-declined refusal naming the active provider.
+pub fn formatRefusalDeclined(arena: Allocator, provider_name: []const u8) Allocator.Error![]u8 {
+    return arena.print(
+        "{s}the person declined copying this repository to a sandbox on {s}. Do not retry in this turn.",
+        .{ refusal_prefix, effectiveProvider(provider_name) },
+    );
+}
 
 /// Formats `real_root` for display, replacing a leading `home` directory with `~`.
 /// Returned slice lives in `arena`.
@@ -140,12 +162,13 @@ pub fn formatDisplayRoot(arena: Allocator, real_root: []const u8, home: []const 
     return arena.dupe(u8, real_root);
 }
 
-/// Builds the copy question for `display_root` (already made terminal-safe by caller).
-pub fn buildQuestion(display_root: []const u8) Question {
+/// Builds the copy question for `display_root` and `provider_name` (both already
+/// made terminal-safe by caller). Allocated strings live in `arena`.
+pub fn buildQuestion(arena: Allocator, display_root: []const u8, provider_name: []const u8) Allocator.Error!Question {
     return .{
         .display_root = display_root,
-        .prompt = question_prompt,
-        .explanation = question_explanation,
+        .prompt = try formatPrompt(arena, provider_name),
+        .explanation = try formatExplanation(arena, provider_name),
     };
 }
 
@@ -275,9 +298,14 @@ test "Asker invokes its callback with the copy question" {
             return self.reply;
         }
     };
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var fake: Fake = .{};
     const asker: Asker = .{ .context = @ptrCast(&fake), .ask_fn = Fake.ask };
-    const question = buildQuestion("~/code/app");
+    const question = try buildQuestion(arena, "~/code/app", "e2b");
+    try testing.expectEqualStrings("Copy this repository to a sandbox on e2b?", question.prompt);
+    try testing.expect(std.mem.find(u8, question.explanation, "a sandbox on e2b") != null);
     try testing.expectEqual(Answer.yes, asker.ask(question));
     try testing.expectEqual(@as(usize, 1), fake.calls);
     try testing.expectEqualStrings("~/code/app", fake.seen_root);

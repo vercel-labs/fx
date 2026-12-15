@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"exec/output","params":{"id":3,"stream":"stdout","data":"aGVsbG8K","encoding":"base64"}}

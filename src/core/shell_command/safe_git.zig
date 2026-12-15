@@ -178,6 +178,45 @@ fn stoppedBy(limits: Limits) Refusal {
     return .timed_out;
 }
 
+pub const EnvOverride = struct {
+    name: []const u8,
+    value: []const u8,
+};
+
+pub const HardenedRun = struct {
+    result: Outcome,
+    stderr: []const u8 = "",
+};
+
+/// Runs one hardened git command in `cwd` using `ready` (all repository hooks,
+/// fsmonitor, filters, signature verification, and lazy fetch disabled). Used
+/// by `src/core/sandbox/git_ops.zig` for local worktree bundling and `pull`
+/// patch application (`git apply --check` / `git apply`). Memory belongs to `arena`.
+pub fn runHardened(
+    arena: Allocator,
+    ready: Ready,
+    cwd: []const u8,
+    args: []const []const u8,
+    extra_env: []const EnvOverride,
+    input: ?[]const u8,
+    scratch_dir: ?[]const u8,
+    limits: Limits,
+) Allocator.Error!HardenedRun {
+    var env = try environment(arena);
+    try blockLazyFetch(&env);
+    for (extra_env) |kv| {
+        try env.put(kv.name, kv.value);
+    }
+    var argv: std.ArrayList([]const u8) = .empty;
+    try appendCapturePrelude(arena, &argv, ready);
+    try argv.appendSlice(arena, args);
+    const bounded = try runBoundedWithStderr(arena, argv.items, cwd, &env, input, scratch_dir, limits);
+    return .{
+        .result = bounded.result,
+        .stderr = bounded.stderr,
+    };
+}
+
 /// Appends the trusted executable, the global options and `-c` overrides that
 /// turn off repository programs, then `subcommand` with its own safety flags.
 /// Callers append the remaining arguments. Formatted overrides are allocated
@@ -259,10 +298,23 @@ fn appendPrelude(arena: Allocator, argv: *std.ArrayList([]const u8), ready: Read
 /// `appendPrelude` for fx's own capture reads, which never fetch: a
 /// repository whose config names a promisor remote cannot make them start a
 /// transport. git before 2.45 ignores `GIT_NO_LAZY_FETCH` (`blockLazyFetch`),
-/// and `protocol.allow=never` makes any fetch fail before it starts one.
+/// and repo-specific `protocol.<scheme>.allow=always` overrides fallback
+/// `protocol.allow=never`, so every built-in scheme is denied explicitly too
+/// (`vercel-labs/fx/213`).
 fn appendCapturePrelude(arena: Allocator, argv: *std.ArrayList([]const u8), ready: Ready) Allocator.Error!void {
     try appendPrelude(arena, argv, ready);
-    try argv.appendSlice(arena, &.{ "-c", "protocol.allow=never" });
+    try argv.appendSlice(arena, &.{
+        "-c", "protocol.allow=never",
+        "-c", "protocol.file.allow=never",
+        "-c", "protocol.http.allow=never",
+        "-c", "protocol.https.allow=never",
+        "-c", "protocol.ssh.allow=never",
+        "-c", "protocol.git.allow=never",
+        "-c", "protocol.ext.allow=never",
+        "-c", "protocol.fd.allow=never",
+        "-c", "protocol.ftp.allow=never",
+        "-c", "protocol.ftps.allow=never",
+    });
 }
 
 /// Turns off lazy fetch in `base`, for fx's own capture reads and store

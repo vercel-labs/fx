@@ -42,6 +42,48 @@ const FolderPaths = struct {
     paths: []const []const u8,
 };
 
+/// Saved base snapshot recorded in `~/.fx/sandbox/config.json` (profile-only).
+/// Keeps ownership metadata in the same atomic JSON object so fx never creates
+/// from or removes a snapshot belonging to another host, provider, or project
+/// (`tests/tla/sandbox/SandboxBase.tla` NoForeignSnapshotCreate).
+pub const BaseSnapshot = struct {
+    id: []const u8,
+    host_id: []const u8,
+    provider: []const u8,
+    destination: []const u8 = "",
+    org_id: ?[]const u8 = null,
+    project_id: ?[]const u8 = null,
+    created_ms: ?i64 = null,
+    size_bytes: ?u64 = null,
+    /// Previous own snapshot IDs whose `snapshot/remove` failed during a replace,
+    /// retried on the next `snapshot save` or `snapshot remove`.
+    pending_remove: []const []const u8 = &.{},
+
+    pub fn belongsTo(
+        self: BaseSnapshot,
+        host_id: []const u8,
+        provider_name: []const u8,
+        destination: ?[]const u8,
+        org_id: ?[]const u8,
+        project_id: ?[]const u8,
+    ) bool {
+        if (self.id.len == 0 or self.host_id.len == 0 or self.provider.len == 0) return false;
+        if (!std.mem.eql(u8, self.host_id, host_id)) return false;
+        if (!std.mem.eql(u8, self.provider, provider_name)) return false;
+        const cur_dest = destination orelse "";
+        if (!std.mem.eql(u8, self.destination, cur_dest)) return false;
+        if (self.org_id) |want_org| {
+            const cur_org = org_id orelse return false;
+            if (!std.mem.eql(u8, want_org, cur_org)) return false;
+        }
+        if (self.project_id) |want_proj| {
+            const cur_proj = project_id orelse return false;
+            if (!std.mem.eql(u8, want_proj, cur_proj)) return false;
+        }
+        return true;
+    }
+};
+
 pub const Config = struct {
     /// How long fx waits after SIGTERM before SIGKILL for a run.
     grace_ms: u32 = default_grace_ms,
@@ -60,15 +102,40 @@ pub const Config = struct {
     vcpus: ?u8 = null,
     /// The folders whose worktrees fx may copy with no question, or all of them.
     copy: copy_scope.Copy = .{},
+    /// Sandbox provider: `"vercel"` (built-in), a short name (`fx-sandbox-<name>`
+    /// on PATH), or an absolute/`~/` path to a provider executable.
+    provider: []const u8 = default_provider,
+    /// Saved base snapshot for creating new sandboxes (`fx sandbox snapshot save`).
+    snapshot: ?BaseSnapshot = null,
 };
 
+pub const default_provider = "vercel";
 const default_grace_ms: u32 = 5000;
 const min_grace_ms: i64 = 1000;
 const max_grace_ms: i64 = 60000;
 const max_env_name_len = 64;
 const max_path_entries = 50;
 const max_path_bytes = 1024;
-const known_keys = [_][]const u8{ "grace_ms", "rules", "workspaces", "env", "include", "bring_back", "vcpus", "copy" };
+const max_provider_name_len = 63;
+const max_snapshot_field_len = 256;
+pub const max_snapshot_id_len = 128;
+pub const max_pending_remove = 8;
+const known_keys = [_][]const u8{ "grace_ms", "rules", "workspaces", "env", "include", "bring_back", "vcpus", "copy", "provider", "snapshot" };
+const known_snapshot_keys = [_][]const u8{ "id", "host_id", "provider", "destination", "org_id", "project_id", "created_ms", "size_bytes", "pending_remove" };
+
+/// Pure validator for provider snapshot IDs. Allows safe identifier tokens
+/// (`[A-Za-z0-9][A-Za-z0-9._:-]{0,127}` with no `..`) so path-like values
+/// such as `../victim` are rejected before reaching any provider RPC.
+pub fn isSafeSnapshotId(s: []const u8) bool {
+    if (s.len == 0 or s.len > max_snapshot_id_len) return false;
+    if (!std.ascii.isAlphanumeric(s[0])) return false;
+    if (std.mem.find(u8, s, "..") != null) return false;
+    for (s) |c| {
+        const ok = std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.' or c == ':';
+        if (!ok) return false;
+    }
+    return true;
+}
 /// Names that `env` refuses, so a config never passes a Vercel token to a run.
 const vercel_token_names = [_][]const u8{ "VERCEL_TOKEN", "VERCEL_AUTH_TOKEN", "VERCEL_OIDC_TOKEN" };
 
@@ -162,6 +229,14 @@ pub fn parse(
         try parseCopy(arena, diagnostic, home, value)
     else
         .{};
+    const provider: []const u8 = if (object.get("provider")) |value|
+        try parseProvider(arena, diagnostic, home, value)
+    else
+        default_provider;
+    const snapshot: ?BaseSnapshot = if (object.get("snapshot")) |value|
+        try parseSnapshot(arena, diagnostic, value)
+    else
+        null;
 
     return .{
         .grace_ms = grace_ms,
@@ -172,6 +247,8 @@ pub fn parse(
         .bring_back = bring_back,
         .vcpus = vcpus,
         .copy = copy,
+        .provider = provider,
+        .snapshot = snapshot,
     };
 }
 
@@ -217,6 +294,155 @@ pub fn longestCovering(folders: anytype, workspace_root: []const u8) ?usize {
 }
 
 /// path that `home` expands. A name that contains `/` must be absolute.
+fn parseProvider(
+    arena: std.mem.Allocator,
+    diagnostic: *Diagnostic,
+    home: []const u8,
+    value: std.json.Value,
+) ParseError![]const u8 {
+    const raw = switch (value) {
+        .string => |s| s,
+        else => return fail(diagnostic, "provider: must be a string"),
+    };
+    if (raw.len == 0) return fail(diagnostic, "provider: must not be empty");
+    if (raw.len > max_path_bytes) return fail(diagnostic, "provider: longer than 1024 bytes");
+    if (std.mem.findScalar(u8, raw, 0) != null) return fail(diagnostic, "provider: contains NUL byte");
+
+    if (std.mem.startsWith(u8, raw, "~/")) {
+        if (home.len == 0 or home[0] != '/') return fail(diagnostic, "provider: ~/ requires an absolute home directory");
+        const suffix = raw[2..];
+        if (suffix.len == 0) return fail(diagnostic, "provider: path must name an executable");
+        return try arena.print("{s}/{s}", .{ std.mem.trimEnd(u8, home, "/"), suffix });
+    }
+    if (std.mem.findScalar(u8, raw, '/') != null) {
+        if (raw[0] != '/') return fail(diagnostic, "provider: path must be absolute or start with ~/");
+        return try arena.dupe(u8, raw);
+    }
+    if (raw.len > max_provider_name_len) return fail(diagnostic, "provider: name longer than 63 characters");
+    for (raw, 0..) |c, i| {
+        const ok = if (i == 0)
+            ((c >= 'a' and c <= 'z') or (c >= '0' and c <= '9'))
+        else
+            ((c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') or c == '-');
+        if (!ok) return fail(diagnostic, "provider: name must match [a-z0-9][a-z0-9-]* or be an absolute path");
+    }
+    return try arena.dupe(u8, raw);
+}
+
+fn hasControlBytes(s: []const u8) bool {
+    for (s) |c| {
+        if (c < 0x20 or c == 0x7f) return true;
+    }
+    return false;
+}
+
+fn parseSnapshotString(
+    arena: std.mem.Allocator,
+    diagnostic: *Diagnostic,
+    fields: std.json.ObjectMap,
+    key: []const u8,
+    max_len: usize,
+    required: bool,
+    reject_whitespace: bool,
+) ParseError!?[]const u8 {
+    const val = fields.get(key) orelse {
+        if (required) return failDotKey(arena, diagnostic, "snapshot", key, ": required");
+        return null;
+    };
+    const raw = switch (val) {
+        .null => {
+            if (required) return failDotKey(arena, diagnostic, "snapshot", key, ": must be a string");
+            return null;
+        },
+        .string => |s| s,
+        else => return failDotKey(arena, diagnostic, "snapshot", key, ": must be a string"),
+    };
+    if (required and raw.len == 0) return failDotKey(arena, diagnostic, "snapshot", key, ": must not be empty");
+    if (raw.len > max_len) return failDotKey(arena, diagnostic, "snapshot", key, ": too long");
+    if (hasControlBytes(raw)) return failDotKey(arena, diagnostic, "snapshot", key, ": contains control character");
+    if (reject_whitespace) {
+        for (raw) |c| {
+            if (std.ascii.isWhitespace(c)) return failDotKey(arena, diagnostic, "snapshot", key, ": must not contain whitespace");
+        }
+    }
+    if (!required and raw.len == 0) return null;
+    return try arena.dupe(u8, raw);
+}
+
+fn parseSnapshot(
+    arena: std.mem.Allocator,
+    diagnostic: *Diagnostic,
+    value: std.json.Value,
+) ParseError!BaseSnapshot {
+    const fields = switch (value) {
+        .object => |m| m,
+        else => return fail(diagnostic, "snapshot: must be an object"),
+    };
+    var keys = fields.iterator();
+    while (keys.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (!contains(&known_snapshot_keys, key)) {
+            return failDotKey(arena, diagnostic, "snapshot", key, ": unknown key");
+        }
+    }
+    const id = (try parseSnapshotString(arena, diagnostic, fields, "id", max_snapshot_id_len, true, true)).?;
+    if (!isSafeSnapshotId(id)) {
+        return fail(diagnostic, "snapshot.id: must be a safe identifier without path separators or ..");
+    }
+    const host_id = (try parseSnapshotString(arena, diagnostic, fields, "host_id", 64, true, true)).?;
+    const provider_name = (try parseSnapshotString(arena, diagnostic, fields, "provider", max_path_bytes, true, false)).?;
+    const destination = (try parseSnapshotString(arena, diagnostic, fields, "destination", max_snapshot_field_len, false, false)) orelse "";
+    const org_id = try parseSnapshotString(arena, diagnostic, fields, "org_id", max_snapshot_field_len, false, false);
+    const project_id = try parseSnapshotString(arena, diagnostic, fields, "project_id", max_snapshot_field_len, false, false);
+
+    const created_ms: ?i64 = if (fields.get("created_ms")) |v| switch (v) {
+        .null => null,
+        .integer => |n| n,
+        else => return fail(diagnostic, "snapshot.created_ms: must be an integer"),
+    } else null;
+
+    const size_bytes: ?u64 = if (fields.get("size_bytes")) |v| switch (v) {
+        .null => null,
+        .integer => |n| if (n >= 0) @intCast(n) else return fail(diagnostic, "snapshot.size_bytes: must be non-negative"),
+        else => return fail(diagnostic, "snapshot.size_bytes: must be an integer"),
+    } else null;
+
+    var pending_remove: []const []const u8 = &.{};
+    if (fields.get("pending_remove")) |pv| switch (pv) {
+        .null => {},
+        .array => |arr| {
+            if (arr.items.len > max_pending_remove) {
+                return fail(diagnostic, "snapshot.pending_remove: too many entries");
+            }
+            const out = try arena.alloc([]const u8, arr.items.len);
+            for (arr.items, 0..) |item, idx| {
+                const raw = switch (item) {
+                    .string => |s| s,
+                    else => return fail(diagnostic, "snapshot.pending_remove: entries must be strings"),
+                };
+                if (!isSafeSnapshotId(raw)) {
+                    return fail(diagnostic, "snapshot.pending_remove: entry must be a safe snapshot identifier");
+                }
+                out[idx] = try arena.dupe(u8, raw);
+            }
+            pending_remove = out;
+        },
+        else => return fail(diagnostic, "snapshot.pending_remove: must be an array of snapshot IDs"),
+    };
+
+    return .{
+        .id = id,
+        .host_id = host_id,
+        .provider = provider_name,
+        .destination = destination,
+        .org_id = org_id,
+        .project_id = project_id,
+        .created_ms = created_ms,
+        .size_bytes = size_bytes,
+        .pending_remove = pending_remove,
+    };
+}
+
 fn parseGraceMs(diagnostic: *Diagnostic, value: std.json.Value) ParseError!u32 {
     const number: i64 = switch (value) {
         .integer => |int| int,
@@ -639,7 +865,10 @@ test "every schema error names the field it failed on" {
         .{ .text = "{\"workspaces\":{\"/a\":\"remote\",\"/a/\":\"local\"}}", .message = "workspaces[\"/a/\"]: duplicate folder" },
         .{ .text = "{\"workspaces\":{\"/a\":\"sandbox\"}}", .message = "workspaces[\"/a\"]: unknown runner \"sandbox\"" },
         .{ .text = "{\"workspaces\":{\"/a\":1}}", .message = "workspaces[\"/a\"]: must be a runner string" },
-        .{ .text = "{\"provider\":[\"~/bin/x\"]}", .message = "provider: unknown key" },
+        .{ .text = "{\"provider\":[\"~/bin/x\"]}", .message = "provider: must be a string" },
+        .{ .text = "{\"provider\":\"\"}", .message = "provider: must not be empty" },
+        .{ .text = "{\"provider\":\"rel/bin\"}", .message = "provider: path must be absolute or start with ~/" },
+        .{ .text = "{\"provider\":\"BadName\"}", .message = "provider: name must match [a-z0-9][a-z0-9-]* or be an absolute path" },
         .{ .text = "{\"provider_args\":[\"--json\"]}", .message = "provider_args: unknown key" },
         .{ .text = "{\"profiles\":{\"media\":[\"--gpu\"]}}", .message = "profiles: unknown key" },
         .{ .text = "{\"remote\":{\"backend\":\"vercel\",\"team_id\":\"t\"}}", .message = "remote: unknown key" },
@@ -817,4 +1046,54 @@ test "dot-prefixed names and plain nested paths stay valid" {
     try std.testing.expectEqualStrings(".env", paths[1]);
     try std.testing.expectEqualStrings("a/b.c", paths[2]);
     try std.testing.expectEqualStrings(".github/workflows", paths[3]);
+}
+
+test "snapshot object parses and belongsTo checks host_id, provider, destination, org_id, project_id" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diagnostic: Diagnostic = .{};
+
+    const raw =
+        \\{
+        \\  "provider": "vercel",
+        \\  "snapshot": {
+        \\    "id": "snap_abc123",
+        \\    "host_id": "0123456789abcdef",
+        \\    "provider": "vercel",
+        \\    "destination": "team_1/prj_1",
+        \\    "org_id": "team_1",
+        \\    "project_id": "prj_1",
+        \\    "created_ms": 1797200000000,
+        \\    "size_bytes": 1610612736
+        \\  }
+        \\}
+    ;
+    const cfg = try parse(arena, raw, home_folder, &diagnostic);
+    const snap = cfg.snapshot orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("snap_abc123", snap.id);
+    try std.testing.expectEqualStrings("0123456789abcdef", snap.host_id);
+    try std.testing.expectEqualStrings("vercel", snap.provider);
+    try std.testing.expectEqualStrings("team_1/prj_1", snap.destination);
+    try std.testing.expectEqualStrings("team_1", snap.org_id.?);
+    try std.testing.expectEqualStrings("prj_1", snap.project_id.?);
+    try std.testing.expectEqual(@as(?i64, 1797200000000), snap.created_ms);
+    try std.testing.expectEqual(@as(?u64, 1610612736), snap.size_bytes);
+
+    try std.testing.expect(snap.belongsTo("0123456789abcdef", "vercel", "team_1/prj_1", "team_1", "prj_1"));
+    try std.testing.expect(!snap.belongsTo("ffffffffffffffff", "vercel", "team_1/prj_1", "team_1", "prj_1"));
+    try std.testing.expect(!snap.belongsTo("0123456789abcdef", "e2b", "team_1/prj_1", "team_1", "prj_1"));
+    try std.testing.expect(!snap.belongsTo("0123456789abcdef", "vercel", "team_2/prj_1", "team_1", "prj_1"));
+    try std.testing.expect(!snap.belongsTo("0123456789abcdef", "vercel", "team_1/prj_1", "team_2", "prj_1"));
+    try std.testing.expect(!snap.belongsTo("0123456789abcdef", "vercel", "team_1/prj_1", "team_1", "prj_2"));
+    try std.testing.expect(!snap.belongsTo("0123456789abcdef", "vercel", "team_1/prj_1", null, "prj_1"));
+
+    try expectRejected("{\"snapshot\":\"snap_123\"}", home_folder, "snapshot: must be an object");
+    try expectRejected("{\"snapshot\":{\"id\":\"snap_1\"}}", home_folder, "snapshot.host_id: required");
+    try expectRejected("{\"snapshot\":{\"id\":\"snap 1\",\"host_id\":\"h1\",\"provider\":\"vercel\"}}", home_folder, "snapshot.id: must not contain whitespace");
+    try expectRejected("{\"snapshot\":{\"id\":\"snap_1\",\"host_id\":\"h1\",\"provider\":\"vercel\",\"size_bytes\":-1}}", home_folder, "snapshot.size_bytes: must be non-negative");
+    try expectRejected("{\"snapshot\":{\"id\":\"snap_1\",\"host_id\":\"h1\",\"provider\":\"vercel\",\"extra\":1}}", home_folder, "snapshot.extra: unknown key");
+    try expectRejected("{\"snapshot\":{\"id\":\"../victim\",\"host_id\":\"h1\",\"provider\":\"vercel\"}}", home_folder, "snapshot.id: must be a safe identifier without path separators or ..");
+    try expectRejected("{\"snapshot\":{\"id\":\"snap/sub\",\"host_id\":\"h1\",\"provider\":\"vercel\"}}", home_folder, "snapshot.id: must be a safe identifier without path separators or ..");
+    try expectRejected("{\"snapshot\":{\"id\":\"snap_1\",\"host_id\":\"h1\",\"provider\":\"vercel\",\"pending_remove\":[\"../victim\"]}}", home_folder, "snapshot.pending_remove: entry must be a safe snapshot identifier");
 }

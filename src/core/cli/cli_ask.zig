@@ -15447,9 +15447,11 @@ test "copy_consent_cli_ask requires terminal stdin and stderr and keeps person_a
     try std.testing.expect(ctx.copyConsentAsker() == null);
 
     // Both stdin and stderr TTY: returns asker and maps approve/deny to yes/no.
+    var copy_arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer copy_arena.deinit();
     ctx.deps.stderr_is_tty = TtyFns.yes;
     const asker = ctx.copyConsentAsker() orelse return error.TestExpectedAsker;
-    const q = sandbox_policy.CopyConsent.buildQuestion("~/repo");
+    const q = try sandbox_policy.CopyConsent.buildQuestion(copy_arena.allocator(), "~/repo", "vercel");
     try std.testing.expectEqual(sandbox_policy.CopyConsent.Answer.yes, asker.ask(q));
     prompt_state.result = .deny;
     try std.testing.expectEqual(sandbox_policy.CopyConsent.Answer.no, asker.ask(q));

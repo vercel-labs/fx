@@ -129,6 +129,13 @@ pub const sandbox_helper = LazyPack(
     cold_blobs.sandbox_helper_spans,
 );
 
+pub const sandbox_provider_template = LazyPack(
+    "sandbox_provider_template",
+    cold_blobs.sandbox_provider_template_compressed,
+    cold_blobs.sandbox_provider_template_raw_len,
+    cold_blobs.sandbox_provider_template_spans,
+);
+
 pub const browser_callback_logo_len: usize = cold_blobs.browser_callback_spans[0].len;
 
 pub fn themeIndex(comptime name: []const u8) u8 {

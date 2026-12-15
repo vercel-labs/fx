@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":9,"result":{"argv":["/usr/local/bin/vercel","sandbox","connect"],"cwd":"/tmp","env":{"TERM":"xterm"}}}

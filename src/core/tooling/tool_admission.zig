@@ -2201,7 +2201,7 @@ fn requestPermissionOutcomeResolved(
                     var base_cmd = resolved_cmd;
                     base_cmd.monitor_kind = .none;
                     base_cmd.monitor_every = null;
-                    const base_key = commandStateKeyForContext(arena, input.sandbox_policy, base_cmd) catch |err| switch (err) {
+                    const base_key = commandStateKeyForContext(arena, input.sandbox_policy, input.workspace_root, base_cmd) catch |err| switch (err) {
                         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
                         else => null,
                     };
@@ -3551,7 +3551,8 @@ pub fn runCommandContext(
     const placement_destination: []const u8 = if (comptime !host_target.is_wasm) blk: {
         if (placed.placement == .remote) {
             if (input.sandbox_policy) |active| {
-                break :blk try sandbox_mod.readLinkDestination(arena, active.fxHome());
+                const ws: ?[]const u8 = if (input.workspace_root.len > 0) input.workspace_root else if (cwd.len > 0) cwd else null;
+                break :blk try sandbox_mod.readDestinationForAdmission(arena, active.fxHome(), ws);
             }
         }
         break :blk "";
@@ -3658,8 +3659,8 @@ pub fn shellRunRefusalTexts(
     return switch (try active.ensureCopyConsent(arena, workspace_root, consent_ctx)) {
         .refused => |texts| texts,
         .allowed => blk: {
-            if ((try sandbox_mod.readLink(arena, active.fxHome())) == null) {
-                break :blk .{ .model = try sandbox_mod.unlinkedAgentMessage(arena, active.fxHome()) };
+            if (try sandbox_mod.checkReadyForAdmission(arena, active.fxHome(), workspace_root)) |msg| {
+                break :blk .{ .model = try arena.dupe(u8, msg) };
             }
             break :blk null;
         },
@@ -3714,7 +3715,8 @@ pub fn placementAsApprovedWithReason(
     if (comptime !host_target.is_wasm) {
         if (placed.placement == .remote) {
             if (sandbox) |active| {
-                placed_ctx.placement_destination = try sandbox_mod.readLinkDestination(arena, active.fxHome());
+                const ws: ?[]const u8 = if (workspace_root.len > 0) workspace_root else if (command_ctx.resolved_cwd.len > 0) command_ctx.resolved_cwd else null;
+                placed_ctx.placement_destination = try sandbox_mod.readDestinationForAdmission(arena, active.fxHome(), ws);
             }
         } else {
             placed_ctx.placement_destination = "";
@@ -3825,6 +3827,7 @@ fn explicitTtyShell(
 fn commandStateIdentity(
     arena: Allocator,
     sandbox_pol: ?*const sandbox_policy.Policy,
+    workspace_root: []const u8,
     command: command_admission.CommandContext,
 ) ![]const u8 {
     const identity = switch (command.execution_mode) {
@@ -3839,23 +3842,25 @@ fn commandStateIdentity(
     return command_environment.placementPermissionCommandIdentity(
         arena,
         command.placement,
-        try placementDestination(arena, sandbox_pol, command),
+        try placementDestination(arena, sandbox_pol, workspace_root, command),
         identity,
     );
 }
 
 /// The team and project (`<orgId>/<projectId>`) a placed command's grant names,
-/// read from `~/.fx/sandbox/vercel/.vercel/project.json`. Changing the linked
+/// read from the active provider's `auth/status`. Changing the linked
 /// team or project changes this destination and resets remote "always" grants.
 fn placementDestination(
     arena: Allocator,
     sandbox_pol: ?*const sandbox_policy.Policy,
+    workspace_root: []const u8,
     command: command_admission.CommandContext,
 ) Allocator.Error!command_environment.Destination {
     if (comptime host_target.is_wasm) return .{ .project = "" };
     if (command.placement == .local) return .{ .project = "" };
     const active = sandbox_pol orelse return .{ .project = "" };
-    const dest = try sandbox_mod.readLinkDestination(arena, active.fxHome());
+    const root_for_check: ?[]const u8 = if (workspace_root.len > 0) workspace_root else if (command.resolved_cwd.len > 0) command.resolved_cwd else null;
+    const dest = try sandbox_mod.readDestinationForAdmission(arena, active.fxHome(), root_for_check);
     return .{ .project = dest };
 }
 
@@ -3879,10 +3884,11 @@ fn commandStateMode(
 
 pub fn commandStateKeyForContext(
     arena: Allocator,
-    sandbox: ?*const sandbox_policy.Policy,
+    sandbox_pol: ?*const sandbox_policy.Policy,
+    workspace_root: []const u8,
     command: command_admission.CommandContext,
 ) !session_permission_state.RuleKey {
-    const command_identity = try commandStateIdentity(arena, sandbox, command);
+    const command_identity = try commandStateIdentity(arena, sandbox_pol, workspace_root, command);
     const mode = try commandStateMode(arena, command);
     return session_permission_state.commandKeyV2(
         arena,
@@ -3940,7 +3946,7 @@ pub fn permissionStateKeyForCall(
     }
     if (builtin_tools_built and try isRunCommandCall(input, arena, call)) {
         const command = try runCommandContext(input, arena, call);
-        return commandStateKeyForContext(arena, input.sandbox_policy, command);
+        return commandStateKeyForContext(arena, input.sandbox_policy, input.workspace_root, command);
     }
 
     var targets = try permissionTargetsForCall(input, arena, call);
@@ -4013,6 +4019,7 @@ fn mcpSavedDecision(arena: Allocator, call: ToolCall, state: session_permission_
 fn commandPermissionIdentityForContext(
     arena: Allocator,
     sandbox_pol: ?*const sandbox_policy.Policy,
+    workspace_root: []const u8,
     command: command_admission.CommandContext,
 ) ![]const u8 {
     const identity = switch (command.execution_mode) {
@@ -4033,7 +4040,7 @@ fn commandPermissionIdentityForContext(
     return command_environment.placementPermissionCommandIdentity(
         arena,
         command.placement,
-        try placementDestination(arena, sandbox_pol, command),
+        try placementDestination(arena, sandbox_pol, workspace_root, command),
         identity,
     );
 }
@@ -4551,6 +4558,7 @@ fn commandPermissionTarget(
     const identity = try commandPermissionIdentityForContext(
         arena,
         input.sandbox_policy,
+        input.workspace_root,
         context,
     );
     return arena.print(
@@ -12686,7 +12694,7 @@ test "copy_consent_admission covered worktree ends in PR 1 refusal without askin
 
     const outcome = try requestPermissionOutcome(input, arena, try runnerRunCall(arena, "zig build", ",\"runner\":\"remote\""), .ask, &.{});
     const text = outcome.tool_failure orelse return error.TestExpectedRefusal;
-    try std.testing.expect(std.mem.find(u8, text, "vercel link") != null);
+    try std.testing.expect(std.mem.find(u8, text, "fx sandbox setup") != null);
     try std.testing.expectEqual(@as(usize, 0), fake_asker.calls);
 }
 
@@ -12748,7 +12756,7 @@ test "copy_consent_admission full-access still requires copy consent and asks th
     const allowed = try requestPermissionOutcome(ask_input, arena, try runnerRunCall(arena, "zig build", ",\"runner\":\"remote\""), .yolo, &.{});
     const allowed_text = allowed.tool_failure orelse return error.TestExpectedRefusal;
     try std.testing.expectEqual(@as(usize, 1), fake_asker.calls);
-    try std.testing.expect(std.mem.find(u8, allowed_text, "vercel link") != null);
+    try std.testing.expect(std.mem.find(u8, allowed_text, "fx sandbox setup") != null);
     try std.testing.expect((try policy.coversWorktree(arena, repo)).covered);
 }
 
@@ -13025,7 +13033,7 @@ test "copy_consent_admission monitor follows placement rules and copy consent, a
     input.copy_consent = .{ .asker = fake_asker.asker(), .session_key = "s1", .turn_id = 1 };
     const after_yes = (try commandCallRefusal(input, arena, remote_monitor)) orelse return error.TestExpectedRefusal;
     try std.testing.expectEqual(@as(usize, 1), fake_asker.calls);
-    try std.testing.expect(std.mem.find(u8, after_yes.model, "vercel link") != null);
+    try std.testing.expect(std.mem.find(u8, after_yes.model, "fx sandbox setup") != null);
     try std.testing.expect((try policy.coversWorktree(arena, repo)).covered);
 
     const remote_ctx = try runCommandContext(input, arena, remote_monitor);
