@@ -734,6 +734,7 @@ test {
     _ = @import("core/workspace/file_index.zig");
     _ = @import("core/workspace/glob_pattern.zig");
     _ = @import("core/workspace/grep_search.zig");
+    _ = @import("core/workspace/inflight_metrics.zig");
     _ = @import("core/workspace/model_catalog_metrics.zig");
     _ = @import("core/workspace/network_metrics.zig");
     _ = @import("core/workspace/output_limit_metrics.zig");

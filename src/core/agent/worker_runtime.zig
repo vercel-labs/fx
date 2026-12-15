@@ -727,6 +727,8 @@ pub const StateSnapshot = struct {
     /// The pending request is a command's `fx mcp call`, which the person
     /// answers whether or not a turn runs (`requestPermissionAnyTime`).
     pending_permission_any_time: bool = false,
+    /// What the running turn waits for, such as a sign-in refresh, or null.
+    turn_wait: ?wait.Wait = null,
 
     pub fn deinit(self: StateSnapshot, alloc: std.mem.Allocator) void {
         if (self.pending_permission_request) |request| {
@@ -4356,6 +4358,7 @@ pub const WorkerRuntime = struct {
                 null,
             .pending_permission_any_time = self.permissionRequestAwaitingDecisionLocked() and
                 self.pending_permission_any_time,
+            .turn_wait = self.turn_wait.current(),
         };
     }
 
