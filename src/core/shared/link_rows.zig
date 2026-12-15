@@ -157,21 +157,47 @@ fn appendLeavingOut(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8
 /// cell, as `rowFirstCell` reads them. An opener from here on is one that
 /// `appendRowText` leaves out.
 pub fn rowCellsEnd(text: []const u8) usize {
-    var cells_end: usize = 0;
-    var index: usize = 0;
-    while (index < text.len) {
-        if (text[index] == 0x1b) {
-            index = @min(@max(display_width.ansiSequenceEnd(text, index), index + 1), text.len);
-            continue;
+    var scan: RowCellsScan = .{ .text = text };
+    while (scan.next()) |_| {}
+    return scan.cells_end;
+}
+
+/// Reads a row for `rowCellsEnd` one escape sequence or display unit at a
+/// time, so a caller can count each step's bytes as work.
+pub const RowCellsScan = struct {
+    text: []const u8,
+    index: usize = 0,
+    /// Where the last cell read so far ends.
+    cells_end: usize = 0,
+
+    /// Reads the next escape sequence or display unit, and returns how many
+    /// bytes it read, or null at the end of the row.
+    pub fn next(self: *RowCellsScan) ?usize {
+        const text = self.text;
+        if (self.index >= text.len) return null;
+        const start = self.index;
+        if (text[start] == 0x1b) {
+            self.index = @min(@max(display_width.ansiSequenceEnd(text, start), start + 1), text.len);
+            return self.index - start;
         }
-        const unit = display_width.displayUnitAt(text, index);
+        const unit = display_width.displayUnitAt(text, start);
         // `rowFirstCell` counts such a unit as a cell, so nothing after it
         // is left out.
-        if (unit.byte_len == 0) return text.len;
-        index += unit.byte_len;
-        if (unit.cell_width > 0) cells_end = index;
+        if (unit.byte_len == 0) {
+            self.cells_end = text.len;
+            self.index = text.len;
+            return text.len - start;
+        }
+        self.index += unit.byte_len;
+        if (unit.cell_width > 0) self.cells_end = self.index;
+        return unit.byte_len;
     }
-    return cells_end;
+};
+
+/// `appendRowText` for a row whose last cell ends at `cells_end`, as
+/// `RowCellsScan` read it.
+pub fn appendRowTextBefore(alloc: Allocator, out: *std.ArrayList(u8), bytes: []const u8, cells_end: usize, held: *?[]const u8) !void {
+    try appendLeavingOut(alloc, out, bytes, cells_end, held);
 }
 
 const SequenceRange = struct { start: usize, end: usize };

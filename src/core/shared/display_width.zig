@@ -199,19 +199,34 @@ pub noinline fn visibleWidth(text: []const u8) usize {
 // Same as visibleWidth, but skips over ANSI escape sequences so callers can
 // measure the rendered cell width of text that already contains styling.
 pub noinline fn visibleWidthIgnoringAnsi(text: []const u8) usize {
-    var width: usize = 0;
-    var i: usize = 0;
-    while (i < text.len) {
-        if (text[i] == 0x1b) {
-            i = ansiSequenceEnd(text, i);
-            continue;
-        }
-        const unit = displayUnitAt(text, i);
-        width +|= unit.cell_width;
-        i += unit.byte_len;
-    }
-    return width;
+    var scan: VisibleWidthScan = .{ .text = text };
+    while (scan.next()) |_| {}
+    return scan.width;
 }
+
+/// Reads `text` for `visibleWidthIgnoringAnsi` one escape sequence or display
+/// unit at a time, so a caller can count each step's bytes as work.
+pub const VisibleWidthScan = struct {
+    text: []const u8,
+    index: usize = 0,
+    /// The width of the text read so far.
+    width: usize = 0,
+
+    /// Reads the next escape sequence or display unit, and returns how many
+    /// bytes it read, or null at the end of the text.
+    pub fn next(self: *VisibleWidthScan) ?usize {
+        if (self.index >= self.text.len) return null;
+        const start = self.index;
+        if (self.text[start] == 0x1b) {
+            self.index = ansiSequenceEnd(self.text, start);
+        } else {
+            const unit = displayUnitAt(self.text, start);
+            self.width +|= unit.cell_width;
+            self.index += unit.byte_len;
+        }
+        return self.index - start;
+    }
+};
 
 /// Whether `text`, without its ANSI escape sequences, fits `max_width`
 /// columns: `visibleWidthIgnoringAnsi(text) <= max_width`. It stops at the
