@@ -154,6 +154,8 @@ pub const StartCapturedInput = struct {
     /// definitions, before the command (`command_runner.Config.after_startup`).
     /// Copied before `startCaptured` returns.
     after_startup: []const u8 = "",
+    /// Sends the command's stderr to its stdout (`command_runner.Config.merge_stderr`).
+    merge_stderr: bool = false,
     /// Sent once: when the command this input starts has ended, or before
     /// `startCaptured` returns when the input starts none.
     end_notice: ?EndNotice = null,
@@ -500,6 +502,7 @@ const Entry = struct {
     identity: child_env.Identity = .{},
     extra_environment: []const command_runner.EnvironmentVariable = &.{},
     after_startup: []const u8 = "",
+    merge_stderr: bool = false,
     output_handle: ?[]const u8 = null,
     output_framed_bytes: usize = 0,
     stdout_bytes: usize = 0,
@@ -629,6 +632,7 @@ const Entry = struct {
             .identity = identity,
             .extra_environment = extra_environment,
             .after_startup = after_startup,
+            .merge_stderr = input.merge_stderr,
             .end_notice = input.end_notice,
         };
         entry.started_ms = io_mod.milliTimestamp();
@@ -910,6 +914,7 @@ const Entry = struct {
             .identity = self.identity,
             .extra_environment = self.extra_environment,
             .after_startup = self.after_startup,
+            .merge_stderr = self.merge_stderr,
             .process_observer_ctx = self,
             .on_process_started = onProcessStarted,
             .on_process_exited = onProcessExited,
