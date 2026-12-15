@@ -1732,6 +1732,9 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (comptime @hasField(App, "mcp") and @hasDecl(@FieldType(App, "mcp"), "dismissHostStatus")) {
                 if (!mcp_loaded) app.mcp.dismissHostStatus();
             }
+            // The first prompt starts the MCP servers whose tool names fx
+            // holds none of; a launch starts none.
+            if (comptime @hasField(App, "mcp") and @hasDecl(@FieldType(App, "mcp"), "noteFirstUse")) app.mcp.noteFirstUse();
             switch (try installPendingSubmission(app, agent, prompt, skill_tokens)) {
                 .installed => return .pending,
                 .held => return .held,

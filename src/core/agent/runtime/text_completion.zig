@@ -601,8 +601,14 @@ pub const CompactorCaller = struct {
             return .{ .reply = try providerFailed(alloc, .incomplete, "finish_reason={s}", .{if (completion.finish_reason) |reason| @tagName(reason) else "missing"}) };
         }
         const parts = completion.provider_state_json orelse return .{ .reply = try providerFailed(alloc, .provider, "kind=no_block", .{}) };
-        if (!self.stream_provider.holdsCompactionBlock(alloc, parts)) return .{ .reply = try providerFailed(alloc, .provider, "kind=no_block parts_bytes={d}", .{parts.len}) };
         const text = completion.content orelse "";
+        // Only a whole block of the provider the request asked goes back to
+        // this model; the other provider's block, or one without its sealed
+        // content or signed text, would fail every later request (FXC-4524).
+        const expected = conversation.provider_options.compaction orelse return .{ .reply = try providerFailed(alloc, .provider, "kind=unsupported model={s}", .{self.model}) };
+        if (!self.stream_provider.holdsCompactionBlock(alloc, expected, parts, text)) {
+            return .{ .reply = try providerFailed(alloc, .provider, "kind=no_block expected={s} parts_bytes={d} text_bytes={d}", .{ @tagName(expected), parts.len, text.len }) };
+        }
         if (!std.unicode.utf8ValidateSlice(text)) return .{ .reply = try providerFailed(alloc, .truncated, "bytes={d}", .{text.len}) };
         compactor.traceLog(false, "provider compaction block model={s} text_bytes={d} parts_bytes={d} input_tokens={any} cache_read_tokens={any}", .{ self.model, text.len, parts.len, completion.usage.input_tokens, completion.usage.cache_read_tokens });
         if (self.usage_total) |total| total.add(completion.usage);
@@ -889,7 +895,7 @@ test "a compactor reply that came back whole stands after a cancel, and a cut on
             return .anthropic;
         }
 
-        fn holdsBlock(_: Allocator, _: []const u8) bool {
+        fn holdsBlock(_: Allocator, _: model_capabilities.ProviderCompaction, _: []const u8, _: []const u8) bool {
             return true;
         }
     };
@@ -1165,7 +1171,7 @@ test "a provider compaction request rejected with 401 is sent once more with the
             return .anthropic;
         }
 
-        fn holdsBlock(_: Allocator, _: []const u8) bool {
+        fn holdsBlock(_: Allocator, _: model_capabilities.ProviderCompaction, _: []const u8, _: []const u8) bool {
             return true;
         }
     };
@@ -1267,7 +1273,7 @@ test "a provider compaction request whose effort updates a fallback refuses goes
             return .openai;
         }
 
-        fn holdsBlock(_: Allocator, _: []const u8) bool {
+        fn holdsBlock(_: Allocator, _: model_capabilities.ProviderCompaction, _: []const u8, _: []const u8) bool {
             return true;
         }
     };
@@ -1425,7 +1431,7 @@ test "a provider compaction sends the request's own messages for the compacted t
             return .openai;
         }
 
-        fn holdsBlock(_: Allocator, _: []const u8) bool {
+        fn holdsBlock(_: Allocator, _: model_capabilities.ProviderCompaction, _: []const u8, _: []const u8) bool {
             return true;
         }
     };
