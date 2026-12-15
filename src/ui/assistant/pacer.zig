@@ -1483,6 +1483,12 @@ pub const AssistantPacer = struct {
                 // again (FXC-4029).
                 try self.showDueSlot(self.tailAt(due_count - 1), cb);
                 self.popOldestTails(due_count);
+                // A final line break or style reset has no word left to pace.
+                if (self.deferred_presentation != null and !self.hasTail() and self.hasPendingText() and
+                    !holdsVisibleText(self.pending.items) and self.emittablePrefixLen() == self.pending.items.len)
+                {
+                    try self.emitLen(cb, self.pending.items.len);
+                }
             }
             if (emit_len > 0 or due_count > 0) {
                 self.last_reveal_ns = now_ns;
@@ -5635,6 +5641,39 @@ test "deferred finish waits while only tail slots are queued and fires after the
     try std.testing.expectEqual(@as(u64, 2), cap.tail_ids[1]);
     try std.testing.expectEqual(@as(usize, 1), cap.finish_count);
     try std.testing.expect(!pacer.hasPending());
+}
+
+test "a trailing newline finishes with the last tail, not a frame later" {
+    const alloc = std.testing.allocator;
+    var pacer = AssistantPacer{};
+    defer pacer.deinit(alloc);
+    var cap = TestCapture{};
+    defer cap.deinit();
+    try pacer.enqueue(alloc, "done\n");
+    try pacer.setTailAt(alloc, 1, 0, .{ .words = 0, .bytes = 0 });
+    try pacer.enqueue(alloc, "\n");
+    try std.testing.expect(pacer.deferFinish(.{ .is_assistant = true, .terminal_outcome = .completed }));
+    try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
+    try std.testing.expectEqualStrings("done\n\n", cap.emitted.items);
+    try std.testing.expectEqual(@as(usize, 1), cap.finish_count);
+    try std.testing.expect(!pacer.hasPending());
+}
+
+test "a live stream keeps whitespace and styles after its latest tail" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "\n", "   ", "\x1b[0m" }) |trailing| {
+        var pacer = AssistantPacer{};
+        defer pacer.deinit(alloc);
+        var cap = TestCapture{};
+        defer cap.deinit();
+        try pacer.enqueue(alloc, "done\n");
+        try pacer.setTailAt(alloc, 1, 0, .{ .words = 0, .bytes = 0 });
+        try pacer.enqueue(alloc, trailing);
+        try pacer.tick(alloc, reveal_frame_ns, cap.callbacks());
+        try std.testing.expectEqualStrings("done\n", cap.emitted.items);
+        try std.testing.expectEqualStrings(trailing, pacer.pending.items);
+        try std.testing.expectEqual(@as(usize, 0), cap.finish_count);
+    }
 }
 
 test "tail FIFO paces multiple slots and reports only the k-th slot due" {
