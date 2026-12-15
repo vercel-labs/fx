@@ -8069,6 +8069,64 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     expect(toolCalls(root)).toHaveLength(0);
   }, 90_000);
 
+  test.skipIf(!tmuxAvailable())("Ctrl+Z and fg while a tty command's fx mcp call waits for the person's approval set fx ask's theme colors again below the prompt", async () => {
+    const root = bridgeRoot("bridge-tty-view-prompt-resume", {
+      theme: "holly",
+      permission: { shell: { "*": "allow" }, bash: { "*": "allow" }, [TOOL_NAME]: "ask" },
+    });
+    mkdirSync(join(root.home, ".fx", "themes"), { recursive: true });
+    writeFileSync(
+      join(root.home, ".fx", "themes", "holly.json"),
+      JSON.stringify({ type: "dark", background: "#0b3d0b", colors: { foreground: "#f4f0e0" } }),
+    );
+    const themeBackground = "\x1b]11;#0b3d0b\x1b\\";
+    const themeForeground = "\x1b]10;#f4f0e0\x1b\\";
+    // The reply comes once fx ask runs again, so the run pushes it while the prompt waits.
+    let release: () => void = () => {};
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    gateway = heldTtyCall(async () => {
+      await released;
+      return fakeGatewayFinalText("BRIDGE_TTY_VIEW_RESUMED");
+    });
+    // The pane's raw output, from before fx ask starts.
+    const wire = join(root.root, "wire.log");
+    writeFileSync(wire, "");
+    try {
+      // An interactive shell, so Ctrl+Z stops fx ask and fg runs it again.
+      tui = await TmuxSession.create({
+        isolated: true,
+        cmd: "bash --norc --noprofile -i",
+        cwd: root.workspace,
+        env: { ...fixtureEnv(root, gateway), COLORFGBG: "15;0", NO_COLOR: undefined, PS1: "ready$ " },
+        width: 120,
+        height: 40,
+      });
+      await tui.waitForText("ready$", 20_000);
+      tui.startPaneOutputCapture(wire);
+      await tui.sendText(`${shellQuote(FX_BIN)} ask --auto "Run the command."`);
+      await tui.waitForText("Approve? [y/N]", 20_000);
+      expect(await waitForFileText(wire, themeBackground, 10_000)).toBe(true);
+      await tui.sendKeys("C-z");
+      expect(await waitForFileText(wire, "Stopped", 10_000)).toBe(true);
+      const stopped = fileText(wire).lastIndexOf("Stopped");
+      await tui.sendText("fg");
+      release();
+      // The prompt stays unanswered: the run's end stops it, and the reply shows below it.
+      await tui.waitForText("BRIDGE_TTY_VIEW_RESUMED", 20_000);
+      // Typed ahead: the shell runs it once fx ask ends, with fx ask's exit status.
+      await tui.sendText('echo "__ASK_EXIT_$?__"');
+      expect(await waitForFileText(wire, "__ASK_EXIT_0__", 20_000)).toBe(true);
+      // The suspend gave the terminal its own colors back, so the frame below the prompt sets the theme's again.
+      const afterFg = fileText(wire).slice(stopped);
+      expect(afterFg).toContain("BRIDGE_TTY_VIEW_RESUMED");
+      expect(afterFg).toContain(themeBackground);
+      expect(afterFg).toContain(themeForeground);
+    } finally {
+      release();
+    }
+    expect(toolCalls(root)).toHaveLength(0);
+  }, 90_000);
+
   test("list, search, and help describe the agent's tools to a command, and call none", async () => {
     const root = bridgeRoot("bridge-lookups");
     const seen = shellOutput(await runBridgeCommand(root, [
