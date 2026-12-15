@@ -2844,7 +2844,7 @@ describe("fx ask presentation", () => {
       const scrollback = await session.captureFullScrollback();
       const notice = "shell snapshot unavailable (the captured state exceeded 8 MiB)";
       expect(occurrences(scrollback, notice)).toBe(1);
-      expect(scrollback).toMatch(/^⚠ startup: shell snapshot unavailable /m);
+      expect(scrollback).toMatch(/^! startup: shell snapshot unavailable /m);
     },
     TIMEOUT,
   );
@@ -3685,7 +3685,7 @@ describe("fx ask presentation", () => {
 
       const scrollback = await session.captureFullScrollback();
       expect(scrollback).toMatch(
-        /^⚠ permission: fx ask: this action needs your approval, and fx ask can't ask you\s*$/m,
+        /^! permission: fx ask: this action needs your approval, and fx ask can't ask you\s*$/m,
       );
       expect(scrollback).not.toContain("reason=");
       expect(scrollback).toContain("fx ask: rerun with --auto to let the safety review check this exact action");
