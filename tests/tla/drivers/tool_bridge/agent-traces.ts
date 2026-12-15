@@ -40,7 +40,7 @@ export const SCENARIOS: Record<string, Input[]> = {
   "a first call yields, and its wait_more yields again": [
     ev("run"), ev("yield"), ev("wait_more"), ev("yield"), ev("gone"),
   ],
-  "a wait after the first call yielded is refused": [
+  "a wait after the first call yielded is served, not refused": [
     ev("run"), ev("yield"), ev("start_wait"), ev("gone"),
   ],
   "a child that ends without a report makes its waiting wait quiet": [
@@ -49,7 +49,7 @@ export const SCENARIOS: Record<string, Input[]> = {
   "a wait with no child working is quiet at once": [
     ev("run"), ev("child_ends"), ev("start_wait"), ev("gone"), ev("return"),
   ],
-  "a yield does not land while a wait holds the first call, and lands after the wait": [
+  "a yield lands while a wait holds the first call, and the wait is still served": [
     ev("run"), ev("start_wait"), ev("yield"), ev("post"), ev("yield"), ev("join"), ev("gone"),
   ],
   "two posts wait for the parent's turn, and each join takes one": [
