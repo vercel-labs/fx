@@ -622,6 +622,9 @@ const PendingToolProgress = struct {
     text: ?[]u8 = null,
     visible: bool = false,
     stream_started: bool = false,
+    /// When plain text output last showed the call's command's status line,
+    /// on the awake clock, or 0 before the first (`writeCommandStatusLine`).
+    status_shown_ms: i64 = 0,
 
     fn deinit(self: PendingToolProgress, alloc: Allocator) void {
         alloc.free(self.call_id);
@@ -1451,6 +1454,8 @@ const AskContext = struct {
             .on_output_chunk = onCommandOutputChunk,
             .mcp_progress_ctx = @ptrCast(self),
             .on_mcp_progress = onMcpProgress,
+            .command_status_ctx = @ptrCast(self),
+            .on_command_status = onCommandStatus,
             .session_child_capability = self.sessionChildCapability(),
             .ephemeral_command_replay = self.managed_executions.replayStore(),
             .terminal_client = &self.terminal_client,
@@ -5484,6 +5489,77 @@ fn onMcpProgress(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text:
     } }) catch |err| {
         debug_trace.logf("mcp", "failed to publish ask MCP progress err={s}", .{@errorName(err)});
     };
+}
+
+/// The fewest milliseconds between two status lines of one command on
+/// stderr, so a command that sets its status in a loop cannot flood it.
+const command_status_min_interval_ms: i64 = 1000;
+
+/// A command's status line (`fx session status`), from a bridge task. Plain
+/// text output shows it on stderr, at most once a second for each command;
+/// `--stream-events` emits a `command_status` event; `--json` and `--quiet`
+/// show nothing, and the terminal view shows none yet. A status that is not
+/// shown is traced (R3.8).
+fn onCommandStatus(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
+    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    const shown = switch (ctx.output_mode) {
+        .raw => writeCommandStatusLine(ctx, lifecycle_id.call_id, text),
+        .stream_events => emitCommandStatusEvent(ctx, lifecycle_id.call_id, text),
+        .terminal, .terminal_no_color => error.TerminalViewShowsNoStatus,
+        .quiet, .json => return,
+    };
+    shown catch |err| debug_trace.logf("cli_ask", "command status not shown err={s} dropped=status bytes={d}", .{ @errorName(err), text.len });
+}
+
+/// The status line of the command that the call `call_id` runs or follows,
+/// after the line that started the call: `Running make release · linking 3/7`.
+/// An empty status clears a line, and plain text has none to clear.
+fn writeCommandStatusLine(ctx: *AskContext, call_id: []const u8, text: []const u8) !void {
+    if (text.len == 0) return;
+    const line = line: {
+        const io = io_mod.getIo();
+        ctx.pending_tool_progress_mutex.lockUncancelable(io);
+        defer ctx.pending_tool_progress_mutex.unlock(io);
+        const pending = findPendingToolProgressLocked(ctx, call_id) orelse return error.UnknownCall;
+        const now_ms = io_mod.awakeMilliTimestamp();
+        if (pending.status_shown_ms != 0 and now_ms - pending.status_shown_ms < command_status_min_interval_ms) return error.TooSoon;
+        pending.status_shown_ms = now_ms;
+        break :line if (pending.text) |label|
+            try std.mem.concat(ctx.alloc, u8, &.{ label, " \u{00b7} ", text, "\n" })
+        else
+            try std.mem.concat(ctx.alloc, u8, &.{ "  ", text, "\n" });
+    };
+    defer ctx.alloc.free(line);
+    const io = io_mod.getIo();
+    ctx.command_output_mutex.lockUncancelable(io);
+    defer ctx.command_output_mutex.unlock(io);
+    // A command line still open ends first, so the status gets a line of its own.
+    if (ctx.command_output_line_open) try ctx.writeStderr("\n");
+    ctx.command_output_line_open = false;
+    try ctx.writeStderr(line);
+}
+
+/// `{"type":"command_status","call_id":"...","text":"..."}` for a call the
+/// stream has started. The text comes from the command, so it is cut as free
+/// text, as the command's own output is in this mode.
+fn emitCommandStatusEvent(ctx: *AskContext, call_id: []const u8, text: []const u8) !void {
+    {
+        const io = io_mod.getIo();
+        ctx.pending_tool_progress_mutex.lockUncancelable(io);
+        defer ctx.pending_tool_progress_mutex.unlock(io);
+        const pending = findPendingToolProgressLocked(ctx, call_id) orelse return error.UnknownCall;
+        if (!pending.stream_started) return error.UnknownCall;
+    }
+    const shown = try ask_tool_call_json.maskFreeText(ctx.alloc, text);
+    defer ctx.alloc.free(shown);
+    var out: std.Io.Writer.Allocating = .init(ctx.alloc);
+    defer out.deinit();
+    try out.writer.writeAll("{\"type\":\"command_status\",\"call_id\":");
+    try text_utils.writeJsonCompact(call_id, &out.writer);
+    try out.writer.writeAll(",\"text\":");
+    try text_utils.writeJsonCompact(shown, &out.writer);
+    try out.writer.writeAll("}\n");
+    try ctx.emitStreamEventLine(out.written());
 }
 
 /// Why a configured server isn't there, one `note:` line each, as `fx mcp
