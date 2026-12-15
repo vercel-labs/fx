@@ -9706,10 +9706,6 @@ pub const TranscriptRuntime = struct {
     /// is an assistant turn; otherwise null. Used by the pacer to
     /// append to the in-progress response instead of opening a new
     /// turn when mid-stream.
-    pub fn tailAssistantSegments(self: *TranscriptRuntime) ?*AssistantTurnSegments {
-        return transcript_store.tailAssistantSegments(self);
-    }
-
     /// An answer attempt starts. Earlier text has shown, so entries from
     /// `next_entry_id` on belong to this attempt.
     pub fn markAssistantAttemptStart(self: *TranscriptRuntime) void {

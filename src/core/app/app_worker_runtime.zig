@@ -15,6 +15,7 @@ const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const personal_shortcut_runtime = @import("personal_shortcut_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const loop_trace = @import("../shared/loop_trace.zig");
 const diff_mod = @import("../output/diff.zig");
 const command_output_content = @import("../tooling/command_output_content.zig");
 const io_mod = @import("../shared/io.zig");
@@ -1763,6 +1764,7 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
                 first_event = false;
+                loop_trace.noteEvent(@tagName(event));
                 var drain_owns_current = true;
                 defer if (drain_owns_current) {
                     worker_runtime.freeWorkerEvent(batch.alloc, event);

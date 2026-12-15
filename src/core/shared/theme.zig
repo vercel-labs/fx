@@ -880,11 +880,13 @@ fn writeColorParam(writer: *std.Io.Writer, prefix: []const u8, rgb: Rgb, truecol
 /// Parameters are read by value, as the terminal engine reads them
 /// (`vt_emulator.Grid.applySgr`): `01` is bold, and an empty parameter, as in
 /// `ESC[m`, is 0, so "0" finds it too; "" finds only an empty parameter. A
-/// colon form such as `38:5:1` is a 38. The operands of a foreground,
-/// background, or underline color are not parameters of their own, but a 38
-/// takes them only after a `5` or a `2` that as many follow, so the 1 of
-/// `38;1` is bold. Handles slots built from multiple concatenated SGR
-/// escapes.
+/// colon form is the parameter that does what it does, as tmux 3.6 reads it
+/// (`colonParameterValue`): `38:5:1` is a 38 and `4:0` a 24, and a form that
+/// does nothing, such as `0:1` or `1:0`, is none. The operands of a
+/// foreground, background, or underline color are not parameters of their
+/// own, but a 38 takes them only after a `5` or a `2` that as many follow, so
+/// the 1 of `38;1` is bold. Handles slots built from multiple concatenated
+/// SGR escapes.
 pub fn sgrHasParam(open: []const u8, param: []const u8) bool {
     const wanted: ?u16 = if (param.len == 0) null else sgrParameterValue(param) orelse return false;
     var rest = open;
@@ -893,10 +895,14 @@ pub fn sgrHasParam(open: []const u8, param: []const u8) bool {
         const end = std.mem.findScalar(u8, after, 'm') orelse return false;
         var parts = std.mem.splitScalar(u8, after[0..end], ';');
         while (parts.next()) |part| {
+            if (std.mem.findScalar(u8, part, ':') != null) {
+                const number = wanted orelse continue;
+                if (colonParameterValue(part) == number) return true;
+                continue;
+            }
             const value = sgrParameterValue(part) orelse continue;
             if (if (wanted) |number| value == number else part.len == 0) return true;
-            const color = value == 38 or value == 48 or value == 58;
-            if (!color or std.mem.findScalar(u8, part, ':') != null) continue;
+            if (value != 38 and value != 48 and value != 58) continue;
             // Skipping the operands keeps RGB triples from reading as bold
             // or italic.
             for (0..semicolonColorOperands(parts.rest())) |_| _ = parts.next();
@@ -906,12 +912,24 @@ pub fn sgrHasParam(open: []const u8, param: []const u8) bool {
     return false;
 }
 
-/// The value of an SGR parameter, before any colon: an empty one is 0, and
-/// null for one that is not a number fx can read.
+/// The value of an SGR parameter with no colon: an empty one is 0, and null
+/// for one that is not a number fx can read.
 fn sgrParameterValue(part: []const u8) ?u16 {
-    const head = part[0 .. std.mem.findScalar(u8, part, ':') orelse part.len];
-    if (head.len == 0) return 0;
-    return std.fmt.parseUnsigned(u16, head, 10) catch null;
+    if (part.len == 0) return 0;
+    return std.fmt.parseUnsigned(u16, part, 10) catch null;
+}
+
+/// The parameter with no colon that does what `part`, a parameter with
+/// colons, does (`colonParameter`), and null for one that does nothing.
+fn colonParameterValue(part: []const u8) ?u16 {
+    return switch (colonParameter(part)) {
+        .nothing => null,
+        .underline_off => 24,
+        .underline_on => 4,
+        .foreground => 38,
+        .background => 48,
+        .underline_color => 58,
+    };
 }
 
 /// How many of the parameters in `rest`, the ones after a 38, 48, or 58 with
@@ -957,8 +975,9 @@ pub const ColonParameter = enum { nothing, underline_off, underline_on, foregrou
 /// 48 forms set the background and the 58 forms the underline's color. Any
 /// other form, such as `38:5`, `38:2:1:2`, `38:7:1`, `1:0`, or `:1`, more
 /// than `max_sgr_subparameters` parts, or a part too large to read does
-/// nothing, and none resets. The pacer's SGR tracker and `theme_retint`
-/// read colon parameters with this one rule.
+/// nothing, and none resets. The pacer's SGR tracker, `theme_retint`,
+/// `sgrHasParam`, and the transcript's `sgrEndsStyles` read colon parameters
+/// with this one rule.
 pub fn colonParameter(parameter: []const u8) ColonParameter {
     // An empty part is null, as tmux reads it.
     var parts: [max_sgr_subparameters]?u31 = undefined;
@@ -2484,6 +2503,22 @@ test "sgrHasParam reads parameters by value, as the terminal engine does" {
     try std.testing.expect(sgrHasParam("\x1b[38:5:1m", "38"));
     try std.testing.expect(sgrHasParam("\x1b[38:2::1:2:3;1m", "1"));
     try std.testing.expect(!sgrHasParam("\x1b[38:2::1:2:3m", "1"));
+    // From #6620's deep review (FXC-4832): a colon form was read by the
+    // value before its colon, so `0:1` was a reset and `1:0` bold. It is
+    // the parameter that does what it does, as tmux 3.6 reads it, and a
+    // form that does nothing is none.
+    try std.testing.expect(!sgrHasParam("\x1b[38;2;1;2;0:1m", "0"));
+    try std.testing.expect(!sgrHasParam("\x1b[0:1m", "0"));
+    try std.testing.expect(!sgrHasParam("\x1b[:1m", "0"));
+    try std.testing.expect(!sgrHasParam("\x1b[:m", ""));
+    try std.testing.expect(!sgrHasParam("\x1b[38;5;1:0m", "1"));
+    try std.testing.expect(!sgrHasParam("\x1b[38:5m", "38"));
+    try std.testing.expect(!sgrHasParam("\x1b[48:2:1:2m", "48"));
+    try std.testing.expect(!sgrHasParam("\x1b[4:0m", "4"));
+    try std.testing.expect(sgrHasParam("\x1b[4:0m", "24"));
+    try std.testing.expect(sgrHasParam("\x1b[4:3m", "4"));
+    try std.testing.expect(sgrHasParam("\x1b[48:5:236m", "48"));
+    try std.testing.expect(sgrHasParam("\x1b[58:2::1:2:3m", "58"));
 }
 
 test "a colon parameter sets a color only with its mode and all its parts, as tmux reads it" {

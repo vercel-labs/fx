@@ -1363,6 +1363,8 @@ fn finishCommandOutputBlock(
 ) !void {
     const Shell = @TypeOf(shell.*);
     inline for ([_]command_output_content.Stream{ .stdout, .stderr }) |stream| {
+        // The decoder's finish changes the block as it goes, with no undo;
+        // the sink notes the block before its first change.
         var sink = CommandOutputRecordSink(Shell){
             .shell = shell,
             .alloc = alloc,
@@ -3535,6 +3537,10 @@ test "a discard of an open record with text leaves the dirty floor as it was" {
     try expectWriteNotesOnlyChanges(writeLineAndPart, discardStdoutRecord);
 }
 
+fn writeLineAndPartialCharacter(runtime: *FloorTestRuntime, alloc: Allocator) !void {
+    try writeTestOutput(runtime, alloc, "one\n\xe2\x82");
+}
+
 fn finishFirstBlock(runtime: *FloorTestRuntime, alloc: Allocator) !void {
     try finishCommandOutputBlock(runtime, alloc, 0, true, null);
 }
@@ -3571,10 +3577,6 @@ test "a finish of a block with no open record leaves the dirty floor as it was" 
     try expectWriteNotesOnlyChanges(writeThreeLines, finishFirstBlock);
 }
 
-test "a finish that closes an open record notes the block only once it changes" {
-    try expectWriteNotesOnlyChanges(writeLineAndPart, finishFirstBlock);
-}
-
 test "a decoded write that fails an allocation before it changes the block leaves the dirty floor as it was" {
     // #6578's deep review: the write with no undo noted the block before the
     // sink's first allocation.
@@ -3585,6 +3587,17 @@ test "a fragment of a dropped line that already shows leaves the dirty floor as 
     // #6578's deep review: the fragment noted the block when its record
     // already showed.
     try expectWriteNotesOnlyChanges(writeVisibleDroppedFragment, writeDroppedFragment);
+}
+
+test "a finish of a block whose streams finished already leaves the dirty floor as it was" {
+    // #6571's deep review: the finish noted the block before it knew that a
+    // stream had anything to finish.
+    try expectWriteNotesOnlyChanges(finishThreeLines, finishFirstBlock);
+}
+
+test "a finish of an open record or held bytes notes the block" {
+    try expectWriteNotesOnlyChanges(writeLineAndPart, finishFirstBlock);
+    try expectWriteNotesOnlyChanges(writeLineAndPartialCharacter, finishFirstBlock);
 }
 
 test "command output far below its cap never walks the block's lines" {

@@ -1712,6 +1712,12 @@ only by quitting):
     every request saved before it. A resume or a fork reads the newest
     value; nothing replays a saved request into it, so a replay adds
     nothing, and each request the resumed turn sends again counts.
+  - **Gateway prices:** an AI Gateway request's price is the debit its
+    finish frame confirms, `gatewayCost`, surcharges included
+    (`src/gateway/gateway_charge.zig`); without one it is pending while its
+    generation id can still confirm one, and unavailable otherwise. A
+    request that a stop ends after its finish keeps a confirmed price
+    (`tests/tla/gateway_charge/GatewayCharge.tla` StopKeepsConfirmed).
   - **Older sessions:** a value with no `providers` keeps its totals
     unattributed: the first request this fx records starts an empty record,
     and the totals go on counting past it. A record of another version, or
