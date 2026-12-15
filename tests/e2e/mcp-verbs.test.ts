@@ -1720,9 +1720,9 @@ describe("/mcp in the shell", () => {
     await tui.sendKeys("Down Enter");
     await tui.waitForText("  Remove        /mcp remove web", 5_000);
     await tui.sendKeys("Enter");
-    // It asks on Remove's own row, with its answers; the hint line stays.
+    // It asks on Remove's own row, with its answers; the hint line says its keys.
     await tui.waitForText("  Remove web from ~/.fx/mcp.json?   yes  no", 5_000);
-    expect(await tui.capturePane()).toContain("↑↓ navigate     enter run     esc back");
+    await tui.waitForText("←→ choose     enter confirm     esc cancel", 5_000);
     // → chooses no, and Enter on no keeps the server.
     await tui.sendKeys("Right Enter");
     await tui.waitForText("  Remove        /mcp remove web", 5_000);
@@ -1761,6 +1761,43 @@ describe("/mcp in the shell", () => {
     await tui.sendKeys("Down Enter");
     await tui.waitForText("  Approve       /mcp approve s000", 10_000);
   }, 60_000);
+
+  test.skipIf(!tmuxAvailable())("/mcp: Remove and Reject asked on their row say their keys at 40 columns, and only left and right change the answer", async () => {
+    const root = createRoot({ mcpServers: { fixture: fixtureServer() } }, { mcpServers: { proj: { command: "node", args: ["proj.js"] } } });
+    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true,
+      cwd: root.workspace,
+      width: 40,
+      height: 36,
+      env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("/mcp");
+    await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 2, 10_000);
+    // proj needs attention and comes first: Approve, Reject, Remove.
+    for (const [down, asked] of [["Down", /Reject proj\? fx won.t start… {3}yes {2}no/], ["Down Down", /Remove proj from \.mcp\.json\? {3}yes {2}no/]] as const) {
+      await tui.sendKeys("Enter");
+      await tui.waitForText("↑↓ navigate     enter run     esc back", 10_000);
+      await tui.sendKeys(down);
+      await tui.sendKeys("Enter");
+      await tui.waitForText(asked, 5_000);
+      await tui.waitForText("←→ choose  enter confirm  esc cancel", 5_000);
+      expect(await tui.capturePane()).not.toContain("↑↓");
+      // Up and Down leave yes chosen; → chooses no, and Enter on no keeps proj.
+      await tui.sendKeys("Up Down Right Enter");
+      await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
+      // Esc cancels, too.
+      await tui.sendKeys("Enter");
+      await tui.waitForText("←→ choose  enter confirm  esc cancel", 5_000);
+      await tui.sendKeys("Escape");
+      await tui.waitForText("↑↓ navigate     enter run     esc back", 5_000);
+      await tui.sendKeys("Escape");
+      await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 2, 5_000);
+    }
+    expect(JSON.parse(readFileSync(root.projectPath, "utf8")).mcpServers.proj).toBeDefined();
+    expect(await tui.captureFullScrollback()).not.toContain("Rejected proj");
+  }, 90_000);
 
   test.skipIf(!tmuxAvailable())("/mcp: an approval shows a long target whole where the terminal has room, and a short terminal names the lines it hides", async () => {
     // 120 words: at 40 columns the question takes 2 lines and the target 18,
