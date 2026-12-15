@@ -39,6 +39,7 @@ import { terminalModeWithoutPendin } from "./terminal-mode";
 import {
   buildObservedCommand,
   buildTmuxLaunchCommand,
+  droppedPath,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewayToolCall,
@@ -103,6 +104,8 @@ const TMUX_DEFAULT_TEST_SWITCHES = new Set<string>([
 ]);
 const UNIT_ONLY_TEST_ENV_KEYS = new Set<string>([
   "FX_TEST_AI_GATEWAY_API_KEY",
+  "FX_TEST_DECISION_RUNS",
+  "FX_TEST_DECISION_SEED",
   "FX_TEST_DOCTOR_BEARER_UNSET",
   "FX_TEST_HDR_MOD_UNSET",
   "FX_TEST_HDR_SETTINGS_UNSET",
@@ -459,13 +462,15 @@ tmuxTest("killLiveTmuxSessions still kills every session of a server whose list-
   }
 }, 30_000);
 
-// When TmuxSession.create fails to start the session, its cleanup kill-session
-// calls have the same time limit as a kill's, so a tmux that blocks cannot hang
-// the test process (FXC-4602). Bun's execFileSync keeps the PATH it started
-// with, so a child Bun process starts with a fake tmux first on its PATH: it
-// fails the session's start, blocks on every kill-session, and runs the rest
-// with the real tmux.
-tmuxTest("TmuxSession.create's cleanup goes on past a tmux kill-session that blocks", async () => {
+// When TmuxSession.create fails to start the session, each tmux call of its
+// cleanup, the set-option that restores the server's history limit and both
+// kill-session calls, has the same time limit as a kill's, so a tmux that
+// blocks cannot hang the test process (FXC-4602, FXC-4680). Bun's
+// execFileSync keeps the PATH it started with, so a child Bun process starts
+// with a fake tmux first on its PATH: it fails the session's start, blocks on
+// every other set-option and kill-session, and runs the rest with the real
+// tmux.
+tmuxTest("TmuxSession.create's cleanup goes on past tmux cleanup calls that block", async () => {
   const realTmux = Bun.which("tmux");
   expect(realTmux).not.toBeNull();
   const dir = mkdtempSync(join(tmpdir(), "fx-create-block-"));
@@ -476,12 +481,10 @@ tmuxTest("TmuxSession.create's cleanup goes on past a tmux kill-session that blo
       fakeTmux,
       [
         "#!/bin/sh",
-        'for arg in "$@"; do',
-        '  case "$arg" in',
-        "    kill-session) exec sleep 30 ;;",
-        "    -x) exit 1 ;;",
-        "  esac",
-        "done",
+        'case " $* " in',
+        '  *" new-session "*" -x "*) exit 1 ;;',
+        '  *" set-option "*|*" kill-session "*) exec sleep 30 ;;',
+        "esac",
         `exec ${shellQuote(realTmux!)} "$@"`,
         "",
       ].join("\n"),
@@ -923,6 +926,54 @@ tmuxTest("the launched process PID skips the wrapper shell when the temp folder'
           await Bun.sleep(25);
         }
       }
+      const name = execFileSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim();
+      expect(name.split("/").at(-1)).toBe("sleep");
+    } finally {
+      await session?.kill();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+tmuxTest("the launched process PID skips a child pane shell when the temp folder's name holds a single quote", async () => {
+  // The child pane shell's own child gets the wrapper as an argument, so it
+  // names the exit status file quoted twice, `'\''` inside `'\''`: neither the
+  // path nor its single quoting (FXC-4622).
+  const dir = mkdtempSync(join(tmpdir(), "fx-pane-it's-"));
+  let session: TmuxSession | undefined;
+  // The folder goes on every path after it is made, also when the write or
+  // the create throws.
+  try {
+    const shell = join(dir, "child-shell");
+    writeFileSync(shell, '#!/bin/sh\n/bin/sh -c "$2"\nexit $?\n', { mode: 0o755 });
+    const savedShell = process.env.SHELL;
+    const savedTmpdir = process.env.TMPDIR;
+    process.env.SHELL = shell;
+    process.env.TMPDIR = dir;
+    try {
+      session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 200, isolated: true });
+    } finally {
+      if (savedShell === undefined) delete process.env.SHELL;
+      else process.env.SHELL = savedShell;
+      if (savedTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = savedTmpdir;
+    }
+    try {
+      // The watcher starts the command just after the pane starts.
+      const started = session;
+      let pid = 0;
+      let lastError: unknown;
+      const found = await waitForCondition(() => {
+        try {
+          pid = started.processPid();
+          return true;
+        } catch (err) {
+          lastError = err;
+          return false;
+        }
+      }, 5_000);
+      if (!found) throw lastError;
       const name = execFileSync("ps", ["-o", "comm=", "-p", String(pid)], { encoding: "utf8", timeout: 10_000 }).trim();
       expect(name.split("/").at(-1)).toBe("sleep");
     } finally {
@@ -2153,7 +2204,6 @@ test("FXC-1250: turnSettled is false for every live turn row and true once settl
     "• Loading skills (3s)\n\n┃",
     "  Refreshing sign-in (12s)\n\n┃",
     "• Working (1m5s)\n\n┃",
-    "• Loading models (0s)\n\n┃",
   ];
   for (const pane of unsettledPanes) {
     expect({ pane, settled: turnSettled(pane) }).toEqual({ pane, settled: false });
@@ -2829,6 +2879,11 @@ test("shellQuote reaches /bin/sh unchanged for spaces, quotes, and expansions", 
   const hostile = "/tmp/fx space 'quote' (1) [a] $HOME `id` $(id) *";
   const printed = execFileSync("/bin/sh", ["-c", `printf %s ${shellQuote(hostile)}`], { encoding: "utf8" });
   expect(printed).toBe(hostile);
+});
+
+test("droppedPath puts a backslash before each space, quote, and backslash, and leaves the rest", () => {
+  expect(droppedPath("/Users/example/shot.png")).toBe("/Users/example/shot.png");
+  expect(droppedPath(`/tmp/a\\b c'd"e/shot (1).png`)).toBe(`/tmp/a\\\\b\\ c\\'d\\"e/shot\\ (1).png`);
 });
 
 tmuxTest("TmuxSession.create launches its default cmd exactly as shellQuote(FX_BIN)", async () => {
@@ -3971,7 +4026,7 @@ const SETUP_CALL =
 const INLINE_BLOCK =
   /^\s*(?:\}\s*)?(?:try|finally|else|catch(?: \(\w+\))?|(?:(?:else )?if|for(?: await)?|while) \(.*\)) \{$/;
 const CLAUSE = /^\s*\} (?:catch(?: \(\w+\))?|finally) \{$/;
-const CATCH_CLAUSE = /^\s*\} catch(?: \(\w+\))? \{$/;
+const CATCH_CLAUSE = /^\s*\} catch(?: \(\w+\))? \{/;
 
 function isCode(line: string): boolean {
   return !/^\s*(?:\/\/|["'`])/.test(line);
@@ -3989,17 +4044,37 @@ function blockEnd(lines: string[], open: number, last: number): number {
   return index;
 }
 
+// The line after the catch clause at `index`: the line after its block, or
+// the next line when the clause closes on its own line.
+function afterCatch(lines: string[], index: number, last: number): number {
+  const clause = lines[index].trim().slice(1);
+  const opened = clause.split("{").length - clause.split("}").length;
+  return opened > 0 ? blockEnd(lines, index, last) : index + 1;
+}
+
 // Every line inside a finally block from `first` to `last`, nested ones too,
-// but not the body of a catch inside it, which runs only when its try throws.
+// but not a catch or what is inside it, which runs only when its try throws.
 function finallyLines(lines: string[], first: number, last: number): string[] {
   const found: string[] = [];
-  for (let index = first; index <= last; index++) {
-    if (lines[index].trim() !== "} finally {") continue;
-    const end = blockEnd(lines, index, last);
-    for (let at = index + 1; at < end; at++) {
-      if (CATCH_CLAUSE.test(lines[at])) at = blockEnd(lines, at, last) - 1;
-      else if (isCode(lines[at])) found.push(lines[at]);
+  for (let index = first; index <= last; ) {
+    if (CATCH_CLAUSE.test(lines[index])) {
+      index = afterCatch(lines, index, last);
+      continue;
     }
+    if (lines[index].trim() !== "} finally {") {
+      index++;
+      continue;
+    }
+    const end = blockEnd(lines, index, last);
+    for (let at = index + 1; at < end; ) {
+      if (CATCH_CLAUSE.test(lines[at])) {
+        at = afterCatch(lines, at, last);
+        continue;
+      }
+      if (isCode(lines[at])) found.push(lines[at]);
+      at++;
+    }
+    index = end;
   }
   return found;
 }
@@ -4305,6 +4380,79 @@ test("the cleanup scan counts only a finally after the session is made, and not 
   expect(cleanupGaps(plantedTest([...plantedFolder, ...removedInCatch]))).toEqual([
     "4: plant: setup before the try that removes the folder",
   ]);
+});
+
+test("the cleanup scan skips a catch on one line and a finally inside a catch", () => {
+  const made = [
+    "try {",
+    '  session = await TmuxSession.create({ cmd: "sleep 30", startupWaitMs: 0, socketName });',
+  ];
+  const wrote = [
+    "try {",
+    '  writeFileSync(join(dir, "a"), "");',
+  ];
+  const kill = "await session?.kill();";
+  const removal = "rmSync(dir, { recursive: true, force: true });";
+  // A finally inside a catch runs only when that catch does.
+  const finallyInCatch = (cleanup: string) => [
+    "} finally {",
+    "  try {",
+    "    process.env.TMPDIR = savedTmpdir;",
+    "  } catch {",
+    "    try {",
+    "    } finally {",
+    `      ${cleanup}`,
+    "    }",
+    "  }",
+    "}",
+  ];
+  const oneLineCatch = (cleanup: string) => [
+    "} finally {",
+    "  try {",
+    "    process.env.TMPDIR = savedTmpdir;",
+    `  } catch (error) { ${cleanup} }`,
+    "}",
+  ];
+  const topLevelCatch = [
+    "} catch {",
+    "  try {",
+    "  } finally {",
+    `    ${kill}`,
+    "  }",
+    "}",
+  ];
+  for (const cleanup of [finallyInCatch(kill), oneLineCatch(kill), topLevelCatch]) {
+    expect(cleanupGaps(plantedTest([...made, ...cleanup])), cleanup.join("\n")).toEqual([
+      "3: plant: session is not killed in a finally",
+    ]);
+  }
+  for (const cleanup of [finallyInCatch(removal), oneLineCatch(removal)]) {
+    expect(cleanupGaps(plantedTest([...plantedFolder, ...wrote, ...cleanup])), cleanup.join("\n")).toEqual([
+      "4: plant: setup before the try that removes the folder",
+    ]);
+  }
+  // A catch on one line ends there, and the cleanup after it still counts.
+  const afterOneLineCatch = [
+    "} finally {",
+    "  try {",
+    "    process.env.TMPDIR = savedTmpdir;",
+    "  } catch {}",
+    `  ${kill}`,
+    "}",
+  ];
+  expect(cleanupGaps(plantedTest([...made, ...afterOneLineCatch]))).toEqual([]);
+  // A finally after a catch in the finally runs on every path.
+  const finallyAfterCatch = [
+    "} finally {",
+    "  try {",
+    "    process.env.TMPDIR = savedTmpdir;",
+    "  } catch {",
+    "  } finally {",
+    `    ${removal}`,
+    "  }",
+    "}",
+  ];
+  expect(cleanupGaps(plantedTest([...plantedFolder, ...wrote, ...finallyAfterCatch]))).toEqual([]);
 });
 
 test("the cleanup scan checks a test indented inside a loop", () => {

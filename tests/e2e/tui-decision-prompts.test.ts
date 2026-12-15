@@ -27,6 +27,7 @@ import {
   fakeGatewaySerializedToolCall,
   fakeGatewayTitleDefault,
   fakeGatewayToolCall,
+  startDynamicFakeGateway,
   TITLE_GENERATION_MARKER,
   TmuxSession,
   tmuxAvailable,
@@ -1617,6 +1618,91 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   );
 
   test(
+    "a Claude progress update written before a question shows as reply text before, during, and after the box, in Ctrl+O, and after resume",
+    async () => {
+      // Claude Opus 5.5 sends the note it writes before a call as a signed
+      // reasoning block, which it leaves empty unless the request asks for it.
+      const model = "anthropic/claude-opus-5.5";
+      const note = "PROGRESS-NOTE: the build is green and 3 PRs are open.";
+      const done = "Picked the next step.";
+      const noteReply = () => sse([
+        { type: "reasoning-start", id: "0" },
+        { type: "reasoning-delta", id: "0", delta: "", providerMetadata: { anthropic: { signature: "sig-think" } } },
+        { type: "reasoning-end", id: "0" },
+        { type: "reasoning-start", id: "1" },
+        { type: "reasoning-delta", id: "1", delta: `${note}\n\n` },
+        { type: "reasoning-delta", id: "1", delta: "", providerMetadata: { anthropic: { signature: "sig-note" } } },
+        { type: "reasoning-end", id: "1" },
+        { type: "tool-input-start", id: "toolu_note", toolName: "ask_user_question" },
+        { type: "tool-input-delta", id: "toolu_note", delta: VALID_QUESTION_ARGUMENTS },
+        { type: "tool-input-end", id: "toolu_note" },
+        { type: "tool-call", toolCallId: "toolu_note", toolName: "ask_user_question", input: VALID_QUESTION_ARGUMENTS },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool_use" } },
+      ]);
+      const replies = [noteReply, () => fakeGatewayFinalText(done)];
+      const gateway = startDynamicFakeGateway(
+        () => (replies.shift() ?? (() => new Response("unexpected request", { status: 500 })))(),
+        { models: [{ id: model, type: "language", tags: ["tool-use", "reasoning"] }] },
+      );
+      gateways.push(gateway);
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const env = {
+        HOME: root.home,
+        AI_GATEWAY_API_KEY: "fake-e2e-key",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: model,
+        FX_AUTO_UPGRADE: "0",
+        NO_COLOR: "1",
+      };
+      const launch = (args: string) => TmuxSession.create({
+        cmd: `env -u VERCEL_OIDC_TOKEN ${shellQuote(FX_BIN)}${args} 2>${stderrPath}`,
+        cwd: root.workspace,
+        env,
+        width: 120,
+        height: 40,
+      });
+      session = await launch("");
+      await session.waitForComposer(TIMEOUT);
+
+      await session.sendText("Check the build, then ask me what to do.");
+      const open = await waitForPaneState(session, "question open", (pane) => pane.includes(QUESTION_PROMPT), TIMEOUT);
+      expect(open).toContain(note);
+      expect(open.indexOf(note)).toBeLessThan(open.indexOf(QUESTION_PROMPT));
+      // The request asked for the note as text.
+      const asked = JSON.parse(gateway.requests[0]!.body);
+      expect(asked.providerOptions.anthropic.thinking).toEqual({ type: "adaptive", display: "updates" });
+
+      await resolveQuestionWithSecondOption(session);
+      const answered = await session.waitForReplyAndTurnEnd(done, TIMEOUT);
+      expect(answered).toContain(note);
+      // The next request sends the note back once, as its signed block.
+      const followup = gateway.requests[1]!.body;
+      expect(followup.split(note).length - 1).toBe(1);
+      expect(followup).toContain("sig-note");
+
+      const full = await fullTranscriptRows(session, done);
+      expect(full.some((row) => row.includes(note))).toBe(true);
+      await session.sendKeys("Escape");
+      await waitForPaneState(session, "full transcript closed", (pane) => !pane.includes("esc close"), TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      await session.kill();
+      session = await launch(" --resume last");
+      const resumed = await waitForPaneState(session, "resumed transcript", (pane) => pane.includes(done), TIMEOUT);
+      expect(resumed).toContain(note);
+      expect(resumed.indexOf(note)).toBeLessThan(resumed.indexOf(done));
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "malformed ask arguments recover without opening a question prompt",
     async () => {
       const ctx = await launchScenario(
@@ -2998,6 +3084,39 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
     TIMEOUT,
   );
 
+  // After a pause in the next block of a decision's paste, only a cancel
+  // whose own bytes begin after the pause acts. A Kitty Ctrl+C right behind
+  // an unfinished sequence came with it, so it denies nothing.
+  test(
+    "a Kitty Ctrl+C right behind an unfinished sequence after a pause in the next block of a paste over an approval denies nothing",
+    async () => {
+      const ctx = await openApprovalPrompt("paused block cancel");
+      const accepted = join(ctx.root.workspace, "generic-preview-accepted.txt");
+
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("part1")));
+      await waitForInputTrace(ctx.tracePath, "decision prompt paste dropped bytes=5 reason=stalled");
+      await ctx.session.sendHexBytes(concatHex(textHex("tail1"), PASTE_END, PASTE_START, textHex("X")));
+      // The pause is the input: longer than a stall.
+      await sleep(1500);
+      await ctx.session.sendHexBytes(concatHex(textHex("\x1b[12"), textHex("\x1b[99;5u")));
+      await ctx.session.sendHexBytes(PASTE_END);
+      // `tail1`, `X`, and the 11 bytes after the pause.
+      await waitForInputTrace(
+        ctx.tracePath,
+        "decision prompt paste late input dropped bytes=17 reason=late_end_marker",
+      );
+      expect(await ctx.session.capturePane()).toContain(APPROVAL_PROMPT);
+      expect(ctx.gateway.requests).toHaveLength(1);
+      expect(existsSync(accepted)).toBe(false);
+
+      await resolveApprovalWithDeny(ctx.session);
+      await ctx.session.waitForText("paused block cancel handled", TIMEOUT);
+      expect(existsSync(accepted)).toBe(false);
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
+
   // A paste can pause in transit for any length of time, so no timer can
   // tell a paused paste from an ended one. A paste over an approval stays a
   // paste until its end marker, and a digit it sends after a long pause
@@ -3082,8 +3201,9 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       await ctx.session.sendHexBytes(["03"]);
       expect(await waitForCondition(() => ctx.gateway.requests.length >= 2, TIMEOUT)).toBe(true);
       expect(existsSync(accepted)).toBe(false);
-      // The second approval's panel draws after its request.
-      await sleep(500);
+      // The denied approval's panel is gone, so its text shows only once
+      // the second approval draws.
+      await waitForPaneState(ctx.session, "second approval", (value) => value.includes(APPROVAL_PROMPT), TIMEOUT);
       // The paste's rest, in a later delivery.
       await ctx.session.sendHexBytes(concatHex(textHex("1"), PASTE_END));
       await waitForInputTrace(ctx.tracePath, "decision prompt paste late input dropped bytes=1 reason=late_end_marker");
@@ -3203,6 +3323,35 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       TIMEOUT,
     );
   }
+
+  // /settings acts on keys: Left and Right change the highlighted setting,
+  // the permission mode among them. A paste over its search that stalls holds
+  // every key until its end marker, as over a decision, so its late keys
+  // change nothing (vercel-labs/fx#6281 review B3).
+  test(
+    "a paste over /settings that pauses past every timer changes no permission mode",
+    async () => {
+      const ctx = await launchScenario([], "input", {});
+      const settingsPath = join(ctx.root.home, ".fx", "settings.json");
+      const before = readFileSync(settingsPath, "utf8");
+      await ctx.session.sendText("/settings");
+      await ctx.session.waitForText("←→ change", TIMEOUT);
+      await ctx.session.sendLiteralText("permission");
+      await waitForPaneState(ctx.session, "permission row", (value) => value.includes("Permission mode"), TIMEOUT);
+      await ctx.session.sendHexBytes(concatHex(PASTE_START, textHex("x")));
+      await waitForInputTrace(ctx.tracePath, "composer paste dropped bytes=1 reason=stalled");
+      // The pause is the input: longer than a late rest's quiet time.
+      await sleep(2500);
+      // The paste's rest: Right, which would change the mode, and Enter.
+      await ctx.session.sendHexBytes(concatHex(["1b", "5b", "43"], ["0d"]));
+      await ctx.session.sendHexBytes(PASTE_END);
+      await waitForInputTrace(ctx.tracePath, "composer paste late input dropped bytes=4 reason=late_end_marker");
+      expect(readFileSync(settingsPath, "utf8")).toBe(before);
+      await ctx.session.sendKeys("Escape");
+      await assertProcessAliveAndClean(ctx);
+    },
+    TIMEOUT,
+  );
 
   test(
     "false paste starts do not pin ownership under approval or question prompts",

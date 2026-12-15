@@ -1726,6 +1726,8 @@ pub fn Runtime(comptime App: type) type {
         fn renderFrameAttempt(app: *App, agent: *AppAgent, snapshot: render_request.AttemptSnapshot) !FrameAttemptResult {
             var checkpoint_storage = transcriptBuildCheckpoint(app);
             const checkpoint = if (checkpoint_storage) |*value| value else null;
+            app.shell.frame_checkpoint = checkpoint;
+            defer app.shell.frame_checkpoint = null;
             // Frame-fresh producer fact for the finality floor: the trailing
             // assistant entry stays non-final while the stream is open or
             // the pacer still holds undelivered output.
@@ -2305,6 +2307,9 @@ pub fn Runtime(comptime App: type) type {
                     .screen_theme = screen_theme,
                     .keep_terminal_background = keep_terminal_background,
                     .trace_counters = if (frame_diff_trace) &counters else null,
+                    // Only a frame that writes history into scrollback is
+                    // long enough to stop for a key before its write.
+                    .checkpoint = if (document_append.bytes.len > 0) checkpoint else null,
                     .observation = .{
                         .observer = &presentation_shell.ui_observer,
                         .row_provenance = observation_rows,
@@ -2724,12 +2729,20 @@ pub fn Runtime(comptime App: type) type {
             activeRenderRequests(app).request(reason);
         }
 
+        /// Handles one byte of terminal input and notes it, so the frame
+        /// that shows it does no catch-up work (`input_awaits_frame`).
+        fn loopHandleInputByte(ctx: *anyopaque, byte: u8) !void {
+            const app: *App = @ptrCast(@alignCast(ctx));
+            activeRenderRequests(app).noteInputRead();
+            return App.loopHandleByte(ctx, byte);
+        }
+
         pub fn eventLoopCallbacks(app: *App) event_loop.EventLoopCallbacks {
             return .{
                 .ctx = @ptrCast(app),
                 .collect_facts = App.loopCollectFacts,
                 .next_collected_byte = App.loopNextCollectedByte,
-                .handle_byte = App.loopHandleByte,
+                .handle_byte = loopHandleInputByte,
                 .settle_delivery_epoch = App.loopSettleInputDeliveryEpoch,
                 .commit_frame = App.loopCommitFrame,
                 .poll_timeout_ms = if (comptime @hasDecl(App, "loopPollTimeoutMs")) App.loopPollTimeoutMs else null,
@@ -8133,6 +8146,12 @@ const ResumedHistoryShape = struct {
 };
 const resumed_history_prompt = "SENT_WHILE_PUBLISHING";
 const resumed_history_composer = "COMPOSER_LINE_ONE\nCOMPOSER_LINE_TWO\nCOMPOSER_LINE_THREE";
+const resumed_history_typed = "TYPED_WHILE_OWED";
+/// The bytes every grid fed while the frame that showed `.key_typed` text
+/// was built and written.
+var resumed_history_key_frame_fed: usize = 0;
+/// Whether the frame that showed `.key_typed` text asked for the next frame.
+var resumed_history_key_frame_asks_next: bool = false;
 const resumed_history_notice: types.SemanticNotice = .{
     .topic = "session",
     .tone = .information,
@@ -8152,6 +8171,9 @@ const ResumeGrowth = enum {
     /// A notice in the transcript right after the last history row is
     /// written, as a restored prompt's notice lands.
     notice_after_handoff,
+    /// Text typed into the composer after the first frame, read as terminal
+    /// input is.
+    key_typed,
 };
 
 /// The resumed flow's first frame committed and no history row is owed.
@@ -8221,6 +8243,11 @@ fn publishResumedHistory(
         }
         if (frame_rows.items.len == 1) switch (growth) {
             .none, .notice_after_handoff => {},
+            .key_typed => {
+                try app.input_runtime.edit_state.setText(alloc, resumed_history_typed);
+                app.shell.render_requests.noteInputRead();
+                app.shell.render_requests.request(.footer);
+            },
             .prompt_card => app.agent().submission.pending = .{ .draft = .{
                 .turn_id = 1,
                 .prompt = try alloc.dupe(u8, resumed_history_prompt),
@@ -8234,7 +8261,12 @@ fn publishResumedHistory(
         };
         const rows_before = std.mem.count(u8, scrollback.items, "\n");
         app.shell.render_requests.request(.transcript);
+        const fed_before = vt_emulator.test_fed_bytes;
         try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        if (growth == .key_typed and frame_rows.items.len == 1) {
+            resumed_history_key_frame_fed = vt_emulator.test_fed_bytes - fed_before;
+            resumed_history_key_frame_asks_next = app.shell.render_requests.pending_reasons.contains(.transcript);
+        }
         const bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
         defer alloc.free(bytes);
         try feedRewritePublicationFrame(alloc, &physical, &scrollback, bytes);
@@ -8265,6 +8297,7 @@ fn publishResumedHistory(
         .prompt_card => resumed_history_prompt,
         .taller_composer => "COMPOSER_LINE_THREE",
         .notice_after_handoff => "RESTORED_NOTICE",
+        .key_typed => resumed_history_typed,
     };
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, grown));
     try std.testing.expect(std.mem.find(u8, text, grown).? > last_row_end);
@@ -8302,6 +8335,27 @@ test "core.app_render_runtime a composer of several lines while resumed history 
 
     // No prompt was sent; the footer grew all the same.
     try expectHistoryRightAfterFirstFrame(frame_rows.items);
+}
+
+test "core.app_render_runtime a key read while resumed history is owed shows in a frame that writes no history row" {
+    const alloc = std.testing.allocator;
+    var frame_rows: std.ArrayList(u32) = .empty;
+    defer frame_rows.deinit(alloc);
+    var frame_bytes: std.ArrayList(usize) = .empty;
+    defer frame_bytes.deinit(alloc);
+    errdefer std.debug.print("rows per frame: {any} key frame fed: {d}\n", .{ frame_rows.items, resumed_history_key_frame_fed });
+    // About 37 KiB of history: one byte budget, and more than a frame that
+    // shows input feeds to prove the screen.
+    try publishResumedHistory(alloc, .key_typed, .{ .rows = 600, .filler = 60 }, &frame_rows, &frame_bytes);
+
+    // The first frame shows the view, the key's frame writes no history and
+    // feeds no more than a screen's worth, and the next frame goes on.
+    try std.testing.expectEqual(@as(u32, 0), frame_rows.items[0]);
+    try std.testing.expectEqual(@as(u32, 0), frame_rows.items[1]);
+    try std.testing.expect(frame_rows.items[2] > 0);
+    try std.testing.expect(resumed_history_key_frame_fed < 16 * 1024);
+    // It asks for the next frame itself, so the fill goes on with no key.
+    try std.testing.expect(resumed_history_key_frame_asks_next);
 }
 
 test "core.app_render_runtime a notice right after resumed history is written leaves every history row in scrollback" {
