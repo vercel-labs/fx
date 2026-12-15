@@ -1166,6 +1166,11 @@ fn executeRegisteredTool(
 /// run only their host's tools, leaves the file handler out.
 const bridge_file_changes = tool_bridge.supported and builtin_tools_built;
 
+/// Whether this build serves the bash tool's bridged operations: skills, agents,
+/// the web, and the rest of `fx tool`. Only fx's own tools have a bash tool, so
+/// a build without them, such as libfx, leaves this code out.
+const bridge_bash_tool_operations = tool_bridge.supported and builtin_tools_built;
+
 /// A permission check and MCP call over one context: this tool call's own,
 /// for `toolbox {run}`, or one an agent built for one `fx mcp call` request
 /// (`AgentBridge`) (`src/core/tool_bridge/capability.zig`).
@@ -1184,7 +1189,7 @@ const McpCallBridgeState = struct {
             .context = @ptrCast(self),
             .authorize_fn = authorizeBridgeCall,
             .authorize_file_fn = if (comptime bridge_file_changes) (if (self.file_ops) authorizeBridgeFile else null) else null,
-            .authorize_bash_tool_fn = if (comptime tool_bridge.supported) (if (self.file_ops) authorizeBridgeBashTool else null) else null,
+            .authorize_bash_tool_fn = if (comptime bridge_bash_tool_operations) (if (self.file_ops) authorizeBridgeBashTool else null) else null,
             .call_fn = runBridgeCall,
             .lookup_fn = lookupBridge,
         };
@@ -2323,13 +2328,13 @@ fn runBridgeCall(
     cancel: *std.atomic.Value(bool),
 ) anyerror!mcp_call_capability.CallOutcome {
     const state: *McpCallBridgeState = @ptrCast(@alignCast(raw));
-    // A file change exists only where this build serves one (`bridge_file_changes`), and a bash-tool operation only where the bridge does (`tool_bridge.supported`).
+    // A file change exists only where this build serves one (`bridge_file_changes`), and a bash-tool operation only where it serves those (`bridge_bash_tool_operations`).
     if (comptime tool_bridge.supported) {
         if (allowed.prepared) |prepared| {
             const authority: *BridgeAuthority = @ptrCast(@alignCast(prepared));
             return switch (authority.*) {
                 .file => |*file_auth| if (comptime bridge_file_changes) runBridgeFileCall(state.runtime, arena, request_id, file_auth, cancel) else unreachable,
-                .bash_tool => |*tool_auth| runBridgeBashToolCall(tool_auth.ctx, arena, request_id, tool_auth.operation, tool_auth.tool_call, tool_auth.refusal, tool_auth.usage, cancel),
+                .bash_tool => |*tool_auth| if (comptime bridge_bash_tool_operations) runBridgeBashToolCall(tool_auth.ctx, arena, request_id, tool_auth.operation, tool_auth.tool_call, tool_auth.refusal, tool_auth.usage, cancel) else unreachable,
             };
         }
     }
