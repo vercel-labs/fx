@@ -460,13 +460,15 @@ tmuxTest("killLiveTmuxSessions still kills every session of a server whose list-
   }
 }, 30_000);
 
-// When TmuxSession.create fails to start the session, its cleanup kill-session
-// calls have the same time limit as a kill's, so a tmux that blocks cannot hang
-// the test process (FXC-4602). Bun's execFileSync keeps the PATH it started
-// with, so a child Bun process starts with a fake tmux first on its PATH: it
-// fails the session's start, blocks on every kill-session, and runs the rest
-// with the real tmux.
-tmuxTest("TmuxSession.create's cleanup goes on past a tmux kill-session that blocks", async () => {
+// When TmuxSession.create fails to start the session, each tmux call of its
+// cleanup, the set-option that restores the server's history limit and both
+// kill-session calls, has the same time limit as a kill's, so a tmux that
+// blocks cannot hang the test process (FXC-4602, FXC-4680). Bun's
+// execFileSync keeps the PATH it started with, so a child Bun process starts
+// with a fake tmux first on its PATH: it fails the session's start, blocks on
+// every other set-option and kill-session, and runs the rest with the real
+// tmux.
+tmuxTest("TmuxSession.create's cleanup goes on past tmux cleanup calls that block", async () => {
   const realTmux = Bun.which("tmux");
   expect(realTmux).not.toBeNull();
   const dir = mkdtempSync(join(tmpdir(), "fx-create-block-"));
@@ -477,12 +479,10 @@ tmuxTest("TmuxSession.create's cleanup goes on past a tmux kill-session that blo
       fakeTmux,
       [
         "#!/bin/sh",
-        'for arg in "$@"; do',
-        '  case "$arg" in',
-        "    kill-session) exec sleep 30 ;;",
-        "    -x) exit 1 ;;",
-        "  esac",
-        "done",
+        'case " $* " in',
+        '  *" new-session "*" -x "*) exit 1 ;;',
+        '  *" set-option "*|*" kill-session "*) exec sleep 30 ;;',
+        "esac",
         `exec ${shellQuote(realTmux!)} "$@"`,
         "",
       ].join("\n"),
