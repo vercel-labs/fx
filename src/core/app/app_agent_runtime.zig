@@ -267,7 +267,7 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             gateway_chat_url: []const u8,
         ) Allocator.Error!tool_runtime.Context {
-            const authority = childToolAuthority(agent) orelse ToolAuthorityView{
+            const authority = childToolAuthority(app, agent) orelse ToolAuthorityView{
                 .mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode,
                 // An instance's approvals sit in a list that every agent's
                 // worker adds to, so a call that reads them takes a copy
@@ -336,7 +336,7 @@ pub fn Runtime(comptime App: type) type {
         /// call. When the copy cannot be made the call sees `own` alone and
         /// asks for the rest.
         pub fn mergeLiveGrants(app: *App, agent: *AppAgent, arena: Allocator, own: []const PermissionGrant) []const PermissionGrant {
-            if (childToolAuthority(agent) != null) return own;
+            if (childRun(agent) != null) return own;
             return app_permission_runtime.Runtime(App).copyGrantsAfter(app, agent, arena, own) catch own;
         }
 
@@ -364,11 +364,11 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// A subagent's tools work under its run's admission, never main's
-        /// permission engine.
-        fn childToolAuthority(agent: *AppAgent) ?ToolAuthorityView {
+        /// permission engine, in the mode chosen on its own screen if any.
+        fn childToolAuthority(app: *App, agent: *AppAgent) ?ToolAuthorityView {
             const run = childRun(agent) orelse return null;
             return .{
-                .mode = (if (comptime agents.hasAgentField(App, "permission_mode")) agent.permission_mode else null) orelse
+                .mode = app_permission_runtime.Runtime(App).screenModeOf(app, agent) orelse
                     run.admission.permission_mode,
                 .grants = run.admission.grants,
                 .rules = run.admission.rules,
@@ -680,7 +680,7 @@ pub fn Runtime(comptime App: type) type {
         fn toolboxMcpMenu(app: *App, agent: *AppAgent, arena: Allocator) !ToolboxMcpMenu {
             if (comptime !@hasDecl(App, "mcpServerNames")) return .{};
             var menu: ToolboxMcpMenu = .{};
-            const child_authority = childToolAuthority(agent);
+            const child_authority = childToolAuthority(app, agent);
             menu.servers = if (childRun(agent)) |run|
                 try subagent_agent_adapter.viewServerNames(arena, if (run.admission.mcp_view) |*view| view else null)
             else
@@ -4587,6 +4587,84 @@ test "a subagent's toolbox menu lists only the MCP servers of its admission and 
     try std.testing.expectEqualStrings("docs", menu.servers[0]);
     try std.testing.expectEqualStrings("docs", app.menu_servers.items);
     try std.testing.expectEqualStrings("admitted-deny", app.read_rule_patterns.items);
+}
+
+test "a subagent's toolbox menu reads the mode chosen on its own screen under the authority lock" {
+    const ScreenModeApp = struct {
+        main_agent: struct {
+            permission_mode: ?PermissionMode = null,
+            child_run: ?agents.ChildRun = null,
+        } = .{},
+        permission_engine: permissions.PermissionEngine = .{},
+        permission_state: struct {
+            /// Stands for `setMode` on the UI thread: the full access it
+            /// holds the lock to set lands before a reader takes the lock,
+            /// and the ask it waits to set lands when the reader lets go.
+            authority_mutex: struct {
+                mode: *?PermissionMode = undefined,
+                held: bool = false,
+
+                pub fn lockUncancelable(self: *@This(), _: std.Io) void {
+                    self.mode.* = .yolo;
+                    self.held = true;
+                }
+
+                pub fn unlock(self: *@This(), _: std.Io) void {
+                    self.held = false;
+                    self.mode.* = .ask;
+                }
+            } = .{},
+        } = .{},
+        menu_rule_count: ?usize = null,
+        menu_found_authority_held: bool = false,
+
+        pub fn mcpServerNames(_: *@This(), _: Allocator) ![]const []const u8 {
+            return &.{};
+        }
+
+        pub fn mcpMenuTools(self: *@This(), _: Allocator, _: []const []const u8, rules: types.PermissionRuleSet) []const toolbox.ServerTools {
+            self.menu_rule_count = rules.rules.len;
+            self.menu_found_authority_held = self.permission_state.authority_mutex.held;
+            return &.{};
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var app: ScreenModeApp = .{};
+    app.permission_state.authority_mutex.mode = &app.main_agent.permission_mode;
+
+    var admission_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("mcp_docs_*"),
+        .pattern = @constCast("admitted-deny"),
+        .action = .deny,
+    }};
+    var admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = "parent",
+        .source_id = "parent",
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .auto,
+        .rules = .{ .rules = &admission_rules },
+    });
+    const child_id = alloc.dupe(u8, "child") catch |err| {
+        admission.deinit(alloc);
+        return err;
+    };
+    app.main_agent.child_run = .{
+        .child_id = child_id,
+        .admission = admission,
+        .authority_resolver = undefined,
+    };
+    defer app.main_agent.child_run.?.deinit(alloc);
+
+    _ = try Runtime(ScreenModeApp).toolboxMcpMenu(&app, &app.main_agent, arena_state.allocator());
+
+    // Full access, set under the lock, reads no MCP rules.
+    try std.testing.expectEqual(@as(?usize, 0), app.menu_rule_count);
+    try std.testing.expect(!app.menu_found_authority_held);
+    try std.testing.expect(!app.permission_state.authority_mutex.held);
 }
 
 test "app direct ask delivers semantic presentation through the runtime sink" {
