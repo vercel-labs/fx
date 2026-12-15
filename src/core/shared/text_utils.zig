@@ -983,6 +983,45 @@ pub fn maskSecretsInto(out: []u8, text: []const u8) []const u8 {
     return maskSecretsIntoScan(out, text).masked;
 }
 
+/// The end of what `maskSecrets` returns for `text`: its last `out.len`
+/// bytes, or all of it when it is shorter. Unlike `maskSecretsInto`, it
+/// reads all of `text`, so a caller bounds `text` for a bounded cost. A
+/// result as long as `out` may start inside a marker or a UTF-8 sequence,
+/// and it holds no secret byte. It allocates nothing, takes no lock, and
+/// logs nothing.
+pub fn maskSecretsTailInto(out: []u8, text: []const u8) []const u8 {
+    var tail: TailKeeper = .{ .out = out };
+    var spans: SecretSpans = .{ .text = text };
+    var written: usize = 0;
+    while (spans.next()) |span| {
+        tail.write(text[written..span.prefix_end]);
+        tail.write(redaction_marker);
+        written = span.prefix_end + span.value_len;
+    }
+    tail.write(text[written..]);
+    return tail.finish();
+}
+
+/// Keeps the last `out.len` bytes written to it, in a ring.
+const TailKeeper = struct {
+    out: []u8,
+    total: usize = 0,
+
+    fn write(self: *TailKeeper, bytes: []const u8) void {
+        if (self.out.len > 0) {
+            const skipped = bytes.len -| self.out.len;
+            for (bytes[skipped..], self.total + skipped..) |byte, at| self.out[at % self.out.len] = byte;
+        }
+        self.total += bytes.len;
+    }
+
+    fn finish(self: *TailKeeper) []const u8 {
+        if (self.total <= self.out.len) return self.out[0..self.total];
+        if (self.out.len > 0) std.mem.rotate(u8, self.out, self.total % self.out.len);
+        return self.out;
+    }
+};
+
 /// What `maskSecretsIntoScan` wrote, and how far its span search read in `text`.
 const IntoScan = struct { masked: []const u8, searched_to: usize };
 
@@ -1152,6 +1191,27 @@ test "maskSecretsInto output is a prefix of maskSecrets with no secret body at e
                     try std.testing.expect(std.mem.find(u8, got, redaction_marker) != null);
                 }
             }
+        }
+    }
+}
+
+test "maskSecretsTailInto keeps the end of the masked text at every buffer size" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var buf: [256]u8 = undefined;
+    const texts = [_][]const u8{
+        "token=1 token=1 token=1 done",
+        "mysql -p1 -p1 -p1 done",
+        "no secret at all",
+        "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz0123456789ABCD done",
+        "export GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789\n\u{1F600} end",
+        "",
+    };
+    for (texts) |text| {
+        const want = try maskSecrets(arena_state.allocator(), text);
+        for (0..buf.len + 1) |size| {
+            const got = maskSecretsTailInto(buf[0..size], text);
+            try std.testing.expectEqualStrings(want[want.len -| size..], got);
         }
     }
 }
