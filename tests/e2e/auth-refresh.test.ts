@@ -626,7 +626,7 @@ for (const provider of ["codex", "grok"] as const) {
       const tokenStart = 236;
       const secondTokenStart = 580;
       const kept = 597 - secondTokenStart;
-const fake = startFakeSubscription(provider, fresh, async () => {}, (request) => {
+      const fake = startFakeSubscription(provider, fresh, async () => {}, (request) => {
         const token = (request.headers.get("authorization") ?? "").replace(/^Bearer /, "");
         const first = `${"x".repeat(tokenStart - detailPrefix.length - 1)} ${token} `;
         const message = `${first}${"x".repeat(secondTokenStart - detailPrefix.length - first.length - 1)} ${token} ${"y".repeat(40)}`;
