@@ -192,6 +192,20 @@ Do not scatter help text or argument parsing across multiple files.
 
 Use the `fx-cli-shape` skill (`.fx/skills/fx-cli-shape/SKILL.md`) when you add, rename, remove, or review a user-facing control: a command, argument, flag, setting, env var, slash command, JSON output field, or exit code. It covers which mechanism to use, the name on every surface, and the controls that need a maintainer's approval.
 
+## Architecture direction
+
+fx is moving to the layout in `docs/architecture.md`. Only pull requests with the `architecture` label do that work.
+
+In every other pull request:
+
+* Do not create the new folders `src/host/`, `src/libfx/`, `src/frontend/`, or `src/bindings/`, do not move files into or out of them, and do not move a file listed in `scripts/architecture_move_map.txt`. Normal edits to files that are already there are fine. The `arch-v2` workflow runs `scripts/check-architecture-lane.sh` to catch this, but the script sees a move only when git detects it as a rename. The rule also covers a file that is deleted and added again somewhere else.
+
+* Do not add an import that `scripts/check-architecture-ratchet.sh` counts: from `src/ui/` into the engine, or from the engine into `src/ui/` or `src/core/app/`. The `arch-v2` workflow runs it. If the change needs such an import, stop and say so.
+
+* Keep engine logic and screen code in separate files.
+
+* If the task seems to need an architecture move, file it in the Linear project `fx-architect-v2` and finish the task without the move.
+
 ## Configuration and State
 
 Profile configuration and runtime state lives under `~/.fx/`. Project `.fx.json` contains committed project defaults only.
