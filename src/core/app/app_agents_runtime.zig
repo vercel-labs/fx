@@ -521,9 +521,14 @@ test "a closed first instance reads no fast mode from the instance on show" {
 test "the notice for a message dropped while fx waits to restart never says fx restarts" {
     const NoticeApp = struct {
         alloc: std.mem.Allocator,
+        main_agent: agents.Agent = .{},
         topic: std.ArrayList(u8) = .empty,
         body: std.ArrayList(u8) = .empty,
         count: usize = 0,
+
+        pub fn agent(self: *@This()) *agents.Agent {
+            return &self.main_agent;
+        }
 
         pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
             self.count += 1;
@@ -535,7 +540,7 @@ test "the notice for a message dropped while fx waits to restart never says fx r
     defer app.topic.deinit(std.testing.allocator);
     defer app.body.deinit(std.testing.allocator);
 
-    try Runtime(NoticeApp).noteMessageDroppedForRestart(&app, "app", 12);
+    try Runtime(NoticeApp).noteMessageDroppedForRestart(&app, &app.main_agent, "app", 12);
     try std.testing.expectEqual(@as(usize, 1), app.count);
     try std.testing.expectEqualStrings("update", app.topic.items);
     try std.testing.expectEqualStrings("a message from app came while fx waits to restart and was not delivered", app.body.items);
@@ -1673,11 +1678,13 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Runs `body`, an answer or a cancel, in the context of the subagent
-        /// whose question the instance's screen shows, so the answer reaches
-        /// its worker and joins its conversation. False when the question is
-        /// the instance's own.
-        pub fn answerLentQuestion(app: *App, comptime body: fn (*App, *AppAgent) anyerror!void) !bool {
-            const child = returnQuestion(app) orelse return false;
+        /// whose question `agent`'s prompt shows, so the answer reaches its
+        /// worker and joins its conversation. False when the question is
+        /// `agent`'s own, also while another instance shows a lent one.
+        pub fn answerLentQuestion(app: *App, agent: *AppAgent, comptime body: fn (*App, *AppAgent) anyerror!void) !bool {
+            const asker = app.question_lender orelse return false;
+            if (agent != rootInstance(app, asker)) return false;
+            const child = returnQuestion(app).?;
             const Answer = struct {
                 fn run(_: void, a: *App, lender: *agents.Agent) anyerror!void {
                     try body(a, lender);
@@ -4191,10 +4198,16 @@ pub fn Runtime(comptime App: type) type {
         /// posted (`App.postAgentMessage`). A delivery stays in the list until
         /// its agent's worker has it, so mail is always in the list or in the
         /// worker's queue, and `handoffMailWaiting` never misses it. One whose
-        /// agent is gone is dropped; a report stays owed in the log.
+        /// agent is gone is dropped; a report stays owed in the log. A message
+        /// to a hidden agent waits while a scrollback handoff is pending
+        /// (`deliveryWaitsForHandoff`), and the deliveries after it wait too.
         fn deliverReports(app: *App) void {
             while (oldestReport(app)) |post| {
                 if (subagent_delivery_test_controls.deferred(post.child_id)) return;
+                if (deliveryWaitsForHandoff(app, post)) {
+                    debug_trace.eventf("host", "child_delivery_deferred", .{}, "child={s} kind={s} reason=scrollback_handoff_pending", .{ post.child_id, @tagName(post.kind) });
+                    return;
+                }
                 deliverReport(app, post) catch |err| {
                     debug_trace.eventf("host", "child_delivery_dropped", .{}, "child={s} work_id={s} kind={s} reason={s}", .{ post.child_id, post.work_id, @tagName(post.kind), @errorName(err) });
                 };
@@ -4351,21 +4364,31 @@ pub fn Runtime(comptime App: type) type {
             app.postAgentMessage(target, text, .child, if (message) .message else .report) catch |err| {
                 // A message that came after its receiver began to stop for
                 // fx's restart is not kept across it.
-                if (err == error.ReceiverRestarting) try noteMessageDroppedForRestart(app, sender, text.len);
+                if (err == error.ReceiverRestarting) try noteMessageDroppedForRestart(app, target, sender, text.len);
                 return err;
             };
             debug_trace.eventf("host", "child_delivery_posted", .{}, "child={s} work_id={s} kind={s}", .{ post.child_id, post.work_id, @tagName(post.kind) });
         }
 
-        /// Tells the user that a subagent's message came while fx waits to
-        /// restart and was not delivered. The trace names its size, never
-        /// its text.
-        fn noteMessageDroppedForRestart(app: *App, sender: []const u8, bytes: usize) !void {
+        /// Whether `post` waits for a pending scrollback handoff to end. A
+        /// message can be dropped for fx's restart, and its notice goes to its
+        /// receiver's own transcript (`noteMessageDroppedForRestart`), which
+        /// for a hidden receiver cannot come on the screen until then.
+        fn deliveryWaitsForHandoff(app: *App, post: *ReportPost) bool {
+            if (post.kind != .message or !app.shell.sessionScrollbackHandoffPending()) return false;
+            const receiver = receiverOf(app, post.host, post.from_owner) orelse return false;
+            return receiver != agents.screenAgentOf(app);
+        }
+
+        /// Tells the user, on `receiver`'s own transcript, that a subagent's
+        /// message came while fx waits to restart and was not delivered. The
+        /// trace names its size, never its text.
+        fn noteMessageDroppedForRestart(app: *App, receiver: *AppAgent, sender: []const u8, bytes: usize) !void {
             debug_trace.logf("upgrade", "event=held_work_dropped kind=message bytes={d} reason=upgrade_restart", .{bytes});
             if (comptime !@hasDecl(App, "writeDomainNotice")) return;
             const body = try app.alloc.print(message_dropped_for_restart_notice, .{sender});
             defer app.alloc.free(body);
-            try app.writeDomainNotice(.{ .topic = "update", .tone = .neutral, .body = body }, true);
+            try writeNoticeForAgent(app, receiver, .{ .topic = "update", .tone = .neutral, .body = body }, true);
         }
 
         /// Takes every waiting hand-off. Runs on the main loop each pass,

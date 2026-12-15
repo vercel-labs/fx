@@ -4876,10 +4876,10 @@ const App = struct {
         return self.question_lender != null;
     }
 
-    /// Runs an answer or cancel of the question on main's screen in the
-    /// context of the subagent that asked it. False for main's own question.
-    pub fn answerLentQuestion(self: *App, comptime body: fn (*App, *agents.Agent) anyerror!void) !bool {
-        return AgentsAppRuntime.answerLentQuestion(self, body);
+    /// Runs an answer or cancel of the question `agent`'s prompt shows in
+    /// the context of the subagent that asked it. False for `agent`'s own question.
+    pub fn answerLentQuestion(self: *App, agent: *agents.Agent, comptime body: fn (*App, *agents.Agent) anyerror!void) !bool {
+        return AgentsAppRuntime.answerLentQuestion(self, agent, body);
     }
 
     /// Readies the subagent on screen, if any, for a turn the user starts
@@ -13353,6 +13353,57 @@ test "onMainScreen runs with main in context and main's own transcript on the sc
     try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "WHILE_HIDDEN") == null);
 }
 
+test "an inbox answer or cancel for main's question reaches main, not the question another instance's subagent lent to that instance" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const runtime = App.AgentsAppRuntime;
+    const QuestionRt = @import("core/app/input_question_runtime.zig").QuestionRuntime(App);
+    var second_host: subagent_tool_host.Runtime = undefined;
+    const second = try addTestInstanceAgent(&app, "second");
+    const asker = try addTestChildAgent(&app, "asker");
+    second.agent.session_persistence.subagent_host = &second_host;
+    asker.parent_host = &second_host;
+    defer {
+        second.agent.session_persistence.subagent_host = null;
+        asker.parent_host = null;
+    }
+    defer for ([_]*agents.Agent{ &app.main_agent, &second.agent, &asker.agent }) |agent| agent.question_prompt.deinit(alloc);
+    const options = [_]types.QuestionOption{.{ .label = "Alpha", .description = null }};
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick one?", .options = &options }};
+    try asker.agent.question_prompt.syncFrom(alloc, &entries);
+    // The second instance is on screen and shows its own subagent's question.
+    try runtime.show(&app, second);
+    runtime.lendPrompt(&app);
+    try std.testing.expect(app.question_lender == asker);
+
+    // `applyOnMain` runs the answer and the cancel with main in context.
+    const Apply = struct {
+        fn cancel(_: void, a: *App, agent: *agents.Agent) anyerror!void {
+            try QuestionRt.cancelQuestionPrompt(a, agent);
+        }
+        fn answer(_: void, a: *App, agent: *agents.Agent) anyerror!void {
+            try std.testing.expect(try QuestionRt.submitExternalAnswers(a, agent, &.{"Alpha"}));
+        }
+    };
+    for ([_]*const fn (void, *App, *agents.Agent) anyerror!void{ Apply.cancel, Apply.answer }, [_][]const u8{ "cancel", "answer" }) |apply, name| {
+        errdefer std.debug.print("case: {s}\n", .{name});
+        try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+        const Run = struct {
+            fn run(body: *const fn (void, *App, *agents.Agent) anyerror!void, a: *App, agent: *agents.Agent) anyerror!void {
+                try body({}, a, agent);
+            }
+        };
+        try runtime.onMainScreen(&app, apply, Run.run);
+        try std.testing.expect(!app.main_agent.question_prompt.isActive());
+        try std.testing.expect(app.question_lender == asker);
+        try std.testing.expect(second.agent.question_prompt.isActive());
+        try std.testing.expect(app.screenAgent() == &second.agent);
+    }
+}
+
 test "inbox commands wait in inbox/ while a scrollback handoff is pending, also on main's own screen, and run once it ends" {
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
@@ -13398,6 +13449,52 @@ test "inbox commands wait in inbox/ while a scrollback handoff is pending, also 
     }
 }
 
+test "closing the first instance removes main's wait.json and closes the control dir, and inbox commands stay in inbox/" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try @import("core/session/session_adapter.zig").Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io);
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    app.main_agent.session_persistence.v2 = try testExitSession(alloc, &store, home, false);
+    defer if (app.main_agent.session_persistence.v2) |session| {
+        session.close();
+        app.main_agent.session_persistence.v2 = null;
+    };
+    app.control.root_dir = try std.Io.Dir.path.join(alloc, &.{ home, "control" });
+    defer app.control.deinit(alloc);
+    _ = try addTestInstanceAgent(&app, "second");
+    const Control = App.ControlAppRuntime;
+
+    // Main asks a question, so the tick writes its wait.json.
+    const options = [_]types.QuestionOption{.{ .label = "Alpha", .description = null }};
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick one?", .options = &options }};
+    try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+    Control.tick(&app);
+    const session_dir = try std.Io.Dir.path.join(alloc, &.{ "control", app.control.session_id orelse return error.TestExpectedControlSession });
+    defer alloc.free(session_dir);
+    const wait_path = try std.Io.Dir.path.join(alloc, &.{ session_dir, "wait.json" });
+    defer alloc.free(wait_path);
+    const inbox_path = try std.Io.Dir.path.join(alloc, &.{ session_dir, "inbox", "after-close.json" });
+    defer alloc.free(inbox_path);
+    try tmp.dir.access(io, wait_path, .{});
+
+    try App.AgentsAppRuntime.closeFirstInstance(&app);
+    try tmp.dir.writeFile(io, .{ .sub_path = inbox_path, .data = "not a signed command" });
+    app.control.next_poll_ms = 0;
+    Control.tick(&app);
+
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, wait_path, .{}));
+    try std.testing.expect(app.control.dirs == null);
+    try tmp.dir.access(io, inbox_path, .{});
+}
+
 test "a control dir that cannot be used says so on main's own transcript, after a pending scrollback handoff ends" {
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
@@ -13436,6 +13533,46 @@ test "a control dir that cannot be used says so on main's own transcript, after 
     try std.testing.expect(app.control.root_dir == null);
     try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, said) == null);
     try std.testing.expect(std.mem.find(u8, app.main_screen.transcript.notebook.transcript.items, said) != null);
+}
+
+test "while a scrollback handoff is pending, a control dir that cannot be opened is tried again only at the poll's pace" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try @import("core/session/session_adapter.zig").Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io);
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    app.main_agent.session_persistence.v2 = try testExitSession(alloc, &store, home, false);
+    defer {
+        app.main_agent.session_persistence.v2.?.close();
+        app.main_agent.session_persistence.v2 = null;
+    }
+    // A file where the control dir's parent must be.
+    try tmp.dir.writeFile(io, .{ .sub_path = "late-dir", .data = "" });
+    app.control.root_dir = try std.Io.Dir.path.join(alloc, &.{ home, "late-dir", "control" });
+    defer app.control.deinit(alloc);
+    const Control = App.ControlAppRuntime;
+    app.shell.pending_session_scrollback_handoff = test_pending_handoff;
+    defer app.shell.pending_session_scrollback_handoff = null;
+
+    Control.tick(&app);
+    try std.testing.expect(app.control.dirs == null);
+    // The folder can be made now, but the next tick comes before the poll's
+    // interval has passed, so it does not try.
+    try tmp.dir.deleteFile(io, "late-dir");
+    try tmp.dir.createDirPath(io, "late-dir");
+    Control.tick(&app);
+    try std.testing.expect(app.control.dirs == null);
+
+    app.control.next_poll_ms = 0;
+    Control.tick(&app);
+    try std.testing.expect(app.control.dirs != null);
 }
 
 /// A scrollback handoff that still has rows to write, for tests.
@@ -17777,6 +17914,44 @@ test "a subagent's message to an agent that stops for fx's restart is refused be
     // Once its receiver stops for the restart, the sender hears it at once.
     App.AgentsAppRuntime.requestYields(&app);
     try std.testing.expectError(error.ReceiverRestarting, App.AgentsAppRuntime.reserveMessagePlace(&app, &reporter, false));
+}
+
+test "a message dropped for fx's restart says so on its hidden receiver's own transcript, once a pending scrollback handoff ends" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    var reporter: subagent_tool_host.Runtime = undefined;
+    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    const child = try addReportTarget(&app, "child-1", &reporter, &resolver);
+    defer App.AgentsAppRuntime.shutdownChildren(&app);
+    defer child.agent.session_persistence.subagent_host = null;
+    const Runtime = App.AgentsAppRuntime;
+    // The notice wraps at the shell's width, so this is its first line.
+    const said = "a message from worker came while fx waits to restart";
+
+    // Main is on screen, and the message's receiver is hidden and stops for
+    // the restart, so the message is dropped and its notice is the
+    // receiver's, which cannot come on the screen while the handoff is pending.
+    Runtime.requestYields(&app);
+    try app_agents_runtime.postDelivery(&app.child_handoffs, &reporter, .{ .message = .{
+        .to = .owner,
+        .agent = "worker",
+        .child_id = "c1",
+        .text = "A_MESSAGE",
+    } }, null);
+    app.shell.pending_session_scrollback_handoff = test_pending_handoff;
+    Runtime.takePosts(&app);
+    app.shell.pending_session_scrollback_handoff = null;
+    try std.testing.expect(Runtime.handoffMailWaiting(&app, &child.agent));
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, said) == null);
+
+    Runtime.takePosts(&app);
+    try std.testing.expect(!Runtime.handoffMailWaiting(&app, &child.agent));
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, said) == null);
+    try std.testing.expect(std.mem.find(u8, child.screen.transcript.notebook.transcript.items, said) != null);
+    try std.testing.expect(app.screenAgent() == &app.main_agent);
 }
 
 /// A subagent that owns the host `reporter`, with a run installed so that a
