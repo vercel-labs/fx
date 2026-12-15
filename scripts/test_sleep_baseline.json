@@ -28,7 +28,7 @@
   "src/core/execution/command_runner.zig": 14,
   "src/core/execution/process_tree.zig": 2,
   "src/core/gateway/gateway_provider.zig": 2,
-  "src/core/hosts/native_keychain.zig": 3,
+  "src/core/hosts/native_keychain.zig": 2,
   "src/core/images/clipboard_read.zig": 3,
   "src/core/images/image_commands.zig": 2,
   "src/core/indexer/scan.zig": 1,

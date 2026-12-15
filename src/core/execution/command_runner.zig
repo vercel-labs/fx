@@ -590,12 +590,19 @@ const ChildWaiter = struct {
     }
 
     fn waitMain(self: *ChildWaiter) void {
-        self.result = self.child.wait(self.io);
-        // Right after the reap, so no stop names the id once it is free.
-        if (self.door_slot) |slot| process_group.release(slot);
+        self.result = self.waitForChild();
         self.completed_ms = io_mod.milliTimestamp();
         self.ready.store(true, .release);
         self.done.set(self.io);
+    }
+
+    /// A listed child's listing ends once it exited and before it is reaped,
+    /// so no stop names its id once the id is free.
+    fn waitForChild(self: *ChildWaiter) std.process.Child.WaitError!std.process.Child.Term {
+        const slot = self.door_slot orelse return self.child.wait(self.io);
+        return process_group.waitAndReapBlocking(self.io, self.child, slot) catch |err| switch (err) {
+            error.WaitFailed => error.Unexpected,
+        };
     }
 
     fn isReady(self: *const ChildWaiter) bool {
@@ -8332,6 +8339,38 @@ fn runReadyWaiterAbortCase(alloc: Allocator, pgid: std.posix.pid_t, child: *std.
     try std.testing.expectEqual(true, eof_reached);
     try goneCheck(bg_pid, fail_at);
     bg_alive = false;
+}
+
+test "a command's waiter ends the child's listing at the process door before it reaps the child" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const Seen = struct {
+        var reaped: std.atomic.Value(bool) = .init(false);
+        var listed_at_reap: std.atomic.Value(bool) = .init(true);
+
+        fn atReap(pid: std.posix.pid_t) void {
+            listed_at_reap.store(process_group.stopOfListedForTest(pid) != null, .seq_cst);
+            reaped.store(true, .seq_cst);
+        }
+    };
+    process_group.test_before_reap = &Seen.atReap;
+    defer process_group.test_before_reap = null;
+    const io = io_mod.getIo();
+    const spawned = try process_group.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "exit 6" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }, .{});
+    var child = spawned.child;
+    defer process_group.killAndReap(&child, spawned.slot, "test child");
+
+    var waiter = ChildWaiter.init(&child);
+    waiter.door_slot = spawned.slot;
+    try waiter.start();
+    waiter.done.waitUncancelable(io);
+    try std.testing.expectEqual(std.process.Child.Term{ .exited = 6 }, try waiter.awaitReady());
+    try std.testing.expect(Seen.reaped.load(.seq_cst));
+    try std.testing.expect(!Seen.listed_at_reap.load(.seq_cst));
 }
 
 test "ProcessObserver.abort terminates remaining process group even when waiter is already ready" {

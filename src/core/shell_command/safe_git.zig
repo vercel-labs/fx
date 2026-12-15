@@ -1424,13 +1424,12 @@ fn runBoundedWithStderr(
         else => return .{ .result = .{ .failed = .spawn_failed } },
     };
     var child = spawned.child;
-    var finished = false;
+    // A git left running gets SIGTERM, so it removes its lock files, while
+    // it is listed, and is reaped once its listing ended; one the wait
+    // reaped has no id left.
     defer {
-        if (!finished) terminateGroup(&child);
-        // Before the kill below reaps a child left running; one the wait
-        // reaped was released there.
-        process_group.release(spawned.slot);
-        child.kill(io);
+        process_group.terminateAndReap(&child, spawned.slot, "capture git");
+        process_group.closePipes(io, &child);
     }
 
     var buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
@@ -1469,15 +1468,13 @@ fn runBoundedWithStderr(
         },
         else => return .{ .result = .{ .failed = .read_failed } },
     };
-    const term = child.wait(io) catch |err| switch (err) {
+    const term = process_group.waitAndReap(io, &child, spawned.slot) catch |err| switch (err) {
         error.Canceled => {
             io.recancel();
             return .{ .result = .{ .failed = .cancelled } };
         },
-        else => return .{ .result = .{ .failed = .read_failed } },
+        error.WaitFailed => return .{ .result = .{ .failed = .read_failed } },
     };
-    process_group.release(spawned.slot);
-    finished = true;
     const stdout = try reader.toOwnedSlice(0);
     const stderr = try reader.toOwnedSlice(1);
     switch (term) {
@@ -1504,25 +1501,6 @@ fn writeInput(io: std.Io, path: []const u8, bytes: []const u8) !void {
     defer file.close(io);
     errdefer std.Io.Dir.deleteFileAbsolute(io, path) catch |err| keepCancel(io, err);
     try file.writeStreamingAll(io, bytes);
-}
-
-/// Sends SIGTERM to the child's process group, which includes any filter git
-/// started, then SIGCONT: the group runs in the background of fx's terminal,
-/// so a member stopped by reading it would otherwise never act on SIGTERM and
-/// `child.kill` would wait for it forever.
-fn terminateGroup(child: *std.process.Child) void {
-    // A block, not an early return: the signal names do not exist on hosts
-    // without process groups, such as WASI, and Zig checks code after a
-    // comptime return.
-    if (comptime has_process_groups) {
-        const pid = child.id orelse return;
-        for ([_]std.posix.SIG{ .TERM, .CONT }) |signal| {
-            std.posix.kill(-pid, signal) catch |err| switch (err) {
-                error.ProcessNotFound => return,
-                else => debug_trace.logf("core", "capture git group signal failed sig={t} err={s}", .{ signal, @errorName(err) }),
-            };
-        }
-    }
 }
 
 test "git version check requires 2.25 and reads vendor suffixes" {
@@ -2477,6 +2455,69 @@ test "safe git capture store stops a slow trusted filter at its deadline" {
     // The next capture runs normally once the slow filter is gone.
     try repo.write("repo/.gitattributes", "");
     _ = try fixture.ok(.{ .add_remove = &.{ "a.txt", ".gitattributes" } });
+}
+
+/// What the process door's test hooks saw for a bounded git run: whether the
+/// kill and the collect came, and whether the door still listed the child at
+/// each.
+const BoundedDoorSeen = struct {
+    var kill_seen: std.atomic.Value(bool) = .init(false);
+    var listed_at_kill: std.atomic.Value(bool) = .init(false);
+    var reap_seen: std.atomic.Value(bool) = .init(false);
+    var listed_at_reap: std.atomic.Value(bool) = .init(true);
+
+    fn arm() void {
+        kill_seen.store(false, .seq_cst);
+        listed_at_kill.store(false, .seq_cst);
+        reap_seen.store(false, .seq_cst);
+        listed_at_reap.store(true, .seq_cst);
+        process_group.test_before_kill = &atKill;
+        process_group.test_before_reap = &atReap;
+    }
+
+    fn disarm() void {
+        process_group.test_before_kill = null;
+        process_group.test_before_reap = null;
+    }
+
+    fn atKill(pid: std.posix.pid_t) void {
+        listed_at_kill.store(process_group.stopOfListedForTest(pid) != null, .seq_cst);
+        kill_seen.store(true, .seq_cst);
+    }
+
+    fn atReap(pid: std.posix.pid_t) void {
+        listed_at_reap.store(process_group.stopOfListedForTest(pid) != null, .seq_cst);
+        reap_seen.store(true, .seq_cst);
+    }
+};
+
+test "a bounded git run ends its child's listing before it collects the child" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var env = std.process.Environ.Map.init(arena_state.allocator());
+    try env.put("PATH", "/usr/bin:/bin");
+    BoundedDoorSeen.arm();
+    defer BoundedDoorSeen.disarm();
+
+    const outcome = try runBounded(arena_state.allocator(), &.{ "/bin/sh", "-c", "printf ok" }, "/", &env, null, null, .{});
+    try std.testing.expectEqualStrings("ok", outcome.ok);
+    try std.testing.expect(BoundedDoorSeen.reap_seen.load(.seq_cst));
+    try std.testing.expect(!BoundedDoorSeen.listed_at_reap.load(.seq_cst));
+}
+
+test "a bounded git run stopped at its deadline is ended while it is listed and collected after its listing ended" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var env = std.process.Environ.Map.init(arena_state.allocator());
+    try env.put("PATH", "/usr/bin:/bin");
+    BoundedDoorSeen.arm();
+    defer BoundedDoorSeen.disarm();
+
+    try expectFailure(.timeout, try runBounded(arena_state.allocator(), &.{ "/bin/sh", "-c", "exec sleep 30" }, "/", &env, null, null, .{ .timeout_ms = 100 }));
+    try std.testing.expect(BoundedDoorSeen.kill_seen.load(.seq_cst));
+    try std.testing.expect(BoundedDoorSeen.listed_at_kill.load(.seq_cst));
+    try std.testing.expect(BoundedDoorSeen.reap_seen.load(.seq_cst));
+    try std.testing.expect(!BoundedDoorSeen.listed_at_reap.load(.seq_cst));
 }
 
 test "safe git capture store ends a running git when its cancel flag is set" {

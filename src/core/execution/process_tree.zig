@@ -9,6 +9,7 @@ const io_mod = @import("../shared/io.zig");
 const process_identity = @import("process_identity.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
+const testing_child_signal = @import("../shared/testing_child_signal.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -1796,6 +1797,48 @@ test "a child is held until it is collected, and no other pid is" {
     try std.testing.expect(!childHeldUntilCollected(-1));
 }
 
+test "a child that exited is held until it is collected, though SIGCHLD is ignored" {
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "exit 0" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    const pid = child.id.?;
+    _ = try waitUntilExitedUncollected(pid);
+
+    // The state macOS leaves fx in when a parent that ignored SIGCHLD started
+    // it: the action says ignored, and the kernel still keeps the exited
+    // child. Linux keeps a child that exited before the action was set.
+    const ignored = testing_child_signal.IgnoredChildSignal.begin();
+    const uncollected = exitedChildIsUncollected(pid);
+    const held = childHeldUntilCollected(pid);
+    ignored.restore();
+    if (builtin.target.os.tag == .linux) try std.testing.expect(uncollected);
+    try std.testing.expectEqual(uncollected, held);
+    if (uncollected) _ = try child.wait(io);
+}
+
+test "a wait that saw a stop goes back to a blocking wait once the child has nothing to report" {
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    // A child that runs and was never stopped. It ends by itself, so a wait
+    // that looks until the child exits comes back too, and late.
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "sleep", "2" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer child.kill(io);
+    const pid = child.id.?;
+
+    waitWhileStopped(pid);
+    try std.testing.expect(childIsRunning(pid));
+}
+
 test "the kernel collects exited children itself only while SIGCHLD is ignored or SA_NOCLDWAIT is set" {
     if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
     const empty = std.posix.sigemptyset();
@@ -1916,14 +1959,21 @@ pub fn waitUntilExitedUncollected(pid: std.posix.pid_t) !ChildEnd {
 /// Whether `pid` is a child of this process that the kernel keeps until this
 /// process collects it, while it runs, while it exits, and after it has
 /// exited, so that `pid` names no other process until then. It is false for
-/// a pid that is no child of this process or was collected already, and
-/// while SIGCHLD is ignored, which fx keeps from a parent that ignored it:
-/// the kernel then collects an exited child itself and frees its pid at once.
-/// It collects nothing.
+/// a pid that is no child of this process or was collected already, and for
+/// a running child while SIGCHLD is ignored, which fx keeps from a parent
+/// that ignored it: the kernel may then collect the child itself when it
+/// exits and free its pid at once. A child that exited and is not collected
+/// is held whatever the SIGCHLD action says: macOS keeps an ignored SIGCHLD
+/// across exec but not the collection that goes with it, and no kernel
+/// collects a child that exited before SIGCHLD was ignored. It collects
+/// nothing.
 pub fn childHeldUntilCollected(pid: std.posix.pid_t) bool {
     if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return false;
-    if (kernelCollectsExitedChildren()) return false;
-    return peekChild(pid) != .none;
+    return switch (peekChild(pid)) {
+        .exited => true,
+        .running, .stopped => !kernelCollectsExitedChildren(),
+        .none => false,
+    };
 }
 
 /// Whether the kernel collects this process's exited children itself instead
@@ -1970,11 +2020,14 @@ pub fn waitWhileRunning(io: std.Io, pid: std.posix.pid_t) std.Io.Cancelable!void
     }
 }
 
-/// `waitWhileRunning` without a cancel, for `waitUntilExitedUncollected`,
-/// whose callers wait on threads of their own.
+/// Waits, without a cancel, while waitid reports `pid` as stopped, for
+/// `waitUntilExitedUncollected`, whose callers wait on threads of their own.
+/// It looks in steps, since such a report comes back at once to a blocking
+/// wait, and returns as soon as the child has nothing to report, so the
+/// caller goes back to a blocking wait for a child that went on.
 fn waitWhileStopped(pid: std.posix.pid_t) void {
     var step_ms = running_check_first_step_ms;
-    while (childIsRunning(pid)) {
+    while (peekChild(pid) == .stopped) {
         io_mod.sleep(@intCast(step_ms * std.time.ns_per_ms));
         step_ms = @min(step_ms * 2, running_check_max_step_ms);
     }
@@ -1987,13 +2040,20 @@ fn waitWhileStopped(pid: std.posix.pid_t) void {
 /// exited child, collected or not, and for a pid that is no child of this
 /// process. It collects nothing.
 pub fn childIsRunning(pid: std.posix.pid_t) bool {
-    return peekChild(pid) == .running;
+    return switch (peekChild(pid)) {
+        .running, .stopped => true,
+        .exited, .none => false,
+    };
 }
 
 /// What waitid tells about `pid` without waiting, and without collecting it.
 const ChildPeek = enum {
-    /// A child of this process that has not exited.
+    /// A child of this process that has not exited and has nothing to report.
     running,
+    /// A child of this process that has not exited, which waitid reports
+    /// though only exits were asked for: macOS reports a child that stopped,
+    /// or that went on after a stop.
+    stopped,
     /// A child of this process that has exited and is not collected.
     exited,
     /// No child of this process: a pid of 0 or less, another process, or a
@@ -2023,9 +2083,8 @@ fn peekChild(pid: std.posix.pid_t) ChildPeek {
     };
     if (reported == 0) return .running;
     if (reported != pid) return .none;
-    // macOS also reports a child that only stopped, though only exits were
-    // asked for ("a stopped child still runs and is held, and is no exited one").
-    return if (reportsExit(info.code)) .exited else .running;
+    // "a stopped child still runs and is held, and is no exited one".
+    return if (reportsExit(info.code)) .exited else .stopped;
 }
 
 /// Whether a waitid report's code says the child ended: by exiting, or by
@@ -3584,14 +3643,7 @@ test "a stopped child still runs and is held, and is no exited one" {
     const pid = child.id.?;
 
     try std.posix.kill(pid, .STOP);
-    // Blocks until the stop has landed, and leaves the stop to be reported again.
-    const wait_stopped: c_int = if (builtin.target.os.tag == .linux) 0x2 else 0x8;
-    var info: std.c.siginfo_t = undefined;
-    while (true) switch (std.c.errno(waitid(wait_for_pid, @intCast(pid), &info, wait_stopped | wait_leave_waitable))) {
-        .SUCCESS => break,
-        .INTR => continue,
-        else => return error.TestUnexpectedResult,
-    };
+    try awaitStopLanded(pid);
     try std.testing.expect(childIsRunning(pid));
     try std.testing.expect(!exitedChildIsUncollected(pid));
     try std.testing.expect(childHeldUntilCollected(pid));
@@ -3600,10 +3652,11 @@ test "a stopped child still runs and is held, and is no exited one" {
 test "a wait for a child's end goes on while the child is only stopped" {
     if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
     const io = std.testing.io;
-    // The child stops itself, and its own helper lets it go on, so the wait
-    // below begins while it is stopped or before it stops.
+    // The child stops itself, and the helper lets it go on only once the stop
+    // has landed, so the wait below begins while it is stopped or before it
+    // stops, and the child always goes on.
     var child = try std.process.spawn(io, .{
-        .argv = &.{ "/bin/sh", "-c", "(sleep 0.5; kill -CONT $$) & kill -STOP $$; exit 3" },
+        .argv = &.{ "/bin/sh", "-c", "kill -STOP $$; exit 3" },
         .stdin = .ignore,
         .stdout = .ignore,
         .stderr = .ignore,
@@ -3614,7 +3667,28 @@ test "a wait for a child's end goes on while the child is only stopped" {
         std.posix.kill(child.id.?, .KILL) catch {};
         child.kill(io);
     };
-    try std.testing.expectEqual(ChildEnd{ .exited = 3 }, try waitUntilExitedUncollected(child.id.?));
+    const pid = child.id.?;
+    const Continuer = struct {
+        fn run(stopped_pid: std.posix.pid_t) void {
+            awaitStopLanded(stopped_pid) catch return;
+            std.posix.kill(stopped_pid, .CONT) catch {};
+        }
+    };
+    const continuer = try std.Thread.spawn(.{}, Continuer.run, .{pid});
+    defer continuer.join();
+    try std.testing.expectEqual(ChildEnd{ .exited = 3 }, try waitUntilExitedUncollected(pid));
+}
+
+/// Blocks until a stop of `pid`, a child of this process, has landed, and
+/// leaves the stop to be reported again.
+fn awaitStopLanded(pid: std.posix.pid_t) !void {
+    const wait_stopped: c_int = if (builtin.target.os.tag == .linux) 0x2 else 0x8;
+    var info: std.c.siginfo_t = undefined;
+    while (true) switch (std.c.errno(waitid(wait_for_pid, @intCast(pid), &info, wait_stopped | wait_leave_waitable))) {
+        .SUCCESS => return,
+        .INTR => continue,
+        else => return error.TestUnexpectedResult,
+    };
 }
 
 test "a wait for a pid of 0 or less fails instead of waiting for another process" {
