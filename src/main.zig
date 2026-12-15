@@ -19759,7 +19759,8 @@ fn withLaunchedTestChat(check: *const fn (*App, *app_agents_runtime.ChildAgent) 
 
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    // No session title: its model request would outlive the test.
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink }, .session_title_generation = false };
     defer app.deinit();
     app.workspace_root = try alloc.dupe(u8, home);
     app.instances.seed.captured = true;
