@@ -12286,13 +12286,13 @@ describe("cli: ask input validation", () => {
           // The session has no MCP tools, so the command may ask only about itself.
           expect({ options, label, info: { ...info, limits: undefined } }).toEqual({
             options, label,
-            info: { protocol: 1, fx_version: info.fx_version, ops: ["hello", "info"], limits: undefined, session_id: chat, agent, workspace_root: home },
+            info: { protocol: 1, fx_version: info.fx_version, ops: ["hello", "info", "status"], limits: undefined, session_id: chat, agent, workspace_root: home },
           });
           expect(version).toContain(info.fx_version);
           const text = readFileSync(join(home, `${label}.txt`), "utf8");
           expect({ options, label, line: text.includes(`session_id: ${chat}\n`) }).toEqual({ options, label, line: true });
           expect({ options, label, line: text.includes(`agent: ${agent ?? "none"}\n`) }).toEqual({ options, label, line: true });
-          expect({ options, label, line: text.includes("ops: hello, info\n") }).toEqual({ options, label, line: true });
+          expect({ options, label, line: text.includes("ops: hello, info, status\n") }).toEqual({ options, label, line: true });
         }
       } finally {
         gateway.stop();
@@ -12301,7 +12301,7 @@ describe("cli: ask input validation", () => {
     }
   }, 180_000);
 
-  test("fx session info exits 3 outside fx and after its command ended, and is a session id while the experiment is off", async () => {
+  test("fx session info and status exit 3 outside fx and after their command ended, and are session ids while the experiment is off", async () => {
     const home = realpathSync(createIsolatedTestHome());
     const saved = join(home, "saved-access");
     const gateway = startFakeGateway([
@@ -12315,6 +12315,9 @@ describe("cli: ask input validation", () => {
       const dark = await runFx(["session", "info", "--json"], { cwd: home, env: { HOME: home } });
       expect(dark.code).toBe(1);
       expect(JSON.parse(dark.stdout)).toEqual({ kind: "session", error: "record not found", code: "SessionNotFound" });
+      const darkStatus = await runFx(["session", "status", "--json"], { cwd: home, env: { HOME: home } });
+      expect(darkStatus.code).toBe(1);
+      expect(JSON.parse(darkStatus.stdout)).toEqual({ kind: "session", error: "record not found", code: "SessionNotFound" });
 
       enableChildCooperation(home);
       const outside = await runFx(["session", "info"], { cwd: home, env: { HOME: home } });
@@ -12322,6 +12325,17 @@ describe("cli: ask input validation", () => {
         code: 3,
         stderr: "fx session info: no live fx session to ask. It works only in a command that fx's shell tool runs, until that command ends.\n",
       });
+      const outsideStatus = await runFx(["session", "status", "linking 3/7"], { cwd: home, env: { HOME: home } });
+      expect({ code: outsideStatus.code, stdout: outsideStatus.stdout, stderr: outsideStatus.stderr }).toEqual({
+        code: 3,
+        stdout: "",
+        stderr: "fx session status: no live fx session to ask. It works only in a command that fx's shell tool runs, until that command ends.\n",
+      });
+      // No TEXT, two of them, or an option is a usage mistake.
+      for (const args of [["session", "status"], ["session", "status", "a", "b"], ["session", "status", "--json"]]) {
+        const usage = await runFx(args, { cwd: home, env: { HOME: home } });
+        expect({ args, code: usage.code }).toEqual({ args, code: 2 });
+      }
 
       const env = {
         HOME: home, FX_HOME: join(home, ".fx"), AI_GATEWAY_API_KEY: "info-end-fake-gateway-key", FX_MODEL: FAKE_GATEWAY_MODEL,
@@ -12337,6 +12351,59 @@ describe("cli: ask input validation", () => {
       const after = await runFx(["session", "info"], { cwd: home, env: { HOME: home, FX_MCP_CALL_SOCKET: socket!, FX_MCP_CALL_TOKEN: token! } });
       expect(after.code).toBe(3);
       expect(after.stderr).toStartWith("fx session info: cannot reach fx (");
+      const afterStatus = await runFx(["session", "status", "late"], { cwd: home, env: { HOME: home, FX_MCP_CALL_SOCKET: socket!, FX_MCP_CALL_TOKEN: token! } });
+      expect(afterStatus.code).toBe(3);
+      expect(afterStatus.stderr).toStartWith("fx session status: cannot reach fx (");
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 120_000);
+
+  test("with experimental.child_cooperation on, fx session status shows a command's status line in fx ask's stream events and plain text, at most once a second there, and the model never reads it", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    enableChildCooperation(home);
+    // Twenty statuses as fast as the command sends them, then a clear. The
+    // shell builds the mark, so the command the model wrote does not hold it.
+    const command = `mark=STATUS; for n in $(seq 1 20); do "$FX_BIN" session status "$mark-MARK $n/20" || exit 9; done; "$FX_BIN" session status '' || exit 9; printf 'built\\n'`;
+    const bodies: string[] = [];
+    const gateway = startDynamicFakeGateway((body: string) => {
+      bodies.push(body);
+      if (body.includes('"build_status"')) return fakeGatewayFinalText("BUILT\n");
+      return fakeGatewayToolCall("build_status", "shell", { request: { action: "run", command, profile: "clean" } });
+    });
+    try {
+      const env = {
+        HOME: home, FX_HOME: join(home, ".fx"), AI_GATEWAY_API_KEY: "status-fake-gateway-key", FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access", FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0", FX_SOUND: "0",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
+      };
+
+      // Every status reaches the stream as an event of the shell call, in order, the clear too.
+      const streamed = await runFx(["ask", "--stream-events", "Build it."], { cwd: home, env, timeoutMs: 60_000 });
+      expect({ code: streamed.code, stderr: streamed.stderr }).toMatchObject({ code: 0 });
+      const events = streamed.stdout.trim().split("\n").map((line) => JSON.parse(line));
+      const start = events.find((event) => event.type === "tool_start" && event.name === "shell");
+      const statuses = events.filter((event) => event.type === "command_status");
+      expect(statuses).toEqual([
+        ...Array.from({ length: 20 }, (_, index) => ({ type: "command_status", call_id: start.call_id, text: `STATUS-MARK ${index + 1}/20` })),
+        { type: "command_status", call_id: start.call_id, text: "" },
+      ]);
+      const end = events.findIndex((event) => event.type === "tool_end" && event.call_id === start.call_id);
+      expect(events.findLastIndex((event) => event.type === "command_status")).toBeLessThan(end);
+
+      // Plain text shows the first status after the call's own line, and no more than one a second.
+      const plain = await runFx(["ask", "Build it."], { cwd: home, env, timeoutMs: 60_000 });
+      expect(plain.code).toBe(0);
+      const lines = plain.stderr.split("\n").filter((line) => line.includes("STATUS-MARK"));
+      expect(lines[0]).toStartWith("Running ");
+      expect(lines[0]).toEndWith(" \u00b7 STATUS-MARK 1/20");
+      expect(lines.length).toBeLessThan(20);
+      expect(plain.stdout).toContain("BUILT");
+
+      // The model reads the command's output, never its status.
+      expect(bodies.filter((body) => body.includes('"build_status"')).length).toBe(2);
+      for (const body of bodies) expect(body).not.toContain("STATUS-MARK");
     } finally {
       gateway.stop();
       cleanupIsolatedTestHome(home);
