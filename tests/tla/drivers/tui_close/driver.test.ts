@@ -42,7 +42,7 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { shownFileState, waitForCondition } from "../../../e2e/fixtures/shared-helpers";
+import { waitForPath } from "../../../e2e/fixtures/shared-helpers";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseValue } from "../graph.mjs";
@@ -247,14 +247,6 @@ function within<T>(event: Promise<T>, label: string): Promise<T> {
   return Promise.race([event, expired]);
 }
 
-// Polls for the file rather than watch its folder: Bun can report a file's
-// creation and no event for a write right after it.
-async function waitForFile(path: string): Promise<void> {
-  if (!(await waitForCondition(() => existsSync(path), TIMEOUT))) {
-    throw new Error(`Timed out after ${TIMEOUT} ms waiting for ${path}; its folder holds:\n${shownFileState(dirname(path))}`);
-  }
-}
-
 // Whether a process still runs. A zombie has ended: its parent has not read
 // its status yet, which a parent that adopts orphans may never do.
 function alive(pid: number): boolean {
@@ -409,7 +401,7 @@ async function realRun(helpers: any, saved: any, how: How, phase: Phase): Promis
   try {
     if (phase !== START_ERROR) {
       await session.waitForComposer(TIMEOUT);
-      await waitForFile(mcpPid);
+      await waitForPath(mcpPid, TIMEOUT);
     }
     if (phase === "turn" || phase === "turnalt" || phase === "shut_turn") {
       await session.sendText(prompt);
@@ -423,7 +415,7 @@ async function realRun(helpers: any, saved: any, how: How, phase: Phase): Promis
       await session.sendText("/exit");
     }
     if (atHold) {
-      await waitForFile(heldPath);
+      await waitForPath(heldPath, TIMEOUT);
     }
     const wrapperPid = session.processPid();
     const children = execFileSync("pgrep", ["-P", String(wrapperPid)], { encoding: "utf8", timeout: 10_000 }).trim().split("\n");
@@ -432,8 +424,8 @@ async function realRun(helpers: any, saved: any, how: How, phase: Phase): Promis
     if ((SIGNALS as readonly string[]).includes(how)) process.kill(Number(children[0]), `SIG${how}` as NodeJS.Signals);
     if (how === "EXIT") writeFileSync(releasePath, "go");
     await Promise.race([
-      waitForFile(statusPath),
-      session.waitForText(CLOSE_RECORDED_MARK, TIMEOUT).then(() => waitForFile(statusPath)),
+      waitForPath(statusPath, TIMEOUT),
+      session.waitForText(CLOSE_RECORDED_MARK, TIMEOUT).then(() => waitForPath(statusPath, TIMEOUT)),
     ]);
     const endedAt = statSync(statusPath).mtimeMs;
     const begun = isExit ? exitBegun(trace) : sentAt;

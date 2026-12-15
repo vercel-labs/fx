@@ -19,14 +19,14 @@
 // was accepted), 2 a toolchain or harness failure.
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { binary, targetHelpers, testEnvironment, worktree } from "../lib/context";
 // runFx runs FX_BIN, which defaults to the same zig-out/bin/fx as `binary`.
 import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
 import { runTeardownSync } from "../../../evals/eval-helpers";
 import { processRuns } from "../../../e2e/tmux-helpers";
-import { shownFileState, waitForCondition } from "../../../e2e/fixtures/shared-helpers";
+import { waitForPath } from "../../../e2e/fixtures/shared-helpers";
 
 const helpers = await targetHelpers();
 const { fakeGatewayFinalText, fakeGatewayToolCall, fakeShellRun, startFakeGateway, FAKE_GATEWAY_MODEL } = helpers;
@@ -126,12 +126,6 @@ function readEvents(providerHome: string): Array<Record<string, unknown>> {
   const file = join(providerHome, "events.jsonl");
   if (!existsSync(file)) return [];
   return readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
-}
-
-async function waitForFile(file: string, timeoutMs = 10_000) {
-  if (!(await waitForCondition(() => existsSync(file), timeoutMs, 20))) {
-    throw new Error(`no ${file} within ${timeoutMs} ms; its folder holds:\n${shownFileState(dirname(file))}`);
-  }
 }
 
 async function waitForEvent(providerHome: string, ev: string, timeoutMs = 30_000) {
@@ -254,7 +248,7 @@ async function runScenario(s: Scenario, dir: string): Promise<Run> {
     // Started in its own session, outside fx's process tree, before fx runs.
     daemon = spawn("sh", [DAEMON, spool], { stdio: "ignore", detached: true });
     daemon.unref();
-    await waitForFile(join(spool, "daemon.pid"));
+    await waitForPath(join(spool, "daemon.pid"), 10_000, 20);
     writeFileSync(join(repo, "a.txt"), "hello\n");
     writeFileSync(join(repo, ".gitignore"), "out/\n");
     git(repo, ["init", "-q"]);
