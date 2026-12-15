@@ -708,9 +708,9 @@ test "short response style keeps live and restored steering identical and leaves
 /// Apply the same preference to this turn and its history so later requests
 /// keep the same cache prefix. Only the request arena owns the added text.
 pub fn projectUserMessages(arena: Allocator, messages: []const ChatMessage, short_requested: bool) Allocator.Error![]const ChatMessage {
-    const short = experiment_build.included and short_requested;
+    const suffix = if (experiment_build.included) "\n\nrespond simply" else "";
+    const short = suffix.len != 0 and short_requested;
     var result: ?[]ChatMessage = null;
-    const suffix = "\n\nrespond simply";
     for (messages, 0..) |message, index| {
         if (message.role != .user) continue;
         const text = message.content orelse continue;
