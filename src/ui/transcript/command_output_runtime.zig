@@ -663,9 +663,10 @@ fn applyPreparedCommandOutputMutationAt(
         ),
         .overflow_fragment => |block_index| blk: {
             std.debug.assert(block_index < shell.notebook.command_output_blocks.items.len);
-            noteBlock(shell, block_index);
-            shell.notebook.command_output_blocks.items[block_index]
-                .overflow_record_visible[commandStreamIndex(stream)] = true;
+            const visible = &shell.notebook.command_output_blocks.items[block_index]
+                .overflow_record_visible[commandStreamIndex(stream)];
+            if (!visible.*) noteBlock(shell, block_index);
+            visible.* = true;
             requestTranscriptPaint(
                 shell,
                 commandBlockEntryId(shell.notebook.command_output_blocks.items[block_index]),
@@ -948,7 +949,6 @@ fn decodeCommandOutput(
     setCommandOutputRenderPolicy(shell, styles);
 
     const command_block_index = try ensureOpenCommandOutputBlock(shell, alloc, lifecycle_id);
-    noteBlock(shell, command_block_index);
     const Shell = @TypeOf(shell.*);
     var sink = CommandOutputRecordSink(Shell){
         .shell = shell,
@@ -1288,7 +1288,6 @@ fn finishCommandOutputBlock(
     created_at_ms: ?i64,
 ) !void {
     const Shell = @TypeOf(shell.*);
-    noteBlock(shell, block_index);
     inline for ([_]command_output_content.Stream{ .stdout, .stderr }) |stream| {
         var sink = CommandOutputRecordSink(Shell){
             .shell = shell,
@@ -1314,17 +1313,26 @@ fn finishCommandOutputBlock(
             block_index,
             stream_index,
         );
-        noteBlock(shell, block_index);
-        var block = &shell.notebook.command_output_blocks.items[block_index];
-        block.open_line_indices[stream_index] = null;
-        if (block.overflow_open_records[stream_index] and
-            !block.overflow_record_visible[stream_index])
-        {
-            block.total_lines -|= 1;
-        }
-        block.overflow_open_records[stream_index] = false;
-        block.overflow_record_visible[stream_index] = false;
+        closeOpenRecord(shell, block_index, stream_index);
     }
+}
+
+/// Ends the stream's open record, and notes the block only when it had one.
+fn closeOpenRecord(shell: anytype, block_index: usize, stream_index: usize) void {
+    var block = &shell.notebook.command_output_blocks.items[block_index];
+    const has_open_record = block.open_line_indices[stream_index] != null or
+        block.overflow_open_records[stream_index] or
+        block.overflow_record_visible[stream_index];
+    if (!has_open_record) return;
+    noteBlock(shell, block_index);
+    block.open_line_indices[stream_index] = null;
+    if (block.overflow_open_records[stream_index] and
+        !block.overflow_record_visible[stream_index])
+    {
+        block.total_lines -|= 1;
+    }
+    block.overflow_open_records[stream_index] = false;
+    block.overflow_record_visible[stream_index] = false;
 }
 
 fn discardEmptyProvisionalRecord(
@@ -1492,6 +1500,7 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
         pending_line_index: ?usize = null,
         pending_bytes: std.ArrayList(u8) = .empty,
         undo: ?*DecodeUndo = null,
+        block_noted: bool = false,
 
         const Self = @This();
         const RecordTarget = union(enum) {
@@ -1504,13 +1513,16 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
             const target = try self.ensureOpenRecord();
             switch (target) {
                 .dropped => {
-                    self.shell.notebook.command_output_blocks.items[self.block_index]
-                        .overflow_record_visible[commandStreamIndex(self.stream)] = true;
+                    const visible = &self.shell.notebook.command_output_blocks.items[self.block_index]
+                        .overflow_record_visible[commandStreamIndex(self.stream)];
+                    if (!visible.*) self.noteChange();
+                    visible.* = true;
                     return;
                 },
                 .retained => |line_index| {
                     var block = &self.shell.notebook.command_output_blocks.items[self.block_index];
                     const stream_index = commandStreamIndex(self.stream);
+                    if (!block.lines.items[line_index].visible) self.noteChange();
                     block.lines.items[line_index].visible = true;
                     if (block.overflow_open_records[stream_index]) return;
                     if (self.pending_line_index != null and
@@ -1526,6 +1538,7 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
                     );
                     if (!self.canRetain(pending_len)) {
                         try self.flushPending();
+                        self.noteChange();
                         self.traceOverflowTransition(block.retention_overflow);
                         block.retention_overflow = true;
                         block.overflow_line_index = if (block.overflow_line_index) |index|
@@ -1544,6 +1557,9 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
             const target = try self.ensureOpenRecord();
             const stream_index = commandStreamIndex(self.stream);
             try self.flushPending();
+            // An open record always ends here: a retained one clears its line
+            // index, and a dropped one its overflow mark.
+            self.noteChange();
             switch (target) {
                 .retained => |line_index| {
                     const line = &self.shell.notebook.command_output_blocks.items[self.block_index]
@@ -1570,6 +1586,7 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
                 // but it is still the same logical record after a bare CR.
                 // Keep the open marker so the replacement bytes do not count
                 // a second record.
+                if (block.overflow_record_visible[stream_index]) self.noteChange();
                 block.overflow_record_visible[stream_index] = false;
                 return;
             };
@@ -1581,6 +1598,7 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
             }
             const old_text = block.lines.items[line_index].text;
             const replacement = try self.alloc.alloc(u8, 0);
+            self.noteChange();
             block.lines.items[line_index].text = replacement;
             self.releaseText(old_text);
             block.lines.items[line_index].terminated = false;
@@ -1604,7 +1622,9 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
             if (block.overflow_open_records[stream_index]) return .dropped;
 
             const record_ordinal = block.total_lines;
-            block.total_lines = try std.math.add(usize, block.total_lines, 1);
+            const total_lines = try std.math.add(usize, block.total_lines, 1);
+            self.noteChange();
+            block.total_lines = total_lines;
             const entry_descriptor_bytes: usize = if (self.record)
                 command_output_entry_descriptor_bytes +|
                     command_output_source_id_descriptor_bytes
@@ -1682,6 +1702,7 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
             );
             @memcpy(replacement[0..old_text.len], old_text);
             @memcpy(replacement[old_text.len..], self.pending_bytes.items);
+            self.noteChange();
             self.releaseText(old_text);
             block.lines.items[line_index].text = replacement;
             block.retained_text_bytes = try std.math.add(
@@ -1689,6 +1710,17 @@ fn CommandOutputRecordSink(comptime Shell: type) type {
                 block.retained_text_bytes,
                 self.pending_bytes.items.len,
             );
+        }
+
+        /// Notes the block before the sink's first change to it, so a decode
+        /// that changes nothing, or fails before it does, leaves the dirty
+        /// floor as it was
+        /// (`tests/tla/incremental_transcript/IncrementalTranscript.tla`
+        /// `Fail`).
+        fn noteChange(self: *Self) void {
+            if (self.block_noted) return;
+            self.block_noted = true;
+            noteBlock(self.shell, self.block_index);
         }
 
         fn releaseText(self: *Self, text: []u8) void {
@@ -1836,10 +1868,12 @@ fn sealCommandOutputBlock(
 ) !void {
     var block = &shell.notebook.command_output_blocks.items[index];
     try block.source_entry_ids.ensureUnusedCapacity(alloc, block.live_entry_ids.items.len);
-    noteBlock(shell, index);
+    const entry_id = firstHeldSourceEntryId(shell, block.*) orelse
+        firstHeldEntryId(shell, block.live_entry_ids.items) orelse
+        firstHeldPrunedAnchor(shell, block.*);
+    if (block.live_entry_ids.items.len > 0 or block.entry_id != entry_id) noteBlock(shell, index);
     block.source_entry_ids.appendSliceAssumeCapacity(block.live_entry_ids.items);
     block.live_entry_ids.clearRetainingCapacity();
-    const entry_id = firstHeldSourceEntryId(shell, block.*) orelse firstHeldPrunedAnchor(shell, block.*);
     block.entry_id = entry_id;
     if (entry_id) |id| {
         if (comptime @hasDecl(@TypeOf(shell.*), "attachCommandOutputEntryForLifecycle")) {
@@ -1862,7 +1896,11 @@ fn sealCommandOutputBlock(
 }
 
 fn firstHeldSourceEntryId(shell: anytype, block: CommandOutputBlock) ?u32 {
-    for (block.source_entry_ids.items) |entry_id| {
+    return firstHeldEntryId(shell, block.source_entry_ids.items);
+}
+
+fn firstHeldEntryId(shell: anytype, entry_ids: []const u32) ?u32 {
+    for (entry_ids) |entry_id| {
         if (rawEntryIndex(shell, entry_id) != null) return entry_id;
     }
     return null;
@@ -1925,6 +1963,14 @@ pub fn commandBlockOwnsEntry(block: CommandOutputBlock, entry_id: u32) bool {
 pub fn commandBlockOwnsDetailOutput(block: CommandOutputBlock, detail: transcript_blocks.ToolDetailRecord) bool {
     const entry_id = detail.command_output_entry_id orelse return false;
     return commandBlockOwnsEntry(block, entry_id);
+}
+
+/// Whether `detail` is `block`'s tool detail: the one with the block's
+/// lifecycle, or, for a block that no lifecycle owns, one that names an
+/// entry of the block as its output.
+pub fn isCommandBlockDetail(block: CommandOutputBlock, detail: transcript_blocks.ToolDetailRecord) bool {
+    if (block.lifecycle_id) |lifecycle_id| return sameLifecycleId(detail.lifecycle_id, lifecycle_id);
+    return commandBlockOwnsDetailOutput(block, detail);
 }
 
 fn commandEntriesShareRun(
@@ -3231,6 +3277,7 @@ fn testNotebookText(runtime: *const FloorTestRuntime, alloc: Allocator) ![]u8 {
     }
     for (runtime.notebook.command_output_blocks.items) |block| {
         try writer.print("block {?d} total={d} retained={d} open={any} trimmed={} live={any} source={any}\n", .{ block.entry_id, block.total_lines, block.retained_text_bytes, block.open_line_indices, block.tail_trimmed, block.live_entry_ids.items, block.source_entry_ids.items });
+        try writer.print("overflow open={any} visible={any} retention={} at={?d}\n", .{ block.overflow_open_records, block.overflow_record_visible, block.retention_overflow, block.overflow_line_index });
         for (block.lines.items) |line| try writer.print("line {s} {} {} {?d}\n", .{ line.text, line.visible, line.terminated, line.entry_id });
         for (block.pruned_ranges.items) |range| try writer.print("pruned {d} {d}..{d}\n", .{ range.anchor_entry_id, range.start_record, range.end_record });
     }
@@ -3351,6 +3398,58 @@ test "a discard of an open record with text leaves the dirty floor as it was" {
     // #6466's deep review: the discard noted the block before its early
     // returns.
     try expectWriteNotesOnlyChanges(writeLineAndPart, discardStdoutRecord);
+}
+
+fn finishFirstBlock(runtime: *FloorTestRuntime, alloc: Allocator) !void {
+    try finishCommandOutputBlock(runtime, alloc, 0, true, null);
+}
+
+fn writePartWithNoUndo(runtime: *FloorTestRuntime, alloc: Allocator) !void {
+    var metrics: Metrics = .{};
+    _ = try writeCommandOutputChunkUncommitted(runtime, alloc, &metrics, floor_test_styles, null, .stdout, "o", true);
+}
+
+/// Writes past the block's cap with an open record of a line the block drops,
+/// whose fragment already shows.
+fn writeVisibleDroppedFragment(runtime: *FloorTestRuntime, alloc: Allocator) !void {
+    try writeTestOutput(runtime, alloc, "kept\n");
+    runtime.notebook.command_output_block_cap = commandOutputBlockRetainedBytes(runtime.notebook.command_output_blocks.items[0]);
+    try writeTestOutput(runtime, alloc, "dropped\rreplacement");
+    const block = runtime.notebook.command_output_blocks.items[0];
+    try std.testing.expect(block.overflow_open_records[0] and block.overflow_record_visible[0]);
+}
+
+fn writeDroppedFragment(runtime: *FloorTestRuntime, alloc: Allocator) !void {
+    var metrics: Metrics = .{};
+    _ = try writeCommandOutputChunkUncommitted(runtime, alloc, &metrics, floor_test_styles, null, .stdout, "more", true);
+}
+
+test "a seal of a block sealed before leaves the dirty floor as it was" {
+    // #6578's deep review: the seal noted the block when it had nothing
+    // left to move.
+    try expectWriteNotesOnlyChanges(finishThreeLines, sealFirstBlock);
+}
+
+test "a finish of a block with no open record leaves the dirty floor as it was" {
+    // #6578's deep review: the finish noted the block before its decoders'
+    // finish and again after each stream, whether or not either changed it.
+    try expectWriteNotesOnlyChanges(writeThreeLines, finishFirstBlock);
+}
+
+test "a finish that closes an open record notes the block only once it changes" {
+    try expectWriteNotesOnlyChanges(writeLineAndPart, finishFirstBlock);
+}
+
+test "a decoded write that fails an allocation before it changes the block leaves the dirty floor as it was" {
+    // #6578's deep review: the write with no undo noted the block before the
+    // sink's first allocation.
+    try expectWriteNotesOnlyChanges(writeLineAndPart, writePartWithNoUndo);
+}
+
+test "a fragment of a dropped line that already shows leaves the dirty floor as it was" {
+    // #6578's deep review: the fragment noted the block when its record
+    // already showed.
+    try expectWriteNotesOnlyChanges(writeVisibleDroppedFragment, writeDroppedFragment);
 }
 
 test "command output far below its cap never walks the block's lines" {
