@@ -194,6 +194,20 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
 
 /// The text the question tool answers with for arguments it cannot take (a duplicate or
 /// reserved option label, a bad count), or null when it can take them.
+/// The one question and its option labels a call's arguments hold, or null when they hold
+/// anything else. A bridged `fx tool ask` takes exactly this shape. Allocated in `arena`.
+pub fn singleQuestionLabels(arena: Allocator, args_json: []const u8) !?struct { question: []const u8, options: []const []const u8 } {
+    var position: ParsePosition = .{};
+    const entries = parseQuestionBatch(arena, args_json, &position) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return null;
+    };
+    if (entries.len != 1) return null;
+    const labels = try arena.alloc([]const u8, entries[0].options.len);
+    for (entries[0].options, labels) |option, *dst| dst.* = option.label;
+    return .{ .question = entries[0].question, .options = labels };
+}
+
 pub fn invalidArgsText(alloc: Allocator, args_json: []const u8) !?[]u8 {
     var parse_arena_state = std.heap.ArenaAllocator.init(alloc);
     defer parse_arena_state.deinit();
