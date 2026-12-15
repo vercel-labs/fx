@@ -81,6 +81,7 @@
   "src/mcp/io/budget.zig": 2,
   "src/mcp/io/http.zig": 6,
   "src/mcp/io/process.zig": 4,
+  "src/tools/bash/bash.zig": 1,
   "src/tools/shell/shell.zig": 10,
   "src/tools/web/http_fetch.zig": 3
 }

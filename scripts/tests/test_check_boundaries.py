@@ -31,6 +31,7 @@ HOSTILE = "src/;touch pwned_marker|"
 FRONT_DOORS = {
     "agents": ("src/core/agents", "agents.zig"),
     "child-env": ("src/core/child_env", "child_env.zig"),
+    "bash-results": ("src/core/bash_results", "bash_results.zig"),
     "compactor": ("src/core/compactor", "compactor.zig"),
     "continuation": ("src/core/continuation", "continuation.zig"),
     "hooks": ("src/hooks", "hooks.zig"),

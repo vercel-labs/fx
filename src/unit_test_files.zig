@@ -189,6 +189,7 @@ test {
     _ = @import("core/auth/startup_credential_read.zig");
     _ = @import("core/auth/subscription_logout.zig");
     _ = @import("core/auth/subscription_session.zig");
+    _ = @import("core/bash_results/bash_results.zig");
     _ = @import("core/bash_session/bash_session.zig");
     _ = @import("core/child_env/child_env.zig");
     _ = @import("core/cli/agent_run_flags.zig");
@@ -509,6 +510,7 @@ test {
     _ = @import("core/session/js_host_session_store.zig");
     _ = @import("core/session/libfx_journal.zig");
     _ = @import("core/session/prompt_history_store.zig");
+    _ = @import("core/session/result_files.zig");
     _ = @import("core/session/result_store.zig");
     _ = @import("core/session/resume_folder.zig");
     _ = @import("core/session/session.zig");
@@ -828,6 +830,7 @@ test {
     _ = @import("tools/agent/subagent.zig");
     _ = @import("tools/agent/vision.zig");
     _ = @import("tools/bash/bash.zig");
+    _ = @import("tools/bash/program_output.zig");
     _ = @import("tools/capabilities/capability_search.zig");
     _ = @import("tools/capabilities/toolbox.zig");
     _ = @import("tools/filesystem/edit_file.zig");

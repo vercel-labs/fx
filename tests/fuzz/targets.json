@@ -241,6 +241,7 @@
     {"name": "prose_wrap", "module": "fx", "test": "the prose wrap keeps its rules on fuzzed texts of words, blanks, marks, styles, and links", "iterations": 50000},
     {"name": "jev_decision", "module": "fx", "test": "a jev answer parses to a clear or caution decision or is refused as malformed, on fuzzed bytes", "iterations": 400000},
     {"name": "draft_file", "module": "fx", "test": "a draft file reads on fuzzed bytes without trusting them", "iterations": 200000},
-    {"name": "edit_blocks", "module": "fx", "test": "edit blocks are refused or decode, and decode back the same, on fuzzed text", "iterations": 500000}
+    {"name": "edit_blocks", "module": "fx", "test": "edit blocks are refused or decode, and decode back the same, on fuzzed text", "iterations": 500000},
+    {"name": "bash_results", "module": "fx", "test": "the bash results keep their laws on fuzzed output, split however it arrives", "iterations": 120000}
   ]
 }
