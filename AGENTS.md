@@ -458,7 +458,10 @@ FX_RECORD=/tmp/bug.fxtape ./zig-out/bin/fx
 ./zig-out/bin/fx replay /tmp/bug.fxtape --frames
 ./zig-out/bin/fx replay /tmp/bug.fxtape --json
 ./zig-out/bin/fx replay /tmp/bug.fxtape --golden out.txt
+./zig-out/bin/fx replay /tmp/bug.fxtape --cells
 ```
+
+`--cells` prints the final screen as JSON: each row's text, the runs of cells that carry a style or a link, the cursor, and the terminal modes.
 
 The tape is deterministic — any reviewer can replay it without a TTY, and a golden file can be checked in as a regression test.
 
@@ -485,7 +488,7 @@ The `Startup Latency` job builds a ReleaseSafe binary, measures five CLI paths w
 
 The `Shell command overhead` job runs on every push to `main`, but on a pull request only when the change touches the shell tool, the command runner, `src/core/tooling/`, the `fx mcp call` bridge, the benchmark, or the build.
 
-The long-turn memory and libfx runtime benchmarks run only on request. Start them with `gh workflow run bench.yml --ref <branch> -f long_turn_memory=true` or `-f libfx_runtime=true`.
+The long-turn memory, agent capacity, and libfx runtime benchmarks run only on request. Start them with `gh workflow run bench.yml --ref <branch> -f long_turn_memory=true`, `-f agent_capacity=true`, or `-f libfx_runtime=true`.
 
 The startup benchmark uses `FX_BENCH=1`, an environment variable that runs through arg parsing and CLI dispatch, then exits before TTY initialization. This lives in `src/core/app/app_entry_runtime.zig`.
 

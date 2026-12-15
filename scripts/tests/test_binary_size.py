@@ -710,6 +710,9 @@ class BinarySizeWorkflowTests(unittest.TestCase):
             "permissions:\n  contents: read\n  contents: write\n",
             "permissions:\n  contents: read\npermissions: write-all\n",
             "permissions:#least\n  contents: read\n",
+            # The deep review of #6384: a block under a one-line value read
+            # as both, so `contents: read` counted, which YAML refuses.
+            "permissions: write-all\n  contents: read\n",
         ):
             with self.subTest(bad=bad), self.assertRaises(AssertionError):
                 reads_contents(self.workflow.replace(block, bad, 1))
