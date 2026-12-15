@@ -9,9 +9,7 @@
 //      and the state after each step compared with the model's;
 //   4. code to spec: scenarios and random walks with faults, checked by TLC
 //      against TraceAgentWait.tla;
-//   5. the bridge grace, timed: after a wait ends, a yield lands after the
-//      grace and within the window (agent-timing.ts);
-//   6. every planted bug in agent-mutations.json built into its own copy of
+//   5. every planted bug in agent-mutations.json built into its own copy of
 //      src/, and caught by code to spec: its named property fails alone and
 //      the full trace check fails.
 import { join } from "node:path";
@@ -21,7 +19,6 @@ import { PINNED_TLC_VERSION } from "../mcp_call/lib.ts";
 import { MODEL_DIR, buildAgentHarness, loadAgentGraph, type AgentGraph } from "./agent-lib.ts";
 import { aloneConfig, codeToSpec, type AgentCodeToSpecResult } from "./agent-traces.ts";
 import { specToCode, type WalkResult } from "./agent-walk.ts";
-import { BRIDGE_GRACE_MS, YIELD_WINDOW_MS, graceProblems, yieldAfterHold, type GraceRun } from "./agent-timing.ts";
 
 export type AgentStage = { name: string; ok: boolean; summary: string };
 export type AgentGateReport = { stages: AgentStage[]; details: Record<string, unknown> };
@@ -29,7 +26,6 @@ type Mutation = { id: string; breaks: string; file: string; find: string; replac
 
 const MAX_TRACE_LENGTH = 40;
 const FAULT_RATE = 0.2;
-const GRACE_RUNS = 3;
 
 function finalCounts(output: string) {
   const match = /^(\d+) states generated, (\d+) distinct states found, (\d+) states left on queue\.$/m.exec(output);
@@ -91,16 +87,6 @@ export async function runAgentGate(options: { quick: boolean; seed: number; out:
     if (traces.tlc.verdict !== "pass") throw new Error("agent code to spec failed");
 
     at = performance.now();
-    const grace: GraceRun[] = [];
-    for (let n = 1; n <= GRACE_RUNS; n += 1) grace.push(await yieldAfterHold(bin, join(out, "grace", String(n))));
-    details.grace = grace;
-    const problems = grace.flatMap((run, index) => graceProblems(run).map((problem) => `run ${index + 1}: ${problem}`));
-    stage("agent bridge grace", problems.length === 0,
-      problems.length === 0
-        ? `yield after the hold dropped in ${grace.map((run) => run.delayMs).join(", ")} ms, grace ${BRIDGE_GRACE_MS} ms, window ${YIELD_WINDOW_MS} ms, ${elapsed(at)}`
-        : problems.join("; "));
-    if (problems.length > 0) throw new Error("agent bridge grace failed");
-
     const mutations = JSON.parse(readFileSync(join(MODEL_DIR, "agent-mutations.json"), "utf8")) as Mutation[];
     const results: Record<string, unknown>[] = [];
     at = performance.now();

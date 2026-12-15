@@ -15,6 +15,7 @@
 // however many calls succeed after it.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const tool_result_display = @import("../tooling/tool_result_display.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -143,20 +144,53 @@ pub const KeptText = struct {
         return self.total_bytes - self.head_len - self.tail_len;
     }
 
-    pub fn set(self: *KeptText, value: []const u8) void {
-        const kept = value[0..@min(value.len, std.math.maxInt(u32))];
-        const cut = headTailCut(kept, max_failure_field_len);
-        @memcpy(self.buf[0..cut.head_len], kept[0..cut.head_len]);
-        @memcpy(self.buf[cut.head_len..][0..cut.tail_len], kept[kept.len - cut.tail_len ..]);
+    /// Copies the head and tail that `kept` found. It reads no more than
+    /// those bytes, so it may run under the rings' lock.
+    fn set(self: *KeptText, kept: KeptCut) void {
+        const value = kept.value;
+        const cut = kept.cut;
+        @memcpy(self.buf[0..cut.head_len], value[0..cut.head_len]);
+        @memcpy(self.buf[cut.head_len..][0..cut.tail_len], value[value.len - cut.tail_len ..]);
         self.head_len = @intCast(cut.head_len);
         self.tail_len = @intCast(cut.tail_len);
-        self.total_bytes = @intCast(kept.len);
+        self.total_bytes = @intCast(value.len);
     }
 
     fn clear(self: *KeptText) void {
         self.head_len = 0;
         self.tail_len = 0;
         self.total_bytes = 0;
+    }
+};
+
+/// Where a field's kept head ends and its tail starts, found before the
+/// rings' lock is taken. `value` is borrowed until `KeptText.set` copies it.
+const KeptCut = struct {
+    value: []const u8,
+    cut: HeadTailCut,
+
+    /// Reads all of `value`: `text_utils.secretSafeSuffixStart` reads it
+    /// from its first byte, so a large value takes milliseconds. A recorder
+    /// finds the cut before it takes the lock that every recorder waits on
+    /// (R2.1).
+    fn of(value: []const u8) KeptCut {
+        const kept = value[0..@min(value.len, std.math.maxInt(u32))];
+        return .{ .value = kept, .cut = headTailCut(kept, max_failure_field_len) };
+    }
+};
+
+/// The kept cuts of a failed call's arguments and output.
+const FailurePayloads = struct {
+    args: KeptCut,
+    result: KeptCut,
+
+    /// Null for a tool whose payloads are never kept (`omitsPayloadsForName`).
+    fn of(input: ToolCallRecord) ?FailurePayloads {
+        if (omitsPayloadsForName(input.name)) return null;
+        return .{
+            .args = .of(input.arguments_json),
+            .result = .of(tool_result_display.contentForDisplay(input.model_output)),
+        };
     }
 };
 
@@ -203,6 +237,7 @@ const HeadTailCut = struct {
 /// A value that fits stays whole in the head.
 fn headTailCut(value: []const u8, budget: usize) HeadTailCut {
     if (value.len <= budget) return .{ .head_len = value.len, .tail_len = 0 };
+    if (builtin.is_test and holds_lock_for_test) cut_bytes_under_lock_for_test += value.len;
     const head_len = text_utils.secretSafePrefixLen(value, budget / 2);
     const tail_start = text_utils.secretSafeSuffixStart(value, value.len - utf8SuffixLen(value, budget - head_len));
     return .{ .head_len = head_len, .tail_len = value.len - tail_start };
@@ -256,6 +291,15 @@ pub fn omitsPayloadsForName(tool_name: []const u8) bool {
 }
 
 var mutex: std.Io.Mutex = .init;
+/// Test builds: whether this thread holds `mutex`, and the bytes that
+/// `headTailCut` read on this thread while it did. A cut reads its whole
+/// value, so a recorder must make it before it locks (R2.1).
+threadlocal var holds_lock_for_test = false;
+threadlocal var cut_bytes_under_lock_for_test: usize = 0;
+/// Test builds: the failed calls that this thread wrote into the failure
+/// ring while `mutex` was free. A snapshot copies a slot under the lock, so
+/// a slot filled without it can be copied half written.
+threadlocal var failure_writes_unlocked_for_test: usize = 0;
 // All-zero so the rings land in .bss instead of initialized data in the
 // binary. At-rest slots are never observed: snapshots are bounded by their
 // `stored` counts and records overwrite whole slots.
@@ -307,9 +351,10 @@ fn recordLocked(call: ToolCallMetric) void {
     lifetime.total_duration_ms += stored_call.duration_ms;
 }
 
-/// Writes a failed call into the failure ring from its whole arguments and
-/// output. The slot is filled in place: a kept failure is about 17 KiB.
-fn recordFailureLocked(input: ToolCallRecord, duration_ms: u32) void {
+/// Writes a failed call into the failure ring, with the cuts of its
+/// arguments and output that `FailurePayloads.of` found before the lock. The
+/// slot is filled in place: a kept failure is about 17 KiB.
+fn recordFailureLocked(input: ToolCallRecord, duration_ms: u32, payloads: ?FailurePayloads) void {
     const slot = &failures[failures_head];
     failures_head = (failures_head + 1) % failure_ring_capacity;
     if (failures_stored < failure_ring_capacity) failures_stored += 1;
@@ -328,13 +373,14 @@ fn recordFailureLocked(input: ToolCallRecord, duration_ms: u32) void {
     @memcpy(slot.dir_buf[0..dir_len], input.dir[0..dir_len]);
     slot.dir_len = @intCast(dir_len);
     slot.reads_startup_files = input.reads_startup_files;
-    if (omitsPayloadsForName(input.name)) {
+    if (payloads) |kept| {
+        slot.args.set(kept.args);
+        slot.result.set(kept.result);
+    } else {
         slot.args.clear();
         slot.result.clear();
-    } else {
-        slot.args.set(input.arguments_json);
-        slot.result.set(tool_result_display.contentForDisplay(input.model_output));
     }
+    if (builtin.is_test and mutex.state.load(.monotonic) == .unlocked) failure_writes_unlocked_for_test += 1;
 }
 
 pub fn lifetimeStats() LifetimeStats {
@@ -356,14 +402,20 @@ pub fn recordResult(input: ToolCallRecord) void {
     metric.setName(input.name);
     metric.setCallId(input.call_id);
     metric.setPayloadsForName(input.name, input.arguments_json, input.model_output);
+    const failed = input.outcome != .succeeded;
+    const failure_payloads: ?FailurePayloads = if (failed) .of(input) else null;
 
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
     defer mutex.unlock(zio);
+    if (builtin.is_test) holds_lock_for_test = true;
+    defer if (builtin.is_test) {
+        holds_lock_for_test = false;
+    };
     // One lock for both rings, so a snapshot never sees a failure in the
     // window that the failure ring does not hold yet.
     recordLocked(metric);
-    if (input.outcome != .succeeded) recordFailureLocked(input, metric.duration_ms);
+    if (failed) recordFailureLocked(input, metric.duration_ms, failure_payloads);
 }
 
 pub fn snapshot(out: []ToolCallMetric) usize {
@@ -581,12 +633,12 @@ test "kept text holds a value whole at the cap and its head and tail past it" {
     for (at_cap, 0..) |*byte, index| byte.* = 'a' + @as(u8, @intCast(index % 26));
 
     var kept: KeptText = .{};
-    kept.set(at_cap[0..max_failure_field_len]);
+    kept.set(.of(at_cap[0..max_failure_field_len]));
     try std.testing.expectEqual(@as(usize, max_failure_field_len), kept.head().len);
     try std.testing.expectEqual(@as(usize, 0), kept.tail().len);
     try std.testing.expectEqual(@as(u32, 0), kept.omittedBytes());
 
-    kept.set(at_cap);
+    kept.set(.of(at_cap));
     // The tail starts inside the one long run, and a tail holds no part of a
     // run its start splits.
     try std.testing.expectEqual(@as(u32, max_failure_field_len + 1), kept.total_bytes);
@@ -632,6 +684,43 @@ test "web_fetch failures keep no payloads" {
     try std.testing.expectEqualStrings("fetch_1", kept[0].callId());
     try std.testing.expectEqual(@as(u32, 0), kept[0].args.total_bytes);
     try std.testing.expectEqual(@as(u32, 0), kept[0].result.total_bytes);
+}
+
+test "a failed call's cuts read none of its arguments or output under the rings' lock" {
+    resetForTest();
+    defer resetForTest();
+    const value = try std.testing.allocator.alloc(u8, 1024 * 1024);
+    defer std.testing.allocator.free(value);
+    for (value, 0..) |*byte, index| byte.* = "word "[index % "word ".len];
+
+    cut_bytes_under_lock_for_test = 0;
+    recordTestCall("shell", .command_failed, "call_large", value, value);
+    try std.testing.expectEqual(@as(usize, 0), cut_bytes_under_lock_for_test);
+
+    const kept = try snapshotFailuresForTest();
+    defer freeFailuresForTest(kept);
+    try std.testing.expectEqual(@as(usize, 1), kept.len);
+    for ([_]KeptText{ kept[0].args, kept[0].result }) |field| {
+        try std.testing.expectEqual(@as(u32, @intCast(value.len)), field.total_bytes);
+        try std.testing.expect(field.head().len > 0 and field.tail().len > 0);
+        try std.testing.expect(std.mem.startsWith(u8, value, field.head()));
+        try std.testing.expect(std.mem.endsWith(u8, value, field.tail()));
+    }
+}
+
+test "a failed call is written into the failure ring under the rings' lock" {
+    resetForTest();
+    defer resetForTest();
+    failure_writes_unlocked_for_test = 0;
+    recordTestCall("shell", .command_failed, "call_failed", "{\"command\":\"exit 2\"}", "exit 2");
+    try std.testing.expectEqual(@as(usize, 0), failure_writes_unlocked_for_test);
+    var kept: [1]FailedToolCall = undefined;
+    try std.testing.expectEqual(@as(usize, 1), snapshotFailures(&kept));
+
+    // The count sees a write made with the lock free, as a recorder that
+    // dropped the lock before the failure ring would make.
+    recordFailureLocked(.{ .name = "shell", .arguments_json = "{}", .model_output = "", .outcome = .command_failed, .started_at_ms = 0 }, 0, null);
+    try std.testing.expectEqual(@as(usize, 1), failure_writes_unlocked_for_test);
 }
 
 test "a session reset clears the failure ring" {
@@ -767,26 +856,36 @@ fn expectCutLaws(value: []const u8, budget: usize, valid_utf8: bool) !void {
 }
 
 test "trace cuts stay bounded and keep UTF-8 whole on fuzzed bytes" {
-    try std.testing.fuzz({}, fuzzTraceCuts, .{
-        .corpus = &(@import("fuzz_seed").slices(.{
-            "",
-            "plain text",
-            "\xc3\xa9\xc3\xa9\xc3\xa9",
-            "\xf0\x9f\x91\x8d\xf0\x9f\x91\x8d",
-            "\x80\x80\xff\xc3",
-        }) ++ @import("fuzz_corpus").trace_cuts.*),
-    });
+    // Each value under no budget, a budget of 3 bytes (inside a multi-byte letter), and the most budget.
+    const tails: []const []const @import("fuzz_seed").Read = &.{ &.{}, &.{.{ .int = 3 }}, &.{.{ .int = 600 }} };
+    const seeds = @import("fuzz_seed").slicesThen(.{
+        "",
+        "plain text",
+        "\xc3\xa9\xc3\xa9\xc3\xa9",
+        "\xf0\x9f\x91\x8d\xf0\x9f\x91\x8d",
+        "\x80\x80\xff\xc3",
+    }, tails);
+    try @import("fuzz_seed").expectSeedsReadWhole({}, fuzzTraceCuts, &seeds);
+    try std.testing.fuzz({}, fuzzTraceCuts, .{ .corpus = &(seeds ++ @import("fuzz_corpus").trace_cuts.*) });
 }
 
+test "every saved input of the trace_cuts fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").trace_cuts, trace_cuts_buffer_bytes);
+}
+
+/// The most bytes of an input that `fuzzTraceCuts` reads. A saved input past it
+/// reads as empty.
+const trace_cuts_buffer_bytes = 512;
+
 fn fuzzTraceCuts(_: void, smith: *std.testing.Smith) !void {
-    var buffer: [512]u8 = undefined;
+    var buffer: [trace_cuts_buffer_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const value = buffer[0..len];
     const budget = smith.valueRangeAtMost(u16, 0, 600);
     try expectCutLaws(value, budget, std.unicode.utf8ValidateSlice(value));
 
     var kept: KeptText = .{};
-    kept.set(value);
+    kept.set(.of(value));
     try std.testing.expect(std.mem.startsWith(u8, value, kept.head()));
     try std.testing.expect(std.mem.endsWith(u8, value, kept.tail()));
     try std.testing.expectEqual(@as(u32, @intCast(len)), kept.total_bytes);
@@ -797,46 +896,93 @@ test "records from many threads keep both rings bounded and in order" {
     defer resetForTest();
 
     const thread_count = 8;
-    const per_thread = 12_500;
-    // A 1 MiB value: every failed call copies its head and tail.
-    const big = try std.testing.allocator.alloc(u8, 1024 * 1024);
-    defer std.testing.allocator.free(big);
-    @memset(big, 'x');
+    // 1,072 failed calls fill the failure ring 33 times, and 3,200 calls
+    // fill the window 50 times.
+    const per_thread = 400;
+    // Each call records its own word (`callWord`) and a space, over and over,
+    // in a value twice as long as the part of it a kept failure holds. A cut
+    // ends at a space, so every failed call copies a head and a tail, and a
+    // reader can tell a slot that two calls wrote, also two calls of one
+    // thread, from a whole one.
+    const value_len = 2 * max_failure_field_len;
+    const values = try std.testing.allocator.alloc([value_len]u8, thread_count);
+    defer std.testing.allocator.free(values);
 
     const Worker = struct {
-        fn run(thread_index: usize, value: []const u8) void {
+        fn run(thread_index: usize, value: []u8) void {
             var id_buf: [32]u8 = undefined;
+            var word: [call_word_len]u8 = undefined;
             var seq: usize = 0;
             while (seq < per_thread) : (seq += 1) {
                 const id = std.mem.print(&id_buf, "t{d}-{d}", .{ thread_index, seq }) catch unreachable;
+                if (!callWord(id, &word)) unreachable;
+                for (value, 0..) |*byte, index| {
+                    const at = index % (word.len + 1);
+                    byte.* = if (at == word.len) ' ' else word[at];
+                }
                 const outcome: ToolCallOutcome = if (seq % 3 == 0) .command_failed else .succeeded;
                 recordTestCall("shell", outcome, id, value, value);
             }
         }
     };
-    const Reader = struct {
-        fn run(done: *std.atomic.Value(bool), errors: *std.atomic.Value(u32), kept_buf: []FailedToolCall) void {
-            var window: [ring_capacity]ToolCallMetric = undefined;
+    // One reader for each ring, so each takes its snapshots as fast as the
+    // lock lets it, and a snapshot taken without the lock overlaps writes.
+    // Each buffer has one slot past its ring, so a ring that held more than
+    // its capacity shows it.
+    const WindowReader = struct {
+        fn run(done: *std.atomic.Value(bool), errors: *std.atomic.Value(u32)) void {
+            var window: [ring_capacity + 1]ToolCallMetric = undefined;
             while (!done.load(.acquire)) {
-                const window_n = snapshot(&window);
-                if (!idsAscendPerThread(ToolCallMetric, window[0..window_n])) _ = errors.fetchAdd(1, .monotonic);
+                const n = snapshot(&window);
+                if (n > ring_capacity) _ = errors.fetchAdd(1, .monotonic);
+                const calls = window[0..@min(n, ring_capacity)];
+                if (!idsAscendPerThread(ToolCallMetric, calls)) _ = errors.fetchAdd(1, .monotonic);
+                for (calls) |*call| {
+                    if (!holdsOnlyItsCallWords(call.callId(), &.{ call.args(), call.result() })) _ = errors.fetchAdd(1, .monotonic);
+                }
+            }
+        }
+    };
+    const FailureReader = struct {
+        fn run(done: *std.atomic.Value(bool), errors: *std.atomic.Value(u32), kept_buf: []FailedToolCall) void {
+            while (!done.load(.acquire)) {
                 const kept_n = snapshotFailures(kept_buf);
                 if (kept_n > failure_ring_capacity) _ = errors.fetchAdd(1, .monotonic);
-                if (!idsAscendPerThread(FailedToolCall, kept_buf[0..kept_n])) _ = errors.fetchAdd(1, .monotonic);
+                const calls = kept_buf[0..@min(kept_n, failure_ring_capacity)];
+                if (!idsAscendPerThread(FailedToolCall, calls)) _ = errors.fetchAdd(1, .monotonic);
+                for (calls) |*call| {
+                    if (!holdsOnlyItsCallWords(call.callId(), &.{ call.args.head(), call.args.tail(), call.result.head(), call.result.tail() })) _ = errors.fetchAdd(1, .monotonic);
+                }
             }
         }
     };
 
-    const kept_buf = try std.testing.allocator.alloc(FailedToolCall, failure_ring_capacity);
+    const kept_buf = try std.testing.allocator.alloc(FailedToolCall, failure_ring_capacity + 1);
     defer std.testing.allocator.free(kept_buf);
     var done = std.atomic.Value(bool).init(false);
     var errors = std.atomic.Value(u32).init(0);
-    const reader = try std.Thread.spawn(.{}, Reader.run, .{ &done, &errors, kept_buf });
     var threads: [thread_count]std.Thread = undefined;
-    for (&threads, 0..) |*thread, index| thread.* = try std.Thread.spawn(.{}, Worker.run, .{ index, big });
-    for (threads) |thread| thread.join();
-    done.store(true, .release);
-    reader.join();
+    // Every thread joins once when this block ends, so a failing assertion
+    // below cannot join one twice. The readers' defers run after the workers'
+    // because they are registered first, and each sets `done` before it joins.
+    {
+        const window_reader = try std.Thread.spawn(.{}, WindowReader.run, .{ &done, &errors });
+        defer {
+            done.store(true, .release);
+            window_reader.join();
+        }
+        const failure_reader = try std.Thread.spawn(.{}, FailureReader.run, .{ &done, &errors, kept_buf });
+        defer {
+            done.store(true, .release);
+            failure_reader.join();
+        }
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&threads, values, 0..) |*thread, *value, index| {
+            thread.* = try std.Thread.spawn(.{}, Worker.run, .{ index, @as([]u8, value) });
+            started += 1;
+        }
+    }
 
     try std.testing.expectEqual(@as(u32, 0), errors.load(.monotonic));
     const stats = lifetimeStats();
@@ -846,9 +992,65 @@ test "records from many threads keep both rings bounded and in order" {
     const kept_n = snapshotFailures(kept_buf);
     try std.testing.expectEqual(failure_ring_capacity, kept_n);
     for (kept_buf[0..kept_n]) |call| {
-        try std.testing.expectEqual(@as(u32, 1024 * 1024), call.args.total_bytes);
+        try std.testing.expectEqual(@as(u32, value_len), call.args.total_bytes);
+        try std.testing.expect(call.args.omittedBytes() > 0);
         try std.testing.expect(call.args.head().len + call.args.tail().len <= max_failure_field_len);
+        for ([_][]const u8{ call.args.head(), call.args.tail(), call.result.head(), call.result.tail() }) |part| {
+            try std.testing.expect(part.len > 0);
+        }
     }
+}
+
+/// The length of the word that each call of the many-threads test repeats.
+const call_word_len = 15;
+
+/// Fills `word` with the word that the many-threads test's call `id`,
+/// `t<thread>-<seq>`, repeats in its arguments and output: its thread's
+/// letter, its seq in three digits, and the letter again to the end, such as
+/// `d017ddddddddddd` for `t3-17`. Letters and digits only, so a cut never
+/// ends inside a word. False for an ID of another form.
+fn callWord(id: []const u8, word: *[call_word_len]u8) bool {
+    const dash = std.mem.findScalar(u8, id, '-') orelse return false;
+    if (dash < 2 or id[0] != 't') return false;
+    const thread_index = std.fmt.parseInt(u3, id[1..dash], 10) catch return false;
+    const seq = std.fmt.parseInt(u16, id[dash + 1 ..], 10) catch return false;
+    if (seq > 999) return false;
+    const letter: u8 = 'a' + @as(u8, thread_index);
+    @memset(word, letter);
+    _ = std.mem.print(word[1..4], "{d:0>3}", .{seq}) catch unreachable;
+    return true;
+}
+
+/// Whether each part holds some of its text, and only whole copies of the
+/// word of the call that `id` names (`callWord`), with the spaces between
+/// them: no slot mixes two calls, also two calls of one thread, and none
+/// keeps a call's ID without its text.
+fn holdsOnlyItsCallWords(id: []const u8, parts: []const []const u8) bool {
+    var word: [call_word_len]u8 = undefined;
+    if (!callWord(id, &word)) return false;
+    for (parts) |part| {
+        var words = std.mem.tokenizeScalar(u8, part, ' ');
+        var any = false;
+        while (words.next()) |found| {
+            if (!std.mem.eql(u8, found, &word)) return false;
+            any = true;
+        }
+        if (!any) return false;
+    }
+    return true;
+}
+
+test "a slot's text must be its own call's words, not another call's of the same thread" {
+    var word: [call_word_len]u8 = undefined;
+    try std.testing.expect(callWord("t3-17", &word));
+    try std.testing.expectEqualStrings("d017ddddddddddd", &word);
+    try std.testing.expect(holdsOnlyItsCallWords("t3-17", &.{ "d017ddddddddddd d017ddddddddddd ", " d017ddddddddddd" }));
+    // t3-16's words in t3-17's slot: the same thread's letter, another call.
+    try std.testing.expect(!holdsOnlyItsCallWords("t3-17", &.{"d017ddddddddddd d016ddddddddddd"}));
+    try std.testing.expect(!holdsOnlyItsCallWords("t3-17", &.{"d017ddddddd"}));
+    try std.testing.expect(!holdsOnlyItsCallWords("t3-17", &.{ "d017ddddddddddd", " " }));
+    try std.testing.expect(!holdsOnlyItsCallWords("\x003-17", &.{"d017ddddddddddd"}));
+    try std.testing.expect(!holdsOnlyItsCallWords("t3-1000", &.{"d000ddddddddddd"}));
 }
 
 /// Whether each thread's calls appear in the order it made them; IDs are
@@ -858,6 +1060,7 @@ fn idsAscendPerThread(comptime T: type, calls: []const T) bool {
     for (calls) |call| {
         const id = call.callId();
         const dash = std.mem.findScalar(u8, id, '-') orelse return false;
+        if (dash < 2 or id[0] != 't') return false;
         const thread_index = std.fmt.parseInt(usize, id[1..dash], 10) catch return false;
         const seq = std.fmt.parseInt(usize, id[dash + 1 ..], 10) catch return false;
         if (thread_index >= last.len) return false;
@@ -932,7 +1135,7 @@ test "a kept failure's head and tail keep no part of a secret their cuts split" 
         const token_start = max_failure_field_len / 2 - token.len + shift;
         const value = fillKeptValue(&value_buf, token, token_start);
         var kept: KeptText = .{};
-        kept.set(value);
+        kept.set(.of(value));
         try expectKeptTextKeepsNoToken(arena, kept, value);
     }
 
@@ -949,7 +1152,7 @@ test "a kept failure's head and tail keep no part of a secret their cuts split" 
         const token_start = tail_start - 30 + tail_shift;
         const value = fillKeptValue(&value_buf, token, token_start);
         var kept: KeptText = .{};
-        kept.set(value);
+        kept.set(.of(value));
         try expectKeptTextKeepsNoToken(arena, kept, value);
         if (token_start < tail_start and tail_start <= token_start + token.len) straddled += 1;
     }
@@ -972,7 +1175,7 @@ test "a kept failure's head leaves out a URL whose credential the cut splits" {
     const value = fillKeptValue(&value_buf, url, url_start);
 
     var kept: KeptText = .{};
-    kept.set(value);
+    kept.set(.of(value));
     const masked_head = try text_utils.maskSecrets(arena, kept.head());
     try std.testing.expect(std.mem.find(u8, masked_head, "admin:") == null);
     try std.testing.expect(std.mem.find(u8, masked_head, "ss1234") == null);

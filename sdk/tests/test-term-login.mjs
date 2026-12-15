@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createFxTerminal, supportsJspi } from "../node.js";
+import { redirectingIssuer } from "./redirecting-issuer.mjs";
 
 const scriptDir = fileURLToPath(new URL(".", import.meta.url));
 const defaultWasm = resolve(scriptDir, "../../zig-out/bin/fx-term.wasm");
@@ -15,7 +16,6 @@ if (!supportsJspi()) {
 
 const wasm = await readFile(wasmPath);
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
 const issuer = "https://vercel.com";
 const verificationUrl = "https://vercel.com/oauth/device";
 const verificationUrlComplete = `${verificationUrl}?user_code=TEST-CODE`;
@@ -140,6 +140,8 @@ const oauthSessionStore = {
 };
 
 function createTerminalCapture() {
+  const transcriptDecoder = new TextDecoder();
+  const traceDecoder = new TextDecoder();
   let transcript = "";
   let trace = "";
   const events = [];
@@ -149,7 +151,7 @@ function createTerminalCapture() {
       rows: 28,
       write(value) {
         const chunk = value instanceof Uint8Array ? value : encoder.encode(value);
-        transcript += decoder.decode(chunk, { stream: true });
+        transcript += transcriptDecoder.decode(chunk, { stream: true });
       },
       async drain() {},
       onData() { return () => {}; },
@@ -157,7 +159,7 @@ function createTerminalCapture() {
     },
     stderr(value) {
       const chunk = value instanceof Uint8Array ? value : encoder.encode(value);
-      trace += decoder.decode(chunk, { stream: true });
+      trace += traceDecoder.decode(chunk, { stream: true });
     },
     event(event) { events.push(event); },
     transcript() { return transcript; },
@@ -174,14 +176,14 @@ async function waitFor(predicate, label, diagnostics = () => "") {
   }
 }
 
-async function start(env = {}) {
+async function start(env = {}, fetch = stubFetch) {
   const capture = createTerminalCapture();
   const runtime = await createFxTerminal({
     backend: "wasm",
     wasm,
     terminal: capture.terminal,
     env: { FX_THEME: "dark", FX_TRACE_STDERR: "1", FX_TRACE_SCOPES: "auth", ...env },
-    fetch: stubFetch,
+    fetch,
     openUrl(url) { openedUrls.push(url); return true; },
     oauthSessionStore,
     onEvent: capture.event,
@@ -292,4 +294,75 @@ if (storeFacts.removes[0].expectedRevision !== storeFacts.commits[1].revision) {
 assertNoSecretLeaks(second.capture, "restored terminal");
 await exit(second.runtime, "second terminal");
 
-console.log(`term login passed: open_url=true, transcript_url=true, transcript_code=true, signed_in=true, polls=${tokenPolls}, oauth_bearer=true, opaque_commit=true, restored=true, logout_removed=true, leaks=0`);
+// A device code poll carries the device code, and a model request the API
+// key and the prompt, in a body a 307 keeps. Neither follows a redirect: the
+// redirect's target hears nothing, and each request fails. A host fetch that
+// drops `redirect: "manual"` follows it, and fx refuses the target's answer.
+const redirectedToken = "term-login-redirected-token-sentinel";
+const loginStream = "https://ai-gateway.vercel.sh/v4/ai/language-model";
+const redirectProblems = [];
+async function redirectedTerminal(label, redirectedUrl, send, act, redirectBody) {
+  const issuer = await redirectingIssuer({ access_token: redirectedToken, refresh_token: redirectedToken, expires_in: 3600, token_type: "Bearer" }, "application/json", 200, { redirectBody });
+  const redirecting = (input, init = {}) => String(input) === redirectedUrl ? issuer[send](input, init) : stubFetch(input, init);
+  try {
+    const terminal = await start({ AI_GATEWAY_API_KEY: placeholder }, redirecting);
+    await act(terminal, issuer);
+    if (terminal.capture.transcript().includes("term-login-redirected")) redirectProblems.push(`${label}: the target's answer reached the terminal`);
+    assertNoSecretLeaks(terminal.capture, label);
+    await exit(terminal.runtime, label);
+  } catch (error) {
+    // Report every case at the end, so one stuck terminal hides no other.
+    redirectProblems.push(`${label}: ${String(error?.message).split("\n")[0].slice(0, 160)}`);
+  } finally {
+    await issuer.close();
+  }
+}
+
+const signIn = async ({ capture, runtime }, issuer, label, follows) => {
+  runtime.write("/login\r");
+  await waitFor(
+    () => capture.transcript().includes("Vercel sign-in failed") || capture.transcript().includes("Signed in to Vercel."),
+    `the ${label} to end`,
+    () => `reached=${issuer.reached.length}, output=${JSON.stringify(capture.transcript().slice(-1500))}`,
+  );
+  if (capture.transcript().includes("Signed in to Vercel.")) redirectProblems.push(`${label}: signed the terminal in`);
+  if (!follows && issuer.reached.length !== 0) redirectProblems.push(`${label}: the device code reached the redirect's target`);
+  // The 307 says authorization_pending, which fx must not read as the
+  // issuer's answer: the first poll ends the sign-in.
+  if (issuer.redirected.length !== 1) redirectProblems.push(`${label}: fx sent the device code ${issuer.redirected.length} times, not once`);
+};
+
+const prompt = async ({ capture, runtime }, issuer, label, follows) => {
+  runtime.write("redirected prompt\r");
+  await waitFor(
+    () => (!follows && issuer.reached.length > 0) || /press Esc|Request failed:/.test(capture.transcript()),
+    `the ${label} to end`,
+    () => `reached=${issuer.reached.length}, output=${JSON.stringify(capture.transcript().slice(-1500))}`,
+  );
+  if (!follows && issuer.reached.length !== 0) redirectProblems.push(`${label}: the prompt reached the redirect's target`);
+  // fx refuses a 307 as the provider's answer, and fails a request whose
+  // redirect the host's fetch followed.
+  const failure = follows ? "Request failed: host stream failed" : "The provider rejected this request";
+  if (!capture.transcript().includes(failure)) redirectProblems.push(`${label}: the terminal did not show "${failure}"`);
+  if (!capture.transcript().includes("press Esc")) return;
+  // Ctrl+C ends the refused turn and Esc clears its notice, so /exit reaches
+  // the composer. Esc is sent as its CSI u key, which needs no wait to tell
+  // it from the start of an escape sequence.
+  for (const key of ["\x03", "\x1b[27u"]) {
+    const shown = capture.transcript().length;
+    runtime.write(key);
+    await waitFor(() => capture.transcript().length > shown, `the ${label} turn to close`);
+  }
+};
+
+for (const follows of [false, true]) {
+  const how = follows ? "followed redirect" : "redirect";
+  const send = follows ? "follow" : "send";
+  await redirectedTerminal(`sign-in ${how}`, "https://api.vercel.com/login/oauth/token", send,
+    (terminal, issuer) => signIn(terminal, issuer, `sign-in ${how}`, follows), { error: "authorization_pending" });
+  await redirectedTerminal(`model request ${how}`, loginStream, send,
+    (terminal, issuer) => prompt(terminal, issuer, `model request ${how}`, follows));
+}
+if (redirectProblems.length) throw new Error(`redirects were followed or accepted:\n${redirectProblems.join("\n")}`);
+
+console.log(`term login passed: open_url=true, transcript_url=true, transcript_code=true, signed_in=true, polls=${tokenPolls}, oauth_bearer=true, opaque_commit=true, restored=true, logout_removed=true, redirects_refused=true, leaks=0`);

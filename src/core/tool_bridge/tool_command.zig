@@ -490,7 +490,7 @@ const FakeBridge = struct {
         switch (operation) {
             .edit => |edit| self.edit_blocks = edit.blocks.len,
             .write => |write| self.written = write.content,
-            .call, .list, .search, .help, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close => {},
+            else => {},
         }
         return self.reply;
     }

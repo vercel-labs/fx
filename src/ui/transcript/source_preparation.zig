@@ -10,11 +10,12 @@ const tool_group_projection = @import("tool_group_projection.zig");
 const render_engine = @import("../render_engine.zig");
 const user_message_card = @import("../assistant/user_message_card.zig");
 const ui_render = @import("../render.zig");
+const shared_theme = @import("../../core/shared/theme.zig");
 const types = @import("../../core/shared/types.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
-const io_mod = @import("../../core/shared/io.zig");
 const builtin = @import("builtin");
 const frozen_prefix = @import("frozen_prefix.zig");
+const derived = @import("derived/derived.zig");
 
 const Allocator = std.mem.Allocator;
 const transcript_blocks = render_engine.transcript_blocks;
@@ -682,6 +683,7 @@ pub fn preservePublicationEntries(
     replacement.finality = try next.finality.clone(alloc);
     if (replacement.finality.mutation_pin_start) |byte| replacement.finality.mutation_pin_start = remapPublicationByte(next, positions, byte);
     if (replacement.finality.assistant_tail_start) |byte| replacement.finality.assistant_tail_start = remapPublicationByte(next, positions, byte);
+    if (replacement.finality.tail_start) |byte| replacement.finality.tail_start = remapPublicationByte(next, positions, byte);
     for (@constCast(replacement.finality.tool_turn_floors)) |*floor| floor.start_byte = remapPublicationByte(next, positions, floor.start_byte);
     next.deinit(alloc);
     next.* = replacement;
@@ -974,24 +976,44 @@ pub fn renderCompactTranscriptBytes(
     self: anytype,
     alloc: Allocator,
 ) ![]u8 {
-    var command_overrides = try buildCommandOutputOverrides(self, alloc);
-    defer command_overrides.deinit(alloc);
     const styles = self.command_output_render.styles;
-
-    var projection = try buildCompactTranscriptProjection(
-        self,
-        alloc,
-        &command_overrides,
-        null,
-    );
+    var projection = takeProjection(self, alloc, null, null) catch |err| switch (err) {
+        error.InputPending => unreachable,
+        else => |other| return other,
+    };
     defer projection.deinit(alloc);
-    return transcript_blocks.renderEntriesWithProjectionToBytes(
+    const actions = projection.actions();
+    const plan = planFrozenPrefix(self, .compact, actions, self.layout.cols);
+    var captured: ?transcript_blocks.PreparationResume = null;
+    defer if (captured) |*value| value.deinit(alloc);
+    const bytes = try transcript_blocks.renderEntriesWithProjectionToBytesResumable(
         alloc,
         self.notebook.entries.items,
         self.layout.cols,
         styles,
-        projection.entry_actions.items,
+        actions,
+        plan.resume_from,
+        plan.capture_at,
+        if (plan.capture_at != null) &captured else null,
     );
+    errdefer alloc.free(bytes);
+    if (prefix_oracle and plan.resume_from != null) {
+        const full = try transcript_blocks.renderEntriesWithProjectionToBytes(alloc, self.notebook.entries.items, self.layout.cols, styles, actions);
+        defer alloc.free(full);
+        if (!std.mem.eql(u8, full, bytes)) {
+            debug_trace.logf(
+                "frozen_prefix",
+                "oracle mismatch compact entries={d} full_bytes={d} resumed_bytes={d}",
+                .{ self.notebook.entries.items.len, full.len, bytes.len },
+            );
+            return error.TranscriptOracleMismatch;
+        }
+    }
+    if (captured) |value| {
+        plan.store.?.store(.compact, plan.capture_key, value, alloc);
+        captured = null;
+    }
+    return bytes;
 }
 
 /// Takes ownership of a bounded full-transcript visual window and prepares it
@@ -1111,41 +1133,22 @@ fn prepareTranscriptSourceInternal(
     defer if (captured) |*value| value.deinit(alloc);
     var captured_key: u64 = 0;
 
-    var command_overrides = try buildCommandOutputOverridesInterruptible(self, alloc, checkpoint);
-    defer command_overrides.deinit(alloc);
-    var compact_projection: ?tool_group_projection.Projection = null;
-    defer if (compact_projection) |*projection| projection.deinit(alloc);
+    // With no entry or no width there is nothing to project, and no command
+    // output override either.
+    var projection: ?TakenProjection = null;
+    defer if (projection) |*value| value.deinit(alloc);
     if (self.notebook.entries.items.len > 0 and self.layout.cols > 0) {
-        compact_projection = try buildCompactTranscriptProjectionInterruptible(
-            self,
-            alloc,
-            &command_overrides,
-            focused_entry_id,
-            checkpoint,
-        );
+        projection = try takeProjection(self, alloc, focused_entry_id, checkpoint);
     }
-
-    const aligned_actions = if (compact_projection == null)
-        try buildCommandOutputActions(
-            alloc,
-            &command_overrides,
-            self.notebook.entries.items.len,
-        )
-    else
-        &.{};
-    defer if (aligned_actions.len > 0) alloc.free(aligned_actions);
-
-    const entry_actions = if (compact_projection) |*projection|
-        projection.entry_actions.items
-    else
-        aligned_actions;
+    const entry_actions: []const transcript_blocks.EntryRenderAction = if (projection) |*value| value.actions() else &.{};
 
     var finality: transcript_release.Candidates = .{};
     errdefer finality.deinit(alloc);
-    if (self.notebook.entries.items.len > 0 and self.layout.cols > 0) {
+    if ((self.notebook.entries.items.len > 0 or self.assistant_tail.items.len > 0) and self.layout.cols > 0) {
         rendered_from_entries = true;
         const capture_provenance = true;
         const replaceable_entry_id: ?u32 = if (self.notebook.replaceable_last_line and
+            self.notebook.entries.items.len > 0 and
             self.notebook.entries.items[self.notebook.entries.items.len - 1] == .raw_bytes)
             self.notebook.entries.items[self.notebook.entries.items.len - 1].raw_bytes.id
         else
@@ -1171,12 +1174,17 @@ fn prepareTranscriptSourceInternal(
             summary_entry_ids[index] = block.summary_entry_id;
         }
 
-        // A focused or omitted entry changes the projection for this one
-        // preparation; it neither uses nor replaces the shared prefix.
-        const plan: PrefixPlan = if (focused_entry_id == null and omitted_entry_id == null)
-            planFrozenPrefix(self, .prepared, entry_actions, self.layout.cols)
+        // A focused or omitted entry changes how this one preparation shows
+        // that entry. One inside the prefix would change the prefix, so the
+        // preparation then neither uses nor replaces it. One after it, such
+        // as the running tool's row, leaves the prefix as it is, and the
+        // key's actions catch a projection that differs before it.
+        const limit = frozen_prefix.boundary(self.notebook.entries.items);
+        const plan: PrefixPlan = if (entryBefore(self.notebook.entries.items, focused_entry_id, limit) or
+            entryBefore(self.notebook.entries.items, omitted_entry_id, limit))
+            .{}
         else
-            .{};
+            planFrozenPrefix(self, .prepared, entry_actions, self.layout.cols);
         prefix_store = plan.store;
         if (plan.resume_from != null) prefix_lines = plan.store.?.lines(.prepared);
         captured_key = plan.capture_key;
@@ -1189,6 +1197,7 @@ fn prepareTranscriptSourceInternal(
             .folded_summary_entry_ids = summary_entry_ids,
             .capture_provenance = capture_provenance,
             .entry_actions = entry_actions,
+            .tail = self.assistant_tail.items,
         };
         var resumable_options = render_options;
         resumable_options.resume_from = plan.resume_from;
@@ -1240,6 +1249,7 @@ fn prepareTranscriptSourceInternal(
                 }),
             }
         }
+        finality.tail_start = rendered.tail_start_byte;
         finality.tool_turn_floors = try tool_turn_floors.toOwnedSlice(alloc);
     } else {
         bytes = try alloc.dupe(u8, self.notebook.transcript.items);
@@ -1255,8 +1265,8 @@ fn prepareTranscriptSourceInternal(
     var replaceable_last_line = self.notebook.replaceable_last_line;
     var replaceable_start = self.notebook.replaceable_start;
     if (replaceable_last_line and self.notebook.entries.items.len > 0) {
-        const tail = &self.notebook.entries.items[self.notebook.entries.items.len - 1];
-        switch (tail.*) {
+        const tail = self.notebook.entries.items[self.notebook.entries.items.len - 1];
+        switch (tail) {
             .raw_bytes => {
                 if (replaceable_entry_start_byte) |start| {
                     replaceable_start = start;
@@ -1329,8 +1339,9 @@ fn prepareTranscriptSourceInternal(
         bytes = capped;
     }
 
-    const tail_kind = transcript_blocks.compactTailVisibleBlockKindForProjection(
+    const tail_kind = transcript_blocks.compactTailVisibleBlockKindWithTail(
         self.notebook.entries.items,
+        self.assistant_tail.items,
         omitted_entry_id,
         entry_actions,
     );
@@ -1437,6 +1448,15 @@ pub const PrefixPlan = struct {
     capture_key: u64 = 0,
 };
 
+/// Whether the entry `id` names is one of `entries[0..limit]`.
+fn entryBefore(entries: []const transcript_blocks.TranscriptEntry, id: ?u32, limit: usize) bool {
+    const wanted = id orelse return false;
+    for (entries[0..@min(limit, entries.len)]) |entry| {
+        if (entry.id() == wanted) return true;
+    }
+    return false;
+}
+
 pub fn planFrozenPrefix(
     self: anytype,
     mode: frozen_prefix.Mode,
@@ -1471,6 +1491,23 @@ pub fn planFrozenPrefix(
 /// and never in a release.
 pub const prefix_oracle = builtin.is_test;
 
+/// In test builds, the tool-group projection builds a preparation ran and the
+/// entries they read, so a test can bound what a write makes it rebuild.
+pub var projection_builds_for_test: usize = 0;
+pub var projection_entries_built_for_test: usize = 0;
+/// In test builds, the command blocks the memo's preparations rendered for
+/// their overrides.
+pub var override_blocks_rendered_for_test: usize = 0;
+/// Preparations that kept every action and refreshed only the overrides.
+pub var override_refreshes_for_test: usize = 0;
+/// Override refreshes whose entries were out of order, so they mapped them.
+pub var override_index_maps_for_test: usize = 0;
+
+/// Whether every projection a preparation takes from the notebook's memo is
+/// also built in full and compared: in every test build, where a mismatch
+/// fails the test, and never in a release.
+pub const projection_oracle = builtin.is_test;
+
 fn checkPreparedAgainstFull(
     self: anytype,
     alloc: Allocator,
@@ -1496,6 +1533,7 @@ fn checkPreparedAgainstFull(
         full.line_provenance.len == rendered.line_provenance.len and
         full.target_entry_start_line == rendered.target_entry_start_line and
         full.target_entry_start_byte == rendered.target_entry_start_byte and
+        full.tail_start_byte == rendered.tail_start_byte and
         full.trailing_boundary_blank_rows == rendered.trailing_boundary_blank_rows and
         std.mem.eql(?usize, floors, options.finality_entry_floor_bytes) and
         for (full.line_provenance, rendered.line_provenance) |a, b| {
@@ -1551,21 +1589,6 @@ const CommandOutputOverride = struct {
     bytes: []const u8,
 };
 
-fn buildCommandOutputActions(
-    alloc: Allocator,
-    command_overrides: *const CommandOutputOverrides,
-    entry_count: usize,
-) ![]transcript_blocks.EntryRenderAction {
-    if (command_overrides.items.items.len == 0) return &.{};
-    const entry_actions = try alloc.alloc(
-        transcript_blocks.EntryRenderAction,
-        entry_count,
-    );
-    @memset(entry_actions, .keep);
-    applyCommandOutputOverrides(entry_actions, command_overrides);
-    return entry_actions;
-}
-
 fn buildCompactTranscriptProjection(
     self: anytype,
     alloc: Allocator,
@@ -1591,6 +1614,10 @@ fn buildCompactTranscriptProjectionInterruptible(
     focused_entry_id: ?u32,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !tool_group_projection.Projection {
+    if (builtin.is_test) {
+        projection_builds_for_test += 1;
+        projection_entries_built_for_test += self.notebook.entries.items.len;
+    }
     var projection = try tool_group_projection.buildStyledFocusedInterruptible(
         alloc,
         self.notebook.entries.items,
@@ -1598,12 +1625,7 @@ fn buildCompactTranscriptProjectionInterruptible(
         self.layout.cols,
         focused_entry_id,
         collapseToolCalls(self),
-        .{
-            .marker_style = user_message_card.promptMarkerStyle(),
-            .text_style = ui_render.statusline_style,
-            .reset_style = "\x1b[0m",
-            .failure_style = ui_render.failure_style,
-        },
+        projectionStyle(),
         self.command_output_render.styles,
         checkpoint,
     );
@@ -1710,6 +1732,406 @@ fn buildCommandOutputOverridesInterruptible(
         }
     }
     return overrides;
+}
+
+/// The tool-group projection, with the command output overrides applied, that
+/// a preparation reads: the notebook's memo (`derived/derived.zig`), or one
+/// of its own.
+const TakenProjection = struct {
+    kept: ?*const derived.Memo = null,
+    own: ?tool_group_projection.Projection = null,
+    own_overrides: std.ArrayList(derived.Override) = .empty,
+    full_overrides: ?CommandOutputOverrides = null,
+
+    fn actions(self: *const TakenProjection) []const transcript_blocks.EntryRenderAction {
+        if (self.kept) |memo| return memo.actions();
+        return self.own.?.entry_actions.items;
+    }
+
+    fn deinit(self: *TakenProjection, alloc: Allocator) void {
+        if (self.own) |*projection| projection.deinit(alloc);
+        derived.freeOverrides(alloc, &self.own_overrides);
+        if (self.full_overrides) |*overrides| overrides.deinit(alloc);
+    }
+};
+
+/// Projects the entries from the start of the tool group a write reached,
+/// or from the running step, and reuses the memo's actions before it. After
+/// writes that changed only command output, it keeps every action and
+/// refreshes the overrides from the first row a write changed
+/// (`derived/floors.zig`). The runtime keeps what it projected as its memo; a
+/// mutation shadow keeps its own copy and leaves its source's memo as it
+/// was. A shell with no memo, such as a test's fake, projects every entry.
+fn takeProjection(
+    self: anytype,
+    alloc: Allocator,
+    focused_entry_id: ?u32,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !TakenProjection {
+    var taken = try takeProjectionFromMemo(self, alloc, focused_entry_id, checkpoint);
+    errdefer taken.deinit(alloc);
+    if (projection_oracle and taken.full_overrides == null) {
+        try checkProjectionAgainstFull(self, alloc, focused_entry_id, taken.actions());
+    }
+    return taken;
+}
+
+fn takeProjectionFromMemo(
+    self: anytype,
+    alloc: Allocator,
+    focused_entry_id: ?u32,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !TakenProjection {
+    const entries = self.notebook.entries.items;
+    if (comptime !@hasDecl(@TypeOf(self.*), "borrowedDerived")) {
+        var overrides = try buildCommandOutputOverridesInterruptible(self, alloc, checkpoint);
+        errdefer overrides.deinit(alloc);
+        const projection = try buildCompactTranscriptProjectionInterruptible(self, alloc, &overrides, focused_entry_id, checkpoint);
+        return .{ .own = projection, .full_overrides = overrides };
+    }
+    const source = self.borrowedDerived();
+    const shadow = source != &self.notebook.derived;
+    const memo = &source.memo;
+    const key = projectionKey(self);
+    const covered = memo.covered(alloc, key, entries);
+    const focus = entryIndex(entries, focused_entry_id);
+    var floors = source.currentFloors();
+    floors.merge(self.notebook.derived.currentFloors());
+    const plan = derived.plan(.{
+        .floors = floors,
+        .covered = covered,
+        .count = entries.len,
+        .boundary = frozen_prefix.boundary(entries),
+        .focus = focus,
+        .kept_focus = if (covered > 0) memo.focus else null,
+        // A shadow never writes its source's memo, so it projects instead.
+        .appended_output_only = !shadow and covered <= entries.len and onlyCommandOutput(entries[covered..]),
+    });
+    const from = switch (plan) {
+        .reuse => return .{ .kept = memo },
+        .overrides_from => |start| {
+            if (builtin.is_test) override_refreshes_for_test += 1;
+            var overrides = try commandOutputOverridesFrom(self, alloc, start, checkpoint);
+            defer derived.freeOverrides(alloc, &overrides);
+            try self.notebook.derived.memo.refreshOverridesFrom(alloc, start, entries, &overrides);
+            self.notebook.derived.settle();
+            return .{ .kept = &self.notebook.derived.memo };
+        },
+        .rebuild_from => |index| index,
+    };
+    // A tool group projects as one, so the build starts at the group's first row.
+    const start = try tool_group_projection.incrementalRebuildStart(alloc, entries, self.notebook.tool_details.items, from, checkpoint) orelse from;
+
+    if (builtin.is_test) {
+        projection_builds_for_test += 1;
+        projection_entries_built_for_test += entries.len - start;
+    }
+    var suffix = try tool_group_projection.buildStyledFocusedInterruptible(
+        alloc,
+        entries[start..],
+        self.notebook.tool_details.items,
+        self.layout.cols,
+        focused_entry_id,
+        collapseToolCalls(self),
+        projectionStyle(),
+        self.command_output_render.styles,
+        checkpoint,
+    );
+    defer suffix.deinit(alloc);
+    // A command block's override reads only its own block and detail, so the
+    // memo's overrides before the first entry a write changed still hold.
+    const overrides_start = reusableOverridesEnd(memo, entries, start, @min(floors.lowest(), covered));
+    var overrides = try commandOutputOverridesFrom(self, alloc, overrides_start, checkpoint);
+    defer derived.freeOverrides(alloc, &overrides);
+
+    if (shadow) {
+        applyOverrides(&suffix, start, memo.overrides.items, overrides_start);
+        applyOverrides(&suffix, start, overrides.items, entries.len);
+        var taken: TakenProjection = .{ .own = try memo.borrowBefore(alloc, start, &suffix) };
+        std.mem.swap(std.ArrayList(derived.Override), &taken.own_overrides, &overrides);
+        return taken;
+    }
+    // The memo's own overrides note which actions show them, for a later
+    // refresh (`derived.Memo.refreshOverridesFrom`).
+    noteAppliedOverrides(&suffix, start, self.notebook.derived.memo.overrides.items, overrides_start);
+    noteAppliedOverrides(&suffix, start, overrides.items, entries.len);
+    try self.notebook.derived.memo.replaceFrom(alloc, key, start, overrides_start, entries, &suffix, &overrides, focus);
+    self.notebook.derived.settle();
+    return .{ .kept = &self.notebook.derived.memo };
+}
+
+/// Where the memo's overrides stop holding for this build from `start`: at
+/// `unchanged_end`, the first entry a write may have changed, or earlier at
+/// an override whose entry is no longer the one it was built for.
+fn reusableOverridesEnd(memo: *const derived.Memo, entries: []const transcript_blocks.TranscriptEntry, start: usize, unchanged_end: usize) usize {
+    var end = @max(start, @min(unchanged_end, entries.len));
+    for (memo.overrides.items) |override| {
+        if (override.index < start or override.index >= end) continue;
+        if (override.index >= memo.ids.items.len or memo.ids.items[override.index] != entries[override.index].id()) end = override.index;
+    }
+    return end;
+}
+
+/// Points the suffix's kept actions at the overrides from its first entry,
+/// `start`, up to `end`, in their order: the first override of an entry wins.
+fn applyOverrides(suffix: *tool_group_projection.Projection, start: usize, overrides: []const derived.Override, end: usize) void {
+    for (overrides) |override| {
+        if (override.index < start or override.index >= end) continue;
+        _ = applyOverride(suffix, start, override);
+    }
+}
+
+/// `applyOverrides`, and notes on each override whether it went on.
+fn noteAppliedOverrides(suffix: *tool_group_projection.Projection, start: usize, overrides: []derived.Override, end: usize) void {
+    for (overrides) |*override| {
+        if (override.index < start or override.index >= end) continue;
+        override.applied = applyOverride(suffix, start, override.*);
+    }
+}
+
+fn applyOverride(suffix: *tool_group_projection.Projection, start: usize, override: derived.Override) bool {
+    const action = &suffix.entry_actions.items[override.index - start];
+    if (action.* != .keep) return false;
+    action.* = .{ .override = .{ .kind = override.kind, .bytes = override.bytes } };
+    return true;
+}
+
+/// Whether every entry is a command output entry, which changes no action.
+fn onlyCommandOutput(entries: []const transcript_blocks.TranscriptEntry) bool {
+    for (entries) |entry| {
+        if (derived.rawClass(entry) != .command_output) return false;
+    }
+    return true;
+}
+
+fn entryIndex(entries: []const transcript_blocks.TranscriptEntry, entry_id: ?u32) ?usize {
+    const wanted = entry_id orelse return null;
+    var index = entries.len;
+    while (index > 0) {
+        index -= 1;
+        if (entries[index].id() == wanted) return index;
+    }
+    return null;
+}
+
+fn projectionStyle() tool_group_projection.SummaryStyle {
+    return .{
+        .marker_style = user_message_card.promptMarkerStyle(),
+        .text_style = ui_render.statusline_style,
+        .reset_style = "\x1b[0m",
+        .failure_style = ui_render.failure_style,
+    };
+}
+
+/// What a kept projection was built for: the width, the collapse setting,
+/// and a hash of every style the projection and the overrides write.
+fn projectionKey(self: anytype) derived.Key {
+    var hasher = std.hash.Wyhash.init(0);
+    std.hash.autoHashStrat(&hasher, self.command_output_render.styles, .Deep);
+    std.hash.autoHashStrat(&hasher, shared_theme.current(), .Deep);
+    std.hash.autoHashStrat(&hasher, projectionStyle(), .Deep);
+    std.hash.autoHash(&hasher, user_message_card.stylesGeneration());
+    for ([_][]const u8{ ui_render.reset_style, ui_render.diff_added_marker_style, ui_render.diff_removed_marker_style }) |style| {
+        hasher.update(style);
+        hasher.update(&.{0});
+    }
+    return .{ .cols = self.layout.cols, .collapse = collapseToolCalls(self), .styles = hasher.final() };
+}
+
+/// The command output overrides of the entries from `start` on, in the order
+/// the full build applies them: the captured commands' rows, then the
+/// blocks' lines. Each override's index counts from the first entry.
+fn commandOutputOverridesFrom(
+    self: anytype,
+    alloc: Allocator,
+    start: usize,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !std.ArrayList(derived.Override) {
+    var overrides: std.ArrayList(derived.Override) = .empty;
+    errdefer derived.freeOverrides(alloc, &overrides);
+    const entries = self.notebook.entries.items;
+    const details = self.notebook.tool_details.items;
+    const blocks = self.notebook.command_output_blocks.items;
+    if (self.layout.cols == 0 or (details.len == 0 and blocks.len == 0)) return overrides;
+
+    var index_of = try EntryIndex.init(alloc, entries, start, checkpoint);
+    defer index_of.deinit(alloc);
+    const lowest_id = index_of.lowest_id;
+
+    // The details are sorted by entry id, so the ones before the lowest id
+    // belong to no entry from `start` on.
+    var first_detail: usize = 0;
+    var high = details.len;
+    while (first_detail < high) {
+        const middle = first_detail + (high - first_detail) / 2;
+        if (details[middle].entry_id < lowest_id) first_detail = middle + 1 else high = middle;
+    }
+    for (details[first_detail..]) |detail| {
+        try build_checkpoint.tick(checkpoint);
+        if (!detail.isCapturedCommand()) continue;
+        const index = index_of.get(detail.entry_id) orelse continue;
+        const raw = switch (entries[index]) {
+            .raw_bytes => |raw| raw,
+            else => continue,
+        };
+        if (raw.class != .tool_status) continue;
+        const bytes = try transcript_blocks.formatCompactCommandStatus(alloc, raw.bytes, self.layout.cols);
+        overrides.append(alloc, .{ .index = index, .kind = .tool_status, .bytes = bytes }) catch |err| {
+            alloc.free(bytes);
+            return err;
+        };
+    }
+
+    for (blocks) |block| {
+        try build_checkpoint.tick(checkpoint);
+        // Every entry from `start` on has an id at least `lowest_id`.
+        if (blockHighestEntryId(&block) < lowest_id) continue;
+        if (!index_of.blockShowsAny(&block)) continue;
+        try build_checkpoint.poll(checkpoint);
+        if (builtin.is_test) override_blocks_rendered_for_test += 1;
+        var projection = try command_output_runtime.renderCompactCommandOutputWithProcessPresentation(
+            alloc,
+            block,
+            self.command_output_render,
+            self.layout.cols,
+            command_output_runtime.processPresentationForBlock(self, block),
+        );
+        defer projection.deinit(alloc);
+        for (projection.entries.items) |entry| {
+            const index = index_of.get(entry.entry_id) orelse continue;
+            const bytes = try alloc.dupe(u8, projection.bytes.items[entry.byte_start..entry.byte_end]);
+            overrides.append(alloc, .{ .index = index, .kind = .command_output, .bytes = bytes }) catch |err| {
+                alloc.free(bytes);
+                return err;
+            };
+        }
+    }
+    return overrides;
+}
+
+fn blockHighestEntryId(block: *const command_output_runtime.CommandOutputBlock) u32 {
+    const highest = command_output_runtime.ShownEntryIds.highest(block) orelse 0;
+    if (builtin.is_test) {
+        // Every test build checks the shortcut against the whole walk.
+        var ids: command_output_runtime.ShownEntryIds = .{ .block = block };
+        var walked: u32 = 0;
+        while (ids.next()) |id| walked = @max(walked, id);
+        std.debug.assert(walked == highest);
+    }
+    return highest;
+}
+
+/// Where each entry from `start` on is, by its id. Entries go in with rising
+/// ids, so the walk that finds the lowest id usually finds them in order, and
+/// a lookup is then a binary search; a running command's thousands of output
+/// rows then cost one comparison each, with no map. Entries out of order, as
+/// an insert leaves them, get a map, which keeps an id's first entry.
+const EntryIndex = struct {
+    entries: []const transcript_blocks.TranscriptEntry,
+    start: usize,
+    lowest_id: u32,
+    ascending: bool,
+    map: std.AutoHashMapUnmanaged(u32, usize) = .empty,
+
+    fn init(
+        alloc: Allocator,
+        entries: []const transcript_blocks.TranscriptEntry,
+        start: usize,
+        checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    ) !EntryIndex {
+        var self: EntryIndex = .{ .entries = entries, .start = start, .lowest_id = std.math.maxInt(u32), .ascending = true };
+        var previous: ?u32 = null;
+        for (entries[start..]) |entry| {
+            try build_checkpoint.tick(checkpoint);
+            const id = entry.id();
+            if (previous) |before| {
+                if (id <= before) self.ascending = false;
+            }
+            previous = id;
+            self.lowest_id = @min(self.lowest_id, id);
+        }
+        if (self.ascending) return self;
+        if (builtin.is_test) override_index_maps_for_test += 1;
+        errdefer self.map.deinit(alloc);
+        for (entries[start..], start..) |entry, index| {
+            try build_checkpoint.tick(checkpoint);
+            const result = try self.map.getOrPut(alloc, entry.id());
+            if (!result.found_existing) result.value_ptr.* = index;
+        }
+        return self;
+    }
+
+    fn deinit(self: *EntryIndex, alloc: Allocator) void {
+        self.map.deinit(alloc);
+    }
+
+    fn get(self: *const EntryIndex, id: u32) ?usize {
+        if (!self.ascending) return self.map.get(id);
+        var low = self.start;
+        var high = self.entries.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            const middle_id = self.entries[middle].id();
+            if (middle_id == id) return middle;
+            if (middle_id < id) low = middle + 1 else high = middle;
+        }
+        return null;
+    }
+
+    /// Whether `block` shows a line on an entry from `start` on. With the
+    /// entries in order, a block whose highest id reaches the lowest one may
+    /// show none of them only when entries before `start` are out of order;
+    /// its render then finds no entry and adds no override.
+    fn blockShowsAny(self: *const EntryIndex, block: *const command_output_runtime.CommandOutputBlock) bool {
+        if (self.ascending) return true;
+        var ids: command_output_runtime.ShownEntryIds = .{ .block = block };
+        while (ids.next()) |id| if (self.map.contains(id)) return true;
+        return false;
+    }
+};
+
+/// The oracle for a projection taken from the memo: builds it in full and
+/// compares. It leaves the test build counters as they were.
+fn checkProjectionAgainstFull(
+    self: anytype,
+    alloc: Allocator,
+    focused_entry_id: ?u32,
+    actions: []const transcript_blocks.EntryRenderAction,
+) !void {
+    const builds = projection_builds_for_test;
+    const entries_built = projection_entries_built_for_test;
+    defer {
+        projection_builds_for_test = builds;
+        projection_entries_built_for_test = entries_built;
+    }
+    var overrides = try buildCommandOutputOverrides(self, alloc);
+    defer overrides.deinit(alloc);
+    var full = try buildCompactTranscriptProjection(self, alloc, &overrides, focused_entry_id);
+    defer full.deinit(alloc);
+    const expected = full.entry_actions.items;
+    const first_difference = for (expected, 0..) |action, index| {
+        if (index >= actions.len or !sameAction(action, actions[index])) break index;
+    } else if (expected.len == actions.len) return else expected.len;
+    debug_trace.logf(
+        "derived",
+        "oracle mismatch projection entries={d} actions={d} first_difference={d}",
+        .{ expected.len, actions.len, first_difference },
+    );
+    return error.TranscriptOracleMismatch;
+}
+
+fn sameAction(a: transcript_blocks.EntryRenderAction, b: transcript_blocks.EntryRenderAction) bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    const x = switch (a) {
+        .keep, .hide => return true,
+        .override => |value| value,
+    };
+    const y = b.override;
+    if (x.kind != y.kind or !std.mem.eql(u8, x.bytes, y.bytes) or x.line_provenance.len != y.line_provenance.len) return false;
+    for (x.line_provenance, y.line_provenance) |p, q| {
+        if (!std.meta.eql(p, q)) return false;
+    }
+    return true;
 }
 
 fn collapseToolCalls(self: anytype) bool {
@@ -1998,6 +2420,62 @@ test "command output override preserves a hidden projection entry" {
     var actions = [_]transcript_blocks.EntryRenderAction{.hide};
     applyCommandOutputOverrides(&actions, &overrides);
     try std.testing.expect(actions[0] == .hide);
+}
+
+test "command output overrides from an entry match a full build's from there, at any width" {
+    const alloc = std.testing.allocator;
+    const TestSource = struct {
+        notebook: struct {
+            entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+            tool_details: std.ArrayList(transcript_blocks.ToolDetailRecord) = .empty,
+            command_output_blocks: std.ArrayList(command_output_runtime.CommandOutputBlock) = .empty,
+            command_output_display: transcript_blocks.CommandOutputDisplayState = .{},
+        } = .{},
+        layout: struct { cols: u16 = 80 } = .{},
+        command_output_render: command_output_runtime.CommandOutputRenderPolicy = .{},
+
+        fn deinit(self: *@This(), allocator: Allocator) void {
+            for (self.notebook.command_output_blocks.items) |*block| block.deinit(allocator);
+            self.notebook.command_output_blocks.deinit(allocator);
+            self.notebook.tool_details.deinit(allocator);
+            self.notebook.entries.deinit(allocator);
+        }
+    };
+
+    // Entries in the order of their ids, as appends leave them, and out of
+    // it, as an insert can.
+    const orders = [_][3]u32{ .{ 1, 2, 3 }, .{ 1, 3, 2 } };
+    for (orders) |order| for ([_]u16{ 80, 0 }) |cols| {
+        var source: TestSource = .{ .layout = .{ .cols = cols } };
+        defer source.deinit(alloc);
+        for (order) |id| {
+            try source.notebook.entries.append(alloc, .{ .raw_bytes = .{ .id = id, .bytes = @constCast(""), .class = .command_output } });
+        }
+        const maps = override_index_maps_for_test;
+        // The block shows entry 2 only on its line, and entry 3 only on a
+        // range of pruned lines.
+        try source.notebook.command_output_blocks.append(alloc, .{ .total_lines = 2 });
+        const block = &source.notebook.command_output_blocks.items[0];
+        try block.lines.append(alloc, .{ .stream = .stdout, .text = &.{}, .entry_id = 2, .terminated = true });
+        try block.pruned_ranges.append(alloc, .{ .anchor_entry_id = 3, .start_record = 1, .end_record = 2 });
+
+        var full = try buildCommandOutputOverrides(&source, alloc);
+        defer full.deinit(alloc);
+        var from = try commandOutputOverridesFrom(&source, alloc, 1, null);
+        defer derived.freeOverrides(alloc, &from);
+        // Only entries out of order need a map to find their rows.
+        const mapped: usize = if (cols != 0 and order[1] == 3) 1 else 0;
+        try std.testing.expectEqual(mapped, override_index_maps_for_test - maps);
+
+        // A full build draws no overrides at no width.
+        try std.testing.expectEqual(@as(usize, if (cols == 0) 0 else 2), full.items.items.len);
+        try std.testing.expectEqual(full.items.items.len, from.items.len);
+        for (full.items.items, from.items) |want, got| {
+            try std.testing.expectEqual(full.entry_indices.get(want.entry_id).?, got.index);
+            try std.testing.expectEqual(want.kind, got.kind);
+            try std.testing.expectEqualStrings(want.bytes, got.bytes);
+        }
+    };
 }
 
 test "minimal projection does not take ownership of command output overrides" {

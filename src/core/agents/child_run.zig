@@ -3,6 +3,7 @@
 //! those turns read. Main's agent never has one.
 
 const std = @import("std");
+const child_env = @import("../child_env/child_env.zig");
 const subagent_domain = @import("../subagent/domain.zig");
 const subagent_authority = @import("../subagent/authority.zig");
 const credentials = @import("../auth/credentials.zig");
@@ -61,6 +62,22 @@ pub const ChildRun = struct {
     /// report woke. Never `work_id`, which only the parent's works fill.
     /// Owned.
     turn_work_id: []u8 = &.{},
+    /// The chat at the top of the subagent's tree when the run was installed,
+    /// for the programs its tools start (`programIdentity`). Empty when that
+    /// instance has no session. Owned.
+    program_chat_id: []u8 = &.{},
+    /// The subagent's names below the chat, such as `reviewer/helper`.
+    /// Empty when one of them has no name. Owned.
+    program_agent_path: []u8 = &.{},
+
+    /// What the programs the run's tools start get (`child_env`). Borrows
+    /// from the run.
+    pub fn programIdentity(self: *const ChildRun) child_env.Identity {
+        return .{
+            .session_id = if (self.program_chat_id.len > 0) self.program_chat_id else null,
+            .agent = if (self.program_agent_path.len > 0) self.program_agent_path else null,
+        };
+    }
 
     /// True while the run's turn is in flight on the child agent.
     pub fn inFlight(self: *const ChildRun) bool {
@@ -89,6 +106,8 @@ pub const ChildRun = struct {
         alloc.free(self.child_id);
         alloc.free(self.work_id);
         alloc.free(self.turn_work_id);
+        alloc.free(self.program_chat_id);
+        alloc.free(self.program_agent_path);
         self.admission.deinit(alloc);
         alloc.free(self.system_prompt);
         if (self.credential) |*credential| credential.deinit(alloc);

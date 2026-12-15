@@ -24,7 +24,11 @@ concurrency:
   # Adding some other label starts a run that skips the check, so it gets its
   # own group instead of cancelling a check in progress.
   group: tla-tool-bridge-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'ci:tla-tool-bridge' && format('-{0}', github.run_id) || '' }}
-  cancel-in-progress: true
+  # A newer push to main waits for the running run instead of cancelling it,
+  # as in ci.yml, so main gets a finished result; GitHub keeps only the
+  # newest waiting run, and a replaced waiting run uses no runner. A pull
+  # request's newer push still cancels its running run.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -34,7 +38,8 @@ jobs:
     name: TLA+ tool bridge model and driver
     if: >-
       github.event_name != 'pull_request' ||
-      (contains(github.event.pull_request.labels.*.name, 'ci:tla-tool-bridge') &&
+      (github.event.pull_request.state == 'open' &&
+      contains(github.event.pull_request.labels.*.name, 'ci:tla-tool-bridge') &&
       (github.event.action != 'labeled' || github.event.label.name == 'ci:tla-tool-bridge'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -48,7 +53,9 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-tla-tool-bridge
+          # The build job saves this cache on main for its ReleaseSafe fx
+          # build, so this job does not start from an empty cache.
+          cache-key: ci-build-ReleaseSafe
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
@@ -60,6 +67,5 @@ jobs:
         run: |
           set -euo pipefail
           jar="$RUNNER_TEMP/tla2tools.jar"
-          curl -fsSL -o "$jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
-          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+          scripts/download-tla2tools.sh "$jar"
           TLA2TOOLS_JAR="$jar" tests/tla/tool_bridge/check.sh

@@ -2,9 +2,10 @@
 // many tool results the request already carries, so the script does not
 // depend on how many requests fx makes between steps. A subagent child's
 // first request is answered from its task instead.
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runTeardownSync } from "../../evals/eval-helpers";
 import { fakeGatewaySse, startDynamicFakeGateway } from "../tmux-helpers";
 
 export type StoryCall = { name: string; input: Record<string, unknown> };
@@ -155,6 +156,22 @@ printf 'error: %s \\377\\376 end\\n' "$(printf 'x%.0s' $(seq 1 500))"
 exit 3
 `;
 
+// sh styled-build.sh fails with its message between escapes a real build
+// writes: ones that pick a character set, then the style reset that
+// `tput sgr0` writes, ESC ( B ESC [ m.
+const STYLED_BUILD_SH = `printf '\\033%%G\\033)0\\033#8Build failed\\033(B\\033[m\\n'
+exit 1
+`;
+
+// sh linked-check.sh fails with its message in an OSC 8 link that ends with
+// ST, and sh bel-linked-check.sh with one that ends with BEL.
+const LINKED_CHECK_SH = `printf '\\033]8;;file:///x\\033\\\\Problems found\\033]8;;\\033\\\\\\n'
+exit 1
+`;
+const BEL_LINKED_CHECK_SH = `printf '\\033]8;;file:///x\\007Problems found\\033]8;;\\007\\n'
+exit 1
+`;
+
 const CHECK_SH = `case "$1" in
   status) echo "## main...origin/main"; echo "109de9e Add APP_URL override" ;;
   remote) printf '0\\t0\\n' ;;
@@ -165,21 +182,29 @@ export type StoryRoot = { root: string; home: string; workspace: string };
 
 export function createStoryRoot(settings: Record<string, unknown> = {}): StoryRoot {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tool-story-e2e-")));
-  const home = join(root, "home");
-  const workspace = join(root, "workspace");
-  mkdirSync(join(home, ".fx"), { recursive: true });
-  mkdirSync(join(workspace, "desktop", "src"), { recursive: true });
-  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", ...settings }));
-  writeFileSync(join(workspace, "desktop", "src", "main.ts"), MAIN_TS);
-  writeFileSync(join(workspace, "desktop", "src", "window.ts"), WINDOW_TS);
-  for (const [name, body] of Object.entries({
-    "build.sh": BUILD_SH,
-    "test.sh": TEST_SH,
-    "hostile.sh": HOSTILE_SH,
-    "check.sh": CHECK_SH,
-  })) {
-    writeFileSync(join(workspace, name), body);
-    chmodSync(join(workspace, name), 0o755);
+  try {
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(join(workspace, "desktop", "src"), { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", ...settings }));
+    writeFileSync(join(workspace, "desktop", "src", "main.ts"), MAIN_TS);
+    writeFileSync(join(workspace, "desktop", "src", "window.ts"), WINDOW_TS);
+    for (const [name, body] of Object.entries({
+      "build.sh": BUILD_SH,
+      "test.sh": TEST_SH,
+      "hostile.sh": HOSTILE_SH,
+      "styled-build.sh": STYLED_BUILD_SH,
+      "linked-check.sh": LINKED_CHECK_SH,
+      "bel-linked-check.sh": BEL_LINKED_CHECK_SH,
+      "check.sh": CHECK_SH,
+    })) {
+      writeFileSync(join(workspace, name), body);
+      chmodSync(join(workspace, name), 0o755);
+    }
+    return { root, home, workspace: realpathSync(workspace) };
+  } catch (err) {
+    runTeardownSync([["rmSync(root)", () => rmSync(root, { recursive: true, force: true })]], true);
+    throw err;
   }
-  return { root, home, workspace: realpathSync(workspace) };
 }

@@ -15,7 +15,7 @@ import {
   startDynamicFakeGateway,
   TmuxSession,
 } from "../tests/e2e/tmux-helpers";
-import { readTapeFrames, type TapeFrame } from "../tests/e2e/render-lab/tape";
+import { readWholeTape, type TapeFrame } from "../tests/e2e/render-lab/tape";
 
 const SEED = "0xf17ed1ff20260805";
 // Transcript scaling is covered by approval_review.zig. Keep the assembled
@@ -31,6 +31,7 @@ const DIFF_LINES = (() => {
 })();
 const DEFAULT_CYCLES = 100;
 const TIMEOUT_MS = 120_000;
+const TAPE_READ_TIMEOUT_MS = 5_000;
 const WHEEL_UP = [
   "1b", "5b", "3c", "36", "34", "3b", "31", "3b", "31", "4d",
 ] as const;
@@ -242,6 +243,17 @@ function tapeLatencyToLastOutput(
   };
 }
 
+async function waitForGatewayRequests(
+  gateway: { readonly requests: readonly unknown[] },
+  expected: number,
+  timeoutMs: number,
+): Promise<void> {
+  const started = performance.now();
+  while (gateway.requests.length < expected && performance.now() - started < timeoutMs) {
+    await Bun.sleep(25);
+  }
+}
+
 async function waitForTapeLatency(
   path: string,
   start: number,
@@ -249,34 +261,58 @@ async function waitForTapeLatency(
   outputNeedle: string | undefined,
   timeoutMs: number,
 ): Promise<ReturnType<typeof tapeLatency>> {
-  const started = performance.now();
-  while (performance.now() - started < timeoutMs) {
-    try {
-      const frames = readTapeFrames(path);
+  const deadline = performance.now() + timeoutMs;
+  while (true) {
+    // fx is still writing the tape: a frame cut short waits within the limit,
+    // and any other tape error throws at once.
+    const frames = await readWholeTape(path, Math.max(0, deadline - performance.now()));
+    const trigger = findFrame(frames, start, triggerKind);
+    if (trigger >= 0 && findFrame(frames, trigger + 1, 1, outputNeedle) >= 0) {
       return tapeLatency(frames, start, triggerKind, outputNeedle);
-    } catch {}
+    }
+    if (performance.now() >= deadline) break;
     await Bun.sleep(25);
   }
   throw new Error(`timed out waiting for tape output ${JSON.stringify(outputNeedle)}`);
 }
 
+// How long `ps`, `lsof` or `pgrep` may take for one process (RULES.md R2.3).
+const PS_TIMEOUT_MS = 10_000;
+
 function resourceSample(pid: number): ResourceSample {
-  const rssRaw = execFileSync("ps", ["-o", "rss=", "-p", String(pid)], { encoding: "utf8" }).trim();
+  const rssRaw = execFileSync("ps", ["-o", "rss=", "-p", String(pid)], { encoding: "utf8", timeout: PS_TIMEOUT_MS }).trim();
   const rss = Number.parseInt(rssRaw, 10);
-  const threadLines = execFileSync("ps", ["-M", String(pid)], { encoding: "utf8" })
-    .trimEnd()
-    .split("\n");
+  // `ps -M` lists threads only on macOS; Linux exposes the count in /proc.
+  const threads = process.platform === "linux"
+    ? Number.parseInt(
+      readFileSync(`/proc/${pid}/status`, "utf8").match(/^Threads:\s+(\d+)$/m)?.[1] ?? "",
+      10,
+    )
+    : Math.max(
+      1,
+      execFileSync("ps", ["-M", String(pid)], { encoding: "utf8", timeout: PS_TIMEOUT_MS }).trimEnd().split("\n").length -
+        1,
+    );
+  assert(Number.isSafeInteger(threads) && threads >= 1, `invalid thread count ${threads}`);
   const lsof = execFileSync("lsof", ["-a", "-p", String(pid), "-d", "0-999", "-Ff"], {
     encoding: "utf8",
+    timeout: PS_TIMEOUT_MS,
   });
   let childOutput = "";
   try {
-    childOutput = execFileSync("pgrep", ["-P", String(pid)], { encoding: "utf8" });
-  } catch {}
+    childOutput = execFileSync("pgrep", ["-P", String(pid)], { encoding: "utf8", timeout: PS_TIMEOUT_MS });
+  } catch (error) {
+    // Only pgrep's own exit status 1 means the process has no child. A
+    // timeout (ETIMEDOUT, also when pgrep exits 1 on the deadline's
+    // SIGTERM), a signal, a missing pgrep, or exit status 2 says nothing
+    // about the children, so it is not counted as 0.
+    const { status, code, signal } = error as { status?: number | null; code?: string; signal?: string | null };
+    if (status !== 1 || code !== undefined || signal) throw error;
+  }
   assert(Number.isSafeInteger(rss) && rss >= 0, `invalid RSS ${JSON.stringify(rssRaw)}`);
   return {
     rss_kib: rss,
-    threads: Math.max(1, threadLines.length - 1),
+    threads,
     fds: lsof.split("\n").filter((line) => /^f\d/.test(line)).length,
     children: childOutput.trim().length === 0 ? 0 : childOutput.trim().split("\n").length,
   };
@@ -482,7 +518,7 @@ try {
     appendJson(resourcesPath, { phase: "before_open", run: cycle, ...expectedBefore });
     const desiredKind = planned[cycle]!;
     const desiredContent = contentByKind[desiredKind];
-    const frameStart = readTapeFrames(tapePath).length;
+    const frameStart = (await readWholeTape(tapePath, TAPE_READ_TIMEOUT_MS)).length;
     const openStarted = performance.now();
     await session.sendText(`approval-cycle-${cycle}`);
     const approvalPane = await waitForPane(
@@ -493,9 +529,20 @@ try {
     );
     const openWallMs = performance.now() - openStarted;
     assert(approvalPane.includes("approval-profile.txt"), `cycle ${cycle} missing file identity`);
-    const openFrames = readTapeFrames(tapePath);
-    const firstPaint = tapeLatency(openFrames, frameStart, 2, "Permission needed");
-    const ready = tapeLatency(openFrames, frameStart, 2, "Apply this change?");
+    const firstPaint = await waitForTapeLatency(
+      tapePath,
+      frameStart,
+      2,
+      "Permission needed",
+      TIMEOUT_MS,
+    );
+    const ready = await waitForTapeLatency(
+      tapePath,
+      frameStart,
+      2,
+      "Apply this change?",
+      TIMEOUT_MS,
+    );
     appendJson(samplesPath, {
       kind: "sample",
       run: cycle,
@@ -517,7 +564,7 @@ try {
       write_calls: ready.write_calls,
     });
 
-    const navStart = readTapeFrames(tapePath).length;
+    const navStart = (await readWholeTape(tapePath, TAPE_READ_TIMEOUT_MS)).length;
     const navWallStarted = performance.now();
     const navBefore = await session.capturePane();
     const wheelBytes = Array.from({ length: cycle % 10 === 0 ? 8 : 1 }, () => WHEEL_UP).flat();
@@ -528,8 +575,7 @@ try {
       TIMEOUT_MS,
       `cycle ${cycle} navigation repaint`,
     );
-    const navFrames = readTapeFrames(tapePath);
-    const navigation = tapeLatency(navFrames, navStart, 2);
+    const navigation = await waitForTapeLatency(tapePath, navStart, 2, undefined, TIMEOUT_MS);
     appendJson(samplesPath, {
       kind: "sample",
       run: cycle,
@@ -542,7 +588,7 @@ try {
     });
 
     const geometry = geometries[cycle % geometries.length]!;
-    const resizeStart = readTapeFrames(tapePath).length;
+    const resizeStart = (await readWholeTape(tapePath, TAPE_READ_TIMEOUT_MS)).length;
     const resizeWallStarted = performance.now();
     const resizeBefore = await session.capturePane();
     await session.resizeWindow(geometry.cols, geometry.rows);
@@ -571,7 +617,7 @@ try {
     });
 
     if (geometry.cols !== 120 || geometry.rows !== 40) {
-      const restoreStart = readTapeFrames(tapePath).length;
+      const restoreStart = (await readWholeTape(tapePath, TAPE_READ_TIMEOUT_MS)).length;
       const restoreWallStarted = performance.now();
       await session.resizeWindow(120, 40);
       const restore = await waitForTapeLatency(
@@ -593,7 +639,7 @@ try {
       });
     }
 
-    const tailStart = readTapeFrames(tapePath).length;
+    const tailStart = (await readWholeTape(tapePath, TAPE_READ_TIMEOUT_MS)).length;
     const tailWallStarted = performance.now();
     const tailBefore = await session.capturePane();
     const downBytes = Array.from({ length: cycle % 10 === 0 ? 8 : 1 }, () => WHEEL_DOWN).flat();
@@ -623,7 +669,7 @@ try {
     });
 
     const choice = cycle % 2 === 0 ? 1 : 3;
-    const decisionStart = readTapeFrames(tapePath).length;
+    const decisionStart = (await readWholeTape(tapePath, TAPE_READ_TIMEOUT_MS)).length;
     const decisionWallStarted = performance.now();
     await session.sendKeys(String(choice));
     await waitForPane(
@@ -634,9 +680,18 @@ try {
     );
     await waitForPane(session, hasEmptyComposer, TIMEOUT_MS, "composer");
     const decisionWallMs = performance.now() - decisionWallStarted;
-    const decisionFrames = readTapeFrames(tapePath);
-    const close = tapeLatency(decisionFrames, decisionStart, 2, "\u001b[?1049l");
-    const completion = tapeLatencyToLastOutput(decisionFrames, decisionStart, 2);
+    const close = await waitForTapeLatency(
+      tapePath,
+      decisionStart,
+      2,
+      "\u001b[?1049l",
+      TIMEOUT_MS,
+    );
+    const completion = tapeLatencyToLastOutput(
+      await readWholeTape(tapePath, TAPE_READ_TIMEOUT_MS),
+      decisionStart,
+      2,
+    );
     appendJson(samplesPath, {
       kind: "sample",
       run: cycle,
@@ -686,12 +741,11 @@ try {
       TIMEOUT_MS,
       `${key} approval review`,
     );
-    const frameStart = readTapeFrames(tapePath).length;
+    const frameStart = (await readWholeTape(tapePath, TAPE_READ_TIMEOUT_MS)).length;
     const started = performance.now();
     await session.sendKeys(key);
     await waitForPane(session, hasEmptyComposer, TIMEOUT_MS, "composer");
-    const frames = readTapeFrames(tapePath);
-    const close = tapeLatency(frames, frameStart, 2, "\u001b[?1049l");
+    const close = await waitForTapeLatency(tapePath, frameStart, 2, "\u001b[?1049l", TIMEOUT_MS);
     assert(sha256(readFileSync(targetPath)) === expectedHash, `${key} changed the target file`);
     const quiescence = await waitForQuiescence(pid, before, 2_000);
     appendJson(samplesPath, {
@@ -718,7 +772,12 @@ try {
   assert(readFileSync(stderrPath, "utf8") === "", "fx wrote to stderr");
   // Escape cancels without a tool-result request. Ctrl-C reports the
   // interrupted tool result once before returning to the composer.
-  assert(gateway.requests.length === 1 + cycles * 2 + 3, `unexpected gateway request count ${gateway.requests.length}`);
+  const expectedGatewayRequests = 1 + cycles * 2 + 3;
+  await waitForGatewayRequests(gateway, expectedGatewayRequests, TIMEOUT_MS);
+  assert(
+    gateway.requests.length === expectedGatewayRequests,
+    `unexpected gateway request count ${gateway.requests.length}`,
+  );
 
   await session.sendText("/quit");
   const exitStatus = await waitForPaneDeath(session, TIMEOUT_MS);

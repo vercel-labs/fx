@@ -87,22 +87,25 @@ pub const State = struct {
         alloc: Allocator,
         bytes: []const u8,
         max_len: usize,
-        picker_policy: composer_insertion.PickerPolicy,
     ) Allocator.Error!InsertResult {
         if (self.insertion.edit.selectionRange() == null) {
-            return self.insertion.insertSliceBounded(
-                alloc,
-                bytes,
-                max_len,
-                picker_policy,
-            );
+            return self.insertion.insertSliceBounded(alloc, bytes, max_len);
         }
+        return self.replaceSelectionBounded(alloc, bytes, max_len);
+    }
 
-        const result = try self.replaceSelectionBounded(alloc, bytes, max_len);
-        if (result == .inserted and picker_policy == .clear) {
-            self.insertion.picker.clearModelPickerFlow();
+    /// `replaceSelectionOrInsertSliceBounded` for a paste, whose text lands
+    /// exactly as it is (`composer_insertion.State.insertLiteralSliceBounded`).
+    pub fn replaceSelectionOrInsertPastedSliceBounded(
+        self: State,
+        alloc: Allocator,
+        bytes: []const u8,
+        max_len: usize,
+    ) Allocator.Error!InsertResult {
+        if (self.insertion.edit.selectionRange() == null) {
+            return self.insertion.insertLiteralSliceBounded(alloc, bytes, max_len);
         }
-        return result;
+        return self.replaceSelectionBounded(alloc, bytes, max_len);
     }
 
     pub fn replaceRangeBounded(
@@ -257,6 +260,7 @@ pub const State = struct {
         replacement: []const u8,
         cursor_after: usize,
     ) void {
+        self.insertion.vertical_navigation.reset();
         self.removeRegisteredEntitiesOverlapping(alloc, range);
         self.deleteInputRange(alloc, range);
         _ = self.insertion.edit.setCursor(range.start);
@@ -336,6 +340,26 @@ test "replacement plan validates ranges and clamps the final cursor" {
     );
 }
 
+test "replacing a selection or a range forgets the column that Up and Down keep" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ true, false }) |through_selection| {
+        var fixture: Fixture = .{};
+        defer fixture.deinit(alloc);
+        try fixture.edit.setText(alloc, "alpha beta");
+        fixture.vertical.preferred_column = 7;
+
+        const result = if (through_selection) blk: {
+            _ = fixture.edit.beginSelection(0);
+            _ = fixture.edit.extendSelection("alpha".len);
+            break :blk try fixture.replacement(null).replaceSelectionBounded(alloc, "x", 64);
+        } else try fixture.replacement(null).replaceRangeBounded(alloc, .{ .start = 0, .end = "alpha".len }, "x", 1, 64);
+
+        try std.testing.expectEqual(InsertResult.inserted, result);
+        try std.testing.expectEqualStrings("x beta", fixture.edit.input.items);
+        try std.testing.expectEqual(@as(?usize, null), fixture.vertical.preferredColumn());
+    }
+}
+
 test "bounded selection replacement preserves state on rejection" {
     const alloc = std.testing.allocator;
     var fixture: Fixture = .{};
@@ -354,9 +378,10 @@ test "bounded selection replacement preserves state on rejection" {
 
     _ = fixture.edit.beginSelection(2);
     _ = fixture.edit.extendSelection(6);
-    try fixture.picker.beginModelPickerFlow(alloc, "provider/model", 2, false, false, .effort);
-    fixture.picker.file_completion_index = 3;
-    fixture.picker.file_completion_window_start = 1;
+    fixture.picker.draft.effort_highlight = .auto;
+    fixture.picker.draft.speed_highlight = "fast";
+    fixture.picker.draft.file_completion_index = 3;
+    fixture.picker.draft.file_completion_window_start = 1;
     fixture.vertical.preferred_column = 7;
     fixture.rejection = .{ .owner = .composer };
     try std.testing.expectEqual(
@@ -368,9 +393,9 @@ test "bounded selection replacement preserves state on rejection" {
         editor_state.SelectionRange{ .start = 2, .end = 6 },
         fixture.edit.selectionRange().?,
     );
-    try std.testing.expectEqual(picker_state.ModelPickerStage.effort, fixture.picker.model_picker_stage);
-    try std.testing.expectEqual(@as(usize, 3), fixture.picker.file_completion_index);
-    try std.testing.expectEqual(@as(usize, 1), fixture.picker.file_completion_window_start);
+    try std.testing.expect(fixture.picker.draft.effort_highlight != null);
+    try std.testing.expectEqual(@as(usize, 3), fixture.picker.draft.file_completion_index);
+    try std.testing.expectEqual(@as(usize, 1), fixture.picker.draft.file_completion_window_start);
     try std.testing.expectEqual(@as(?usize, 7), fixture.vertical.preferredColumn());
     try std.testing.expectEqual(.composer, fixture.rejection.owner.?);
 }
