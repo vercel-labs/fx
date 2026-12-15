@@ -4464,11 +4464,11 @@ test "eb03: full turn carries job.input_id to UserTurn.input_id and steering bou
     const alloc = std.testing.allocator;
     const HookState = struct {
         next_id: u64 = 10,
-        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) ?u64 {
+        fn recordAccepted(raw: *anyopaque, _: []const u8, _: []const types.ImageAttachment) worker_runtime.AcceptRecord {
             const self: *@This() = @ptrCast(@alignCast(raw));
             const id = self.next_id;
             self.next_id += 1;
-            return id;
+            return .{ .recorded = id };
         }
         fn recordWithdrawn(_: *anyopaque, _: u64) void {}
     };

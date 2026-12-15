@@ -16,7 +16,10 @@
 (* `<session_resumed>` turn. steeringItems leave out fx's resume notice.   *)
 (* Screen comes from queued `┋` rows in the tmux pane, composer contents,  *)
 (* notices from the scrollback notice banner, and turnOpen from the log's  *)
-(* turn_started / turn_committed / turn_interrupted counts.                *)
+(* turn_started / turn_committed / turn_interrupted counts. A "refused"    *)
+(* step is a prompt fx kept in the composer because its record could not   *)
+(* be written; its text there is the person's own draft, not a restored    *)
+(* prompt, so the driver leaves it out of composer.                        *)
 (*                                                                         *)
 (* NotAllMatched is a sentinel: TLC reports it violated (exit 12) only     *)
 (* after every observation matched a step of the model. A search that ends *)
@@ -84,6 +87,8 @@ Step(o) ==
        /\ FinishDelivery
     \/ /\ o.op = "show"
        /\ ShowAccepted(o.id)
+    \/ /\ o.op = "refused"
+       /\ SubmitFailAcceptWrite(o.id)
     \/ /\ o.op = "boundary_commit"
        /\ CloseTurn
     \/ /\ o.op = "close_turn"

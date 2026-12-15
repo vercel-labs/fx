@@ -4188,6 +4188,7 @@ pub const Session = struct {
         images: []const types.ImageAttachment,
     ) !u64 {
         if (comptime !durable_sessions_enabled) return 0;
+        if (write_test_controls.inputAcceptedWriteFails()) return error.NoSpaceLeft;
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         const known_last_seq = blk: {

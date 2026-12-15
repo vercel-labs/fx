@@ -10,6 +10,7 @@ import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx, runTear
 import { processAlive, processGroupAlive } from "./process-alive";
 import {
   answeredToolRun,
+  composerContains,
   type FakeGatewayResponse,
   fakeGatewayFinalText,
   fakeGatewaySse,
@@ -1398,6 +1399,86 @@ test.skipIf(!tmuxAvailable())(
       "first unsaved prompt": { accepted: 1, delivered: 1, withdrawn: 0 },
       "second unsaved prompt": { accepted: 1, delivered: 1, withdrawn: 0 },
     });
+  },
+  TEST_TIMEOUT,
+);
+
+// FXC-4089: when fx cannot write a prompt's `input_accepted` line, as on a full disk, a crash would lose the prompt,
+// so it never leaves the composer: fx says why, sends nothing, and keeps no record. This holds for a prompt that
+// would wait for a /fast hook check and for one that goes straight to the worker while a turn runs. Once the write
+// works again, Enter sends the same text once, with one record (`tests/tla/session/AcceptedInput.tla`
+// SubmitFailAcceptWrite, `tests/tla/submit_gate/SubmitRecord.tla` RefusedNeverSent).
+test.skipIf(!tmuxAvailable())(
+  "a prompt fx cannot save stays in the composer, whether it would wait for a hook check or go straight to the worker",
+  async () => {
+    const fixture = makeFixture();
+    const gate = join(fixture.workspace, "fast-unsaved-write-gate-open");
+    const failWrites = join(fixture.root, "fail-input-accepted");
+    const trace = join(fixture.root, "fx-trace.log");
+    writeProjectHooks(fixture, configChangeHooks("fast-waiter", `while [ ! -f '${gate}' ]; do sleep 0.05; done`));
+    await trust(fixture, "fast-waiter");
+    const running = heldFakeGatewayFinalText();
+    let runningRequested = false;
+    const { session, gateway } = await launchFastCapable(
+      fixture,
+      [
+        fakeGatewayFinalText("earlier answer"),
+        fakeGatewayFinalText("hook answer"),
+        () => {
+          runningRequested = true;
+          return running.response;
+        },
+        fakeGatewayFinalText("worker answer"),
+      ],
+      { FX_TRACE_LOG: trace, FX_TEST_INPUT_ACCEPTED_FAIL: failWrites },
+    );
+    await session.waitForText("full access ·", TIMEOUT);
+    await session.sendText("earlier prompt");
+    await session.waitForReplyAndTurnEnd("earlier answer", TIMEOUT);
+    const id = onlySessionId(fixture.home);
+    const notice = "✗ prompt: fx could not save this prompt (the disk is full), so it was not sent. It stays in the composer.";
+
+    // A prompt that would wait for the hook check.
+    await session.sendText("/fast");
+    await session.waitForText("Checking hooks for the setting change", 5_000);
+    writeFileSync(failWrites, "");
+    await session.sendText("unsaved hook prompt");
+    await session.waitForText(notice, TIMEOUT);
+    expect(composerContains(await session.capturePane(), "unsaved hook prompt")).toBe(true);
+    expect(traced(trace, "event=accepted_input_refused")).toBe(true);
+    expect(acceptedLineCounts(fixture.home, id)["unsaved hook prompt"]).toBeUndefined();
+    rmSync(failWrites);
+    await session.sendKeys("Enter");
+    await untilChange(fixture.root, () => traced(trace, "pending_prompt_awaiting_hook_check"));
+    expect(gateway.requestCount()).toBe(1);
+    writeFileSync(gate, "");
+    await session.waitForReplyAndTurnEnd("hook answer", TIMEOUT);
+    expect(gateway.requestCount()).toBe(2);
+
+    // A prompt that goes straight to the worker, steering the turn that runs.
+    await session.sendText("running prompt");
+    await waitForCondition(() => runningRequested, TIMEOUT);
+    writeFileSync(failWrites, "");
+    await session.sendText("unsaved worker prompt");
+    await session.waitForPane((pane) => count(pane, notice) === 2, TIMEOUT);
+    expect(composerContains(await session.capturePane(), "unsaved worker prompt")).toBe(true);
+    rmSync(failWrites);
+    running.release("running answer");
+    await session.waitForReplyAndTurnEnd("running answer", TIMEOUT);
+    expect(gateway.requestCount()).toBe(3);
+    await session.sendKeys("Enter");
+    await session.waitForReplyAndTurnEnd("worker answer", TIMEOUT);
+
+    // Each prompt went out once, with one record, and only after the write worked.
+    expect(gateway.requestCount()).toBe(4);
+    expect(gateway.requests[1]!.body).toContain("unsaved hook prompt");
+    expect(gateway.requests[2]!.body).not.toContain("unsaved worker prompt");
+    expect(gateway.requests[3]!.body).toContain("unsaved worker prompt");
+    expect(acceptedLineCounts(fixture.home, id)).toMatchObject({
+      "unsaved hook prompt": { accepted: 1, delivered: 1, withdrawn: 0 },
+      "unsaved worker prompt": { accepted: 1, delivered: 1, withdrawn: 0 },
+    });
+    expect(readFileSync(join(fixture.root, "stderr.log"), "utf8")).toBe("");
   },
   TEST_TIMEOUT,
 );

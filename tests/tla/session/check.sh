@@ -47,7 +47,7 @@
 # designs A (single-line carrier item) and B (atomic pending file + carrier
 # item). accepted-current-survives shows fx before the fix loses accepted
 # prompts on a crash; accepted-design-a, accepted-design-a2, and
-# accepted-design-b must pass; the six accepted-mutant-* configs must fail on
+# accepted-design-b must pass; the seven accepted-mutant-* configs must fail on
 # their planted bugs; accepted-simulate-ideal and accepted-simulate-nonideal
 # run random behaviors. Pass `accepted` to run only the AcceptedInput checks.
 #
@@ -96,7 +96,7 @@ if [ "$#" -gt 0 ]; then
         if [ "$arg" = "readback" ]; then
             expanded="$expanded readback-current-pre-cut readback-current-multi-hop readback-design-a readback-design-b readback-restated readback-mutant-a-no-pre-cut readback-mutant-a-log-number readback-mutant-a-no-pending readback-mutant-b-no-pre-cut readback-current-idle-compact readback-a-idle-compact readback-current-failed-request readback-design-a-replay readback-design-a-by-number readback-current-compact-in-dropped readback-mutant-a-pieces-only readback-mutant-a-number-only readback-witness-failed-request readback-witness-multi-hop-cut readback-witness-pre-cut readback-witness-copy-cut readback-witness-stale readback-witness-retry readback-design-a-rewrite readback-mutant-a-one-turn readback-design-a-summaries readback-design-a-summaries-rewrite readback-mutant-a-hold-unflushed readback-mutant-a-inner-sinks readback-late-fifo readback-late-compact-first readback-late-owner-gate readback-late-owner-gate-reload readback-witness-late-copy readback-simulate-ideal readback-simulate-nonideal"
         elif [ "$arg" = "accepted" ]; then
-            expanded="$expanded accepted-current-survives accepted-design-a accepted-design-a2 accepted-design-b accepted-mutant-a-two-lines accepted-mutant-a-show-before-write accepted-mutant-b-no-dedupe accepted-mutant-a-withdraw-after-drop accepted-mutant-a2-marker-later accepted-mutant-a2-withdraw-before-composer accepted-simulate-ideal accepted-simulate-nonideal"
+            expanded="$expanded accepted-current-survives accepted-design-a accepted-design-a2 accepted-design-b accepted-mutant-a-two-lines accepted-mutant-a-show-before-write accepted-mutant-b-no-dedupe accepted-mutant-a-withdraw-after-drop accepted-mutant-a2-marker-later accepted-mutant-a2-withdraw-before-composer accepted-mutant-a2-fail-open accepted-simulate-ideal accepted-simulate-nonideal"
         else
             expanded="$expanded $arg"
         fi
@@ -184,6 +184,7 @@ AcceptedInput accepted-mutant-b-no-dedupe NeverDeliveredTwice
 AcceptedInput accepted-mutant-a-withdraw-after-drop WithdrawnStaysGone
 AcceptedInput accepted-mutant-a2-marker-later DeliveredNeverRestored
 AcceptedInput accepted-mutant-a2-withdraw-before-composer AcceptedSurvives
+AcceptedInput accepted-mutant-a2-fail-open AcceptedSurvives
 AcceptedInput accepted-simulate-ideal simulate $sim_accepted
 AcceptedInput accepted-simulate-nonideal simulate $sim_accepted
 HistoryReadBack readback-current-pre-cut LiveIsReload

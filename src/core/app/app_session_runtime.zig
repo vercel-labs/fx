@@ -1240,18 +1240,19 @@ pub fn Runtime(comptime App: type) type {
             agent.worker.setAcceptedInputHooks(null);
         }
 
-        fn recordAcceptedInputHook(ctx: *anyopaque, text: []const u8, images: []const types.ImageAttachment) ?u64 {
+        fn recordAcceptedInputHook(ctx: *anyopaque, text: []const u8, images: []const types.ImageAttachment) worker_runtime.AcceptRecord {
             const persistence: *Persistence = @ptrCast(@alignCast(ctx));
             persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer persistence.write_mutex.unlock(io_mod.getIo());
             const v2 = persistence.v2 orelse {
-                debug_trace.logf("session", "event=input_accepted_write_failed kind=user bytes={d} reason=no_session", .{text.len});
-                return null;
+                debug_trace.logf("session", "event=input_accepted_write_skipped kind=user bytes={d} reason=no_session", .{text.len});
+                return .no_log;
             };
-            return v2.recordInputAcceptedWithImages(text, images) catch |err| {
+            const input_id = v2.recordInputAcceptedWithImages(text, images) catch |err| {
                 debug_trace.logf("session", "event=input_accepted_write_failed kind=user bytes={d} err={s}", .{ text.len, @errorName(err) });
-                return null;
+                return .{ .failed = err };
             };
+            return .{ .recorded = input_id };
         }
 
         fn recordWithdrawnInputHook(ctx: *anyopaque, input_id: u64) void {
@@ -17401,7 +17402,7 @@ test "eb03: large prompt above inline limit survives resume into composer" {
     try std.testing.expectEqualStrings(large_prompt, app.input_runtime.edit_state.input.items);
 }
 
-test "eb03: accepted_input_hooks bind, rebind after move, clear on close, and fail open with trace" {
+test "eb03: accepted_input_hooks bind, rebind after move, clear on close, and refuse a prompt they cannot record, with trace" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -17450,11 +17451,14 @@ test "eb03: accepted_input_hooks bind, rebind after move, clear on close, and fa
     try std.testing.expectEqual(@as(usize, 1), pending.ids.len);
     try std.testing.expectEqualStrings("valid prompt", pending.texts[0]);
 
-    // Invalid UTF-8 causes recordInputAccepted to fail; host must fail open and trace kind + byte length without text.
+    // Invalid UTF-8 makes recordInputAccepted fail. The worker refuses the prompt, which stays its caller's, with the
+    // cause, and the trace holds kind and byte length, never text (FXC-4089).
     const failing_secret = "bad\xffsecret-text";
-    try app.agent().worker.admitInteractivePrompt(std.heap.c_allocator, try eb03MakeQueuedPrompt(std.heap.c_allocator, failing_secret));
-    try std.testing.expectEqual(@as(usize, 2), app.agent().worker.queuedPromptCount());
-    try std.testing.expectEqual(@as(?u64, null), app.agent().worker.queued_prompts.items[1].input_id);
+    const refused = try eb03MakeQueuedPrompt(std.heap.c_allocator, failing_secret);
+    try std.testing.expectError(error.InputNotSaved, app.agent().worker.admitInteractivePrompt(std.heap.c_allocator, refused));
+    worker_runtime.freeQueuedPrompt(std.heap.c_allocator, refused);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.queuedPromptCount());
+    try std.testing.expect(app.agent().worker.unsavedInputCause() != null);
 
     Runtime(Eb03SwitchApp).closeWritableSession(&app, app.agent());
     try std.testing.expect(app.agent().worker.accepted_input_hooks == null);
