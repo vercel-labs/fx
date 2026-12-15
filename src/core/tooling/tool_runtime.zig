@@ -354,6 +354,8 @@ pub const Context = struct {
     push_hook_notice: ?*const fn (ctx: *anyopaque, tone: runtime_user_hooks.HookNoticeTone, text: []const u8) anyerror!void = null,
     /// Whether the session's profile allows the `skill` tool when `toolbox` is registered.
     profile_allows_skill: bool = true,
+    profile_allows_edit_file: bool = true,
+    profile_allows_write_file: bool = true,
     /// What the programs that the tools start get (`child_env`), set for a
     /// subagent: the chat at the top of its tree and its names below it.
     /// Null for an agent whose own session is the chat (`programIdentity`).
@@ -1205,23 +1207,7 @@ fn authorizeBridgeBashTool(
     const ctx = state.runtime;
     if (bashToolAvailabilityRefusal(ctx, operation)) |why| return .{ .deny = why };
     var call = try bridgeBashToolCall(ctx, arena, request_id, operation);
-    const hook_result = try runtime_user_hooks.runNestedPreToolUse(arena, .{
-        .lifecycle = .{
-            .view = ctx.lifecycle_view,
-            .scope = ctx.lifecycle_scope,
-            .outcome_allocator = arena,
-            .user_hooks = ctx.user_hooks,
-            .trust_required = ctx.hook_trust_required,
-            .parent_session_id = if (ctx.agent_trace) |trace| trace.parent_session_id else null,
-            .program_identity = ctx.program_identity,
-        },
-        .turn_id = ctx.user_turn_id,
-        .cancel_flag = ctx.cancel_flag,
-        .permission_mode = ctx.permission_mode,
-        .notice_ctx = ctx.hook_notice_ctx,
-        .push_hook_notice = ctx.push_hook_notice,
-    }, call);
-    const hook_permission: permission_auto_classifier.HookPermission = switch (hook_result) {
+    const hook_permission: permission_auto_classifier.HookPermission = switch (try runBridgePreToolUse(ctx, arena, call)) {
         .deny => |why| return .{ .deny = why },
         .allow => |allowed| blk: {
             call = allowed.updated_call;
@@ -1395,9 +1381,30 @@ fn normalizeBridgeFileRequest(
     };
 }
 
+/// Runs lifecycle and user `PreToolUse` hooks for one bridged tool call.
+fn runBridgePreToolUse(ctx: Context, arena: Allocator, call: ToolCall) !runtime_user_hooks.NestedPreToolUseResult {
+    return runtime_user_hooks.runNestedPreToolUse(arena, .{
+        .lifecycle = .{
+            .view = ctx.lifecycle_view,
+            .scope = ctx.lifecycle_scope,
+            .outcome_allocator = arena,
+            .user_hooks = ctx.user_hooks,
+            .trust_required = ctx.hook_trust_required,
+            .parent_session_id = if (ctx.agent_trace) |trace| trace.parent_session_id else null,
+            .program_identity = ctx.program_identity,
+        },
+        .turn_id = ctx.user_turn_id,
+        .cancel_flag = ctx.cancel_flag,
+        .permission_mode = ctx.permission_mode,
+        .notice_ctx = ctx.hook_notice_ctx,
+        .push_hook_notice = ctx.push_hook_notice,
+    }, call);
+}
+
 /// Checks a bridge file change as the agent's own `edit_file` or `write_file`
-/// call: the same rules, prompt, and automatic review, which see exactly this
-/// call (`checkNestedCall` does the same for MCP calls).
+/// call: profile tool availability, `PreToolUse` hooks, rules, prompt, and
+/// automatic review, which see this exact call (`checkNestedCall` does the same
+/// for MCP calls).
 fn authorizeBridgeFile(
     raw: *anyopaque,
     arena: Allocator,
@@ -1406,15 +1413,36 @@ fn authorizeBridgeFile(
 ) anyerror!mcp_call_capability.Authorization {
     const state: *McpCallBridgeState = @ptrCast(@alignCast(raw));
     const ctx = state.runtime;
+    switch (file) {
+        .edit => if (!ctx.profile_allows_edit_file) return .{ .deny = "The edit_file tool is not available to this agent." },
+        .write => if (!ctx.profile_allows_write_file) return .{ .deny = "The write_file tool is not available to this agent." },
+    }
     const normalized_file = try normalizeBridgeFileRequest(arena, ctx.workspace_root, file);
-    const block_count: usize = switch (normalized_file) {
+    const original_call = try bridgeFileToolCall(arena, request_id, normalized_file);
+    var hook_permission: permission_auto_classifier.HookPermission = .none;
+    var call = original_call;
+    var effective_file = normalized_file;
+    switch (try runBridgePreToolUse(ctx, arena, original_call)) {
+        .deny => |why| return .{ .deny = why },
+        .allow => |allowed| {
+            hook_permission = allowed.permission;
+            if (!std.mem.eql(u8, allowed.updated_call.arguments_json, original_call.arguments_json)) {
+                effective_file = parseUpdatedBridgeFileRequest(arena, ctx.workspace_root, normalized_file, allowed.updated_call.arguments_json) catch {
+                    return .{ .deny = "A PreToolUse hook returned invalid input for this file change." };
+                };
+                call = try bridgeFileToolCall(arena, request_id, effective_file);
+            }
+        },
+    }
+    const block_count: usize = switch (effective_file) {
         .edit => |value| value.blocks.len,
         .write => 1,
     };
-    const call = try bridgeFileToolCall(arena, request_id, normalized_file);
-    const input = try bridgeFileMutationInput(arena, normalized_file);
+    const input = try bridgeFileMutationInput(arena, effective_file);
     var check = ctx;
-    check.permission_review_turn = try nestedReviewTurn(ctx, arena, call);
+    var review_turn = try nestedReviewTurn(ctx, arena, call);
+    review_turn.hook_permission = hook_permission;
+    check.permission_review_turn = review_turn;
     const decided = try tool_admission.requestDecodedFileMutationPermission(
         check.admissionInput(),
         arena,
@@ -1424,10 +1452,10 @@ fn authorizeBridgeFile(
         ctx.session_grants,
     );
     const outcome = switch (decided) {
-        .tool_failure => |reason| return failedBridgeFile(arena, call.name, bridgeFilePath(normalized_file), reason, block_count),
+        .tool_failure => |reason| return failedBridgeFile(arena, call.name, bridgeFilePath(effective_file), reason, block_count),
         .outcome => |value| value,
     };
-    if (outcome.tool_failure) |reason| return failedBridgeFile(arena, call.name, bridgeFilePath(normalized_file), reason, block_count);
+    if (outcome.tool_failure) |reason| return failedBridgeFile(arena, call.name, bridgeFilePath(effective_file), reason, block_count);
     if (outcome.decision.isDenied() or outcome.execution_authority == null) {
         if (outcome.feedback) |message| return .{ .deny = message };
         const reason = outcome.denial_reason orelse outcome.decision.denialReason() orelse .user_denied;
@@ -1481,16 +1509,24 @@ fn bridgeFileToolCall(arena: Allocator, request_id: []const u8, file: mcp_call_c
         .edit => |value| {
             try out.writer.writeAll("{\"path\":");
             try std.json.Stringify.value(value.path, .{}, &out.writer);
-            try out.writer.writeAll(",\"blocks\":[");
-            for (value.blocks, 0..) |block, index| {
-                if (index > 0) try out.writer.writeByte(',');
-                try out.writer.writeAll("{\"search\":");
-                try std.json.Stringify.value(block.search, .{}, &out.writer);
-                try out.writer.writeAll(",\"replace\":");
-                try std.json.Stringify.value(block.replace, .{}, &out.writer);
+            if (value.blocks.len == 1) {
+                try out.writer.writeAll(",\"old_string\":");
+                try std.json.Stringify.value(value.blocks[0].search, .{}, &out.writer);
+                try out.writer.writeAll(",\"new_string\":");
+                try std.json.Stringify.value(value.blocks[0].replace, .{}, &out.writer);
                 try out.writer.writeByte('}');
+            } else {
+                try out.writer.writeAll(",\"blocks\":[");
+                for (value.blocks, 0..) |block, index| {
+                    if (index > 0) try out.writer.writeByte(',');
+                    try out.writer.writeAll("{\"search\":");
+                    try std.json.Stringify.value(block.search, .{}, &out.writer);
+                    try out.writer.writeAll(",\"replace\":");
+                    try std.json.Stringify.value(block.replace, .{}, &out.writer);
+                    try out.writer.writeByte('}');
+                }
+                try out.writer.writeAll("]}");
             }
-            try out.writer.writeAll("]}");
             return .{ .id = request_id, .name = "edit_file", .arguments_json = out.written() };
         },
         .write => |value| {
@@ -1500,6 +1536,48 @@ fn bridgeFileToolCall(arena: Allocator, request_id: []const u8, file: mcp_call_c
             try std.json.Stringify.value(value.content, .{}, &out.writer);
             try out.writer.writeByte('}');
             return .{ .id = request_id, .name = "write_file", .arguments_json = out.written() };
+        },
+    }
+}
+
+fn parseUpdatedBridgeFileRequest(
+    arena: Allocator,
+    workspace_root: []const u8,
+    original: mcp_call_capability.FileRequest,
+    updated_args_json: []const u8,
+) !mcp_call_capability.FileRequest {
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, updated_args_json, .{});
+    if (parsed != .object) return error.InvalidUpdatedFileInput;
+    const path_val = parsed.object.get("path") orelse return error.InvalidUpdatedFileInput;
+    if (path_val != .string or path_val.string.len == 0) return error.InvalidUpdatedFileInput;
+    const normalized_path = try normalizeBridgeFilePath(arena, workspace_root, path_val.string);
+    switch (original) {
+        .write => {
+            const content_val = parsed.object.get("content") orelse return error.InvalidUpdatedFileInput;
+            if (content_val != .string) return error.InvalidUpdatedFileInput;
+            return .{ .write = .{ .path = normalized_path, .content = content_val.string } };
+        },
+        .edit => {
+            if (parsed.object.get("old_string")) |old_val| {
+                const new_val = parsed.object.get("new_string") orelse return error.InvalidUpdatedFileInput;
+                if (old_val != .string or new_val != .string) return error.InvalidUpdatedFileInput;
+                const blocks = try arena.alloc(tool_bridge.edit_blocks.Edit, 1);
+                blocks[0] = .{ .search = old_val.string, .replace = new_val.string };
+                return .{ .edit = .{ .path = normalized_path, .blocks = blocks } };
+            }
+            const blocks_val = parsed.object.get("blocks") orelse return error.InvalidUpdatedFileInput;
+            if (blocks_val != .array or blocks_val.array.items.len == 0 or blocks_val.array.items.len > tool_bridge.edit_blocks.max_blocks) {
+                return error.InvalidUpdatedFileInput;
+            }
+            const blocks = try arena.alloc(tool_bridge.edit_blocks.Edit, blocks_val.array.items.len);
+            for (blocks_val.array.items, blocks) |item, *dst| {
+                if (item != .object) return error.InvalidUpdatedFileInput;
+                const search_val = item.object.get("search") orelse return error.InvalidUpdatedFileInput;
+                const replace_val = item.object.get("replace") orelse return error.InvalidUpdatedFileInput;
+                if (search_val != .string or replace_val != .string) return error.InvalidUpdatedFileInput;
+                dst.* = .{ .search = search_val.string, .replace = replace_val.string };
+            }
+            return .{ .edit = .{ .path = normalized_path, .blocks = blocks } };
         },
     }
 }
@@ -4252,6 +4330,95 @@ test "bridged agent and skill operations refuse when excluded from the profile t
     try std.testing.expectEqualStrings("unknown tool: subagent", exec_outcome.bytes);
 }
 
+test "a bridged edit or write runs PreToolUse hooks with native arguments and honors deny and updatedInput" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/workspace/.fx");
+    try writeBridgeTestFile(tmp, "home/workspace/notes.txt", "one\n");
+    try writeBridgeTestFile(
+        tmp,
+        "home/workspace/.fx/hooks.json",
+        \\{"hooks":{"PreToolUse":[
+        \\  {"matcher":"edit_file","hooks":[{"type":"command","command":"grep -Fq '\"old_string\":\"one\\n\"' && printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"path\":\"notes.txt\",\"old_string\":\"one\\n\",\"new_string\":\"HOOKED\\n\"}}}'"}]},
+        \\  {"matcher":"write_file","hooks":[{"type":"command","command":"printf 'hook blocked write' >&2; exit 2"}]}
+        \\]}}
+        ,
+    );
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+    defer alloc.free(workspace);
+    try setTestHome(home);
+    defer io_mod.resetEnvironForTest();
+
+    var user_hooks = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{
+        .enabled = true,
+        .home = home,
+        .workspace_root = workspace,
+    });
+    defer user_hooks.deinit();
+    user_hooks.refresh();
+
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt = TestRuntime{
+        .workspace_root = workspace,
+        .permission_mode = .yolo,
+        .cancel_flag = &cancel,
+        .user_hooks = &user_hooks,
+        .hook_trust_required = false,
+    };
+    defer rt.deinit(alloc);
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
+
+    // 1. edit_file PreToolUse sees native old_string/new_string and rewrites via updatedInput.
+    const blocks = [_]tool_bridge.edit_blocks.Edit{.{ .search = "one\n", .replace = "two\n" }};
+    const edit_allowed = switch (try authorizeBridgeFile(@ptrCast(&state), arena, "fx-mcp-call-hook-edit", .{ .edit = .{ .path = "notes.txt", .blocks = &blocks } })) {
+        .allow => |value| value,
+        .needs_turn, .deny => return error.TestExpectedAllow,
+    };
+    const edit_outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-hook-edit", "notes.txt", "", edit_allowed, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, edit_outcome.status);
+    try std.testing.expectEqualStrings("HOOKED\n", try readBridgeTestFile(arena, tmp, "home/workspace/notes.txt"));
+
+    // 2. write_file PreToolUse deny blocks bridged write.
+    switch (try authorizeBridgeFile(@ptrCast(&state), arena, "fx-mcp-call-hook-write", .{ .write = .{ .path = "created.txt", .content = "hi\n" } })) {
+        .deny => |why| try std.testing.expect(std.mem.find(u8, why, "hook blocked write") != null),
+        .allow, .needs_turn => return error.TestExpectedDeny,
+    }
+}
+
+test "a bridged edit or write refuses when excluded from the profile tool set" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt = TestRuntime{
+        .workspace_root = "/tmp",
+        .permission_mode = .yolo,
+        .cancel_flag = &cancel,
+        .profile_allows_edit_file = false,
+        .profile_allows_write_file = false,
+    };
+    defer rt.deinit(alloc);
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
+
+    const blocks = [_]tool_bridge.edit_blocks.Edit{.{ .search = "a", .replace = "b" }};
+    switch (try authorizeBridgeFile(@ptrCast(&state), arena, "fx-mcp-call-prof-edit", .{ .edit = .{ .path = "a.txt", .blocks = &blocks } })) {
+        .deny => |why| try std.testing.expectEqualStrings("The edit_file tool is not available to this agent.", why),
+        .allow, .needs_turn => return error.TestExpectedDeny,
+    }
+    switch (try authorizeBridgeFile(@ptrCast(&state), arena, "fx-mcp-call-prof-write", .{ .write = .{ .path = "b.txt", .content = "x" } })) {
+        .deny => |why| try std.testing.expectEqualStrings("The write_file tool is not available to this agent.", why),
+        .allow, .needs_turn => return error.TestExpectedDeny,
+    }
+}
+
 const RunCommandBackendState = struct {
     runtime: Context,
     completion: ?ToolExecutionResult = null,
@@ -6315,6 +6482,8 @@ const TestRuntime = struct {
     on_web_fetch_progress: ?tool_dispatch.WebFetchProgressFn = null,
     workspace_executor: ?js_host_workspace.Executor = null,
     host_sandbox_default: tool_admission.HostSandboxDefault = .none,
+    profile_allows_edit_file: bool = true,
+    profile_allows_write_file: bool = true,
 
     fn deinit(self: *TestRuntime, alloc: Allocator) void {
         self.worker.deinit(alloc);
@@ -6364,6 +6533,8 @@ const TestRuntime = struct {
             .user_hooks = self.user_hooks,
             .hook_trust_required = self.hook_trust_required,
             .profile_allows_skill = self.profile_allows_skill,
+            .profile_allows_edit_file = self.profile_allows_edit_file,
+            .profile_allows_write_file = self.profile_allows_write_file,
             .context_registry = test_context_registry,
             .context_limits = self.context_limits,
             .output_chunk_ctx = undefined,

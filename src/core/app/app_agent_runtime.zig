@@ -647,6 +647,22 @@ pub fn Runtime(comptime App: type) type {
                     )
                 else
                     true,
+                .profile_allows_edit_file = if (comptime agents.hasAgentField(App, "profile"))
+                    profiles.allowsTool(
+                        &agent.profile.profile,
+                        "edit_file",
+                        if (comptime @hasField(App, "toolbox_behind")) app.toolbox_behind.slice() else &toolbox.default_behind,
+                    )
+                else
+                    true,
+                .profile_allows_write_file = if (comptime agents.hasAgentField(App, "profile"))
+                    profiles.allowsTool(
+                        &agent.profile.profile,
+                        "write_file",
+                        if (comptime @hasField(App, "toolbox_behind")) app.toolbox_behind.slice() else &toolbox.default_behind,
+                    )
+                else
+                    true,
                 .program_identity = if (childRun(agent)) |run| run.programIdentity() else null,
                 .agent_trace = lifecycleContext(app, agent).agentTrace(),
                 .user_turn_id = agent.worker.activeTurnId(),
