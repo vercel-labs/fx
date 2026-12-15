@@ -57,10 +57,13 @@
 //!   `images`: the first 3 as {`media_type`, `path` (masked)}};
 //!   `project_context` {`enabled`, `loaded`, `bytes`}; `fx_trace`, whether
 //!   `FX_TRACE` is on; `trace_log` (masked), the debug log path; `stream`
-//!   {`active`, `chunks`, `reads`, `lists`, `writes`, `edits`, `commands`,
-//!   `subagents`, `last_activity`}; `terminal` {`cols`, `rows`}; `metrics`
-//!   {`ansi_bytes`, `full_redraws`, `debounced_resizes`, `footer_updates`,
-//!   `stream_chunks`}.
+//!   {`active`, `chunks` (the pieces the current reply streamed to the
+//!   screen: text, tables, code blocks, rules, and tool activities), `reads`,
+//!   `lists`, `writes`, `edits`, `commands`, `subagents`, `last_activity`};
+//!   `terminal` {`cols`, `rows`}; `metrics` {`ansi_bytes`, `full_redraws`,
+//!   `debounced_resizes`, `footer_updates` (footer rows the screen wrote: all
+//!   of a full repaint, and each one a frame changed), `stream_chunks` (the
+//!   reply pieces the screen got in this process)}.
 //! - `problems`: `count`, then that many `problem` records, each with a `kind`:
 //!   `active_turn` {`processing`, `stream_active`, `queued`}: the trace was
 //!   taken during a turn, so it may be partial; `interrupted_turn`

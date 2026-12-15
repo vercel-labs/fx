@@ -7273,6 +7273,43 @@ test "clean footer frame skips repaint when nothing is dirty" {
     try std.testing.expectEqual(updates_after_first, h.metrics.footer_line_updates);
 }
 
+test "a footer frame counts each footer line it writes, and only the lines that changed" {
+    var h = try Harness.init(std.testing.allocator, 80, 24, 4);
+    defer h.deinit();
+
+    var input = InputRuntime{};
+    defer input.deinit(h.alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(h.alloc);
+
+    var frame_redraw = true;
+    try h.shell.initViewport(&h.metrics, 15);
+    try std.testing.expectEqual(@as(usize, 0), h.metrics.footer_line_updates);
+    try renderTestFooter(&h, &input, &approval, &frame_redraw);
+    try h.flush();
+    const after_first = h.metrics.footer_line_updates;
+    try std.testing.expect(after_first > 0);
+
+    var before: [24]std.ArrayList(u8) = @splat(.empty);
+    defer for (&before) |*row| row.deinit(h.alloc);
+    for (&before, 1..) |*row, index| try h.vt.rowText(@intCast(index), row);
+
+    // A typed letter changes the composer's row, and the frame writes only the rows that changed.
+    try input.insertionState().insertByte(h.alloc, 'x');
+    try renderTestFooter(&h, &input, &approval, &frame_redraw);
+    try h.flush();
+    var changed: usize = 0;
+    var after: std.ArrayList(u8) = .empty;
+    defer after.deinit(h.alloc);
+    for (&before, 1..) |*row, index| {
+        after.clearRetainingCapacity();
+        try h.vt.rowText(@intCast(index), &after);
+        if (!std.mem.eql(u8, row.items, after.items)) changed += 1;
+    }
+    try std.testing.expect(changed > 0);
+    try std.testing.expectEqual(after_first + changed, h.metrics.footer_line_updates);
+}
+
 test "clean footer frame does not spam trace on idle ticks" {
     var h = try Harness.init(std.testing.allocator, 80, 24, 4);
     defer h.deinit();

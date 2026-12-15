@@ -23,6 +23,7 @@ import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   hasEmptyComposer,
+  heldFakeGatewayFinalText,
   isComposerLine,
   startDynamicFakeGateway,
   TmuxSession,
@@ -337,6 +338,65 @@ describe.skipIf(!tmuxAvailable())("tui: status notes", () => {
           await session.kill();
           session = null;
         }
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    LONG_TIMEOUT,
+  );
+
+  test(
+    "a trace during a streamed reply and /stats after it count the reply's pieces and the footer lines the screen wrote",
+    async () => {
+      const home = createIsolatedTestHome();
+      const tmpDir = join(home, "tmp");
+      mkdirSync(tmpDir);
+      const held = heldFakeGatewayFinalText();
+      const gateway = startDynamicFakeGateway(() => held.response);
+      try {
+        session = await TmuxSession.create({
+          env: {
+            HOME: home,
+            TMPDIR: tmpDir,
+            AI_GATEWAY_API_KEY: "stream-count-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+          },
+          width: 100,
+          height: 24,
+        });
+        await session.waitForComposer(10_000);
+        await session.sendText("Stream some lines.");
+        held.send("first streamed line\n");
+        held.send("second streamed line\n");
+        await session.waitForText("second streamed line", 10_000);
+
+        const during = await runTrace(session, tmpDir, 15_000);
+        const state = during.one("current_state") as {
+          stream: { active: boolean; chunks: number };
+          metrics: { stream_chunks: number; footer_updates: number };
+        };
+        expect(state.stream.active).toBe(true);
+        expect(state.stream.chunks).toBeGreaterThan(0);
+        expect(state.metrics.stream_chunks).toBeGreaterThan(0);
+        expect(state.metrics.footer_updates).toBeGreaterThan(0);
+
+        held.release("last streamed line");
+        await session.waitForText("last streamed line", 10_000);
+        await session.waitForComposer(10_000);
+        await session.sendText("/stats");
+        const pane = await session.waitForText(/stream_chunks=\d+/, 5_000);
+        const stats = /footer_updates=(\d+), stream_chunks=(\d+)/.exec(pane);
+        expect(stats).not.toBeNull();
+        expect(Number(stats![1])).toBeGreaterThanOrEqual(state.metrics.footer_updates);
+        expect(Number(stats![2])).toBeGreaterThan(state.metrics.stream_chunks);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
         cleanupIsolatedTestHome(home);
       }
     },
