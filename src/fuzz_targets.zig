@@ -21,6 +21,7 @@ test {
     _ = @import("core/auth/google_session.zig");
     _ = @import("core/slack/install.zig");
     _ = @import("core/session_usage/session_usage.zig");
+    _ = @import("core/talker/reply.zig");
     _ = @import("usage/cache.zig");
     _ = @import("usage/google.zig");
     _ = @import("core/auth/pending_revocation.zig");
@@ -109,6 +110,7 @@ test {
     _ = @import("core/shared/display_width.zig");
     _ = @import("core/shared/fuzzy_match.zig");
     _ = @import("core/shared/gateway_error_format.zig");
+    _ = @import("core/shared/lexical_relevance.zig");
     _ = @import("core/shared/gateway_base_url.zig");
     _ = @import("core/shared/net_proxy.zig");
     _ = @import("core/shared/provider_order.zig");
@@ -158,6 +160,8 @@ test {
     _ = @import("ui/terminal/clipboard_protocol.zig");
     _ = @import("ui/terminal/theme_monitor.zig");
     _ = @import("ui/terminal/owed_replies.zig");
+    _ = @import("ui/terminal/paste_marks.zig");
+    _ = @import("core/cli/decision_exit_fuzz.zig");
     _ = @import("ui/terminal/theme_detection.zig");
     _ = @import("ui/transcript/frozen_prefix_tests.zig");
     _ = @import("ui/transcript/tool_group_projection.zig");

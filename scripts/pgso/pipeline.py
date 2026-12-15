@@ -55,6 +55,7 @@ from scripts.pgso.model import (
     write_text,
     write_text_replacing,
 )
+from scripts.pgso import outliner_suffix
 from scripts.pgso.runner import PipelineCancelled, emit_progress, hermetic_environment, run_checked
 from scripts.pgso.toolchain import (
     DEFAULT_TARGET,
@@ -3204,6 +3205,143 @@ def verify_release_safe_ir(ir_path: pathlib.Path) -> None:
     raise PgsoError(f"ReleaseSafe evidence missing: {missing}")
 
 
+_AARCH64_TARGETS = frozenset({"aarch64-linux", "aarch64-macos"})
+
+
+def _record_outliner_suffix_fallback(paths: PipelinePaths, reason: str) -> None:
+    """Record a clean fallback to unmodified `llc -filetype=obj` and emit one warning."""
+    record = {
+        "applied": False,
+        "fallback": True,
+        "fallback_reason": reason,
+        "selector": paths.selector,
+        "rewritten_helpers": 0,
+        "rewritten_call_sites": 0,
+        "saved_text_bytes_estimate": 0,
+        "cold_func_descs": 0,
+    }
+    try:
+        write_text(
+            paths.logs / "outliner-suffix.json",
+            json.dumps(record, indent=2, sort_keys=True) + "\n",
+            "outliner-suffix summary",
+        )
+    except PipelineCancelled:
+        raise
+    except (PgsoError, OSError) as write_err:
+        emit_progress(f"warning: could not write outliner-suffix fallback summary: {write_err}")
+    emit_progress(f"warning: outliner-suffix fallback ({paths.selector}): {' '.join(reason.split())}")
+
+
+def _outliner_suffix_applied(logs_dir: pathlib.Path) -> bool:
+    summary_path = logs_dir / "outliner-suffix.json"
+    try:
+        if not checked_is_file(summary_path):
+            return False
+        raw = json.loads(read_text(summary_path, "outliner-suffix summary"))
+    except (OSError, PgsoError, ValueError, TypeError):
+        return False
+    return isinstance(raw, Mapping) and bool(raw.get("applied")) and not bool(raw.get("fallback"))
+
+
+def run_with_outliner_suffix_fallback(
+    paths: PipelinePaths,
+    build_and_verify: Callable[[bool], T],
+) -> T:
+    """Run `build_and_verify(True)` with outliner suffix sharing; on any downstream
+    `PgsoError` when the pass applied, rebuild once with `build_and_verify(False)`
+    and record the fallback reason. `PipelineCancelled` always propagates."""
+    try:
+        return build_and_verify(True)
+    except PipelineCancelled:
+        raise
+    except PgsoError as error:
+        if not _outliner_suffix_applied(paths.logs):
+            raise
+        reason = f"downstream verification failed: {error}"
+        result = build_and_verify(False)
+        _record_outliner_suffix_fallback(paths, reason)
+        return result
+
+
+def emit_candidate_object(
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    *,
+    production_flags: bool = False,
+    enable_outliner_suffix: bool = True,
+    extra_llc_flags: Sequence[str] = (),
+    log_stem: str = "candidate-object",
+) -> None:
+    """Emit `paths.profile_use_object`, applying AArch64 outliner suffix sharing
+    when enabled and falling back cleanly to unmodified `llc -filetype=obj`."""
+    obj_argv = candidate_object_argv(toolchain, paths, production_flags=production_flags)
+    if extra_llc_flags:
+        obj_argv = (*obj_argv[:-3], *extra_llc_flags, *obj_argv[-3:])
+
+    production = production_flags or paths.selector in ("fx", "unit_tests")
+    if enable_outliner_suffix and production and toolchain.target in _AARCH64_TARGETS:
+        is_macos = toolchain.target == "aarch64-macos"
+        raw_asm = paths.profile_use_object.with_suffix(".outliner-raw.s")
+        rewritten_asm = paths.profile_use_object.with_suffix(".outliner-suffix.s")
+        staged_obj = paths.profile_use_object.with_suffix(".outliner-suffix.o")
+        try:
+            llvm_mc = getattr(toolchain, "llvm_mc", None)
+            if llvm_mc is None:
+                raise outliner_suffix.OutlinerSuffixError("llvm-mc is not configured on toolchain")
+            triple, cpu = outliner_suffix.parse_ir_target_info(paths.profile_use_ir)
+            asm_argv = (obj_argv[0], "-filetype=asm", *obj_argv[2:-1], str(raw_asm))
+            run_checked(
+                asm_argv, cwd=paths.root, env=os.environ.copy(), timeout_s=900,
+                log_path=paths.logs / f"{log_stem}-asm.json", require_empty_stderr=True,
+            )
+            _require_nonempty_file(raw_asm, "candidate assembly")
+            summary = outliner_suffix.rewrite_assembly(
+                raw_asm, rewritten_asm, is_macos=is_macos,
+                ir_path=paths.profile_use_ir if is_macos else None,
+            )
+            expected_cold = set(summary.pop("expected_cold_symbols"))
+            if int(summary["rewritten_helpers"]) == 0:
+                raise outliner_suffix.OutlinerSuffixError("no eligible outliner suffix helpers")
+            mc_argv = [str(llvm_mc), f"-triple={triple}"]
+            if is_macos and cpu:
+                mc_argv.append(f"-mcpu={cpu}")
+            mc_argv.extend(("-filetype=obj", str(rewritten_asm), "-o", str(staged_obj)))
+            run_checked(
+                tuple(mc_argv), cwd=paths.root, env=os.environ.copy(), timeout_s=900,
+                log_path=paths.logs / f"{log_stem}-mc.json", require_empty_stderr=True,
+            )
+            _require_nonempty_file(staged_obj, "rewritten candidate object")
+            if is_macos:
+                outliner_suffix.verify_macho_cold_symbols(staged_obj, expected=expected_cold)
+            move_file(staged_obj, paths.profile_use_object, "rewritten candidate object")
+            summary["selector"] = paths.selector
+            write_text(
+                paths.logs / "outliner-suffix.json",
+                json.dumps(summary, indent=2, sort_keys=True) + "\n",
+                "outliner-suffix summary",
+            )
+            return
+        except PipelineCancelled:
+            raise
+        except Exception as error:
+            _record_outliner_suffix_fallback(paths, f"{type(error).__name__}: {error}")
+        finally:
+            remove_file(raw_asm, "candidate raw assembly", missing_ok=True)
+            remove_file(rewritten_asm, "candidate rewritten assembly", missing_ok=True)
+            remove_file(staged_obj, "candidate staged object", missing_ok=True)
+
+    run_checked(
+        obj_argv,
+        cwd=paths.root,
+        env=os.environ.copy(),
+        timeout_s=900,
+        log_path=paths.logs / f"{log_stem}.json",
+        require_empty_stderr=True,
+    )
+    _require_nonempty_file(paths.profile_use_object, "candidate object")
+
+
 ZEROEXT_I16_TIMEOUT_S = 300
 
 
@@ -3324,12 +3462,19 @@ def link_candidate(
     *,
     require_release_safe_evidence: bool = True,
     production_flags: bool = False,
+    enable_outliner_suffix: bool = True,
 ) -> pathlib.Path:
     _require_nonempty_file(paths.profile_use_bitcode, "profile-use bitcode")
     toolchain.platform.prepare_candidate_bitcode(toolchain, paths)
 
     def build(candidate: PipelinePaths) -> pathlib.Path:
-        return _link_prepared_candidate(toolchain, candidate, require_release_safe_evidence, production_flags)
+        return _link_prepared_candidate(
+            toolchain,
+            candidate,
+            require_release_safe_evidence,
+            production_flags,
+            enable_outliner_suffix=enable_outliner_suffix,
+        )
 
     if paths.selector == "fx" or production_flags:
         return run_with_zeroext_i16(toolchain, paths, build)
@@ -3337,7 +3482,12 @@ def link_candidate(
 
 
 def _link_prepared_candidate(
-    toolchain: Toolchain, paths: PipelinePaths, require_release_safe_evidence: bool, production_flags: bool
+    toolchain: Toolchain,
+    paths: PipelinePaths,
+    require_release_safe_evidence: bool,
+    production_flags: bool,
+    *,
+    enable_outliner_suffix: bool = True,
 ) -> pathlib.Path:
     run_checked(
         (
@@ -3357,19 +3507,12 @@ def _link_prepared_candidate(
     if require_release_safe_evidence:
         verify_release_safe_ir(paths.profile_use_ir)
 
-    run_checked(
-        candidate_object_argv(
-            toolchain,
-            paths,
-            production_flags=production_flags,
-        ),
-        cwd=paths.root,
-        env=os.environ.copy(),
-        timeout_s=900,
-        log_path=paths.logs / "candidate-object.json",
-        require_empty_stderr=True,
+    emit_candidate_object(
+        toolchain,
+        paths,
+        production_flags=production_flags,
+        enable_outliner_suffix=enable_outliner_suffix,
     )
-    _require_nonempty_file(paths.profile_use_object, "candidate object")
     toolchain.platform.link_candidate_binary(toolchain, paths)
     return paths.candidate_binary
 
