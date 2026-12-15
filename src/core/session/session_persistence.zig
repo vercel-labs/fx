@@ -4381,10 +4381,19 @@ test "a closed agent's finalize that still runs holds the theme from the handed-
     try std.testing.expectEqual(@as(usize, 1), handedOffTasksForTest());
     try std.testing.expect(handedOffHoldsTheme());
 
+    var seen = hand_off.tasksEnded();
+    // Another task's end, or a spurious wake, can end a wait before this
+    // task's end, so the test waits again until the task is done.
+    hand_off.noteTaskEnded();
     held.release();
-    const seen = hand_off.tasksEnded();
-    if (!task.done.load(.acquire)) hand_off.waitForTaskEnd(seen, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
-    try std.testing.expect(task.done.load(.acquire));
+    const task_end_timeout_ms: i64 = 10_000;
+    const deadline_ms = io_mod.awakeMilliTimestamp() + task_end_timeout_ms;
+    while (!task.done.load(.acquire)) {
+        const left_ms = deadline_ms - io_mod.awakeMilliTimestamp();
+        if (left_ms <= 0) return error.TestHandedOffTaskDidNotEnd;
+        hand_off.waitForTaskEnd(seen, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } });
+        seen = hand_off.tasksEnded();
+    }
     // Its worker ended: the theme is free before the loop frees the task.
     try std.testing.expect(!handedOffHoldsTheme());
     awaitHandedOffTasks(null);
