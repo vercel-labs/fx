@@ -315,10 +315,16 @@ fn openWaitBeganForTest() bool {
     return true;
 }
 
+/// The most of a failed answer's body a Gateway stream keeps (R3.7). A longer
+/// body is dropped, and `err_body` holds `oversized_gateway_error_body`.
+const max_gateway_error_body_bytes: usize = 1024 * 1024;
+const oversized_gateway_error_body = "AI Gateway error response exceeded the local limit";
+
 pub const StreamResult = struct {
     status: std.http.Status,
     completion: types.ModelCompletion = .{},
-    /// Can quote the key the request sent, so it is freed wiped.
+    /// Can quote the key the request sent, so it is freed wiped. At most
+    /// `max_gateway_error_body_bytes`.
     err_body: ?[]u8 = null,
     retry_after_seconds: ?u64 = null,
 
@@ -2521,12 +2527,21 @@ fn streamGatewayCompletionCoreWithOptions(
             debug_trace.logf("stream", "http status={d} attempt={d}", .{ @backingInt(status), attempt + 1 });
             // The body can quote the key; each block it grows out of goes back wiped.
             var err_wiping: secret.Wiping = .init(alloc);
-            var err_out: std.Io.Writer.Allocating = .init(err_wiping.allocator());
-            defer err_out.deinit();
+            const err_alloc = err_wiping.allocator();
+            var err_body: std.ArrayList(u8) = .empty;
+            defer err_body.deinit(err_alloc);
             var err_buf: [4096]u8 = undefined;
             defer std.crypto.secureZero(u8, &err_buf);
             const err_reader = response.reader(&err_buf);
-            _ = err_reader.streamRemaining(&err_out.writer) catch {};
+            // The status alone reports the failure, so a read that fails keeps
+            // what came before it, and a notice out of memory leaves no body.
+            err_reader.appendRemaining(err_alloc, &err_body, .limited(max_gateway_error_body_bytes + 1)) catch |err| switch (err) {
+                error.StreamTooLong => {
+                    err_body.clearAndFree(err_alloc);
+                    err_body.appendSlice(err_alloc, oversized_gateway_error_body) catch {};
+                },
+                error.ReadFailed, error.OutOfMemory => {},
+            };
             if (cancel_flag.load(.seq_cst)) return error.Cancelled;
             if (retry_delay_ns) |delay_ns| {
                 debug_trace.eventf("gateway", "http_status_retry", trace_ctx, "attempt={d} status={d} delay_ms={d}", .{
@@ -2539,7 +2554,7 @@ fn streamGatewayCompletionCoreWithOptions(
             }
             return .{
                 .status = status,
-                .err_body = err_out.toOwnedSlice() catch null,
+                .err_body = err_body.toOwnedSlice(err_alloc) catch null,
                 .retry_after_seconds = retry_after_seconds,
                 .completion = .{
                     .delivery_ambiguous = delivery_ambiguous,
@@ -13951,6 +13966,63 @@ test "the Gateway stream wipes an error body that quotes the key, and so does it
     try std.testing.expect(std.mem.find(u8, result.err_body.?, "SECRET_MARK") != null);
     result.deinit(scan.allocator());
     try scan.expectWiped();
+}
+
+test "the Gateway stream keeps an error body up to its limit and drops a longer one, wiped" {
+    const alloc = std.testing.allocator;
+    const bare = try raw_answer_testing.echoingErrorBody(alloc, "SECRET_MARK", 0);
+    const overhead = bare.len;
+    alloc.free(bare);
+    const Case = struct { body_len: usize, kept: bool };
+    const cases = [_]Case{
+        .{ .body_len = max_gateway_error_body_bytes, .kept = true },
+        .{ .body_len = max_gateway_error_body_bytes + 1, .kept = false },
+        .{ .body_len = 8 * max_gateway_error_body_bytes, .kept = false },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {d} bytes\n", .{case.body_len});
+        const body = try raw_answer_testing.echoingErrorBody(alloc, "SECRET_MARK", case.body_len - overhead);
+        defer alloc.free(body);
+        try std.testing.expectEqual(case.body_len, body.len);
+        const answer = try raw_answer_testing.httpAnswer(alloc, "400 Bad Request", body);
+        defer alloc.free(answer);
+        var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+        const url = try server.url(alloc, "/chat");
+        defer alloc.free(url);
+
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var counted: testing_allocator.LiveBytes = .{ .child = scan.allocator() };
+        var delivery = DeliveryCertainty.init();
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        const streamed = streamGatewayCompletion(
+            counted.allocator(),
+            .{
+                .api_key = "SECRET_MARK",
+                .model = "test/model",
+                .retry_count = 1,
+                .chat_url = url,
+                .payload = "{}",
+                .delivery = &delivery,
+            },
+            @ptrCast(&bounded_stream_discard_ctx),
+            discardBoundedContent,
+            null,
+            &cancel_flag,
+        );
+        if (streamed) |_| try server.finish() else |_| server.abandon();
+        var result = try streamed;
+        errdefer result.deinit(counted.allocator());
+        try std.testing.expectEqual(std.http.Status.bad_request, result.status);
+        if (case.kept) {
+            try std.testing.expectEqualStrings(body, result.err_body.?);
+        } else {
+            try std.testing.expectEqualStrings(oversized_gateway_error_body, result.err_body.?);
+        }
+        result.deinit(counted.allocator());
+        try scan.expectWiped();
+        try std.testing.expectEqual(@as(usize, 0), counted.live);
+        try std.testing.expect(counted.peak < 3 * max_gateway_error_body_bytes);
+    }
 }
 
 test "gateway chat request sends extended time, attribution, and agent trace headers" {

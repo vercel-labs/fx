@@ -1904,6 +1904,63 @@ fn expectOwnerLawsOnInput(owner: Owner, buffer_limit: usize, input: []const u8) 
     try expectKeptBytesAccepted(owner, &ingested);
 }
 
+fn beginComposerPaste(state: *State, key_entry_held: bool) void {
+    state.begin(.composer, fuzz_composer_limit_bytes);
+    state.key_entry_held = key_entry_held;
+    state.noteStarted(0);
+}
+
+/// A held paste frames its bytes exactly as an open one, and no buffer ever
+/// holds one of them.
+fn expectHeldFramesAsOpen(held: *const State, open: *const State) !void {
+    try std.testing.expectEqual(@as(usize, 0), held.buffer.capacity);
+    try std.testing.expectEqual(open.boundary, held.boundary);
+    try std.testing.expectEqual(open.seen_bytes, held.seen_bytes);
+    try std.testing.expectEqual(open.carried_bytes, held.carried_bytes);
+    try std.testing.expectEqual(open.end_match_len, held.end_match_len);
+    try std.testing.expectEqual(open.continuation_match_len, held.continuation_match_len);
+    try std.testing.expectEqual(open.unsafe_suffix_bytes, held.unsafe_suffix_bytes);
+    try std.testing.expectEqual(open.settleDeliveryEpoch(), held.settleDeliveryEpoch());
+}
+
+/// A composer paste that began while a key entry held the composer
+/// (`key_entry_held`) may be the key: it keeps no byte, yet finds its end
+/// marker, settles, and stalls as any composer paste does.
+fn expectHeldComposerLawsOnInput(input: []const u8) !void {
+    const alloc = std.testing.allocator;
+
+    var empty: State = .{};
+    defer empty.deinit(alloc);
+    beginComposerPaste(&empty, true);
+    for (paste_end_marker) |byte| try empty.consumeByte(alloc, byte);
+    try std.testing.expectEqual(@as(usize, 0), empty.broughtBytes());
+    try std.testing.expectEqual(@as(usize, 0), empty.buffer.capacity);
+    try std.testing.expectEqual(BoundaryState.end_candidate, empty.boundary);
+
+    var held: State = .{};
+    defer held.deinit(alloc);
+    var open: State = .{};
+    defer open.deinit(alloc);
+    beginComposerPaste(&held, true);
+    beginComposerPaste(&open, false);
+    for (input) |byte| {
+        try held.consumeByte(alloc, byte);
+        try open.consumeByte(alloc, byte);
+        try expectHeldFramesAsOpen(&held, &open);
+    }
+    try expectOpenPasteStalls(&held);
+
+    var held_ingested: State = .{};
+    defer held_ingested.deinit(alloc);
+    var open_ingested: State = .{};
+    defer open_ingested.deinit(alloc);
+    beginComposerPaste(&held_ingested, true);
+    beginComposerPaste(&open_ingested, false);
+    try held_ingested.ingestDecodedSlice(alloc, input);
+    try open_ingested.ingestDecodedSlice(alloc, input);
+    try expectHeldFramesAsOpen(&held_ingested, &open_ingested);
+}
+
 fn fuzzPasteFraming(_: void, smith: *std.testing.Smith) anyerror!void {
     var input_buffer: [fuzz_input_bytes]u8 = undefined;
     const input = input_buffer[0..@intCast(smith.slice(&input_buffer))];
@@ -1914,6 +1971,7 @@ fn fuzzPasteFraming(_: void, smith: *std.testing.Smith) anyerror!void {
     }
     // A full key field has no room left.
     try expectOwnerLawsOnInput(.auth_picker, 0, input);
+    try expectHeldComposerLawsOnInput(input);
 }
 
 test "paste_framing keeps its laws on fuzzed bytes" {

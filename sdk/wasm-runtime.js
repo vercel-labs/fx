@@ -374,6 +374,7 @@ function createRuntime(options) {
     const state = streams.get(handle);
     if (!state) return -1;
     const settled = () => {
+      if (state.controller.signal.aborted) return -2;
       if (state.responseError) return state.responseError?.name === "AbortError" ? -2 : -1;
       if (!state.response) return 0;
       new DataView(memory().buffer).setUint16(statusOut, state.status, true);
@@ -406,7 +407,15 @@ function createRuntime(options) {
       state.leftover = chunk.subarray(written.length);
       return written.length;
     };
+    // A cancel drops what the core did not read and any failure the host
+    // recorded, as the native host does (`src/napi_fetch_state.zig` `decide`),
+    // so the turn ends cancelled (`sdk/tests/test-wasm-stream-cancel.mjs`).
     const consume = () => {
+      if (state.controller.signal.aborted) {
+        state.leftover = new Uint8Array();
+        state.readResult = null;
+        return -2;
+      }
       if (state.leftover.length) return copy(state.leftover);
       if (state.readError) return state.readError?.name === "AbortError" ? -2 : -1;
       if (!state.readResult) return null;

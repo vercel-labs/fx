@@ -370,6 +370,8 @@ pub const TurnContext = struct {
     /// hears that the child waits on it. Null when nothing listens.
     approval_note_context: ?*anyopaque = null,
     approval_note_fn: ?*const fn (*anyopaque, []const u8, []const u8, []const u8) bool = null,
+    /// A person answers the prompts at the tree's root (`Owner.person_at_root`).
+    person_at_root: bool = false,
     live_metrics: ?*live_metrics.LiveMetrics = null,
     /// The record in which a stop, a cancel, or a close of this turn's work
     /// asks for the mark of turn `host_turn`, never a shutdown. The child's
@@ -573,7 +575,7 @@ pub const TurnContext = struct {
     /// The parent answers, and its approval only runs the exact call through
     /// its own permission check (`tests/tla/subagent/ParentApproval.tla`).
     pub fn permissionPrompter(self: *TurnContext) permission_prompter.Prompter {
-        return .{ .context = self, .request_fn = requestChildPermission, .parent_checks = true };
+        return .{ .context = self, .request_fn = requestChildPermission, .parent_checks = true, .person_at_root = self.person_at_root };
     }
 
     fn requestChildPermission(
