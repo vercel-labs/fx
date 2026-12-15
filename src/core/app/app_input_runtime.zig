@@ -1349,8 +1349,8 @@ pub fn Runtime(comptime App: type) type {
         /// saw, so a cut deletes only the selection it copied. A cut closes
         /// the menus a composer edit closes here, at the key, as typing
         /// does, and keeps what still covers the composer then: its landing
-        /// closes nothing, and deletes nothing under a picker, prompt, or
-        /// menu that opened since.
+        /// closes nothing, and deletes nothing under a picker, prompt, menu,
+        /// or screen that opened since, or into a paste that started since.
         fn startComposerCopy(app: *App, agent: *AppAgent, kind: composer_clipboard.Kind) !void {
             if (comptime !@hasDecl(App, "clipboard") or !@hasField(App, "composer_clipboard")) return;
             const edit = &app.input_runtime.edit_state;
@@ -1385,6 +1385,10 @@ pub fn Runtime(comptime App: type) type {
             const key_rules = provider_picker_runtime.Runtime(App);
             return .{
                 .surfaces = composer_menus.openSurfaces(app, agent),
+                .composer_hidden = composerCover(app) != null,
+                .prompt_shows = modalPromptShows(app, agent),
+                .picker_row_asks = pickerRowAsks(agent),
+                .paste_arriving = app.input_runtime.paste.owner != .none,
                 .model_picker_holds_draft = app.input_runtime.modelPickerHoldingDraft() != null,
                 .key_entry_holds = key_rules.keyEntryHoldsComposer(app),
                 .key_entries_opened = key_rules.keyEntriesOpened(app),
@@ -1417,7 +1421,10 @@ pub fn Runtime(comptime App: type) type {
             debug_trace.logf("input", "composer selection {t} landed {t}", .{ copy.press.kind, landing });
             switch (landing) {
                 .delete => {
-                    if (!app.input_runtime.selectionState().delete(app.alloc, &agent.pending_images)) return;
+                    if (!app.input_runtime.selectionState().delete(app.alloc, &agent.pending_images)) {
+                        debug_trace.logf("input", "composer selection cut delete skipped reason=delete_failed", .{});
+                        return;
+                    }
                     syncCatalogMenus(app, agent);
                     app.shell.render_requests.request(.footer);
                 },
@@ -13825,6 +13832,90 @@ test "Cmd+X over a shown sign-in picker closes it at the key, as an edit does, a
 
     try std.testing.expectEqualStrings(" beta", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("alpha", app.composer_copy.lastText());
+}
+
+test "Cmd+X keeps the text when a screen, a prompt, a picker row, or a paste took the composer during its copy" {
+    const SessionPickerOpen = @import("../session/session_persistence.zig").SessionPickerOpen;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const Cover = enum { full_transcript, compact_menu, approval, question, wait_card, folder_question, paste };
+    for (std.enums.values(Cover)) |cover| {
+        errdefer std.debug.print("cover: {t}\n", .{cover});
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const persistence = &app.agent().session_persistence;
+        const open = &persistence.session_picker_open;
+        defer open.cancel("test_done");
+        if (cover == .folder_question) {
+            // The picker is open at the key, so only its question opens
+            // during the copy.
+            persistence.session_picker.active = true;
+            persistence.session_picker.load_state = .ready;
+        }
+        try selectRoutingText(&app, "alpha beta", 0, "alpha".len);
+        var hold: std.Io.Event = .unset;
+        // Released on every exit, so a failed check never leaves the copy's
+        // task waiting for app.deinit to cancel it.
+        defer hold.set(io);
+        app.composer_copy.hold = &hold;
+
+        try pressComposerShortcut(&app, .cut_selection);
+        app.composer_copy.entered.waitUncancelable(io);
+        switch (cover) {
+            .full_transcript => activateFullTranscriptForRoutingTest(&app),
+            .compact_menu => app.input_runtime.statusline_menu.active = true,
+            .approval => try activateRoutingDecision(&app, .approval),
+            .question => try activateRoutingDecision(&app, .question),
+            .wait_card => app.agent().wait_card_prompt.active = true,
+            // The open owns its request and folder, which it frees with the
+            // C allocator.
+            .folder_question => open.question = .{
+                .request = try SessionPickerOpen.Request.init("1786460757753-asking", "/w"),
+                .folder = try std.heap.c_allocator.dupe(u8, "/elsewhere"),
+            },
+            // A bracketed paste that has not ended yet.
+            .paste => try feedRoutingBytes(&app, "\x1b[200~pasted"),
+        }
+        hold.set(io);
+        try landComposerCopy(&app);
+
+        try std.testing.expectEqualStrings("alpha beta", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings("alpha", app.composer_copy.lastText());
+        try std.testing.expectEqualStrings(composer_clipboard.changed_note, app.notice_body.items);
+    }
+}
+
+test "Cmd+X traces a landed delete that removed nothing" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_path);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ tmp_path, "trace.log" });
+    defer alloc.free(trace_path);
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+    defer debug_trace.resetForTest();
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try selectRoutingText(&app, "alpha beta", 0, "alpha".len);
+    var hold: std.Io.Event = .unset;
+    // Released on every exit, so a failed check never leaves the copy's
+    // task waiting for app.deinit to cancel it.
+    defer hold.set(io_mod.getIo());
+    app.composer_copy.hold = &hold;
+
+    try pressComposerShortcut(&app, .cut_selection);
+    app.composer_copy.entered.waitUncancelable(io_mod.getIo());
+    // The selection's delete refuses a range past the text's end, so the
+    // landing finds the same revision and selection but deletes nothing.
+    app.input_runtime.edit_state.input.shrinkRetainingCapacity(2);
+    hold.set(io_mod.getIo());
+    try landComposerCopy(&app);
+
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "composer selection cut delete skipped reason=delete_failed") != null);
 }
 
 fn primeComposerHistoryForTest(comptime App: type, app: *App, draft: []const u8) !void {
