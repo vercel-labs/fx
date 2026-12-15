@@ -260,6 +260,8 @@ fn removeIfFree(io: Io, dir: Io.Dir, id: []const u8) void {
     defer lock.close(io);
     // A lock a process holds, or one fx can't try, stays as it is.
     if (!(lock.tryLock(io, .shared) catch false)) return;
+    // Another reader may have removed it first; one fx can't remove now
+    // stays for the next scan, which finds it free again.
     dir.deleteFile(io, name) catch {};
 }
 
