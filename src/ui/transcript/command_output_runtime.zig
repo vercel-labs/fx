@@ -299,10 +299,11 @@ pub fn removeFoldedCommandBlock(shell: anytype, alloc: Allocator, index: usize) 
 
 /// Notes that the block at `index` changes, and with it the entries it shows
 /// (`derived/derived.zig`). A block's entries go in in the order of their
-/// ids, so its lowest id is the first of them.
+/// ids, so its lowest id is the first of them. A block changes only the
+/// overrides of the entries it shows, never an action (`derived/floors.zig`).
 fn noteBlock(shell: anytype, index: usize) void {
     const block = &shell.notebook.command_output_blocks.items[index];
-    if (ShownEntryIds.lowest(block)) |id| derived.noteEntryId(&shell.notebook, id);
+    if (ShownEntryIds.lowest(block)) |id| derived.noteRowsEntryId(&shell.notebook, id);
 }
 
 /// Every entry id a block's compact render can show a line on: its first
@@ -342,6 +343,25 @@ pub const ShownEntryIds = struct {
             if (ids.part == .pruned) continue;
             ids.part = @fromBackingInt(@intCast(@backingInt(ids.part) + 1));
             ids.index = 0;
+        }
+        return found;
+    }
+
+    /// The highest id the walk yields, read as `lowest` reads the lowest:
+    /// the last id of each part but the pruned ranges, and every range. A
+    /// preparation reads it for each block on every frame, so it does not
+    /// walk a block's lines.
+    pub fn highest(block: *const CommandOutputBlock) ?u32 {
+        var ids: ShownEntryIds = .{ .block = block };
+        var found: ?u32 = null;
+        while (ids.part != .done) : (ids.part = @fromBackingInt(@intCast(@backingInt(ids.part) + 1))) {
+            var index = ids.partLength();
+            while (index > 0) {
+                index -= 1;
+                const id = ids.idAt(index) orelse continue;
+                found = @max(found orelse id, id);
+                if (ids.part != .pruned) break;
+            }
         }
         return found;
     }
@@ -870,7 +890,7 @@ fn applyBlockEntryUpdates(shell: anytype, alloc: Allocator, updates: *EntryUpdat
         var raw = &shell.notebook.entries.items[update.index].raw_bytes;
         if (raw.class != .command_output) derived.noteMoved(&shell.notebook, update.index);
         raw.class = .command_output;
-        derived.noteAt(&shell.notebook, update.index);
+        derived.noteRowsAt(&shell.notebook, update.index);
         alloc.free(raw.bytes);
         raw.bytes = update.bytes;
     }
@@ -1356,6 +1376,7 @@ pub fn trimRetainedCommandOutputLine(
             var raw = &shell.notebook.entries.items[entry_index].raw_bytes;
             alloc.free(raw.bytes);
             raw.bytes = bytes;
+            if (raw.class != .command_output) derived.noteMoved(&shell.notebook, entry_index);
             raw.class = .command_output;
             empty_anchor_bytes = null;
             block.pruned_ranges.appendAssumeCapacity(.{
@@ -2904,13 +2925,16 @@ fn syncCommandOutputEntry(
     const desired = projection.bytesForEntry(entry_id) orelse "";
     const entry_index = entry_indices.get(entry_id) orelse return false;
     var raw = &shell.notebook.entries.items[entry_index].raw_bytes;
+    const bytes_change = !std.mem.eql(u8, raw.bytes, desired);
+    // The copy is the only step that can fail, so it comes before the
+    // entry or its notes change.
+    const replacement: ?[]u8 = if (bytes_change) try alloc.dupe(u8, desired) else null;
     if (raw.class != .command_output) derived.noteMoved(&shell.notebook, entry_index);
     raw.class = .command_output;
-    if (std.mem.eql(u8, raw.bytes, desired)) return false;
-    derived.noteAt(&shell.notebook, entry_index);
-    const replacement = try alloc.dupe(u8, desired);
+    const bytes = replacement orelse return false;
+    derived.noteRowsAt(&shell.notebook, entry_index);
     alloc.free(raw.bytes);
-    raw.bytes = replacement;
+    raw.bytes = bytes;
     return true;
 }
 
@@ -2945,6 +2969,44 @@ test "a block's change notes the first entry it shows, also one only its line or
         noteBlock(&shell, index);
         try std.testing.expectEqual(first, shell.notebook.derived.floor());
     }
+}
+
+test "a command output entry's sync that fails an allocation leaves its class, its bytes, and the dirty floor as they were" {
+    // #6413's deep review: the sync set the entry's class and noted it as
+    // changed before the copy that can fail.
+    const alloc = testing_allocator.no_resize;
+    var shell: struct {
+        notebook: struct {
+            entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+            command_output_blocks: std.ArrayList(CommandOutputBlock) = .empty,
+            derived: derived.Derived = .{},
+        } = .{},
+    } = .{};
+    defer {
+        for (shell.notebook.entries.items) |*entry| entry.deinit(alloc);
+        shell.notebook.entries.deinit(alloc);
+        shell.notebook.derived.deinit();
+    }
+    const old_bytes = try alloc.dupe(u8, "old\n");
+    shell.notebook.entries.append(alloc, .{ .raw_bytes = .{ .id = 1, .bytes = old_bytes, .class = .tool_status } }) catch |err| {
+        alloc.free(old_bytes);
+        return err;
+    };
+    var projection: CommandOutputProjection = .{};
+    defer projection.deinit(alloc);
+    try projection.bytes.appendSlice(alloc, "new\n");
+    try projection.entries.append(alloc, .{ .entry_id = 1, .byte_start = 0, .byte_end = 4 });
+    var entry_indices: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+    defer entry_indices.deinit(alloc);
+    try entry_indices.put(alloc, 1, 0);
+    shell.notebook.derived.settle();
+
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, syncCommandOutputEntry(&shell, failing.allocator(), projection, 1, &entry_indices));
+    const raw = shell.notebook.entries.items[0].raw_bytes;
+    try std.testing.expectEqual(transcript_blocks.RawEntryClass.tool_status, raw.class);
+    try std.testing.expectEqualStrings("old\n", raw.bytes);
+    try std.testing.expectEqual(derived.clean, shell.notebook.derived.floor());
 }
 
 test "trimFinishedCommandOutputBlock trims all tail entries when line.entry_id is null" {

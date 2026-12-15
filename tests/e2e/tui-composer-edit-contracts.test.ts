@@ -21,6 +21,7 @@ import {
   fakeGatewayFinalText,
   fakeGatewayToolCall,
   hasEmptyComposer,
+  lastComposerLine,
   startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
@@ -32,10 +33,14 @@ import {
 import { catalogMenuItemCount } from "./tui-render-assertions";
 import { bunSpawnFx, bunSpawnFxSync } from "./fx-spawn";
 import { writtenBytesHolding } from "./tape-writes";
+import { shownFileState } from "./fixtures/shared-helpers";
 
 const HAS_TMUX = tmuxAvailable();
 const tmuxTest = test.skipIf(!HAS_TMUX);
 const TIMEOUT = 90_000;
+// Half the test's timeout, so a wait that never ends fails with what it
+// waited for while the test can still report it.
+const WAIT_TIMEOUT_MS = TIMEOUT / 2;
 const COMPOSER_LIMIT_PASTE_TIMEOUT = TIMEOUT * 3;
 const COMPOSER_BYTE_LIMIT = 8 * 1024 * 1024;
 const PASTE_START = ["1b", "5b", "32", "30", "30", "7e"] as const;
@@ -58,14 +63,13 @@ let gateway: ReturnType<typeof startFakeGateway> | null = null;
 let fixtureImagePath: string | null = null;
 let ptyFx: ReturnType<typeof Bun.spawn> | null = null;
 let keyCheck: ReturnType<typeof startHeldKeyCheck> | null = null;
-// The trace of a test that holds a key save, and the watchers that wait on it.
+// The trace of a test that holds a key save.
 let keySaveTraceDir: string | null = null;
-const traceWatchers: Array<ReturnType<typeof watch>> = [];
-let exitWatcher: FSWatcher | null = null;
+// The watchers of `watchUntil`, which a test can end while they still wait.
+const watchers: FSWatcher[] = [];
 
 afterEach(async () => {
-  exitWatcher?.close();
-  exitWatcher = null;
+  for (const watcher of watchers.splice(0)) watcher.close();
   await session?.kill();
   session = null;
   ptyFx?.kill();
@@ -74,7 +78,6 @@ afterEach(async () => {
   keyCheck?.release();
   keyCheck?.stop();
   keyCheck = null;
-  for (const watcher of traceWatchers.splice(0)) watcher.close();
   if (keySaveTraceDir) rmSync(keySaveTraceDir, { recursive: true, force: true });
   keySaveTraceDir = null;
   gateway?.stop();
@@ -111,6 +114,18 @@ async function startFx(
   const clipboardTextShim = [
     "#!/bin/sh",
     `state="${clipboardDir}"`,
+    // A copy, pbcopy or xclip without -o, notes its start, waits while the
+    // test holds it (well under fx's 2 second limit), then keeps what it
+    // read, or fails.
+    `copying=0`,
+    `[ "$(basename "$0")" = pbcopy ] && copying=1`,
+    `if [ "$(basename "$0")" = xclip ]; then copying=1; for arg in "$@"; do [ "$arg" = -o ] && copying=0; done; fi`,
+    `if [ $copying = 1 ]; then`,
+    `  echo $$ >> "$state/copy-started"`,
+    `  i=0; while [ -f "$state/copy-hold" ] && [ $i -lt 120 ]; do sleep 0.01; i=$((i+1)); done`,
+    `  if [ -f "$state/copy-fail" ]; then cat > /dev/null; exit 1; fi`,
+    `  cat >> "$state/copied"; printf '\\n' >> "$state/copied"; exit 0`,
+    `fi`,
     `if [ -f "$state/fail" ]; then echo "clipboard helper failed" >&2; exit 2; fi`,
     // A clipboard that holds only an image has no text: xclip says so and
     // fails, and pbpaste prints nothing.
@@ -120,13 +135,15 @@ async function startFx(
     `fi`,
     `if [ -f "$state/text" ]; then cat "$state/text"; fi`,
   ].join("\n") + "\n";
-  // Every clipboard text read leaves a line, so a test can show none ran.
+  // Every clipboard text read leaves a line, so a test can show none ran. A
+  // copy ends before that line, so it leaves none.
   const clipboardTextShimWithLog = clipboardTextShim.replace(
-    "#!/bin/sh\n",
-    `#!/bin/sh\necho read >> "${clipboardDir}/reads"\n`,
+    `if [ -f "$state/fail" ]`,
+    `echo read >> "${clipboardDir}/reads"\nif [ -f "$state/fail" ]`,
   );
   writeShim(binDir, "osascript", "#!/bin/sh\nexit 1\n");
   writeShim(binDir, "pbpaste", clipboardTextShimWithLog);
+  writeShim(binDir, "pbcopy", clipboardTextShimWithLog);
   writeShim(binDir, "xclip", clipboardTextShimWithLog);
   writeFileSync(
     join(home, ".fx", "settings.json"),
@@ -237,6 +254,63 @@ function fakeClipboardTextReads(): number {
 function setFakeClipboardFailure(): void {
   writeFileSync(join(root!, "clipboard", "fail"), "");
 }
+
+function clipboardStatePath(name: string): string {
+  return join(root!, "clipboard", name);
+}
+
+/// Holds each copy the fake clipboard starts until releaseFakeCopies, or
+/// for about 1.2 seconds at most.
+function holdFakeCopies(): void {
+  writeFileSync(clipboardStatePath("copy-hold"), "");
+}
+
+function releaseFakeCopies(): void {
+  rmSync(clipboardStatePath("copy-hold"), { force: true });
+}
+
+function failFakeCopies(fail: boolean): void {
+  if (fail) writeFileSync(clipboardStatePath("copy-fail"), "");
+  else rmSync(clipboardStatePath("copy-fail"), { force: true });
+}
+
+/// What the fake clipboard's copies kept, each followed by a line break.
+function fakeCopies(): string {
+  const path = clipboardStatePath("copied");
+  return existsSync(path) ? readFileSync(path, "utf8") : "";
+}
+
+function fakeCopyStarts(): number {
+  const path = clipboardStatePath("copy-started");
+  return existsSync(path) ? readFileSync(path, "utf8").split("\n").filter(Boolean).length : 0;
+}
+
+/// The box text that the new session's draft file keeps, or null when it
+/// keeps none (`draft_saver.zig`).
+function newSessionDraft(): string | null {
+  const draftsRoot = join(root!, "home", ".fx", "drafts");
+  if (!existsSync(draftsRoot)) return null;
+  for (const name of readdirSync(draftsRoot)) {
+    const path = join(draftsRoot, name, "draft.json");
+    if (existsSync(path)) return JSON.parse(readFileSync(path, "utf8")).text;
+  }
+  return null;
+}
+
+async function waitUntil(check: () => boolean, timeoutMs = TIMEOUT): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) return true;
+    await Bun.sleep(20);
+  }
+  return check();
+}
+
+// Cmd+A, Cmd+C, and Cmd+X, as a terminal with the kitty keyboard protocol
+// sends them.
+const CMD_A = ["1b", "5b", "39", "37", "3b", "39", "75"];
+const CMD_C = ["1b", "5b", "39", "39", "3b", "39", "75"];
+const CMD_X = ["1b", "5b", "31", "32", "30", "3b", "39", "75"];
 
 /// The folders fx captures prompt images into, outside the session store,
 /// until a turn saves them (D44).
@@ -536,20 +610,54 @@ function exitRecordingLaunch(exitPath: string, blockSighup: boolean): string {
   return `python3 -c 'import signal, subprocess, sys; ${block}status = subprocess.run(sys.argv[2:]).returncode; open(sys.argv[1], "w").write(str(status))' ${shellQuote(exitPath)}`;
 }
 
-/// Resolves once `path` exists. The test's own timeout bounds the wait.
-function fileAppears(path: string): Promise<void> {
-  return new Promise((resolve) => {
-    const done = () => {
-      exitWatcher?.close();
-      exitWatcher = null;
-      resolve();
+/// Resolves once `ready` holds. It checks at once and on each change to
+/// `watched`, not on a clock. After `timeoutMs` it fails with `label` and
+/// what `shown` holds (`shownFileState`).
+function watchUntil(watched: string, ready: () => boolean, label: string, shown: string, timeoutMs: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const settle = (failure?: Error) => {
+      clearTimeout(deadline);
+      watcher.close();
+      if (failure) reject(failure);
+      else resolve();
     };
-    exitWatcher = watch(dirname(path), () => {
-      if (existsSync(path)) done();
+    // The watcher comes first: when `watch` throws, no deadline is left to fire.
+    const watcher = watch(watched, () => {
+      if (ready()) settle();
     });
-    if (existsSync(path)) done();
+    watchers.push(watcher);
+    const deadline = setTimeout(
+      () => settle(new Error(`waited ${timeoutMs} ms for ${label}; ${shown} holds:\n${shownFileState(shown)}`)),
+      timeoutMs,
+    );
+    if (ready()) settle();
   });
 }
+
+/// Resolves once `path` exists.
+function fileAppears(path: string, timeoutMs = WAIT_TIMEOUT_MS): Promise<void> {
+  return watchUntil(dirname(path), () => existsSync(path), path, dirname(path), timeoutMs);
+}
+
+// FXC-4711: this wait had no deadline of its own, so an exit that never came
+// hung until the test's timeout and named nothing.
+test("fileAppears gives up at its deadline and names the file and what its folder holds", async () => {
+  const folder = realpathSync(mkdtempSync(join(tmpdir(), "fx-file-appears-")));
+  try {
+    writeFileSync(join(folder, "other"), "line\n\x1b[0m");
+    const status = join(folder, "status");
+    const failure = await fileAppears(status, 50).then(
+      () => null,
+      (error: Error) => error,
+    );
+    expect(failure?.message.split("\n")).toEqual([
+      `waited 50 ms for ${status}; ${folder} holds:`,
+      `other (9 characters): ${JSON.stringify("line\n\x1b[0m")}`,
+    ]);
+  } finally {
+    rmSync(folder, { recursive: true, force: true });
+  }
+}, 5_000);
 
 for (const quit of ["ctrl_c", "hang_up"] as const) {
   test.skipIf(!HAS_TMUX || !Bun.which("python3"))(
@@ -828,6 +936,78 @@ tmuxTest(
     await active.sendHexBytes(["16"]);
     const pane = await active.waitForText("no image or text found on clipboard", TIMEOUT);
     expect(hasEmptyComposer(pane)).toBe(true);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "Cmd+C copies the selection while typing stays live, and a failed copy says so on the status line",
+  async () => {
+    const active = await startFx(false);
+    await active.sendLiteralText("copy this line");
+    await active.waitForText("copy this line", TIMEOUT);
+
+    await active.sendHexBytes(CMD_A);
+    holdFakeCopies();
+    await active.sendHexBytes(CMD_C);
+    expect(await waitUntil(() => fakeCopyStarts() === 1)).toBe(true);
+    // The copy waits, and the composer still takes keys.
+    await active.sendKeys("End");
+    await active.sendLiteralText(" typed while copying");
+    await active.waitForText("copy this line typed while copying", TIMEOUT);
+    expect(existsSync(clipboardStatePath("copy-hold"))).toBe(true);
+    expect(fakeCopies()).toBe("");
+    releaseFakeCopies();
+    expect(await waitUntil(() => fakeCopies() === "copy this line\n")).toBe(true);
+
+    failFakeCopies(true);
+    await active.sendHexBytes(CMD_A);
+    await active.sendHexBytes(CMD_C);
+    const pane = await active.waitForText("Failed to copy to clipboard.", TIMEOUT);
+    expect(pane).toContain("copy this line typed while copying");
+    expect(fakeCopyStarts()).toBe(2);
+    expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "Cmd+X keeps the text when the selection changes during its copy or the copy fails, and cuts it otherwise",
+  async () => {
+    const active = await startFx(false);
+    await active.sendLiteralText("cut this line");
+    await active.waitForText("cut this line", TIMEOUT);
+
+    // The person moves to the end and types while the copy runs: the cut
+    // would delete text the key did not select, so the text stays.
+    await active.sendHexBytes(CMD_A);
+    holdFakeCopies();
+    await active.sendHexBytes(CMD_X);
+    expect(await waitUntil(() => fakeCopyStarts() === 1)).toBe(true);
+    await active.sendKeys("End");
+    await active.sendLiteralText("!");
+    await active.waitForText("cut this line!", TIMEOUT);
+    releaseFakeCopies();
+    let pane = await active.waitForText("The composer changed during the copy, so the selection was not cut.", TIMEOUT);
+    expect(pane).toContain("cut this line!");
+    expect(fakeCopies()).toBe("cut this line\n");
+    expect(await waitUntil(() => newSessionDraft() === "cut this line!")).toBe(true);
+
+    failFakeCopies(true);
+    await active.sendHexBytes(CMD_A);
+    await active.sendHexBytes(CMD_X);
+    pane = await active.waitForText("Failed to copy to clipboard, so the selection was not cut.", TIMEOUT);
+    expect(pane).toContain("cut this line!");
+
+    failFakeCopies(false);
+    await active.sendHexBytes(CMD_A);
+    await active.sendHexBytes(CMD_X);
+    expect(await waitUntil(() => fakeCopies() === "cut this line\ncut this line!\n")).toBe(true);
+    await active.waitForPane((current) => !current.includes("cut this line!"), TIMEOUT);
+    // The cut lands in a tick, and the draft saver still sees it: the box is
+    // empty, so the draft goes.
+    expect(await waitUntil(() => newSessionDraft() === null)).toBe(true);
     expectCleanRuntime(active);
   },
   TIMEOUT,
@@ -1676,10 +1856,9 @@ for (
       // the file fx captured it into is never read again (D84).
       scenario.damage(historyImageSnapshotPath(before));
       await active.sendKeys("Up");
-      await active.waitForPane(
-        (pane) => composerContains(pane, "remember image") && composerContains(pane, "[Image 1]"),
-        TIMEOUT,
-      );
+      // The sent prompt stays in the transcript as "┃ [Image 1] remember image",
+      // so only the composer's own row proves the recall, under a fresh id.
+      await active.waitForPane((pane) => lastComposerLine(pane) === "┃ [Image 2] remember image", TIMEOUT);
 
       expect(active.isAlive()).toBe(true);
       expect(readFileSync(stderrPath!, "utf8")).toBe("");
@@ -1715,8 +1894,7 @@ tmuxTest(
     await active.sendKeys("Up");
     await active.waitForPane(
       (pane) =>
-        composerContains(pane, "history skill") &&
-        composerContains(pane, "review") &&
+        lastComposerLine(pane) === "┃ review history skill" &&
         !composerContains(pane, "review · workspace .fx"),
       TIMEOUT,
     );
@@ -2034,19 +2212,60 @@ test("visibleText leaves no byte of ESC 7 or ESC ( B", () => {
 });
 
 // Waits on fx's output, not on a clock: each check runs when fx writes more.
-// The test's own timeout bounds the wait.
-async function waitForOutput(check: () => boolean, label: string): Promise<void> {
-  const exited = ptyFx!.exited.then(() => `fx exited while waiting for ${label}`);
-  while (!check()) {
-    const reason = await Promise.race([
-      new Promise<null>((resolve) => {
-        onPtyOutput = () => resolve(null);
-      }),
-      exited,
-    ]);
-    if (reason) throw new Error(reason);
+async function waitForOutput(
+  check: () => boolean,
+  label: string,
+  timeoutMs = WAIT_TIMEOUT_MS,
+  fxExited: Promise<unknown> = ptyFx!.exited,
+): Promise<void> {
+  const exited = fxExited.then(() => `fx exited while waiting for ${label}`);
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<string>((resolve) => {
+    deadline = setTimeout(() => resolve(waitForOutputTimeout(label, timeoutMs)), timeoutMs);
+  });
+  try {
+    while (!check()) {
+      const reason = await Promise.race([
+        new Promise<null>((resolve) => {
+          onPtyOutput = () => resolve(null);
+        }),
+        exited,
+        expired,
+      ]);
+      if (reason) throw new Error(reason);
+    }
+  } finally {
+    clearTimeout(deadline);
   }
 }
+
+/** Why `waitForOutput` gave up: what it waited for, and the end of fx's output, escaped. */
+function waitForOutputTimeout(label: string, timeoutMs: number): string {
+  return [
+    `waited ${timeoutMs} ms for ${label}; fx wrote ${ptyOutput.length} bytes`,
+    `last 2000 bytes of output: ${JSON.stringify(ptyOutput.slice(-2000))}`,
+  ].join("\n");
+}
+
+// FXC-4672: a wait had no deadline of its own, so a missed change hung until
+// the test's timeout and named nothing.
+test("waitForOutput gives up at its deadline and names what it waited for and the end of fx's output", async () => {
+  ptyOutput = `${"x".repeat(2100)}\x1b[?25lend`;
+  try {
+    const failure = await waitForOutput(() => false, "a change that never comes", 50, new Promise<never>(() => {})).then(
+      () => null,
+      (error: Error) => error,
+    );
+    const lines = failure?.message.split("\n") ?? [];
+    expect(lines).toEqual([
+      "waited 50 ms for a change that never comes; fx wrote 2109 bytes",
+      `last 2000 bytes of output: ${JSON.stringify(`${"x".repeat(1991)}\x1b[?25lend`)}`,
+    ]);
+    expect(lines.join("")).not.toMatch(/[\x00-\x1f\x7f]/);
+  } finally {
+    ptyOutput = "";
+  }
+}, 5_000);
 
 function writeToFx(bytes: string): void {
   ptyFx!.terminal!.write(bytes);
@@ -2580,21 +2799,31 @@ function keySaveTrace(from = 0): string {
   return readFileSync(keySaveTracePath(), "latin1").slice(from);
 }
 
-// Resolves once fx's trace holds `text` after byte `from`. It wakes on each
-// write to the file, not on a clock; the test's own timeout bounds it.
-function keySaveTraceHolds(text: string, from: number): Promise<void> {
-  return new Promise((resolve) => {
-    const watcher = watch(keySaveTracePath(), () => {
-      if (keySaveTrace(from).includes(text)) done();
-    });
-    traceWatchers.push(watcher);
-    const done = () => {
-      watcher.close();
-      resolve();
-    };
-    if (keySaveTrace(from).includes(text)) done();
-  });
+// Resolves once fx's trace holds `text` after byte `from`.
+function keySaveTraceHolds(text: string, from: number, timeoutMs = WAIT_TIMEOUT_MS): Promise<void> {
+  const trace = keySaveTracePath();
+  const label = `${JSON.stringify(text)} in fx's trace after byte ${from}`;
+  return watchUntil(trace, () => keySaveTrace(from).includes(text), label, trace, timeoutMs);
 }
+
+// FXC-4711: this wait had no deadline of its own, so a trace line that never
+// came hung until the test's timeout and named nothing.
+test("keySaveTraceHolds gives up at its deadline and names the text and the end of fx's trace", async () => {
+  keySaveTraceDir = realpathSync(mkdtempSync(join(tmpdir(), "fx-key-save-trace-")));
+  const before = "paste begin owner=composer\n";
+  const after = `${"y".repeat(2100)}\n\x1b[0mend`;
+  writeFileSync(keySaveTracePath(), before + after);
+  const failure = await keySaveTraceHolds("paste begin owner=composer", before.length, 50).then(
+    () => null,
+    (error: Error) => error,
+  );
+  const lines = failure?.message.split("\n") ?? [];
+  expect(lines).toEqual([
+    `waited 50 ms for "paste begin owner=composer" in fx's trace after byte ${before.length}; ${keySaveTracePath()} holds:`,
+    `...${JSON.stringify(after.slice(-2000))}`,
+  ]);
+  expect(lines.join("")).not.toMatch(/[\x00-\x1f\x7f]/);
+}, 5_000);
 
 // What fx's trace must never hold, and what the test must find in it.
 function expectKeySaveTrace(from: number, line: string): void {

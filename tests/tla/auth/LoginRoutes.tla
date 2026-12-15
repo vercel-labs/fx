@@ -45,7 +45,9 @@
 \*
 \* Planted mutants (check.sh): DecideOutsideLock reads the saved login before
 \* taking the lock; SignOutKeepsMemory leaves the process's copy after a
-\* sign-out; ClearOnOffline deletes the login when the issuer can't be reached.
+\* sign-out; ClearOnOffline deletes the login when the issuer can't be reached;
+\* SignOutStopsAtDeleted keeps the process's copy when another process already
+\* deleted the saved login.
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS
@@ -61,6 +63,7 @@ CONSTANTS
     MutantDecideOutsideLock,
     MutantSignOutKeepsMemory,
     MutantClearOnOffline,
+    MutantSignOutStopsAtDeleted,
     None,                       \* model value: no holder
     Shared                      \* model value: the process's shared slot
 
@@ -82,7 +85,6 @@ VARIABLES
     held,           \* [Keys -> 0..MaxGen] the copy the turn sends
     rej,            \* [Keys -> 0..MaxGen] the generation the provider refused
     replayed,       \* [Keys -> BOOLEAN] the one 401 replay is used
-    tries,          \* [Keys -> 0..2] refreshes this turn owned
     readIn,         \* [Keys -> 0..MaxGen] the saved generation the owner read
     newGen,         \* [Keys -> 0..MaxGen] what a rotation got from the issuer
     mem,            \* [Slots -> 0..MaxGen] in-memory copies, 0 = none
@@ -102,10 +104,10 @@ VARIABLES
     redundantRead,  \* a store read while a live copy was in memory
     env
 
-vars == <<route, glob, want, turn, pc, held, rej, replayed, tries, readIn, newGen,
+vars == <<route, glob, want, turn, pc, held, rej, replayed, readIn, newGen,
           mem, owner, lock, saved, issuer, deadline, revoked, offline, signedOut,
           causes, sent, sentAfterSignOut, spent, diedAfterRedeem, redundantRead, env>>
-turnVars == <<want, turn, held, rej, replayed, tries, readIn, newGen>>
+turnVars == <<want, turn, held, rej, replayed, readIn, newGen>>
 worldVars == <<issuer, deadline, revoked, offline>>
 logVars == <<sent, sentAfterSignOut, spent, diedAfterRedeem, redundantRead>>
 
@@ -118,7 +120,6 @@ TypeOK ==
     /\ held \in [Keys -> 0..MaxGen]
     /\ rej \in [Keys -> 0..MaxGen]
     /\ replayed \in [Keys -> BOOLEAN]
-    /\ tries \in [Keys -> 0..2]
     /\ readIn \in [Keys -> 0..MaxGen]
     /\ newGen \in [Keys -> 0..MaxGen]
     /\ mem \in [Slots -> 0..MaxGen]
@@ -147,7 +148,6 @@ Init ==
     /\ held = [k \in Keys |-> 0]
     /\ rej = [k \in Keys |-> 0]
     /\ replayed = [k \in Keys |-> FALSE]
-    /\ tries = [k \in Keys |-> 0]
     /\ readIn = [k \in Keys |-> 0]
     /\ newGen = [k \in Keys |-> 0]
     /\ mem = [s \in Slots |-> 0]
@@ -180,7 +180,7 @@ Start(k) ==
     /\ pc' = [pc EXCEPT ![k] = "acquire"]
     /\ want' = [want EXCEPT ![k] = route[k]]
     /\ turn' = [turn EXCEPT ![k] = IF Design = "current" THEN glob[k[1]] ELSE route[k]]
-    /\ UNCHANGED <<route, glob, held, rej, replayed, tries, readIn, newGen, mem, owner,
+    /\ UNCHANGED <<route, glob, held, rej, replayed, readIn, newGen, mem, owner,
                    lock, saved, worldVars, signedOut, causes, logVars, env>>
 
 Acquire(k) ==
@@ -190,27 +190,24 @@ Acquire(k) ==
        /\ IF mem[s] > 0 /\ mem[s] /= rej[k]
             THEN /\ held' = [held EXCEPT ![k] = mem[s]]
                  /\ pc' = [pc EXCEPT ![k] = "sending"]
-                 /\ UNCHANGED <<owner, tries>>
+                 /\ UNCHANGED owner
           ELSE IF owner[s] = None
-            THEN IF tries[k] >= 2
-                   THEN /\ pc' = [pc EXCEPT ![k] = "failed"]
-                        /\ UNCHANGED <<held, owner, tries>>
-                   ELSE /\ owner' = [owner EXCEPT ![s] = k]
-                        /\ tries' = [tries EXCEPT ![k] = @ + 1]
-                        /\ pc' = [pc EXCEPT ![k] = IF MutantDecideOutsideLock THEN "early" ELSE "lock"]
-                        /\ UNCHANGED held
+            THEN /\ owner' = [owner EXCEPT ![s] = k]
+                 /\ pc' = [pc EXCEPT ![k] = IF MutantDecideOutsideLock THEN "early" ELSE "lock"]
+                 /\ UNCHANGED held
           ELSE /\ pc' = [pc EXCEPT ![k] = "await"]
-               /\ UNCHANGED <<held, owner, tries>>
+               /\ UNCHANGED <<held, owner>>
        /\ UNCHANGED <<route, glob, want, turn, rej, replayed, readIn, newGen, mem, lock,
                       saved, worldVars, signedOut, causes, logVars, env>>
 
 \* The mutant reads the saved login before it holds the lock.
+\* coverage: only MutantDecideOutsideLock runs it.
 EarlyRead(k) ==
     /\ pc[k] = "early"
     /\ readIn' = [readIn EXCEPT ![k] = saved[turn[k]]]
     /\ redundantRead' = (redundantRead \/ ReadIsRedundant(k, turn[k]))
     /\ pc' = [pc EXCEPT ![k] = "lock"]
-    /\ UNCHANGED <<route, glob, want, turn, held, rej, replayed, tries, newGen, mem, owner,
+    /\ UNCHANGED <<route, glob, want, turn, held, rej, replayed, newGen, mem, owner,
                    lock, saved, worldVars, signedOut, causes, sent, sentAfterSignOut,
                    spent, diedAfterRedeem, env>>
 
@@ -220,15 +217,17 @@ LockTake(k) ==
     /\ lock[c] = None
     /\ lock' = [lock EXCEPT ![c] = k]
     /\ IF MutantDecideOutsideLock
-         THEN UNCHANGED <<readIn, redundantRead>>
+         THEN UNCHANGED <<readIn, redundantRead>> \* coverage: only the mutant
          ELSE /\ readIn' = [readIn EXCEPT ![k] = saved[c]]
               /\ redundantRead' = (redundantRead \/ ReadIsRedundant(k, c))
     /\ pc' = [pc EXCEPT ![k] = "decide"]
-    /\ UNCHANGED <<route, glob, want, turn, held, rej, replayed, tries, newGen, mem, owner,
+    /\ UNCHANGED <<route, glob, want, turn, held, rej, replayed, newGen, mem, owner,
                    saved, worldVars, signedOut, causes, sent, sentAfterSignOut, spent,
                    diedAfterRedeem, env>>
 
 \* The owner leaves the lock and the slot, with the slot holding v.
+\* coverage: TLC counts its parts where each action calls it, so they read 0
+\* for the call in Decide's out-of-generations branch, which no behavior reaches.
 Release(k, v, next) ==
     LET c == turn[k]
         s == Slot(k, c)
@@ -254,7 +253,7 @@ Decide(k) ==
              /\ r > 0 /\ (r = rej[k] \/ deadline[c]) /\ offline
              /\ Release(k, mem[Slot(k, c)], "failed")
              /\ IF MutantClearOnOffline
-                  THEN saved' = [saved EXCEPT ![c] = 0]
+                  THEN saved' = [saved EXCEPT ![c] = 0] \* coverage: only the mutant
                   ELSE UNCHANGED saved
              /\ UNCHANGED <<held, newGen, issuer, deadline, causes, spent>>
           \/ \* Rotate, and the issuer refuses: revoked, or a spent refresh token.
@@ -277,8 +276,8 @@ Decide(k) ==
              /\ r > 0 /\ (r = rej[k] \/ deadline[c]) /\ ~offline
              /\ ~revoked[c] /\ r = issuer[c] /\ r = MaxGen
              /\ Release(k, mem[Slot(k, c)], "failed")
-             /\ UNCHANGED <<held, newGen, saved, issuer, deadline, causes, spent>>
-       /\ UNCHANGED <<route, glob, want, turn, rej, replayed, tries, readIn, revoked, offline,
+             /\ UNCHANGED <<held, newGen, saved, issuer, deadline, causes, spent>> \* coverage: MaxEnv = 2 never uses up MaxGen
+       /\ UNCHANGED <<route, glob, want, turn, rej, replayed, readIn, revoked, offline,
                       signedOut, sent, sentAfterSignOut, diedAfterRedeem, redundantRead, env>>
 
 Save(k) ==
@@ -287,7 +286,7 @@ Save(k) ==
     /\ saved' = [saved EXCEPT ![c] = newGen[k]]
     /\ held' = [held EXCEPT ![k] = newGen[k]]
     /\ Release(k, newGen[k], "sending")
-    /\ UNCHANGED <<route, glob, want, turn, rej, replayed, tries, readIn, newGen, worldVars,
+    /\ UNCHANGED <<route, glob, want, turn, rej, replayed, readIn, newGen, worldVars,
                    signedOut, causes, logVars, env>>
 
 Await(k) ==
@@ -318,7 +317,7 @@ Send(k) ==
                     ELSE /\ replayed' = [replayed EXCEPT ![k] = TRUE]
                          /\ rej' = [rej EXCEPT ![k] = held[k]]
                          /\ pc' = [pc EXCEPT ![k] = "acquire"]
-       /\ UNCHANGED <<route, glob, want, turn, held, tries, readIn, newGen, mem, owner, lock,
+       /\ UNCHANGED <<route, glob, want, turn, held, readIn, newGen, mem, owner, lock,
                       saved, worldVars, signedOut, causes, spent, diedAfterRedeem,
                       redundantRead, env>>
 
@@ -330,20 +329,21 @@ SwitchRoute(k, c) ==
     /\ route' = [route EXCEPT ![k] = c]
     /\ glob' = IF Design = "current" THEN [glob EXCEPT ![k[1]] = c] ELSE glob
     /\ env' = env + 1
-    /\ UNCHANGED <<want, turn, pc, held, rej, replayed, tries, readIn, newGen, mem, owner,
+    /\ UNCHANGED <<want, turn, pc, held, rej, replayed, readIn, newGen, mem, owner,
                    lock, saved, worldVars, signedOut, causes, logVars>>
 
 \* The person signs out of c in process p: under the lock, delete the saved
-\* login, drop the process's copies, and revoke the grant.
+\* login, drop the process's copies, and revoke the grant. A process that still
+\* holds a copy signs out also after another process deleted the saved login.
 SignOut(p, c) ==
     /\ env < MaxEnv
     /\ lock[c] = None
-    /\ saved[c] > 0
+    /\ saved[c] > 0 \/ \E s \in Slots : s[1] = p /\ s[3] = c /\ mem[s] > 0
     /\ saved' = [saved EXCEPT ![c] = 0]
     /\ causes' = [causes EXCEPT ![c] = @ \cup {"signout"}]
     /\ revoked' = [revoked EXCEPT ![c] = TRUE]
     /\ signedOut' = [signedOut EXCEPT ![p] = @ \cup {c}]
-    /\ mem' = IF MutantSignOutKeepsMemory THEN mem
+    /\ mem' = IF MutantSignOutKeepsMemory \/ (MutantSignOutStopsAtDeleted /\ saved[c] = 0) THEN mem
               ELSE [s \in Slots |-> IF s[1] = p /\ s[3] = c THEN 0 ELSE mem[s]]
     /\ env' = env + 1
     /\ UNCHANGED <<route, glob, turnVars, pc, owner, lock, issuer, deadline, offline,

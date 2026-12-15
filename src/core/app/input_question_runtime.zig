@@ -312,7 +312,7 @@ test "a question's cancel in a later turn parks the notice of an earlier turn th
             self.lines += 1;
         }
 
-        pub fn appendQuestionAnswers(_: *@This(), _: anytype) !void {}
+        fn appendQuestionAnswers(_: *@This(), _: anytype) !void {}
 
         /// Its own agent is the one on its screen (`agents.screenAgentOf`).
         pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
@@ -362,7 +362,7 @@ test "a question's cancel that reached no turn keeps no notice and says Cancelle
             self.lines += 1;
         }
 
-        pub fn appendQuestionAnswers(_: *@This(), _: anytype) !void {}
+        fn appendQuestionAnswers(_: *@This(), _: anytype) !void {}
 
         /// Its own agent is the one on its screen (`agents.screenAgentOf`).
         pub fn agent(self: anytype) @TypeOf(&self.main_agent) {

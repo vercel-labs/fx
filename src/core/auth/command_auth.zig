@@ -745,7 +745,7 @@ test "refused for older generation keeps newer cached token" {
     try expectCounter(tmp.dir, "2");
 }
 
-test "helper non-zero exit records terminal-safe lastFailure" {
+test "helper non-zero exit records its status as lastFailure, without its stderr" {
     resetForTest();
     defer resetForTest();
 
@@ -759,7 +759,7 @@ test "helper non-zero exit records terminal-safe lastFailure" {
     try std.testing.expectError(error.HelperFailed, token(std.testing.allocator, conn, &cancel, null));
     const message = (try lastFailure(std.testing.allocator, id)).?;
     defer std.testing.allocator.free(message);
-    try std.testing.expect(std.mem.find(u8, message, "no session") != null);
+    try std.testing.expectEqualStrings("the helper exited with status 3", message);
 }
 
 test "expired token triggers another helper run on next token call" {

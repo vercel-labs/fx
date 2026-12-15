@@ -730,6 +730,57 @@ test "output into the running command renders its own block, not the finished on
     _ = try expectSameAsFull(alloc, &runtime);
 }
 
+test "output into the running command keeps every action and refreshes only its rows" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    const prompt = try alloc.dupe(u8, "Run the jobs");
+    defer alloc.free(prompt);
+    _ = try runtime.writeUserPromptCard(alloc, &metrics, .{ .text = prompt }, false, &.{});
+    var name: [16]u8 = undefined;
+    for (0..20) |index| try commandRun(alloc, &runtime, &metrics, try std.mem.print(&name, "call-{d}", .{index}), "one\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+    const running = types.ToolLifecycleId{ .turn_id = 1, .call_id = "running" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = running,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+    } });
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, running, .stdout, "one\ntwo\nthree\n", true);
+    try prepare(alloc, &runtime);
+
+    // New lines, a line written in two chunks, and a line the next replaces.
+    // `expectSameAsFull` projects in full itself, so only each frame counts.
+    var built: usize = 0;
+    var refreshed: usize = 0;
+    const maps = source_preparation.override_index_maps_for_test;
+    for ([_][]const u8{ "four\nfive\n", "si", "x\n", "seven\rSEVEN\n" }) |chunk| {
+        try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, running, .stdout, chunk, true);
+        const builds = Builds.start();
+        const refreshes = source_preparation.override_refreshes_for_test;
+        try prepare(alloc, &runtime);
+        built += builds.count();
+        refreshed += source_preparation.override_refreshes_for_test - refreshes;
+        _ = try expectSameAsFull(alloc, &runtime);
+    }
+    try std.testing.expectEqual(@as(usize, 0), built);
+    try std.testing.expectEqual(@as(usize, 4), refreshed);
+    // The command's rows went in in order, so no frame mapped them.
+    try std.testing.expectEqual(maps, source_preparation.override_index_maps_for_test);
+
+    // The command's end changes its row's status, so the step projects again.
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = running,
+        .outcome = .{ .kind = .completed, .summary = "Ran make" },
+    } });
+    const builds = Builds.start();
+    try prepare(alloc, &runtime);
+    try std.testing.expect(builds.count() > 0);
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
 test "an entry after a first turn's hidden command row keeps the row's kept override" {
     const alloc = std.testing.allocator;
     var runtime = testRuntime();
@@ -843,6 +894,26 @@ test "a pruned command block dropped after a kept memo takes its anchors with it
     // its anchor entries.
     try std.testing.expect(try runtime.pruneOrphanedCommandStateAndReport(alloc));
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.command_output_blocks.items.len);
+    try prepare(alloc, &runtime);
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
+test "a trimmed output line whose entry had another class reaches its tool group" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    _ = try longTurn(alloc, &runtime, &metrics, 3);
+    _ = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, "● Ran printf trimmed\n");
+    try runtime.writeCommandOutputChunk(alloc, &metrics, .{}, .stdout, "trimmed-0\ntrimmed-1\n", true);
+    try runtime.flushCommandOutputSummary(alloc, &metrics, .{}, true);
+    const anchor = runtime.notebook.command_output_blocks.items[0].lines.items[0].entry_id.?;
+    try std.testing.expect(transcript_store.setRawEntryClass(&runtime, anchor, .tool_status));
+    try prepare(alloc, &runtime);
+    // The trim makes the entry command output again, which compact mode
+    // hides, so the kept actions no longer hold.
+    try std.testing.expect(try command_output_runtime.trimRetainedCommandOutputLine(&runtime, alloc, 0, 0));
+    try std.testing.expectEqual(.command_output, transcript_store.rawEntryClass(&runtime, anchor).?);
     try prepare(alloc, &runtime);
     _ = try expectSameAsFull(alloc, &runtime);
 }

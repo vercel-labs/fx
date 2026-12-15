@@ -544,9 +544,9 @@ pub const RequestRecovery = struct {
     /// then calls `waitForSend`.
     pub fn failed(self: *RequestRecovery, failure: Failure) !?Send {
         // An answer given before this failure answers nothing, except a
-        // sign-in that finished while a resend for one was on the wire: the
-        // module keeps that one and resends at once with the new login. It
-        // ignores the continue in every other phase.
+        // sign-in that finished, or a model the person picked, while a resend
+        // for a sign-in was on the wire: the module keeps that one and
+        // resends at once. It ignores the answer in every other phase.
         if (self.continue_flag) |flag| if (flag.swap(false, .seq_cst)) {
             _ = try self.deliverAnswer(.user_continue, "failed_send");
         };
