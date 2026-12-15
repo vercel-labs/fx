@@ -621,6 +621,16 @@ ACTS = (
     r"Allocator",
 )
 
+# What the session usage module may not hold in its production code: ACTS but
+# an allocator, which its caller hands in to read and write the saved record,
+# and std.Io.Writer, which writes only to the memory or stream its owner gives
+# it, such as an amount formatted into a buffer.
+SESSION_USAGE_ACTS = (
+    r"std\.(?:fs|posix|os|process|Thread|time|heap|crypto\.random)(?![A-Za-z0-9_])",
+    r"std\.Io(?![A-Za-z0-9_]|\.Writer(?![A-Za-z0-9_]))",
+    r"std\.debug\.print",
+)
+
 # What Zig allows between `pub` and `fn`.
 FN_QUALIFIERS = r'(?:(?:inline|noinline|export|extern(?:\s+"[^"\n]*")?)\s+)*'
 
@@ -1044,6 +1054,23 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             # differs from the native one in far more than the store (hooks,
             # MCP, the client's system prompt, catalogs): host kind.
             picks_allowed_in=(("src/acp/server.zig", "dispatch"),),
+        ),
+    ),
+    "session-usage": (
+        FrontDoor("src/core/session_usage", "session_usage.zig", "Only src/core/session_usage/session_usage.zig may be imported from outside the session usage module:"),
+        OwnImports(
+            "src/core/session_usage",
+            "The session usage module may import only std and its own files, so tests/tla/drivers/session_usage/walk.ts builds it alone:",
+            names=frozenset({"std", "fuzz_seed", "fuzz_corpus"}),
+        ),
+        Scan(
+            "src/core/session_usage",
+            SESSION_USAGE_ACTS,
+            "The session usage module is pure: no I/O, clocks, threads, heaps of its own, or mutable globals outside its tests:",
+            globals=True,
+            # The fuzz test's body, which std.testing.fuzz takes as a
+            # function, so it cannot sit inside the test block.
+            allowed_in=(("src/core/session_usage/session_usage.zig", "fuzzSavedValue"),),
         ),
     ),
     "team-readiness": (
