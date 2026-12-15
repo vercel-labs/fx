@@ -860,8 +860,8 @@ fn stateAfter(bytes: []const u8) SgrState {
 pub const AssistantPacer = struct {
     pending: std.ArrayList(u8) = .empty,
     deferred_presentation: ?DeferredPresentation = null,
-    /// The last word still needs a frame after the deferred finish empties the queue.
-    finished_this_tick: bool = false,
+    /// A first reveal or completed reply can paint without another input wait.
+    reply_edge_this_tick: bool = false,
     deferred_started_ns: ?i128 = null,
     /// Calls whose Ctrl+O lines wait for the text before them, which is still
     /// pending. Owned; written once that text is shown, before a deferred
@@ -1250,7 +1250,7 @@ pub const AssistantPacer = struct {
     }
 
     pub fn pause(self: *AssistantPacer, _: i128) void {
-        self.finished_this_tick = false;
+        self.reply_edge_this_tick = false;
     }
 
     /// Rewrites the theme colors of the restore log and of the text not shown
@@ -1307,7 +1307,7 @@ pub const AssistantPacer = struct {
     }
 
     fn resetRevealRate(self: *AssistantPacer) void {
-        self.finished_this_tick = false;
+        self.reply_edge_this_tick = false;
         self.last_reveal_ns = null;
         self.last_tick_ns = null;
         self.rate_samples.clearRetainingCapacity();
@@ -1393,7 +1393,7 @@ pub const AssistantPacer = struct {
     }
 
     pub fn tick(self: *AssistantPacer, alloc: Allocator, now_ns: i128, cb: TickCallbacks) !void {
-        self.finished_this_tick = false;
+        self.reply_edge_this_tick = false;
         const raw_tick_elapsed_ns: i128 = if (self.last_tick_ns) |prev| now_ns - prev else reveal_frame_ns;
         const tick_elapsed_ns: i128 = std.math.clamp(raw_tick_elapsed_ns, reveal_frame_ns, reveal_max_tick_elapsed_ns);
         defer self.last_tick_ns = now_ns;
@@ -1497,6 +1497,7 @@ pub const AssistantPacer = struct {
                 }
             }
             if (emit_len > 0 or due_count > 0) {
+                self.reply_edge_this_tick = self.last_reveal_ns == null;
                 self.last_reveal_ns = now_ns;
                 self.prev_word_backlog = 0;
                 debug_trace.logf(
@@ -1515,6 +1516,7 @@ pub const AssistantPacer = struct {
                 // Only words that went out leave the backlog, so a failed
                 // emit leaves them queued with their arrival times.
                 try self.emitLen(cb, emit_len);
+                self.reply_edge_this_tick = self.last_reveal_ns == null;
                 self.last_reveal_ns = now_ns;
                 self.prev_word_backlog = word_backlog_at_entry - k;
                 self.dropOldestWords(k);
@@ -1707,7 +1709,7 @@ pub const AssistantPacer = struct {
                 return;
             };
             switch (result) {
-                .committed => self.finished_this_tick = presentation.is_assistant and presentation.terminal_outcome == .completed,
+                .committed => self.reply_edge_this_tick = presentation.is_assistant and presentation.terminal_outcome == .completed,
                 .presentation_failed => |err| debug_trace.logf(
                     "pacer",
                     "deferred finish presentation failed kind=turn_summary size=1 reason={s}",
