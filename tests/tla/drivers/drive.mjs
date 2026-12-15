@@ -93,6 +93,10 @@ const remote = durabilityKind === "vercel";
 const settleMs = remote ? 1500 : 60;
 const streamQuietMs = remote ? 2500 : 120;
 const stepTimeoutMs = remote ? 30_000 : 5000;
+// A woken leased worker settles once the renewals it queued while frozen
+// drain, which takes seconds on a World whose writes take near a third of
+// a lease.
+const wakeTimeoutMs = 3 * stepTimeoutMs;
 const queued = durabilityKind === "queue";
 const hooks = args.includes("--hooks") || process.env.LIBFX_TEST_HOOKS === "1";
 const verbose = args.includes("--verbose");
@@ -419,14 +423,21 @@ async function harness() {
     } else if (name === "Wake") {
       frozen[w] = false;
       // On the leased World its held renewals land: they keep its lease, or
-      // fence it out, and a worker fenced out stops its turn. The renewal
-      // held first was stamped before the freeze and lands already run out;
-      // the one queued behind it keeps the lease, so the code settles only
-      // once that one lands too, however slow the World.
+      // fence it out, and a worker fenced out stops its turn. Every renewal
+      // w queued while frozen was stamped then, so on a slow World each
+      // lands with little time left or none, and the lease can stand and
+      // lapse again until they have all landed. The next renewal lands at
+      // most one write later, a write takes well under half a lease, and
+      // renewals are stamped a third of a lease apart, so once the lease
+      // stands with half its time left, each renewal lands before the last
+      // one runs out, and the code has settled.
       if (await call(w, "wake", { leased })) {
         const head = await leaseHolder(w);
         if (claimed[w] && !holders[w].includes(head)) await until(() => stopped());
-        else if (claimed[w] && !stopped()) await until(() => call(w, "leaseStands", { sessionId }));
+        else if (claimed[w] && !stopped()) {
+          const settled = await until(async () => (await call(w, "leaseLeftMs", { sessionId })) >= leaseMs / 2, wakeTimeoutMs);
+          assert.ok(settled, `${w}'s lease stood with ${leaseMs / 2} ms left within ${wakeTimeoutMs} ms of its wake`);
+        }
       }
     } else if (name === "AskHandOff") {
       // The host asks w's process to stop; once w's turn has the request, it
