@@ -1155,11 +1155,14 @@ test "split provider completion retains metadata with each canonical assistant u
     try std.testing.expectEqualStrings("text", prompt[2].object.get("content").?.array.items[0].object.get("providerOptions").?.object.get("openai").?.object.get("itemId").?.string);
 }
 
-/// The parts hold one provider compaction block and nothing else: an
-/// Anthropic text part marked `compaction` with its signature, or an OpenAI
-/// `openai.compaction` item with its ID. Anything else, such as a reply that
-/// answered instead of compacting, is not a block.
-pub fn holdsCompactionBlock(alloc: std.mem.Allocator, parts_json: []const u8) bool {
+/// The parts hold one compaction block of the `expected` provider, whole, and
+/// nothing else, so it goes back to that provider as it came: an Anthropic
+/// text part marked `compaction` with its signature over all of `text`,
+/// which holds more than blanks, or an OpenAI `openai.compaction` item with
+/// its ID and its sealed content. Anything else, such as the other
+/// provider's block or a reply that answered instead of compacting, is not
+/// a block (FXC-4524).
+pub fn holdsCompactionBlock(alloc: std.mem.Allocator, expected: model_capabilities.ProviderCompaction, parts_json: []const u8, text: []const u8) bool {
     if (parts_json.len > types.ProviderReplay.max_bytes) return false;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -1170,38 +1173,85 @@ pub fn holdsCompactionBlock(alloc: std.mem.Allocator, parts_json: []const u8) bo
     const kind = part.object.get("type") orelse return false;
     const options = part.object.get("providerOptions") orelse return false;
     if (kind != .string or options != .object) return false;
-    if (std.mem.eql(u8, kind.string, "text")) {
-        const anthropic = options.object.get("anthropic") orelse return false;
-        if (anthropic != .object) return false;
-        const block_type = anthropic.object.get("type") orelse return false;
-        const signature = anthropic.object.get("signature") orelse return false;
-        return block_type == .string and std.mem.eql(u8, block_type.string, "compaction") and signature == .string and signature.string.len > 0;
+    // A replay refuses any provider's options that are not an object
+    // (`writeReplayMetadata`).
+    for (options.object.values()) |provider_options| if (provider_options != .object) return false;
+    switch (expected) {
+        .anthropic => {
+            if (!std.mem.eql(u8, kind.string, "text")) return false;
+            const span = (replayTextSpan(part) catch return false) orelse return false;
+            if (span.offset != 0 or span.length != text.len) return false;
+            if (std.mem.trim(u8, text, &std.ascii.whitespace).len == 0) return false;
+            const anthropic = options.object.get("anthropic") orelse return false;
+            return isString(anthropic.object.get("type"), "compaction") and nonEmptyString(anthropic.object.get("signature"));
+        },
+        .openai => {
+            if (!std.mem.eql(u8, kind.string, "custom")) return false;
+            if (!isString(part.object.get("kind"), types.ProviderReplay.openai_compaction_kind)) return false;
+            const openai = options.object.get("openai") orelse return false;
+            return nonEmptyString(openai.object.get("itemId")) and nonEmptyString(openai.object.get("encryptedContent"));
+        },
     }
-    if (std.mem.eql(u8, kind.string, "custom")) {
-        const custom_kind = part.object.get("kind") orelse return false;
-        const openai = options.object.get("openai") orelse return false;
-        if (custom_kind != .string or !std.mem.eql(u8, custom_kind.string, types.ProviderReplay.openai_compaction_kind) or openai != .object) return false;
-        const item = openai.object.get("itemId") orelse return false;
-        return item == .string and item.string.len > 0;
-    }
-    return false;
 }
 
+fn isString(value: ?std.json.Value, expected: []const u8) bool {
+    const present = value orelse return false;
+    return present == .string and std.mem.eql(u8, present.string, expected);
+}
+
+fn nonEmptyString(value: ?std.json.Value) bool {
+    const present = value orelse return false;
+    return present == .string and present.string.len > 0;
+}
+
+const anthropic_block_for_test = "[{\"type\":\"text\",\"offset\":0,\"length\":4,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"sig\"}}}]";
+const openai_block_for_test = "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_1\",\"encryptedContent\":\"x\"}}}]";
+
 test "only one provider compaction block counts as a block" {
-    try std.testing.expect(holdsCompactionBlock(std.testing.allocator, "[{\"type\":\"text\",\"offset\":0,\"length\":4,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"sig\"}}}]"));
-    try std.testing.expect(holdsCompactionBlock(std.testing.allocator, "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_1\",\"encryptedContent\":\"x\"}}}]"));
+    try std.testing.expect(holdsCompactionBlock(std.testing.allocator, .anthropic, anthropic_block_for_test, "PLUM"));
+    try std.testing.expect(holdsCompactionBlock(std.testing.allocator, .openai, openai_block_for_test, ""));
     for ([_][]const u8{
         "[]",
         "not json",
         "[{\"type\":\"text\",\"offset\":0,\"length\":4}]",
         "[{\"type\":\"text\",\"offset\":0,\"length\":4,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"\"}}}]",
         "[{\"type\":\"reasoning\",\"text\":\"r\",\"providerOptions\":{\"anthropic\":{\"signature\":\"s\"}}}]",
-        "[{\"type\":\"custom\",\"kind\":\"openai.other\",\"providerOptions\":{\"openai\":{\"itemId\":\"x\"}}}]",
-        "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"a\"}}},{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"b\"}}}]",
+        "[{\"type\":\"custom\",\"kind\":\"openai.other\",\"providerOptions\":{\"openai\":{\"itemId\":\"x\",\"encryptedContent\":\"x\"}}}]",
+        "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"a\",\"encryptedContent\":\"x\"}}},{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"b\",\"encryptedContent\":\"x\"}}}]",
     }) |parts| {
         errdefer std.debug.print("failed case: {s}\n", .{parts});
-        try std.testing.expect(!holdsCompactionBlock(std.testing.allocator, parts));
+        try std.testing.expect(!holdsCompactionBlock(std.testing.allocator, .anthropic, parts, "PLUM"));
+        try std.testing.expect(!holdsCompactionBlock(std.testing.allocator, .openai, parts, "PLUM"));
     }
+}
+
+test "a compaction block that its own model cannot read back whole is not a block" {
+    const alloc = std.testing.allocator;
+    // The other provider's block.
+    try std.testing.expect(!holdsCompactionBlock(alloc, .openai, anthropic_block_for_test, "PLUM"));
+    try std.testing.expect(!holdsCompactionBlock(alloc, .anthropic, openai_block_for_test, ""));
+    // An OpenAI block whose sealed content is missing, empty, or not text.
+    for ([_][]const u8{
+        "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_1\"}}}]",
+        "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_1\",\"encryptedContent\":\"\"}}}]",
+        "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_1\",\"encryptedContent\":null}}}]",
+        "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"\",\"encryptedContent\":\"x\"}}}]",
+        "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_1\",\"encryptedContent\":\"x\"},\"gateway\":\"x\"}}]",
+    }) |parts| {
+        errdefer std.debug.print("failed case: {s}\n", .{parts});
+        try std.testing.expect(!holdsCompactionBlock(alloc, .openai, parts, ""));
+    }
+    // An Anthropic block whose signed text is blank, or that signs only part
+    // of the text, or more than it.
+    for ([_][]const u8{ "", "   ", "\n\t " }) |blank| {
+        const parts = try alloc.print("[{{\"type\":\"text\",\"offset\":0,\"length\":{d},\"providerOptions\":{{\"anthropic\":{{\"type\":\"compaction\",\"signature\":\"sig\"}}}}}}]", .{blank.len});
+        defer alloc.free(parts);
+        try std.testing.expect(!holdsCompactionBlock(alloc, .anthropic, parts, blank));
+    }
+    try std.testing.expect(!holdsCompactionBlock(alloc, .anthropic, anthropic_block_for_test, "PLUMS"));
+    try std.testing.expect(!holdsCompactionBlock(alloc, .anthropic, anthropic_block_for_test, "PLU"));
+    try std.testing.expect(!holdsCompactionBlock(alloc, .anthropic, "[{\"type\":\"text\",\"offset\":1,\"length\":3,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"sig\"}}}]", "PLUM"));
+    try std.testing.expect(!holdsCompactionBlock(alloc, .anthropic, "[{\"type\":\"text\",\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"sig\"}}}]", "PLUM"));
 }
 
 test "a provider compaction block fx accepts goes back whole on fuzzed parts" {
@@ -1226,35 +1276,32 @@ test "every saved input of the provider_compaction_block fuzz target starts with
 const provider_compaction_block_buffer_bytes = 2048;
 
 /// A reply fx takes for a block goes back to its provider as that block,
-/// with the identity the provider gave it, or fx refuses the parts as it
-/// refuses any bad replay: never a request without the block.
+/// with the identity the provider gave it: never a request without the
+/// block, and never a replay that fx refuses, which would fail every later
+/// request of the session (FXC-4524).
 fn fuzzCompactionBlock(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var buffer: [provider_compaction_block_buffer_bytes]u8 = undefined;
     const parts = buffer[0..@intCast(smith.slice(&buffer))];
-    if (!holdsCompactionBlock(arena, parts)) return;
+    const text = "summary text";
+    const expected: model_capabilities.ProviderCompaction = for ([_]model_capabilities.ProviderCompaction{ .anthropic, .openai }) |kind| {
+        if (holdsCompactionBlock(arena, kind, parts, if (kind == .anthropic) text else "")) break kind;
+    } else return;
     const block = (try std.json.parseFromSliceLeaky(std.json.Value, arena, parts, .{})).array.items[0].object;
     const replay = types.ProviderReplay{ .source = .{ .provider = .gateway, .model = "fixture/model" }, .parts_json = parts };
-    const selected = selectReplayParts(arena, replay, &.{}, true, false) catch |err| switch (err) {
-        error.InvalidProviderState, error.ProviderStateTooLarge => return,
-        else => return err,
-    };
+    const selected = try selectReplayParts(arena, replay, &.{}, true, false);
     const messages = [_]ChatMessage{
-        .{ .role = .assistant, .content = "summary text", .provider_replay = selected },
+        .{ .role = .assistant, .content = if (expected == .anthropic) text else "", .provider_replay = selected },
         .{ .role = .user, .content = "next" },
     };
-    const body = buildGatewayRequestBody(arena, "[]", &messages) catch |err| switch (err) {
-        error.InvalidProviderState, error.ProviderStateTooLarge => return,
-        else => return err,
-    };
+    const body = try buildGatewayRequestBody(arena, "[]", &messages);
     const sent = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
     const content = sent.object.get("prompt").?.array.items[0].object.get("content").?.array.items;
     const kind = block.get("type").?.string;
-    const custom = std.mem.eql(u8, kind, "custom");
-    const provider_key = if (custom) "openai" else "anthropic";
-    const id_key = if (custom) "itemId" else "signature";
+    const provider_key = @tagName(expected);
+    const id_key = if (expected == .openai) "itemId" else "signature";
     const id = block.get("providerOptions").?.object.get(provider_key).?.object.get(id_key).?.string;
     for (content) |part| {
         if (part != .object) continue;
