@@ -1,5 +1,6 @@
 {
   "targets": [
+    {"name": "talker_reply", "module": "fx", "test": "a Talker reply decodes or is refused on fuzzed bytes", "iterations": 200000},
     {"name": "snapshot_state", "module": "session_manager", "test": "a snapshot state decodes or is refused on fuzzed bytes", "iterations": 100000},
     {"name": "monitor_record", "module": "fx", "test": "a monitor record reads on fuzzed bytes and what it saves reads back", "iterations": 480000},
     {"name": "monitor_every", "module": "fx", "test": "a monitor every duration parses or is refused on fuzzed bytes", "iterations": 400000},
@@ -183,6 +184,7 @@
     {"name": "compaction_progress", "module": "fx", "test": "the notes count keeps its laws on fuzzed replies", "iterations": 2000000},
     {"name": "secret_pieces", "module": "fx", "test": "maskSecretPieces masks every piece of a wrapped value and keeps other bytes on fuzzed rows", "iterations": 400000},
     {"name": "mask_secrets", "module": "fx", "test": "maskSecrets masks a token of every known shape planted in fuzzed text", "iterations": 200000},
+    {"name": "mask_after_escape", "module": "fx", "test": "maskSecretsCutShort masks a whole or cut token right after a fuzzed terminal escape sequence", "iterations": 200000},
     {"name": "tool_arguments_redaction", "module": "fx", "test": "redactToolArgumentsJson keeps fuzzed arguments valid JSON", "iterations": 200000},
     {"name": "ask_tool_call_json", "module": "fx", "test": "fx ask tool call arguments and results stay bounded JSON on fuzzed bytes", "iterations": 3000},
     {"name": "flight_recorder_segment", "module": "fx", "test": "a flight recorder segment reads or is refused on fuzzed bytes, and a written segment reads back the same", "iterations": 75000},
@@ -239,7 +241,7 @@
     {"name": "zstd_decompress", "module": "fx", "test": "fuzz compact zstd decoder against std.compress.zstd without crashing", "iterations": 100000},
     {"name": "regex_compile", "module": "fx", "test": "a regex compiles or is refused, and a compiled regex answers any text for fuzzed bytes", "iterations": 200000},
     {"name": "sgr_state", "module": "fx", "test": "the SGR tracker's opens restore what it read from fuzzed text and fit their buffer, also after a theme flip", "iterations": 30000},
-    {"name": "sgr_ends_styles", "module": "fx", "test": "sgrEndsStyles reads any bytes, and reads semicolon parameters by the rule it states", "iterations": 100000},
+    {"name": "sgr_ends_styles", "module": "fx", "test": "sgrEndsStyles reads any bytes, and reads its parameters by the rule it states", "iterations": 100000},
     {"name": "theme_retint_rewrite", "module": "fx", "test": "a retint rewrites only SGRs of fuzzed text, and its closes after spans", "iterations": 200000},
     {"name": "tool_result_view_cap", "module": "fx", "test": "tool_result_view_cap decodes only bounded integer caps and round-trips on fuzzed bytes", "iterations": 500000},
     {"name": "prose_wrap", "module": "fx", "test": "the prose wrap keeps its rules on fuzzed texts of words, blanks, marks, styles, and links", "iterations": 50000},
