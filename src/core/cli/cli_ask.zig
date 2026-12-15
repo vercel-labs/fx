@@ -15488,7 +15488,7 @@ test "fx ask goes on with its setup while a slow Keychain read of the fx login r
         std.debug.print("fx ask waited {d} ms for the held Keychain read before its setup\n", .{oauth_session.FakeOAuthKeychain.hold_limit_ms});
         return error.TestUnexpectedResult;
     }
-    try std.testing.expectEqual(@as(usize, 1), keychain.load_calls);
+    try std.testing.expectEqual(@as(usize, 1), keychain.loadCalls());
 }
 
 test "fx ask with no saved credential says so without a Keychain read" {
@@ -15509,7 +15509,7 @@ test "fx ask with no saved credential says so without a Keychain read" {
     const deps = testPromptRunDeps(&stdout_capture, &stderr_capture, loadStartupStateDefault);
     const exit_code = try runWithDeps(alloc, &.{"hi"}, testConfig(), deps);
     try std.testing.expect(exit_code != 0);
-    try std.testing.expectEqual(@as(usize, 0), keychain.load_calls);
+    try std.testing.expectEqual(@as(usize, 0), keychain.loadCalls());
 }
 
 test "fx ask reads the fx login from the store once, and every later read still reaches it" {
@@ -15536,18 +15536,18 @@ test "fx ask reads the fx login from the store once, and every later read still 
     const exit_code = try runWithDeps(alloc, &.{"hi"}, testConfig(), deps);
     if (exit_code != 0) std.debug.print("fx ask stderr: {s}\n", .{stderr_capture.bytes.items});
     try std.testing.expectEqual(@as(u8, 0), exit_code);
-    try std.testing.expectEqual(@as(usize, 1), keychain.load_calls);
+    try std.testing.expectEqual(@as(usize, 1), keychain.loadCalls());
 
     const cfg = testConfig();
     const transport = cfg.gateway_provider.oauth_transport;
     // A later preparation reads the store again.
     var later = (try auth_runtime.prepareCredential(alloc, transport, cfg.secret_store, .gateway, null)).?;
     later.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 2), keychain.load_calls);
+    try std.testing.expectEqual(@as(usize, 2), keychain.loadCalls());
 
     // So does the retry after the gateway rejected the token.
     try std.testing.expect(try auth_runtime.refreshCredentialForAccount(transport, alloc, .fx_login, .stored, null, "keychain-access") == null);
-    try std.testing.expectEqual(@as(usize, 3), keychain.load_calls);
+    try std.testing.expectEqual(@as(usize, 3), keychain.loadCalls());
 
     // A login that fx writes is what the next read finds.
     var next = try oauth_session.parse(alloc, "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
@@ -15555,17 +15555,17 @@ test "fx ask reads the fx login from the store once, and every later read still 
         "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_fixture\"}");
     defer next.deinit(alloc);
     try oauth_session.saveNewSession(alloc, next);
-    const reads_before_login_read = keychain.load_calls;
+    const reads_before_login_read = keychain.loadCalls();
     var after_login = (try auth_runtime.prepareCredential(alloc, transport, cfg.secret_store, .gateway, null)).?;
     defer after_login.deinit(alloc);
     try std.testing.expectEqualStrings("next-access", after_login.token);
-    try std.testing.expect(keychain.load_calls > reads_before_login_read);
+    try std.testing.expect(keychain.loadCalls() > reads_before_login_read);
 
     // After a logout deletes it, the next read finds none.
     var logout = (try oauth_session.beginExistingMutation()).?;
     _ = try logout.delete(alloc);
     logout.deinit();
-    const reads_before_logout_read = keychain.load_calls;
+    const reads_before_logout_read = keychain.loadCalls();
     try std.testing.expect(try auth_runtime.prepareCredential(alloc, transport, cfg.secret_store, .gateway, null) == null);
-    try std.testing.expect(keychain.load_calls > reads_before_logout_read);
+    try std.testing.expect(keychain.loadCalls() > reads_before_logout_read);
 }

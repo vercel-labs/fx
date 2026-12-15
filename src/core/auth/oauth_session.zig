@@ -1421,12 +1421,20 @@ pub fn testKeychainInstalled() bool {
 }
 
 /// An in-memory Keychain for tests, which counts the calls that reach it.
+/// fx can call it from two threads at once, such as a launch read beside a
+/// request's own read, so the counters are atomic and the callbacks read and
+/// change `value` and the failure fields under `lock`. A test sets those
+/// fields before the loads it starts, or while a load waits for `release`,
+/// which orders the write before the load goes on (FXC-4472).
 pub const FakeOAuthKeychain = struct {
     alloc: Allocator,
     value: ?[]u8 = null,
-    load_calls: usize = 0,
-    store_calls: usize = 0,
-    delete_calls: usize = 0,
+    load_calls: std.atomic.Value(usize) = .init(0),
+    store_calls: std.atomic.Value(usize) = .init(0),
+    delete_calls: std.atomic.Value(usize) = .init(0),
+    /// The loads that waited for `release`.
+    held_loads: std.atomic.Value(usize) = .init(0),
+    lock: std.Io.Mutex = .init,
     fail_store: bool = false,
     fail_delete: bool = false,
     unavailable: bool = false,
@@ -1435,7 +1443,9 @@ pub const FakeOAuthKeychain = struct {
     fail_load: ?native_keychain.Error = null,
     /// Each load waits for `release`, as a slow Keychain helper does, for
     /// `hold_limit_ms` at most. Atomic: a test turns it off while a load
-    /// that read it on another thread still waits.
+    /// that read it on another thread still waits. A load reads it before
+    /// it sets `load_started`, so a test that waited for that and then turns
+    /// it off changes only the loads after it.
     hold_loads: std.atomic.Value(bool) = .init(false),
     released: std.Io.Event = .unset,
     load_started: std.Io.Event = .unset,
@@ -1447,6 +1457,22 @@ pub const FakeOAuthKeychain = struct {
 
     pub fn release(self: *FakeOAuthKeychain) void {
         self.released.set(io_mod.getIo());
+    }
+
+    pub fn loadCalls(self: *const FakeOAuthKeychain) usize {
+        return self.load_calls.load(.acquire);
+    }
+
+    pub fn storeCalls(self: *const FakeOAuthKeychain) usize {
+        return self.store_calls.load(.acquire);
+    }
+
+    pub fn deleteCalls(self: *const FakeOAuthKeychain) usize {
+        return self.delete_calls.load(.acquire);
+    }
+
+    pub fn heldLoads(self: *const FakeOAuthKeychain) usize {
+        return self.held_loads.load(.acquire);
     }
 
     /// Waits until a load reached this Keychain, for `hold_limit_ms` at most.
@@ -1486,17 +1512,25 @@ pub const FakeOAuthKeychain = struct {
 
     fn presenceCallback(raw: ?*anyopaque) native_keychain.Error!host_contract.SecretStorePresence {
         const self: *FakeOAuthKeychain = @ptrCast(@alignCast(raw.?));
+        self.lock.lockUncancelable(io_mod.getIo());
+        defer self.lock.unlock(io_mod.getIo());
         if (self.unavailable) return .unavailable;
         return if (self.value != null) .present else .missing;
     }
 
     fn loadCallback(raw: ?*anyopaque, alloc: Allocator) KeychainError!?[]u8 {
         const self: *FakeOAuthKeychain = @ptrCast(@alignCast(raw.?));
-        self.load_calls += 1;
+        _ = self.load_calls.fetchAdd(1, .acq_rel);
+        // Whether this load holds is decided before a test can see that it
+        // started, so a test that then turns holds off cannot change it.
+        const holds = self.hold_loads.load(.acquire);
+        if (holds) _ = self.held_loads.fetchAdd(1, .acq_rel);
         self.load_started.set(io_mod.getIo());
-        if (self.hold_loads.load(.acquire)) self.released.waitTimeout(io_mod.getIo(), holdTimeout()) catch {
+        if (holds) self.released.waitTimeout(io_mod.getIo(), holdTimeout()) catch {
             self.timed_out.store(true, .release);
         };
+        self.lock.lockUncancelable(io_mod.getIo());
+        defer self.lock.unlock(io_mod.getIo());
         if (self.fail_load) |err| return err;
         const value = self.value orelse return null;
         return try alloc.dupe(u8, value);
@@ -1504,7 +1538,9 @@ pub const FakeOAuthKeychain = struct {
 
     fn storeCallback(raw: ?*anyopaque, value: []const u8) KeychainError!void {
         const self: *FakeOAuthKeychain = @ptrCast(@alignCast(raw.?));
-        self.store_calls += 1;
+        _ = self.store_calls.fetchAdd(1, .acq_rel);
+        self.lock.lockUncancelable(io_mod.getIo());
+        defer self.lock.unlock(io_mod.getIo());
         if (self.fail_store) return error.KeychainWriteFailed;
         const replacement = try self.alloc.dupe(u8, value);
         if (self.value) |previous| secret.zeroAndFree(self.alloc, previous);
@@ -1513,7 +1549,9 @@ pub const FakeOAuthKeychain = struct {
 
     fn deleteCallback(raw: ?*anyopaque, _: Allocator) KeychainError!bool {
         const self: *FakeOAuthKeychain = @ptrCast(@alignCast(raw.?));
-        self.delete_calls += 1;
+        _ = self.delete_calls.fetchAdd(1, .acq_rel);
+        self.lock.lockUncancelable(io_mod.getIo());
+        defer self.lock.unlock(io_mod.getIo());
         if (self.fail_delete) return error.KeychainDeleteFailed;
         const previous = self.value orelse return false;
         secret.zeroAndFree(self.alloc, previous);
@@ -1521,6 +1559,56 @@ pub const FakeOAuthKeychain = struct {
         return true;
     }
 };
+
+test "a fake Keychain counts every load when two threads load at once" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var fake = FakeOAuthKeychain{ .alloc = std.testing.allocator };
+    defer fake.deinit();
+    const loads_per_thread = 20_000;
+    const Loader = struct {
+        fn run(keychain: *FakeOAuthKeychain) void {
+            for (0..loads_per_thread) |_| {
+                const loaded = FakeOAuthKeychain.loadCallback(keychain, std.testing.allocator) catch unreachable;
+                std.debug.assert(loaded == null);
+            }
+        }
+    };
+    // A launch read and a request's own read can reach the Keychain at once
+    // (FXC-4472).
+    const other = try std.Thread.spawn(.{}, Loader.run, .{&fake});
+    Loader.run(&fake);
+    other.join();
+    try std.testing.expectEqual(@as(usize, 2 * loads_per_thread), fake.loadCalls());
+}
+
+test "a fake Keychain load that started holding still holds when the test then turns holds off" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fake = FakeOAuthKeychain{
+        .alloc = alloc,
+        .value = try alloc.dupe(u8, test_keychain_login_json),
+        .hold_loads = .init(true),
+    };
+    defer fake.deinit();
+    const Loader = struct {
+        fn run(keychain: *FakeOAuthKeychain, loaded: *?[]u8) void {
+            loaded.* = FakeOAuthKeychain.loadCallback(keychain, std.testing.allocator) catch null;
+        }
+    };
+    var loaded: ?[]u8 = null;
+    const thread = try std.Thread.spawn(.{}, Loader.run, .{ &fake, &loaded });
+    try fake.awaitLoadStarted();
+    // Turning holds off is for the loads after this one: the load that
+    // started already decided to hold (FXC-4472).
+    fake.hold_loads.store(false, .release);
+    fake.release();
+    thread.join();
+    defer if (loaded) |value| secret.zeroAndFree(alloc, value);
+    try std.testing.expectEqual(@as(usize, 1), fake.heldLoads());
+    try std.testing.expectEqual(@as(usize, 1), fake.loadCalls());
+    try std.testing.expect(!fake.timed_out.load(.acquire));
+    try std.testing.expectEqualStrings(test_keychain_login_json, loaded.?);
+}
 
 fn writeTestAuthFile(dir: std.Io.Dir, contents: []const u8) !void {
     var file = try dir.createFile(std.testing.io, auth_file_name, .{
@@ -1621,7 +1709,7 @@ test "OAuth migration keeps a valid file authoritative until verified cleanup" {
     var loaded = (try mutation.load(alloc)).?;
     defer loaded.deinit(alloc);
     try std.testing.expectEqualStrings("access", loaded.access_token);
-    try std.testing.expectEqual(@as(usize, 1), fake.store_calls);
+    try std.testing.expectEqual(@as(usize, 1), fake.storeCalls());
     try std.testing.expectEqual(Authority.keychain, mutation.authority);
     try std.testing.expectError(
         error.FileNotFound,
@@ -1660,14 +1748,14 @@ test "a Keychain login read never waits for another process's fx login lock and 
     try std.testing.expect(io_mod.milliTimestamp() - started < 1_000);
     try std.testing.expectEqualStrings("access", busy.access_token);
     // Without the lock the file is read as it is: it does not migrate.
-    try std.testing.expectEqual(@as(usize, 0), fake.store_calls);
+    try std.testing.expectEqual(@as(usize, 0), fake.storeCalls());
     _ = try tmp.dir.statFile(std.testing.io, auth_file_name, .{});
     holder.deinit();
 
     var free = (try loadKeychainProfile(alloc, .{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true }) }, fake.backend())).?;
     defer free.deinit(alloc);
     try std.testing.expectEqualStrings("access", free.access_token);
-    try std.testing.expectEqual(@as(usize, 1), fake.store_calls);
+    try std.testing.expectEqual(@as(usize, 1), fake.storeCalls());
     try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, auth_file_name, .{}));
 }
 
@@ -1685,7 +1773,7 @@ test "a Keychain login read while another process holds the fx login lock return
     var expected = try parse(alloc, alternate_test_session_json);
     defer expected.deinit(alloc);
     try std.testing.expectEqualStrings(expected.access_token, loaded.access_token);
-    try std.testing.expectEqual(@as(usize, 0), fake.store_calls);
+    try std.testing.expectEqual(@as(usize, 0), fake.storeCalls());
 }
 
 test "new OAuth login replaces an existing file before deferred migration" {
@@ -1729,7 +1817,7 @@ test "OAuth migration preserves and updates the file when Keychain publication f
     var persisted = (try loadFromDir(alloc, &tmp.dir)).?;
     defer persisted.deinit(alloc);
     try std.testing.expectEqualStrings("updated-access", persisted.access_token);
-    try std.testing.expectEqual(@as(usize, 2), fake.store_calls);
+    try std.testing.expectEqual(@as(usize, 2), fake.storeCalls());
 }
 
 test "OAuth refresh preflight honors file authority after Keychain migration fails" {
@@ -1825,7 +1913,7 @@ test "OAuth logout deletion attempts Keychain and file cleanup independently" {
     const result = try mutation.delete(alloc);
     try std.testing.expect(result.session_deleted);
     try std.testing.expect(result.local_cleanup_failed);
-    try std.testing.expectEqual(@as(usize, 1), fake.delete_calls);
+    try std.testing.expectEqual(@as(usize, 1), fake.deleteCalls());
     try std.testing.expectError(
         error.FileNotFound,
         tmp.dir.statFile(std.testing.io, auth_file_name, .{}),

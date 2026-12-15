@@ -7347,17 +7347,17 @@ test "ACP initialize reads the fx login from the Keychain once, and every later 
     // The first use takes the read `initialize` started.
     try settleStartupCredential(&state);
     try std.testing.expectEqualStrings("keychain-access", state.api_key);
-    try std.testing.expectEqual(@as(usize, 1), keychain.load_calls);
+    try std.testing.expectEqual(@as(usize, 1), keychain.loadCalls());
 
     const transport = state.cfg.gateway_provider.oauth_transport;
     // A later preparation, such as a provider switch's, reads it again.
     var later = (try auth_runtime.prepareCredential(alloc, transport, state.cfg.secret_store, .gateway, null)).?;
     later.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 2), keychain.load_calls);
+    try std.testing.expectEqual(@as(usize, 2), keychain.loadCalls());
 
     // So does the retry after the gateway rejected the token.
     try std.testing.expect(try auth_runtime.refreshCredentialForAccount(transport, alloc, .fx_login, .stored, null, "keychain-access") == null);
-    try std.testing.expectEqual(@as(usize, 3), keychain.load_calls);
+    try std.testing.expectEqual(@as(usize, 3), keychain.loadCalls());
 
     // A login that fx writes is what the next read finds.
     var next = try oauth_session.parse(alloc, "{\"version\":1,\"issuer\":\"https://vercel.com\",\"client_id\":\"client\"," ++
@@ -7365,19 +7365,19 @@ test "ACP initialize reads the fx login from the Keychain once, and every later 
         "\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\",\"team_id\":\"team_fixture\"}");
     defer next.deinit(alloc);
     try oauth_session.saveNewSession(alloc, next);
-    const reads_before_login_read = keychain.load_calls;
+    const reads_before_login_read = keychain.loadCalls();
     var after_login = (try auth_runtime.prepareCredential(alloc, transport, state.cfg.secret_store, .gateway, null)).?;
     defer after_login.deinit(alloc);
     try std.testing.expectEqualStrings("next-access", after_login.token);
-    try std.testing.expect(keychain.load_calls > reads_before_login_read);
+    try std.testing.expect(keychain.loadCalls() > reads_before_login_read);
 
     // After a logout deletes it, the next read finds none.
     var logout = (try oauth_session.beginExistingMutation()).?;
     _ = try logout.delete(alloc);
     logout.deinit();
-    const reads_before_logout_read = keychain.load_calls;
+    const reads_before_logout_read = keychain.loadCalls();
     try std.testing.expect(try auth_runtime.prepareCredential(alloc, transport, state.cfg.secret_store, .gateway, null) == null);
-    try std.testing.expect(keychain.load_calls > reads_before_logout_read);
+    try std.testing.expect(keychain.loadCalls() > reads_before_logout_read);
 }
 
 /// Tests only: a server whose run starts with its fx login in a fake Keychain
@@ -7606,7 +7606,7 @@ test "ACP initialize answers before a slow Keychain read of the fx login ends, a
     // The next request reads nothing again: one read for the whole start.
     try fixture.request(new_session_line_3);
     try fixture.expectResultReply(3);
-    try std.testing.expectEqual(@as(usize, 1), fixture.keychain.load_calls);
+    try std.testing.expectEqual(@as(usize, 1), fixture.keychain.loadCalls());
     try fixture.expectNoHeldReadWaitedOut();
 }
 
@@ -7646,7 +7646,7 @@ test "ACP session/load sent at once after initialize answers before a slow Keych
     try std.testing.expectEqualStrings("keychain-access", fixture.state.active_session.?.api_key);
     try std.testing.expectEqualStrings("keychain-access", fixture.state.api_key);
     try std.testing.expectEqual(credentials.Source.fx_login, fixture.state.active_session.?.credential_source.?);
-    try std.testing.expectEqual(@as(usize, 1), fixture.keychain.load_calls);
+    try std.testing.expectEqual(@as(usize, 1), fixture.keychain.loadCalls());
 }
 
 const rename_prompt_params = ",\"prompt\":[{\"type\":\"text\",\"text\":\"/rename Release checklist\"}]";
@@ -7702,7 +7702,7 @@ test "a bare ACP /rename keeps the title when the launch Keychain read gives no 
     try std.testing.expect(std.mem.find(u8, fixture.replies.items, "Kept \\\"hold me\\\": the title model needs a sign-in that this provider takes (CredentialStorageUnavailable).") != null);
     try fixture.expectNoHeldReadWaitedOut();
     // The launch read's failure answers the prompt: no second read.
-    try std.testing.expectEqual(@as(usize, 1), fixture.keychain.load_calls);
+    try std.testing.expectEqual(@as(usize, 1), fixture.keychain.loadCalls());
 }
 
 test "a bare ACP /rename with nothing to name answers while the launch Keychain read still runs" {
@@ -7764,7 +7764,7 @@ test "ACP session/new with a chosen model answers before a slow Keychain read en
     fixture.keychain.release();
     try prepareTurn(&fixture.state, alloc);
     try std.testing.expectEqualStrings("keychain-access", fixture.state.active_session.?.api_key);
-    try std.testing.expectEqual(@as(usize, 1), fixture.keychain.load_calls);
+    try std.testing.expectEqual(@as(usize, 1), fixture.keychain.loadCalls());
 }
 
 /// Tests only: a model catalog that answers with two models once the test
@@ -8359,7 +8359,7 @@ test "the ACP request loop takes the fx login once the Keychain read ends, befor
     try std.testing.expectEqualStrings("keychain-access", fixture.state.api_key);
     // What the credential opens starts with it.
     try std.testing.expect(fixture.state.token_pass_run != null);
-    try std.testing.expectEqual(@as(usize, 1), fixture.keychain.load_calls);
+    try std.testing.expectEqual(@as(usize, 1), fixture.keychain.loadCalls());
 }
 
 test "the Keychain read wakes the ACP request loop with one byte on its pipe when it ends" {
@@ -8458,7 +8458,7 @@ test "with no request after initialize, the ACP request loop takes the fx login 
         return error.TestExpectedCatalogLoad;
     };
     try std.testing.expect(std.mem.find(u8, output.bytes.items, "\"id\":1,\"result\"") != null);
-    try std.testing.expectEqual(@as(usize, 1), keychain.load_calls);
+    try std.testing.expectEqual(@as(usize, 1), keychain.loadCalls());
 }
 
 test "another credential first keeps the running Keychain read aside, and the loop frees it once it ends, without its login" {
@@ -8482,7 +8482,7 @@ test "another credential first keeps the running Keychain read aside, and the lo
     takeEndedStartupRead(&fixture.state);
     try std.testing.expect(fixture.state.abandoned_startup_read == null);
     try std.testing.expectEqual(@as(usize, 0), fixture.state.api_key.len);
-    try std.testing.expectEqual(@as(usize, 1), fixture.keychain.load_calls);
+    try std.testing.expectEqual(@as(usize, 1), fixture.keychain.loadCalls());
 }
 
 test "a Keychain read kept aside and still running at shutdown is freed when it ends" {
@@ -8532,7 +8532,7 @@ test "an fx login the Keychain holds but does not hand over fails the first prom
     fixture.keychain.fail_load = null;
     try prepareTurn(&fixture.state, alloc);
     try std.testing.expectEqualStrings("keychain-access", fixture.state.active_session.?.api_key);
-    try std.testing.expectEqual(@as(usize, 3), fixture.keychain.load_calls);
+    try std.testing.expectEqual(@as(usize, 3), fixture.keychain.loadCalls());
 }
 
 test "ACP initialize with no saved credential offers the terminal login, and a session asks for it" {
@@ -8549,7 +8549,7 @@ test "ACP initialize with no saved credential offers the terminal login, and a s
     try fixture.request(terminal_auth_initialize_line);
     try fixture.expectResultReply(1);
     try std.testing.expect(fixture.state.initialized);
-    try std.testing.expectEqual(@as(usize, 0), fixture.keychain.load_calls);
+    try std.testing.expectEqual(@as(usize, 0), fixture.keychain.loadCalls());
     {
         const parsed = try fixture.reply(1);
         defer parsed.deinit();
@@ -8759,7 +8759,7 @@ test "a cancel of the request that waits for the Keychain read ends it, and the 
     try fixture.request(new_session_line_3);
     try fixture.expectResultReply(3);
     try std.testing.expectEqualStrings("keychain-access", fixture.state.api_key);
-    try std.testing.expectEqual(@as(usize, 1), fixture.keychain.load_calls);
+    try std.testing.expectEqual(@as(usize, 1), fixture.keychain.loadCalls());
 }
 
 test "ACP initialize answers while a slow skill directory loads, and a prompt sent at once sees every skill" {
@@ -9092,7 +9092,7 @@ test "ACP initialize reads the fx login once when settings prefer a sign-in of a
     // The first use takes the read `initialize` started.
     try settleStartupCredential(&state);
     try std.testing.expectEqualStrings("keychain-access", state.api_key);
-    try std.testing.expectEqual(@as(usize, 1), keychain.load_calls);
+    try std.testing.expectEqual(@as(usize, 1), keychain.loadCalls());
 }
 
 test "ACP initialize reads session.notices as advertised only for an object" {

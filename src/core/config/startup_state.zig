@@ -1944,7 +1944,7 @@ test "a run that reads its credential beside its start leaves a Keychain fx logi
 
     var state = try loadStartupStateWithKeychainRead(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, try io_mod.realpathAlloc(alloc, home.home), "default/model", 25, .local, null, .refresh_if_needed, null, null, .deferred, &.{});
     defer state.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 0), keychain.load_calls);
+    try std.testing.expectEqual(@as(usize, 0), keychain.loadCalls());
     try std.testing.expect(state.credential == null);
     try std.testing.expect(state.credential_read == null);
     const request = state.deferred_credential orelse return error.TestExpectedDeferredCredential;
@@ -1953,7 +1953,7 @@ test "a run that reads its credential beside its start leaves a Keychain fx logi
     // Startup that reads at once reads the Keychain once, as before.
     var blocking = try loadStartupStateWithKeychainRead(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, try io_mod.realpathAlloc(alloc, home.home), "default/model", 25, .local, null, .refresh_if_needed, null, null, .blocking, &.{});
     defer blocking.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), keychain.load_calls);
+    try std.testing.expectEqual(@as(usize, 1), keychain.loadCalls());
     try std.testing.expect(blocking.deferred_credential == null);
     try std.testing.expectEqualStrings("keychain-access", blocking.credential.?.token);
 }

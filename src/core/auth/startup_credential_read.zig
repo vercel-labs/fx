@@ -125,7 +125,7 @@ test "a launch credential read runs beside its caller, which takes the login it 
     defer if (resolution.credential) |*credential| credential.deinit(alloc);
     try std.testing.expect(!keychain.timed_out.load(.acquire));
     try std.testing.expectEqualStrings("keychain-access", resolution.credential.?.token);
-    try std.testing.expectEqual(@as(usize, 1), keychain.load_calls);
+    try std.testing.expectEqual(@as(usize, 1), keychain.loadCalls());
 }
 
 test "a launch credential read that no step takes frees its login" {
@@ -147,7 +147,7 @@ test "a launch credential read that no step takes frees its login" {
     }, null);
     // The testing allocator fails the test on a login left unfreed.
     read.deinit();
-    try std.testing.expectEqual(@as(usize, 1), keychain.load_calls);
+    try std.testing.expectEqual(@as(usize, 1), keychain.loadCalls());
 }
 
 test "a launch credential lookup answers only the read it stands for" {
