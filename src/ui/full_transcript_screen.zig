@@ -7063,6 +7063,52 @@ test "a pending key stops the Ctrl+O build while it reads a notice's text or a t
     }
 }
 
+// From #6570's deep review (FXC-4780): Ctrl+O made all of a tool's output
+// terminal-safe before its wrap counted any work, so a pending key waited for
+// that pass over a large output (R2.1).
+test "Ctrl+O polls for a pending key before it makes all of a large tool output terminal-safe" {
+    const test_alloc = std.testing.allocator;
+    // Letters, wide and four-byte characters, controls, tabs, and line
+    // breaks, so the pieces the pass reads split each kind of character.
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(test_alloc);
+    while (raw.items.len < 16 * build_checkpoint.work_quota) try raw.appendSlice(test_alloc, "ab日本\x1b[31m\t🚀\x07c\n");
+    const Probe = struct {
+        pending: bool,
+        counted: *testing_allocator.LiveBytes,
+        live_at_first_poll: ?usize = null,
+
+        fn inputPending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (self.live_at_first_poll == null) self.live_at_first_poll = self.counted.live;
+            return self.pending;
+        }
+    };
+    var counted: testing_allocator.LiveBytes = .{ .child = test_alloc };
+    const alloc = counted.allocator();
+    var stopped_out: std.Io.Writer.Allocating = .init(test_alloc);
+    defer stopped_out.deinit();
+    var pending = Probe{ .pending = true, .counted = &counted };
+    var stopping = BuildCheckpoint.init(&pending, Probe.inputPending);
+    try std.testing.expectError(
+        error.InputPending,
+        appendTerminalSafeToolOutputInterruptible(&stopped_out.writer, alloc, test_plain_styles, raw.items, 80, &stopping),
+    );
+    // The key stops it before it holds the output's terminal-safe copy.
+    try std.testing.expect(pending.live_at_first_poll.? < raw.items.len / 4);
+
+    // With no key pending it draws what it draws with no checkpoint.
+    var polled: std.Io.Writer.Allocating = .init(test_alloc);
+    defer polled.deinit();
+    var idle = Probe{ .pending = false, .counted = &counted };
+    var polling = BuildCheckpoint.init(&idle, Probe.inputPending);
+    try appendTerminalSafeToolOutputInterruptible(&polled.writer, alloc, test_plain_styles, raw.items, 80, &polling);
+    var unpolled: std.Io.Writer.Allocating = .init(test_alloc);
+    defer unpolled.deinit();
+    try appendTerminalSafeToolOutput(&unpolled.writer, alloc, test_plain_styles, raw.items, 80);
+    try std.testing.expectEqualStrings(unpolled.written(), polled.written());
+}
+
 // FXC-4139: a run of zero-width bytes in a row ends at 256 bytes, but each
 // visible unit starts a new one, so the two rows a paged record holds can each
 // be nearly 20 KiB at 80 columns, and their render went on with no checkpoint.
@@ -7421,7 +7467,7 @@ test "a pending key stops a command fallback while it copies a block's entries o
 // or a line from the rest of it.
 test "a result written under the detail indent in pieces is the same as written whole" {
     const alloc = std.testing.allocator;
-    const piece = indented_result_piece_bytes;
+    const piece = terminal_safe_piece_bytes;
     const text = try std.mem.concat(alloc, u8, &.{
         text_utils.repeat("a", piece - 1), "\u{65e5}",
         text_utils.repeat("b", piece - 3), "\x1b[31mred\x1b[0m\tc\n",
@@ -8447,6 +8493,10 @@ const UnitCarry = struct {
     }
 };
 
+/// How much text `TerminalSafeIndentedWriter.appendCounted` writes between two
+/// counts of its work, in bytes: one checkpoint quota.
+const terminal_safe_piece_bytes: usize = build_checkpoint.work_quota;
+
 /// Writes terminal-safe tool detail while retaining LF as the line boundary.
 /// Other controls still go through the shared terminal-safe encoder.
 const TerminalSafeIndentedWriter = struct {
@@ -8481,6 +8531,25 @@ const TerminalSafeIndentedWriter = struct {
         if (start < raw.len) {
             try self.writePrefix(writer);
             try self.encoder.append(writer, raw[start..]);
+        }
+    }
+
+    /// `append` a piece of `terminal_safe_piece_bytes` at a time, each piece
+    /// counted as work for `checkpoint`, so a pending key stops a long text
+    /// (R2.1). The encoder carries a letter or an escape that a piece cuts
+    /// into the next.
+    fn appendCounted(
+        self: *TerminalSafeIndentedWriter,
+        writer: *std.Io.Writer,
+        raw: []const u8,
+        checkpoint: ?*BuildCheckpoint,
+    ) !void {
+        var start: usize = 0;
+        while (start < raw.len) {
+            const end = @min(raw.len, start + terminal_safe_piece_bytes);
+            try build_checkpoint.consume(checkpoint, end - start);
+            try self.append(writer, raw[start..end]);
+            start = end;
         }
     }
 
@@ -9313,13 +9382,13 @@ const ProjectionComposeContext = struct {
         defer safe.deinit();
         var encoder = TerminalSafeIndentedWriter{ .prefix = "" };
         if (shows_topic) {
-            try self.appendTerminalSafe(&encoder, &safe.writer, topic);
+            try encoder.appendCounted(&safe.writer, topic, self.checkpoint);
             try encoder.append(&safe.writer, ": ");
         }
-        try self.appendTerminalSafe(&encoder, &safe.writer, body);
+        try encoder.appendCounted(&safe.writer, body, self.checkpoint);
         if (detail.len > 0) {
             try encoder.append(&safe.writer, "\n");
-            try self.appendTerminalSafe(&encoder, &safe.writer, detail);
+            try encoder.appendCounted(&safe.writer, detail, self.checkpoint);
         }
         try encoder.finish(&safe.writer);
         var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, safe.written(), "\n"), '\n');
@@ -9342,25 +9411,6 @@ const ProjectionComposeContext = struct {
             try self.appendGrayRows(out, row.written());
         }
         return false;
-    }
-
-    /// Writes `text` through `encoder` one quota of work at a time, each
-    /// piece counted for the checkpoint, so a pending key stops a long
-    /// notice; the encoder carries a character that a piece splits over to
-    /// the next piece (R2.1, FXC-4617).
-    fn appendTerminalSafe(
-        self: *ProjectionComposeContext,
-        encoder: *TerminalSafeIndentedWriter,
-        writer: *std.Io.Writer,
-        text: []const u8,
-    ) !void {
-        var start: usize = 0;
-        while (start < text.len) {
-            const end = @min(text.len, start + build_checkpoint.work_quota);
-            try build_checkpoint.consume(self.checkpoint, end - start);
-            try encoder.append(writer, text[start..end]);
-            start = end;
-        }
     }
 
     /// A turn's totals: `Turn · 10:44:51 · 2m 44s (↑33.5k ↓1.2k)`, with the
@@ -10103,7 +10153,7 @@ fn appendTerminalSafeToolOutputInterruptible(
     var encoded: std.Io.Writer.Allocating = .init(alloc);
     defer encoded.deinit();
     var encoder = TerminalSafeIndentedWriter{ .prefix = "" };
-    try encoder.append(&encoded.writer, raw);
+    try encoder.appendCounted(&encoded.writer, raw, checkpoint);
     try encoder.finish(&encoded.writer);
 
     const bytes = encoded.written();
@@ -10756,22 +10806,11 @@ fn appendPermanentCommandUnavailableToWriter(
     try writeDetailLine(writer, styles, "… full output unavailable");
 }
 
-/// How much of a result `appendTerminalSafeIndented` writes between two
-/// counts of its work, in bytes: one checkpoint quota.
-const indented_result_piece_bytes: usize = build_checkpoint.work_quota;
-
 /// Writes `raw` terminal-safe under the detail indent, a piece at a time, and
 /// counts each piece as work, so a pending key stops a long result (R2.1).
-/// The writer carries a letter or an escape that a piece cuts into the next.
 fn appendTerminalSafeIndented(writer: *std.Io.Writer, raw: []const u8, checkpoint: ?*BuildCheckpoint) !void {
     var stream = TerminalSafeIndentedWriter{};
-    var start: usize = 0;
-    while (start < raw.len) {
-        const end = @min(raw.len, start + indented_result_piece_bytes);
-        try build_checkpoint.consume(checkpoint, end - start);
-        try stream.append(writer, raw[start..end]);
-        start = end;
-    }
+    try stream.appendCounted(writer, raw, checkpoint);
     try stream.finish(writer);
     if (!stream.line_start) try writer.writeByte('\n');
 }

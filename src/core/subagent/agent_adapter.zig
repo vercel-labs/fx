@@ -160,8 +160,7 @@ const Context = struct {
         // A child's tool calls are no rows of the parent's, so neither are
         // the calls its commands make, nor their status lines.
         result.nested_tool_lifecycle = null;
-        result.command_status_ctx = null;
-        result.on_command_status = null;
+        result.command_status = null;
         result.web_search_progress_ctx = null;
         result.on_web_search_progress = null;
         result.web_fetch_progress_ctx = null;

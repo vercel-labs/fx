@@ -1072,6 +1072,13 @@ const AcpContext = struct {
         try self.sendUpdate(out.writer.buffered());
     }
 
+    fn sendCommandStatus(self: *AcpContext, tool_call_id: []const u8, text: []const u8) !void {
+        var out: std.Io.Writer.Allocating = .init(self.alloc);
+        defer out.deinit();
+        try acp_types.writeToolCallStatusMeta(&out.writer, tool_call_id, text);
+        try self.sendUpdate(out.writer.buffered());
+    }
+
     fn sendToolCallOutputText(self: *AcpContext, tool_call_id: []const u8, text: []const u8) !void {
         const plain = try stripAnsiAlloc(self.alloc, text);
         defer if (plain.ptr != text.ptr) self.alloc.free(plain);
@@ -1334,6 +1341,7 @@ const AcpContext = struct {
             .on_output_chunk = onCommandOutputChunk,
             .mcp_progress_ctx = @ptrCast(self),
             .on_mcp_progress = onMcpProgress,
+            .command_status = .{ .context = @ptrCast(self), .show_fn = onCommandStatus },
             .session_child_capability = sessionChildCapability(session),
             .terminal_client = &self.state.terminal_client,
             .managed_executions = &self.state.managed_executions,
@@ -6366,6 +6374,15 @@ fn onCommandOutputChunk(raw_ctx: *anyopaque, lifecycle_id: ?types.ToolLifecycleI
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const id = lifecycle_id orelse return;
     try ctx.sendCommandOutput(id.call_id, stream, chunk);
+}
+
+/// A command's status line (`fx session status`), from a bridge task, on its
+/// shell call's card. The bridge cleaned the text.
+fn onCommandStatus(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    ctx.sendCommandStatus(lifecycle_id.call_id, text) catch |err| {
+        debug_trace.logf("acp", "command status not sent err={s} dropped=status bytes={d}", .{ @errorName(err), text.len });
+    };
 }
 
 fn onMcpProgress(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
