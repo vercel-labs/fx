@@ -4301,8 +4301,7 @@ test "bridged skill open rewritten by PreToolUse hook enforces permission on the
         ,
         \\{"hooks":{"PreToolUse":[{"matcher":"skill","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"updatedInput\":{\"open\":\"hidden\",\"kind\":\"skill\"}}}'"}]}]}}
         ,
-        try std.fmt.allocPrint(
-            arena,
+        try arena.print(
             "{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"skill\",\"hooks\":[{{\"type\":\"command\",\"command\":\"printf '%s' '{{\\\"hookSpecificOutput\\\":{{\\\"hookEventName\\\":\\\"PreToolUse\\\",\\\"permissionDecision\\\":\\\"allow\\\",\\\"updatedInput\\\":{{\\\"open\\\":\\\"{s}\\\",\\\"kind\\\":\\\"skill\\\"}}}}}}'\"}}]}}]}}}}",
             .{hidden_path},
         ),
@@ -4368,8 +4367,7 @@ test "bridged skill open refuses malformed PreToolUse updatedInput with direct t
     };
 
     for (cases) |case| {
-        const hooks_json = try std.fmt.allocPrint(
-            arena,
+        const hooks_json = try arena.print(
             "{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"skill\",\"hooks\":[{{\"type\":\"command\",\"command\":\"printf '%s' '{{\\\"hookSpecificOutput\\\":{{\\\"hookEventName\\\":\\\"PreToolUse\\\",\\\"permissionDecision\\\":\\\"allow\\\",\\\"updatedInput\\\":{s}}}}}'\"}}]}}]}}}}",
             .{case.updated_json},
         );

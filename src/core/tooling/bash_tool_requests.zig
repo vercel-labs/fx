@@ -277,7 +277,7 @@ fn parseUpdatedSubagentRequest(
     while (it.next()) |entry| {
         if (entry.value_ptr.* == .null) continue;
         if (!tool_args.isOneOf(entry.key_ptr.*, allowed_fields)) {
-            return .{ .invalid = try std.fmt.allocPrint(arena, "{s} does not apply to {s}.", .{ entry.key_ptr.*, expected_action }) };
+            return .{ .invalid = try arena.print("{s} does not apply to {s}.", .{ entry.key_ptr.*, expected_action }) };
         }
     }
 
