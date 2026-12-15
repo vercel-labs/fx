@@ -1410,8 +1410,8 @@ test "Remove on a server's screen shows the command it runs, with the file it ed
     _ = menu.press(&p.state, .{ .rows = &rows }, .enter);
     const text = try render(p, 88);
     defer testing.allocator.free(text);
-    try testing.expect(std.mem.indexOf(u8, text, "\n  Reject        /mcp reject proj\n") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "\n  Remove        /mcp remove --project proj\n") != null);
+    try testing.expect(std.mem.find(u8, text, "\n  Reject        /mcp reject proj\n") != null);
+    try testing.expect(std.mem.find(u8, text, "\n  Remove        /mcp remove --project proj\n") != null);
 }
 
 test "a tool filter on a server's screen keeps the panel's height" {
