@@ -1805,7 +1805,7 @@ fn authoritativeShadowHasSteadyState(
         shadow.current_style.eql(.{});
 }
 
-fn cloneAuthoritativeShadow(
+pub fn cloneAuthoritativeShadow(
     alloc: Allocator,
     authoritative: *const vt_emulator.Grid,
     target_cols: u16,
@@ -3195,9 +3195,9 @@ test "normal-screen restore partial write retries to the committed frame" {
     try authoritative.feed("normal");
     try authoritative.feed("\x1b[?1049h");
     try authoritative.feed("alternate");
-    var physical = try authoritative.clone(std.testing.allocator);
+    var physical = try authoritative.duplicate(std.testing.allocator);
     defer physical.deinit();
-    try physical.copySavedNormalScreenFrom(authoritative);
+    try expectSameFrameStart(authoritative, physical);
 
     var movement = try prepareTerminalMovementForFrame(
         std.testing.allocator,
@@ -4026,8 +4026,9 @@ test "flushFrame attributes movement scroll and keeps repaint tail scroll neutra
     defer movement.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 1), movement.scroll_rows.materialized_scroll_rows);
     try std.testing.expectEqual(@as(u16, 1), movement.scroll_rows.alignment_scroll_rows);
-    var before = try previous.clone(std.testing.allocator);
+    var before = try previous.duplicate(std.testing.allocator);
     defer before.deinit();
+    try expectSameFrameStart(previous, before);
 
     var plan = testPlan();
     try plan.invalidation.append(.{ .reason = .terminal_scroll, .top = 2, .bottom = 4 });
@@ -4699,6 +4700,7 @@ test "frame scroll attribution rejects repaint tail scroll rows" {
 test "terminal movement materializes appended document rows before alignment scroll" {
     var previous = try vt_emulator.Grid.init(std.testing.allocator, 8, 4);
     defer previous.deinit();
+    try previous.feed("\x1b[?7l\x1b[2;3H");
 
     var movement = try prepareTerminalMovement(
         std.testing.allocator,
@@ -4710,8 +4712,9 @@ test "terminal movement materializes appended document rows before alignment scr
     );
     defer movement.deinit(std.testing.allocator);
 
-    var terminal = try previous.clone(std.testing.allocator);
+    var terminal = try previous.duplicate(std.testing.allocator);
     defer terminal.deinit();
+    try expectSameFrameStart(previous, terminal);
     var stats: vt_emulator.FeedStats = .{};
     try terminal.feedWithStats(movement.bytes, &stats);
     try std.testing.expectEqual(@as(u16, 3), stats.scroll_rows);
@@ -6087,6 +6090,16 @@ fn flushCutFrame(
     return .{ .result = result, .taken = try sink.taken.toOwnedSlice(alloc) };
 }
 
+/// Fails unless `copy`, a grid copied before a frame, reads the frame's bytes
+/// from where `grid` stands: its cursor and modes. `Grid.clone` resets them.
+fn expectSameFrameStart(grid: vt_emulator.Grid, copy: vt_emulator.Grid) !void {
+    try std.testing.expectEqual(grid.cursor_row, copy.cursor_row);
+    try std.testing.expectEqual(grid.cursor_col, copy.cursor_col);
+    try std.testing.expectEqual(grid.pending_wrap, copy.pending_wrap);
+    try std.testing.expectEqual(grid.autowrap, copy.autowrap);
+    try std.testing.expectEqual(grid.defer_sync_updates, copy.defer_sync_updates);
+}
+
 fn expectGridsMatch(terminal: vt_emulator.Grid, shadow: vt_emulator.Grid) !void {
     var row: u16 = 1;
     while (row <= terminal.rows) : (row += 1) {
@@ -6123,22 +6136,25 @@ test "after a cut anywhere in a frame, even inside a wide character at the right
         .start_row = 2,
         .start_col = 1,
     };
-    var full = try base.clone(alloc);
+    var full = try base.duplicate(alloc);
     defer full.deinit();
+    try expectSameFrameStart(base, full);
     const whole = try flushCutFrame(alloc, &full, plan, frame_scroll_plan.merge(4, 1, 0, 1), document_append, std.math.maxInt(usize));
     alloc.free(whole.taken);
     const wire_len = whole.result.bytes_written;
     var take: usize = 0;
     var cuts: usize = 0;
     while (take < wire_len) : (take += 1) {
-        var shadow = try base.clone(alloc);
+        var shadow = try base.duplicate(alloc);
         defer shadow.deinit();
+        try expectSameFrameStart(base, shadow);
         const frame = try flushCutFrame(alloc, &shadow, plan, frame_scroll_plan.merge(4, 1, 0, 1), document_append, take);
         defer alloc.free(frame.taken);
         if (frame.result.shadow_state != .terminal_partial_write) continue;
         cuts += 1;
-        var terminal = try base.clone(alloc);
+        var terminal = try base.duplicate(alloc);
         defer terminal.deinit();
+        try expectSameFrameStart(base, terminal);
         try terminal.feed(frame.taken);
         errdefer std.debug.print("cut after {d} of {d} bytes\n", .{ take, wire_len });
         try expectGridsMatch(terminal, shadow);
@@ -6196,8 +6212,9 @@ test "a cut in an append's leading move or clear is before its document, and a c
         base.defer_sync_updates = false;
         try base.feed("\x1b[1;1Hold 01\x1b[2;1Hold 02\x1b[3;1Hold 03\x1b[4;1Hold 04\x1b[24;1H");
         const plan = cutTestPlan(20, 24, true);
-        var full = try base.clone(alloc);
+        var full = try base.duplicate(alloc);
         defer full.deinit();
+        try expectSameFrameStart(base, full);
         const whole = try flushCutFrame(alloc, &full, plan, frame_scroll_plan.FrameScrollPlan.none(24, 1), case.append, std.math.maxInt(usize));
         defer alloc.free(whole.taken);
         const document_start = std.mem.find(u8, whole.taken, case.append.bytes) orelse return error.TestDocumentNotFound;
@@ -6208,8 +6225,9 @@ test "a cut in an append's leading move or clear is before its document, and a c
         var seen: std.EnumSet(FrameCut) = .empty;
         var take: usize = 0;
         while (take <= document_start + 16) : (take += 1) {
-            var shadow = try base.clone(alloc);
+            var shadow = try base.duplicate(alloc);
             defer shadow.deinit();
+            try expectSameFrameStart(base, shadow);
             const frame = try flushCutFrame(alloc, &shadow, plan, frame_scroll_plan.FrameScrollPlan.none(24, 1), case.append, take);
             defer alloc.free(frame.taken);
             const cut = frame.result.cut orelse continue;

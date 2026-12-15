@@ -4,6 +4,7 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const build_options = @import("build_options");
 const agents = @import("../agents/agents.zig");
 const composer_menu = @import("composer_menu.zig");
+const composer_clipboard = @import("composer_clipboard.zig");
 const ComposerMenu = composer_menu.ComposerMenu;
 const activity_status = @import("../output/activity_status.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
@@ -1307,7 +1308,7 @@ pub fn Handlers(comptime App: type) type {
                 try app.writeDomainNotice(.{ .topic = "hook", .tone = .warning, .body = body }, true);
                 return;
             }
-            try app.hook_job.start(io_mod.homeDir(), app.workspace_root, hooksEnabled(app), run_words);
+            try app.hook_job.start(std.heap.c_allocator, io_mod.homeDir(), app.workspace_root, hooksEnabled(app), run_words);
             app.shell.render_requests.request(.footer);
         }
 
@@ -1367,7 +1368,7 @@ pub fn Handlers(comptime App: type) type {
             // person, not fx's own agent, asks.
             if (comptime !@hasField(App, "folder_trust")) return;
             // The hook part runs on its own thread, and the tick shows what it found (collectFolderTrustFacts).
-            try app_folder_trust_runtime.run(app, &app.folder_trust, rest, hooksEnabled(app));
+            try app_folder_trust_runtime.run(app, &app.folder_trust, std.heap.c_allocator, rest, hooksEnabled(app));
             app.shell.render_requests.request(.footer);
         }
 
@@ -1916,7 +1917,7 @@ pub fn Handlers(comptime App: type) type {
                 try status_note.showOn(app, .{
                     .topic = "clipboard",
                     .tone = .@"error",
-                    .body = "Failed to copy to clipboard.",
+                    .body = composer_clipboard.copy_failed_note,
                 });
                 return;
             }
@@ -2650,10 +2651,10 @@ fn themeCatalog(app: anytype, held: *?themes.Catalog) !*const themes.Catalog {
     return &held.*.?;
 }
 
-/// `/theme <name>` applies a theme now and saves it as the `theme` setting,
-/// as `fx config set theme <name>` does. Bare `/theme` names the current
-/// theme and the choices. A theme file that does not load says why, and the
-/// current theme stays.
+/// `/theme <name>` applies a theme now, or once no finalize reads the theme,
+/// and saves it as the `theme` setting, as `fx config set theme <name>` does.
+/// Bare `/theme` names the current theme and the choices. A theme file that
+/// does not load says why, and the current theme stays.
 fn handleThemeCommand(app: anytype, rest: []const u8) !void {
     const App = @TypeOf(app.*);
     const value = std.mem.trim(u8, rest, " \t");
@@ -2707,7 +2708,39 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
     }
     if (comptime !@hasDecl(App, "applyThemeSetting")) return;
 
+    if (comptime @hasDecl(App, "sessionPickerOpenHoldsTheme")) {
+        if (app.sessionPickerOpenHoldsTheme()) {
+            // A finalize reads the theme on its worker, so the switch waits
+            // for it, as the terminal's and another surface's do
+            // (`tests/tla/session_picker/SessionOpen.tla` ThemeChange).
+            app.theme_sync.holdChoice(parsed.text());
+            debug_trace.logf("theme", "event=theme_choice_held reason=session_picker_open", .{});
+            try saveThemeChoice(app, parsed);
+            const held_body = try app.alloc.print("{f} · applies once the session open ends", .{text_utils.terminalSafe(parsed.text())});
+            defer app.alloc.free(held_body);
+            try status_note.showNamedOn(app, .{ .topic = "theme", .tone = .neutral, .body = held_body });
+            return;
+        }
+    }
     const named_applied = try app.applyThemeSetting(parsed.text());
+    try saveThemeChoice(app, parsed);
+    try reportThemeApplied(app, parsed, named_applied);
+}
+
+/// Applies the theme `/theme` chose while a finalize held the theme, once
+/// the hold ended (`main.zig` `collectThemeFacts`).
+pub fn applyHeldThemeChoice(app: anytype) !void {
+    const choice = app.theme_sync.takeHeldChoice() orelse return;
+    const parsed = themes.parseValue(choice.text()) orelse return;
+    debug_trace.logf("theme", "event=theme_choice_applied", .{});
+    const named_applied = try app.applyThemeSetting(parsed.text());
+    try reportThemeApplied(app, parsed, named_applied);
+}
+
+/// Saves `/theme`'s choice as the `theme` setting, and says what keeps it
+/// from showing now or at the next start.
+fn saveThemeChoice(app: anytype, parsed: themes.Value) !void {
+    const App = @TypeOf(app.*);
     // A host that owns configuration, such as a browser, has no settings
     // file, so the theme lasts for this session there.
     if (comptime !runtime_profile.allows(App, .js_host_config)) {
@@ -2731,11 +2764,14 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
         defer app.alloc.free(env_body);
         try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = env_body }, true);
     }
+}
 
+/// Says which theme `/theme`'s choice shows now.
+fn reportThemeApplied(app: anytype, parsed: themes.Value, named_applied: bool) !void {
     if (parsed == .named and !named_applied) {
         // fx applies a named theme only in a terminal of its own mode.
         const mode = if (shared_theme.current().light) "light" else "dark";
-        const body = try app.alloc.print("{f} · not a {s} theme, so fx shows its own colors in this {s} terminal", .{ text_utils.terminalSafe(value), mode, mode });
+        const body = try app.alloc.print("{f} · not a {s} theme, so fx shows its own colors in this {s} terminal", .{ text_utils.terminalSafe(parsed.named), mode, mode });
         defer app.alloc.free(body);
         try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = body }, true);
         return;
@@ -3192,7 +3228,7 @@ test "a /hook test whose cancel flag lands after its last check shows the cancel
     var app = HookJobFakeApp{ .alloc = alloc };
     defer app.deinit();
     const test_words = [_][:0]const u8{ "test", "PreToolUse", "--match", "shell" };
-    try app.hook_job.start(home, home, true, &test_words);
+    try app.hook_job.start(alloc, home, home, true, &test_words);
     const job = app.hook_job.job.?;
     if (!waitFor(&job.done, 5000)) return error.JobDidNotFinish;
     // The run printed its result, and Esc's flag arrives before the tick takes the job: the window the fix closes.

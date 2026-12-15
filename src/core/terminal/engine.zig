@@ -9,6 +9,7 @@ const display_width = @import("../shared/display_width.zig");
 const link_rows = @import("../shared/link_rows.zig");
 const contracts = @import("contracts.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const theme = @import("../shared/theme.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -3828,6 +3829,7 @@ pub fn writeRawStyles(out: *std.Io.Writer, styles: RawStyles, bytes: []const u8,
     }
     var written: usize = 0;
     var marked: ?usize = null;
+    var osc_unended = false;
     var index: usize = 0;
     while (index < bytes.len) {
         const escape = std.mem.findScalarPos(u8, bytes, index, 0x1b) orelse bytes.len;
@@ -3836,7 +3838,7 @@ pub fn writeRawStyles(out: *std.Io.Writer, styles: RawStyles, bytes: []const u8,
         written += escape - index;
         if (escape == bytes.len) break;
         if (marked == null and mark == escape) marked = written;
-        const sequence = rawStyleSequence(bytes, escape) orelse {
+        const sequence = rawStyleSequence(bytes, escape, &osc_unended) orelse {
             try out.writeByte(0x1b);
             written += 1;
             index = escape + 1;
@@ -3868,14 +3870,23 @@ const RawStyleSequence = struct {
 /// where the terminal ends it, at its BEL or ST, past an ESC that no `\`
 /// follows (`display_width.ansiSequenceEnd`). One that the terminal reads as
 /// no link, with no second `;`, is no hyperlink here either, so it passes as
-/// any other sequence does (`link_rows.linkAddress`, R1.8).
-fn rawStyleSequence(bytes: []const u8, start: usize) ?RawStyleSequence {
+/// any other sequence does (`link_rows.linkAddress`, R1.8). Once an OSC 8
+/// runs to the end of `bytes` with no BEL or ST, `osc_unended` is set: every
+/// later one runs to the end too, so it is not read again.
+fn rawStyleSequence(bytes: []const u8, start: usize, osc_unended: *bool) ?RawStyleSequence {
     if (sgrParamsEnd(bytes, start)) |params_end| return .{ .kind = .sgr, .end = params_end + 1 };
-    if (!std.mem.startsWith(u8, bytes[start..], link_rows.osc8_prefix)) return null;
+    if (osc_unended.* or !std.mem.startsWith(u8, bytes[start..], link_rows.osc8_prefix)) return null;
     const end = display_width.ansiSequenceEnd(bytes, start);
-    if (link_rows.linkAddress(bytes[start..end]) == null) return null;
+    if (builtin.is_test) test_osc8_read_bytes += end - start;
+    if (link_rows.linkAddress(bytes[start..end]) == null) {
+        osc_unended.* = !display_width.ansiSequenceComplete(bytes, start, end);
+        return null;
+    }
     return .{ .kind = .hyperlink, .end = end };
 }
+
+/// How many bytes `rawStyleSequence` read to find where each OSC 8 ends.
+threadlocal var test_osc8_read_bytes: usize = 0;
 
 /// Where the `m` of an SGR sequence starting at `start` is, or null when the
 /// bytes there are not one.
@@ -3914,16 +3925,8 @@ fn writeSgrWithoutColors(out: *std.Io.Writer, params: []const u8) !usize {
             30...37, 39, 40...47, 49, 59, 90...97, 100...107 => continue,
             38, 48, 58 => {
                 // `38;5;N` and `38;2;R;G;B`; the colon form holds its own
-                // operands. The mode is read by value, as `applySgr` reads
-                // it, so the `05;1` of `38;05;1` goes with its color.
-                if (head.len == group.len) {
-                    const mode = std.fmt.parseUnsigned(u16, groups.peek() orelse "", 10) catch 0;
-                    color_operands = switch (mode) {
-                        5 => 2,
-                        2 => 4,
-                        else => 0,
-                    };
-                }
+                // operands, and one cut short takes only itself.
+                if (head.len == group.len) color_operands = theme.semicolonColorOperands(groups.rest());
                 continue;
             },
             else => {},
@@ -3960,6 +3963,25 @@ test "with colors off, raw bytes keep their text and emphasis and lose every col
     }
 }
 
+test "with colors off, a 38, 48, or 58 cut short takes only itself, as applySgr reads it" {
+    const cases = [_]struct { in: []const u8, out: []const u8 }{
+        .{ .in = "\x1b[58;2;1;2mx", .out = "\x1b[2;1;2mx" },
+        .{ .in = "\x1b[38;2;1;2mx", .out = "\x1b[2;1;2mx" },
+        .{ .in = "\x1b[48;2;1;2mx", .out = "\x1b[2;1;2mx" },
+        .{ .in = "\x1b[38;5mx", .out = "\x1b[5mx" },
+        // An empty operand is there, so `58;5;` takes it.
+        .{ .in = "\x1b[4;58;5;mx", .out = "\x1b[4mx" },
+        // An operand with a colon is no semicolon operand.
+        .{ .in = "\x1b[38;2;1:2;3;4mx", .out = "\x1b[2;1:2;3;4mx" },
+    };
+    for (cases) |case| {
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        _ = try writeRawStyles(&out.writer, .no_colors, case.in, case.in.len);
+        try testing.expectEqualStrings(case.out, out.written());
+    }
+}
+
 // From #6048's review (FXC-4316): an OSC 8 with no second `;` links
 // nothing on the terminal, but the neutral writer dropped it as a link.
 test "with styles off, an OSC 8 that the terminal reads as no link passes as any other sequence" {
@@ -3969,6 +3991,10 @@ test "with styles off, an OSC 8 that the terminal reads as no link passes as any
         .{ .in = "a\x1b]8;\x07b", .none = "a\x1b]8;\x07b" },
         .{ .in = "a\x1b]8;;https://a.example\x07b\x1b]8;;\x07c", .none = "abc" },
         .{ .in = "a\x1b]8;id=1;https://a.example/b;c\x1b\\b\x1b]8;;\x1b\\c", .none = "abc" },
+        // From #6516's deep review (FXC-4757): a whole OSC 8 that opens no
+        // link must not stop the links after it from being taken out.
+        .{ .in = "a\x1b]8;id=1\x07b\x1b]8;;https://a.example\x07c\x1b]8;;\x07d", .none = "a\x1b]8;id=1\x07bcd" },
+        .{ .in = "a\x1b]8;id=1\x1b\\b\x1b]8;;https://a.example\x1b\\c\x1b]8;;\x1b\\d", .none = "a\x1b]8;id=1\x1b\\bcd" },
     };
     for (cases) |case| {
         for ([_]RawStyles{ .none, .no_colors }) |styles| {
@@ -4002,6 +4028,30 @@ test "with styles off, an OSC 8 ends at its BEL or ST, past an ESC inside it" {
             try testing.expectEqualStrings(want, out.written());
             try testing.expectEqual(want.len, written);
         }
+    }
+}
+
+// From #6186's deep review (FXC-4608): each OSC 8 opener that no BEL or ST
+// ends read on to the end of the bytes, so many of them took quadratic time.
+// Twice the openers read at most twice the bytes.
+test "with styles off, many OSC 8 openers that nothing ends are read in linear time" {
+    for ([_]RawStyles{ .none, .no_colors }) |styles| {
+        var read: [2]usize = undefined;
+        for ([_]usize{ 2048, 4096 }, 0..) |openers, index| {
+            var in: std.ArrayList(u8) = .empty;
+            defer in.deinit(testing.allocator);
+            try in.append(testing.allocator, 'a');
+            for (0..openers) |_| try in.appendSlice(testing.allocator, link_rows.osc8_prefix ++ ";x");
+            var out: std.Io.Writer.Allocating = .init(testing.allocator);
+            defer out.deinit();
+            const before = test_osc8_read_bytes;
+            const written = try writeRawStyles(&out.writer, styles, in.items, in.items.len);
+            read[index] = test_osc8_read_bytes - before;
+            try testing.expectEqualStrings(in.items, out.written());
+            try testing.expectEqual(in.items.len, written);
+        }
+        errdefer std.debug.print("{t}: {d} bytes read for 2048 openers, {d} for 4096\n", .{ styles, read[0], read[1] });
+        try testing.expect(read[1] <= 2 * read[0] + 64);
     }
 }
 

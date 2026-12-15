@@ -10,6 +10,7 @@ const link_rows = @import("../../core/shared/link_rows.zig");
 const assistant_pacer = @import("../assistant/pacer.zig");
 const assistant_wrap = @import("assistant_wrap.zig");
 const transcript_blocks = @import("transcript_blocks.zig");
+const build_checkpoint = @import("build_checkpoint.zig");
 
 const Allocator = std.mem.Allocator;
 const TranscriptEntry = transcript_blocks.TranscriptEntry;
@@ -91,6 +92,24 @@ pub fn renderRows(
     cols: u16,
     styles: transcript_blocks.Styles,
 ) ![]u8 {
+    return renderRowsInterruptible(alloc, markdown, cols, styles, null) catch |err| switch (err) {
+        // With no checkpoint it polls for no input.
+        error.InputPending => unreachable,
+        else => |other| other,
+    };
+}
+
+/// `renderRows` that counts its work for `checkpoint`: the bytes of the
+/// Markdown before it parses them, then each entry's render (R2.1,
+/// FXC-4617).
+pub fn renderRowsInterruptible(
+    alloc: Allocator,
+    markdown: []const u8,
+    cols: u16,
+    styles: transcript_blocks.Styles,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) ![]u8 {
+    try build_checkpoint.consume(checkpoint, markdown.len);
     var collector = Collector{ .alloc = alloc };
     defer collector.deinit();
 
@@ -120,7 +139,7 @@ pub fn renderRows(
     try processor.flushWithCompletions(alloc, &out, completions);
     try collector.flushText(&out);
 
-    const rendered = try transcript_blocks.renderEntriesToBytes(alloc, collector.entries.items, cols, styles);
+    const rendered = try transcript_blocks.renderEntriesToBytesInterruptible(alloc, collector.entries.items, cols, styles, checkpoint);
     defer alloc.free(rendered);
     return alloc.dupe(u8, trimBlankEdgeRows(rendered));
 }
