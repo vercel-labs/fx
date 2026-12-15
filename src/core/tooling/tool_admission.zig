@@ -678,7 +678,7 @@ fn preflightPreparedFileMutation(
     // or rule stands in for it (`control_file_targets.zig`). A settings change needs the person only when it changes
     // an authority key, which only the prepared change can tell.
     const control = targets.control_file;
-    const whole_control_file = control == .person_only or control == .agents_unchecked;
+    const whole_control_file = control == .person_only or control == .unchecked;
 
     const policy_result = if (request.permission_mode == .yolo)
         try permissions.authorizePreparedFileMutationTargets(arena, &targets)
@@ -719,7 +719,12 @@ fn preflightPreparedFileMutation(
     // settings change whose read needs a prompt waits for a person, as any such change does.
     if (control != .none and !request.person_can_answer and !request.prepare_permission_identity) {
         if (whole_control_file) {
-            return .{ .tool_failure = try control_file_targets.noPersonRefusal(arena, policy_targets.canonical_target_path) };
+            return .{ .tool_failure = try control_file_targets.noPersonRefusal(
+                arena,
+                request.workspace_root,
+                control,
+                policy_targets.canonical_target_path,
+            ) };
         }
         if (read_requires_prompt) {
             input_owned = false;
@@ -773,7 +778,7 @@ fn preflightPreparedFileMutation(
     };
     const control_file = switch (control) {
         .none => false,
-        .person_only, .agents_unchecked => true,
+        .person_only, .unchecked => true,
         .settings => try control_file_targets.settingsChangeNeedsPerson(
             arena,
             switch (authorization.prepared.?.preimage) {
@@ -783,7 +788,7 @@ fn preflightPreparedFileMutation(
             authorization.prepared.?.after_content,
         ),
     };
-    authorization.control_file = control_file;
+    authorization.control_file = if (control_file) control else .none;
     if (request.session_permission_state) |state| {
         // As for any other call, a key lost to out of memory, which a failed
         // write into memory also is, would skip a saved deny.
@@ -1805,10 +1810,12 @@ fn resolveFileMutationPreflightAdmission(
             // Only a person changes a control file: no hook, bypass, or review answers for them. A subagent's prompt
             // goes to its parent, whose own check of the call comes here again, only in a tree a person answers.
             // Where no one can ask a person, the change does not run.
-            if (authorization.control_file) {
+            if (authorization.control_file != .none) {
                 if (personCanAnswer(input) and authorization.prepared != null) break :blk .{ .prompt = .{ .authorization = authorization } };
                 break :blk .{ .resolved = .{ .tool_failure = try control_file_targets.noPersonRefusal(
                     arena,
+                    input.workspace_root,
+                    authorization.control_file,
                     authorization.policy_targets.canonical_target_path,
                 ) } };
             }
@@ -2908,7 +2915,7 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
             const read_disclosure_only = authorization.read_disclosure_required and
                 authorization.approval_intent == .equality_disclosure;
             // A user's PermissionRequest hook answers in place of a person when it can, but not for a control file.
-            const hook_verdict = if (authorization.control_file)
+            const hook_verdict = if (authorization.control_file != .none)
                 null
             else
                 permissionRequestVerdictOf(input, arena, call, request_view.label);
@@ -2968,7 +2975,7 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
             };
             defer response.deinit();
             // A person's Always for a control file allows this change only: no grant stands in for their next answer.
-            if (authorization.control_file and response.decision == .always) response.decision = .once;
+            if (authorization.control_file != .none and response.decision == .always) response.decision = .once;
             if (response.decision == .once) {
                 authorization.approved_once_grants = try exactFileMutationGrants(
                     arena,
