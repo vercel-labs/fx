@@ -1244,6 +1244,75 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
+// FXC-4091: a real crash between Enter and the worker. fx dies by SIGKILL while a /fast hook check holds two prompts,
+// before the worker has either, and the next launch of the same profile gives both back in the composer, in order and
+// once, with no request to the model (`tests/tla/submit_gate/SubmitRecord.tla` KeptAcrossCrash, RestoredOnce,
+// RestoredInOrder, NoAutoSend). Enter then sends them in one request, and the resume withdrew their old records.
+test.skipIf(!tmuxAvailable())(
+  "prompts held by a /fast hook check come back in the composer once after fx is killed during the wait",
+  async () => {
+    const fixture = makeFixture();
+    const gate = join(fixture.workspace, "fast-kill-gate-open");
+    const trace = join(fixture.root, "fx-trace.log");
+    writeProjectHooks(fixture, configChangeHooks("fast-waiter", `while [ ! -f '${gate}' ]; do sleep 0.05; done`));
+    await trust(fixture, "fast-waiter");
+    const first = await launchFastCapable(fixture, [fakeGatewayFinalText("earlier answer")], { FX_TRACE_LOG: trace });
+    await first.session.waitForText("full access ·", TIMEOUT);
+    await first.session.sendText("earlier prompt");
+    await first.session.waitForReplyAndTurnEnd("earlier answer", TIMEOUT);
+    const id = onlySessionId(fixture.home);
+
+    await first.session.sendText("/fast");
+    await first.session.waitForText("Checking hooks for the setting change", 5_000);
+    await first.session.sendText("first killed prompt");
+    await untilChange(fixture.root, () => traced(trace, "pending_prompt_awaiting_hook_check"));
+    await first.session.sendText("second killed prompt");
+    await first.session.waitForText("┋ second killed prompt", 3_000);
+    expect(openAcceptedTexts(fixture.home, id)).toEqual(["first killed prompt", "second killed prompt"]);
+
+    process.kill(first.session.processPid(), "SIGKILL");
+    expect(await first.session.waitForSessionEnd(TIMEOUT)).toBe(true);
+    // The hook fx started outlives the kill; the gate lets it end.
+    writeFileSync(gate, "");
+    await first.session.kill();
+    first.gateway.stop();
+    shell = null;
+    expect(first.gateway.requestCount()).toBe(1);
+
+    const second = await launchGateway(
+      fixture,
+      startFakeGateway([fakeGatewayFinalText("relaunch answer")], { models: () => fastCatalog }),
+      {},
+      id,
+    );
+    const restored = await second.session.waitForPane(
+      (pane) => pane.includes("2 prompts you sent before fx stopped were not delivered. They are back in the composer."),
+      TIMEOUT,
+    );
+    const rows = restored.split("\n");
+    const firstRow = rows.findIndex((row) => /^┃ first killed prompt\s*$/.test(row));
+    const secondRow = rows.findIndex((row) => /^┃ second killed prompt\s*$/.test(row));
+    expect(firstRow).toBeGreaterThanOrEqual(0);
+    expect(secondRow).toBeGreaterThan(firstRow);
+    expect(count(await second.session.captureFullScrollback(), "first killed prompt")).toBe(1);
+    expect(second.gateway.requestCount()).toBe(0);
+    expect(openAcceptedTexts(fixture.home, id)).toEqual([]);
+
+    await second.session.sendKeys("Enter");
+    await second.session.waitForReplyAndTurnEnd("relaunch answer", TIMEOUT);
+    expect(second.gateway.requestCount()).toBe(1);
+    const body = second.gateway.requests[0]!.body;
+    expect(body.indexOf("first killed prompt")).toBeGreaterThanOrEqual(0);
+    expect(body.indexOf("first killed prompt")).toBeLessThan(body.indexOf("second killed prompt"));
+    expect(acceptedLineCounts(fixture.home, id)).toMatchObject({
+      "first killed prompt": { accepted: 1, delivered: 0, withdrawn: 1 },
+      "second killed prompt": { accepted: 1, delivered: 0, withdrawn: 1 },
+    });
+    expect(readFileSync(join(fixture.root, "stderr.log"), "utf8")).toBe("");
+  },
+  TEST_TIMEOUT,
+);
+
 // FXC-4084: a held prompt keeps all of a paste larger than a log line takes, which its record keeps as a blob, and
 // an image attached to a held prompt keeps its snapshot. A copy taken while the check waits gives both back, and
 // sends them only when the person does.

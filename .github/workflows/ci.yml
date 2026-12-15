@@ -1623,7 +1623,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         if: needs.ci-need.outputs.subagent == 'true'
-      - name: Model-check subagent messages, turn cancel, session writes, live sessions, and accepted input
+      - name: Model-check subagent messages, turn cancel, session writes, live sessions, accepted input, and the submit gate
         if: needs.ci-need.outputs.subagent == 'true'
         run: |
           set -euo pipefail
@@ -1633,6 +1633,7 @@ jobs:
           tests/tla/subagent/check.sh steer-queue stop-message main-mail main-mail-acp main-mail-handoff quiet-relay wait-nudge turn-stop view-waits-design-a view-waits-chart question-route
           tests/tla/turn_cancel/check.sh design-a design-b full-today full-reserved
           tests/tla/session/check.sh session-write session-write-witness-added-during-write session-write-witness-waits session-write-witness-relisted live-holds live-simulate live-witness-stale live-witness-idle-parent live-witness-open-fails-on-scan accepted-design-a accepted-design-a2 accepted-design-b
+          tests/tla/submit_gate/check.sh design design-held-starts record-design
 
   tla-subagent-drivers:
     name: TLA+ subagent and session-write drivers
@@ -2105,6 +2106,7 @@ jobs:
             tests/tla/session_title/check.sh
             tests/tla/session_usage/check.sh
             tests/tla/subagent/check.sh
+            tests/tla/submit_gate/check.sh
             tests/tla/talker/check.sh
             tests/tla/task_snapshot/check.sh
             tests/tla/team_readiness/check.sh

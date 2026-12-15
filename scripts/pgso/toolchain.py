@@ -114,6 +114,7 @@ class Toolchain:
     host_arch: str
     ir_merge_similar: pathlib.Path = IR_MERGE_SIMILAR_SCRIPT
     ir_cold_pre_minsize: pathlib.Path = IR_COLD_PRE_MINSIZE_SCRIPT
+    llvm_mc: pathlib.Path | None = None
 
     @classmethod
     def discover(
@@ -150,6 +151,7 @@ class Toolchain:
         for name in (
             "opt",
             "llc",
+            "llvm-mc",
             "llvm-profdata",
             "llvm-ar",
             "llvm-nm",
@@ -212,4 +214,5 @@ class Toolchain:
             host_arch=host_arch,
             ir_merge_similar=IR_MERGE_SIMILAR_SCRIPT,
             ir_cold_pre_minsize=IR_COLD_PRE_MINSIZE_SCRIPT,
+            llvm_mc=llvm_tools["llvm-mc"],
         )

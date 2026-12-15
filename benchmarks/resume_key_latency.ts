@@ -10,6 +10,11 @@
 // a terminal it owns. Each key's time runs from its write to the first
 // output that holds it. `--fx` opens the session with another fx build, such
 // as one from main, to compare. Prints one JSON line.
+//
+// Measure a release build, from `zig build -Doptimize=ReleaseFast`: a Debug
+// build prepares the scrollback of a `--log-mb` session so slowly that its
+// output stops for seconds, the wait for the last question ends too early,
+// and the first key times out.
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";

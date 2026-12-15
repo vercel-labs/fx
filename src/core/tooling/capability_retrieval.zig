@@ -120,13 +120,16 @@ pub const Page = struct {
     }
 
     /// Returns an owned continuation cursor after the retained prefix. Null
-    /// means the retained prefix reaches the final match.
+    /// means the retained prefix reaches the final match, or keeps none: a
+    /// cursor after no match would start this same page again, so a caller
+    /// could never get past it.
     pub fn cursorAfter(
         self: Page,
         alloc: Allocator,
         retained_count: usize,
     ) (Allocator.Error || error{InvalidRetainedCount})!?[]u8 {
         if (retained_count > self.matches.len) return error.InvalidRetainedCount;
+        if (retained_count == 0) return null;
         const next_offset = std.math.add(usize, self.start_offset, retained_count) catch
             return error.InvalidRetainedCount;
         if (next_offset >= self.total_matches) return null;
@@ -1017,6 +1020,36 @@ test "inventory cursor partitions twenty eight tools without gaps" {
     }
     try std.testing.expectEqual(@as(usize, 28), total_seen);
     for (seen) |value| try std.testing.expect(value);
+}
+
+test "a page offers a cursor only after a match it keeps, so every cursor moves on" {
+    const alloc = std.testing.allocator;
+    const query = try lexical_relevance.prepare("");
+    var documents: [3]Document = undefined;
+    const names = [_][]const u8{ "mcp_datadog_a", "mcp_datadog_b", "mcp_datadog_c" };
+    for (&documents, names) |*document, name| document.* = .{
+        .identities = .{ name, "" },
+        .stable_key = name,
+        .primary = .{ "datadog", name, "", "" },
+    };
+    const request: Request = .{ .query = &query, .kind = .mcp, .server = "datadog", .limit = 2 };
+    var first = try retrieve(alloc, request, .mcp, &documents);
+    defer first.deinit(alloc);
+    try std.testing.expect(try first.cursorAfter(alloc, 0) == null);
+    const cursor = (try first.cursorAfter(alloc, 1)).?;
+    defer alloc.free(cursor);
+
+    var next = request;
+    next.cursor = cursor;
+    var second = try retrieve(alloc, next, .mcp, &documents);
+    defer second.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), second.start_offset);
+    // A cursor that keeps no match would start this same page again.
+    try std.testing.expect(try second.cursorAfter(alloc, 0) == null);
+    const last = (try second.cursorAfter(alloc, 1)).?;
+    defer alloc.free(last);
+    try std.testing.expectEqualStrings(cursor[0 .. cursor.len - 1], last[0 .. last.len - 1]);
+    try std.testing.expectEqual(@as(u8, '2'), last[last.len - 1]);
 }
 
 test "cursor is bound to request and catalog fingerprint" {
