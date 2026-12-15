@@ -8191,7 +8191,7 @@ fn formatGroupBlock(
     counted_messages: []bool,
     focused_entry_id: ?u32,
     collapse_tool_calls: bool,
-    live_group: bool,
+    may_grow: bool,
     cols: u16,
     style: SummaryStyle,
     styles: transcript_blocks.Styles,
@@ -8204,7 +8204,7 @@ fn formatGroupBlock(
     errdefer out.deinit();
     // writeGroupBlock has no cleanup of its own, so its many failure points
     // share this one; each `try` here would repeat the cleanup in the binary.
-    const header = try writeGroupBlock(alloc, scratch_state.allocator(), &out.writer, &lines, entries, status_indices, details, detail_indices, output_sources, summary, wait_messages, counted_messages, focused_entry_id, collapse_tool_calls, live_group, cols, style, styles);
+    const header = try writeGroupBlock(alloc, scratch_state.allocator(), &out.writer, &lines, entries, status_indices, details, detail_indices, output_sources, summary, wait_messages, counted_messages, focused_entry_id, collapse_tool_calls, may_grow, cols, style, styles);
     const bytes = if (collapse_tool_calls) try alloc.dupe(u8, header) else try out.toOwnedSlice();
     errdefer alloc.free(bytes);
     return .{ .bytes = bytes, .lines = try lines.toOwnedSlice(alloc) };
@@ -8213,8 +8213,9 @@ fn formatGroupBlock(
 /// Writes a group's header and, unless `collapse_tool_calls`, its rows to
 /// `out`, and their provenance to `lines`. `wait_messages` are the messages
 /// the group's waits took (`joinWaitChain`); `counted_messages` says which of
-/// them a row counts (`countWaitMessages`). `live_group` says whether core
-/// grouped the calls, so later calls can still join them (`groupStaysOpen`).
+/// them a row counts (`countWaitMessages`). `may_grow` says whether later
+/// calls can still join them: core grouped them, and no reply shows after
+/// the entries (`groupStaysOpen`).
 /// Returns the header, which lives in `scratch`.
 fn writeGroupBlock(
     alloc: std.mem.Allocator,
@@ -8231,7 +8232,7 @@ fn writeGroupBlock(
     counted_messages: []bool,
     focused_entry_id: ?u32,
     collapse_tool_calls: bool,
-    live_group: bool,
+    may_grow: bool,
     cols: u16,
     style: SummaryStyle,
     styles: transcript_blocks.Styles,
@@ -8244,7 +8245,7 @@ fn writeGroupBlock(
     try joinRepeatedRows(scratch, &rows);
     // A group whose only calls name nothing yet shows nothing until they do.
     if (rows.items.len == 0 and unshown.count() > 0) return "";
-    const group_open = live_group and groupStaysOpen(entries, status_indices, details, detail_indices);
+    const group_open = may_grow and groupStaysOpen(entries, status_indices, details, detail_indices);
     if (group_open and rows.items.len > 0) rows.items[rows.items.len - 1].group_open = true;
     var tally: StoryTally = .{ .search_sites = &search_sites, .group_open = group_open };
     var focused_in_group = false;
@@ -10660,6 +10661,7 @@ pub fn buildStyledFocused(
         cols,
         focused_entry_id,
         collapse_tool_calls,
+        false,
         style,
         styles,
         null,
@@ -10669,6 +10671,9 @@ pub fn buildStyledFocused(
     };
 }
 
+/// The compact projection of `entries`. `reply_follows` says whether the
+/// screen shows the model's reply after them, from the assistant tail, which
+/// closes every group (`groupStaysOpen`).
 pub fn buildStyledFocusedInterruptible(
     alloc: std.mem.Allocator,
     entries: []const TranscriptEntry,
@@ -10676,17 +10681,19 @@ pub fn buildStyledFocusedInterruptible(
     cols: u16,
     focused_entry_id: ?u32,
     collapse_tool_calls: bool,
+    reply_follows: bool,
     style: SummaryStyle,
     styles: transcript_blocks.Styles,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !Projection {
-    return buildWithStyleAndStats(
+    return buildProjection(
         alloc,
         entries,
         details,
         cols,
         focused_entry_id,
         collapse_tool_calls,
+        reply_follows,
         style,
         styles,
         .compact,
@@ -10718,6 +10725,23 @@ fn buildWithStyleAndStats(
     stats: ?*BuildStats,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !Projection {
+    return buildProjection(alloc, entries, details, cols, focused_entry_id, collapse_tool_calls, false, style, styles, mode, stats, checkpoint);
+}
+
+fn buildProjection(
+    alloc: std.mem.Allocator,
+    entries: []const TranscriptEntry,
+    details: []const ToolDetailRecord,
+    cols: u16,
+    focused_entry_id: ?u32,
+    collapse_tool_calls: bool,
+    reply_follows: bool,
+    style: SummaryStyle,
+    styles: transcript_blocks.Styles,
+    mode: ProjectionMode,
+    stats: ?*BuildStats,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !Projection {
     var projection: Projection = .{};
     errdefer projection.deinit(alloc);
     var detail_indices: std.AutoHashMapUnmanaged(u32, usize) = .empty;
@@ -10737,7 +10761,7 @@ fn buildWithStyleAndStats(
     // fillProjection has no cleanup of its own, so its many failure points,
     // such as each checkpoint tick, share this one; each `try` here would
     // repeat the cleanup in the binary.
-    try fillProjection(alloc, &projection, &detail_indices, presentation_group_indices, &presentation_groups, &presentation_group_by_id, entries, details, cols, focused_entry_id, collapse_tool_calls, style, styles, mode, stats, checkpoint);
+    try fillProjection(alloc, &projection, &detail_indices, presentation_group_indices, &presentation_groups, &presentation_group_by_id, entries, details, cols, focused_entry_id, collapse_tool_calls, reply_follows, style, styles, mode, stats, checkpoint);
     return projection;
 }
 
@@ -10974,6 +10998,7 @@ fn fillProjection(
     cols: u16,
     focused_entry_id: ?u32,
     collapse_tool_calls: bool,
+    reply_follows: bool,
     style: SummaryStyle,
     styles: transcript_blocks.Styles,
     mode: ProjectionMode,
@@ -11145,7 +11170,7 @@ fn fillProjection(
                 counted_messages,
                 focused_entry_id,
                 collapse_tool_calls,
-                true,
+                !reply_follows,
                 cols,
                 style,
                 styles,

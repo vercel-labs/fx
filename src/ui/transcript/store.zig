@@ -3047,8 +3047,10 @@ pub const tail_entry_id: u32 = std.math.maxInt(u32);
 
 /// Replaces the assistant tail with `entries`. Takes ownership of `entries`.
 pub fn setAssistantTail(self: anytype, alloc: Allocator, entries: []TranscriptEntry) void {
+    const was_shown = self.assistant_tail.items.len > 0;
     freeAssistantTail(self, alloc);
     self.assistant_tail = .fromOwnedSlice(entries);
+    noteTailShownChange(self, was_shown);
     requestTranscriptPaint(self);
 }
 
@@ -3056,7 +3058,17 @@ pub fn setAssistantTail(self: anytype, alloc: Allocator, entries: []TranscriptEn
 pub fn clearAssistantTail(self: anytype, alloc: Allocator) void {
     if (self.assistant_tail.items.len == 0) return;
     freeAssistantTail(self, alloc);
+    noteTailShownChange(self, true);
     requestTranscriptPaint(self);
+}
+
+/// A shown tail closes the tool group before it, which then reads as ended
+/// (`tool_group_projection.zig` `groupStaysOpen`), so the tail's coming or
+/// going notes the last entry, and that group projects again.
+fn noteTailShownChange(self: anytype, was_shown: bool) void {
+    if (comptime !@hasField(@TypeOf(self.*), "notebook")) return;
+    if (was_shown == (self.assistant_tail.items.len > 0)) return;
+    derived.noteAt(&self.notebook, self.notebook.entries.items.len -| 1);
 }
 
 /// Frees the assistant tail without a paint request.
