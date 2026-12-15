@@ -8325,6 +8325,32 @@ test "size rejections retry with fewer images only while images remain" {
     try std.testing.expect(loweredRequestByteLimit(33_829_735) < 33_829_735);
 }
 
+fn isHumanPrompt(job: QueuedPrompt) bool {
+    return job.author == .user and job.mail == .none and !job.delivery.isContinuation() and !isResumedRequest(job);
+}
+
+test "short response style distinguishes the current human prompt from reports and resume notes" {
+    var job: QueuedPrompt = .{
+        .author = .user,
+        .prompt = @constCast("Résumé"),
+        .images = &.{},
+        .model = @constCast("model"),
+        .api_key = @constCast("key"),
+        .permission_mode = .auto,
+        .history = &.{},
+        .grants = &.{},
+    };
+    try std.testing.expect(isHumanPrompt(job));
+    job.author = .child;
+    try std.testing.expect(!isHumanPrompt(job));
+    job.author = .user;
+    job.resumed.request = .{};
+    try std.testing.expect(!isHumanPrompt(job));
+    job.resumed.request = null;
+    job.delivery = .continuation;
+    try std.testing.expect(!isHumanPrompt(job));
+}
+
 /// fx never asks a model to extend an assistant message, and models without
 /// prefill support reject that shape. Returns `source` unchanged, or an
 /// `arena` copy ending with a host continuation when history projection left
@@ -10346,6 +10372,7 @@ fn processQueuedPromptInner(
             session_runtime.resumedRequestNote(resumed_history)
         else
             job.prompt,
+        .human_prompt = isHumanPrompt(job),
         .images = job.images,
         .effort_update = finalization.effort_update,
     };
@@ -12837,7 +12864,11 @@ fn processQueuedPromptLoop(
             const image_projection = try runtime_gateway_step.projectToolImageMessages(overlay_arena, materialized_messages, image_choice.tool_images, job.agent_settings.max_tool_result_bytes);
             // Saved turns keep steering without its envelope; the model gets it
             // back as the live update it saw when the turn took it.
-            const steering_messages = try runtime_execution_memory.rewrapRestoredSteering(overlay_arena, image_projection.messages);
+            const steering_messages = try runtime_execution_memory.projectUserMessages(
+                overlay_arena,
+                image_projection.messages,
+                config.origin == .root and job.agent_settings.respond_style_short,
+            );
             // After the steering rewrap, which recognizes a parent's steering
             // by how its text starts.
             const located_messages = try image_attachments.noteAttachmentLocations(overlay_arena, steering_messages);
