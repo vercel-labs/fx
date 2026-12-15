@@ -744,6 +744,18 @@ class CiTests(RepoTestCase):
         self.assertEqual(1, self.ci([], "no lines"))
         self.assert_shown_safely(f"- lane check: src/host/{HOSTILE_SHOWN}.zig: creates src/host/, a new fx-architect v2 folder; {lane.HOW_TO_FIX}")
 
+    def test_planted_lane_error_is_one_escaped_line(self) -> None:
+        # git's error names the revision, with a right-to-left override that
+        # git writes as it is, and spans lines; the lane CLI's show_error
+        # shows it the same way.
+        lines, failures = run.lane_report(self.repo.root, "nope\u202e", self.head)
+        self.assertEqual(["lane check: cannot run"], lines)
+        self.assertEqual(1, len(failures))
+        self.assertTrue(failures[0].startswith("lane check: git diff failed: "), failures)
+        self.assertIn("nope\\u202e", failures[0])
+        self.assertIn("\\x0a", failures[0])
+        self.assertFalse(any(char in failures[0] for char in "\u202e\n"), failures)
+
     def test_planted_architecture_pull_request_with_a_hostile_name_shows_it_escaped(self) -> None:
         self.repo.stage(f"docs/{HOSTILE_NAME}.txt", "x\n")
         self.head = self.repo.commit_index()
