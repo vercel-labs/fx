@@ -473,11 +473,11 @@ class ActionStepTests(unittest.TestCase):
 
 
 COMPARE_STEP = "Compare binary sizes"
-# macOS runners run `shell: bash` steps with /bin/bash 3.2, where "${a[@]}" of
-# an empty array is an unbound variable under `set -u`. Only the guarded form
-# expands to nothing there.
-UNGUARDED_ARRAY = re.compile(r"\$\{\w+\[@\]\}")
-GUARDED_ARRAY = re.compile(r"\$\{(\w+)\[@\]\+\"\$\{\1\[@\]\}\"\}")
+# macOS runners run `shell: bash` steps with /bin/bash 3.2, where "${a[@]}" or
+# "${a[*]}" of an empty array is an unbound variable under `set -u`. Only the
+# guarded form expands to nothing there.
+UNGUARDED_ARRAY = re.compile(r"\$\{\w+\[[@*]\]\}")
+GUARDED_ARRAY = re.compile(r"\$\{(\w+)\[([@*])\]\+\"\$\{\1\[\2\]\}\"\}")
 FAKE_PYTHON = "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"$ARGS_FILE\"\n"
 
 
@@ -521,15 +521,39 @@ def run_compare_step(shell: str, tmp: pathlib.Path, event: str, label: str, chan
     return args_file.read_text(encoding="utf-8").split("\0")[:-1]
 
 
+def unguarded_array_expansions(script: str) -> list[str]:
+    """Each whole-array expansion in `script` that bash 3.2 refuses for an
+    empty array under `set -u`."""
+    return UNGUARDED_ARRAY.findall(GUARDED_ARRAY.sub("", script))
+
+
+class UnguardedArrayTests(unittest.TestCase):
+    def test_only_the_quoted_guarded_form_passes(self) -> None:
+        self.assertEqual([], unguarded_array_expansions('run ${args[@]+"${args[@]}"}'))
+        self.assertEqual([], unguarded_array_expansions('run ${args[*]+"${args[*]}"}'))
+        for script in (
+            'run "${args[@]}"',
+            'run "${args[*]}"',
+            "run ${args[@]+${args[@]}}",
+            "run ${args[*]+${args[*]}}",
+        ):
+            with self.subTest(script=script):
+                self.assertNotEqual([], unguarded_array_expansions(script))
+
+
 class CompareStepShellTests(unittest.TestCase):
+    def shells(self) -> list[str]:
+        shells = bash_shells()
+        self.assertTrue(shells, "no bash to run the step's script with")
+        return shells
+
     def test_array_expansions_are_guarded_for_macos_bash(self) -> None:
         action = REPORT_ACTION_PATH.read_text(encoding="utf-8")
         script = run_script(action_step(action, COMPARE_STEP), "      ")
-        unguarded = UNGUARDED_ARRAY.findall(GUARDED_ARRAY.sub("", script))
-        self.assertEqual([], unguarded, 'write ${name[@]+"${name[@]}"} for macOS bash 3.2')
+        self.assertEqual([], unguarded_array_expansions(script), 'write ${name[@]+"${name[@]}"} for macOS bash 3.2')
 
     def test_push_without_extra_arguments_runs_in_every_bash(self) -> None:
-        for shell in bash_shells():
+        for shell in self.shells():
             with self.subTest(shell=shell), tempfile.TemporaryDirectory(prefix="fx-binary-size-") as tmp:
                 args = run_compare_step(shell, pathlib.Path(tmp), "push", "false", "")
                 self.assertEqual(["-m", "scripts.binary_size"], args[:2])
@@ -538,12 +562,26 @@ class CompareStepShellTests(unittest.TestCase):
                 self.assertEqual("--output-json", args[args.index("push") + 1])
 
     def test_pull_request_passes_the_label_and_the_changed_files(self) -> None:
-        for shell in bash_shells():
+        for shell in self.shells():
             with self.subTest(shell=shell), tempfile.TemporaryDirectory(prefix="fx-binary-size-") as tmp:
                 changed = str(pathlib.Path(tmp) / "changed files.txt")
                 args = run_compare_step(shell, pathlib.Path(tmp), "pull_request", "true", changed)
                 at = args.index("pull_request") + 1
                 self.assertEqual(["--growth-label", "--changed-files", changed, "--output-json"], args[at : at + 4])
+
+
+class NoShellTests(unittest.TestCase):
+    def test_the_step_tests_fail_when_no_bash_is_found(self) -> None:
+        # The deep review of #6503: with no bash, the loops ran nothing and passed.
+        with unittest.mock.patch(f"{__name__}.bash_shells", return_value=[]):
+            for name in (
+                "test_push_without_extra_arguments_runs_in_every_bash",
+                "test_pull_request_passes_the_label_and_the_changed_files",
+            ):
+                with self.subTest(name=name):
+                    result = unittest.TestResult()
+                    CompareStepShellTests(name).run(result)
+                    self.assertEqual(1, len(result.failures), result.failures)
 
 
 class BinarySizeWorkflowTests(unittest.TestCase):
