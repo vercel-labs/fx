@@ -4663,7 +4663,9 @@ test "a subagent's toolbox menu reads the mode chosen on its own screen under th
     };
     defer app.main_agent.child_run.?.deinit(alloc);
 
-    _ = try Runtime(ScreenModeApp).toolboxMcpMenu(&app, &app.main_agent, arena_state.allocator());
+    const menu = try Runtime(ScreenModeApp).toolboxMcpMenu(&app, &app.main_agent, arena_state.allocator());
+    // A first menu reads the tool names under the rules taken above.
+    _ = menu.tools.?.read(arena_state.allocator(), menu.servers);
 
     // Full access, set under the lock, reads no MCP rules.
     try std.testing.expectEqual(@as(?usize, 0), app.menu_rule_count);
