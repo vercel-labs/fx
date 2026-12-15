@@ -1664,6 +1664,33 @@ test("an image prompt its first worker could not start runs from the log with th
   await agent.close();
 });
 
+test("a prompt and a steer keep what their caller sent, however the caller changes it after the call", async () => {
+  const { agent, seen } = recordingAgent(await durabilityFor());
+  try {
+    const session = agent.session();
+    const block = { type: "text", text: "as sent" };
+    const turn = session.prompt([block], { messageId: "turn-sent" });
+    block.text = "changed";
+    await turn.result;
+    // A block whose text reads differently each time is read once.
+    let reads = 0;
+    const shifting = { type: "text", get text() { reads += 1; return reads === 1 ? "first read" : "later read"; } };
+    await session.prompt([shifting], { messageId: "turn-getter" }).result;
+    assert.deepEqual(seen, [[{ type: "text", text: "as sent" }], [{ type: "text", text: "first read" }]], "each turn ran what its caller sent");
+    const steerBlock = { type: "text", text: "steer as sent" };
+    const steering = session.steer([steerBlock], { messageId: "steer-sent" });
+    steerBlock.text = "changed";
+    await steering;
+    const entries = await (await agent[Symbol.for("libfx.durableInternals")].openLog(session.id)).read();
+    const inputOf = (id) => entries.find(({ entry }) => entry.k === "input" && entry.messageId === id)?.entry.input;
+    assert.deepEqual(inputOf("turn-sent"), [{ type: "text", text: "as sent" }]);
+    assert.deepEqual(inputOf("turn-getter"), [{ type: "text", text: "first read" }]);
+    assert.deepEqual(inputOf("steer-sent"), [{ type: "text", text: "steer as sent" }], "the log holds the steer as sent");
+  } finally {
+    await agent.close();
+  }
+});
+
 test("an image block is read once, so the log holds what was checked", async () => {
   const { agent, seen } = recordingAgent(await durabilityFor());
   const session = agent.session();

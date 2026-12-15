@@ -134,16 +134,18 @@ const persistenceImages = Symbol.for("libfx.persistenceImages");
 const byteView = (value) => (value instanceof ArrayBuffer ? new Uint8Array(value)
   : ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : null);
 
-// A prompt's input as the queue and the log hold it: JSON, so image data is
-// base64 text. With `named`, the session stores each image in its image
-// store and the log names it (`storePromptImages`); `images` says whether any
-// image has data to store.
+// A prompt's or steer's input as the queue and the log hold it: JSON, so
+// image data is base64 text. With `named`, the session stores each image in
+// its image store and the log names it (`storePromptImages`); `images` says
+// whether any image has data to store. `kind` names the input in its error.
 //
-// Each image block is copied once and only the copy is read, since an
-// accessor can return something else the next time it is read, and the log
-// must hold what was checked. The blocks are walked by index for the same
+// The input is read once, by this call, and only the copy it returns is read
+// after: an accessor can return something else the next time it is read, and
+// a caller can change its blocks once the call returns, but the log must hold
+// what was checked and what the caller sent. Each image block is copied
+// before its data is checked, and the blocks are walked by index for the same
 // reason: an Array subclass can make map() return anything. Pure.
-function promptInputForLog(input, { named = false } = {}) {
+function inputForLog(input, { named = false, kind = "prompt" } = {}) {
   let images = false;
   const blocks = [];
   for (let index = 0; index < input.length; index += 1) {
@@ -153,11 +155,11 @@ function promptInputForLog(input, { named = false } = {}) {
       continue;
     }
     const image = { ...block };
-    if (image.data !== undefined && typeof image.data !== "string") throw new TypeError("a durable prompt carries image data as a base64 string");
+    if (image.data !== undefined && typeof image.data !== "string") throw new TypeError(`a durable ${kind} carries image data as a base64 string`);
     if (typeof image.data === "string") images = named;
     blocks.push(image);
   }
-  return { input: blocks, images };
+  return { input: jsonSnapshot(blocks), images };
 }
 
 // Stores each image a prompt's input holds in the session's image store,
@@ -3277,7 +3279,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
           // them; a prompt aborted before the call stores nothing, so it
           // keeps them as base64.
           const named = !aborted;
-          const stored = Array.isArray(input) ? promptInputForLog(input, { named }) : { input, images: false };
+          const stored = Array.isArray(input) ? inputForLog(input, { named }) : { input, images: false };
           // The copy the log will hold is what is checked: a getter can't
           // show the check one value and the log another.
           admit(stored.input);
@@ -3455,20 +3457,18 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
           if (typeof input === "string" ? input.length === 0 : !Array.isArray(input) || input.length === 0) {
             throw new TypeError("steer input must be a non-empty string or array of content blocks");
           }
-          if (Array.isArray(input) && input.some((block) => block?.type === "image" && block.data !== undefined && typeof block.data !== "string")) {
-            throw new TypeError("a durable steer carries image data as a base64 string");
-          }
+          const sent = Array.isArray(input) ? inputForLog(input, { named: true, kind: "steer" }) : { input, images: false };
           if (steerOptions === null || typeof steerOptions !== "object") throw new TypeError("steer options must be an object");
           const messageId = steerOptions.messageId ?? newId("str");
           if (!validId(messageId)) throw new TypeError(`messageId must be ${idRule}`);
-          admit(input);
+          admit(sent.input);
           // A steer's images go in the session's image store before the steer
           // that names them, as a prompt's do; storing one again under its
           // name is harmless, so a retry needs no check.
-          let named = input;
-          if (Array.isArray(input) && input.some((block) => block?.type === "image" && typeof block.data === "string")) {
+          let named = sent.input;
+          if (sent.images) {
             const { created, id: sessionId } = await resolved;
-            named = await storePromptImages((await created.session(sessionId)).images, input);
+            named = await storePromptImages((await created.session(sessionId)).images, sent.input);
             if (closed) throw new Error(`${label} is closed`);
           }
           await send({ type: "steer", messageId, input: named });
