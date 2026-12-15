@@ -514,10 +514,10 @@ function makePeerTurn(home: string, id: string, turn: number, options: { opening
   expect(joined).toBe(options.busy === undefined ? 0 : 1);
 }
 
-test("a linked session's messages keep their sender and stay the peer's, never the user's, when a resume reads them back idle and busy", async () => {
+test("a linked session's messages keep their sender and stay the peer's, never the user's, when a resume reads them back idle and busy, with Intercom off", async () => {
   const fixture = createFixture("fx-saved-peer-attribution-");
   mkdirSync(join(fixture.home, ".fx"), { recursive: true });
-  writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {} }));
+  writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", permission: {}, experimental: { intercom: false } }));
   const marker = join(fixture.workspace, "reviewed-marker");
   const gateway = startFakeGateway(
     [
@@ -577,9 +577,11 @@ test("a linked session's messages keep their sender and stay the peer's, never t
   }
 }, TIMEOUT * 4);
 
-test.skipIf(!tmuxAvailable())("a resumed screen shows a linked session's messages as the peer's, and a stopped turn a peer opened starts no work, while the person's does", async () => {
-  for (const author of ["peer", "user"] as const) {
+test.skipIf(!tmuxAvailable())("a resumed screen shows a linked session's messages as the peer's, and a stopped turn a peer opened starts no work with Intercom off or on, while the person's does", async () => {
+  for (const [author, intercom] of [["peer", false], ["peer", true], ["user", false]] as const) {
     const fixture = createFixture("fx-saved-peer-replay-");
+    mkdirSync(join(fixture.home, ".fx"), { recursive: true });
+    writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({ experimental: { intercom } }));
     const gateway = startFakeGateway([
       fakeGatewayFinalText("FIRST_ANSWER"),
       fakeGatewayToolCall("call-read-1", "read_file", { path: "README.md" }),
@@ -637,7 +639,7 @@ test.skipIf(!tmuxAvailable())("a resumed screen shows a linked session's message
       rmSync(fixture.root, { recursive: true, force: true });
     }
   }
-}, TIMEOUT * 4);
+}, TIMEOUT * 6);
 
 test("a v1 event whose text is a list of bytes damages the session, which stays as v1 saved it", async () => {
   // The fixture as v1 wrote it, then its message as bytes: "ok" and a
