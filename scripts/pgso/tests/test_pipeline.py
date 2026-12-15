@@ -402,9 +402,13 @@ class PgsoPipelineTests(unittest.TestCase):
         ):
             self.assertIn(flag, command)
         self.assertNotIn("-no_deduplicate", command)
-        original = candidate_link_argv(self.toolchain, self.paths)
+        probe_paths = dataclasses.replace(
+            self.paths, profile_use_object=self.paths.candidate / "runtime-probe.o"
+        )
+        expected_probe_base = candidate_link_argv(self.toolchain, probe_paths)
         probe = candidate_runtime_probe_argv(self.toolchain, self.paths)
-        self.assertEqual(original, tuple(arg for arg in probe if arg != "-###"))
+        self.assertEqual(expected_probe_base, tuple(arg for arg in probe if arg != "-###"))
+        self.assertNotIn(str(self.paths.profile_use_object), probe)
         self.assertEqual(1, probe.count("-###"))
         self.assertIn("-O2", probe)
         self.assertIn("-s", probe)
@@ -1630,7 +1634,7 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
                 f"{self.paths.profile_use_bitcode} -o "
                 f"{self.paths.profile_use_object}",
                 "probe cc -### -target aarch64-macos -O2 -Wl,-dead_strip -s "
-                f"{self.paths.profile_use_object} -o "
+                f"{self.paths.candidate / 'runtime-probe.o'} -o "
                 f"{self.paths.candidate_binary} -lc",
                 f"ar t {runtime}",
                 f"ar x {runtime}",

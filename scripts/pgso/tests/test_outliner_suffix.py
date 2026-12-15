@@ -380,6 +380,208 @@ _cold_alias = _cold_internal
         ):
             pgso_pipeline._record_outliner_suffix_fallback(paths, "test reason")
 
+    def test_macos_runtime_probe_never_passes_candidate_object(self) -> None:
+        from scripts.pgso import macos, platforms
+
+        paths = PipelinePaths.create(self.root / "mac-probe")
+        paths.profile_use_object.write_bytes(b"candidate-obj")
+        paths.profile_use_ir.write_text("", encoding="utf-8")
+        paths.merged_profile.write_bytes(b"profile")
+        paths.control_binary.parent.mkdir(parents=True, exist_ok=True)
+        paths.control_binary.write_bytes(b"control")
+        runtime = self.root / "libcompiler_rt.a"
+        runtime.write_bytes(b"archive")
+        sdk_dir = self.root / "darwin-sdk"
+        sdk_dir.mkdir()
+        (sdk_dir / "libSystem.tbd").write_text("targets: [ arm64-macos ]\n", encoding="utf-8")
+
+        def write_tool(name: str, body: str) -> pathlib.Path:
+            tool = self.root / name
+            tool.write_text(f"#!/usr/bin/env python3\n{body}\n", encoding="utf-8")
+            tool.chmod(0o755)
+            return tool
+
+        seen: dict[str, list[str]] = {}
+        probe_seen_path = self.root / "probe_argv.json"
+        ld_seen_path = self.root / "ld_argv.json"
+        zig = write_tool(
+            "zig-mock",
+            f"import json, pathlib, sys\n"
+            f"pathlib.Path({str(probe_seen_path)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+            f"if {str(paths.profile_use_object)!r} in sys.argv:\n"
+            f"    sys.stderr.write('error: ARM64_RELOC_ADDEND followed by ARM64_RELOC_BRANCH26\\n')\n"
+            f"    sys.exit(1)\n"
+            f"print('zig ld -platform_version macos 15.0.0 27.0 {runtime}')\n",
+        )
+        otool = write_tool(
+            "otool-mock",
+            "print('Load command 0\\n  cmd LC_BUILD_VERSION\\n  platform 1\\n  minos 15.0\\n  sdk 27.0\\n"
+            "Load command 1\\n  cmd LC_MAIN\\n  stacksize 1000000\\n')",
+        )
+        ar = write_tool(
+            "ar-mock",
+            "import pathlib, sys\n"
+            "if sys.argv[1] == 't': print('compiler_rt_zcu.o')\n"
+            "elif sys.argv[1] == 'x': pathlib.Path('compiler_rt_zcu.o').write_bytes(b'rt')\n",
+        )
+        profdata = write_tool(
+            "profdata-mock",
+            "import pathlib, sys\npathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_text('# Ordered 1 functions\\n# fx\\nmain\\n')",
+        )
+        nm = write_tool("nm-mock", "print('_main T 0 0')")
+        link_map = f"# Object files:\n[ 1] {paths.profile_use_object}\n# Sections:\n0x1000 0x8 __TEXT __text\n# Symbols:\n0x1000 0x8 [ 1] _main\n"
+        apple_ld = write_tool(
+            "ld-mock",
+            f"import json, pathlib, sys\n"
+            f"pathlib.Path({str(ld_seen_path)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+            f"pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'linked')\n"
+            f"pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_text({link_map!r})\n",
+        )
+        noop = write_tool("noop-mock", "pass")
+        tools = types.SimpleNamespace(
+            apple_ld=apple_ld, apple_ld_version="ld64-test", otool=otool, strip=noop, codesign=noop,
+            sdk=sdk_dir, sdk_version="15.5", zig_darwin_sdk=sdk_dir, zig_sdk_version="27.0",
+        )
+        tc = Toolchain(
+            zig=zig, llvm_bin=self.root, opt=noop, llc=noop, llvm_mc=noop,
+            llvm_profdata=profdata, llvm_ar=ar, llvm_nm=nm, llvm_link=noop,
+            llvm_split=noop, clang=noop, libllvm=noop, ir_size=noop,
+            platform=platforms.for_target("aarch64-macos"), tools=tools, profile_runtime=noop,
+            zig_version="0.17.1", llvm_version="22.1.8",
+            target="aarch64-macos", host_arch="arm64",
+        )
+        self.assertNotIn(str(paths.profile_use_object), macos.candidate_runtime_probe_argv(tc, paths))
+        macos._link_temporal_candidate(tc, paths)
+        probe_argv = json.loads(probe_seen_path.read_text(encoding="utf-8"))
+        ld_argv = json.loads(ld_seen_path.read_text(encoding="utf-8"))
+        self.assertNotIn(str(paths.profile_use_object), probe_argv)
+        self.assertIn(str(paths.profile_use_object), ld_argv)
+        self.assertFalse((paths.candidate / "runtime-probe.o").exists())
+
+    def test_macos_link_path_accepts_addend_branch26_object_without_fallback(self) -> None:
+        from scripts.pgso import macos, platforms
+
+        llvm_bin = _find_llvm_bin()
+        zig_bin = shutil.which("zig")
+        if llvm_bin is None or zig_bin is None:
+            self.skipTest("real LLVM 22 llvm-mc and zig are required for ARM64_RELOC_ADDEND probe test")
+
+        asm = """\
+\t.section __TEXT,__text,regular,pure_instructions
+\t.globl _main
+_main:
+\tstp x29, x30, [sp, #-16]!
+\tbl _OUTLINED_FUNCTION_1
+\tmov w0, #0
+\tldp x29, x30, [sp], #16
+\tret
+_OUTLINED_FUNCTION_0:
+\tadd x0, x0, #1
+\tmov x1, #5
+\tret
+\t; -- End function
+_OUTLINED_FUNCTION_1:
+\tmov x1, #5
+\tret
+\t; -- End function
+.subsections_via_symbols
+"""
+        paths = PipelinePaths.create(self.root / "mac-addend")
+        raw_s = self.root / "addend_raw.s"
+        rew_s = self.root / "addend_rew.s"
+        raw_s.write_text(asm, encoding="utf-8")
+        summary = outliner_suffix.rewrite_assembly(raw_s, rew_s, is_macos=True)
+        self.assertEqual(1, summary["rewritten_helpers"])
+        subprocess.run(
+            [
+                str(llvm_bin / "llvm-mc"),
+                "-triple=aarch64-apple-macosx15.0.0",
+                "-mcpu=apple-m1",
+                "-filetype=obj",
+                str(rew_s),
+                "-o",
+                str(paths.profile_use_object),
+            ],
+            check=True,
+            capture_output=True,
+        )
+
+        # Directly probing the rewritten object with real `zig cc -###` reproduces the zld error.
+        direct = subprocess.run(
+            [
+                zig_bin, "cc", "-###", "-target", "aarch64-macos", "-O2",
+                "-Wl,-dead_strip", "-s", str(paths.profile_use_object),
+                "-o", str(paths.candidate_binary), "-lc",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(0, direct.returncode)
+        self.assertIn("ARM64_RELOC_ADDEND", direct.stderr)
+
+        # Read the real zig platform/SDK version so our stub contract matches the host zig.
+        zig_probe_stub = self.root / "check_ver.c"
+        zig_probe_stub.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+        zig_probe_obj = self.root / "check_ver.o"
+        subprocess.run([zig_bin, "cc", "-c", "-target", "aarch64-macos", "-O2", str(zig_probe_stub), "-o", str(zig_probe_obj)], check=True)
+        ver_out = subprocess.run(
+            [zig_bin, "cc", "-###", "-target", "aarch64-macos", "-O2", "-Wl,-dead_strip", "-s", str(zig_probe_obj), "-o", str(self.root / "v"), "-lc"],
+            check=True, capture_output=True, text=True,
+        )
+        import re as _re
+        m_pv = _re.search(r"-platform_version macos (\d+(?:\.\d+)+) (\d+(?:\.\d+)+)", ver_out.stdout + "\n" + ver_out.stderr)
+        self.assertIsNotNone(m_pv)
+        minos, sdk_ver = m_pv.group(1), m_pv.group(2)
+
+        paths.merged_profile.write_bytes(b"profile")
+        paths.profile_use_ir.write_text("", encoding="utf-8")
+        paths.control_binary.parent.mkdir(parents=True, exist_ok=True)
+        paths.control_binary.write_bytes(b"control")
+        sdk_dir = self.root / "darwin-sdk2"
+        sdk_dir.mkdir()
+        (sdk_dir / "libSystem.tbd").write_text("targets: [ arm64-macos ]\n", encoding="utf-8")
+
+        def write_tool(name: str, body: str) -> pathlib.Path:
+            tool = self.root / name
+            tool.write_text(f"#!/usr/bin/env python3\n{body}\n", encoding="utf-8")
+            tool.chmod(0o755)
+            return tool
+
+        otool = write_tool(
+            "otool-real",
+            f"print('Load command 0\\n  cmd LC_BUILD_VERSION\\n  platform 1\\n  minos {minos}\\n  sdk {sdk_ver}\\n"
+            f"Load command 1\\n  cmd LC_MAIN\\n  stacksize 1000000\\n')",
+        )
+        profdata = write_tool(
+            "profdata-real",
+            "import pathlib, sys\npathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_text('# Ordered 1 functions\\n# fx\\nmain\\n')",
+        )
+        link_map = f"# Object files:\n[ 1] {paths.profile_use_object}\n# Sections:\n0x1000 0x10 __TEXT __text\n# Symbols:\n0x1000 0x10 [ 1] _main\n"
+        apple_ld = write_tool(
+            "ld-real",
+            f"import pathlib, sys\n"
+            f"assert {str(paths.profile_use_object)!r} in sys.argv\n"
+            f"pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'linked')\n"
+            f"pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_text({link_map!r})\n",
+        )
+        noop = write_tool("noop-real", "pass")
+        tools = types.SimpleNamespace(
+            apple_ld=apple_ld, apple_ld_version="ld64-test", otool=otool, strip=noop, codesign=noop,
+            sdk=sdk_dir, sdk_version="15.5", zig_darwin_sdk=sdk_dir, zig_sdk_version=sdk_ver,
+        )
+        tc = Toolchain(
+            zig=pathlib.Path(zig_bin), llvm_bin=llvm_bin, opt=noop, llc=noop, llvm_mc=llvm_bin / "llvm-mc",
+            llvm_profdata=profdata, llvm_ar=llvm_bin / "llvm-ar", llvm_nm=llvm_bin / "llvm-nm",
+            llvm_link=noop, llvm_split=noop, clang=noop, libllvm=noop, ir_size=noop,
+            platform=platforms.for_target("aarch64-macos"), tools=tools, profile_runtime=noop,
+            zig_version="0.17.1", llvm_version="22.1.8",
+            target="aarch64-macos", host_arch="arm64",
+        )
+        # Must succeed through real `zig cc -###` without raising or falling back.
+        macos._link_temporal_candidate(tc, paths)
+        self.assertTrue(paths.candidate_binary.is_file())
+        self.assertFalse((paths.candidate / "runtime-probe.o").exists())
+
     def test_discovery_never_uses_shared_temp_folder(self) -> None:
         shared = {pathlib.Path("/tmp"), pathlib.Path("/var/tmp"), pathlib.Path(tempfile.gettempdir())}
         with (
