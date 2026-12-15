@@ -104,7 +104,7 @@ pub fn streamModelCompletion(
         if (observed) |call| call.emit(.{ .model_end = .{ .id = call.id, .error_name = @errorName(err), .cancelled = err == error.Cancelled or request.cancel_flag.load(.seq_cst) } });
         // A call cancelled or timed out after it streamed output keeps when
         // that output arrived.
-        runtime_telemetry.recordGatewayCallMetricWithDiagnostics(request.model, provider.trace_name, started_at_ms, 0, 0, 0, 0, request.trace_ctx, @errorName(err), "", .{}, .{
+        runtime_telemetry.recordGatewayCallMetricWithDiagnostics(request.model, provider.trace_name, started_at_ms, 0, 0, null, null, request.trace_ctx, @errorName(err), "", .{}, .{
             .first_output_ms = firstOutputMs(started_at_ms, observed_events.first_output_at_ms),
         });
         return err;
@@ -593,6 +593,9 @@ test "the trace names the provider of a finished and a failed call" {
         try std.testing.expectEqual(network_metrics.NetworkCallKind.gateway, call.kind);
     }
     try std.testing.expect(calls[1].isError());
+    // A call that ended in an error got no reply, so it reported no usage.
+    try std.testing.expectEqual(@as(?u32, null), calls[1].input_tokens);
+    try std.testing.expectEqual(@as(?u32, null), calls[1].output_tokens);
 }
 
 /// The provider's words for `/trace`, clipped the way fx shows them, with

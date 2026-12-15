@@ -35,10 +35,20 @@ describe("toolbox A/B helpers", () => {
     const main = request(["read_file", "toolbox"], usage(10, 0));
     // A tool placement can move read_file behind toolbox.
     const placed = request(["shell", "toolbox"], usage(10, 0));
-    const reviewer = request(["permission_decision", "read_prior_result"], usage(5, 0));
+    // The safety reviewer offers one of its two tools per request, never both.
+    const deciding = request(["permission_decision"], usage(5, 0));
+    const reading = request(["read_prior_result"], usage(5, 0));
     const title = { seq: ++seq, path: "/v4/ai/language-model", body: { prompt: [], tools: [] }, usage: null };
     const untooled = { seq: ++seq, path: "/v4/ai/language-model", body: { prompt: [] }, usage: null };
-    expect(mainAgentRequests([main, placed, reviewer, title, untooled])).toEqual([main, placed]);
+    // The proxy records a GET, such as the model catalog, with no body.
+    const catalog = { seq: ++seq, path: "/v1/models", body: null, usage: null };
+    expect(mainAgentRequests([main, placed, deciding, reading, title, untooled, catalog])).toEqual([main, placed]);
+  });
+
+  test("a recorded body whose tools are not a list of tool objects is skipped or kept, never a crash", () => {
+    const notList = { seq: ++seq, path: "/v4/ai/language-model", body: { prompt: [], tools: "shell" }, usage: null };
+    const nullTool = { seq: ++seq, path: "/v4/ai/language-model", body: { prompt: [], tools: [null, { name: "shell" }] }, usage: null };
+    expect(mainAgentRequests([notList, nullTool])).toEqual([nullTool]);
   });
 
   test("a conversation is no evidence without a main-agent request or its usage, and the candidate's also fails on a wrong answer, an unclean exit, or a changed tool list", () => {
@@ -56,6 +66,11 @@ describe("toolbox A/B helpers", () => {
 
     const noUsage = summarize([request(["toolbox"], null), request(["toolbox"], usage(2, 8))]);
     expect(missingEvidence(noUsage)).toEqual(["1 main-agent request reported no usage"]);
+    const noUsageTwice = summarize([request(["toolbox"], null), request(["toolbox"], null)]);
+    expect(missingEvidence(noUsageTwice)).toEqual(["2 main-agent requests reported no usage"]);
+    // The reviewer's read round is not a main-agent request, so its tools are no second tool list.
+    const reviewed = summarize([request(["toolbox"], usage(10, 0)), request(["read_prior_result"], usage(5, 0)), request(["toolbox"], usage(2, 8))]);
+    expect(candidateFailures(reviewed)).toEqual([]);
     const totalOnly = summarize([request(["toolbox"], usage(10, 0)), request(["toolbox"], { total: 10, noCache: null, cacheRead: null, cacheWrite: null })]);
     expect(missingEvidence(totalOnly)).toEqual(["a later main-agent request did not report its input or cache reads"]);
 

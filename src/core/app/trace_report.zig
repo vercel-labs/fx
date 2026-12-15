@@ -54,7 +54,7 @@
 //!   or `ReleaseSmall`), `model`, `fast_mode`, `permission_mode`, `workspace`.
 //! - `current_state`: `session_id`, `session_dir`, `agent_step_limit`,
 //!   `effort`, `input_tokens`, `output_tokens`, `web_search_requests`,
-//!   `instances` (the open instances, each a chat); `auth`
+//!   `instances` (the number of open instances, each a chat); `auth`
 //!   {`source`, `refreshable`, `gateway_team`}; `process` {`pid`, `open_fds`,
 //!   and `memory` {`pid`, `ppid`, `rss_kib`, `vsz_kib`, `elapsed`, `stat`}, or
 //!   `memory_lines` with the `ps` output when it has another shape; `ps` gets
