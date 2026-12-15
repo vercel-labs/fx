@@ -1272,6 +1272,10 @@ fn authorizeBridgeBashTool(
         refused.* = .{ .bash_tool = .{ .ctx = ctx, .operation = operation, .tool_call = call, .refusal = text } };
         return .{ .allow = .{ .prepared = refused } };
     }
+    // Where the hook and profile checks of a bridged native tool go: the view (read_file's path)
+    // and ask (ask_user_question) operations, and the web operations. A PreToolUse hook runs
+    // with the direct call's tool name and arguments, and the session's configured tool set
+    // must allow the tool. Both wait for the shared hook and profile mechanism (U7 checks 1 and 2).
     const checked_ctx = switch (try checkNestedCall(ctx, arena, call, null)) {
         .allow => |allowed_ctx| allowed_ctx,
         .deny => |why| return .{ .deny = why },
@@ -1350,10 +1354,12 @@ fn bridgeRequestRefusal(
             // permissions so deny rules never leak whether a denied path is a folder or a FIFO.
             const path = tool_input.as(read_file_impl.Input).path;
             const target = pathing.resolveWorkspaceOrExternalPath(arena, ctx.workspace_root, path) catch |err| {
-                return tool_admission.permissionTargetResolutionFailureMessage(arena, call, err);
+                const failure = (try tool_admission.permissionTargetResolutionFailureMessageTexts(arena, call, err)) orelse return null;
+                return failure.model;
             };
             _ = std.Io.Dir.cwd().statFile(io_mod.getIo(), target, .{}) catch |err| {
-                return tool_admission.permissionTargetResolutionFailureMessage(arena, call, err);
+                const failure = (try tool_admission.permissionTargetResolutionFailureMessageTexts(arena, call, err)) orelse return null;
+                return failure.model;
             };
             return null;
         },
@@ -1863,23 +1869,23 @@ fn bashToolRowInfo(arena: Allocator, specs: tool_dispatch.Registry, operation: m
         },
         .ask => |req| .{
             .tool = "ask_user_question",
-            .action = try toolSpecRowAction(specs, "ask_user_question", try rowPath(arena, req.question)),
+            .action = try toolSpecRowAction(specs, "ask_user_question", try inlineRowTarget(arena, req.question)),
         },
         .view => |req| .{
             .tool = "read_file",
-            .action = try toolSpecRowAction(specs, "read_file", try rowPath(arena, req.path)),
+            .action = try toolSpecRowAction(specs, "read_file", try inlineRowTarget(arena, req.path)),
         },
         .web_fetch => |req| blk: {
             // Redact credentials and signed query values before building any row or saved summary (RULES.md R1.8, R4.8).
             const display_url = try url_reader.displayAlloc(arena, req.url);
             break :blk .{
                 .tool = "web_fetch",
-                .action = try toolSpecRowAction(specs, "web_fetch", try webRowTarget(arena, display_url)),
+                .action = try toolSpecRowAction(specs, "web_fetch", try inlineRowTarget(arena, display_url)),
             };
         },
         .web_search => |req| .{
             .tool = "web_search",
-            .action = try toolSpecRowAction(specs, "web_search", try webRowTarget(arena, req.query)),
+            .action = try toolSpecRowAction(specs, "web_search", try inlineRowTarget(arena, req.query)),
         },
     };
 }
@@ -2019,13 +2025,13 @@ fn runBridgeView(
                 .bytes = try arena.print("{f} is not a regular file. view takes an image file; list a folder with ls or rg --files.", .{text_utils.terminalSafe(path)}),
             };
         } else |err| {
-            if (try tool_admission.permissionTargetResolutionFailureMessage(arena, tool_call, err)) |msg| {
-                return .{ .status = .tool_error, .bytes = msg };
+            if (try tool_admission.permissionTargetResolutionFailureMessageTexts(arena, tool_call, err)) |failure| {
+                return .{ .status = .tool_error, .bytes = failure.model };
             }
         }
     } else |err| {
-        if (try tool_admission.permissionTargetResolutionFailureMessage(arena, tool_call, err)) |msg| {
-            return .{ .status = .tool_error, .bytes = msg };
+        if (try tool_admission.permissionTargetResolutionFailureMessageTexts(arena, tool_call, err)) |failure| {
+            return .{ .status = .tool_error, .bytes = failure.model };
         }
     }
     var result = try read_file_impl.call(dispatch_ctx, tool_input);
@@ -2875,8 +2881,9 @@ fn rowPath(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
     return (try text_utils.encodeTerminalSafe(arena, path, max_row_path_bytes)).bytes;
 }
 
-/// A web row's target, a URL or a query: one terminal-safe line, as the row shows it.
-fn webRowTarget(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+/// A row's target that holds outside text, such as a URL, a query, a path, or a question:
+/// one terminal-safe line, as the row shows it.
+fn inlineRowTarget(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     return (try text_utils.encodeTerminalSafeInline(arena, text, max_row_path_bytes)).bytes;
 }
 
@@ -3399,6 +3406,7 @@ test "a bridged view attaches the image it reads, and answers with its type and 
     const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-70", .{ .view = .{ .path = "img.png" } })) {
         .allow => |value| value,
         .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
     };
     const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-70", "read_file", "", allowed, &cancel);
 
@@ -3429,6 +3437,7 @@ test "a bridged view of a text file is a tool error with the next step, and atta
     const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-71", .{ .view = .{ .path = "notes.txt" } })) {
         .allow => |value| value,
         .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
     };
     const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-71", "read_file", "", allowed, &cancel);
 
@@ -3461,6 +3470,7 @@ test "a bridged view past the eighth image of one bash call is a tool error, and
     const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-72", .{ .view = .{ .path = "img.png" } })) {
         .allow => |value| value,
         .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
     };
     const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-72", "read_file", "", allowed, &cancel);
 
@@ -3544,6 +3554,7 @@ test "a bridged view of a missing file answers Path not found before its permiss
     const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-74", .{ .view = .{ .path = "missing.png" } })) {
         .allow => |value| value,
         .deny => return error.TestExpectedRefusalBeforeCheck,
+        .needs_turn => return error.TestExpectedRefusalBeforeCheck,
     };
     const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-74", "read_file", "", allowed, &cancel);
 
@@ -3570,6 +3581,7 @@ fn runBridgeViewOfPath(
     const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-80", .{ .view = .{ .path = path } })) {
         .allow => |value| value,
         .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
     };
     return runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-80", "read_file", "", allowed, &cancel);
 }
@@ -3809,6 +3821,7 @@ test "a bridged ask on a host with no question UI is refused before its permissi
     const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-81", .{ .ask = .{ .question = "Pick?", .options = &options } })) {
         .allow => |value| value,
         .deny => return error.TestExpectedRefusalBeforeCheck,
+        .needs_turn => return error.TestExpectedRefusalBeforeCheck,
     };
     const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-81", "ask_user_question", "", allowed, &cancel);
 
@@ -3830,6 +3843,7 @@ test "a bridged ask with a duplicate option label is refused with the question t
     const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-82", .{ .ask = .{ .question = "Pick?", .options = &options } })) {
         .allow => |value| value,
         .deny => return error.TestExpectedRefusalBeforeCheck,
+        .needs_turn => return error.TestExpectedRefusalBeforeCheck,
     };
     const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-82", "ask_user_question", "", allowed, &cancel);
 
@@ -3878,6 +3892,7 @@ test "a bridged ask answers with the person's choice as plain text" {
     const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-84", .{ .ask = .{ .question = "Pick?", .options = &options } })) {
         .allow => |value| value,
         .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
     };
 
     const answerer = try std.Thread.spawn(.{}, answerShownQuestion, .{ &rt.worker, "B" });
@@ -3902,6 +3917,7 @@ test "a bridged ask whose cancel flag is set is withdrawn, and the bash call get
     const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-85", .{ .ask = .{ .question = "Pick?", .options = &options } })) {
         .allow => |value| value,
         .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
     };
 
     const canceller = try std.Thread.spawn(.{}, cancelShownQuestion, .{ &rt.worker, &cancel });
@@ -5404,6 +5420,7 @@ test "a nested call of a tool with no permission contract is refused with its na
     switch (try checkNestedCall(rt.context(), arena, call, null)) {
         .allow => return error.TestExpectedDeny,
         .deny => |why| try std.testing.expect(std.mem.find(u8, why, "made_up_tool") != null),
+        .needs_person => return error.TestExpectedDeny,
     }
 }
 

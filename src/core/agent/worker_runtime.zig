@@ -5689,12 +5689,6 @@ pub const WorkerRuntime = struct {
         return true;
     }
 
-    pub fn cancelPendingQuestionBatch(self: *WorkerRuntime) bool {
-        self.worker_mutex.lockUncancelable(io_mod.getIo());
-        defer self.worker_mutex.unlock(io_mod.getIo());
-        return self.cancelPendingQuestionBatchLocked();
-    }
-
     pub fn cancelQuestionTicket(self: *WorkerRuntime, ticket: QuestionTicket) bool {
         if (ticket == 0) return false;
         self.worker_mutex.lockUncancelable(io_mod.getIo());
@@ -15902,7 +15896,7 @@ test "requestInteractiveCancel ends waiting questions and keeps the slot empty a
     const second_thread = try std.Thread.spawn(.{}, runQuestionRequest, .{ &second_state, &runtime, &second_entries });
     try waitForQuestionWaiters(&runtime);
 
-    runtime.requestInteractiveCancel();
+    runtime.requestInteractiveCancel(.ask);
     try runtime.submitQuestionBatchAnswer(alloc, null, null);
 
     const first_ended = testing_event.setInTime(&first_state.returned);

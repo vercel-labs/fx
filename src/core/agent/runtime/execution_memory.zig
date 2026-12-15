@@ -1472,13 +1472,13 @@ test "a host that draws images gets a view of each tool image, saved session or 
     const call = toolCall("call_preview", "mcp_design_preview", "{}");
 
     var plain = result_store.PreparedResult{ .model_output = "preview", .memory = .{ .tool_images = &images } };
-    try retainToolImages(arena, testImageConfig(&cancel), tool_result_limits.min_configured_tool_result_bytes, call, &plain);
+    try retainToolImages(arena, testImageConfig(&cancel), tool_result_limits.min_configured_tool_result_bytes, call, &plain, .{ .tools = &.{} });
     try std.testing.expectEqual(@as(usize, 0), plain.memory.tool_image_views.len);
 
     var config = testImageConfig(&cancel);
     config.tool_image_display = &display;
     var shown = result_store.PreparedResult{ .model_output = "preview", .memory = .{ .tool_images = &images } };
-    try retainToolImages(arena, config, tool_result_limits.min_configured_tool_result_bytes, call, &shown);
+    try retainToolImages(arena, config, tool_result_limits.min_configured_tool_result_bytes, call, &shown, .{ .tools = &.{} });
     try std.testing.expectEqual(@as(usize, 1), shown.memory.tool_image_views.len);
     try std.testing.expectEqual(@as(u32, 1200), shown.memory.tool_image_views[0].width_px);
     try std.testing.expectEqual(@as(u32, 675), shown.memory.tool_image_views[0].height_px);

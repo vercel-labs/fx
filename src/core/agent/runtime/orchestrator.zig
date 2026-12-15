@@ -17516,7 +17516,7 @@ fn processQueuedPromptLoop(
                     .status = .failure,
                     .model_output = denied_output,
                     .tool_result_memory = reviewFeedbackMemory(reason),
-                });
+                }, deps.tool_registry);
                 try runtime_tool_batch.appendToolResultContent(
                     arena,
                     &within_turn_suffix,

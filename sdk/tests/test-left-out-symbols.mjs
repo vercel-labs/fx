@@ -64,6 +64,23 @@ const leftOut = [
   "core.tooling.tool_runtime.runBridgeFileCall",
   "core.tooling.tool_runtime.failedBridgeFileRow",
   "core.tooling.tool_runtime.publishBridgeFileChange",
+  // Only a bash tool program sends the bridge's other bash-tool operations (skill, agent,
+  // web, view, and ask), so libfx leaves their handlers out too, under the same condition
+  // as the file handler (`bridge_bash_tool_operations` in src/core/tooling/tool_runtime.zig).
+  "core.tooling.tool_runtime.authorizeBridgeBashTool",
+  "core.tooling.tool_runtime.bridgeBashToolCall",
+  "core.tooling.tool_runtime.bridgeRequestRefusal",
+  "core.tooling.tool_runtime.runBridgeBashToolCall",
+  "core.tooling.tool_runtime.executeBridgeBashToolOperation",
+  "core.tooling.tool_runtime.runBridgeAsk",
+  "core.tooling.tool_runtime.runBridgeView",
+  "core.tooling.tool_runtime.runBridgeViewOfPath",
+  "core.tooling.tool_runtime.runBridgeWebFetch",
+  "core.tooling.tool_runtime.runBridgeWebSearch",
+  "core.tooling.tool_runtime.bridgeWebOutcome",
+  "core.tooling.tool_runtime.runBridgeSkillList",
+  "core.tooling.tool_runtime.runBridgeSkillOpen",
+  "core.tooling.tool_runtime.runBridgeAgentCall",
 ];
 
 const paths = process.argv.slice(2);

@@ -2206,15 +2206,9 @@ test "a command that leaves while its call waits for permission runs nothing" {
 test "two bridged asks queue on the prompt lock, and the second is checked only after the first request ends" {
     if (!supported) return error.SkipZigTest;
     const io = std.testing.io;
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    _ = arena_state.allocator();
     var tool: FakeTool = .{};
     tool.gate.store(true, .release);
-    const registration = try register(tool.capability());
-    var unregistered = false;
-    defer if (!unregistered) unregister(registration);
-    defer tool.gate.store(false, .release);
+    const registration = try register(tool.agentCapability(), null, "", .{});
     const variables = registration.environment();
     const address = try std.Io.net.UnixAddress.init(variables[0].value);
     const token = wire.parseToken(variables[1].value).?;
@@ -2227,21 +2221,28 @@ test "two bridged asks queue on the prompt lock, and the second is checked only 
     var first_writer = first.writer(io, &first_buffer);
     try wire.writeRequest(&first_writer.interface, token, .{ .ask = .{ .question = "First?", .options = &options } });
     try first_writer.interface.flush();
-    try waitAtLeast(io, &tool.bash_tool_authorize_calls, 1);
+    try waitForAtLeast(&tool.bash_tool_authorize_calls, 1);
 
-    // The second ask is admitted, then waits for that lock; its check cannot start before the first ends.
+    // The second ask waits for that lock while it is still authorizing, so its check cannot start before the first ends.
     const second = try address.connect(io);
     defer second.close(io);
     var second_buffer: [512]u8 = undefined;
     var second_writer = second.writer(io, &second_buffer);
     try wire.writeRequest(&second_writer.interface, token, .{ .ask = .{ .question = "Second?", .options = &options } });
     try second_writer.interface.flush();
-    try waitAtLeast(io, &bridge.admitted, 2);
+    try waitOnBridge(@as(usize, 2), struct {
+        fn done(want: usize) bool {
+            return entriesInLocked(.authorizing) == want;
+        }
+    }.done);
 
     tool.gate.store(false, .release);
-    try waitAtMost(io, &registration.in_use, 0);
-    unregister(registration);
-    unregistered = true;
+    try waitOnBridge(&registration.in_use, struct {
+        fn done(in_use: *u32) bool {
+            return in_use.* == 0;
+        }
+    }.done);
+    endCommandAndUnfollow(registration);
     try std.testing.expectEqual(@as(u32, 2), tool.bash_tool_authorize_calls.load(.acquire));
     // The second check began after the first call had run: the lock was held across it.
     try std.testing.expectEqual(@as(u32, 1), tool.calls_at_last_bash_check.load(.acquire));

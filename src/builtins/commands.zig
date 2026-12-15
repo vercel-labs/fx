@@ -1566,7 +1566,7 @@ test "fx tool help names web URL and search QUERY, and search lists its domain o
 
 test "fx tool help names view PATH" {
     if (!tool_bridge.supported) return error.SkipZigTest;
-    const spec = for (top_level_specs) |entry| {
+    const spec = for (top_level_specs_src) |entry| {
         if (entry.kind == .tool) break entry;
     } else unreachable;
     var has_view = false;

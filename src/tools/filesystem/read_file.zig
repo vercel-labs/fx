@@ -291,7 +291,6 @@ fn imageToolResult(
             "the image exceeds 8000 pixels per side";
         return try imageNotAttached(ctx, rel, mime_type, file_size, reason, save_smaller_copy_advice);
     }
-    const encoded_len = std.base64.standard.Encoder.calcSize(bytes.len);
     var text: std.Io.Writer.Allocating = .init(ctx.allocator);
     errdefer text.deinit();
     if (first_frame != null) {
