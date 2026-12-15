@@ -1155,6 +1155,12 @@ pub fn Runtime(comptime App: type) type {
             }
             const root_dir = app.control.root_dir orelse return false;
             const dirs = openSessionDirs(root_dir, session_id) catch |err| {
+                // The notice is main's, so the control dir stays on, and a
+                // later tick tries again, until main's screen can take it.
+                if (!AgentsRt.mainReachable(app)) {
+                    debug_trace.logf("control", "init_failed err={s} notice_deferred reason={s}", .{ @errorName(err), mainUnreachableReason(app) });
+                    return false;
+                }
                 debug_trace.logf("control", "init_failed err={s} control=off", .{@errorName(err)});
                 noteSetupFailed(app, root_dir, err);
                 // Off for the rest of the process, so no tick tries again.
@@ -1173,13 +1179,19 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        /// Says once that the control dir cannot be used (RULES.md R2.3).
+        /// Says once, on main's own transcript, that the control dir cannot be
+        /// used (RULES.md R1.8, R2.3). Call it only while `mainReachable`.
         fn noteSetupFailed(app: *App, root_dir: []const u8, err: anyerror) void {
             if (comptime !@hasDecl(App, "writeDomainNotice")) return;
             var buffer: [512]u8 = undefined;
             const body = std.mem.print(&buffer, "fx could not use the control dir {f} ({s}), so control through files is off for this session.", .{ text_utils.terminalSafe(root_dir), @errorName(err) }) catch "fx could not use the control dir, so control through files is off for this session.";
-            app.writeDomainNotice(.{ .topic = "control", .tone = .@"error", .body = body }, true) catch |write_err|
+            AgentsRt.writeNoticeForAgent(app, &app.main_agent, .{ .topic = "control", .tone = .@"error", .body = body }, true) catch |write_err|
                 debug_trace.logf("control", "init_failed_notice_failed err={s}", .{@errorName(write_err)});
+        }
+
+        /// Why `mainReachable` is false, for the trace.
+        fn mainUnreachableReason(app: *App) []const u8 {
+            return if (AgentsRt.firstOpen(app)) "scrollback_handoff_pending" else "first_instance_closed";
         }
 
         fn syncWaitFile(app: *App, session_id: []const u8) void {
@@ -1260,7 +1272,7 @@ pub fn Runtime(comptime App: type) type {
                 // Every command runs on main's screen (`applyCommand`), so
                 // the rest wait in inbox/ for a later poll while it cannot.
                 if (!AgentsRt.mainReachable(app)) {
-                    debug_trace.logf("control", "inbox_poll_deferred reason=scrollback_handoff_pending", .{});
+                    debug_trace.logf("control", "inbox_poll_deferred reason={s}", .{mainUnreachableReason(app)});
                     break;
                 }
                 processInboxFile(app, dirs, name);
