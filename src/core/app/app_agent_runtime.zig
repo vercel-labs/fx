@@ -668,12 +668,12 @@ pub fn Runtime(comptime App: type) type {
 
         const ToolboxMcpMenu = struct {
             servers: []const []const u8 = &.{},
-            tools: []const toolbox.ServerTools = &.{},
+            tools: ?toolbox.MenuTools = null,
         };
 
         /// What the toolbox menu of `agent`'s turn lists: the MCP servers the
-        /// agent may call, by name, and their tools its rules let it see. All
-        /// of it lives in `arena`. A subagent's come from its run's
+        /// agent may call, by name, and where a first menu reads their tools
+        /// its rules let it see. All of it lives in `arena`. A subagent's come from its run's
         /// admission, its captured MCP view and its rules under its own mode,
         /// as its calls are decided (`RULES.md` R4.3); a headless subagent's
         /// menu names the same servers (`subagent_agent_adapter.viewServerNames`).
@@ -692,9 +692,14 @@ pub fn Runtime(comptime App: type) type {
                     permissions.mcpRules(authority.mode, authority.rules)
                 else
                     try app_permission_runtime.Runtime(App).mcpRulesCopy(app, agent, arena);
-                menu.tools = app.mcpMenuTools(arena, menu.servers, menu_rules);
+                menu.tools = .{ .reader = .{ .context = app, .read_fn = readMenuTools }, .rules = menu_rules };
             }
             return menu;
+        }
+
+        fn readMenuTools(raw: *anyopaque, arena: Allocator, servers: []const []const u8, rules: types.PermissionRuleSet) []const toolbox.ServerTools {
+            const app: *App = @ptrCast(@alignCast(raw));
+            return app.mcpMenuTools(arena, servers, rules);
         }
 
         /// The profile of an instance that names its MCP servers; null otherwise.
@@ -840,7 +845,9 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             gateway_chat_url: []const u8,
         ) !?[]const u8 {
-            const ctx = try toolContext(app, agent, arena, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
+            var rules = std.heap.ArenaAllocator.init(app.alloc);
+            defer rules.deinit();
+            const ctx = try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
             // A wait, or a status that names no agent, concerns every
             // subagent this agent runs, so its row names them as its host
             // lists them now: `waiting for reviewer, builder`.
@@ -878,7 +885,9 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             gateway_chat_url: []const u8,
         ) !?types.CommandPlacement {
-            const ctx = try toolContext(app, agent, arena, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
+            var rules = std.heap.ArenaAllocator.init(app.alloc);
+            defer rules.deinit();
+            const ctx = try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
             return tool_admission.runCommandPlacement(ctx.admissionInput(), arena, call);
         }
 
@@ -964,7 +973,9 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             gateway_chat_url: []const u8,
         ) ![]const u8 {
-            const ctx = tool_runtime.withAdvertisedDynamicToolNames(try toolContext(app, agent, arena, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
+            var rules = std.heap.ArenaAllocator.init(app.alloc);
+            defer rules.deinit();
+            const ctx = tool_runtime.withAdvertisedDynamicToolNames(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
             return formatToolAction(ctx, arena, call, display_target, .active, null);
         }
 
@@ -984,7 +995,9 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             gateway_chat_url: []const u8,
         ) ![]const u8 {
-            const ctx = tool_runtime.withAdvertisedDynamicToolNames(try toolContext(app, agent, arena, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
+            var rules = std.heap.ArenaAllocator.init(app.alloc);
+            defer rules.deinit();
+            const ctx = tool_runtime.withAdvertisedDynamicToolNames(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
             return formatToolAction(ctx, arena, call, display_target, .completed, null);
         }
 
@@ -1005,7 +1018,9 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             gateway_chat_url: []const u8,
         ) ![]const u8 {
-            const ctx = tool_runtime.withAdvertisedDynamicToolNames(try toolContext(app, agent, arena, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
+            var rules = std.heap.ArenaAllocator.init(app.alloc);
+            defer rules.deinit();
+            const ctx = tool_runtime.withAdvertisedDynamicToolNames(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
             return formatToolAction(ctx, arena, call, display_target, .denied, label);
         }
 
@@ -1030,14 +1045,14 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             gateway_chat_url: []const u8,
         ) !command_admission.PermissionOutcome {
-            var ctx = tool_runtime.withAdvertisedDynamicToolNames(try toolContext(app, agent, arena, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
+            // The outcome holds nothing of the rules or approvals, so the copies end with the check.
+            var copy = std.heap.ArenaAllocator.init(app.alloc);
+            defer copy.deinit();
+            var ctx = tool_runtime.withAdvertisedDynamicToolNames(try toolContext(app, agent, copy.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
             applyCredentialLease(app, agent, &ctx, review_turn.credential, gateway_retry_count, gateway_chat_url);
             ctx.permission_review_turn = review_turn;
             ctx.mcp_review_schema_json = mcp_review_schema_json;
             const admission = ctx.admissionInputWithLiveAuthority(live_authority);
-            // The outcome holds nothing of the list, so the copy ends with the check.
-            var copy = std.heap.ArenaAllocator.init(app.alloc);
-            defer copy.deinit();
             const grants = mergeLiveGrants(app, agent, copy.allocator(), local_grants);
             return if (revalidation) |request| switch (request) {
                 .action => |action| tool_admission.revalidateLiveActionPermissionOutcome(
@@ -1075,11 +1090,11 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             gateway_chat_url: []const u8,
         ) !bool {
-            const ctx = try toolContext(app, agent, arena, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
-            const admission = ctx.admissionInputWithLiveAuthority(live_authority);
-            // The answer holds nothing of the list, so the copy ends with the check.
+            // The answer holds nothing of the rules or approvals, so the copies end with the check.
             var copy = std.heap.ArenaAllocator.init(app.alloc);
             defer copy.deinit();
+            const ctx = try toolContext(app, agent, copy.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url);
+            const admission = ctx.admissionInputWithLiveAuthority(live_authority);
             const grants = mergeLiveGrants(app, agent, copy.allocator(), local_grants);
             return tool_admission.instructionReadAllowed(admission, arena, path, permission_mode, grants);
         }
@@ -1104,11 +1119,14 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             gateway_chat_url: []const u8,
         ) !command_admission.PermissionOutcome {
+            // The outcome holds nothing of the rules or approvals, so the copies end with the check.
+            var copy = std.heap.ArenaAllocator.init(app.alloc);
+            defer copy.deinit();
             var ctx = tool_runtime.withAdvertisedDynamicToolNames(
                 try toolContext(
                     app,
                     agent,
-                    arena,
+                    copy.allocator(),
                     ignored_list_entries,
                     max_list_entries,
                     max_read_file_bytes,
@@ -1123,8 +1141,6 @@ pub fn Runtime(comptime App: type) type {
             applyCredentialLease(app, agent, &ctx, review_turn.credential, gateway_retry_count, gateway_chat_url);
             ctx.permission_review_turn = review_turn;
             const admission = ctx.admissionInputWithLiveAuthority(live_authority);
-            var copy = std.heap.ArenaAllocator.init(app.alloc);
-            defer copy.deinit();
             return tool_admission.requestPreparedFileMutationPermissionOutcome(
                 admission,
                 arena,
@@ -1149,7 +1165,9 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             gateway_chat_url: []const u8,
         ) !agent_runtime.ToolCallValidationTexts {
-            return tool_runtime.validateToolCallTexts(try toolContext(app, agent, arena, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), arena, call);
+            var rules = std.heap.ArenaAllocator.init(app.alloc);
+            defer rules.deinit();
+            return tool_runtime.validateToolCallTexts(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), arena, call);
         }
 
         /// The current definition of a live MCP tool the model called without
@@ -1168,7 +1186,9 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             gateway_chat_url: []const u8,
         ) !?tool_mcp_runtime.SelectedTool {
-            return tool_runtime.resolveUnselectedMcpTool(try toolContext(app, agent, arena, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), arena, name);
+            var rules = std.heap.ArenaAllocator.init(app.alloc);
+            defer rules.deinit();
+            return tool_runtime.resolveUnselectedMcpTool(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), arena, name);
         }
 
         /// Whether the tool `name` the model was shown is still the one `known`
@@ -1188,7 +1208,9 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             gateway_chat_url: []const u8,
         ) !tool_mcp_runtime.DefinitionSnapshot {
-            return tool_runtime.snapshotMcpDefinition(try toolContext(app, agent, arena, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), arena, name, known);
+            var rules = std.heap.ArenaAllocator.init(app.alloc);
+            defer rules.deinit();
+            return tool_runtime.snapshotMcpDefinition(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), arena, name, known);
         }
 
         pub fn checkToolAvailability(
@@ -1205,7 +1227,9 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             gateway_chat_url: []const u8,
         ) !?[]const u8 {
-            return tool_runtime.checkToolAvailability(try toolContext(app, agent, arena, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), arena, call);
+            var rules = std.heap.ArenaAllocator.init(app.alloc);
+            defer rules.deinit();
+            return tool_runtime.checkToolAvailability(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), arena, call);
         }
 
         pub fn mcpPermissionForCall(
@@ -1223,7 +1247,9 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             gateway_chat_url: []const u8,
         ) !?types.McpPermission {
-            const ctx = tool_runtime.withAdvertisedDynamicToolNames(try toolContext(app, agent, arena, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
+            var rules = std.heap.ArenaAllocator.init(app.alloc);
+            defer rules.deinit();
+            const ctx = tool_runtime.withAdvertisedDynamicToolNames(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
             return tool_admission.mcpPermissionForCall(ctx.admissionInput(), arena, call);
         }
 
@@ -1242,7 +1268,9 @@ pub fn Runtime(comptime App: type) type {
             gateway_retry_count: usize,
             gateway_chat_url: []const u8,
         ) ![]const u8 {
-            const ctx = tool_runtime.withAdvertisedDynamicToolNames(try toolContext(app, agent, arena, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
+            var rules = std.heap.ArenaAllocator.init(app.alloc);
+            defer rules.deinit();
+            const ctx = tool_runtime.withAdvertisedDynamicToolNames(try toolContext(app, agent, rules.allocator(), ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), advertised_dynamic_tool_names);
             return tool_admission.permissionTargetForCall(ctx.admissionInput(), arena, call);
         }
 
@@ -4470,21 +4498,42 @@ test "the toolbox menu filters MCP tools by its own copy of the rules, which an 
         .action = .allow,
     }};
     app.reload_rules = try types.dupePermissionRuleSet(alloc, .{ .rules = @constCast(&reloaded) });
-    app.agent().worker.worker_cancel_requested.store(true, .seq_cst);
 
-    const job = try makeQueuedPrompt(alloc);
-    defer worker_runtime.freeQueuedPrompt(alloc, job);
-    try Runtime(FakeApp).processQueuedPrompt(&app, (&app).agent(), job, 1, test_gateway_chat_url, null);
-
-    var events = app.agent().worker.takeEvents();
-    defer events.deinit(std.heap.c_allocator);
-    defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+    // The turn's first menu reads the tool names after the rules were copied.
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const menu = try Runtime(FakeApp).toolboxMcpMenu(&app, (&app).agent(), arena_state.allocator());
+    _ = menu.tools.?.read(arena_state.allocator(), &.{"docs"});
 
     try std.testing.expectEqual(@as(usize, 1), app.menu_tools_calls);
     try std.testing.expect(!app.read_live_rules);
     try std.testing.expect(!app.reload_found_authority_held);
     try std.testing.expectEqualStrings("configured-deny", app.read_rule_patterns.items);
     try std.testing.expectEqualStrings("reloaded-allow", app.permission_engine.rules.rules[0].pattern);
+}
+
+test "tool callbacks keep results but not permission snapshots in the turn arena" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    const call: ToolCall = .{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
+    var plain = testing_allocator.TurnArena.init();
+    defer plain.deinit();
+    const expected = try app.describeToolAction(app.agent(), plain.allocator(), call);
+    _ = try app.validateToolCallTexts(app.agent(), plain.allocator(), call);
+
+    const rules = [_]types.PermissionRule{.{
+        .permission = @constCast("bash"),
+        .pattern = @constCast("unrelated"),
+        .action = .deny,
+    }};
+    app.permission_engine.rules = try types.dupePermissionRuleSet(alloc, .{ .rules = @constCast(&rules) });
+    var configured = testing_allocator.TurnArena.init();
+    defer configured.deinit();
+    const actual = try app.describeToolAction(app.agent(), configured.allocator(), call);
+    _ = try app.validateToolCallTexts(app.agent(), configured.allocator(), call);
+    try std.testing.expectEqualStrings(expected, actual);
+    try std.testing.expectEqual(plain.requested_bytes, configured.requested_bytes);
 }
 
 test "a main agent's tool call reads its own copy of the rules, which an allowlist reload during its MCP request cannot free" {
@@ -4584,6 +4633,8 @@ test "a subagent's toolbox menu lists only the MCP servers of its admission and 
     }
 
     const menu = try Runtime(FakeApp).toolboxMcpMenu(&app, app.agent(), arena_state.allocator());
+    // A first menu reads the tool names; a kept one never does.
+    _ = menu.tools.?.read(arena_state.allocator(), menu.servers);
 
     try std.testing.expectEqual(@as(usize, 1), menu.servers.len);
     try std.testing.expectEqualStrings("docs", menu.servers[0]);
@@ -4661,7 +4712,9 @@ test "a subagent's toolbox menu reads the mode chosen on its own screen under th
     };
     defer app.main_agent.child_run.?.deinit(alloc);
 
-    _ = try Runtime(ScreenModeApp).toolboxMcpMenu(&app, &app.main_agent, arena_state.allocator());
+    const menu = try Runtime(ScreenModeApp).toolboxMcpMenu(&app, &app.main_agent, arena_state.allocator());
+    // A first menu reads the tool names under the rules taken above.
+    _ = menu.tools.?.read(arena_state.allocator(), menu.servers);
 
     // Full access, set under the lock, reads no MCP rules.
     try std.testing.expectEqual(@as(?usize, 0), app.menu_rule_count);

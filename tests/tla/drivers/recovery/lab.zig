@@ -190,6 +190,7 @@ fn eventNamed(name: []const u8) ?recovery.Event {
     if (std.mem.eql(u8, name, "responding")) return .responding;
     if (std.mem.eql(u8, name, "succeeded")) return .succeeded;
     if (std.mem.eql(u8, name, "user_continue")) return .user_continue;
+    if (std.mem.eql(u8, name, "model_picked")) return .model_picked;
     if (std.mem.eql(u8, name, "sign_in_closed")) return .sign_in_closed;
     if (std.mem.eql(u8, name, "user_cancel")) return .user_cancel;
     if (std.mem.eql(u8, name, "closing")) return .closing;

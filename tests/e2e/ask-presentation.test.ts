@@ -130,6 +130,58 @@ function gatewayEnv(
   };
 }
 
+test("short response style keeps earlier prompts stable without changing saved text", async () => {
+  const { home, workspace } = createRoot();
+  mkdirSync(join(home, ".fx"));
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
+  writeFileSync(join(workspace, "note.txt"), "note");
+  const gateway = startFakeGateway([
+    fakeGatewayToolCall("read-note", "read_file", { path: "note.txt" }),
+    fakeGatewayFinalText("First answer."),
+    fakeGatewayFinalText("Second answer."),
+    fakeGatewayFinalText("Third answer."),
+    fakeGatewayFinalText("Fourth answer."),
+    fakeGatewayFinalText("Fifth answer."),
+  ]);
+  gateways.push(gateway);
+  const options = { cwd: workspace, env: gatewayEnv(home, gateway) };
+  const key = "experimental.respond_style_short";
+  const ask = async (...args: string[]) => {
+    const result = await runFx(["ask", "--json", ...args], options);
+    expect(result.code, result.stderr).toBe(0);
+    return JSON.parse(result.stdout);
+  };
+  const prompt = "Read note.txt";
+  const first = await ask("--config", `${key}=true`, prompt);
+  expect(first.session_id).toBeTruthy();
+  const saved = await runFx(["session", first.session_id, "--json"], options);
+  expect(saved.code).toBe(0);
+  expect(JSON.parse(saved.stdout).history[0].user.text).toBe(prompt);
+  await ask("--resume", first.session_id, "--config", `${key}=true`, "Follow up");
+  await ask("--resume", first.session_id, "Next question");
+  const set = await runFx(["config", "set", key, "true"], options);
+  expect(set.code, set.stderr).toBe(0);
+  await ask("--no-save", "Summarize");
+  await ask("--no-save", "--config", `${key}=false`, "Compare");
+  expect(gateway.requests).toHaveLength(6);
+  const prompts = gateway.requests.map(({ body }) => JSON.parse(body).prompt);
+  const base = readFileSync(join(import.meta.dir, "../../src/builtins/system_prompt.md"), "utf8");
+  for (const messages of prompts) expect(messages[0].content).toBe(base);
+  const users = prompts.map(messages => messages.filter((m: { role: string }) => m.role === "user")
+    .map((m: { content: { text: string }[] }) => m.content[0]!.text));
+  expect(users).toEqual([
+    [`${prompt}\n\nrespond simply`],
+    [`${prompt}\n\nrespond simply`],
+    [`${prompt}\n\nrespond simply`, "Follow up\n\nrespond simply"],
+    [prompt, "Follow up", "Next question"],
+    ["Summarize\n\nrespond simply"],
+    ["Compare"],
+  ]);
+  const get = await runFx(["config", "get", key], options);
+  expect(get.code).toBe(0);
+  expect(get.stdout.trim()).toBe("true");
+}, TIMEOUT);
+
 function terminalCommand(args: string[], stdinFrom?: string): string {
   const fx = [FX_BIN, ...args].map(shellQuote).join(" ");
   const redirect = stdinFrom === undefined ? "" : ` < ${shellQuote(stdinFrom)}`;
@@ -1248,13 +1300,13 @@ describe("fx ask presentation", () => {
       .map((message) => typeof message.content === "string" ? message.content : "")
       .join("\n");
     expect(firstPrompt).toContain(
-      "Before the first tool call in a tool-driven task, always send one brief user-visible update",
+      "Before the first tool call, state the goal and next step in one short update.",
     );
-    expect(firstPrompt).toContain("Never start the first tool silently.");
+    expect(firstPrompt).toContain("After failure, diagnose and explain what failed");
     expect(firstPrompt).toContain(
-      "If another tool call will follow, always first tell the user what failed",
+      "explain what failed and what's next before another call. Retry only with new evidence.",
     );
-    expect(firstPrompt).toContain("Do not narrate each routine tool call.");
+    expect(firstPrompt).toContain("Update again only for major phases, plan changes or failures.");
 
     const output = JSON.parse(result.stdout) as {
       output: string;
@@ -3381,7 +3433,7 @@ describe("fx ask presentation", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
-    "fx ask in a terminal answers ask_user_question as unavailable and opens no choice prompt",
+    "fx ask in a terminal offers no ask_user_question, answers a call to it as unavailable, and opens no choice prompt",
     async () => {
       const root = createRoot();
       const gateway = startFakeGateway([
@@ -3412,7 +3464,8 @@ describe("fx ask presentation", () => {
       const screen = await session.captureFullScrollback();
       expect(screen).not.toContain("Choose a number or enter a value:");
       expect(screen).not.toContain("Pick one");
-      expect(gateway.requests[1]?.body).toContain("only available in the interactive shell");
+      expect(gateway.requests[0]?.body).not.toContain('"name":"ask_user_question"');
+      expect(gateway.requests[1]?.body).toContain("ask_user_question is not available in this run: no person or parent can answer a question here.");
     },
     TIMEOUT,
   );
