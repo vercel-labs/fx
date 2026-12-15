@@ -13,7 +13,7 @@
 import { parentPort, workerData } from "node:worker_threads";
 import { sharedSet } from "./shared-set.mjs";
 
-const { w, liveBuffer, announcedBuffer, tool, toolFlags, runsAhead, durabilityKind, leaseMs, streamQuietMs, backend, addon, wasm, hooks } = workerData;
+const { w, liveBuffer, announcedBuffer, tool, toolFlags, runsAhead, durabilityKind, leaseMs, leaseLagMs, streamQuietMs, backend, addon, wasm, hooks } = workerData;
 // Set before libfx loads, which keeps a set it finds.
 globalThis[Symbol.for("libfx.liveHolders")] = sharedSet(liveBuffer);
 const announced = sharedSet(announcedBuffer);
@@ -128,7 +128,7 @@ const methods = {
       if (!state.frozen) return false;
       renewals.add(entry);
       return true;
-    });
+    }, { lag: (entry) => (entry.k === "lease" ? leaseLagMs : 0) });
     state.writes = writes;
     state.broker = queueWorld?.broker ?? null;
     state.postHeld = postHeld;

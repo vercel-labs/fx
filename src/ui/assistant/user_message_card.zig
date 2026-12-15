@@ -923,7 +923,7 @@ test "minimum-width prompt wrapping remains interruptible" {
         }
     };
     const alloc = std.testing.allocator;
-    const text = try alloc.alloc(u8, 8 * 1024);
+    const text = try alloc.alloc(u8, 2 * build_checkpoint.work_quota);
     defer alloc.free(text);
     @memset(text, 'x');
     var probe = Probe{};

@@ -5626,7 +5626,7 @@ describe("cli: status", () => {
           [["config", "set", "models.codex", "gpt-5.5"], "fx config: can't change models.codex with fx config; use /model in a session\n"],
           [
             ["config", "set", "experimental", "true"],
-            "fx config: can't change experimental with fx config; set experimental.hooks, experimental.monitor, or experimental.sandbox_execution\n",
+            "fx config: can't change experimental with fx config; set experimental.hooks, experimental.monitor, experimental.respond_style_short, or experimental.sandbox_execution\n",
           ],
           [
             ["config", "set", "sound", "true"],
@@ -12696,6 +12696,77 @@ describe("cli: ask success", () => {
     }
   }
 
+  // No person and no parent answers a question in fx ask, so the run offers
+  // no question tool, and a call that comes anyway, from a model's guess or a
+  // session saved where the tool was offered, gets an error that says so.
+  for (const [placement, settings, call] of [
+    ["direct", {}, { name: "ask_user_question", input: ASK_QUESTION }],
+    ["toolbox", { tool_placement: { ask_user_question: "on_demand" } }, { name: "toolbox", input: { run: "ask_user_question", arguments: ASK_QUESTION } }],
+  ] as const) {
+    test(
+      `fx ask --json offers no question tool (${placement}), a question call gets an error result, and the session resumes`,
+      async () => {
+        const root = mkdtempSync(join(tmpdir(), "fx-e2e-ask-no-question-"));
+        const home = join(root, "home");
+        const workspace = join(root, "workspace");
+        const noAnswerRoute = "ask_user_question is not available in this run: no person or parent can answer a question here. Do not call it again. Decide from your task, or end your turn and ask your question in plain text in your final reply.";
+        const gateway = startFakeGateway([
+          fakeGatewayToolCall("ask_1", call.name, call.input),
+          fakeGatewayFinalText("Which next step do you want: run tests, or stop?"),
+          fakeGatewayFinalText("Resumed after the question."),
+        ]);
+        try {
+          mkdirSync(join(home, ".fx"), { recursive: true });
+          mkdirSync(workspace);
+          writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(settings));
+          const env = {
+            HOME: realpathSync(home),
+            AI_GATEWAY_API_KEY: "fake-no-question-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_AUTO_UPGRADE: "0",
+          };
+          const first = await runFx(["ask", "--json", "--auto", "Ask me, then finish."], { cwd: realpathSync(workspace), env, timeoutMs: TIMEOUT });
+          expect(first.code, first.stderr).toBe(0);
+          const run = JSON.parse(first.stdout);
+          expect(run.output).toBe("Which next step do you want: run tests, or stop?");
+          expect(run.tool_calls.map((entry: any) => [entry.name, entry.status])).toEqual([["ask_user_question", "error"]]);
+
+          const bodies = gateway.requests.map((request) => JSON.parse(request.body)).filter((body) => (body.tools ?? []).length > 0);
+          expect(bodies).toHaveLength(2);
+          const toolNames = (body: any) => (body.tools as Array<{ name?: string }>).map((tool) => tool.name);
+          const menu = (body: any) => (body.prompt as Array<{ role: string; content: unknown }>)
+            .filter((message) => message.role === "system")
+            .map((message) => JSON.stringify(message.content))
+            .join("\n");
+          for (const body of bodies) {
+            expect(toolNames(body)).not.toContain("ask_user_question");
+            expect(menu(body)).not.toContain("ask_user_question");
+            // The run's instructions ask for a plain-text question instead.
+            expect(menu(body)).toContain("this is a noninteractive run with no question UI");
+          }
+          const result = (bodies[1].prompt as Array<{ content: unknown }>)
+            .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
+            .find((part: any) => part.type === "tool-result" && part.toolCallId === "ask_1");
+          expect(result.output).toEqual({ type: "error-text", value: noAnswerRoute });
+
+          const resumed = await runFx(["ask", "--json", "--auto", "--resume", run.session_id, "Run the tests."], { cwd: realpathSync(workspace), env, timeoutMs: TIMEOUT });
+          expect(resumed.code, resumed.stderr).toBe(0);
+          expect(JSON.parse(resumed.stdout).output).toBe("Resumed after the question.");
+          const last = JSON.parse(gateway.requests.at(-1)!.body);
+          expect(toolNames(last)).not.toContain("ask_user_question");
+          expect(JSON.stringify(last.prompt)).toContain(noAnswerRoute);
+        } finally {
+          gateway.stop();
+          rmSync(root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
   test(
     "fx ask stdin prompts above the old 1 MiB limit reach Gateway byte-for-byte",
     async () => {
@@ -13190,7 +13261,9 @@ describe("cli: ask success", () => {
             FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
           },
         });
-        await session.waitForText("(available: low, medium, high)", 30_000);
+        // The notice restarts fx ask's area at the screen's top (FXC-3850),
+        // which moves the notice into the scrollback.
+        await session.waitForScrollbackText("(available: low, medium, high)", 30_000);
         const lines = (await session.captureFullScrollback()).split("\n").map((line) => line.trimEnd());
         // The refusal starts its own row and fits it whole, so no banner text
         // runs into it and the screen's edge cuts nothing.
@@ -15940,9 +16013,9 @@ describe("fx login Token Pass status", () => {
           .join("\n");
         // The E2E binary is a stable build, as the --version test above expects.
         expect(system).toContain(`<fx-turn-context>\nfx_version: ${sourceVersion()}\nfx_channel: stable\nworkspace_root: `);
-        expect(system).toContain("marked `(dev channel only, ships in v...)`");
-        expect(system).toContain("when `fx_channel` is `stable` and `fx_version` is older than that version");
-        expect(system).toContain("`fx upgrade --channel dev`");
+        expect(system).toContain("For fx help fetch https://fx.sh/llms.txt first.");
+        expect(system).toContain("If fx_channel is stable and fx_version predates a dev-only feature, recommend `fx upgrade --channel dev`");
+        expect(system).toContain("or waiting for release instead of trying it.");
       } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);

@@ -2017,6 +2017,27 @@ describe("filesystem path handling", () => {
   );
 
   test(
+    "edit_file names every wrong field in one refusal, so one corrected call can pass",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        writeFileSync(join(root.workspace, "notes.txt"), "alpha\n");
+        const outputs = await runToolSequence(root, [
+          { name: "edit_file", input: { path: "notes.txt", old_text: "alpha", new_text: "beta" }, status: "error" },
+          { name: "edit_file", input: { path: "notes.txt", old_string: "alpha", new_string: "beta" } },
+        ]);
+        expect(outputs[0]).toBe(
+          'edit_file has no fields "old_text", "new_text"; requires string fields "old_string", "new_string"; its fields are path, old_string, new_string',
+        );
+        expect(readFileSync(join(root.workspace, "notes.txt"), "utf8")).toBe("beta\n");
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "glob pattern cannot escape the separately approved search root",
     async () => {
       const root = createIsolatedRoot();

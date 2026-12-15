@@ -313,28 +313,38 @@ def estimate_report(
         if size <= 0:
             raise EstimateError("the ReleaseSafe binary is empty")
         found = findings(repo, measured, size, gh)
-        if output_json is not None and found:
-            output_json.parent.mkdir(parents=True, exist_ok=True)
-            payload = {
-                "measured_target": measured,
-                "release_safe_bytes": size,
-                "nightly_sha": found[0].nightly_sha,
-                "targets": {
-                    item.target.name: {
-                        "estimate_bytes": item.estimate_bytes,
-                        "ratio": item.estimate_bytes / size,
-                        "ceiling_mib": item.target.ceiling_mib,
-                        "state": item.state,
-                    }
-                    for item in found
-                },
-            }
-            output_json.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        return report(found)
     except (EstimateError, OSError) as error:
         return skipped(display(str(error)))
     except Exception as error:  # noqa: BLE001: see the docstring; the message names the fault.
         return skipped(display(f"the estimate stopped on {type(error).__name__}: {error}"))
+    if output_json is not None and found:
+        write_ratios(output_json, measured, size, found)
+    return report(found)
+
+
+def write_ratios(path: pathlib.Path, measured: str, size: int, found: Sequence[Finding]) -> None:
+    """Writes each target's estimate and PGSO ratio for the size attribution.
+    The file is optional, so a failed write gives a notice and keeps the
+    estimate."""
+    payload = {
+        "measured_target": measured,
+        "release_safe_bytes": size,
+        "nightly_sha": found[0].nightly_sha,
+        "targets": {
+            item.target.name: {
+                "estimate_bytes": item.estimate_bytes,
+                "ratio": item.estimate_bytes / size,
+                "ceiling_mib": item.target.ceiling_mib,
+                "state": item.state,
+            }
+            for item in found
+        },
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    except OSError as error:
+        print(f"::notice title=PGSO size estimate::could not write {display(str(path))}: {display(str(error))}")
 
 
 def main(argv: Sequence[str] | None = None) -> int:

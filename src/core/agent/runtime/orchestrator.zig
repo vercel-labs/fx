@@ -6374,22 +6374,40 @@ fn appendTurnPiece(
 ) !void {
     const append = deps.append_turn_piece orelse return;
     try append(deps.ctx, piece);
+    // Every piece carries the prompt.
+    finalization.prompt_unsaved = false;
     if (deps.session_log_turns) finalization.turn_saved = true;
+}
+
+/// Every line the turn wrote, its prompt first, reaches the disk before its
+/// request leaves fx: a hard stop after the model has the prompt never loses
+/// it (`RULES.md` R3.4). Called after the last write before each send.
+fn syncBeforeSend(deps: *const AgentRuntimeDeps, step_ctx: TraceContext) !void {
+    const sync = deps.sync_session_log orelse return;
+    const sync_started_ns = io_mod.nanoTimestamp();
+    sync(deps.ctx) catch |err| {
+        debug_trace.eventf("session", "sync_before_send_failed", step_ctx, "err={s}", .{@errorName(err)});
+        return err;
+    };
+    debug_trace.eventf("session", "synced_before_send", step_ctx, "sync_us={d}", .{@divTrunc(io_mod.nanoTimestamp() - sync_started_ns, std.time.ns_per_us)});
 }
 
 /// Saves the turn's user message through `append_turn_piece` as the turn
 /// starts, before its compaction, its first request, and its start capture
 /// (D98). A resumed turn is already on disk, so callers skip it. A failed
 /// write is traced and left to the turn's later writes, which
-/// write every piece the session lacks, and never fails the turn.
+/// write every piece the session lacks, and never fails the turn; the first
+/// send writes it again when no checkpoint does (`prompt_unsaved`).
 fn persistPromptAtStart(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
     job: QueuedPrompt,
     current_turn_messages: []const ChatMessage,
 ) void {
-    persistTurnSoFar(deps, finalization, job, current_turn_messages) catch |err|
+    persistTurnSoFar(deps, finalization, job, current_turn_messages) catch |err| {
+        finalization.prompt_unsaved = true;
         debug_trace.logf("session", "event=prompt_at_start_unsaved err={s}", .{@errorName(err)});
+    };
 }
 
 /// Hands the turn as `current_turn_messages` hold it to `append_turn_piece`:
@@ -7832,7 +7850,8 @@ fn waitForAnswer(request_recovery: *runtime_request_recovery.RequestRecovery) !U
 /// runs with: the pick its worker holds for this one wait, taken so no later
 /// request can use it (`tests/tla/subagent/ViewWaits.tla` PickForItsWaitOnly).
 /// A root request keeps the copy it started with, so only a non-root origin
-/// calls this.
+/// calls this, and only for a send that a pick made
+/// (`RequestRecovery.takePickedModel`).
 fn applyContinuedSelection(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -7848,20 +7867,12 @@ fn applyContinuedSelection(
 
 /// A subagent's waiting request continues on the model the view's picker
 /// chose: true when the person picked one, so the caller runs the attempt
-/// again (`tests/tla/subagent/ViewWaits.tla` ModelChosen). False for a root
-/// request, which keeps its own prompt and model.
-fn continueOnPickedModel(
-    deps: *const AgentRuntimeDeps,
-    arena: Allocator,
-    job: *QueuedPrompt,
-    capabilities: *model_capabilities.Capabilities,
-    request_recovery: *runtime_request_recovery.RequestRecovery,
-    config: Config,
-) !bool {
+/// again, which takes the pick (`tests/tla/subagent/ViewWaits.tla`
+/// ModelChosen). False for a root request, which keeps its own prompt and
+/// model.
+fn continueOnPickedModel(request_recovery: *runtime_request_recovery.RequestRecovery, config: Config) !bool {
     if (config.origin == .root) return false;
-    if (try request_recovery.waitForSend() == null) return false;
-    try applyContinuedSelection(deps, arena, job, capabilities);
-    return true;
+    return try request_recovery.waitForSend() != null;
 }
 
 /// Reports a failure that needs the user and waits for their answer.
@@ -8314,6 +8325,32 @@ test "size rejections retry with fewer images only while images remain" {
     try std.testing.expect(loweredRequestByteLimit(33_829_735) < 33_829_735);
 }
 
+fn isHumanPrompt(job: QueuedPrompt) bool {
+    return job.author == .user and job.mail == .none and !job.delivery.isContinuation() and !isResumedRequest(job);
+}
+
+test "short response style distinguishes the current human prompt from reports and resume notes" {
+    var job: QueuedPrompt = .{
+        .author = .user,
+        .prompt = @constCast("Résumé"),
+        .images = &.{},
+        .model = @constCast("model"),
+        .api_key = @constCast("key"),
+        .permission_mode = .auto,
+        .history = &.{},
+        .grants = &.{},
+    };
+    try std.testing.expect(isHumanPrompt(job));
+    job.author = .child;
+    try std.testing.expect(!isHumanPrompt(job));
+    job.author = .user;
+    job.resumed.request = .{};
+    try std.testing.expect(!isHumanPrompt(job));
+    job.resumed.request = null;
+    job.delivery = .continuation;
+    try std.testing.expect(!isHumanPrompt(job));
+}
+
 /// fx never asks a model to extend an assistant message, and models without
 /// prefill support reject that shape. Returns `source` unchanged, or an
 /// `arena` copy ending with a host continuation when history projection left
@@ -8463,9 +8500,9 @@ fn isTerminalProviderExecutedCompletion(completion: types.ModelCompletion) bool 
 
 /// The replay that goes with `reply`, the text a turn keeps for a reply the
 /// provider finished. Its text parts index `provider_content`. When the
-/// stream changed the text, such as with a paragraph break after a tool with
-/// no row, those parts would put the provider's options on other text, so
-/// only the replay's other parts stay.
+/// turn's text is other text, such as with a paragraph break after a tool
+/// with no row or an answer that cut replies began, those parts would put the
+/// provider's options on other text, so only the replay's other parts stay.
 fn replayForProviderReply(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -9728,10 +9765,7 @@ fn toolboxMenu(
         skill_runtime.writeDescriptionsShortened(&notice.writer, descriptions_limited, config.context_limits) catch return error.OutOfMemory;
         try deps.pushContextNotice(notice.written());
     }
-    // Sorted here, so the menu never depends on the order a host lists them.
-    const servers = try arena.dupe([]const u8, config.toolbox_mcp_servers);
-    sort_utils.sort([]const u8, servers, {}, sort_utils.lessThanBytes);
-    for (servers) |name| try entries.append(arena, if (kept) .{ .kind = .mcp_server, .name = name } else try toolbox.mcpServerEntry(arena, name, config.toolbox_mcp_tools));
+    try appendMcpServerEntries(arena, &entries, config.toolbox_mcp_servers, config.toolbox_mcp_tools, kept);
     for (config.toolbox_behind) |name| {
         const tool = deps.tool_registry.lookup(name) orelse continue;
         try entries.append(arena, .{ .kind = .tool, .name = name, .description = if (kept) "" else tool.description });
@@ -9793,6 +9827,57 @@ fn appendSkillEntries(
         try entries.append(arena, .{ .kind = .skill, .name = skill.name, .description = description.text, .open_as = open_as });
     }
     return descriptions_limited;
+}
+
+/// Adds MCP servers `servers` to `entries`, sorted, so the menu never depends
+/// on the order a host lists them. A kept menu needs only their names, so
+/// only a new one reads their tool names from `menu_tools`.
+fn appendMcpServerEntries(
+    arena: Allocator,
+    entries: *std.ArrayList(toolbox.Entry),
+    servers: []const []const u8,
+    menu_tools: ?toolbox.MenuTools,
+    kept: bool,
+) !void {
+    const sorted = try arena.dupe([]const u8, servers);
+    sort_utils.sort([]const u8, sorted, {}, sort_utils.lessThanBytes);
+    const known: []const toolbox.ServerTools = if (kept or sorted.len == 0)
+        &.{}
+    else if (menu_tools) |source|
+        source.read(arena, sorted)
+    else
+        &.{};
+    for (sorted) |name| try entries.append(arena, try toolbox.mcpServerEntry(arena, name, known));
+}
+
+test "only a new toolbox menu reads MCP tool names, and a kept one lists the same servers" {
+    const Reader = struct {
+        reads: usize = 0,
+
+        fn read(raw: *anyopaque, _: Allocator, servers: []const []const u8, _: types.PermissionRuleSet) []const toolbox.ServerTools {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.reads += 1;
+            std.debug.assert(std.mem.eql(u8, servers[0], "linear"));
+            return &.{.{ .server = "paper", .tools = &.{"create_frame"} }};
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var reader: Reader = .{};
+    const source: toolbox.MenuTools = .{ .reader = .{ .context = &reader, .read_fn = Reader.read }, .rules = .{} };
+    const servers = [_][]const u8{ "paper", "linear" };
+
+    var first: std.ArrayList(toolbox.Entry) = .empty;
+    try appendMcpServerEntries(arena, &first, &servers, source, false);
+    try std.testing.expectEqual(@as(usize, 1), reader.reads);
+    try std.testing.expectEqualStrings("linear", first.items[0].name);
+    try std.testing.expectEqual(@as(?usize, 1), first.items[1].tool_count);
+
+    var kept: std.ArrayList(toolbox.Entry) = .empty;
+    try appendMcpServerEntries(arena, &kept, &servers, source, true);
+    try std.testing.expectEqual(@as(usize, 1), reader.reads);
+    try std.testing.expectEqual(toolbox.entriesHash(first.items), toolbox.entriesHash(kept.items));
 }
 
 /// The menu a request sends, and the note to push when the toolbox holds
@@ -10071,9 +10156,10 @@ fn processQueuedPromptInner(
         debug_trace.logf("context", "stale shell handles note queued turn_start=true recovered_messages={d}", .{within_turn_suffix.items.len - 1});
     }
 
-    // The overlay arena is reset for every model step so refreshed env,
-    // background snapshots do not accumulate for the whole turn.
-    var overlay_arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    // Reuse request storage across steps. On macOS, return its pages at turn
+    // end instead of leaving successively larger request buffers in malloc.
+    const overlay_backing = if (builtin.target.os.tag == .macos) std.heap.page_allocator else std.heap.c_allocator;
+    var overlay_arena_state = std.heap.ArenaAllocator.init(overlay_backing);
     inner_scope.overlay_arena = &overlay_arena_state;
 
     // Owned by function-scoped `arena_state`, released in bulk by `inner_scope.release()`.
@@ -10335,6 +10421,7 @@ fn processQueuedPromptInner(
             session_runtime.resumedRequestNote(resumed_history)
         else
             job.prompt,
+        .human_prompt = isHumanPrompt(job),
         .images = job.images,
         .effort_update = finalization.effort_update,
     };
@@ -12599,6 +12686,12 @@ fn processQueuedPromptLoop(
                 call_rows.beginAttempt(&request_recovery);
             }
 
+            // A subagent's send that the person's model pick made, at once or
+            // after the resend it waited on failed, goes out on that model
+            // (`tests/tla/subagent/ViewWaits.tla` ModelChosen). A root request
+            // keeps its own model.
+            const picked_model = request_recovery.takePickedModel();
+            if (picked_model and config.origin != .root) try applyContinuedSelection(deps, arena, &job, &request_capabilities);
             gateway_model = job.model;
             // A resend without Fast keeps it off for the rest of this request.
             const attempt_fast_mode = route_fast_mode and !request_recovery.send.no_fast;
@@ -12826,7 +12919,11 @@ fn processQueuedPromptLoop(
             const image_projection = try runtime_gateway_step.projectToolImageMessages(overlay_arena, materialized_messages, image_choice.tool_images, job.agent_settings.max_tool_result_bytes);
             // Saved turns keep steering without its envelope; the model gets it
             // back as the live update it saw when the turn took it.
-            const steering_messages = try runtime_execution_memory.rewrapRestoredSteering(overlay_arena, image_projection.messages);
+            const steering_messages = try runtime_execution_memory.projectUserMessages(
+                overlay_arena,
+                image_projection.messages,
+                config.origin == .root and job.agent_settings.respond_style_short,
+            );
             // After the steering rewrap, which recognizes a parent's steering
             // by how its text starts.
             const located_messages = try image_attachments.noteAttachmentLocations(overlay_arena, steering_messages);
@@ -13299,17 +13396,15 @@ fn processQueuedPromptLoop(
                     request_recovery.sendRecord(),
                 );
             } else {
-                // No write goes before this send, so its record goes now.
+                // No checkpoint goes before this send, so a prompt the turn's
+                // start failed to write goes now, and fails the turn if it
+                // fails again: no request leaves before its prompt is in the
+                // log (`RULES.md` R3.4).
+                if (finalization.prompt_unsaved) try persistTurnSoFar(deps, finalization, job, within_turn_suffix.items);
+                // Its record goes on the turn that write opened.
                 request_recovery.flushRecord();
             }
-            // Every line the turn wrote, its prompt first, reaches the disk
-            // before the request leaves fx: a hard stop after the model has
-            // the prompt never loses it (`RULES.md` R3.4).
-            if (deps.sync_session_log) |sync| {
-                const sync_started_ns = io_mod.nanoTimestamp();
-                try sync(deps.ctx);
-                debug_trace.eventf("session", "synced_before_send", step_ctx, "sync_us={d}", .{@divTrunc(io_mod.nanoTimestamp() - sync_started_ns, std.time.ns_per_us)});
-            }
+            try syncBeforeSend(deps, step_ctx);
             // The write just made keeps the try of a resend of fx's own, so
             // the failed call before it shows now and a death from here on
             // leaves the same row after a resume.
@@ -13334,8 +13429,11 @@ fn processQueuedPromptLoop(
                 if (yieldTurn(deps, &request_recovery, step_ctx)) switch (holdForRestart(deps)) {
                     .stop => return error.TurnYielded,
                     // The restart was cancelled: the request goes out after
-                    // all, once its send's record is saved again.
-                    .go_on => try request_recovery.reopenAfterYield(),
+                    // all, once its send's record is saved again and synced.
+                    .go_on => {
+                        try request_recovery.reopenAfterYield();
+                        try syncBeforeSend(deps, step_ctx);
+                    },
                     .cancelled => {
                         // The request never went out, so its token count
                         // ends here; the rebuilt request opens its own.
@@ -14199,10 +14297,6 @@ fn processQueuedPromptLoop(
                             google_sign_in_required = false;
                             // The resend uses the credential the sign-in stored.
                             if (kind == .sign_in) credential_reload_pending = true;
-                            // A subagent's request continues on the model the
-                            // person chose for it while it waited
-                            // (`ViewWaits.tla` ModelChosen).
-                            if (config.origin != .root) try applyContinuedSelection(deps, arena, &job, &request_capabilities);
                             recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
                             reset_stream_for_next_attempt = true;
                             continue;
@@ -14221,7 +14315,7 @@ fn processQueuedPromptLoop(
                             // ModelChosen). Closing the picker without a choice
                             // leaves the wait open and the card comes back;
                             // only a cancel ends the turn.
-                            if (try continueOnPickedModel(deps, arena, &job, &request_capabilities, &request_recovery, config)) {
+                            if (try continueOnPickedModel(&request_recovery, config)) {
                                 stream_result.deinit(arena);
                                 stream_result_set = false;
                                 http_failure_notice_shown = false;
@@ -15225,10 +15319,12 @@ fn processQueuedPromptLoop(
                     // reasoning, which led to the cut, is not sent again: the
                     // note follows the request alone, as the malformed tool
                     // call feedback does.
+                    // Its text parts index the provider's content, so they go
+                    // only while the streamed text is that content.
                     if (reply_text) try within_turn_suffix.append(arena, .{
                         .role = .assistant,
                         .content = try arena.dupe(u8, partial_assistant),
-                        .provider_replay = try cutReplyReplay(deps, arena, provider_replay, &.{}, true),
+                        .provider_replay = try cutReplyReplay(deps, arena, provider_replay, &.{}, std.mem.eql(u8, partial_assistant, completion.content orelse "")),
                     });
                     try within_turn_suffix.append(arena, .{ .role = .user, .content = note, .recovery_prompt = true });
                     continued_answer.noteEnd(within_turn_suffix.items.len);
@@ -15274,8 +15370,11 @@ fn processQueuedPromptLoop(
                 finish_reason.label(),
                 completion.tool_calls.len,
             });
+            // The turn's text gains the notice, so it is never the provider's
+            // content: the replay keeps no text part, and no part of a call
+            // the turn does not send.
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, assistant_text, provider_replay, .finalizing))
+                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, assistant_text, try cutReplyReplay(deps, arena, provider_replay, &.{}, false), .finalizing))
             {
                 try endReply(deps);
                 continue :agent_steps_loop;
@@ -15364,7 +15463,10 @@ fn processQueuedPromptLoop(
             const final_text = try runtime_assistant_stream.normalizeAssistantTextForDisplay(arena, raw_final);
             const rendered = if (final_text.len > 0) final_text else empty_final;
             const history_text = try arena.dupe(u8, raw_final);
-            const history_replay = if (has_content) final_provider_replay else try deps.agent_stream_provider.projectReplay(arena, final_provider_replay, &.{}, false, true);
+            const history_replay = if (has_content)
+                try replayForProviderReply(deps, arena, final_provider_replay, history_text, completion.content orelse "")
+            else
+                try deps.agent_stream_provider.projectReplay(arena, final_provider_replay, &.{}, false, true);
 
             // The user's Stop hooks judge the reply first when fx's own Stop has nothing to run, so a reply they let
             // end follows the normal steering and finish path below. Only a continue request takes the open branch.

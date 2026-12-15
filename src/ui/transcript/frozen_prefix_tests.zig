@@ -907,6 +907,40 @@ test "a pruned command block dropped after a kept memo takes its anchors with it
     _ = try expectSameAsFull(alloc, &runtime);
 }
 
+test "a running command reset after the window dropped its first output row clears its kept overrides" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    const running = types.ToolLifecycleId{ .turn_id = 1, .call_id = "running" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = running,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+    } });
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, running, .stdout, "one\ntwo\nthree\nfour\n", true);
+    // The block still names the dropped row, and it is the block's lowest id.
+    const dropped = command_output_runtime.ShownEntryIds.lowest(&runtime.notebook.command_output_blocks.items[0]).?;
+    try std.testing.expect(try transcript_store.dropEntriesAtomic(&runtime, alloc, &.{dropped}));
+    try std.testing.expectEqual(dropped, command_output_runtime.ShownEntryIds.lowest(&runtime.notebook.command_output_blocks.items[0]).?);
+    // The compact view hides command output, so the memo keeps an override
+    // only for a row of another class.
+    const shown = runtime.notebook.command_output_blocks.items[0].lines.items[1].entry_id.?;
+    try std.testing.expect(transcript_store.setRawEntryClass(&runtime, shown, .tool_status));
+    try prepare(alloc, &runtime);
+    try std.testing.expect(runtime.notebook.derived.memo.overrides.items.len > 0);
+
+    command_output_runtime.resetCommandOutputDisplay(&runtime, alloc, "test");
+    try std.testing.expectEqual(@as(usize, 0), runtime.notebook.command_output_blocks.items.len);
+    // The command's first row left is the entry after its tool row.
+    try std.testing.expectEqual(@as(usize, 1), runtime.notebook.derived.floor());
+    try prepare(alloc, &runtime);
+    try std.testing.expectEqual(@as(usize, 0), runtime.notebook.derived.memo.overrides.items.len);
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
 test "a trimmed output line whose entry had another class reaches its tool group" {
     const alloc = std.testing.allocator;
     var runtime = testRuntime();
