@@ -206,13 +206,18 @@ def shard_run_problems(ci: str, listed: str) -> list[str]:
     ci = without_yaml_comments(ci)
     if SHARD_CHECK not in ci:
         found.append(f"does not run {SHARD_CHECK!r}")
-    count = re.search(r"UNIT_SHARD_COUNT: (\d+)", ci)
+    match = re.search(r"UNIT_SHARD_COUNT: (\d+)", ci)
+    count = int(match.group(1)) if match else None
     if count is None:
         found.append("does not set UNIT_SHARD_COUNT")
+    elif count < 1:
+        # The plan deals fx's own tests into at least one shard; with none, a
+        # matrix of only the other builds would match and run none of them.
+        found.append(f"UNIT_SHARD_COUNT is {count}, not at least 1")
     else:
         indexes = re.findall(r"^          - shard: (\d+)$", ci, re.MULTILINE)
-        if indexes != [str(i) for i in range(int(count.group(1)))]:
-            found.append(f"runs shards {indexes}, not every one of {count.group(1)}")
+        if indexes != [str(i) for i in range(count)]:
+            found.append(f"runs shards {indexes}, not every one of {count}")
     return found
 
 
@@ -308,6 +313,10 @@ def tsan_unit_problems(workflow: str) -> list[str]:
     entries = tsan_matrix(workflow)
     if count is None:
         found.append("does not set UNIT_SHARD_COUNT in the workflow's env")
+    elif count < 1:
+        # The plan deals fx's own tests into at least one shard; with none, a
+        # matrix of only the other builds would match and run none of them.
+        found.append(f"UNIT_SHARD_COUNT is {count}, not at least 1")
     elif entries != [(str(i), f"{i + 1}/{count}") for i in range(count)] + [TSAN_OTHER_ENTRY]:
         found.append(f"the matrix is {entries}, not shards 0 to {count - 1} labeled 1/{count} to {count}/{count}, then other")
     if "      UNIT_SHARD: ${{ matrix.shard }}\n" not in job:
@@ -870,6 +879,22 @@ class UnitTestShardTests(unittest.TestCase):
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         listed = LIST.read_text(encoding="utf-8")
         self.assertEqual([], shard_run_problems(ci.replace("          - shard: 0\n", "          - shard: 0 # first\n", 1), listed))
+
+    def test_a_zero_ci_shard_count_is_a_problem(self) -> None:
+        # The deep review of #6428: with no shards, a matrix of only the other
+        # builds matched, so fx's own tests ran nowhere.
+        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        listed = LIST.read_text(encoding="utf-8")
+        self.assertEqual(1, ci.count("UNIT_SHARD_COUNT: 3"))
+        zero = ci.replace("UNIT_SHARD_COUNT: 3", "UNIT_SHARD_COUNT: 0")
+        only_other = zero
+        for index in range(3):
+            shard = f'          - shard: {index}\n            label: "{index + 1}/3"\n'
+            self.assertEqual(1, only_other.count(shard), shard)
+            only_other = only_other.replace(shard, "")
+        for name, broken in (("only the other builds", only_other), ("beside the real matrix", zero)):
+            with self.subTest(name):
+                self.assertEqual(["UNIT_SHARD_COUNT is 0, not at least 1"], shard_run_problems(broken, listed))
 
     def test_macos_runs_the_unit_shards_by_the_linux_rules(self) -> None:
         self.assertEqual([], macos_unit_problems(MACOS_YML.read_text(encoding="utf-8")))
@@ -1687,11 +1712,26 @@ class TsanWorkflowTests(unittest.TestCase):
         self.assertEqual(1, text.count(old), old)
         return text.replace(old, new)
 
+    def without_tsan_shards(self, text: str) -> str:
+        """`text` with the four numbered shards removed from the matrix, so
+        only the other builds stay."""
+        for index in range(4):
+            text = self.replaced(text, f'          - shard: {index}\n            label: "{index + 1}/4"\n', "")
+        self.assertEqual([TSAN_OTHER_ENTRY], tsan_matrix(text))
+        return text
+
     def test_a_changed_tsan_shard_line_is_found(self) -> None:
         build = next(line for line in self.TSAN.splitlines(keepends=True) if SHARD_BUILD in line)
         write = next(line for line in self.TSAN.splitlines(keepends=True) if IMPORTS_WRITE in line)
         cases = {
             "a count the matrix does not match": (self.replaced(self.TSAN, "UNIT_SHARD_COUNT: 4", "UNIT_SHARD_COUNT: 5"), "the matrix is"),
+            # The deep review of #6252: no shards and a matrix of only the
+            # other builds matched, so fx's own tests ran nowhere.
+            "no shards and only the other builds": (
+                self.replaced(self.without_tsan_shards(self.TSAN), "UNIT_SHARD_COUNT: 4", "UNIT_SHARD_COUNT: 0"),
+                "UNIT_SHARD_COUNT is 0, not at least 1",
+            ),
+            "no shards beside the real matrix": (self.replaced(self.TSAN, "UNIT_SHARD_COUNT: 4", "UNIT_SHARD_COUNT: 0"), "UNIT_SHARD_COUNT is 0, not at least 1"),
             "a label for another count": (self.replaced(self.TSAN, 'label: "2/4"', 'label: "2/3"'), "the matrix is"),
             "the other builds labeled another way": (self.replaced(self.TSAN, 'label: "other builds"', 'label: "other"'), "the matrix is"),
             "another step in the other builds' branch": (

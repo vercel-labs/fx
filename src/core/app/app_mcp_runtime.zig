@@ -1105,12 +1105,13 @@ pub const State = struct {
         sink.markTyped(name);
         // The job keeps a lease of its own until its result is taken.
         const job_lease = self.leaseHost() orelse return sink.signInNotStarted(name, error.NoHost);
-        const job_name = std.heap.c_allocator.dupe(u8, name) catch |err| {
+        const job_alloc = std.heap.c_allocator;
+        const job_name = job_alloc.dupe(u8, name) catch |err| {
             job_lease.deinit();
             return sink.signInNotStarted(name, err);
         };
-        self.sign_in_job = mcp_sign_in_job.Job.start(job_lease.host, job_name, mcp_verbs.canOpenBrowser(), self.host_reloads_landed.load(.acquire), self.host_reload.wake) catch |err| {
-            std.heap.c_allocator.free(job_name);
+        self.sign_in_job = mcp_sign_in_job.Job.start(job_alloc, job_lease.host, job_name, mcp_verbs.canOpenBrowser(), self.host_reloads_landed.load(.acquire), self.host_reload.wake) catch |err| {
+            job_alloc.free(job_name);
             job_lease.deinit();
             return sink.signInNotStarted(name, err);
         };
@@ -2758,7 +2759,7 @@ test "a sign-in after /mcp add that failed says so, unless a reload landed since
         sink.* = .{};
         state.host_sink = sink;
         const job = try std.heap.c_allocator.create(mcp_sign_in_job.Job);
-        job.* = .{ .host = undefined, .name = try std.heap.c_allocator.dupe(u8, "web"), .open_browser = false, .landed = 0, .result = error.CallbackPortInUse };
+        job.* = .{ .alloc = std.heap.c_allocator, .host = undefined, .name = try std.heap.c_allocator.dupe(u8, "web"), .open_browser = false, .landed = 0, .result = error.CallbackPortInUse };
         job.done.store(true, .release);
         state.sign_in_job = job;
         // Such as the reload `/mcp remove web` starts.

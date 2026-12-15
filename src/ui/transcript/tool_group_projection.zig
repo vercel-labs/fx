@@ -18644,10 +18644,10 @@ test "a pending key stops the expanded overrides while they wrap a long row or m
     };
     // More bytes in one row, and more empty lines, than the checkpoint's
     // work between two polls.
-    const long_row = try alloc.alloc(u8, 4 * 4096);
+    const long_row = try alloc.alloc(u8, 4 * build_checkpoint.work_quota);
     defer alloc.free(long_row);
     for (long_row, 0..) |*byte, index| byte.* = if (index % 6 == 5) ' ' else 'x';
-    const empty_lines: [2 * 4096]u8 = @splat('\n');
+    const empty_lines: [2 * build_checkpoint.work_quota]u8 = @splat('\n');
     for ([_][]const u8{ long_row, &empty_lines }, 0..) |bytes, case| {
         errdefer std.debug.print("case {d}\n", .{case});
         var relationships: Projection = .{};
@@ -18655,12 +18655,14 @@ test "a pending key stops the expanded overrides while they wrap a long row or m
         try relationships.appendOwnedOverride(alloc, .tool_status, try alloc.dupe(u8, bytes));
         var probe = Probe{};
         var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.inputPending);
-        const result = materializeExpandedRelationshipsRangeInterruptible(alloc, &relationships, 0, 80, &checkpoint);
-        if (result) |projection| {
+        // A build that does not stop frees its projection before the check,
+        // so the check reads no freed memory (FXC-4617).
+        const stopped: anyerror!void = if (materializeExpandedRelationshipsRangeInterruptible(alloc, &relationships, 0, 80, &checkpoint)) |projection| blk: {
             var owned = projection;
             owned.deinit(alloc);
-        } else |_| {}
-        try std.testing.expectError(error.InputPending, result);
+            break :blk {};
+        } else |err| err;
+        try std.testing.expectError(error.InputPending, stopped);
         try std.testing.expectEqual(@as(usize, 1), probe.polls);
     }
 }
