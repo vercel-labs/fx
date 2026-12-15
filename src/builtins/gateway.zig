@@ -207,6 +207,7 @@ pub fn buildAgentRequest(
     var provider_options = request.provider_options;
     provider_options.cache_markers = vercel_model_policy.cacheMarkers(request.model);
     provider_options.single_system_message = vercel_model_policy.singleSystemMessage(request.model);
+    provider_options.progress_updates = vercel_model_policy.writesProgressUpdates(request.model);
     // An effort update is an OpenAI message: no other model gets one, even
     // when the caller left the anchor's options on (D106).
     if (!vercel_model_policy.effortUpdates(request.model)) provider_options.effort_updates = null;
@@ -460,6 +461,44 @@ test "agent request builder keeps default reasoning silent and emits output limi
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
     defer parsed.deinit();
     try std.testing.expect(parsed.value.object.get("providerOptions") == null);
+}
+
+test "agent requests ask a Claude model that writes progress updates to send them as text" {
+    const alloc = std.testing.allocator;
+    const messages = [_]shared_types.ChatMessage{.{ .role = .user, .content = "question" }};
+    for ([_]struct { model: []const u8, asks: bool }{
+        .{ .model = "anthropic/claude-opus-5.5", .asks = true },
+        .{ .model = "anthropic/claude-sonnet-5.5", .asks = true },
+        .{ .model = "anthropic/claude-fable-5", .asks = true },
+        .{ .model = "anthropic/claude-mythos-5.1", .asks = true },
+        .{ .model = "anthropic/claude-opus-4.8", .asks = false },
+        .{ .model = "anthropic/claude-haiku-5.5", .asks = false },
+        .{ .model = "openai/gpt-6.1-sol", .asks = false },
+    }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.model});
+        const body = try buildAgentRequest(alloc, .{
+            .model = case.model,
+            .instructions = &.{},
+            .messages = &messages,
+            .tool_choice = .auto,
+            .provider_options = resolveGatewayProviderOptions(case.model, .auto, false),
+        });
+        defer alloc.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        const options = parsed.value.object.get("providerOptions") orelse {
+            try std.testing.expect(!case.asks);
+            continue;
+        };
+        const anthropic = options.object.get("anthropic") orelse {
+            try std.testing.expect(!case.asks);
+            continue;
+        };
+        try std.testing.expect(case.asks);
+        const thinking = anthropic.object.get("thinking").?.object;
+        try std.testing.expectEqualStrings("adaptive", thinking.get("type").?.string);
+        try std.testing.expectEqualStrings("updates", thinking.get("display").?.string);
+    }
 }
 
 test "agent request builder sends effort updates only to a model that takes them (D106)" {
@@ -1054,8 +1093,8 @@ test "the Gateway stream says a reasoning start with no text before the answer" 
 test "a Gateway reply's detail cut inside the key it quotes shows none of the key's bytes" {
     const alloc = std.testing.allocator;
     const key = "SECRET_MARK_0123456789";
-    // The Gateway client's cut of a failure detail (`client.zig` `provider_failure_detail_max_bytes`).
-    const cut = 600;
+    // Where the Gateway client cuts a failure detail: its limit less the "..." that marks the cut.
+    const cut = shared_types.provider_failure_detail_max_bytes - "...".len;
     const before_cut = 9;
     const message = try raw_answer_testing.messageQuotingAt(alloc, key, cut - before_cut - "invalid_api_key: ".len, false, 40);
     defer alloc.free(message);
@@ -1100,8 +1139,7 @@ test "a Gateway reply's detail cut inside the key it quotes shows none of the ke
     var result = try streamed;
     defer result.deinit(alloc);
     const detail = result.completed.completion.provider_failure_detail.?;
-    try std.testing.expectEqual(@as(usize, cut), detail.len);
-    try std.testing.expectEqualStrings("*********", detail[cut - before_cut ..]);
+    try std.testing.expectEqualStrings("*********...", detail[cut - before_cut ..]);
 }
 
 fn fetchCredits(

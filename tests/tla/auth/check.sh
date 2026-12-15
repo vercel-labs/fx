@@ -43,10 +43,14 @@
 #                           the refresh token xAI had spent              RotatedTokenKept
 #   today-failed-save-spent a Grok refresh whose replacement's save failed kept
 #                           the spent refresh token, not the rotated one RotatedTokenKept
-#   mutation-keep-login     a Codex refresh that fails keeps the saved login  BadReplySignsOut
+#   today-codex-clears      a Codex refresh that failed for any reason, an
+#                           unusable lifetime after a rotation too, deleted
+#                           the saved login                                   ClearOnlyWithCause
+#   mutation-keep-refused   the plan keeps a login whose refresh brought
+#                           another account's token                           ClearOnlyWithCause
 #   mutation-old-token      a refresh that rotated the token saves the old one RotatedTokenSaved
-#   mutation-drop-rotated   a kept Grok login leaves out the rotated refresh
-#                           token, which xAI then refuses                     RotatedTokenKept
+#   mutation-drop-rotated   a kept login leaves out the rotated refresh
+#                           token, which the issuer then refuses              RotatedTokenKept
 #   mutation-wrap-skew      the sum wraps instead of stopping at the limit, so
 #                           the largest skew reads a live login as not due    SendReadsExpiry
 #
@@ -123,18 +127,24 @@ CDPATH='' cd -- "$(dirname -- "$0")/."
 # Design A's run also counts how often TLC evaluates each part of
 # LoginRoutes.tla (-coverage). A part it never evaluates is a branch that no
 # behavior reaches, and fails the check unless a "\* coverage:" comment on its
-# line, or right above the definition that holds it, says why. A log with no
-# counts fails too, since then no line was checked.
+# line, or right above the definition that holds it, says why. A log whose last
+# coverage block has no count for LoginRoutes.tla fails too, since then no
+# line was checked.
 login_routes_unreached() {
     log="$tlc_work/LoginRoutes-design-a.log"
     [ -f "$log" ] || return 0
-    if ! grep -q '^The coverage statistics' "$log"; then
-        echo "FAIL  LoginRoutes-design-a: TLC printed no coverage statistics (see $log)"
+    # TLC prints its counts again at the end of a run; the last block is final.
+    # Each count becomes "<line> <count>".
+    counts="$(
+        awk '/^The coverage statistics/ { seen = 1; block = "" } seen { block = block $0 "\n" } END { printf "%s", block }' "$log" |
+            sed -n 's/^ *line \([0-9][0-9]*\), col [0-9]* to line [0-9]*, col [0-9]* of module LoginRoutes: \([0-9][0-9]*\)$/\1 \2/p'
+    )"
+    if [ -z "$counts" ]; then
+        echo "FAIL  LoginRoutes-design-a: TLC printed no coverage statistics for LoginRoutes.tla (see $log)"
         return 1
     fi
-    # TLC prints its counts again at the end of a run; the last block is final.
-    awk '/^The coverage statistics/ { block = "" } { block = block $0 "\n" } END { printf "%s", block }' "$log" |
-        sed -n 's/^ *line \([0-9]*\), col [0-9]* to line [0-9]*, col [0-9]* of module LoginRoutes: 0$/\1/p' |
+    printf '%s\n' "$counts" |
+        awk '$2 == 0 { print $1 }' |
         sort -un |
         awk '
             FNR == NR { spec[FNR] = $0; next }
@@ -168,7 +178,8 @@ SubscriptionRefresh refresh-today-plain-skew NoAbort
 SubscriptionRefresh refresh-today-grok-clears ClearOnlyWithCause
 SubscriptionRefresh refresh-today-lifetime-after-take RotatedTokenKept
 SubscriptionRefresh refresh-today-failed-save-spent RotatedTokenKept
-SubscriptionRefresh refresh-mutation-keep-login BadReplySignsOut
+SubscriptionRefresh refresh-today-codex-clears ClearOnlyWithCause
+SubscriptionRefresh refresh-mutation-keep-refused ClearOnlyWithCause
 SubscriptionRefresh refresh-mutation-old-token RotatedTokenSaved
 SubscriptionRefresh refresh-mutation-drop-rotated RotatedTokenKept
 SubscriptionRefresh refresh-mutation-wrap-skew SendReadsExpiry

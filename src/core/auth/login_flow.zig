@@ -2,6 +2,7 @@ const std = @import("std");
 const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const testing_listener = @import("../shared/testing_listener.zig");
+const testing_event = @import("../shared/testing_event.zig");
 const builtin = @import("builtin");
 const credentials = @import("credentials.zig");
 const chatgpt_session = @import("chatgpt_session.zig");
@@ -25,6 +26,7 @@ const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const team_readiness = @import("../team_readiness/team_readiness.zig");
 const sign_in_trace = @import("sign_in_trace.zig");
 const token_pass_check = @import("../gateway/token_pass_check.zig");
+const save_gate = @import("save_gate.zig");
 const test_builtin_gateway = if (builtin.is_test)
     @import("../../builtins/gateway.zig")
 else
@@ -571,6 +573,8 @@ pub fn validateAndSelectTeam(
 pub const SignInState = enum {
     idle,
     polling,
+    /// The save passed its gate and writes; a cancel now is too late.
+    saving,
     succeeded,
     failed,
     cancelled,
@@ -587,6 +591,44 @@ pub const SignInSnapshot = struct {
 };
 
 pub const max_manual_code_bytes: usize = 4096;
+
+/// While a command holds bracketed paste mode for its whole run on a
+/// terminal (`decision_line.OneShot.beginSpan`), what a sign-in reads from
+/// stdin goes through the command's paste tracker too, so the command's end
+/// finishes a paste or line the read took part of before the terminal goes
+/// back (vercel-labs/fx/206, FXC-4585). The command sets it, on the thread
+/// that reads, and clears it at its end.
+pub const StdinWatch = struct {
+    ctx: *anyopaque,
+    note: *const fn (*anyopaque, []const u8) void,
+};
+pub var stdin_watch: ?StdinWatch = null;
+
+/// Every byte a sign-in reads from stdin, for `stdin_watch`.
+pub fn noteStdinBytes(bytes: []const u8) void {
+    const watch = stdin_watch orelse return;
+    watch.note(watch.ctx, bytes);
+}
+
+/// `code` without bracketed paste markers, in `buffer`: a code pasted while
+/// paste mode is on comes between `ESC [ 200 ~` and `ESC [ 201 ~`, which are
+/// no part of it (FXC-4585). A code longer than `buffer` is returned as is.
+fn withoutPasteMarkers(buffer: []u8, code: []const u8) []const u8 {
+    if (code.len > buffer.len) return code;
+    var kept: usize = 0;
+    var index: usize = 0;
+    while (index < code.len) {
+        const rest = code[index..];
+        if (std.mem.startsWith(u8, rest, "\x1b[200~") or std.mem.startsWith(u8, rest, "\x1b[201~")) {
+            index += 6;
+            continue;
+        }
+        buffer[kept] = code[index];
+        kept += 1;
+        index += 1;
+    }
+    return buffer[0..kept];
+}
 
 pub const SignInCompletion = union(enum) {
     vercel: TeamSelection,
@@ -690,7 +732,11 @@ pub const CompleteSignInFn = *const fn (
     []const u8,
     *oauth.TokenSet,
 ) anyerror!SignInCompletion;
-pub const SaveSignInFn = *const fn (?*anyopaque, Allocator, SignInCompletion) anyerror!void;
+/// Saves a sign-in's login. It passes `SaveGate.enter` under its store's
+/// lock, right before it writes, and returns `error.Cancelled` when the gate
+/// refuses.
+pub const SaveSignInFn = *const fn (?*anyopaque, Allocator, SignInCompletion, SaveGate) anyerror!void;
+pub const SaveGate = save_gate.SaveGate;
 pub const FinishSignInFn = *const fn (?*anyopaque, Allocator, bool) void;
 pub const DeinitSignInContextFn = *const fn (?*anyopaque, Allocator) void;
 pub const SubmitManualCodeFn = *const fn (?*anyopaque, Allocator, []const u8) anyerror!void;
@@ -1105,7 +1151,7 @@ pub const SignInRuntime = struct {
             return err;
         };
         self.mutex.lockUncancelable(io_mod.getIo());
-        if (self.attempt != null or self.state == .polling or self.completion != null) {
+        if (self.attempt != null or self.state == .polling or self.state == .saving or self.completion != null) {
             self.mutex.unlock(io_mod.getIo());
             // It never ran, so it has nothing to tell `deps.finish`.
             attempt.finish_told = true;
@@ -1139,9 +1185,18 @@ pub const SignInRuntime = struct {
     /// Stops the running sign-in and returns at once: its attempt goes on
     /// `retired` and its worker ends on its own (R2.1). Whatever it gets
     /// after this is dropped, and any tokens its provider grants it reach
-    /// `takeLate` once it ended, for the caller to revoke.
+    /// `takeLate` once it ended, for the caller to revoke. A cancel after the
+    /// save passed its gate is too late: it leaves the attempt current, which
+    /// publishes what the save did, and returns false without a wait
+    /// (`tests/tla/gemini_auth/GoogleSignInCancel.tla` ToldMatchesSaved). A
+    /// caller off the input loop that must report that end calls `awaitSave`.
     pub fn cancel(self: *Self, alloc: Allocator) bool {
         self.mutex.lockUncancelable(io_mod.getIo());
+        if (self.state == .saving) {
+            self.mutex.unlock(io_mod.getIo());
+            self.reapRetired();
+            return false;
+        }
         const attempt = self.attempt;
         self.attempt = null;
         if (attempt) |running| running.cancel.store(true, .seq_cst);
@@ -1172,6 +1227,12 @@ pub const SignInRuntime = struct {
     pub fn deinit(self: *Self, alloc: Allocator) void {
         _ = self.cancel(alloc);
         self.awaitRetired(null);
+        // A save that passed its gate kept its attempt current.
+        self.awaitSave(null);
+        if (self.attempt) |ended| {
+            self.attempt = null;
+            if (ended.reap()) |dropped| self.keepDropped(alloc, dropped);
+        }
         if (self.completion) |*selection| selection.deinit(alloc);
         self.completion = null;
         self.dropDiscarded(alloc);
@@ -1230,6 +1291,43 @@ pub const SignInRuntime = struct {
             }
         }
         self.reapRetired();
+    }
+
+    /// Waits for a save that passed its gate, which a cancel leaves running,
+    /// or the current attempt that already published its end, until its
+    /// worker returns and `pollTransition` can report that end, or the awake-clock
+    /// time `deadline_ms` when one is given. The save already holds its
+    /// store's lock, so only its write is left. Off the input loop: for the
+    /// owner's end, the process's exit, and a CLI that reports the end of a
+    /// sign-in its Ctrl+C came too late for.
+    pub fn awaitSave(self: *Self, deadline_ms: ?i64) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        // A save may publish its end before this wait begins, while its
+        // worker still tells `deps.finish`; `pollTransition` reports that end
+        // only once the worker returns, so the wait still covers it.
+        const ending = switch (self.state) {
+            .saving, .succeeded, .failed => self.attempt,
+            .idle, .polling, .cancelled => null,
+        };
+        self.mutex.unlock(io);
+        const attempt = ending orelse return;
+        // Only the owner frees the current attempt, so it stays valid here.
+        if (deadline_ms) |limit| {
+            while (!attempt.done.isSet()) {
+                const left_ms = limit - io_mod.awakeMilliTimestamp();
+                if (left_ms <= 0) break;
+                const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .raw = .fromMilliseconds(left_ms), .clock = .awake });
+                // A spurious wakeup also reports a timeout, so the clock decides.
+                attempt.done.waitTimeout(io, .{ .deadline = deadline }) catch |err| switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => break,
+                };
+            }
+            if (!attempt.done.isSet()) debug_trace.logf("auth", "sign-in save left running reason=exit_deadline", .{});
+        } else {
+            attempt.done.waitUncancelable(io);
+        }
     }
 
     /// Hands over the tokens of the sign-in that a failed completion dropped,
@@ -1313,7 +1411,9 @@ pub const SignInRuntime = struct {
         if (self.state != .polling) return false;
         const attempt = self.attempt orelse return false;
         const submit = attempt.deps.submit_manual_code orelse return false;
-        try submit(attempt.deps.ctx, alloc, code);
+        var plain_buffer: [max_manual_code_bytes]u8 = undefined;
+        defer std.crypto.secureZero(u8, &plain_buffer);
+        try submit(attempt.deps.ctx, alloc, withoutPasteMarkers(&plain_buffer, code));
         return true;
     }
 
@@ -1333,7 +1433,7 @@ pub const SignInRuntime = struct {
         self.mutex.lockUncancelable(io_mod.getIo());
         const terminal = switch (self.state) {
             .succeeded, .failed, .cancelled => true,
-            .idle, .polling => false,
+            .idle, .polling, .saving => false,
         };
         // The attempt that ended is freed once its worker returned; a
         // cancelled one is already retired.
@@ -1367,8 +1467,35 @@ pub const SignInRuntime = struct {
                 break :blk .{ .failed = failure };
             },
             .cancelled => .cancelled,
-            .idle, .polling => .none,
+            .idle, .polling, .saving => .none,
         };
+    }
+
+    /// Tests only: waits up to `timeout_ms` until the sign-in published its
+    /// end and its worker returned, and leaves that end for `pollTransition`.
+    pub fn awaitEndForTest(self: *Self, timeout_ms: u32) !void {
+        comptime std.debug.assert(builtin.is_test);
+        const io = io_mod.getIo();
+        const deadline = std.Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(timeout_ms) });
+        self.mutex.lockUncancelable(io);
+        while (self.state == .polling or self.state == .saving) {
+            const remaining = std.Io.Clock.Timestamp.now(io, .awake).durationTo(deadline);
+            if (remaining.raw.nanoseconds <= 0) {
+                self.mutex.unlock(io);
+                return error.TimedOut;
+            }
+            // A spurious wakeup also reports a timeout, so the deadline above decides.
+            self.state_changed.waitTimeout(io, &self.mutex, .{ .duration = remaining }) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => {
+                    self.mutex.unlock(io);
+                    return error.Canceled;
+                },
+            };
+        }
+        const ended = self.attempt;
+        self.mutex.unlock(io);
+        if (ended) |attempt| attempt.done.waitUncancelable(io);
     }
 
     /// Waits up to `timeout_ms` for the sign-in's next transition. An idle
@@ -1387,8 +1514,8 @@ pub const SignInRuntime = struct {
                 self.mutex.unlock(io);
                 return error.TimedOut;
             }
-            const ending = if (self.state != .polling) self.attempt else null;
-            const wait_err: ?anyerror = while (self.state == .polling) {
+            const ending = if (self.state != .polling and self.state != .saving) self.attempt else null;
+            const wait_err: ?anyerror = while (self.state == .polling or self.state == .saving) {
                 const now = std.Io.Clock.Timestamp.now(io, .awake);
                 const remaining = now.durationTo(deadline);
                 if (remaining.raw.nanoseconds <= 0) break error.TimedOut;
@@ -1406,7 +1533,7 @@ pub const SignInRuntime = struct {
 
     /// The attempt is still the one the runtime runs. Under `mutex`.
     fn currentLocked(self: *const Self, attempt: *const Attempt) bool {
-        return self.attempt == attempt and !attempt.cancelled() and self.state == .polling;
+        return self.attempt == attempt and saveMayWrite(self.state, attempt.cancelled());
     }
 
     /// Requests the device code for a flow started without one, through a
@@ -1533,24 +1660,83 @@ pub const SignInRuntime = struct {
         defer completion.deinit(alloc);
 
         self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
-        if (!self.currentLocked(attempt)) {
-            debug_trace.logf("auth", "sign-in discarded session after cancel state={t}", .{self.state});
+        const current = self.currentLocked(attempt);
+        const state_before_save = self.state;
+        self.mutex.unlock(io_mod.getIo());
+        if (!current) {
+            debug_trace.logf("auth", "sign-in discarded session after cancel state={t}", .{state_before_save});
             attempt.keepDiscardedCompletion(&completion);
             return;
         }
-        attempt.deps.save(attempt.deps.ctx, alloc, completion) catch |err| {
-            debug_trace.logf("auth", "sign-in session save failed err={s}", .{@errorName(err)});
-            self.failure = signInPersistenceError(err);
-            self.state = .failed;
-            self.state_changed.broadcast(io_mod.getIo());
+        // The save waits for its store's lock without the runtime's mutex, so
+        // `cancel`, `snapshot`, and `pollTransition` never wait on another fx's
+        // hold, and the attempt's cancel ends that wait
+        // (`tests/tla/gemini_auth/GoogleSignInCancel.tla` InputNeverWaitsOnStore,
+        // CancelStopsLockWait).
+        var gate: AttemptSaveGate = .{ .runtime = self, .attempt = attempt };
+        attempt.deps.save(attempt.deps.ctx, alloc, completion, gate.saveGate()) catch |err| {
+            self.endFailedSave(attempt, &completion, err);
             return;
         };
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        // Every save passes its gate before it writes, which set `.saving`, and
+        // a cancel after the gate leaves the attempt current.
+        std.debug.assert(self.state == .saving and self.attempt == attempt);
         if (completionAccessToken(&completion)) |access_token| self.saved_token_digest = tokenDigest(access_token);
         attempt.saved = true;
         self.completion = completion.take();
         self.state = .succeeded;
         self.state_changed.broadcast(io_mod.getIo());
+    }
+
+    /// The gate an attempt's save passes under its store's lock, right before
+    /// it writes. It lives on the worker's stack for the length of the save.
+    const AttemptSaveGate = struct {
+        runtime: *Self,
+        attempt: *Attempt,
+
+        fn saveGate(self: *AttemptSaveGate) save_gate.SaveGate {
+            return .{ .context = self, .enter_fn = enter, .cancel_flag = &self.attempt.cancel };
+        }
+
+        /// Under the runtime's mutex, it lets the save write while its
+        /// attempt is still the current one and no cancel came, and sets
+        /// `.saving`: from then on `cancel` is too late and leaves the
+        /// attempt to publish what the save did
+        /// (`tests/tla/gemini_auth/GoogleSignInCancel.tla` Gate, ToldMatchesSaved).
+        fn enter(raw: ?*anyopaque) bool {
+            const self: *AttemptSaveGate = @ptrCast(@alignCast(raw.?));
+            const runtime = self.runtime;
+            runtime.mutex.lockUncancelable(io_mod.getIo());
+            defer runtime.mutex.unlock(io_mod.getIo());
+            if (!runtime.currentLocked(self.attempt)) return false;
+            runtime.state = .saving;
+            return true;
+        }
+    };
+
+    /// Ends an attempt whose save wrote nothing. A save that passed its gate
+    /// failed. Any other save stopped for a cancel, which retired its
+    /// attempt, so it keeps the granted tokens for the caller to revoke.
+    fn endFailedSave(self: *Self, attempt: *Attempt, completion: *const SignInCompletion, err: anyerror) void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        // A retired attempt no longer owns the runtime's state, which may be
+        // a newer attempt's.
+        const state: SignInState = if (self.attempt == attempt) self.state else .cancelled;
+        switch (failedSaveEnd(state, attempt.cancelled())) {
+            .cancelled => {
+                debug_trace.logf("auth", "sign-in discarded session after cancel err={s}", .{@errorName(err)});
+                attempt.keepDiscardedCompletion(completion);
+            },
+            .failed => {
+                debug_trace.logf("auth", "sign-in session save failed err={s}", .{@errorName(err)});
+                self.failure = signInPersistenceError(err);
+                self.state = .failed;
+                self.state_changed.broadcast(io_mod.getIo());
+            },
+        }
     }
 
     fn publishFailure(self: *Self, attempt: *Attempt, err: anyerror) void {
@@ -1574,6 +1760,25 @@ pub const SignInRuntime = struct {
         self.state_changed.broadcast(io_mod.getIo());
     }
 };
+
+/// Whether the current attempt may still publish, and its save write: the
+/// sign-in still polls and no cancel came
+/// (`tests/tla/gemini_auth/GoogleSignInCancel.tla` Gate).
+fn saveMayWrite(state: SignInState, cancel_requested: bool) bool {
+    return state == .polling and !cancel_requested;
+}
+
+const FailedSaveEnd = enum { cancelled, failed };
+
+/// How a sign-in ends when its save wrote nothing. A save that passed its gate
+/// failed; any other save stopped for a cancel, which `cancel` records, and
+/// retires the attempt for, once it gets the mutex
+/// (`tests/tla/gemini_auth/GoogleSignInCancel.tla` SaveFailed).
+fn failedSaveEnd(state: SignInState, cancel_requested: bool) FailedSaveEnd {
+    if (state == .saving) return .failed;
+    if (cancel_requested or state != .polling) return .cancelled;
+    return .failed;
+}
 
 fn releasePrepared(alloc: Allocator, prepared: ?PreparedLogin) void {
     var owned = prepared orelse return;
@@ -1627,12 +1832,12 @@ fn completeSignIn(
     } };
 }
 
-fn saveSignIn(_: ?*anyopaque, alloc: Allocator, completion: SignInCompletion) !void {
+fn saveSignIn(_: ?*anyopaque, alloc: Allocator, completion: SignInCompletion, gate: save_gate.SaveGate) !void {
     const session = switch (completion) {
         .vercel => |selection| selection.session orelse return LoginError.NoSession,
         .chatgpt, .grok, .google => return error.InvalidSignInCompletion,
     };
-    try oauth_session.saveNewSession(alloc, session);
+    try oauth_session.saveNewSessionGated(alloc, session, gate);
 }
 
 /// Lists and checks the teams with a team sign-in's new login, on the
@@ -1686,9 +1891,15 @@ fn completeTeamSignIn(
 }
 
 /// Saves a team sign-in's new login, when `completeTeamSignIn` kept it.
-fn saveTeamSignIn(_: ?*anyopaque, alloc: Allocator, completion: SignInCompletion) !void {
+fn saveTeamSignIn(_: ?*anyopaque, alloc: Allocator, completion: SignInCompletion, gate: save_gate.SaveGate) !void {
     switch (completion) {
-        .vercel => |selection| if (selection.session) |session| try oauth_session.saveNewSession(alloc, session),
+        .vercel => |selection| if (selection.session) |session| {
+            try oauth_session.saveNewSessionGated(alloc, session, gate);
+        } else {
+            // A login the team checks refused writes nothing, but its end is
+            // ordered with a cancel all the same.
+            if (!gate.enter()) return error.Cancelled;
+        },
         .chatgpt, .grok, .google => return error.InvalidSignInCompletion,
     }
 }
@@ -3802,7 +4013,8 @@ const SignInTestState = struct {
         } };
     }
 
-    fn save(raw: ?*anyopaque, _: Allocator, _: SignInCompletion) !void {
+    fn save(raw: ?*anyopaque, _: Allocator, _: SignInCompletion, gate: save_gate.SaveGate) !void {
+        if (!gate.enter()) return error.Cancelled;
         const self = state(raw);
         _ = self.save_count.fetchAdd(1, .seq_cst);
     }
@@ -3859,7 +4071,8 @@ const CooperativeSignInTestState = struct {
         ) } };
     }
 
-    fn save(raw: ?*anyopaque, _: Allocator, _: SignInCompletion) !void {
+    fn save(raw: ?*anyopaque, _: Allocator, _: SignInCompletion, gate: save_gate.SaveGate) !void {
+        if (!gate.enter()) return error.Cancelled;
         const self = state(raw);
         self.save_count += 1;
         if (self.fail_save) return error.TestStoreCommitFailed;
@@ -4017,7 +4230,8 @@ test "a sign-in whose team list is not valid JSON fails as a team request failur
     try std.testing.expectError(error.TeamRequestFailed, completeSignIn(null, alloc, malformed.provider(), "https://vercel.test", "client", &token));
 }
 
-fn countSave(raw: ?*anyopaque, _: Allocator, _: SignInCompletion) !void {
+fn countSave(raw: ?*anyopaque, _: Allocator, _: SignInCompletion, gate: save_gate.SaveGate) !void {
+    if (!gate.enter()) return error.Cancelled;
     const saves: *usize = @ptrCast(@alignCast(raw.?));
     saves.* += 1;
 }
@@ -4546,7 +4760,15 @@ test "the team checks stop at their time limit, and a team still unanswered stay
 test "a team sign-in saves nothing when its completion has no login" {
     // No session means `completeTeamSignIn` revoked it; the default save
     // would fail the sign-in instead.
-    try saveTeamSignIn(null, std.testing.allocator, .{ .vercel = .{} });
+    try saveTeamSignIn(null, std.testing.allocator, .{ .vercel = .{} }, save_gate.open);
+    // Its end is still ordered with a cancel.
+    const Refusing = struct {
+        fn enter(_: ?*anyopaque) bool {
+            return false;
+        }
+    };
+    const refusing: SaveGate = .{ .context = null, .enter_fn = Refusing.enter, .cancel_flag = save_gate.open.cancel_flag };
+    try std.testing.expectError(error.Cancelled, saveTeamSignIn(null, std.testing.allocator, .{ .vercel = .{} }, refusing));
 }
 
 test "a team sign-in that cannot start frees its checker once" {
@@ -4897,7 +5119,8 @@ const HeldGrant = struct {
         return .{ .vercel = .{ .session = try take_login_session(complete_alloc, issuer_url, client_id, token, null, 0) } };
     }
 
-    fn save(raw: ?*anyopaque, _: Allocator, _: SignInCompletion) !void {
+    fn save(raw: ?*anyopaque, _: Allocator, _: SignInCompletion, gate: save_gate.SaveGate) !void {
+        if (!gate.enter()) return error.Cancelled;
         _ = of(raw).save_count.fetchAdd(1, .seq_cst);
     }
 
@@ -5068,7 +5291,8 @@ test "a sign-in cancelled after the provider granted its tokens hands them over 
             return .{ .vercel = .{ .session = try take_login_session(complete_alloc, issuer_url, client_id, token, null, 0) } };
         }
 
-        fn save(raw: ?*anyopaque, _: Allocator, _: SignInCompletion) !void {
+        fn save(raw: ?*anyopaque, _: Allocator, _: SignInCompletion, gate: save_gate.SaveGate) !void {
+            if (!gate.enter()) return error.Cancelled;
             _ = of(raw).save_count.fetchAdd(1, .seq_cst);
         }
     };
@@ -5102,6 +5326,328 @@ test "a sign-in cancelled after the provider granted its tokens hands them over 
     }
 }
 
+test "a save that ends after a cancel ends the sign-in cancelled and hands its tokens over to revoke" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const CancelledSave = struct {
+        save_err: anyerror,
+        saving: std.Io.Event = .unset,
+        proceed: std.Io.Event = .unset,
+        /// What the save saw once the person cancelled.
+        lock_wait_stopped: bool = false,
+        gate_let_in: bool = false,
+
+        fn of(raw: ?*anyopaque) *@This() {
+            return @ptrCast(@alignCast(raw.?));
+        }
+
+        fn poll(_: ?*anyopaque, poll_alloc: Allocator, _: oauth_transport.Provider, _: oauth.Metadata, _: []const u8, _: []const u8, _: *std.atomic.Value(bool), _: std.Io.Clock.Timestamp) !oauth.PollResult {
+            return .{ .success = try testTokenSet(poll_alloc) };
+        }
+
+        fn complete(_: ?*anyopaque, complete_alloc: Allocator, _: oauth_transport.Provider, issuer_url: []const u8, client_id: []const u8, token: *oauth.TokenSet) !SignInCompletion {
+            return .{ .vercel = .{ .session = try take_login_session(complete_alloc, issuer_url, client_id, token, null, 0) } };
+        }
+
+        // The person cancels while the save waits for its store's lock. The
+        // gate then refuses the write, or the lock wait gives up first, at
+        // the attempt's cancel.
+        fn save(raw: ?*anyopaque, _: Allocator, _: SignInCompletion, gate: save_gate.SaveGate) !void {
+            const self = of(raw);
+            self.saving.set(io_mod.getIo());
+            if (!testing_event.setInTime(&self.proceed)) return error.TimedOut;
+            self.lock_wait_stopped = gate.cancel_flag.load(.seq_cst);
+            if (self.save_err == error.Cancelled) {
+                self.gate_let_in = gate.enter();
+                if (self.gate_let_in) return;
+            }
+            return self.save_err;
+        }
+    };
+    for ([_]anyerror{ error.Cancelled, error.LockBusy }) |save_err| {
+        var runtime: SignInRuntime = .{};
+        defer runtime.deinit(alloc);
+        var cancelled_save: CancelledSave = .{ .save_err = save_err };
+        // Lets the save go on every way out, before `runtime.deinit` awaits it.
+        defer cancelled_save.proceed.set(io_mod.getIo());
+        try std.testing.expect(try runtime.startPrepared(alloc, try makeTestPreparedLogin(alloc), .{
+            .ctx = &cancelled_save,
+            .poll = .{ .ctx = &cancelled_save, .poll_device_token = CancelledSave.poll },
+            .complete = CancelledSave.complete,
+            .save = CancelledSave.save,
+        }));
+        try std.testing.expect(testing_event.setInTime(&cancelled_save.saving));
+
+        // The cancel retires the attempt at once, while its save still waits.
+        try std.testing.expect(runtime.cancel(alloc));
+        try std.testing.expectEqual(std.meta.Tag(SignInTransition).cancelled, std.meta.activeTag(runtime.pollTransition(alloc)));
+        cancelled_save.proceed.set(io_mod.getIo());
+        runtime.awaitRetired(null);
+        try std.testing.expect(cancelled_save.lock_wait_stopped);
+        try std.testing.expect(!cancelled_save.gate_let_in);
+        // The retired attempt's granted tokens reach `takeLate` to revoke.
+        var late = runtime.takeLate() orelse return error.TestExpectedLateTokens;
+        defer late.tokens.deinit(alloc);
+        try std.testing.expectEqualStrings("access", late.tokens.access_token);
+        try std.testing.expectEqualStrings("refresh", late.tokens.refresh_token.?);
+        try std.testing.expect(runtime.takeDiscarded() == null);
+    }
+}
+
+/// A save that waits for its store's lock until `release`, then passes its
+/// gate as a real store does.
+const LockWaitSave = struct {
+    waiting: std.Io.Event = .unset,
+    release: std.Io.Event = .unset,
+    entered: std.Io.Event = .unset,
+    wait_after_gate: bool = false,
+    gate_let_in: ?bool = null,
+    /// Holds the worker in `deps.finish`, after it published its end and
+    /// before it returns, until `finish_release`.
+    hold_finish: bool = false,
+    finish_entered: std.Io.Event = .unset,
+    finish_release: std.Io.Event = .unset,
+
+    fn of(raw: ?*anyopaque) *LockWaitSave {
+        return @ptrCast(@alignCast(raw.?));
+    }
+
+    fn poll(_: ?*anyopaque, poll_alloc: Allocator, _: oauth_transport.Provider, _: oauth.Metadata, _: []const u8, _: []const u8, _: *std.atomic.Value(bool), _: std.Io.Clock.Timestamp) !oauth.PollResult {
+        return .{ .success = try testTokenSet(poll_alloc) };
+    }
+
+    fn complete(_: ?*anyopaque, complete_alloc: Allocator, _: oauth_transport.Provider, issuer_url: []const u8, client_id: []const u8, token: *oauth.TokenSet) !SignInCompletion {
+        return .{ .vercel = .{ .session = try take_login_session(complete_alloc, issuer_url, client_id, token, null, 0) } };
+    }
+
+    fn save(raw: ?*anyopaque, _: Allocator, _: SignInCompletion, gate: save_gate.SaveGate) !void {
+        const self = of(raw);
+        if (!self.wait_after_gate) {
+            self.waiting.set(io_mod.getIo());
+            if (!testing_event.setInTime(&self.release)) return error.TimedOut;
+        }
+        self.gate_let_in = gate.enter();
+        if (!self.gate_let_in.?) return error.Cancelled;
+        self.entered.set(io_mod.getIo());
+        if (self.wait_after_gate and !testing_event.setInTime(&self.release)) return error.TimedOut;
+    }
+
+    fn finish(raw: ?*anyopaque, _: Allocator, _: bool) void {
+        const self = of(raw);
+        if (!self.hold_finish) return;
+        self.finish_entered.set(io_mod.getIo());
+        _ = testing_event.setInTime(&self.finish_release);
+    }
+
+    fn start(self: *LockWaitSave, runtime: *SignInRuntime, alloc: Allocator) !void {
+        try std.testing.expect(try runtime.startPrepared(alloc, try makeTestPreparedLogin(alloc), .{
+            .ctx = self,
+            .poll = .{ .ctx = self, .poll_device_token = poll },
+            .complete = complete,
+            .save = save,
+            .finish = finish,
+        }));
+    }
+};
+
+test "a save that waits for its store's lock holds no runtime lock, so a cancel ends the sign-in at once" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var lock_wait: LockWaitSave = .{};
+    var runtime: SignInRuntime = .{};
+    defer runtime.deinit(alloc);
+    // Lets the save go on every way out, before `runtime.deinit` awaits it.
+    defer lock_wait.release.set(io_mod.getIo());
+    try lock_wait.start(&runtime, alloc);
+    try std.testing.expect(testing_event.setInTime(&lock_wait.waiting));
+
+    // The screen and the CLI read the sign-in while the save waits.
+    const free = runtime.mutex.tryLock();
+    if (free) runtime.mutex.unlock(io_mod.getIo());
+    try std.testing.expect(free);
+    try std.testing.expectEqual(SignInState.polling, runtime.snapshot().state);
+
+    // `cancel` returns while the save still waits, and the gate then refuses.
+    try std.testing.expect(runtime.cancel(alloc));
+    try std.testing.expectEqual(std.meta.Tag(SignInTransition).cancelled, std.meta.activeTag(runtime.pollTransition(alloc)));
+    lock_wait.release.set(io_mod.getIo());
+    runtime.awaitRetired(null);
+    try std.testing.expectEqual(@as(?bool, false), lock_wait.gate_let_in);
+    var late = runtime.takeLate() orelse return error.TestExpectedLateTokens;
+    defer late.tokens.deinit(alloc);
+    try std.testing.expectEqualStrings("refresh", late.tokens.refresh_token.?);
+}
+
+test "a cancel after the save passed its gate is too late, leaves the attempt to publish, and the saved login stands" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var lock_wait: LockWaitSave = .{ .wait_after_gate = true };
+    var runtime: SignInRuntime = .{};
+    defer runtime.deinit(alloc);
+    defer lock_wait.release.set(io_mod.getIo());
+    try lock_wait.start(&runtime, alloc);
+    try std.testing.expect(testing_event.setInTime(&lock_wait.entered));
+    try std.testing.expectEqual(SignInState.saving, runtime.snapshot().state);
+
+    // The save still writes: the cancel returns false at once, retires
+    // nothing, and the sign-in shows its save.
+    try std.testing.expect(!runtime.cancel(alloc));
+    try std.testing.expectEqual(SignInState.saving, runtime.snapshot().state);
+    try std.testing.expectEqual(std.meta.Tag(SignInTransition).none, std.meta.activeTag(runtime.pollTransition(alloc)));
+    lock_wait.release.set(io_mod.getIo());
+    runtime.awaitSave(null);
+    switch (runtime.pollTransition(alloc)) {
+        .succeeded => |completion| {
+            var owned = completion;
+            owned.deinit(alloc);
+        },
+        else => return error.TestExpectedSucceededSignIn,
+    }
+    try std.testing.expect(runtime.takeDiscarded() == null);
+    try std.testing.expect(runtime.takeLate() == null);
+}
+
+test "a cancel that came too late reports the saved login even when the save published its end before the wait began" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var lock_wait: LockWaitSave = .{ .wait_after_gate = true, .hold_finish = true };
+    var runtime: SignInRuntime = .{};
+    defer runtime.deinit(alloc);
+    // Lets the worker go on every way out, before `runtime.deinit` awaits it.
+    defer lock_wait.finish_release.set(io);
+    defer lock_wait.release.set(io);
+    try lock_wait.start(&runtime, alloc);
+    try std.testing.expect(testing_event.setInTime(&lock_wait.entered));
+    try std.testing.expect(!runtime.cancel(alloc));
+
+    // The save lands and publishes its end; the worker then stops in
+    // `deps.finish`, before it returns.
+    lock_wait.release.set(io);
+    try std.testing.expect(testing_event.setInTime(&lock_wait.finish_entered));
+    try std.testing.expectEqual(SignInState.succeeded, runtime.snapshot().state);
+
+    // Only now does the CLI's wait begin, as `endOnInterrupt` runs it.
+    const Reporter = struct {
+        runtime: *SignInRuntime,
+        alloc: Allocator,
+        returned: std.Io.Event = .unset,
+        end: ?std.meta.Tag(SignInTransition) = null,
+
+        fn run(self: *@This()) void {
+            self.runtime.awaitSave(null);
+            var transition = self.runtime.pollTransition(self.alloc);
+            self.end = std.meta.activeTag(transition);
+            switch (transition) {
+                .succeeded => |*completion| completion.deinit(self.alloc),
+                .none, .failed, .cancelled => {},
+            }
+            self.returned.set(io_mod.getIo());
+        }
+    };
+    var reporter: Reporter = .{ .runtime = &runtime, .alloc = alloc };
+    const thread = try std.Thread.spawn(.{}, Reporter.run, .{&reporter});
+    // A wait that ends before the worker returns reports while the worker
+    // is still held here; a correct one is still waiting when this gives up.
+    _ = testing_event.setWithin(&reporter.returned, 200);
+    lock_wait.finish_release.set(io);
+    thread.join();
+    try std.testing.expectEqual(@as(?std.meta.Tag(SignInTransition), .succeeded), reporter.end);
+}
+
+test "a save writes only while the sign-in runs, and a failed save after a cancel ends as the cancel" {
+    try std.testing.expect(saveMayWrite(.polling, false));
+    for ([_]SignInState{ .idle, .saving, .succeeded, .failed, .cancelled }) |state| {
+        try std.testing.expect(!saveMayWrite(state, false));
+    }
+    for (std.enums.values(SignInState)) |state| try std.testing.expect(!saveMayWrite(state, true));
+
+    try std.testing.expectEqual(FailedSaveEnd.failed, failedSaveEnd(.saving, false));
+    try std.testing.expectEqual(FailedSaveEnd.failed, failedSaveEnd(.saving, true));
+    try std.testing.expectEqual(FailedSaveEnd.failed, failedSaveEnd(.polling, false));
+    try std.testing.expectEqual(FailedSaveEnd.cancelled, failedSaveEnd(.polling, true));
+    try std.testing.expectEqual(FailedSaveEnd.cancelled, failedSaveEnd(.cancelled, true));
+    try std.testing.expectEqual(FailedSaveEnd.cancelled, failedSaveEnd(.cancelled, false));
+}
+
+/// A gate that records whether the store held its lock when it was called.
+const LockProbeGate = struct {
+    lock_path: []const u8,
+    allow: bool,
+    called: bool = false,
+    lock_was_held: bool = false,
+
+    fn enter(raw: ?*anyopaque) bool {
+        const self: *LockProbeGate = @ptrCast(@alignCast(raw.?));
+        self.called = true;
+        const io = io_mod.getIo();
+        var file = std.Io.Dir.openFileAbsolute(io, self.lock_path, .{ .mode = .read_write }) catch return false;
+        // Closing the file lets go of a lock this probe took.
+        defer file.close(io);
+        self.lock_was_held = !(file.tryLock(io, .exclusive) catch false);
+        return self.allow;
+    }
+
+    fn gate(self: *LockProbeGate) SaveGate {
+        return .{ .context = self, .enter_fn = enter, .cancel_flag = save_gate.open.cancel_flag };
+    }
+};
+
+test "the Vercel, Codex, and Grok stores pass the sign-in's gate under their lock and write only when it lets them" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    try env.put("FX_DISABLE_KEYCHAIN", "1");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const Store = enum { vercel, codex, grok };
+    for ([_]Store{ .vercel, .codex, .grok }) |store| {
+        const files: [2][]const u8 = switch (store) {
+            .vercel => .{ "auth.json", "auth.lock" },
+            .codex => .{ "chatgpt-auth.json", "chatgpt-auth.lock" },
+            .grok => .{ "grok-auth.json", "grok-auth.lock" },
+        };
+        const auth_path = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", files[0] });
+        defer alloc.free(auth_path);
+        const lock_path = try std.Io.Dir.path.join(alloc, &.{ home, ".fx", files[1] });
+        defer alloc.free(lock_path);
+        for ([_]bool{ false, true }) |allow| {
+            var probe: LockProbeGate = .{ .lock_path = lock_path, .allow = allow };
+            const saved = switch (store) {
+                .vercel => blk: {
+                    var token = try testTokenSet(alloc);
+                    defer token.deinit(alloc);
+                    var session = try take_login_session(alloc, "https://vercel.test", "client", &token, null, 0);
+                    defer session.deinit(alloc);
+                    break :blk oauth_session.saveNewSessionGated(alloc, session, probe.gate());
+                },
+                .codex => chatgpt_session.saveNewSessionGated(alloc, testSubscriptionSession(chatgpt_session.Session), probe.gate()),
+                .grok => grok_session.saveNewSessionGated(alloc, testSubscriptionSession(grok_session.Session), probe.gate()),
+            };
+            if (allow) try saved else try std.testing.expectError(error.Cancelled, saved);
+            try std.testing.expect(probe.called);
+            try std.testing.expect(probe.lock_was_held);
+            const exists = if (std.Io.Dir.accessAbsolute(io_mod.getIo(), auth_path, .{})) true else |_| false;
+            try std.testing.expectEqual(allow, exists);
+        }
+    }
+}
+
+fn testSubscriptionSession(comptime Session: type) Session {
+    return .{
+        .access_token = @constCast("store-gate-access"),
+        .refresh_token = @constCast("store-gate-refresh"),
+        .expires_at_ms = 1_000,
+        .account_id = @constCast("acct_store_gate"),
+    };
+}
+
 test "a sign-in whose completion fails after the provider granted its tokens hands them over to revoke" {
     const alloc = std.testing.allocator;
     const Failure = enum { team_list, session };
@@ -5129,7 +5675,8 @@ test "a sign-in whose completion fails after the provider granted its tokens han
             }
         }
 
-        fn save(raw: ?*anyopaque, _: Allocator, _: SignInCompletion) !void {
+        fn save(raw: ?*anyopaque, _: Allocator, _: SignInCompletion, gate: save_gate.SaveGate) !void {
+            if (!gate.enter()) return error.Cancelled;
             _ = of(raw).save_count.fetchAdd(1, .seq_cst);
         }
     };
@@ -5853,4 +6400,13 @@ test "login team picker readLineFromFile and readTeamPickerKeyFromFd return Term
 
     try std.testing.expectError(error.TerminalHungUp, readLineFromFile(std.testing.allocator, slave));
     try std.testing.expectError(error.TerminalHungUp, readTeamPickerKeyFromFd(slave.handle));
+}
+
+test "a pasted code loses its bracketed paste markers, and other bytes stay" {
+    var buffer: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("4/abc", withoutPasteMarkers(&buffer, "\x1b[200~4/abc\x1b[201~"));
+    try std.testing.expectEqualStrings("http://127.0.0.1:1/cb?code=x", withoutPasteMarkers(&buffer, "\x1b[200~http://127.0.0.1:1/cb?code=x"));
+    try std.testing.expectEqualStrings("plain\x1b[2Jcode", withoutPasteMarkers(&buffer, "plain\x1b[2Jcode"));
+    const long: [65]u8 = @splat('a');
+    try std.testing.expectEqual(@as(usize, 65), withoutPasteMarkers(&buffer, &long).len);
 }

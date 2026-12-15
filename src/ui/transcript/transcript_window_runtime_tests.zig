@@ -2056,66 +2056,109 @@ test "full transcript page stays bounded over many trimmed command blocks" {
     try std.testing.expect(segment_bytes <= 581_000);
 }
 
+/// Finished commands whose 700 output lines each compact into one trimmed
+/// row, with the replay Ctrl+O draws them from. It stays where `init` put
+/// it: the capture holds a pointer to its capability.
+const TrimmedCommands = struct {
+    tmp: std.testing.TmpDir,
+    session_dir: std.Io.Dir,
+    session_path: []u8,
+    capability: session_child_store.SessionChildCapability,
+    output: std.ArrayList(u8),
+    capture_arena: std.heap.ArenaAllocator,
+    replay: types.CommandOutputReplay,
+    calls: usize = 0,
+
+    const output_lines = 700;
+
+    fn init(self: *TrimmedCommands, alloc: Allocator) !void {
+        self.* = .{
+            .tmp = std.testing.tmpDir(.{}),
+            .session_dir = undefined,
+            .session_path = &.{},
+            .capability = undefined,
+            .output = .empty,
+            .capture_arena = .init(alloc),
+            .replay = undefined,
+        };
+        errdefer self.capture_arena.deinit();
+        errdefer self.output.deinit(alloc);
+        errdefer self.tmp.cleanup();
+        try self.tmp.dir.createDir(io_mod.getIo(), "session", std.Io.File.Permissions.fromMode(0o700));
+        self.session_dir = try self.tmp.dir.openDir(io_mod.getIo(), "session", .{ .iterate = true, .follow_symlinks = false });
+        errdefer self.session_dir.close(io_mod.getIo());
+        self.session_path = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, "session");
+        errdefer alloc.free(self.session_path);
+        self.capability = try session_child_store.SessionChildCapability.initForTesting(alloc, self.session_dir, self.session_path, .writable, .{});
+        errdefer self.capability.deinit();
+        for (1..output_lines + 1) |line| {
+            var buffer: [32]u8 = undefined;
+            try self.output.appendSlice(alloc, try std.mem.print(&buffer, "LONG_{d:03}\n", .{line}));
+        }
+        var capture = try command_replay_store.Capture.create(self.capture_arena.allocator(), 8, &self.capability);
+        capture.appendAccepted(self.capture_arena.allocator(), .stdout, self.output.items);
+        self.replay = capture.retain(self.capture_arena.allocator()) orelse return error.TestExpectedReplay;
+        if (self.replay != .available) return error.TestExpectedAvailableReplay;
+    }
+
+    fn deinit(self: *TrimmedCommands, alloc: Allocator) void {
+        // Best-effort artifact cleanup; `tmp.cleanup()` removes the directory.
+        self.capability.delete(.command_artifacts, self.replay.available.handle) catch {};
+        self.capability.deinit();
+        alloc.free(self.session_path);
+        self.session_dir.close(io_mod.getIo());
+        self.capture_arena.deinit();
+        self.output.deinit(alloc);
+        self.tmp.cleanup();
+    }
+
+    /// Runs `count` commands in `runtime`, each printing the 700 lines, and
+    /// each after the assistant's `note` when there is one.
+    fn run(self: *TrimmedCommands, alloc: Allocator, runtime: *TranscriptRuntime, count: usize, note: ?[]const u8) !void {
+        var metrics: types.Metrics = .{};
+        const styles: runtime_mod.Styles = .{
+            .system_notice_label_style = "",
+            .system_notice_text_style = "",
+            .reset_style = "",
+            .dim_style = "",
+            .red_style = "",
+        };
+        for (0..count) |_| {
+            if (note) |text| {
+                _ = try runtime.appendAssistantTurnEntry(alloc);
+                _ = try runtime.streamAssistantChunk(alloc, &metrics, text);
+            }
+            var call_buffer: [24]u8 = undefined;
+            const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = try std.mem.print(&call_buffer, "cmd-{d}", .{self.calls}) };
+            self.calls += 1;
+            _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+                .id = id,
+                .reconciles_provisional_call_id = null,
+                .tool_name = "shell",
+                .activity_kind = .command,
+                .arguments_json = "{\"action\":\"run\",\"command\":\"seq 700\"}",
+            } });
+            try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, styles, id, .stdout, self.output.items, true);
+            _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+                .id = id,
+                .outcome = .{ .kind = .completed, .summary = "Ran seq 700" },
+                .result_memory = .{ .command_output_replay = self.replay },
+            } });
+            try runtime.flushCommandOutputSummaryForLifecycle(alloc, &metrics, styles, id, true);
+        }
+    }
+};
+
 test "Ctrl+O pages weigh a compacted trimmed command by the rows it stands for" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDir(io_mod.getIo(), "session", std.Io.File.Permissions.fromMode(0o700));
-    var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{ .iterate = true, .follow_symlinks = false });
-    defer session_dir.close(io_mod.getIo());
-    const session_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
-    defer alloc.free(session_path);
-    var capability = try session_child_store.SessionChildCapability.initForTesting(alloc, session_dir, session_path, .writable, .{});
-    defer capability.deinit();
+    var fixture: TrimmedCommands = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
 
     var runtime = testRuntime(alloc);
     defer runtime.deinit(alloc);
-    var metrics: types.Metrics = .{};
-    const styles: runtime_mod.Styles = .{
-        .system_notice_label_style = "",
-        .system_notice_text_style = "",
-        .reset_style = "",
-        .dim_style = "",
-        .red_style = "",
-    };
-
-    var output: std.ArrayList(u8) = .empty;
-    defer output.deinit(alloc);
-    for (1..701) |line| {
-        var buffer: [32]u8 = undefined;
-        try output.appendSlice(alloc, try std.mem.print(&buffer, "LONG_{d:03}\n", .{line}));
-    }
-    var capture_arena = std.heap.ArenaAllocator.init(alloc);
-    defer capture_arena.deinit();
-    var capture = try command_replay_store.Capture.create(capture_arena.allocator(), 8, &capability);
-    capture.appendAccepted(capture_arena.allocator(), .stdout, output.items);
-    const replay = capture.retain(capture_arena.allocator()) orelse return error.TestExpectedReplay;
-    const descriptor = switch (replay) {
-        .available => |value| value,
-        .unavailable => return error.TestExpectedAvailableReplay,
-    };
-    // Best-effort artifact cleanup; `tmp.cleanup()` removes the directory.
-    defer capability.delete(.command_artifacts, descriptor.handle) catch {};
-
     const commands = 12;
-    for (0..commands) |step| {
-        var call_buffer: [16]u8 = undefined;
-        const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = try std.mem.print(&call_buffer, "cmd-{d}", .{step}) };
-        _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
-            .id = id,
-            .reconciles_provisional_call_id = null,
-            .tool_name = "shell",
-            .activity_kind = .command,
-            .arguments_json = "{\"action\":\"run\",\"command\":\"seq 700\"}",
-        } });
-        try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, styles, id, .stdout, output.items, true);
-        _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
-            .id = id,
-            .outcome = .{ .kind = .completed, .summary = "Ran seq 700" },
-            .result_memory = .{ .command_output_replay = replay },
-        } });
-        try runtime.flushCommandOutputSummaryForLifecycle(alloc, &metrics, styles, id, true);
-    }
+    try fixture.run(alloc, &runtime, commands, null);
     // A few rows stand for each command's 695 trimmed rows.
     try std.testing.expect(runtime.notebook.entries.items.len < commands * 16);
 
@@ -2123,7 +2166,7 @@ test "Ctrl+O pages weigh a compacted trimmed command by the rows it stands for" 
         .content_revision = runtime.notebook.full_transcript_content_revision,
         .cols = 90,
         .anchor = .tail,
-    }, &capability, null);
+    }, &fixture.capability, null);
     defer source.deinit(std.heap.c_allocator);
     // The tail page holds the last command, not every command its few rows would fit.
     try std.testing.expect(source.command_blocks.items.len >= 1);
@@ -2139,11 +2182,11 @@ test "Ctrl+O pages weigh a compacted trimmed command by the rows it stands for" 
         null,
     );
     defer projection.deinit(std.heap.c_allocator);
-    const measurement = try full_transcript_screen.measureProjectionInterruptible(std.heap.c_allocator, &projection, &capability, 90, null);
+    const measurement = try full_transcript_screen.measureProjectionInterruptible(std.heap.c_allocator, &projection, &fixture.capability, 90, null);
     const rendered = try full_transcript_screen.renderProjectionViewportSourceInterruptible(
         std.heap.c_allocator,
         &projection,
-        &capability,
+        &fixture.capability,
         90,
         @intCast(measurement.total_rows),
         0,
@@ -2152,6 +2195,115 @@ test "Ctrl+O pages weigh a compacted trimmed command by the rows it stands for" 
     defer std.heap.c_allocator.free(rendered);
     try std.testing.expect(std.mem.find(u8, rendered, "LONG_001") != null);
     try std.testing.expect(std.mem.find(u8, rendered, "LONG_700") != null);
+}
+
+fn isCommandOutputRow(entry: transcript_blocks.TranscriptEntry) bool {
+    return entry == .raw_bytes and entry.raw_bytes.class == .command_output;
+}
+
+fn pageRange(runtime: *TranscriptRuntime, fixture: *TrimmedCommands, anchor: full_transcript_page.Anchor) !full_transcript_page.SourceRange {
+    var source = try runtime.snapshotFullTranscriptPage(.{
+        .content_revision = runtime.notebook.full_transcript_content_revision,
+        .cols = 90,
+        .anchor = anchor,
+    }, &fixture.capability, null);
+    defer source.deinit(std.heap.c_allocator);
+    return source.range;
+}
+
+fn trimmedRowsIn(runtime: *const TranscriptRuntime, start: usize, end: usize) usize {
+    var count: usize = 0;
+    if (start >= end) return 0;
+    for (runtime.notebook.entries.items[start..end]) |entry| {
+        if (isCommandOutputRow(entry) and entry.raw_bytes.tail_trimmed) count += 1;
+    }
+    return count;
+}
+
+test "Ctrl+O pages up and down over trimmed commands one whole command at a time" {
+    const alloc = std.testing.allocator;
+    var fixture: TrimmedCommands = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    for ([_]?[]const u8{ null, "Running the next one.\n" }) |note| {
+        var runtime = testRuntime(alloc);
+        defer runtime.deinit(alloc);
+        const commands = 6;
+        try fixture.run(alloc, &runtime, commands, note);
+        const total = runtime.notebook.entries.items.len;
+
+        var anchor: full_transcript_page.Anchor = .{ .entry_index = 0 };
+        var covered_end: usize = 0;
+        var pages: usize = 0;
+        while (true) {
+            const range = try pageRange(&runtime, &fixture, anchor);
+            try std.testing.expect(range.end > covered_end);
+            // A page down shows the next command, not one shown before.
+            if (pages > 0) try std.testing.expectEqual(@as(usize, 0), trimmedRowsIn(&runtime, range.start, covered_end));
+            covered_end = range.end;
+            pages += 1;
+            anchor = runtime.newerPageAnchor(anchor, range) orelse break;
+            // A page that starts on a command's output row jumps back to the
+            // command's first line, which the page before already showed.
+            try std.testing.expect(!isCommandOutputRow(runtime.notebook.entries.items[anchor.entry_index]));
+        }
+        try std.testing.expectEqual(total, covered_end);
+        try std.testing.expect(pages <= commands);
+
+        var older: ?full_transcript_page.Anchor = .tail;
+        var covered_start: usize = total;
+        pages = 0;
+        while (older) |current| {
+            const range = try pageRange(&runtime, &fixture, current);
+            try std.testing.expect(range.start < covered_start);
+            // A page up shows the command before, not the one shown below.
+            if (pages > 0) try std.testing.expectEqual(@as(usize, 0), trimmedRowsIn(&runtime, covered_start, range.end));
+            covered_start = range.start;
+            pages += 1;
+            older = runtime.olderPageAnchor(current, range);
+        }
+        try std.testing.expectEqual(@as(usize, 0), covered_start);
+        try std.testing.expect(pages <= commands);
+    }
+}
+
+test "Ctrl+O shows a trimmed command whole on an older cycle's page" {
+    const alloc = std.testing.allocator;
+    var fixture: TrimmedCommands = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    var runtime = testRuntime(alloc);
+    defer runtime.deinit(alloc);
+    try rawEntries(alloc, &runtime, &.{"held\n"});
+    runtime.transcript_archive_available = true;
+    _ = runtime.requestFullTranscriptOpen();
+
+    var archived = testRuntime(alloc);
+    archived.notebook.next_entry_id = runtime_mod.archiveEntryIdBase(2);
+    {
+        errdefer archived.deinit(alloc);
+        try fixture.run(alloc, &archived, 3, null);
+    }
+    var trimmed_indexes: [3]usize = undefined;
+    var trimmed_seen: usize = 0;
+    for (archived.notebook.entries.items, 0..) |entry, index| {
+        if (!isCommandOutputRow(entry) or !entry.raw_bytes.tail_trimmed) continue;
+        trimmed_indexes[trimmed_seen] = index;
+        trimmed_seen += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), trimmed_seen);
+    try runtime.installTranscriptArchive(alloc, 2, false, archived, false);
+
+    // A page anchored on the second command's trimmed row holds that command
+    // from the entry after the first one.
+    var source = try runtime.snapshotFullTranscriptPage(.{
+        .content_revision = 0,
+        .cols = 90,
+        .anchor = .{ .archive = .{ .back = 2, .entry_index = trimmed_indexes[1] } },
+    }, null, null);
+    defer source.deinit(std.heap.c_allocator);
+    try std.testing.expectEqual(full_transcript_page.SourceRange{ .start = trimmed_indexes[0] + 1, .end = trimmed_indexes[1] + 1 }, source.range);
+    try std.testing.expectEqual(@as(usize, 1), source.command_blocks.items.len);
 }
 
 test "trimmed command block preserves tail_trimmed across atomic flush and Ctrl+O shows all 7 lines" {
