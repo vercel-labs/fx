@@ -1362,8 +1362,12 @@ fn finishCommandOutputBlock(
     created_at_ms: ?i64,
 ) !void {
     const Shell = @TypeOf(shell.*);
-    noteBlock(shell, block_index);
     inline for ([_]command_output_content.Stream{ .stdout, .stderr }) |stream| {
+        // The decoder's finish changes the block as it goes, with no undo,
+        // so the note comes before it.
+        if (streamHasSomethingToFinish(&shell.notebook.command_output_blocks.items[block_index], stream)) {
+            noteBlock(shell, block_index);
+        }
         var sink = CommandOutputRecordSink(Shell){
             .shell = shell,
             .alloc = alloc,
@@ -1388,7 +1392,6 @@ fn finishCommandOutputBlock(
             block_index,
             stream_index,
         );
-        noteBlock(shell, block_index);
         var block = &shell.notebook.command_output_blocks.items[block_index];
         block.open_line_indices[stream_index] = null;
         if (block.overflow_open_records[stream_index] and
@@ -1399,6 +1402,16 @@ fn finishCommandOutputBlock(
         block.overflow_open_records[stream_index] = false;
         block.overflow_record_visible[stream_index] = false;
     }
+}
+
+/// True when finishing `stream` changes `block`: its decoder holds bytes, or
+/// one of its records is still open.
+fn streamHasSomethingToFinish(block: *const CommandOutputBlock, stream: command_output_content.Stream) bool {
+    const index = commandStreamIndex(stream);
+    return !block.decoders[streamIndex(stream)].isIdle() or
+        block.open_line_indices[index] != null or
+        block.overflow_open_records[index] or
+        block.overflow_record_visible[index];
 }
 
 fn discardEmptyProvisionalRecord(
@@ -3486,6 +3499,25 @@ test "a discard of an open record with text leaves the dirty floor as it was" {
     // #6466's deep review: the discard noted the block before its early
     // returns.
     try expectWriteNotesOnlyChanges(writeLineAndPart, discardStdoutRecord);
+}
+
+fn writeLineAndPartialCharacter(runtime: *FloorTestRuntime, alloc: Allocator) !void {
+    try writeTestOutput(runtime, alloc, "one\n\xe2\x82");
+}
+
+fn finishFirstBlock(runtime: *FloorTestRuntime, alloc: Allocator) !void {
+    try finishCommandOutputBlock(runtime, alloc, 0, true, null);
+}
+
+test "a finish of a block whose streams finished already leaves the dirty floor as it was" {
+    // #6571's deep review: the finish noted the block before it knew that a
+    // stream had anything to finish.
+    try expectWriteNotesOnlyChanges(finishThreeLines, finishFirstBlock);
+}
+
+test "a finish of an open record or held bytes notes the block" {
+    try expectWriteNotesOnlyChanges(writeLineAndPart, finishFirstBlock);
+    try expectWriteNotesOnlyChanges(writeLineAndPartialCharacter, finishFirstBlock);
 }
 
 test "command output far below its cap never walks the block's lines" {

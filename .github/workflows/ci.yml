@@ -431,8 +431,13 @@ jobs:
       - name: Model-check live steering and its planted bugs
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/live_steering/check.sh
 
+      - name: Model-check the Fast Talker attempts and their planted bugs
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/talker/check.sh
+
       - name: Model-check who billed each request of a session and its planted bugs
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/session_usage/check.sh
+      - name: Model-check confirmed Gateway charges and their planted bugs
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/gateway_charge/check.sh
 
       - name: Model-check the task snapshot and its planted bugs
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/task_snapshot/check.sh
@@ -471,9 +476,14 @@ jobs:
       - name: Walk the live steering module along its model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/live_steering/driver.ts --self-check
 
+      - name: Walk the Fast Talker attempts and live steering along their model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/talker/driver.ts
+
       - name: Walk the session usage record along its model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/session_usage/walk.ts --self-check
 
+      - name: Walk the Gateway charge decoder along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/gateway_charge/walk.ts --self-check
       - name: Walk the task snapshot board along its model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/task_snapshot/driver.ts --self-check
 
@@ -1617,7 +1627,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         if: needs.ci-need.outputs.subagent == 'true'
-      - name: Model-check subagent messages, turn cancel, session writes, live sessions, and accepted input
+      - name: Model-check subagent messages, turn cancel, session writes, live sessions, accepted input, and the submit gate
         if: needs.ci-need.outputs.subagent == 'true'
         run: |
           set -euo pipefail
@@ -1626,7 +1636,8 @@ jobs:
           export TLA2TOOLS_JAR="$jar"
           tests/tla/subagent/check.sh steer-queue stop-message main-mail main-mail-acp main-mail-handoff quiet-relay wait-nudge turn-stop view-waits-design-a view-waits-chart question-route
           tests/tla/turn_cancel/check.sh design-a design-b full-today full-reserved
-          tests/tla/session/check.sh session-write session-write-witness-added-during-write session-write-witness-waits session-write-witness-relisted live-holds live-simulate live-witness-stale live-witness-idle-parent live-witness-open-fails-on-scan accepted-design-a accepted-design-a2 accepted-design-b
+          tests/tla/session/check.sh session-write session-write-witness-added-during-write session-write-witness-waits session-write-witness-relisted live-holds live-simulate live-witness-stale live-witness-idle-parent live-witness-open-fails-on-scan accepted-design-a accepted-design-a2 accepted-design-a2-cannot-hold accepted-design-b
+          tests/tla/submit_gate/check.sh design design-held-starts record-design
 
   tla-subagent-drivers:
     name: TLA+ subagent and session-write drivers
@@ -2087,6 +2098,7 @@ jobs:
             tests/tla/cli_hangup/check.sh
             tests/tla/compaction_progress/check.sh
             tests/tla/configured_provider/check.sh
+            tests/tla/gateway_charge/check.sh
             tests/tla/gateway_open/check.sh
             tests/tla/hooks/check.sh
             tests/tla/live_steering/check.sh
@@ -2099,6 +2111,8 @@ jobs:
             tests/tla/session_title/check.sh
             tests/tla/session_usage/check.sh
             tests/tla/subagent/check.sh
+            tests/tla/submit_gate/check.sh
+            tests/tla/talker/check.sh
             tests/tla/task_snapshot/check.sh
             tests/tla/team_readiness/check.sh
             tests/tla/terminal/check.sh
