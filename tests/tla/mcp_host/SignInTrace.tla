@@ -6,7 +6,8 @@
 \*   login {}                  `fx mcp login --no-browser NAME` or `/mcp login NAME`
 \*   authorize {login}         the authorization URL was printed
 \*   probe {login, result}     the harness asked the login's port for an icon:
-\*                             "open" (a 404 came back), "closed" (refused)
+\*                             "open" (a 404 came back), "closed" (refused);
+\*                             the model's Listening
 \*   callback {login, state, kind}  the harness came back to that port:
 \*                             "get" (GET /callback), "form_ours",
 \*                             "form_foreign", or "other"
@@ -39,6 +40,8 @@ Viol ==
     (IF IndicatorImpliesListener THEN {} ELSE {"IndicatorImpliesListener"}) \cup
     (IF OneSignInPerServer THEN {} ELSE {"OneSignInPerServer"}) \cup
     (IF FlowHasListener THEN {} ELSE {"FlowHasListener"}) \cup
+    (IF WaitingHasListener THEN {} ELSE {"WaitingHasListener"}) \cup
+    (IF NoListenerAfterReturn THEN {} ELSE {"NoListenerAfterReturn"}) \cup
     (IF NoPendingWithoutHost THEN {} ELSE {"NoPendingWithoutHost"}) \cup
     (IF SignedInOnlyAfterCheck THEN {} ELSE {"SignedInOnlyAfterCheck"}) \cup
     (IF NoticeMatchesAnswer THEN {} ELSE {"NoticeMatchesAnswer"}) \cup
@@ -50,14 +53,13 @@ Viol ==
     (IF FailureLeavesEvent THEN {} ELSE {"FailureLeavesEvent"})
 
 Probed(k, result) ==
-    /\ IF result = "open" THEN phase[k] = "open" /\ alive[hostOf[k]] ELSE ~Open(k)
+    /\ IF result = "open" THEN Listening(k) /\ alive[hostOf[k]] ELSE ~Listening(k)
     /\ UNCHANGED vars
 
-Step(rec) ==
+StepElse(rec) ==
     CASE rec.event = "login" -> StartLogin \/ AgainLogin
       [] rec.event = "authorize" -> Authorize(rec.data.login)
       [] rec.event = "probe" -> Probed(rec.data.login, rec.data.result)
-      [] rec.event = "callback" -> Arrive(rec.data.login, rec.data.state, rec.data.kind)
       [] rec.event = "redeem" -> Handle(rec.data.login) /\ phase'[rec.data.login] = "redeeming"
       [] rec.event = "check" -> Confirm(rec.data.login) /\ ck[rec.data.login].srv = rec.data.result
       [] rec.event = "signed_in" -> IF CheckFirst THEN ck[rec.data.login].notified /\ UNCHANGED vars
@@ -74,6 +76,10 @@ Step(rec) ==
       [] rec.event = "status" -> indicator = rec.data.signing /\ UNCHANGED vars
       [] OTHER -> FALSE
 
+Step(rec) ==
+    IF rec.event = "callback" THEN Took(rec.data.login, rec.data.state, rec.data.kind)
+    ELSE StepElse(rec) /\ KeepTaken
+
 TraceInit == Init /\ i = 0 /\ bad = Viol
 
 TraceNext ==
@@ -85,6 +91,7 @@ TraceNext ==
     \/ /\ CheckFirst
        /\ \E k \in Logins : Redeemed(k, TRUE)
        /\ UNCHANGED i
+       /\ KeepTaken
        /\ bad' = bad \cup Viol'
 
 NotDone == i < Len(ObsTrace)
