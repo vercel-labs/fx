@@ -100,8 +100,6 @@ const tool_runtime = @import("../core/tooling/tool_runtime.zig");
 const command_output_content = @import("../core/tooling/command_output_content.zig");
 const bash_tools = @import("../builtins/bash_tools.zig");
 const builtin_tools = @import("../builtins/tools.zig");
-const tool_bridge = @import("../core/tool_bridge/tool_bridge.zig");
-
 const shell_projection = @import("../builtins/shell_projection.zig");
 const test_builtin_gateway = if (std_builtin.is_test)
     @import("../builtins/gateway.zig")
@@ -1273,7 +1271,9 @@ const AcpContext = struct {
         const route = self.routeView(session);
         const provider_capabilities = self.state.cfg.provider_set.select(route.provider).capabilities;
         var tc: tool_runtime.Context = .{
-            .nested_tool_registry = if (comptime tool_bridge.supported) builtin_tools.registry else null,
+            // Only a build that serves bridged bash-tool requests checks them with fx's own
+            // tools; libfx runs only its host's tools and leaves the built-in registry out.
+            .nested_tool_registry = if (comptime tool_runtime.bridge_file_changes) builtin_tools.registry else null,
             .observer = self.observer,
             .workspace_root = self.state.workspace_root,
             .sandbox_policy = if (comptime !host_target.is_wasm) self.state.sandbox_policy else null,

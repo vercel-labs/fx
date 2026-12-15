@@ -101,8 +101,6 @@ else
     struct {};
 const builtin_tools = @import("../../builtins/tools.zig");
 const bash_tools = @import("../../builtins/bash_tools.zig");
-const tool_bridge = @import("../tool_bridge/tool_bridge.zig");
-
 const shell_projection = @import("../../builtins/shell_projection.zig");
 const tool_projection_mod = @import("../tooling/tool_projection.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
@@ -1416,7 +1414,7 @@ const AskContext = struct {
             });
         }
         var tc: tool_runtime.Context = .{
-            .nested_tool_registry = if (comptime tool_bridge.supported) builtin_tools.registry else null,
+            .nested_tool_registry = if (comptime tool_runtime.bridge_file_changes) builtin_tools.registry else null,
             .workspace_root = self.workspace_root,
             .sandbox_policy = self.sandbox_policy,
             .access_scope = self.workspace_access.scope(self.workspace_root),
