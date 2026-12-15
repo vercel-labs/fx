@@ -64,9 +64,8 @@ const Split = struct {
 const Cell = struct { row: u16, col: u16 };
 
 /// Where the cursor rests after a frame, what a resize then keeps, and where
-/// the cursor goes for a prompt, the end, or a signal's give-back: below
-/// what the frame shows, or on the activity row, which the shell may write
-/// over.
+/// the cursor goes for a prompt, the end, or a signal's give-back: the end
+/// of the transcript the frame shows.
 const Resting = struct {
     at: Cell,
     split: Split,
@@ -1223,16 +1222,17 @@ pub const Runtime = struct {
         target: transcript_runtime.TranscriptRuntime.ResolvedTranscriptTarget,
         activity: render_engine.activity_overlay.ActivityPlacement,
     ) Resting {
-        const end_row = target.cursorRow();
-        const end_col = target.cursorCol();
-        const end: Cell = if (activity.row()) |row| .{ .row = row, .col = 1 } else .{ .row = end_row, .col = end_col };
+        const end: Cell = .{ .row = target.cursorRow(), .col = target.cursorCol() };
         const top = @max(self.shell.owned_top_row, 1);
         if (self.shell.firstRunningToolEntryId()) |id| {
+            // The first entry on screen from that call on: a row the screen
+            // no longer shows stays in the scrollback, so it is not drawn
+            // again.
             const rows = if (paint.row_provenance.items.len > 0) paint.row_provenance.items else self.shell.committedRowProvenance();
             for (rows) |item| switch (item.source) {
                 .entry => |entry| if (entry.entry_id >= id) return .{
                     .at = .{ .row = @max(item.row, top), .col = 1 },
-                    .split = .{ .rest = .first_unfinished_row, .kept = .{ .entry_id = id } },
+                    .split = .{ .rest = .first_unfinished_row, .kept = .{ .entry_id = entry.entry_id } },
                     .end = end,
                 },
                 else => {},
@@ -1242,7 +1242,7 @@ pub const Runtime = struct {
             const visual = paint.sourceVisualRows();
             const open_rows: u16 = if (visual.len > 0) @max(visual[visual.len - 1], 1) else 1;
             return .{
-                .at = .{ .row = @max(end_row +| 1 -| open_rows, top), .col = 1 },
+                .at = .{ .row = @max(end.row +| 1 -| open_rows, top), .col = 1 },
                 .split = .{ .rest = .first_unfinished_row, .kept = kept },
                 .end = end,
             };
