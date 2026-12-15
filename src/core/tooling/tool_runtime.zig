@@ -4169,6 +4169,7 @@ test "bridged web fetch returns the cached page, and a URL the policy refuses is
     const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-60", .{ .web_fetch = .{ .url = "https://example.com/page" } })) {
         .allow => |value| value,
         .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
     };
     const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-60", "web_fetch", "", allowed, &cancel);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
@@ -4181,6 +4182,7 @@ test "bridged web fetch returns the cached page, and a URL the policy refuses is
     const refused = switch (try authorizeBridgeBashTool(@ptrCast(&strict_state), arena, "fx-mcp-call-61", .{ .web_fetch = .{ .url = "http://10.0.0.1/x" } })) {
         .allow => |value| value,
         .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
     };
     const refusal = try runBridgeCall(@ptrCast(&strict_state), arena, "fx-mcp-call-61", "web_fetch", "", refused, &cancel);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, refusal.status);
@@ -4210,6 +4212,7 @@ test "bridged web fetch gives the page as data and its notice apart, with no war
     const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-80", .{ .web_fetch = .{ .url = "https://example.com/page" } })) {
         .allow => |value| value,
         .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
     };
     const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-80", "web_fetch", "", allowed, &cancel);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
@@ -4255,6 +4258,7 @@ test "bridged web search is a tool error with the next step when no search backe
     const no_backend = switch (try authorizeBridgeBashTool(@ptrCast(&none_state), arena, "fx-mcp-call-62", .{ .web_search = .{ .query = "zig release notes" } })) {
         .allow => |value| value,
         .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
     };
     const missing = try runBridgeCall(@ptrCast(&none_state), arena, "fx-mcp-call-62", "web_search", "", no_backend, &cancel);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, missing.status);
@@ -4272,6 +4276,7 @@ test "bridged web search is a tool error with the next step when no search backe
     const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&with_state), arena, "fx-mcp-call-63", .{ .web_search = .{ .query = "zig release notes" } })) {
         .allow => |value| value,
         .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
     };
     const found = try runBridgeCall(@ptrCast(&with_state), arena, "fx-mcp-call-63", "web_search", "", allowed, &cancel);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, found.status);
@@ -4302,6 +4307,7 @@ test "a deny rule for a web host refuses a bridged fetch at its permission check
     switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-64", .{ .web_fetch = .{ .url = "https://example.com/page" } })) {
         .allow => return error.TestExpectedDeny,
         .deny => {},
+        .needs_turn => return error.TestExpectedDeny,
     }
 }
 
@@ -4344,12 +4350,14 @@ test "a failed bridged web row says Failed once with its target terminal-safe, a
     const fetch_allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-90", .{ .web_fetch = .{ .url = "http://10.0.0.1/\x1b[31mX" } })) {
         .allow => |value| value,
         .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
     };
     _ = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-90", "web_fetch", "", fetch_allowed, &cancel);
     // With no search backend, a search fails at once.
     const search_allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-91", .{ .web_search = .{ .query = "zig\x1b[31m release" } })) {
         .allow => |value| value,
         .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
     };
     _ = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-91", "web_search", "", search_allowed, &cancel);
 
@@ -4448,6 +4456,7 @@ test "bridged web_fetch rows, saved summaries, and started arguments redact url 
     const ok_allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-100", .{ .web_fetch = .{ .url = ok_url } })) {
         .allow => |value| value,
         .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
     };
     const ok_outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-100", "web_fetch", "", ok_allowed, &cancel);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, ok_outcome.status);
@@ -4455,6 +4464,7 @@ test "bridged web_fetch rows, saved summaries, and started arguments redact url 
     const fail_allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-101", .{ .web_fetch = .{ .url = fail_url } })) {
         .allow => |value| value,
         .deny => return error.TestExpectedAllow,
+        .needs_turn => return error.TestExpectedAllow,
     };
     const fail_outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-101", "web_fetch", "", fail_allowed, &cancel);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, fail_outcome.status);
@@ -4523,6 +4533,7 @@ test "bridged web_fetch under a domain deny rule is refused when the bash sessio
     switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-70", .{ .web_fetch = .{ .url = "https://example.com/page" } })) {
         .allow => return error.TestExpectedDeny,
         .deny => {},
+        .needs_turn => return error.TestExpectedDeny,
     }
 }
 
@@ -4553,6 +4564,7 @@ test "bridged web_search under a deny rule is refused when the bash session's re
     switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-71", .{ .web_search = .{ .query = "zig release notes" } })) {
         .allow => return error.TestExpectedDeny,
         .deny => {},
+        .needs_turn => return error.TestExpectedDeny,
     }
     try std.testing.expectEqual(@as(usize, 0), backend.calls);
 }
@@ -4589,6 +4601,7 @@ test "a bridged web_fetch with no nested registry is refused, not allowed, becau
     switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-72", .{ .web_fetch = .{ .url = "https://example.com/page" } })) {
         .allow => return error.TestExpectedDeny,
         .deny => {},
+        .needs_turn => return error.TestExpectedDeny,
     }
 }
 
