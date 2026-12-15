@@ -80,6 +80,8 @@ pub const ToolDetailRecord = struct {
     /// Whether the call's arguments still stream in, before the call
     /// itself starts.
     streaming: bool = false,
+    /// The first call of a child row already painted in the compact transcript.
+    compact_row_shown: bool = false,
     fallback_disposition: ?ToolFallbackDisposition = null,
     lifecycle_id: ?types.ToolLifecycleId = null,
     presentation_group_id: ?types.ToolPresentationGroupId = null,

@@ -366,6 +366,7 @@ TRANSCRIPT_DETAIL_SETTERS = (
     "attachHistoricalToolCallWithoutResult",
     "attachHistoricalToolDetailResolved",
     "attachSubagentReportDetail",
+    "commitCompactToolRows",
     "commitToolDetailTerminal",
     "commitToolPresentationGroup",
     "keepCancelledSummary",

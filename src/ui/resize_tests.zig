@@ -11854,6 +11854,149 @@ fn renderToolRows(h: *Harness, input: *InputRuntime, approval: *approval_prompt.
     try h.flush();
 }
 
+const CompactCall = struct {
+    tool: []const u8,
+    kind: types.ToolActivityKind,
+    args: []const u8,
+    progress: []const u8,
+    summary: []const u8,
+    outcome: types.ToolOutcomeKind = .completed,
+};
+
+fn paintCompactGroup(h: *Harness, minimum: usize) !usize {
+    try h.renderTranscriptFrame();
+    try h.flush();
+    const grid = try captureTrimmedGrid(h, h.alloc);
+    defer h.alloc.free(grid);
+    var lines = std.mem.splitScalar(u8, grid, '\n');
+    var count: usize = 0;
+    while (lines.next()) |line| {
+        const text = std.mem.trimStart(u8, line, " ");
+        if (std.mem.startsWith(u8, text, "● ") or std.mem.startsWith(u8, text, "├ ") or std.mem.startsWith(u8, text, "└ ")) count += 1;
+    }
+    errdefer std.debug.print("tool group: {d} -> {d}\n{s}\n", .{ minimum, count, grid });
+    try std.testing.expect(count >= minimum);
+    return count;
+}
+
+fn checkCompactGroup(cols: u16, calls: []const CompactCall, parallel: bool, expected: usize, marker: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, cols, 15, 3);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    const ids = [_][]const u8{ "a", "b", "c", "d", "e", "f" };
+    var height: usize = 1;
+    for (calls, 0..) |call, i| {
+        const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = ids[i] };
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = id,
+            .presentation_group_id = .{ .turn_id = 1, .anchor_step_id = 1 },
+            .reconciles_provisional_call_id = null,
+            .tool_name = call.tool,
+            .activity_kind = call.kind,
+            .arguments_json = call.args,
+        } });
+        if (call.kind == .command) try h.shell.setToolCommandMetadata(alloc, id, call.summary["Ran ".len..], "Ran");
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = call.progress } });
+        height = try paintCompactGroup(&h, height);
+        if (!parallel) {
+            _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{ .id = id, .outcome = .{ .kind = call.outcome, .summary = call.summary } } });
+            height = try paintCompactGroup(&h, height);
+        }
+    }
+    if (parallel) for (0..calls.len) |index| {
+        const i = calls.len - 1 - index;
+        _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+            .id = .{ .turn_id = 1, .call_id = ids[i] },
+            .outcome = .{ .kind = calls[i].outcome, .summary = calls[i].summary },
+        } });
+        height = try paintCompactGroup(&h, height);
+    };
+    try std.testing.expectEqual(expected, height);
+    try expectGridContains(&h, marker);
+    try h.driveResize(80, 18, 3, true);
+    try std.testing.expectEqual(expected, try paintCompactGroup(&h, height));
+    try expectGridContains(&h, marker);
+}
+
+test "compact tool rows survive the handoff from streamed input to execution" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 92, 15, 3);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    const group = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    try applyCompletedReadForGroupFinalityResizeTest(&h, 1, "read", group);
+    const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "search" };
+    const args = "{\"pattern\":\"needle\"}";
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = id,
+        .presentation_group_id = group,
+        .tool_name = "grep_files",
+        .activity_kind = .read,
+        .arguments_json = args,
+    } });
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = "● Searching needle" } });
+    _ = try paintCompactGroup(&h, 3);
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = id,
+        .presentation_group_id = group,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "grep_files",
+        .activity_kind = .read,
+        .arguments_json = args,
+    } });
+    _ = try paintCompactGroup(&h, 3);
+    try expectGridContains(&h, "└ Searching needle");
+    _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{ .id = id, .outcome = .{ .kind = .deferred, .summary = "Reading project instructions before continuing: needle" } } });
+    _ = try paintCompactGroup(&h, 3);
+    try expectGridContains(&h, "Reading project instructions");
+}
+
+test "compact tool rows keep the failed search beside the third and fourth matches" {
+    for ([_]u16{ 40, 92, 160 }) |cols| {
+        const search = CompactCall{ .tool = "grep_files", .kind = .read, .args = "{\"pattern\":\"界é\"}", .progress = "● Searching 界é", .summary = "Searched 界é" };
+        const glob = CompactCall{ .tool = "glob_files", .kind = .list, .args = "{\"pattern\":\"*.txt\"}", .progress = "● Matching *.txt", .summary = "Matched *.txt" };
+        for ([_]CompactCall{ search, glob }) |call| {
+            var failed = call;
+            failed.summary = "Failed to search";
+            failed.outcome = .failed;
+            try checkCompactGroup(cols, &.{ call, call, failed, call, failed, call }, false, 4, "×4");
+        }
+    }
+}
+
+test "compact tool rows count parallel lookups before any of them finish" {
+    const lookup = CompactCall{ .tool = "toolbox", .kind = .open, .args = "{\"open\":\"monitor\"}", .progress = "● Opening monitor", .summary = "Opened monitor" };
+    const search = CompactCall{ .tool = "toolbox", .kind = .read, .args = "{\"search\":\"monitor\"}", .progress = "● Searching skills and tools for monitor", .summary = "Searched skills and tools for monitor" };
+    const web = CompactCall{ .tool = "exa_search", .kind = .read, .args = "{\"query\":\"help\"}", .progress = "● Searching help", .summary = "Searched help" };
+    const history = CompactCall{ .tool = "read_tool_result", .kind = .read, .args = "{\"search\":[\"hello\"]}", .progress = "● Searching earlier conversation", .summary = "Searched earlier conversation" };
+    for ([_]CompactCall{ lookup, search, web, history }) |call| {
+        try checkCompactGroup(92, &.{ call, call, call, call }, true, 1, "4 calls");
+    }
+}
+
+test "compact tool rows keep the detail of a subagent when its next status has none" {
+    const status = CompactCall{ .tool = "subagent", .kind = .subagent, .args = "{\"action\":\"status\"}", .progress = "● Checking agents", .summary = "Checked agents" };
+    var detailed = status;
+    detailed.summary = "Checked agents\n  scout · working";
+    try checkCompactGroup(92, &.{ detailed, status }, false, 3, "scout · working");
+}
+
+test "compact tool rows keep failed edits after another edit lands" {
+    const change = CompactCall{ .tool = "edit_file", .kind = .edit, .args = "{\"path\":\"a.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}", .progress = "● Editing a.txt", .summary = "Edited a.txt +1/-1" };
+    var failed = change;
+    failed.outcome = .failed;
+    failed.summary = "Failed a.txt";
+    try checkCompactGroup(92, &.{ change, failed, change }, false, 3, "2 edits");
+}
+
+test "compact tool rows keep a second sequence when the last command makes both read alike" {
+    const pwd = CompactCall{ .tool = "shell", .kind = .command, .args = "{\"action\":\"run\",\"command\":\"pwd\"}", .progress = "● Running pwd", .summary = "Ran pwd" };
+    const list = CompactCall{ .tool = "shell", .kind = .command, .args = "{\"action\":\"run\",\"command\":\"ls\"}", .progress = "● Running ls", .summary = "Ran ls" };
+    const read = CompactCall{ .tool = "read_file", .kind = .read, .args = "{\"path\":\"a.txt\"}", .progress = "● Reading a.txt", .summary = "Read a.txt" };
+    try checkCompactGroup(92, &.{ pwd, list, read, pwd, list }, false, 4, "└ Ran pwd, ls · 2 calls");
+}
+
 test "a started call that core has not named yet shows no tool name on the grid" {
     const alloc = std.testing.allocator;
     const edit_args = "{\"path\":\"src/tool_host.zig\",\"old_string\":\"a\",\"new_string\":\"b\"}";
