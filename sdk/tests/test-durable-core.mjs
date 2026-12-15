@@ -8,6 +8,7 @@
 // LIBFX_TEST_ONLY=<part of a name> runs only the tests whose names contain it.
 import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
+import { getEventListeners } from "node:events";
 import { mkdtemp, readdir, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2549,6 +2550,44 @@ if (durabilityKind === "world") {
   });
 }
 
+test("a prompt's signal lets its turn go once the turn ends in this process, though nobody reads it", async () => {
+  const agent = createAgent({ durability: await durabilityFor() });
+  const session = agent.session();
+  const controller = new AbortController();
+  for (let index = 0; index < 5; index += 1) await session.prompt(`unread${index}`, { signal: controller.signal }).accepted;
+  // The session runs its turns in order, so the unread ones ended first.
+  assert.equal((await session.prompt("read").result).stopReason, "end_turn");
+  assert.equal(getEventListeners(controller.signal, "abort").length, 0, "no turn holds the signal");
+  await agent.close();
+});
+
+test("a turn's end in one store never lets go of a prompt's signal in another store", async () => {
+  // A World's store is its `store`, or else its name, which this run's
+  // queue Worlds share; an app gives each customer a store of its own.
+  const storeNamed = (store) => (durabilityKind === "queue" ? { store } : {});
+  const theirs = createAgent({ durability: await durabilityFor(storeNamed("theirs")) });
+  const ours = createAgent({ durability: await durabilityFor(storeNamed("ours")) });
+  const held = holdStep("ours-1");
+  try {
+    // The same session id and message id in two stores that share nothing.
+    const id = await ours.newSessionId();
+    const controller = new AbortController();
+    const turn = ours.session(id).prompt("ours", { messageId: "m-same", signal: controller.signal });
+    await held.holding;
+    const other = theirs.session(id);
+    assert.equal((await other.prompt("theirs", { messageId: "m-same" }).result).stopReason, "end_turn");
+    // That worker heard its first turn end before it ran this one.
+    assert.equal((await other.prompt("theirs again").result).stopReason, "end_turn");
+    assert.equal(getEventListeners(controller.signal, "abort").length, 1, "the other store's turn left our signal alone");
+    controller.abort();
+    assert.equal((await turn.result).stopReason, "cancelled");
+  } finally {
+    held.release();
+    await theirs.close();
+    await ours.close();
+  }
+});
+
 // A World durability whose session stream reads are counted.
 function countingStreamReads(durability) {
   const counts = { reads: 0 };
@@ -2594,6 +2633,32 @@ if (durabilityKind !== "memory") {
     assert.equal(text, "alpha-0 alpha-1 alpha-2", "a reader that comes later sees the whole turn");
     assert.ok(counts.reads > 0, "reading the view read the stream");
     await agent.close();
+  });
+
+  test("a prompt's signal holds no read of the session stream, and its abort still cancels a turn nobody reads", async () => {
+    const [durability, counts] = countingStreamReads(await durabilityFor());
+    const agent = createAgent({ durability });
+    const session = agent.session();
+    const unused = holdStep("alpha-1");
+    const aborted = holdStep("beta-1");
+    try {
+      const first = session.prompt("alpha", { messageId: "turn-a", signal: new AbortController().signal });
+      await unused.holding;
+      assert.equal(counts.reads, 0, "a running turn whose signal never aborts read nothing");
+      unused.release();
+      const controller = new AbortController();
+      const second = session.prompt("beta", { messageId: "turn-b", signal: controller.signal });
+      await aborted.holding;
+      assert.equal(counts.reads, 0, "nothing read the session stream");
+      // The held step ends only when the turn is cancelled.
+      controller.abort();
+      assert.equal((await second.result).stopReason, "cancelled");
+      assert.equal((await first.result).stopReason, "end_turn");
+    } finally {
+      unused.release();
+      aborted.release();
+      await agent.close();
+    }
   });
 }
 
