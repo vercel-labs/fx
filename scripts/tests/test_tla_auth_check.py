@@ -30,10 +30,22 @@ def init_body_line() -> int:
     return lines.index("Init ==") + 2
 
 
+def release_body_line() -> int:
+    """Returns Release's first line that sets a variable, below a two-line coverage note."""
+    lines = SPEC.read_text().splitlines()
+    head = lines.index("Release(k, v, next) ==")
+    if not lines[head - 2].startswith("\\* coverage:"):
+        raise ValueError("Release lost its two-line coverage note")
+    return next(i for i in range(head, len(lines)) if "lock' =" in lines[i]) + 1
+
+
+COVERAGE_HEADER = "The coverage statistics at 2026-12-14 12:00:00\n"
+
+
 def coverage_block(line: int, count: int) -> str:
     return (
-        "The coverage statistics at 2026-12-14 12:00:00\n"
-        f"  line {line}, col 5 to line {line}, col 40 of module LoginRoutes: {count}\n"
+        COVERAGE_HEADER
+        + f"  line {line}, col 5 to line {line}, col 40 of module LoginRoutes: {count}\n"
     )
 
 
@@ -94,6 +106,35 @@ class LoginRoutesCoverageTests(unittest.TestCase):
         line = init_body_line()
         result = self.check(coverage_block(line, 0) + coverage_block(line, 7) + PASSED)
         self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+
+    def assert_no_counts_fails(self, tlc_output: str) -> None:
+        result = self.check(tlc_output)
+        self.assertEqual(1, result.returncode, result.stdout + result.stderr)
+        self.assertIn(
+            "FAIL  LoginRoutes-design-a: TLC printed no coverage statistics",
+            result.stdout,
+        )
+
+    def test_a_coverage_header_with_no_counts_fails(self) -> None:
+        self.assert_no_counts_fails(COVERAGE_HEADER + "End of statistics.\n" + PASSED)
+
+    def test_counts_in_a_form_the_check_cannot_read_fail(self) -> None:
+        line = init_body_line()
+        self.assert_no_counts_fails(
+            COVERAGE_HEADER
+            + f"  line {line}, col 5 to line {line}, col 40 of module LoginRoutes: 0:0\n"
+            + PASSED
+        )
+
+    def test_a_last_coverage_block_with_no_counts_fails(self) -> None:
+        self.assert_no_counts_fails(
+            coverage_block(init_body_line(), 3) + COVERAGE_HEADER + PASSED
+        )
+
+    def test_a_coverage_note_above_the_definition_excuses_its_lines(self) -> None:
+        result = self.check(coverage_block(release_body_line(), 0) + PASSED)
+        self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+        self.assertNotIn("FAIL", result.stdout)
 
 
 if __name__ == "__main__":
