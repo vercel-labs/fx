@@ -931,6 +931,9 @@ pub const SessionPickerOpen = struct {
         /// The cycle is the one before the newest compaction, which has no
         /// turn yet.
         holds_previous_cycle: bool = false,
+        /// The cycle failed to compact, so `cycle` holds only its newest
+        /// turns and Ctrl+O reads nothing older.
+        cycle_cut: bool = false,
         /// The session never ran in another workspace, so a saved call's
         /// relative path names a file here.
         ran_only_here: bool = false,
@@ -1053,9 +1056,17 @@ pub const SessionPickerOpen = struct {
                     try visitor.task.cycle.ensureUnusedCapacity(alloc, 1);
                     visitor.task.cycle.appendAssumeCapacity(try types.dupeHistoryTurn(alloc, turn));
                 }
+
+                /// The install shows the notices before the turns, where the
+                /// cut cycle starts.
+                pub fn cycleCut(visitor: *@This()) !void {
+                    keepNotice(visitor.task, session_adapter.open_cut_notice);
+                }
             };
             var visitor = Visitor{ .task = self };
-            self.holds_previous_cycle = try session.visitHistorySinceCompaction(alloc, &visitor);
+            const visit = try session.visitHistorySinceCompaction(alloc, &visitor);
+            self.holds_previous_cycle = visit.holds_previous_cycle;
+            self.cycle_cut = visit.cut;
         }
 
         /// Reads the folder the session works in before the open, which
@@ -1096,8 +1107,9 @@ pub const SessionPickerOpen = struct {
             return false;
         }
 
-        /// Keeps a line the conversion says for the install. The line that
-        /// the open is slow is not kept: the row shows the open meanwhile.
+        /// Keeps a line for the install: what the conversion says, or that
+        /// the open cut a cycle. The line that the open is slow is not kept:
+        /// the row shows the open meanwhile.
         fn keepNotice(context: ?*anyopaque, text: []const u8) void {
             const self: *Task = @ptrCast(@alignCast(context.?));
             if (std.mem.eql(u8, text, session_adapter.slow_conversion_text)) return;
