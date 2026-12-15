@@ -11,8 +11,8 @@ import {
 } from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
-/** How long fx ask may take to exit after a SIGINT. */
-const SIGINT_EXIT_BOUND_MS = 5_000;
+/** The SIGINT test's timeout: well under the Jev review's 30-second deadline. */
+const SIGINT_TEST_TIMEOUT = 10_000;
 const MODEL = "openai/gpt-5";
 const EXECUTED_MARKER = "JEV_OVERRIDE_EXECUTED";
 
@@ -305,18 +305,14 @@ describe("review model override", () => {
         await jev.requested;
         ask.kill("SIGINT");
         // The review's own deadline is 30 seconds, so an exit within this
-        // bound comes from the cancel.
-        const exit = await Promise.race([
-          ask.exited,
-          Bun.sleep(SIGINT_EXIT_BOUND_MS).then(() => "still running" as const),
-        ]);
-        expect(exit).not.toBe("still running");
+        // test's timeout comes from the cancel.
+        await ask.exited;
         expect(await new Response(ask.stdout).text()).not.toContain(EXECUTED_MARKER);
       } finally {
         ask.kill("SIGKILL");
       }
     },
-    TIMEOUT,
+    SIGINT_TEST_TIMEOUT,
   );
 
   test(
