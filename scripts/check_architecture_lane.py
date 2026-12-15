@@ -31,6 +31,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 
+from scripts import child_process
 from scripts.clean_git import clean_git_environment, command_name, git_command
 from scripts.zig_imports import display, show_error
 
@@ -58,7 +59,7 @@ class Change:
 def git(root: pathlib.Path, *args: str) -> str:
     argv = git_command(root, *args)
     try:
-        done = subprocess.run(argv, env=clean_git_environment(), capture_output=True, timeout=GIT_SECONDS)
+        done = child_process.run(argv, timeout_s=GIT_SECONDS, env=clean_git_environment())
     except subprocess.TimeoutExpired:
         raise LaneError(f"{command_name(argv)} did not finish in {GIT_SECONDS} seconds") from None
     if done.returncode != 0:
