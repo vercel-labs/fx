@@ -207,7 +207,8 @@ def without_import(root: pathlib.Path, crossing: ratchet.Crossing) -> str:
     for line, name in facts.imports:
         if import_path(crossing.source, name) == crossing.target:
             quoted = f'"{name}"'
-            assert quoted in lines[line - 1], (crossing, lines[line - 1])
+            if quoted not in lines[line - 1]:
+                raise ValueError(f"{crossing.source}:{line} does not hold {quoted}")
             lines[line - 1] = lines[line - 1].replace(quoted, '"std"')
     return "".join(lines)
 
