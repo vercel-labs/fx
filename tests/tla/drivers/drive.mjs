@@ -4,7 +4,7 @@
 // checks after every step that the code is in a state the model allows.
 //
 //   bun tests/tla/drivers/drive.mjs [send|lookup|write|cutoff|leased|queue|handoff] [--walks N] [--seed S] [--backend native|wasm]
-//     [--durability local|world|vercel] [--hooks]
+//     [--durability local|world|vercel] [--hooks] [--lease-lag MS]
 //
 // The lookup and cutoff graphs run a lookup, which starts before its intent
 // is stored: the driver holds that intent's record, so the call runs while
@@ -17,7 +17,8 @@
 // The leased graph is the send graph with Heartbeat: its agents keep the
 // session in a World that cannot tell whether a holder runs, so each renews
 // a 1 s lease. A freeze holds the worker's renewals until its lease runs
-// out, and a wake lets them land.
+// out, and a wake lets them land. With --lease-lag each lease write lands MS
+// ms after it goes out, as on a slow World.
 //
 // With --durability world each agent is given its own app-built World on the
 // directory through world(), as servers with their own instances would (see
@@ -84,6 +85,8 @@ if (leased !== (durabilityKind === "leased")) throw new Error("the leased graph 
 if ((graphName === "queue") !== (durabilityKind === "queue")) throw new Error("the queue graph runs on its own World, and only it does");
 // How long a leased worker's lease lasts after its last renewal.
 const leaseMs = 1000;
+const leaseLagMs = Number(option("lease-lag", 0));
+if (!Number.isFinite(leaseLagMs) || leaseLagMs < 0) throw new Error("--lease-lag is a number of milliseconds");
 // Vercel's World is a round trip away: settle, wait for streams, and give up
 // on a step later.
 const remote = durabilityKind === "vercel";
@@ -176,7 +179,7 @@ const pending = new Map();
 const servers = {};
 for (const w of Workers) {
   const server = new Worker(new URL("./session-process.mjs", import.meta.url), {
-    workerData: { w, liveBuffer, announcedBuffer, tool, toolFlags, runsAhead, durabilityKind, leaseMs, streamQuietMs, backend, addon, wasm, hooks },
+    workerData: { w, liveBuffer, announcedBuffer, tool, toolFlags, runsAhead, durabilityKind, leaseMs, leaseLagMs, streamQuietMs, backend, addon, wasm, hooks },
     // The hooks fixture turns on with the flag in its own process's argv.
     ...(hooks ? { argv: ["--hooks"] } : {}),
   });
@@ -416,10 +419,14 @@ async function harness() {
     } else if (name === "Wake") {
       frozen[w] = false;
       // On the leased World its held renewals land: they keep its lease, or
-      // fence it out, and a worker fenced out stops its turn.
+      // fence it out, and a worker fenced out stops its turn. The renewal
+      // held first was stamped before the freeze and lands already run out;
+      // the one queued behind it keeps the lease, so the code settles only
+      // once that one lands too, however slow the World.
       if (await call(w, "wake", { leased })) {
         const head = await leaseHolder(w);
         if (claimed[w] && !holders[w].includes(head)) await until(() => stopped());
+        else if (claimed[w] && !stopped()) await until(() => call(w, "leaseStands", { sessionId }));
       }
     } else if (name === "AskHandOff") {
       // The host asks w's process to stop; once w's turn has the request, it

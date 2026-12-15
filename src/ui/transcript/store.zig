@@ -349,17 +349,19 @@ fn pruneOrphanedFoldedCommandBlocks(
     return changed;
 }
 
-fn firstExistingCommandOutputSourceEntryId(
+/// The first entry `block` still shows a line on: of the ids it names that
+/// `entry_ids` holds, the lowest, since a block's entries go in in the order
+/// of their ids.
+fn firstKeptShownEntryId(
     entry_ids: *const EntryIdSet,
-    block: command_output_runtime.CommandOutputBlock,
+    block: *const command_output_runtime.CommandOutputBlock,
 ) ?u32 {
-    for (block.pruned_ranges.items) |range| {
-        if (entry_ids.contains(range.anchor_entry_id)) return range.anchor_entry_id;
+    var ids: command_output_runtime.ShownEntryIds = .{ .block = block };
+    var first: ?u32 = null;
+    while (ids.next()) |id| {
+        if (entry_ids.contains(id)) first = @min(first orelse id, id);
     }
-    for (block.source_entry_ids.items) |entry_id| {
-        if (entry_ids.contains(entry_id)) return entry_id;
-    }
-    return null;
+    return first;
 }
 
 fn retargetCommandOutputDetails(self: anytype, old_entry_id: u32, new_entry_id: u32) void {
@@ -445,7 +447,7 @@ fn pruneOrphanedCommandOutputBlocks(
         const entry_id = self.notebook.command_output_blocks.items[i].entry_id;
         if (entry_id) |id| {
             if (!entry_ids.contains(id)) {
-                if (firstExistingCommandOutputSourceEntryId(entry_ids, self.notebook.command_output_blocks.items[i])) |replacement| {
+                if (firstKeptShownEntryId(entry_ids, &self.notebook.command_output_blocks.items[i])) |replacement| {
                     derived.noteEntryId(&self.notebook, replacement);
                     self.notebook.command_output_blocks.items[i].entry_id = replacement;
                     retargetCommandOutputDetails(self, id, replacement);
@@ -458,7 +460,7 @@ fn pruneOrphanedCommandOutputBlocks(
                 continue;
             }
         } else {
-            if (firstExistingCommandOutputSourceEntryId(entry_ids, self.notebook.command_output_blocks.items[i])) |replacement| {
+            if (firstKeptShownEntryId(entry_ids, &self.notebook.command_output_blocks.items[i])) |replacement| {
                 derived.noteEntryId(&self.notebook, replacement);
                 self.notebook.command_output_blocks.items[i].entry_id = replacement;
                 changed = true;

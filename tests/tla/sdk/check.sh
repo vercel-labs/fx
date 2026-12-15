@@ -1,7 +1,7 @@
 #!/bin/sh
 # Model-checks DurableSession.tla, DurableHandOff.tla, PromptIntake.tla,
-# ImageStore.tla, DurableSteer.tla, AgentRouting.tla, UiStreamOrder.tla and
-# CancelMark.tla with TLC, confirms each witness is violated, and writes the state graphs
+# ImageStore.tla, DurableSteer.tla, AgentRouting.tla, UiStreamOrder.tla,
+# CancelMark.tla and IdRetention.tla with TLC, confirms each witness is violated, and writes the state graphs
 # the drivers in ../drivers/ walk against the code.
 #
 # Needs Java 11+ and tla2tools.jar:
@@ -22,6 +22,7 @@
 #   bun ../drivers/drive-steer.mjs ideal && bun ../drivers/drive-steer.mjs faults   # DurableSteer
 #   bun ../drivers/drive-tenants.mjs   # TenantIsolation
 #   bun ../drivers/sdk/ui-order.ts   # UiStreamOrder, with TLC checking each run
+#   bun ../drivers/sdk/id-retention.ts   # IdRetention, which writes its own graph
 set -eu
 CDPATH='' cd -- "$(dirname -- "$0")/."
 
@@ -334,5 +335,27 @@ CancelMark CancelMark-SayAtYield CancelledTurnNeverSent -deadlock
 CancelMark CancelMark-AbortFirst SaidCancelledEndsCancelled -deadlock
 CancelMark CancelMark-web - -deadlock
 CancelMark CancelMark-WebReadEndsFinished SaidCancelledEndsCancelled -deadlock
+VERDICTS
+
+# IdRetention.tla: what a durable session remembers of the message ids it
+# took, across checkpoints. Window is libfx before it kept every id, which
+# forgot one past a checkpoint's ordered list and ran it again on a retry,
+# and WorkerWrites its worker, which wrote an input with no content for a
+# delivery the log forgot; KeepAndWorkerWrites is that worker with every id
+# kept. OlderTakesHeld and OlderFromOrder are bugs planted in the fix. Each
+# must break its rule. A run ends with nothing left to do, so deadlock is not
+# checked. The drive config is the graph ../drivers/sdk/id-retention.ts has
+# TLC write and walks.
+echo "== IdRetention"
+# Every IdRetention check runs: this script's arguments are not config names.
+# shellcheck disable=SC2119
+tlc_verdicts <<'VERDICTS' || status=1
+IdRetention IdRetention - -deadlock
+IdRetention IdRetention-drive - -deadlock
+IdRetention IdRetention-KeepAndWorkerWrites - -deadlock
+IdRetention IdRetention-Window RunsOnce -deadlock
+IdRetention IdRetention-WorkerWrites NoBlankTurn -deadlock
+IdRetention IdRetention-OlderTakesHeld NothingLost -deadlock
+IdRetention IdRetention-OlderFromOrder RemembersTaken -deadlock
 VERDICTS
 exit "$status"

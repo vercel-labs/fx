@@ -14106,6 +14106,49 @@ test "the Gateway stream keeps an error body up to its limit and drops a longer 
     }
 }
 
+test "the Gateway stream keeps the error body bytes read before the connection closed, wiped" {
+    const alloc = std.testing.allocator;
+    const sent = try raw_answer_testing.echoingErrorBody(alloc, "SECRET_MARK", 16 * 1024);
+    defer alloc.free(sent);
+    // A close inside a chunk fails the read; a short Content-Length body
+    // would end it as a whole body instead.
+    const promised_len = sent.len + 4096;
+    const answer = try alloc.print(
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{x}\r\n{s}",
+        .{ promised_len, sent },
+    );
+    defer alloc.free(answer);
+    var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+    const url = try server.url(alloc, "/chat");
+    defer alloc.free(url);
+
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var delivery = DeliveryCertainty.init();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const streamed = streamGatewayCompletion(
+        scan.allocator(),
+        .{
+            .api_key = "SECRET_MARK",
+            .model = "test/model",
+            .retry_count = 1,
+            .chat_url = url,
+            .payload = "{}",
+            .delivery = &delivery,
+        },
+        @ptrCast(&bounded_stream_discard_ctx),
+        discardBoundedContent,
+        null,
+        &cancel_flag,
+    );
+    if (streamed) |_| try server.finish() else |_| server.abandon();
+    var result = try streamed;
+    errdefer result.deinit(scan.allocator());
+    try std.testing.expectEqual(std.http.Status.bad_request, result.status);
+    try std.testing.expectEqualStrings(sent, result.err_body.?);
+    result.deinit(scan.allocator());
+    try scan.expectWiped();
+}
+
 test "gateway chat request sends extended time, attribution, and agent trace headers" {
     var fixture = try LoopbackGatewayFixture.init(.success_capture, 0);
     defer fixture.deinit();
