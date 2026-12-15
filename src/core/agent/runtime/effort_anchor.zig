@@ -17,14 +17,18 @@ const Allocator = std.mem.Allocator;
 /// The first effort a turn of `history` saved. A provider block's saved
 /// anchor takes its place, since the turns before the block are gone from the
 /// history. fx's own summary, or a block without an anchor, clears it: the
-/// request after it starts a new prefix. Null when none applies, so the
-/// current turn's effort is the anchor. Reads summaries into `arena`.
+/// request after it starts a new prefix. A note beside the summary where the
+/// context starts (`compactor.contextStart`) changes nothing. Null when none
+/// applies, so the current turn's effort is the anchor. Reads summaries into
+/// `arena`.
 pub fn sessionAnchor(arena: Allocator, history: []const types.HistoryTurn) Allocator.Error!?types.ReasoningEffort {
+    const context_start = compactor.contextStart(history);
     var anchor: ?types.ReasoningEffort = null;
     for (history, 0..) |turn, index| {
         if (session.isSupersededResume(history, index)) continue;
         const saved = switch (turn) {
             .compacted_summary => |entry| {
+                if (index != context_start) continue;
                 anchor = try blockAnchor(arena, entry.summary);
                 continue;
             },
@@ -156,6 +160,13 @@ test "a provider block keeps the anchor its compaction was sent with, over the e
     try expectAnchor("xhigh", &.{ summaryTurn(block_with_anchor), turnAt(effort("low")), turnAt(effort("high")) });
     try expectAnchor("xhigh", &.{ turnAt(effort("high")), summaryTurn(block_with_anchor), turnAt(effort("low")) });
     try expectAnchor("xhigh", &.{summaryTurn(block_with_anchor)});
+}
+
+test "a note beside a provider block, as an open that cut a cycle adds, keeps the block's anchor" {
+    const note = "Older turns of this conversation were not loaded because they are too large. Ask the person if you need them.";
+    try expectAnchor("xhigh", &.{ summaryTurn(block_with_anchor), summaryTurn(note), turnAt(effort("low")) });
+    // A note with no summary before it starts no anchor of its own.
+    try expectAnchor("low", &.{ summaryTurn(note), turnAt(effort("low")), turnAt(effort("high")) });
 }
 
 test "fx's own summary, or a block without a readable anchor, starts the anchor again" {

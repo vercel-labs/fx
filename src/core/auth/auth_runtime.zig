@@ -325,24 +325,10 @@ pub fn refreshCredentialForAccount(
 ) !?credentials.Credential {
     if (!credentials.sourceRenewsAfterRejection(source)) return null;
 
-    if (mode != .stored and source == .google_subscription) {
-        if (expected_account_id) |expected| {
-            if (try credentials.loadStoredSource(alloc, source)) |stored_val| {
-                var stored = stored_val;
-                defer stored.deinit(alloc);
-                const actual = stored.accountId() orelse {
-                    debug_trace.logf("auth", "credential refresh rejected stage=account_missing source={t}", .{source});
-                    return error.GoogleAccountChanged;
-                };
-                if (!std.mem.eql(u8, expected, actual)) {
-                    debug_trace.logf("auth", "credential refresh rejected stage=account_changed source={t}", .{source});
-                    return error.GoogleAccountChanged;
-                }
-            }
-        }
-    }
-
-    var credential = (loadCredentialForRefresh(alloc, transport, source, mode, rejected_token) catch |err| {
+    // A Google login checks `expected_account_id` on the record it reads
+    // inside google-auth.lock, before any token request, never on a read taken
+    // before the lock (`tests/tla/gemini_auth/GoogleAccountRefresh.tla` NoForeignRedeem).
+    var credential = (loadCredentialForRefresh(alloc, transport, source, mode, rejected_token, expected_account_id) catch |err| {
         // A cancel ends the refresh quietly: it is not a failure (see prepareCredential).
         if (err == error.Cancelled) return error.Cancelled;
         debug_trace.logf(
@@ -450,6 +436,7 @@ fn loadCredentialForRefresh(
     source: credentials.Source,
     mode: CredentialRefreshMode,
     rejected_token: ?[]const u8,
+    expected_account_id: ?[]const u8,
 ) !?credentials.Credential {
     // The key file is all there is: a reload or a stored read reads it
     // again, and nothing can make a new key or needs one before a refusal.
@@ -474,8 +461,8 @@ fn loadCredentialForRefresh(
             .stored => credentials.loadStoredSource(alloc, source),
         },
         .google_subscription => switch (mode) {
-            .if_needed, .reload => credentials.loadSource(alloc, transport, host.unavailable_secret_store, source),
-            .force => credentials.refreshGoogleCredential(alloc, transport, rejected_token),
+            .if_needed, .reload => credentials.loadGoogleCredentialForAccount(alloc, transport, expected_account_id),
+            .force => credentials.refreshGoogleCredential(alloc, transport, rejected_token, expected_account_id),
             .stored => credentials.loadStoredSource(alloc, source),
         },
         else => null,
@@ -2196,6 +2183,46 @@ test "process exit leaves a cancelled provider preparation running instead of wa
     }
     try std.testing.expectEqual(@as(usize, 0), runtime.cancelled_provider_preparations.items.len);
     try std.testing.expect(!task.done.load(.acquire));
+}
+
+test "provider preparation cleanup after exit leaves a preparation the runtime still holds to its deinit, which frees it once" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    // Runs on through its cancel, so the runtime keeps it as cancelled.
+    var cancelled_catalog: PreparationTestCatalog = .{ .ignores_cancel = true };
+    var running_catalog: PreparationTestCatalog = .{};
+    // Released before a failed check waits for the tasks.
+    defer cancelled_catalog.release.store(true, .release);
+    defer running_catalog.release.store(true, .release);
+    try runtime.beginProviderPreparation(alloc, .{
+        .intent = .{ .provider = .{ .target = .gateway, .allow_login = false, .origin = .manual } },
+        .catalog_provider = cancelled_catalog.provider(),
+        .models_path = "/models",
+        .candidate = .{ .source = .ai_gateway_api_key, .token = @constCast("key") },
+    });
+    try waitForPreparationTest(&cancelled_catalog.entered);
+    const cancelled = runtime.provider_preparation.?;
+    try std.testing.expect(runtime.cancelProviderPreparation());
+    try std.testing.expect(runtime.takeCancelledProviderPreparation());
+    try runtime.beginProviderPreparation(alloc, .{
+        .intent = .{ .provider = .{ .target = .gateway, .allow_login = false, .origin = .manual } },
+        .catalog_provider = running_catalog.provider(),
+        .models_path = "/models",
+        .candidate = .{ .source = .ai_gateway_api_key, .token = @constCast("key") },
+    });
+    const running = runtime.provider_preparation.?;
+    // Both end first, and the cleanup must still leave them to the deinit.
+    cancelled_catalog.release.store(true, .release);
+    running_catalog.release.store(true, .release);
+    try waitForPreparationTest(&cancelled.done);
+    try waitForPreparationTest(&running.done);
+
+    finishPreparationLeftForExit(&runtime, cancelled);
+    finishPreparationLeftForExit(&runtime, running);
+    try std.testing.expectEqual(@as(usize, 1), runtime.cancelled_provider_preparations.items.len);
+    try std.testing.expect(runtime.cancelled_provider_preparations.items[0] == cancelled);
+    try std.testing.expect(runtime.provider_preparation == running);
 }
 
 test "provider preparation retains cancellation when a result wins the transport race" {
@@ -4939,8 +4966,10 @@ pub const Runtime = struct {
         }
         _ = self.sign_in_flow.cancel(alloc);
         // A cancelled sign-in's worker gets until the deadline, so tokens its
-        // provider granted after the cancel are kept for the next start.
+        // provider granted after the cancel are kept for the next start, and
+        // so does a save that passed its gate before the cancel.
         self.sign_in_flow.awaitRetired(deadline_ms);
+        self.sign_in_flow.awaitSave(deadline_ms);
         self.revokeDiscardedSignIn(alloc, .keep_only);
         self.revokeLateSignIns(alloc, .keep_only);
     }
@@ -5839,6 +5868,116 @@ test "auth runtime refuses google_subscription refresh when active Google accoun
         refreshCredentialForAccount(transport, alloc, .google_subscription, .force, "sub-expected", "ya29.rejected"),
     );
     try std.testing.expectEqual(@as(usize, 0), trap.calls);
+}
+
+test "a Google refresh for one account never redeems another account another fx made active while the refresh waited for google-auth.lock" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const dpop = @import("dpop.zig");
+    const google_session = @import("google_session.zig");
+    const leased_lock = @import("../shared/leased_lock.zig");
+    const testing_event = @import("../shared/testing_event.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("HOME", home);
+    try env_map.put("FX_DISABLE_KEYCHAIN", "1");
+    try env_map.put("FX_TEST_GOOGLE_TOKEN_URL", "http://127.0.0.1:1/token");
+    try env_map.put("FX_TEST_GOOGLE_CLIENT_ID", "test-client-id");
+    try env_map.put("FX_TEST_GOOGLE_CLIENT_SECRET", "test-client-secret");
+    io_mod.setEnvironMap(&env_map);
+    defer io_mod.resetEnvironForTest();
+
+    const now_s = @divFloor(io_mod.milliTimestamp(), std.time.ms_per_s);
+    const seed: [dpop.seed_bytes]u8 = @splat(0x52);
+    const dpop_key = try dpop.encodeSecretKeyAlloc(alloc, try dpop.keyPairFromSeed(seed));
+    defer secret.zeroAndFree(alloc, dpop_key);
+    const Accounts = struct {
+        fn input(sub: []const u8, refresh_token: []const u8, access_token: []const u8, access_expires_at_s: i64, key: []const u8, now: i64) google_session.AccountInput {
+            return .{
+                .subject = sub,
+                .email = "person@example.com",
+                .client_id = "test-client-id",
+                .refresh_token = refresh_token,
+                .refresh_token_expires_at_s = now + 7 * std.time.s_per_day,
+                .access_token = access_token,
+                .access_token_expires_at_s = access_expires_at_s,
+                .dpop_private_key = key,
+                .granted_scopes = &.{google_oauth.required_scope},
+            };
+        }
+    };
+    const Probe = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        sent_refresh_b: std.atomic.Value(bool) = .init(false),
+        fn execute(raw: ?*anyopaque, _: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.calls.fetchAdd(1, .seq_cst);
+            if (std.mem.find(u8, request.payload orelse "", "fxsentinel-w1-refresh-B") != null) self.sent_refresh_b.store(true, .seq_cst);
+            return error.TestUnexpectedSend;
+        }
+    };
+    const Refresh = struct {
+        transport: oauth_transport.Provider,
+        mode: CredentialRefreshMode,
+        err: ?anyerror = null,
+        fn run(self: *@This()) void {
+            var credential = (refreshCredentialForAccount(self.transport, std.testing.allocator, .google_subscription, self.mode, "sub-A", "fxsentinel-w1-access-A") catch |err| {
+                self.err = err;
+                return;
+            }) orelse return;
+            credential.deinit(std.testing.allocator);
+        }
+    };
+
+    // Every mode a caller with an expected account refreshes in.
+    for ([_]CredentialRefreshMode{ .force, .reload, .if_needed }) |mode| {
+        {
+            var mutation = try google_session.beginMutation(alloc);
+            defer mutation.deinit(alloc);
+            var record = google_session.Record{};
+            defer record.deinit(alloc);
+            try record.upsertAccount(alloc, Accounts.input("sub-A", "fxsentinel-w1-refresh-A", "fxsentinel-w1-access-A", now_s + 3600, dpop_key, now_s), true);
+            try mutation.save(alloc, record);
+        }
+        var probe: Probe = .{};
+        var refresh: Refresh = .{ .transport = .{ .context = &probe, .execute_fn = Probe.execute }, .mode = mode };
+
+        // Another fx holds google-auth.lock while it makes sub-B, whose access
+        // token is due, the active account.
+        var other_fx = (try google_session.beginExistingMutation(alloc)).?;
+        var other_fx_holds = true;
+        defer if (other_fx_holds) other_fx.deinit(alloc);
+        var refresh_waits: std.Io.Event = .unset;
+        leased_lock.test_busy_event.store(&refresh_waits, .release);
+        defer leased_lock.test_busy_event.store(null, .release);
+        const thread = try std.Thread.spawn(.{}, Refresh.run, .{&refresh});
+        {
+            defer thread.join();
+            // Lets the refresh go on every way out, before the join.
+            defer if (other_fx_holds) {
+                other_fx.deinit(alloc);
+                other_fx_holds = false;
+            };
+            try std.testing.expect(testing_event.setInTime(&refresh_waits));
+            const record = &(other_fx.record orelse return error.TestExpectedSavedRecord);
+            try record.upsertAccount(alloc, Accounts.input("sub-B", "fxsentinel-w1-refresh-B", "fxsentinel-w1-access-B", now_s - 10, dpop_key, now_s), true);
+            try other_fx.save(alloc, record.*);
+        }
+
+        try std.testing.expectEqual(false, probe.sent_refresh_b.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 0), probe.calls.load(.seq_cst));
+        try std.testing.expectEqual(@as(?anyerror, error.GoogleAccountChanged), refresh.err);
+        var saved = (try google_session.load(alloc)).?;
+        defer saved.deinit(alloc);
+        try std.testing.expectEqualStrings("sub-B", saved.active_account_sub.?);
+        try std.testing.expectEqualStrings("fxsentinel-w1-refresh-A", saved.findAccount("sub-A").?.refresh_token);
+        try std.testing.expectEqualStrings("fxsentinel-w1-refresh-B", saved.findAccount("sub-B").?.refresh_token);
+    }
 }
 
 test "auth failure snapshot names every selected source without exposing styling" {
@@ -8446,6 +8585,10 @@ test "a prompt that leaves during its credential refresh lets the refresh finish
     try home.store("stale-token", "team-id", 1);
     var transport: HeldRefreshTransport = .{};
     var runtime: Runtime = .{ .oauth_transport = transport.provider() };
+    // Frees the refresh when a check fails before the shutdown below.
+    defer runtime.deinit(alloc);
+    // Before the deinit, which waits for the refresh, when a check fails first.
+    defer transport.release.store(true, .seq_cst);
     runtime.prompt_credential_refresh_task = try PromptCredentialRefreshTask.start(transport.provider(), .fx_login, null);
     while (!transport.token_request_seen.load(.seq_cst)) std.Thread.yield() catch {};
 
@@ -8460,9 +8603,25 @@ test "a prompt that leaves during its credential refresh lets the refresh finish
     // A full shutdown waits for it, and the new login is saved.
     transport.release.store(true, .seq_cst);
     runtime.deinit(alloc);
+    // Leaves the deferred deinit nothing to free.
+    runtime = .{};
     var stored = (try readStoredCredential(alloc, .{ .source = .fx_login, .team = "team-id" })).?;
     defer stored.deinit(alloc);
     try std.testing.expectEqualStrings("renewed-token", stored.token);
+}
+
+/// Frees a refresh that `leavePromptRefreshesForExit` left running, once it
+/// ends; the caller releases its transport first. A refresh the runtime still
+/// holds, as when the exit kept it, is left for the runtime's deinit, so it
+/// is freed once.
+fn finishPromptRefreshLeftForExit(runtime: *const Runtime, task: *PromptCredentialRefreshTask) void {
+    if (runtime.prompt_credential_refresh_task == task) return;
+    for (runtime.abandoned_prompt_refreshes.items) |held| {
+        if (held == task) return;
+    }
+    // A failed yield only spins once more.
+    while (!task.poll()) std.Thread.yield() catch {};
+    task.deinit();
 }
 
 test "process exit leaves a prompt's credential refresh running instead of waiting for it" {
@@ -8475,19 +8634,22 @@ test "process exit leaves a prompt's credential refresh running instead of waiti
     var transport: HeldRefreshTransport = .{};
     var runtime: Runtime = .{ .oauth_transport = transport.provider() };
     defer runtime.deinit(alloc);
+    // Before the deinit, which waits for the refresh, when a check fails first.
+    defer transport.release.store(true, .seq_cst);
     runtime.prompt_credential_refresh_task = try PromptCredentialRefreshTask.start(transport.provider(), .fx_login, null);
     while (!transport.token_request_seen.load(.seq_cst)) std.Thread.yield() catch {};
     runtime.cancelPromptCredentialRefresh();
     const task = runtime.abandoned_prompt_refreshes.items[0];
 
     runtime.leavePromptRefreshesForExit();
+    // The process would end here; the test lets the refresh finish and frees
+    // it, also when a check below fails.
+    defer {
+        transport.release.store(true, .seq_cst);
+        finishPromptRefreshLeftForExit(&runtime, task);
+    }
     try std.testing.expectEqual(@as(usize, 0), runtime.abandoned_prompt_refreshes.items.len);
     try std.testing.expect(!task.poll());
-
-    // The process would end here; the test lets the refresh finish and frees it.
-    transport.release.store(true, .seq_cst);
-    while (!task.poll()) std.Thread.yield() catch {};
-    task.deinit();
 }
 
 /// Holds a task's worker until the input loop guard reports a wait after

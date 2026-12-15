@@ -610,8 +610,8 @@ for (const provider of ["codex", "grok"] as const) {
 }
 
 // A reply's error event can quote the token too, and fx cuts its detail to
-// 253 bytes, then "...". A cut inside the token must show none of its bytes,
-// as the mask of a whole token shows none.
+// 597 bytes, then "...", and its trace to 240 bytes. A cut inside the token
+// must show none of its bytes, as the mask of a whole token shows none.
 for (const provider of ["codex", "grok"] as const) {
   test(
     `a ${provider} error event that quotes the token fx sent across the detail's cut shows none of its bytes`,
@@ -619,14 +619,17 @@ for (const provider of ["codex", "grok"] as const) {
       const home = tempHome(`fx-auth-error-cut-${provider}-e2e-`);
       const stale = subscriptionAccessToken(provider, "stale");
       const fresh = subscriptionAccessToken(provider, "fresh-cut-0123456789");
-      // The detail reads `invalid_api_key: <message>`. The token starts at
-      // byte 236 of it, so the cut keeps the token's first 17 bytes.
+      // The detail reads `invalid_api_key: <message>` and quotes the token
+      // twice: at byte 236, across the trace's cut, and at byte 580, so the
+      // detail's cut keeps the token's first 17 bytes.
       const detailPrefix = "invalid_api_key: ";
       const tokenStart = 236;
-      const kept = 253 - tokenStart;
+      const secondTokenStart = 580;
+      const kept = 597 - secondTokenStart;
       const fake = startFakeSubscription(provider, fresh, async () => {}, (request) => {
         const token = (request.headers.get("authorization") ?? "").replace(/^Bearer /, "");
-        const message = `${"x".repeat(tokenStart - detailPrefix.length - 1)} ${token} ${"y".repeat(40)}`;
+        const first = `${"x".repeat(tokenStart - detailPrefix.length - 1)} ${token} `;
+        const message = `${first}${"x".repeat(secondTokenStart - detailPrefix.length - first.length - 1)} ${token} ${"y".repeat(40)}`;
         const event = { type: "error", code: "invalid_api_key", message, sequence_number: 0 };
         return new Response(`event: error\ndata: ${JSON.stringify(event)}\n\n`, { headers: { "content-type": "text/event-stream" } });
       });
