@@ -998,7 +998,7 @@ export type FxStreamLine = (
 
 /** One durable conversation. Opening a session reads nothing; its first prompt does. */
 export interface FxSession {
-  /** The session's id; for a new session, null until its first prompt is accepted. */
+  /** The session's id; for a new session, null until the session is first used, as by its first prompt. */
   readonly id: string | null;
   /**
    * Queues `input` as the session's next turn and returns a view of that turn. Throws a
@@ -1026,7 +1026,7 @@ export interface FxSession {
 export interface FxAgent {
   /** The agent's name, `"default"` unless `createFxAgent()` gave one. */
   readonly name: string;
-  /** Opens the session `id`, or starts a new one without it. Any other value, `null` included, throws. */
+  /** Opens the session `id`, or starts a new one without it. Opening does no I/O; the session's first use does. Any other value, `null` included, throws. */
   session(id?: string, options?: FxSessionOptions): FxSession;
   /** An id for a new session, before its first prompt. */
   newSessionId(): Promise<string>;
