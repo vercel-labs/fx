@@ -129,6 +129,7 @@ const TRACE_CFG = [
   "  MaxSwitches <- TMaxSwitches",
   '  Design = "a2"',
   '  Mutant = "none"',
+  "  CannotHold = {}",
   "INIT TraceInit",
   "NEXT TraceNext",
   "INVARIANT NotAllMatched",

@@ -360,11 +360,14 @@ pub const AcceptedInputHooks = struct {
 pub const AcceptRecord = union(enum) {
     /// The session log keeps the prompt under this id.
     recorded: u64,
-    /// The session keeps no log, so the prompt goes on unrecorded.
-    no_log,
-    /// The session keeps a log and the line could not be written, for this reason. A crash would lose the
-    /// prompt, so it never leaves the composer (`tests/tla/session/AcceptedInput.tla` AcceptedSurvives,
-    /// `tests/tla/submit_gate/SubmitRecord.tla` RefusedNeverSent).
+    /// The prompt goes on without a record: the session keeps no log, or its log cannot hold this prompt, such
+    /// as a paste above a log line's limit before the session has a folder for blobs. Writing it again would
+    /// fail the same way, so refusing it would keep the prompt from ever being sent
+    /// (`tests/tla/submit_gate/SubmitRecord.tla` CannotHoldNeverRefused).
+    unrecorded,
+    /// The session keeps a log and the line could not be written, for this reason, as on a full disk. A crash
+    /// would lose the prompt, so it never leaves the composer (`tests/tla/session/AcceptedInput.tla`
+    /// AcceptedSurvives, `tests/tla/submit_gate/SubmitRecord.tla` RefusedNeverSent).
     failed: anyerror,
 };
 
@@ -2702,7 +2705,7 @@ pub const WorkerRuntime = struct {
         {
             switch (recordAcceptedUserInput(accepted_hooks, queued.turn_id, queued.prompt, queued.images)) {
                 .recorded => |id| recorded_here = id,
-                .no_log => {},
+                .unrecorded => {},
                 .failed => |cause| {
                     self.worker_mutex.lockUncancelable(io_mod.getIo());
                     self.unsaved_input_cause = cause;
@@ -2809,15 +2812,15 @@ pub const WorkerRuntime = struct {
         text: []const u8,
         images: []const types.ImageAttachment,
     ) AcceptRecord {
-        if (comptime !runtime_profile.host.durable_sessions) return .no_log;
+        if (comptime !runtime_profile.host.durable_sessions) return .unrecorded;
         const hooks = accepted_hooks orelse {
             debug_trace.eventf("worker", "accepted_input_unrecorded", .{ .turn_id = turn_id }, "kind=user bytes={d} reason=no_hook", .{text.len});
-            return .no_log;
+            return .unrecorded;
         };
         const record = hooks.record_accepted(hooks.ctx, text, images);
         switch (record) {
             .recorded => {},
-            .no_log => debug_trace.eventf("worker", "accepted_input_unrecorded", .{ .turn_id = turn_id }, "kind=user bytes={d} reason=no_log", .{text.len}),
+            .unrecorded => debug_trace.eventf("worker", "accepted_input_unrecorded", .{ .turn_id = turn_id }, "kind=user bytes={d} reason=host", .{text.len}),
             .failed => |cause| debug_trace.eventf("worker", "accepted_input_refused", .{ .turn_id = turn_id }, "kind=user bytes={d} reason=record_failed err={s}", .{ text.len, @errorName(cause) }),
         }
         return record;
@@ -2828,7 +2831,7 @@ pub const WorkerRuntime = struct {
     /// it (R3.4). The caller keeps the id with the prompt, hands it on in `QueuedPrompt.input_id` so the prompt
     /// gets no second record, and withdraws it if the prompt leaves first (`withdrawAcceptedInput`).
     pub fn acceptUserInput(self: *WorkerRuntime, turn_id: u64, text: []const u8, images: []const types.ImageAttachment) AcceptRecord {
-        if (comptime !runtime_profile.host.durable_sessions) return .no_log;
+        if (comptime !runtime_profile.host.durable_sessions) return .unrecorded;
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         const hooks = self.accepted_input_hooks;
         self.worker_mutex.unlock(io_mod.getIo());
@@ -16152,7 +16155,7 @@ test "FXC-4084: a prompt recorded before the worker keeps its one record through
 
     // Without a session log there is no record, and admission tries none either.
     runtime.accepted_input_hooks = null;
-    try std.testing.expectEqual(AcceptRecord.no_log, runtime.acceptUserInput(9, "unsaved", &.{}));
+    try std.testing.expectEqual(AcceptRecord.unrecorded, runtime.acceptUserInput(9, "unsaved", &.{}));
 }
 
 test "crash snapshot of the worker returns null at once while another thread holds its lock" {

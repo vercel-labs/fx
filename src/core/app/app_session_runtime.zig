@@ -720,6 +720,13 @@ fn nameStrandedSteering(notice: *PromptsNotice, stranded: worker_runtime.Strande
     notice.unconfirmed += stranded.unconfirmed.unrecorded;
 }
 
+/// Whether an `input_accepted` write failed because the log cannot hold this prompt, not because of the disk:
+/// text above a log line's limit before the session has a folder for blobs, or bytes the log refuses, such as
+/// invalid UTF-8. The same write would fail again, so the prompt goes on unrecorded (FXC-4089).
+fn logCannotHold(err: anyerror) bool {
+    return err == error.TooLarge or err == error.InvalidArgument;
+}
+
 /// Writes one group's sentence: `count` prompts, as "1 queued prompt was" or "2 queued prompts were", with "more"
 /// when another group of queued prompts came before, then `one` or `many` for what follows.
 fn writeQueuedSentence(w: *std.Io.Writer, count: usize, more: bool, kind: []const u8, one: []const u8, many: []const u8) std.Io.Writer.Error!void {
@@ -1255,9 +1262,13 @@ pub fn Runtime(comptime App: type) type {
             defer persistence.write_mutex.unlock(io_mod.getIo());
             const v2 = persistence.v2 orelse {
                 debug_trace.logf("session", "event=input_accepted_write_skipped kind=user bytes={d} reason=no_session", .{text.len});
-                return .no_log;
+                return .unrecorded;
             };
             const input_id = v2.recordInputAcceptedWithImages(text, images) catch |err| {
+                if (logCannotHold(err)) {
+                    debug_trace.logf("session", "event=input_accepted_write_skipped kind=user bytes={d} reason=cannot_hold err={s}", .{ text.len, @errorName(err) });
+                    return .unrecorded;
+                }
                 debug_trace.logf("session", "event=input_accepted_write_failed kind=user bytes={d} err={s}", .{ text.len, @errorName(err) });
                 return .{ .failed = err };
             };
@@ -17490,7 +17501,7 @@ test "eb03: large prompt above inline limit survives resume into composer" {
     try std.testing.expectEqualStrings(large_prompt, app.input_runtime.edit_state.input.items);
 }
 
-test "eb03: accepted_input_hooks bind, rebind after move, clear on close, and refuse a prompt they cannot record, with trace" {
+test "eb03: accepted_input_hooks bind, rebind after move, clear on close, and send a prompt the log cannot hold unrecorded, with trace" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -17528,6 +17539,16 @@ test "eb03: accepted_input_hooks bind, rebind after move, clear on close, and re
     Runtime(Eb03SwitchApp).rebindAfterMove(&app, app.agent());
     try std.testing.expect(app.agent().worker.accepted_input_hooks != null);
 
+    // Before turn 1 the session waits in memory with no folder for blobs, so its log cannot hold a paste above a
+    // log line's limit. The prompt goes on unrecorded rather than never being sent (FXC-4089).
+    const paste = try alloc.alloc(u8, 5_000_000);
+    defer alloc.free(paste);
+    @memset(paste, 'p');
+    try app.agent().worker.admitInteractivePrompt(std.heap.c_allocator, try eb03MakeQueuedPrompt(std.heap.c_allocator, paste));
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.queuedPromptCount());
+    try std.testing.expectEqual(@as(?u64, null), app.agent().worker.queued_prompts.items[0].input_id);
+    try std.testing.expect(app.agent().worker.unsavedInputCause() == null);
+
     // Valid prompt after move writes to v2 session.
     try app.agent().session_persistence.v2.?.commitTurn(.{ .assistant = .{
         .user = .{ .text = @constCast("turn one") },
@@ -17539,14 +17560,13 @@ test "eb03: accepted_input_hooks bind, rebind after move, clear on close, and re
     try std.testing.expectEqual(@as(usize, 1), pending.ids.len);
     try std.testing.expectEqualStrings("valid prompt", pending.texts[0]);
 
-    // Invalid UTF-8 makes recordInputAccepted fail. The worker refuses the prompt, which stays its caller's, with the
-    // cause, and the trace holds kind and byte length, never text (FXC-4089).
+    // The log refuses invalid UTF-8, and would refuse it again, so the prompt goes on unrecorded rather than
+    // never being sent, and the trace holds kind and byte length, never text (FXC-4089).
     const failing_secret = "bad\xffsecret-text";
-    const refused = try eb03MakeQueuedPrompt(std.heap.c_allocator, failing_secret);
-    try std.testing.expectError(error.InputNotSaved, app.agent().worker.admitInteractivePrompt(std.heap.c_allocator, refused));
-    worker_runtime.freeQueuedPrompt(std.heap.c_allocator, refused);
-    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.queuedPromptCount());
-    try std.testing.expect(app.agent().worker.unsavedInputCause() != null);
+    try app.agent().worker.admitInteractivePrompt(std.heap.c_allocator, try eb03MakeQueuedPrompt(std.heap.c_allocator, failing_secret));
+    try std.testing.expectEqual(@as(usize, 3), app.agent().worker.queuedPromptCount());
+    try std.testing.expectEqual(@as(?u64, null), app.agent().worker.queued_prompts.items[2].input_id);
+    try std.testing.expect(app.agent().worker.unsavedInputCause() == null);
 
     Runtime(Eb03SwitchApp).closeWritableSession(&app, app.agent());
     try std.testing.expect(app.agent().worker.accepted_input_hooks == null);
@@ -17558,7 +17578,18 @@ test "eb03: accepted_input_hooks bind, rebind after move, clear on close, and re
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "kind=user") != null);
     try std.testing.expect(std.mem.find(u8, trace, "bytes=15") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "bytes=5000000 reason=cannot_hold err=TooLarge") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "bytes=15 reason=cannot_hold err=InvalidArgument") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "event=input_accepted_write_failed") == null);
     try std.testing.expect(std.mem.find(u8, trace, "secret-text") == null);
+}
+
+test "a prompt the log cannot hold goes on unrecorded, and a storage fault keeps it in the composer" {
+    try std.testing.expect(logCannotHold(error.TooLarge));
+    try std.testing.expect(logCannotHold(error.InvalidArgument));
+    for ([_]anyerror{ error.NoSpaceLeft, error.Io, error.AccessDenied, error.ReadOnlyFileSystem, error.SessionClosed, error.InvalidTransition, error.OutOfMemory }) |fault| {
+        try std.testing.expect(!logCannotHold(fault));
+    }
 }
 
 test "a /new that drops prompts which had not started says once how many were not sent" {

@@ -36,7 +36,8 @@
 (* Rules:                                                                  *)
 (*   KeptAcrossCrash: after a crash, every prompt the person sent that no  *)
 (*     turn delivered and that did not leave with a notice or a Ctrl+C has *)
-(*     an open record, or was given back already (R3.4).                   *)
+(*     an open record, or was given back already (R3.4). A prompt the log  *)
+(*     cannot hold has no record to keep.                                  *)
 (*   OneRecord: no prompt has two `input_accepted` lines.                  *)
 (*   DeliveredOnce: no prompt is delivered twice, and a delivered prompt   *)
 (*     never comes back in the composer.                                   *)
@@ -49,6 +50,9 @@
 (*     gate or the worker's queue; a resume sends nothing on its own.      *)
 (*   RefusedNeverSent: a prompt whose record could not be written stays in *)
 (*     the composer, with a notice, and is never sent (FXC-4089).          *)
+(*   CannotHoldNeverRefused: a prompt the log cannot hold, such as a paste *)
+(*     above a log line's limit before the session has a folder for blobs, *)
+(*     is sent without a record, since writing it again would fail too.    *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
@@ -57,15 +61,18 @@ CONSTANTS
   Mutant,     \* see the ASSUME below
   MaxPrompts, \* prompt ids are 1..MaxPrompts, in the order the person sends them
   HeldCap,    \* `submission_state.held_prompt_cap`, scaled down
-  MaxCrashes
+  MaxCrashes,
+  CannotHold  \* the prompts the session log cannot hold (`logCannotHold`)
 
 Mutants == {"none", "record_twice", "keep_on_cancel", "keep_on_drop",
-            "withdraw_promoted", "auto_send_restored", "send_unrecorded"}
+            "withdraw_promoted", "auto_send_restored", "send_unrecorded",
+            "refuse_cannot_hold"}
 
 ASSUME Design \in {"current", "design"}
 ASSUME Mutant \in Mutants
 ASSUME Design = "current" => Mutant = "none"
 ASSUME MaxPrompts \in Nat /\ HeldCap \in Nat /\ MaxCrashes \in Nat
+ASSUME CannotHold \subseteq 1..MaxPrompts
 
 Prompts == 1..MaxPrompts
 RecordStates == {"none", "open", "delivered", "withdrawn"}
@@ -136,35 +143,46 @@ Withdraw(ps) == [p \in Prompts |-> IF p \in ps /\ record[p] = "open" THEN "withd
 (* whose admission records it.                                             *)
 (*                                                                         *)
 (* The `input_accepted` line can fail to be written, as on a full disk     *)
-(* (`saved` is FALSE). fx then keeps the prompt in the composer, with a    *)
-(* notice, and does not send it (FXC-4089). Before that, fx sent it        *)
-(* without its record, which design "current" and the planted bug          *)
-(* send_unrecorded do. Design "current" writes no line at a held prompt's  *)
-(* Enter, so no write can fail there.                                      *)
+(* ("fault"). fx then keeps the prompt in the composer, with a notice, and *)
+(* does not send it (FXC-4089). Before that, fx sent it without its        *)
+(* record, which design "current" and the planted bug send_unrecorded do.  *)
+(* Design "current" writes no line at a held prompt's Enter, so no write   *)
+(* can fail there. The log cannot hold a prompt in CannotHold at all       *)
+(* ("cannot_hold"), so fx sends it without a record, as it did before      *)
+(* FXC-4089; the planted bug refuse_cannot_hold, fx at the first FXC-4089  *)
+(* change, keeps it in the composer, where no retry can ever send it.      *)
 Refuse(id) ==
   /\ refused' = refused \cup {id}
   /\ UNCHANGED <<gate, queue, record, lines, sent, sentNow, left>>
 
 FailsOpen == Design = "current" \/ Mutant = "send_unrecorded"
 
+Write(id, saved) ==
+  IF id \in CannotHold THEN "cannot_hold" ELSE IF saved THEN "written" ELSE "fault"
+
+Refuses(write) ==
+  \/ write = "fault" /\ ~FailsOpen
+  \/ write = "cannot_hold" /\ Mutant = "refuse_cannot_hold"
+
 EnterPrompt ==
   /\ ~crashed
   /\ next <= MaxPrompts
-  /\ \E saved \in BOOLEAN : LET id == next IN
+  /\ \E saved \in BOOLEAN : LET id == next
+                               write == Write(id, saved) IN
      /\ next' = next + 1
      /\ IF gate = <<>> /\ (busy \/ queue # <<>>)
-          THEN IF ~saved /\ ~FailsOpen
+          THEN IF Refuses(write)
                  THEN Refuse(id)
                  ELSE /\ queue' = Append(queue, id)
-                      /\ IF saved THEN Accept(record, lines, {id}) ELSE UNCHANGED <<record, lines>>
+                      /\ IF write = "written" THEN Accept(record, lines, {id}) ELSE UNCHANGED <<record, lines>>
                       /\ sent' = sent \cup {id}
                       /\ sentNow' = sentNow \cup {id}
                       /\ UNCHANGED <<gate, left, refused>>
         ELSE IF gate = <<>> \/ Len(gate) <= HeldCap
-          THEN IF ~saved /\ Design = "design" /\ ~FailsOpen
+          THEN IF Design = "design" /\ Refuses(write)
                  THEN Refuse(id)
                  ELSE /\ gate' = Append(gate, id)
-                      /\ IF Design = "design" /\ saved THEN Accept(record, lines, {id}) ELSE UNCHANGED <<record, lines>>
+                      /\ IF Design = "design" /\ write = "written" THEN Accept(record, lines, {id}) ELSE UNCHANGED <<record, lines>>
                       /\ sent' = sent \cup {id}
                       /\ sentNow' = sentNow \cup {id}
                       /\ UNCHANGED <<queue, left, refused>>
@@ -193,7 +211,7 @@ Queue ==
   /\ queue' = queue \o gate
   /\ gate' = <<>>
   /\ IF Design = "current" \/ Mutant = "record_twice"
-       THEN Accept(record, lines, Range(gate))
+       THEN Accept(record, lines, Range(gate) \ CannotHold)
        ELSE UNCHANGED <<record, lines>>
   /\ UNCHANGED <<refused, next, busy, delivered, composer, restored, sent, sentNow, left, crashed, crashes>>
 
@@ -301,7 +319,7 @@ Spec == Init /\ [][Next]_vars
 
 KeptAcrossCrash ==
   crashed =>
-    \A p \in sent \ left : delivered[p] > 0 \/ record[p] = "open" \/ restored[p] > 0
+    \A p \in sent \ (left \cup CannotHold) : delivered[p] > 0 \/ record[p] = "open" \/ restored[p] > 0
 
 OneRecord == \A p \in Prompts : lines[p] <= 1
 
@@ -320,4 +338,7 @@ NoAutoSend == Range(gate) \cup Range(queue) \subseteq sentNow
 
 \* A prompt whose record could not be written never leaves the composer.
 RefusedNeverSent == refused \cap sent = {}
+
+\* A prompt the log cannot hold is sent without a record, never kept back.
+CannotHoldNeverRefused == refused \cap CannotHold = {}
 =============================================================================
