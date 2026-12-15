@@ -662,6 +662,7 @@ test {
     _ = @import("core/subagent/usage_ledger.zig");
     _ = @import("core/talker/reply.zig");
     _ = @import("core/talker/request.zig");
+    _ = @import("core/talker/route.zig");
     _ = @import("core/talker/talker.zig");
     _ = @import("core/task_snapshot/task_snapshot.zig");
     _ = @import("core/team_readiness/team_readiness.zig");
@@ -785,6 +786,7 @@ test {
     _ = @import("gateway/request_deadlines.zig");
     _ = @import("gateway/responses_permission_reviewer.zig");
     _ = @import("gateway/responses_protocol.zig");
+    _ = @import("gateway/responses_test_server.zig");
     _ = @import("gateway/sse.zig");
     _ = @import("gateway/tool_call_ids.zig");
     _ = @import("gateway/vercel_failure_diagnostics.zig");
