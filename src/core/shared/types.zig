@@ -2638,6 +2638,19 @@ pub const MessageAuthor = enum {
     /// One of this agent's own subagents, reporting or messaging it. The
     /// sender frames the text, as `subagent/reports.zig` does.
     child,
+    /// The agent of another session that Intercom links to this one. fx
+    /// frames its explicit text as `agent_frame.peerMessage` writes it, with
+    /// no words of either person (D123).
+    peer,
+
+    /// Whether the sender framed the text as another agent's message, so no
+    /// reader takes it for the user's words or a parent's steering.
+    pub fn framedBySender(self: MessageAuthor) bool {
+        return switch (self) {
+            .user, .parent => false,
+            .child, .peer => true,
+        };
+    }
 };
 
 pub const UserTurn = struct {

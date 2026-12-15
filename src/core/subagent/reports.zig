@@ -436,9 +436,15 @@ pub const Row = struct {
 };
 
 /// The row for a turn whose prompt is `user`, or null when the user wrote it
-/// or it is not a report or message. `user.text` is borrowed.
+/// or it is not a report or message. A linked session's message draws as a
+/// message from its sender, `@` and its name; any other frame in a peer's
+/// turn draws as none. `user.text` is borrowed.
 pub fn row(alloc: Allocator, user: types.UserTurn) error{OutOfMemory}!?Row {
-    if (user.author != .child) return null;
+    switch (user.author) {
+        .user, .parent => return null,
+        .child => {},
+        .peer => if (!try agent_frame.isPeerFrame(alloc, user.text)) return null,
+    }
     const is_report = std.mem.startsWith(u8, user.text, header);
     // A monitor's event draws as a message from the monitor.
     const monitor_header_len = agent_frame.monitorHeaderLen(user.text);
@@ -499,6 +505,22 @@ test "a frame whose agent, outcome, output or message is an array of numbers dra
     sender.deinit();
     try expectNoSender(alloc, header ++ "{\"child_id\":[99,49],\"work_id\":\"w1\"}\n");
     try expectNoSender(alloc, header ++ "{\"child_id\":\"c1\",\"work_id\":[119,49]}\n");
+}
+
+test "a linked session's message draws as its sender's, with no control character, and only in a peer's turn" {
+    const alloc = std.testing.allocator;
+    const text = try agent_frame.peerMessage(alloc, .{ .name = "front\x1b]2;x\x07end", .peer_id = "peer_1", .message_id = "m1", .text = "Which endpoint?\x1b[2J" });
+    defer alloc.free(text);
+    var shown = (try row(alloc, .{ .text = text, .author = .peer })).?;
+    defer shown.deinit(alloc);
+    try expectShowable(shown.status);
+    try std.testing.expect(std.mem.startsWith(u8, shown.status, "from @front"));
+    try std.testing.expect(std.mem.find(u8, shown.status, "Which endpoint?") != null);
+    try std.testing.expect(shown.outcome == .completed);
+    // Typed by the user, the same words are no frame.
+    try expectNoRow(alloc, .{ .text = text, .author = .user });
+    // A subagent's message in a turn the log names as a peer's is not the peer's.
+    try expectNoRow(alloc, .{ .text = @constCast(message_header ++ "{\"agent\":\"reviewer\",\"child_id\":\"c1\",\"message\":\"hi\"}\n"), .author = .peer });
 }
 
 test "a monitor's event draws as a message from the monitor" {
@@ -641,6 +663,10 @@ fn fuzzRow(_: void, smith: *std.testing.Smith) !void {
         defer shown.deinit(alloc);
         try expectShowable(shown.status);
     }
+    if (try row(alloc, .{ .text = text, .author = .peer })) |shown| {
+        defer shown.deinit(alloc);
+        try expectShowable(shown.status);
+    }
     try expectNoRow(alloc, .{ .text = text, .author = .user });
 
     // fx frames a report or message only from a child with an agent name,
@@ -668,6 +694,20 @@ fn fuzzRow(_: void, smith: *std.testing.Smith) !void {
     defer note.deinit(alloc);
     try expectShowable(note.status);
     try std.testing.expectEqual(types.ToolOutcomeKind.completed, note.outcome);
+
+    // A linked session's message fx framed always draws as its sender's,
+    // with the whole text as its detail.
+    const peer_text = if (std.unicode.utf8ValidateSlice(body)) body else "not utf-8";
+    const from_peer = agent_frame.peerMessage(alloc, .{ .name = if (agent.len > 0) agent else "frontend", .peer_id = "peer_1", .message_id = "m1", .text = peer_text }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.InvalidPeerMessage => return error.TestUnexpectedResult,
+    };
+    defer alloc.free(from_peer);
+    const peer_row = (try row(alloc, .{ .text = from_peer, .author = .peer })).?;
+    defer peer_row.deinit(alloc);
+    try expectShowable(peer_row.status);
+    try std.testing.expect(std.mem.startsWith(u8, peer_row.status, "from @"));
+    try std.testing.expectEqualStrings(peer_text, peer_row.text);
 }
 
 test "a turn's text draws as a subagent row that shows no control character, on fuzzed bytes" {
@@ -679,6 +719,7 @@ test "a turn's text draws as a subagent row that shows no control character, on 
             header ++ "{\"agent\":[114,101,118],\"outcome\":\"completed\",\"output\":\"done\"}\n",
             header ++ "not json\n",
             "please review",
+            agent_frame.message_header ++ "{\"agent\":\"@front\\u001b]2;x\\u0007end\",\"source\":\"intercom\",\"peer_id\":\"peer_1\",\"message_id\":\"m1\",\"message\":\"hi \\u001b[2J there\"}\n",
         }) ++ @import("fuzz_corpus").subagent_report_row.*),
     });
 }

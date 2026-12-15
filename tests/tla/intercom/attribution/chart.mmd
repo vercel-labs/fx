@@ -1,0 +1,24 @@
+%% IntercomAttribution.tla, design b: what fx saves for each message and how
+%% a launch reads it back. Rule breaks are marked on the planted bugs' paths.
+%% Left out: compaction (the entries after the cut stay as saved) and the
+%% second launch.
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> PersonTurn: you send a prompt
+    Idle --> PeerTurn: a linked session's message arrives
+    PersonTurn --> PersonTurn: you type while it works
+    PersonTurn --> PersonTurn: a peer message joins at a step\n(saved as its frame)
+    PeerTurn --> PeerTurn: you type, or another peer message joins
+    PersonTurn --> Idle: the turn ends
+    PeerTurn --> Idle: the turn ends
+    PersonTurn --> StoppedPerson: fx closes or crashes
+    PeerTurn --> StoppedPeer: fx closes or crashes
+    Idle --> ReadBack: fx launches again
+    StoppedPerson --> PersonTurn: fx launches and goes on by itself (D108)
+    StoppedPeer --> ReadBack: fx launches; the turn stays stopped
+    ReadBack --> Idle: you see each peer message as "Message from @name"
+
+    StoppedPeer --> PeerWorkOnReplay: planted: the launch goes on with it
+    PeerTurn --> PeerAsUser: planted: the author item reads as the user's,\nor a busy message joins as your steering
+    note right of PeerWorkOnReplay: breaks ReplayStartsNoPeerWork
+    note right of PeerAsUser: breaks PeerNeverUser
