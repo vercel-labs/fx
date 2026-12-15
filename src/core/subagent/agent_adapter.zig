@@ -158,8 +158,10 @@ const Context = struct {
         result.output_chunk_ctx = self;
         result.on_output_chunk = pushLiveOutputChunk;
         // A child's tool calls are no rows of the parent's, so neither are
-        // the calls its commands make.
+        // the calls its commands make, nor their status lines.
         result.nested_tool_lifecycle = null;
+        result.command_status_ctx = null;
+        result.on_command_status = null;
         result.web_search_progress_ctx = null;
         result.on_web_search_progress = null;
         result.web_fetch_progress_ctx = null;
@@ -1062,7 +1064,7 @@ test "a subagent's first menu reads its servers' tool names under the rules of i
 
 /// The names of the MCP servers in the child's captured view, for its
 /// toolbox menu. `alloc` owns the slice and each name.
-fn viewServerNames(alloc: Allocator, maybe_view: ?*const mcp_access.View) ![]const []const u8 {
+pub fn viewServerNames(alloc: Allocator, maybe_view: ?*const mcp_access.View) ![]const []const u8 {
     const view = maybe_view orelse return &.{};
     const names = try alloc.alloc([]const u8, view.servers.len);
     var initialized: usize = 0;

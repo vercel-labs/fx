@@ -15,7 +15,7 @@ const FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
 const STEP = 20_000;
 
 let tui: TmuxSession | null = null;
-let gateway: ReturnType<typeof startFakeGateway> | ReturnType<typeof startDynamicFakeGateway> | null = null;
+let gateway: ReturnType<typeof startFakeGateway> | null = null;
 let root: string | null = null;
 
 afterEach(async () => {
@@ -53,16 +53,18 @@ function turn(n: number, final: string, got: Record<string, string>): Responder[
   ];
 }
 
-interface LaunchOptions {
-  /** A dynamic model in place of `responders`. */
-  respond?: (body: string) => Response | Promise<Response>;
-  /** The `limited` subagent profile's own permission mode. */
-  profileMode?: "auto";
-  /** More servers that run the fixture, such as one whose name overlaps `fixture`. */
-  moreServers?: string[];
-}
+/**
+ * What a launch adds: a second server, `other`, that runs the same fixture, a server `fixture_dev`, whose name overlaps
+ * `fixture`'s, and a subagent profile, `limited`.
+ */
+interface LaunchExtras { otherServer?: boolean; overlappingServer?: boolean; childProfile?: Record<string, unknown> }
 
-async function launch(mode: "full-access" | "auto", settings: Record<string, unknown>, responders: Responder[], options: LaunchOptions = {}): Promise<void> {
+async function launch(
+  mode: "full-access" | "auto",
+  settings: Record<string, unknown>,
+  responders: Responder[] | ((body: string) => Response | Promise<Response>),
+  extras: LaunchExtras = {},
+): Promise<void> {
   // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
   root = realpathSync(mkdtempSync(join("/tmp", "fx-tui-mcp-rules-")));
   const home = join(root, "home");
@@ -72,17 +74,13 @@ async function launch(mode: "full-access" | "auto", settings: Record<string, unk
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(settings));
   // The TUI can show forms, so it declares elicitation to every server.
   const server = { type: "local", command: [process.execPath, FIXTURE], enabled: true, environment: { FX_MCP_EXPECT_ELICITATION: "both" } };
-  const servers = Object.fromEntries(["fixture", ...(options.moreServers ?? [])].map((name) => [name, server]));
-  writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcp: servers }));
-  if (options.profileMode) {
+  writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcp: { fixture: server, ...(extras.otherServer ? { other: server } : {}), ...(extras.overlappingServer ? { fixture_dev: server } : {}) } }));
+  if (extras.childProfile) {
     mkdirSync(join(home, ".fx", "agents", "limited"), { recursive: true });
-    writeFileSync(
-      join(home, ".fx", "agents", "limited", "profile.json"),
-      JSON.stringify({ description: "Runs in its own mode", mcp_servers: ["fixture"], permission_mode: options.profileMode }),
-    );
+    writeFileSync(join(home, ".fx", "agents", "limited", "profile.json"), JSON.stringify(extras.childProfile));
   }
-  const gatewayOptions = { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] };
-  const active = options.respond ? startDynamicFakeGateway(options.respond, gatewayOptions) : startFakeGateway(responders, gatewayOptions);
+  const options = { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] };
+  const active = typeof responders === "function" ? startDynamicFakeGateway(responders, options) : startFakeGateway(responders, options);
   gateway = active;
   tui = await TmuxSession.create({
     isolated: true,
@@ -153,10 +151,10 @@ function firstPromptJson(): string {
   return JSON.stringify((JSON.parse(gateway!.requests[0]!.body) as { prompt: unknown }).prompt);
 }
 
-/** Waits until /mcp shows `servers` lists held, then closes it, so the next prompt's menu can name their tools. */
+/** Waits until /mcp shows the list of each of `servers` held, then closes it, so the next prompt's menu can name their tools. */
 async function waitForFixtureList(servers = 1): Promise<void> {
   await tui!.sendText("/mcp");
-  await tui!.waitForPane((pane) => pane.split("ready · 1 tool").length > servers, STEP);
+  await tui!.waitForPane((pane) => pane.split("ready · 1 tool").length - 1 >= servers, STEP);
   await tui!.sendKeys("Escape");
   // Typed before the menu closes, the prompt's first key would follow Escape
   // as Alt plus that key.
@@ -185,6 +183,40 @@ test.skipIf(!tmuxAvailable())("in the TUI the menu leaves out a tool a deny rule
   expect(prompt).not.toContain("- fixture (1 tool)");
 }, 120_000);
 
+// A subagent works under its own admission, not main's mode (RULES.md R4.3):
+// its menu names only the servers its profile gives it, and its own mode's
+// deny rule hides a tool there though main, in full access, reads no rule.
+test.skipIf(!tmuxAvailable())("in the TUI a subagent's menu names only its profile's servers and leaves out a tool its own mode's deny rule hides, while main runs in full access", async () => {
+  let showChild: (prompt: string) => void = () => {};
+  const childPrompt = new Promise<string>((resolve) => { showChild = resolve; });
+  const promptJson = (body: string) => JSON.stringify((JSON.parse(body) as { prompt: unknown }).prompt);
+  await launch(
+    "full-access",
+    { permission: { [SMALL_TOOL]: "deny" } },
+    (body) => {
+      if (body.includes("Subagent report (untrusted agent output")) return fakeGatewayFinalText("PARENT_DONE");
+      if (body.includes('"toolCallId":"start_child"')) return fakeGatewayFinalText("PARENT_SENT");
+      if (body.includes("CHILD_TASK")) {
+        showChild(promptJson(body));
+        return fakeGatewayFinalText("CHILD_DONE");
+      }
+      return fakeGatewayToolCall("start_child", "subagent", { request: { action: "message", agent: "worker", profile: "limited", message: "CHILD_TASK" } });
+    },
+    { otherServer: true, childProfile: { description: "Uses the fixture server in auto", mcp_servers: ["fixture"], permission_mode: "auto" } },
+  );
+  await waitForFixtureList(2);
+  await tui!.sendText("Start the worker.");
+  await tui!.waitForText("PARENT_SENT", 45_000);
+  // The subagent's request can come before or after main's; the test's own timeout ends a run with none.
+  const child = await childPrompt;
+  // Main's own menu, in full access, names both servers and the tool.
+  expect(firstPromptJson()).toContain("- fixture (1 tool): echo\\n");
+  expect(firstPromptJson()).toContain("- other (1 tool): echo\\n");
+  expect(child).toContain("- fixture\\n");
+  expect(child).not.toContain("- fixture (1 tool)");
+  expect(child).not.toContain("- other");
+}, 120_000);
+
 // A rule saved for the session cannot name an MCP tool: /permissions remember
 // refuses it, so no saved rule reaches an MCP path, and full access runs the
 // tool as it does without one.
@@ -208,7 +240,7 @@ test.skipIf(!tmuxAvailable())("in the TUI a deny rule cannot be saved for an MCP
 // `fixture_dev` overlaps `fixture`, so fixture's tool takes a hashed alias,
 // `mcp_fixture_echo_` and 16 hex digits (src/core/mcp/tool_names.zig).
 test.skipIf(!tmuxAvailable())("in the TUI the menu leaves out a tool a deny rule names by its hashed alias", async () => {
-  await launch("auto", { permission: { "mcp_fixture_echo_*": "deny" } }, [fakeGatewayFinalText("HASHED_DENY_DONE")], { moreServers: ["fixture_dev"] });
+  await launch("auto", { permission: { "mcp_fixture_echo_*": "deny" } }, [fakeGatewayFinalText("HASHED_DENY_DONE")], { overlappingServer: true });
   await waitForFixtureList(2);
   await tui!.sendText("Say hi.");
   await tui!.waitForText("HASHED_DENY_DONE", 45_000);
@@ -218,38 +250,11 @@ test.skipIf(!tmuxAvailable())("in the TUI the menu leaves out a tool a deny rule
 }, 120_000);
 
 test.skipIf(!tmuxAvailable())("in the TUI the menu names a tool an allow rule names by its hashed alias after a deny rule on its server", async () => {
-  await launch("auto", { permission: { "mcp_fixture_*": "deny", "mcp_fixture_echo_*": "allow" } }, [fakeGatewayFinalText("HASHED_ALLOW_DONE")], { moreServers: ["fixture_dev"] });
+  await launch("auto", { permission: { "mcp_fixture_*": "deny", "mcp_fixture_echo_*": "allow" } }, [fakeGatewayFinalText("HASHED_ALLOW_DONE")], { overlappingServer: true });
   await waitForFixtureList(2);
   await tui!.sendText("Say hi.");
   await tui!.waitForText("HASHED_ALLOW_DONE", 45_000);
   const prompt = firstPromptJson();
   expect(prompt).toContain("- fixture (1 tool): echo\\n");
   expect(prompt).toContain("- fixture_dev\\n");
-}, 120_000);
-
-// A subagent runs in its own mode, so its first menu hides what its own tool
-// calls hide, not what main's do (tests/tla/mcp_host/McpRules.tla DenyHoldsOutside).
-test.skipIf(!tmuxAvailable())("in the TUI a subagent in auto under main in full access leaves a denied tool out of its first menu", async () => {
-  let sawChild: (prompt: string) => void = () => {};
-  const childPrompt = new Promise<string>((resolve) => { sawChild = resolve; });
-  const respond = (body: string): Response => {
-    if (body.includes("Subagent report (untrusted agent output")) return fakeGatewayFinalText("PARENT_DONE");
-    const parent = !body.includes("CHILD_TASK") || body.includes('"toolCallId":"start_child"');
-    if (!parent) {
-      sawChild(JSON.stringify((JSON.parse(body) as { prompt: unknown }).prompt));
-      return fakeGatewayFinalText("CHILD_DONE");
-    }
-    if (body.includes('"toolCallId":"start_child"')) return fakeGatewayFinalText("PARENT_SENT");
-    return fakeGatewayToolCall("start_child", "subagent", { request: { action: "message", agent: "worker", profile: "limited", message: "CHILD_TASK" } });
-  };
-  await launch("full-access", { permission: { [SMALL_TOOL]: "deny" } }, [], { respond, profileMode: "auto" });
-  await waitForFixtureList();
-  await tui!.sendText("Start the worker.");
-  await tui!.waitForText("PARENT_SENT", 45_000);
-  // The subagent's request comes after main's turn ends; the test's own timeout bounds the wait.
-  const prompt = await childPrompt;
-  // Main, in full access, would name the tool.
-  expect(firstPromptJson()).toContain("- fixture (1 tool): echo\\n");
-  expect(prompt).toContain("- fixture\\n");
-  expect(prompt).not.toContain("- fixture (1 tool)");
 }, 120_000);
