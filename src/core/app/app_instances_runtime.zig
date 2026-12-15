@@ -9,7 +9,6 @@ const agents = @import("../agents/agents.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
-const app_process_runtime = @import("app_process_runtime.zig");
 const app_profile_runtime = @import("app_profile_runtime.zig");
 const host_record = @import("host_record.zig");
 const profiles = @import("../profiles/profiles.zig");
@@ -365,9 +364,10 @@ pub fn Runtime(comptime App: type) type {
             }
             try AgentsRuntime.nameInstance(app, child, SessionRuntime.activeSessionId(agent));
             child.session_attached = true;
-            try app_process_runtime.Runtime(App).startAgentWorkerThread(app, agent);
-            // A resumed instance sends again the request its session left
-            // unfinished, as `fx --resume` does for the first one.
+            // Its worker thread starts with its first work
+            // (`app_process_runtime.startWorkerForWork`). A resumed instance
+            // sends again the request its session left unfinished, as
+            // `fx --resume` does for the first one.
             if (opening != null) SessionRuntime.startPendingResume(app, agent);
             app.instances.launched += 1;
             debug_trace.eventf("host", "instance_launched", .{}, "agent={s} profile={s} instances={d} resumed={s}", .{

@@ -3204,12 +3204,15 @@ def verify_release_safe_ir(ir_path: pathlib.Path) -> None:
     raise PgsoError(f"ReleaseSafe evidence missing: {missing}")
 
 
+ZEROEXT_I16_TIMEOUT_S = 300
+
+
 def _stage_zeroext_i16(toolchain: Toolchain, paths: PipelinePaths, staged: pathlib.Path) -> dict:
     result = run_checked(
         ir_size_argv(toolchain, "zeroext-i16", paths.profile_use_bitcode, staged),
         cwd=paths.root,
         env=os.environ.copy(),
-        timeout_s=300,
+        timeout_s=ZEROEXT_I16_TIMEOUT_S,
         log_path=paths.logs / "zeroext-i16-run.json",
         require_empty_stderr=True,
     )
@@ -3224,7 +3227,7 @@ def _stage_zeroext_i16(toolchain: Toolchain, paths: PipelinePaths, staged: pathl
         (str(toolchain.opt), "-passes=verify", "-disable-output", str(staged)),
         cwd=paths.root,
         env=os.environ.copy(),
-        timeout_s=300,
+        timeout_s=ZEROEXT_I16_TIMEOUT_S,
         log_path=paths.logs / "zeroext-i16-verify.json",
         require_empty_stderr=True,
     )

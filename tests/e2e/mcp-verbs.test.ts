@@ -1687,6 +1687,31 @@ describe("/mcp in the shell", () => {
     expect(await tui.captureFullScrollback()).not.toContain("Removed web");
   }, 90_000);
 
+  test.skipIf(!tmuxAvailable())("/mcp: past 256 servers, Enter opens the server the list shows selected", async () => {
+    // In config order s000 to s255, then aaa, which sorts first.
+    const servers: Record<string, unknown> = {};
+    for (let i = 0; i < 256; i++) servers[`s${String(i).padStart(3, "0")}`] = { command: "node", args: ["x.js"] };
+    servers.aaa = { command: "node", args: ["x.js"] };
+    const root = createRoot(undefined, { mcpServers: servers });
+    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    tui = await TmuxSession.create({
+      isolated: true,
+      cwd: root.workspace,
+      width: 100,
+      height: 36,
+      env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+    });
+    await tui.waitForComposer(15_000);
+    await tui.sendText("/mcp");
+    await tui.waitForText(/Needs attention *\n {2}aaa +waiting for approval +project *\n {2}s000 /, 10_000);
+    await tui.sendKeys("Enter");
+    await tui.waitForText("  Approve       /mcp approve aaa", 10_000);
+    await tui.sendKeys("Escape");
+    await tui.waitForText("↑↓ navigate     enter open     esc close", 5_000);
+    await tui.sendKeys("Down Enter");
+    await tui.waitForText("  Approve       /mcp approve s000", 10_000);
+  }, 60_000);
+
   test.skipIf(!tmuxAvailable())("/mcp: an approval shows a long target whole where the terminal has room, and a short terminal names the lines it hides", async () => {
     // 120 words: at 40 columns the question takes 2 lines and the target 18,
     // more than the menu's own 14 rows hold.

@@ -2385,7 +2385,7 @@ pub fn Runtime(comptime App: type) type {
         /// that passed its credential check waits to start, or a provider's preparation runs, none opens and none
         /// changes the credential: the prompt keeps the credential its check chose, as a provider switch waits for
         /// it (`startProviderSwitch`). A sign-in also waits for active and queued work, as it would switch the
-        /// provider under it, and so do a source choice and a key save (`providerWorkBusy`), but for a key that a
+        /// provider under it, and so do a source choice, a team choice, and a key save (`providerWorkBusy`), but for a key that a
         /// prompt in `awaiting_auth` or a worker's key prompt waits for. Two sign-ins are let through: the one that
         /// renews `agent`'s own request that waits for it, on that request's provider (`renewsOwnWaitingRequest`),
         /// and, past a preparation, the one a prompt in `awaiting_auth` waits for, which has not passed its check
@@ -2435,7 +2435,7 @@ pub fn Runtime(comptime App: type) type {
                     }
                     if (key_awaited) return false;
                 },
-                .team_choice => if (pendingPromptBlocksPreparation(app, agent)) {
+                .team_choice => if (pendingPromptBlocksPreparation(app, agent) or providerWorkBusy(app, agent)) {
                     try status_note.showOn(app, .{ .topic = "provider", .tone = .neutral, .body = provider_busy_message });
                     return true;
                 },
@@ -2727,8 +2727,7 @@ pub fn Runtime(comptime App: type) type {
             const owned_model = try app.alloc.dupe(u8, selected_model);
             defer app.alloc.free(owned_model);
 
-            const turn_busy = turnBlocksProviderSwitch(app, agent) and !requestWaitsForSignIn(app, agent);
-            if (auth_transition.provider_work_busy(turn_busy, agent.worker.queuedPromptCount())) {
+            if (providerWorkBusy(app, agent)) {
                 try app.writeDomainNotice(.{
                     .topic = "provider",
                     .tone = .warning,
@@ -3015,7 +3014,6 @@ pub fn Runtime(comptime App: type) type {
             noteProviderChoice(app);
             if (try refuseCredentialChange(app, agent, .team_choice)) return false;
             if (try rejectFinishingSignInRefresh(app)) return false;
-            if (try reject_provider_picker_if_busy(app, agent)) return false;
             const selection = app.auth.loadedTeamSelection() orelse return false;
             if (index >= selection.teams.items.len) return false;
             var candidate = selection.validationCredential(app.alloc, index) catch |err| {
@@ -5397,6 +5395,7 @@ const TestAuth = struct {
     sign_in_code_submit_error: ?anyerror = null,
     api_key_entry_active: bool = false,
     api_key_save_count: usize = 0,
+    team_sign_in_open_count: usize = 0,
     google_logout_reconcile_count: usize = 0,
     remote_revocation_count: usize = 0,
     inventory_refresh_action: ?auth_runtime.InventoryRefreshAction = null,
@@ -5715,6 +5714,17 @@ const TestAuth = struct {
     fn loadedTeamSelection(self: *TestAuth) ?*TestTeamSelection {
         self.team_selection.teams.items = &self.team_selection.rows;
         return &self.team_selection;
+    }
+
+    pub fn openTeamSignIn(
+        self: *TestAuth,
+        alloc: std.mem.Allocator,
+        request: *auth_runtime.TeamSignInRequest,
+        _: ?auth_runtime.GatewayTeamCheck,
+    ) !bool {
+        request.deinit(alloc);
+        self.team_sign_in_open_count += 1;
+        return true;
     }
 
     fn reselectByPrecedence(self: *TestAuth, _: std.mem.Allocator) !bool {
@@ -6755,9 +6765,58 @@ test "a pick of a team that needs its own sign-in sends no model request and sel
     const outcome = try Runtime(TestApp).chooseTeam(&app, (&app).agent(), 0);
 
     try std.testing.expectEqual(Runtime(TestApp).TeamPickOutcome.sign_in_started, outcome);
+    try std.testing.expectEqual(@as(usize, 1), app.auth.team_sign_in_open_count);
     try std.testing.expectEqual(@as(usize, 0), app.team_catalog_fetches);
     try std.testing.expectEqual(@as(usize, 0), app.auth.team_selection.select_count);
     try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, app.auth.active_source.?);
+}
+
+test "a pick of a team that needs its own sign-in waits for active and queued work, as a pick of any other team does" {
+    const R = Runtime(TestApp);
+    const Work = enum { none, queued, active_turn, answer_wait, answer_wait_queued, sign_in_wait, awaiting_auth_queued };
+    const Team = enum { needs_sign_in, usable };
+    for (std.enums.values(Work)) |work| {
+        for (std.enums.values(Team)) |team| {
+            errdefer std.debug.print("work={t} team={t}\n", .{ work, team });
+            var app: TestApp = .{};
+            defer app.deinit();
+            if (team == .needs_sign_in) app.auth.team_selection.rows[0].state = .{ .needs_team_sign_in = .{ .saml = true } };
+            defer _ = app.shell.worker_status_state().clear();
+            switch (work) {
+                .none => {},
+                .queued => app.agent().worker.queued_prompts = 1,
+                .active_turn => app.agent().stream.active = true,
+                .answer_wait, .answer_wait_queued => {
+                    app.agent().stream.active = true;
+                    app.shell.worker_status_state().set_route_recovery(.{ .kind = .need_user });
+                    if (work == .answer_wait_queued) app.agent().worker.queued_prompts = 1;
+                },
+                .sign_in_wait => {
+                    app.agent().stream.active = true;
+                    app.shell.worker_status_state().set_route_recovery(.{ .kind = .need_user, .need = .sign_in });
+                },
+                .awaiting_auth_queued => {
+                    app.agent().submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+                    app.agent().submission.pending.?.phase = .awaiting_auth;
+                    app.agent().worker.queued_prompts = 1;
+                },
+            }
+            defer app.agent().submission.pending = null;
+            const refused = switch (work) {
+                .queued, .active_turn, .answer_wait_queued, .awaiting_auth_queued => true,
+                .none, .answer_wait, .sign_in_wait => false,
+            };
+
+            _ = try R.chooseTeam(&app, (&app).agent(), 0);
+
+            const went_on = switch (team) {
+                .needs_sign_in => app.auth.team_sign_in_open_count == 1,
+                .usable => app.auth.team_selection.select_count == 1,
+            };
+            try std.testing.expectEqual(!refused, went_on);
+            try std.testing.expectEqual(refused, std.mem.find(u8, app.transcript.items, provider_busy_message) != null);
+        }
+    }
 }
 
 test "a team pick that AI Gateway does not answer switches and warns, and keeps the row usable" {
@@ -7939,6 +7998,9 @@ const ConfiguredSwitchApp = struct {
         fn resetForProviderChange(self: *@This()) void {
             self.resets += 1;
         }
+
+        /// Leaves the catalog with its caller, which frees it.
+        fn adoptOwnedCatalog(_: *@This(), _: credentials.CatalogAccess, _: *std.ArrayList(model_catalog.ModelCatalogEntry), _: bool, _: anytype) void {}
     } = .{},
     shell: struct { render_requests: TestRenderRequests = .{} } = .{},
     transcript: std.ArrayList(u8) = .empty,
@@ -8223,6 +8285,56 @@ test "a configured switch while a provider preparation is pending is refused and
     const settings_after = try tmp.dir.readFileAlloc(std.testing.io, ".fx/settings.json", alloc, .limited(1 << 16));
     defer alloc.free(settings_after);
     try std.testing.expectEqualStrings(settings_before, settings_after);
+}
+
+test "a provider preparation that finishes waits for active and queued work" {
+    const alloc = std.testing.allocator;
+    const Work = enum { none, queued, active_turn };
+    for (std.enums.values(Work)) |work| {
+        errdefer std.debug.print("work={t}\n", .{work});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        var env = try StartupCredentialTestEnv.install(alloc, &.{ .{ "HOME", home }, .{ "FX_DISABLE_KEYCHAIN", "1" } });
+        defer env.deinit(alloc);
+        var app = try openConfiguredSwitchApp(alloc, &tmp, home);
+        defer app.deinit();
+        try app.provider_selection.replaceSelection(.codex, "codex-mini");
+        switch (work) {
+            .none => {},
+            .queued => app.main_agent.worker.queued = 1,
+            .active_turn => app.main_agent.stream.active = true,
+        }
+        const busy = work != .none;
+
+        var catalog: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+        try catalog.append(alloc, .{ .id = try alloc.dupe(u8, "openai/gpt-5"), .model_type = try alloc.dupe(u8, "language") });
+        var task: auth_runtime.ProviderPreparation = .{
+            .alloc = alloc,
+            .input = .{
+                .intent = .{ .provider = .{ .target = .gateway, .allow_login = false, .origin = .manual } },
+                .catalog_provider = .{ .fetch_fn = emptyConfiguredSwitchCatalog },
+                .models_path = "/models",
+            },
+            .transport = @import("../auth/oauth_transport.zig").unavailable_provider,
+            .secret_store = host.unavailable_secret_store,
+            .host_managed = false,
+            .credential = .{ .token = try alloc.dupe(u8, "gateway-test-key"), .source = .ai_gateway_api_key },
+            .catalog = .{ .catalog = catalog },
+        };
+        defer if (task.credential) |*credential| credential.deinit(alloc);
+        defer if (task.catalog) |*result| switch (result.*) {
+            .catalog => |*entries| model_catalog.freeModelCatalog(alloc, entries),
+            .failure => {},
+        };
+
+        const applied = try Runtime(ConfiguredSwitchApp).finishProviderSwitch(&app, app.agent(), &task);
+
+        try std.testing.expectEqual(!busy, applied);
+        try std.testing.expectEqual(busy, std.mem.find(u8, app.transcript.items, provider_busy_message) != null);
+        try std.testing.expectEqual(busy, app.provider_selection.selection().provider.eql(.codex));
+    }
 }
 
 fn emptyConfiguredSwitchCatalog(
