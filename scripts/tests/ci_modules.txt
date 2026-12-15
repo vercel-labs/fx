@@ -7,6 +7,7 @@ scripts.tests.test_check_architecture_ratchet
 scripts.tests.test_check_boundaries
 scripts.tests.test_check_cli_shape
 scripts.tests.test_check_provider_versions
+scripts.tests.test_check_static_tls
 scripts.tests.test_check_test_sleeps
 scripts.tests.test_child_process
 scripts.tests.test_ci_check_inventory
