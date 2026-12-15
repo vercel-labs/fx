@@ -626,9 +626,9 @@ test "a turn that showed why it failed gets no Request failed line, and the next
     };
     defer app.deinit();
 
+    try Runtime(TestWorkerApp).startWorkerForWork(&app, (&app).agent());
     try queuePrompt(&app, "refused");
     try queuePrompt(&app, "failed without words");
-    try Runtime(TestWorkerApp).startWorkerThread(&app, (&app).agent());
     const thread = app.agent().worker_thread.?;
     thread.join();
     app.agent().worker_thread = null;
