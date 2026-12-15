@@ -149,10 +149,11 @@ async function runTurns(helpers: any, id: string, turns: Turn[], scratch: string
         stdin: "ignore",
         stdout: "pipe",
         stderr: "pipe",
+        // A turn that hangs is killed, and its exit fails the run.
+        timeout: 60_000,
+        killSignal: "SIGKILL",
       });
-      const timer = setTimeout(() => child.kill(9), 60_000);
       const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-      clearTimeout(timer);
       if (exit !== 0) return { steps, prompts, error: `turn ${index} exited ${exit}: ${stderr.trim().slice(-400)}` };
       session ||= JSON.parse(stdout).session_id;
       // Model requests carry tools; a summary request carries none.
