@@ -1719,10 +1719,21 @@ const FakeTool = struct {
         _ = .{ arena, request_id, file };
         const self: *FakeTool = @ptrCast(@alignCast(raw));
         self.authorizing.store(true, .release);
-        _ = self.file_authorize_calls.fetchAdd(1, .acq_rel);
-        while (self.gate.load(.acquire)) {
-            if (self.check_cancel.load(.acquire)) |cancel| if (cancel.load(.acquire)) return error.Cancelled;
-            io_mod.sleep(5 * std.time.ns_per_ms);
+        {
+            const io = io_mod.getIo();
+            bridge.mutex.lockUncancelable(io);
+            defer bridge.mutex.unlock(io);
+            _ = self.file_authorize_calls.fetchAdd(1, .acq_rel);
+            // Tells a test that waits for file checks that one began.
+            bridge.changed.broadcast(io);
+            // `releaseGate` and the check's cancel (`agentEnded`) each wake this wait.
+            while (self.gate.load(.acquire)) {
+                if (self.check_cancel.load(.acquire)) |cancel| if (cancel.load(.acquire)) return error.Cancelled;
+                bridge.changed.waitTimeout(io, &bridge.mutex, .{ .duration = .{ .raw = .fromMilliseconds(wake_safety_poll_ms), .clock = .awake } }) catch |err| switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => return err,
+                };
+            }
         }
         if (self.fail) return error.PermissionCheckFailed;
         return if (self.allow) .{ .allow = .{ .prepared = @ptrCast(self) } } else .{ .deny = "Denied by the test." };
@@ -2212,7 +2223,7 @@ test "an edit whose client leaves while its permission check waits applies nothi
             return entriesInLocked(.authorizing) == want;
         }
     }.done);
-    tool.gate.store(false, .release);
+    releaseGate(&tool);
     try waitOnBridge(&registration.in_use, struct {
         fn done(in_use: *u32) bool {
             return in_use.* == 0;
@@ -3011,6 +3022,15 @@ fn releaseLinger(tool: *FakeTool) void {
     bridge.mutex.lockUncancelable(io);
     defer bridge.mutex.unlock(io);
     tool.linger.store(false, .release);
+    bridge.changed.broadcast(io);
+}
+
+/// Opens `tool`'s permission gate and wakes the file checks that wait on it.
+fn releaseGate(tool: *FakeTool) void {
+    const io = io_mod.getIo();
+    bridge.mutex.lockUncancelable(io);
+    defer bridge.mutex.unlock(io);
+    tool.gate.store(false, .release);
     bridge.changed.broadcast(io);
 }
 
