@@ -203,7 +203,6 @@ const loop_timeout = @import("ui/loop_timeout.zig");
 const loop_wake = @import("core/agent/loop_wake.zig");
 const footer_runtime = @import("ui/footer/runtime.zig");
 const ui_input = @import("ui/input/runtime.zig");
-const input_action = @import("core/input/input_action.zig");
 const paste_framing = @import("core/input/paste_framing.zig");
 const registered_entities = @import("core/input/registered_entities.zig");
 const ui_render = @import("ui/render.zig");
@@ -601,11 +600,13 @@ const App = struct {
         const input_now_ms = io_mod.milliTimestamp();
         try InputAppRuntime.expireTerminalInputGestures(self, self.screenAgent(), input_now_ms);
         try InputAppRuntime.endStalledContinuation(self, self.screenAgent(), input_now_ms);
-        try self.routeTerminalInputIngress(try InputAppRuntime.flushQuietTerminalAction(
+        try InputAppRuntime.routeQuietTerminalAction(
             self,
             input_now_ms,
             input_escape_timeout_ms,
-        ));
+            input_limits,
+            max_prompt_history,
+        );
         try self.pulseWorkerEvents(agent);
         try self.flushRequestedFrame();
     }
@@ -1861,8 +1862,11 @@ const App = struct {
     /// another instance's, or a subagent's (`app_lifecycle.closeOnHangup`);
     /// returns when no turn is running. A closed window writes no trace: the
     /// `/trace` job stops before its write, and the shutdown awaits it. An
-    /// MCP reload stops too and changes no host.
+    /// MCP reload stops too and changes no host. A stalled paste's late
+    /// drop that still goes on is traced first, since an end while a turn
+    /// runs never reaches `shutdownForProcessExit` (R3.8).
     pub fn closeOnHangup(self: *App) void {
+        InputAppRuntime.endLatePasteForExit(self);
         self.trace_job.cancel();
         self.mcp.cancelReload();
         app_lifecycle.closeOnHangup(AgentsAppRuntime.anyTurnProcessing(self));
@@ -4342,24 +4346,6 @@ const App = struct {
         );
     }
 
-    fn routeTerminalInputIngress(
-        self: *App,
-        initial_ingress: input_action.TerminalInputIngress,
-    ) !void {
-        var ingress = initial_ingress;
-        while (true) {
-            const replay_byte = try InputAppRuntime.handleTerminalInputIngressWithLimits(
-                self,
-                ingress,
-                input_limits,
-                max_prompt_history,
-            );
-            const replay = replay_byte orelse return;
-            const context = try InputAppRuntime.prepareTerminalDecode(self, self.screenAgent()) orelse return;
-            ingress = self.terminal_input_runtime.decodeReplayedTerminalByte(replay, context);
-        }
-    }
-
     fn finishNativeClearProbe(self: *App, reset_visual_epoch: bool) !void {
         if (reset_visual_epoch) {
             _ = try RenderAppRuntime.resetVisualEpoch(self, .native_clear_probe);
@@ -4776,8 +4762,13 @@ const App = struct {
         const input_now_ms = io_mod.milliTimestamp();
         try InputAppRuntime.expireTerminalInputGestures(self, self.screenAgent(), input_now_ms);
         try InputAppRuntime.endStalledContinuation(self, self.screenAgent(), input_now_ms);
-        const terminal_input = try InputAppRuntime.flushQuietTerminalAction(self, input_now_ms, input_escape_timeout_ms);
-        try self.routeTerminalInputIngress(terminal_input);
+        try InputAppRuntime.routeQuietTerminalAction(
+            self,
+            input_now_ms,
+            input_escape_timeout_ms,
+            input_limits,
+            max_prompt_history,
+        );
         // Posts go first, before any agent's events, the shown one's too. A
         // message carries who started the turn that sent it
         // (`messageStartedBy`), so it stays right when that turn's end is
