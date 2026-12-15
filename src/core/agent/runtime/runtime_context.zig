@@ -55,6 +55,7 @@ pub const State = struct {
                 return .{ .frozen = try messagesFrom(arena, captured), .captured = captured, .known_update = known_update };
             }
         }
+        const context_start = compactor.contextStart(history);
         var index = history.len;
         while (index > 0) {
             index -= 1;
@@ -62,8 +63,10 @@ pub const State = struct {
                 // A provider's compaction block keeps the copy the turns after
                 // it were sent with, so nothing before them changes; fx's own
                 // summary keeps the new copy the turn that wrote it started,
-                // or none, and then the next turn starts one.
+                // or none, and then the next turn starts one. A note beside
+                // the summary where the context starts changes nothing.
                 .compacted_summary => |entry| {
+                    if (index != context_start) continue;
                     const saved = try compactor.savedRuntimeContext(arena, entry.summary);
                     if (saved.len == 0) break;
                     return .{ .frozen = try messagesFrom(arena, saved), .known_update = known_update };

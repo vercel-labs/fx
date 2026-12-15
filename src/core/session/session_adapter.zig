@@ -175,7 +175,7 @@ const replay_page_lines: usize = 256;
 const max_open_cycle_bytes_default: u64 = 20 * 1024 * 1024;
 
 /// What the model reads in place of the turns an open left out of a cycle
-/// that failed to compact (`Source.oversizedCycleCut`). It is plain text, so
+/// that failed to compact (`Source.openCycleCut`). It is plain text, so
 /// it stands beside a compaction summary before it, never for the turns
 /// before it, and the log keeps the turns it stands for.
 pub const open_cut_model_note = "Older turns of this conversation were not loaded because they are too large. Ask the person if you need them.";
@@ -5720,7 +5720,7 @@ pub const Session = struct {
     /// turn finished after the newest compaction, it visits the cycle before
     /// it instead and says so: the window holds that cycle until the next
     /// turn ends, as it does live. A cycle that failed to compact is visited
-    /// from its cut only (`Source.oversizedCycleCut`).
+    /// from its cut only (`Source.openCycleCut`).
     pub fn visitHistorySinceCompaction(self: *Session, alloc: Allocator, visitor: anytype) !CycleVisit {
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
@@ -5728,7 +5728,7 @@ pub const Session = struct {
         const src = self.source();
         var sink: VisitorSink(@TypeOf(visitor), .skip) = .{ .alloc = alloc, .visitor = visitor };
         const offset = state.compaction_offset orelse {
-            const cut = try src.oversizedCycleCut(0);
+            const cut = try src.openCycleCut(0);
             if (cut != null) try tellCycleCut(visitor);
             try replay(src, alloc, if (cut) |at| .{ .at = at.cursor } else .start, null, ReplaySink.init(&sink));
             return .{ .cut = cut != null };
@@ -5738,7 +5738,7 @@ pub const Session = struct {
         // the window shows the turns after that turn.
         const newest = try src.cycleStart(compaction);
         if (newest.at) |at| {
-            if (try src.oversizedCycleCut(at.offset)) |cut| {
+            if (try src.openCycleCut(at.offset)) |cut| {
                 try tellCycleCut(visitor);
                 try replay(src, alloc, .{ .at = cut.cursor }, null, ReplaySink.init(&sink));
                 return .{ .cut = true };
@@ -5765,7 +5765,7 @@ pub const Session = struct {
             .at => |cursor| cursor.offset,
             else => 0,
         };
-        if (try src.oversizedCycleCut(previous_start)) |cut| {
+        if (try src.openCycleCut(previous_start)) |cut| {
             try tellCycleCut(visitor);
             try replay(src, alloc, .{ .at = cut.cursor }, null, ReplaySink.init(&sink));
             return .{ .holds_previous_cycle = sink.turns > 0, .cut = true };
@@ -5780,7 +5780,7 @@ pub const Session = struct {
         /// no turn yet.
         holds_previous_cycle: bool = false,
         /// The cycle failed to compact, so the visit handed on only its
-        /// newest turns (`Source.oversizedCycleCut`): the screen starts
+        /// newest turns (`Source.openCycleCut`): the screen starts
         /// there, and Ctrl+O reads nothing older.
         cut: bool = false,
     };
@@ -6459,15 +6459,36 @@ const Source = struct {
 
     /// Where an open reads the cycle whose first line is at byte
     /// `cycle_start`: null to read it whole, or, when more than
-    /// `maxOpenCycleBytes` of log follow that line, the oldest turn
-    /// start within that many bytes of the log's end. A cycle that size
-    /// is one whose compaction failed, and an open that read it whole
-    /// would hold all of it. When even the newest
-    /// turn starts before that bound, the open reads from the newest turn.
-    /// It reads back once, at most about the bound, a page at a time in the
-    /// store's allocator.
-    fn oversizedCycleCut(src: Source, cycle_start: u64) !?Session.PageTurn {
-        const end = blk: {
+    /// `maxOpenCycleBytes` of log follow that line, the oldest turn start
+    /// within that many bytes of the cycle's end. A cycle that size is one
+    /// whose compaction failed, and an open that read it whole would hold
+    /// all of it. When even the newest turn starts before that bound, the
+    /// open reads from the newest turn. A damaged line before the bound
+    /// refuses the open, as a replay that read the cycle whole refuses it
+    /// (D39).
+    fn openCycleCut(src: Source, cycle_start: u64) !?Session.PageTurn {
+        const cut = try src.oversizedCycleCut(cycle_start, null) orelse return null;
+        if (cut.damaged) return error.InvalidSessionFormat;
+        return cut.from;
+    }
+
+    /// Where a read of an oversized cycle starts (`oversizedCycleCut`).
+    const CycleCut = struct {
+        /// The turn start to read from; null only when `damaged` and no
+        /// turn starts after the damaged line.
+        from: ?Session.PageTurn,
+        /// The backward read stopped at a damaged line before the bound, so
+        /// turns before `from` that the bound would show are missing.
+        damaged: bool = false,
+    };
+
+    /// Where a read of the cycle whose first line is at byte `cycle_start`
+    /// and that ends at the compaction line `cycle_end`, or at the log's end
+    /// when null, starts: null to read it whole, or `openCycleCut`'s turn,
+    /// measured from the cycle's end. It reads back once, at most about
+    /// `maxOpenCycleBytes`, a page at a time in the store's allocator.
+    fn oversizedCycleCut(src: Source, cycle_start: u64, cycle_end: ?sm.Cursor) !?CycleCut {
+        const end = if (cycle_end) |cursor| cursor.offset else blk: {
             var last = try src.readTo(src.store.manager.gpa, .end, .backward, 1);
             defer last.deinit();
             if (last.damaged or last.entries.len == 0) return null;
@@ -6481,7 +6502,8 @@ const Source = struct {
         var candidate: ?Session.PageTurn = null;
         var newest: ?Session.PageTurn = null;
         var oldest_inside: ?Session.PageTurn = null;
-        var from: sm.From = .end;
+        var damaged = false;
+        var from: sm.From = if (cycle_end) |cursor| .{ .at = cursor } else .end;
         scan: while (true) {
             var page = try src.readTo(src.store.manager.gpa, from, .backward, replay_page_lines);
             defer page.deinit();
@@ -6499,12 +6521,23 @@ const Source = struct {
                     .neutral => {},
                 }
             }
-            if (page.damaged) break;
+            if (page.damaged) {
+                damaged = true;
+                break;
+            }
             from = .{ .at = page.next orelse break };
         }
-        const cut = oldest_inside orelse newest orelse return null;
-        debug_trace.logf("session", "event=sessions_v2_open_cycle_cut session={s} cycle_start={d} cut={d} end={d} turn={d}", .{ src.id, cycle_start, cut.cursor.offset, end, cut.turn });
-        return cut;
+        const cut = oldest_inside orelse newest;
+        if (cut == null and !damaged) return null;
+        debug_trace.logf("session", "event=sessions_v2_open_cycle_cut session={s} cycle_start={d} cut={?d} end={d} turn={?d} damaged={}", .{
+            src.id,
+            cycle_start,
+            if (cut) |found| found.cursor.offset else null,
+            end,
+            if (cut) |found| found.turn else null,
+            damaged,
+        });
+        return .{ .from = cut, .damaged = damaged };
     }
 
     /// Where a replay of the display cycle opened by a compaction line
@@ -6759,13 +6792,25 @@ pub const CycleReader = struct {
     }
 
     /// `visitHistory` over one compaction cycle: the turns after the
-    /// compaction line at `start`, or from the log's start when null, up to
-    /// the next compaction line. A turn the next compaction splits is not
-    /// visited; the next cycle shows it whole (`cycleStart`). Returns true
-    /// when reading stopped at a damaged line, so turns are missing.
-    pub fn visitHistoryCycle(self: *const CycleReader, alloc: Allocator, start: ?sm.Cursor, visitor: anytype) !bool {
-        return visitCycle(self.source(), alloc, start, visitor);
+    /// compaction line at `cycle.start`, or from the log's start when null,
+    /// up to the next compaction line. A turn the next compaction splits is
+    /// not visited; the next cycle shows it whole (`cycleStart`). A cycle
+    /// that failed to compact is visited from its newest turns, as an open
+    /// visits one (`Source.oversizedCycleCut`), and the visitor hears of the
+    /// cut first when it asks (`cycleCut`). Returns true when reading stopped
+    /// at a damaged line, so turns are missing.
+    pub fn visitHistoryCycle(self: *const CycleReader, alloc: Allocator, cycle: Cycle, visitor: anytype) !bool {
+        return visitCycle(self.source(), alloc, cycle, visitor);
     }
+
+    /// Where a compaction cycle is in the log.
+    pub const Cycle = struct {
+        /// The compaction line it opens at, or null at the log's start.
+        start: ?sm.Cursor,
+        /// The compaction line that ends it, or null when it runs to the
+        /// log's end. Bounds the read of a cycle that failed to compact.
+        end: ?sm.Cursor,
+    };
 };
 
 /// A session's log as a background thread scans it for pending accepted
@@ -6846,18 +6891,30 @@ pub fn formatPendingRestoreFailedNotice(alloc: Allocator, err: anyerror) Allocat
 
 /// The turns of one compaction cycle from `src`, each handed to
 /// `visitor.append` and freed after it returns (`CycleReader.visitHistoryCycle`).
-fn visitCycle(src: Source, alloc: Allocator, start: ?sm.Cursor, visitor: anytype) !bool {
+fn visitCycle(src: Source, alloc: Allocator, cycle: CycleReader.Cycle, visitor: anytype) !bool {
     var sink: Session.VisitorSink(@TypeOf(visitor), .end_cycle) = .{ .alloc = alloc, .visitor = visitor };
     var damaged = false;
     var from: sm.From = .start;
-    if (start) |cursor| {
+    if (cycle.start) |cursor| {
         // A damaged line can hide where the turn the compaction splits
         // starts: the cycle shows the turns after it, and says so.
-        const cycle = try src.cycleStart(cursor);
-        damaged = cycle.hidden;
-        from = .{ .at = cycle.at orelse return damaged };
+        const start = try src.cycleStart(cursor);
+        damaged = start.hidden;
+        from = .{ .at = start.at orelse return damaged };
     }
-    const skip_offset: ?u64 = if (start) |cursor| cursor.offset else null;
+    const first_offset: u64 = switch (from) {
+        .at => |cursor| cursor.offset,
+        else => 0,
+    };
+    if (try src.oversizedCycleCut(first_offset, cycle.end)) |cut| {
+        // A damaged line among the turns the bound would show leaves them
+        // out, as a whole read stops at it; the turns after it show.
+        damaged = damaged or cut.damaged;
+        const at = cut.from orelse return damaged;
+        try tellCycleCut(visitor);
+        from = .{ .at = at.cursor };
+    }
+    const skip_offset: ?u64 = if (cycle.start) |cursor| cursor.offset else null;
     var replay_sink = ReplaySink.init(&sink);
     replay_sink.damaged = &damaged;
     replay(src, alloc, from, skip_offset, replay_sink) catch |err| switch (err) {
@@ -8071,7 +8128,7 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
         .at => |cursor| cursor.offset,
         else => 0,
     };
-    if (try src.oversizedCycleCut(cycle_start)) |cut| {
+    if (try src.openCycleCut(cycle_start)) |cut| {
         // The turns of the cycle before the cut stay in the log; the note
         // tells the model so, and the compaction's kept turns and cut steps
         // are among them.
@@ -8085,8 +8142,18 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
             .permission_feedback_complete = false,
         } });
         from = .{ .at = cut.cursor };
-        skip_offset = null;
-        keep_from_turn = null;
+        // The cut starts after the turn the compaction split, so no loaded
+        // step is one it covered. A cut before the compaction's line falls
+        // among the turns it kept: the replay still skips that line, and
+        // counts the loaded turns before it as the kept ones.
+        if (skip_offset) |offset| {
+            if (cut.cursor.offset < offset) {
+                keep_from_turn = cut.turn;
+            } else {
+                skip_offset = null;
+                keep_from_turn = null;
+            }
+        }
         covered = .{};
     }
     var sink: RestoreSink = .{ .alloc = alloc, .history = &history, .numbers = numbers };
@@ -13364,7 +13431,7 @@ test "a damaged line before the start of the turn a compaction splits starts the
     // damaged, instead of failing every retry.
     var shown: TurnLines = .{};
     defer shown.deinit();
-    try testing.expect(try visitCycle(src, testing.allocator, at, &shown));
+    try testing.expect(try visitCycle(src, testing.allocator, .{ .start = at, .end = null }, &shown));
 }
 
 test "a split turn whose start a damaged line hides drops out of its cycle, and the turns after it show" {
@@ -13424,7 +13491,7 @@ test "a split turn whose start a damaged line hides drops out of its cycle, and 
     const src: Source = .{ .store = &t.store, .id = id };
     var cycle: TurnLines = .{};
     defer cycle.deinit();
-    try testing.expect(try visitCycle(src, testing.allocator, at, &cycle));
+    try testing.expect(try visitCycle(src, testing.allocator, .{ .start = at, .end = null }, &cycle));
     try testing.expectEqual(@as(usize, 2), cycle.lines.items.len);
     try testing.expect(std.mem.find(u8, cycle.lines.items[0], "user=after") != null);
     // Resume: the window holds the same turns.
@@ -13486,7 +13553,7 @@ test "a split turn whose start a damaged line hides leaves nothing of its cycle 
         // does not fail.
         var shown: TurnLines = .{};
         defer shown.deinit();
-        try testing.expect(try visitCycle(src, testing.allocator, at, &shown));
+        try testing.expect(try visitCycle(src, testing.allocator, .{ .start = at, .end = null }, &shown));
         try testing.expectEqual(@as(usize, 0), shown.lines.items.len);
     }
 }
@@ -13618,7 +13685,8 @@ test "a damaged line right before a compaction that splits no turn leaves the cy
     defer cycles.deinit();
     var cycle: TurnLines = .{};
     defer cycle.deinit();
-    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, first, &cycle));
+    const second = (try r.previousCompactionCursor(null)).cursor.?;
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = first, .end = second }, &cycle));
     try testing.expectEqual(@as(usize, 1), cycle.lines.items.len);
 }
 
@@ -20396,7 +20464,7 @@ test "Ctrl+O reads only the newest turns of an older cycle that failed to compac
 
     var visitor: CutVisitor = .{};
     defer visitor.deinit();
-    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, null, &visitor));
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = null, .end = newest }, &visitor));
     try testing.expectEqual(@as(usize, 1), visitor.cuts);
     try testing.expect(visitor.prompts.items.len > 0 and visitor.prompts.items.len < 40);
     try testing.expectEqualStrings("prompt 39", visitor.prompts.items[visitor.prompts.items.len - 1]);
@@ -20404,7 +20472,7 @@ test "Ctrl+O reads only the newest turns of an older cycle that failed to compac
     // The newest cycle is small: it reads whole, with no notice.
     var newest_visitor: CutVisitor = .{};
     defer newest_visitor.deinit();
-    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, newest, &newest_visitor));
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = newest, .end = null }, &newest_visitor));
     try testing.expectEqual(@as(usize, 0), newest_visitor.cuts);
     try testing.expectEqual(@as(usize, 2), newest_visitor.prompts.items.len);
 }
@@ -20453,11 +20521,11 @@ test "the history splits into compaction cycles that Ctrl+O reads one at a time"
     var cycles = try s.cycleReader(testing.allocator);
     defer cycles.deinit();
     var visitor: Visitor = .{};
-    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, null, &visitor));
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = null, .end = older }, &visitor));
     try visitor.expectPrompts(&.{ "one", "two" });
-    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, older, &visitor));
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = older, .end = newest }, &visitor));
     try visitor.expectPrompts(&.{"three"});
-    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, newest, &visitor));
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = newest, .end = null }, &visitor));
     try visitor.expectPrompts(&.{"four"});
     try testing.expect(!(try s.visitHistorySinceCompaction(testing.allocator, &visitor)).holds_previous_cycle);
     try visitor.expectPrompts(&.{"four"});
@@ -20497,8 +20565,8 @@ test "a cycle reader reads a compaction cycle on another thread, and after its s
         }
     };
     const Read = struct {
-        fn run(reader: *const CycleReader, visitor: *Visitor, damaged: *bool, failure: *?anyerror) void {
-            damaged.* = reader.visitHistoryCycle(testing.allocator, null, visitor) catch |err| {
+        fn run(reader: *const CycleReader, end: sm.Cursor, visitor: *Visitor, damaged: *bool, failure: *?anyerror) void {
+            damaged.* = reader.visitHistoryCycle(testing.allocator, .{ .start = null, .end = end }, visitor) catch |err| {
                 failure.* = err;
                 return;
             };
@@ -20511,7 +20579,7 @@ test "a cycle reader reads a compaction cycle on another thread, and after its s
     var visitor: Visitor = .{};
     var damaged = true;
     var failure: ?anyerror = null;
-    const thread = try std.Thread.spawn(.{}, Read.run, .{ &reader, &visitor, &damaged, &failure });
+    const thread = try std.Thread.spawn(.{}, Read.run, .{ &reader, newest, &visitor, &damaged, &failure });
     thread.join();
     try testing.expectEqual(@as(?anyerror, null), failure);
     try testing.expect(!damaged);
@@ -20520,7 +20588,7 @@ test "a cycle reader reads a compaction cycle on another thread, and after its s
     // The session closes under the reader, which reads on through the manager.
     s.close();
     open = false;
-    try testing.expect(!try reader.visitHistoryCycle(testing.allocator, newest, &visitor));
+    try testing.expect(!try reader.visitHistoryCycle(testing.allocator, .{ .start = newest, .end = null }, &visitor));
     try visitor.expectPrompts(&.{"three"});
 }
 
@@ -20582,11 +20650,11 @@ test "a damaged line in a compaction cycle shows that cycle's turns before it an
     var visitor: Visitor = .{};
     // Forward, cycle 1 shows its turn before the damage and says the read
     // stopped there; the other cycles read whole.
-    try testing.expect(try cycles.visitHistoryCycle(testing.allocator, opens_one, &visitor));
+    try testing.expect(try cycles.visitHistoryCycle(testing.allocator, .{ .start = opens_one, .end = opens_two }, &visitor));
     try visitor.expectPrompts(&.{"one-a"});
-    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, opens_two, &visitor));
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = opens_two, .end = opens_three }, &visitor));
     try visitor.expectPrompts(&.{"two"});
-    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, null, &visitor));
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = null, .end = opens_one }, &visitor));
     try visitor.expectPrompts(&.{"zero"});
     // Backward, the search across cycle 2 still finds the line opening it,
     // and the search across cycle 1 stops at the damage and says so instead
@@ -20708,9 +20776,9 @@ test "a compaction inside an open turn starts its display cycle at that turn's p
     const compaction = (try r.previousCompactionCursor(null)).cursor.?;
     var cycles = try r.cycleReader(testing.allocator);
     defer cycles.deinit();
-    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, null, &visitor));
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = null, .end = compaction }, &visitor));
     try visitor.expectPrompts(&.{"first"});
-    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, compaction, &visitor));
+    try testing.expect(!try cycles.visitHistoryCycle(testing.allocator, .{ .start = compaction, .end = null }, &visitor));
     try visitor.expectPrompts(&.{ "split", "after" });
 }
 

@@ -72,6 +72,7 @@ pub const isValidPercent = settings.isValidPercent;
 // Saved checkpoints, read back when a session is loaded or shown.
 pub const modelText = checkpoint.modelText;
 pub const replacesPriorContext = checkpoint.replacesPriorContext;
+pub const contextStart = checkpoint.contextStart;
 pub const ProviderBlock = checkpoint.ProviderBlock;
 pub const providerBlock = checkpoint.providerBlock;
 pub const savedRuntimeContext = checkpoint.savedRuntimeContext;
@@ -390,8 +391,15 @@ pub fn keptReasoningToRefold(arena: Allocator, history: []const types.HistoryTur
         if (try checkpoint.providerBlock(arena, entry.summary)) |block| {
             if (model_provider.parse(block.provider) != null) return null;
         }
-        const kept = history[index + 1 ..][0..@min(entry.kept_turns, history.len - index - 1)];
-        return boundReasoningModel(binds, kept);
+        // The kept turns are the raw ones after it; a note beside the
+        // summary, as an open that cut a cycle adds, is not one.
+        const after = history[index + 1 ..];
+        var end: usize = 0;
+        var raw: usize = 0;
+        while (end < after.len and raw < entry.kept_turns) : (end += 1) {
+            if (after[end] != .compacted_summary) raw += 1;
+        }
+        return boundReasoningModel(binds, after[0..end]);
     }
     return null;
 }
@@ -452,10 +460,13 @@ fn compactWithProvider(
     }, summarizer.model(), request.records);
     defer exact.deinit();
     const older: ?[]const types.ChatMessage = if (chosen.splitsLastTurn()) null else older: {
-        // What the agent's request sends before the kept turns: the newest
-        // checkpoint, where its context starts, then the older raw turns.
+        // What the agent's request sends before the kept turns: the summary
+        // where its context starts and any note beside it, then the older
+        // raw turns.
         var sent_turns: std.ArrayList(types.HistoryTurn) = .empty;
-        if (newestCheckpoint(request.history)) |turn| try sent_turns.append(out, turn);
+        if (checkpoint.contextStart(request.history)) |start| {
+            for (request.history[start..]) |turn| if (turn == .compacted_summary) try sent_turns.append(out, turn);
+        }
         try sent_turns.appendSlice(out, chosen.older);
         var messages: std.ArrayList(types.ChatMessage) = .empty;
         try request.append_messages(out, &messages, sent_turns.items);
@@ -487,15 +498,6 @@ fn compactWithProvider(
     payload.toolbox_menu = request.toolbox_menu;
     trace.info(trace_ctx, .provider_completed, "model={s} path=provider_block text_bytes={d} parts_bytes={d} turns={d} tools={d}", .{ caller.model, block.text.len, block.parts_json.len, exact.compacted.turn_count, exact.compacted.tool_count });
     return try finished(arena, request.history, chosen, payload, exact.text);
-}
-
-fn newestCheckpoint(history: []const types.HistoryTurn) ?types.HistoryTurn {
-    var index = history.len;
-    while (index > 0) {
-        index -= 1;
-        if (history[index] == .compacted_summary) return history[index];
-    }
-    return null;
 }
 
 fn latestCompactionCount(history: []const types.HistoryTurn) usize {

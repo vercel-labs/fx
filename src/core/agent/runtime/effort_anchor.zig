@@ -17,14 +17,18 @@ const Allocator = std.mem.Allocator;
 /// The first effort a turn of `history` saved. A provider block's saved
 /// anchor takes its place, since the turns before the block are gone from the
 /// history. fx's own summary, or a block without an anchor, clears it: the
-/// request after it starts a new prefix. Null when none applies, so the
-/// current turn's effort is the anchor. Reads summaries into `arena`.
+/// request after it starts a new prefix. A note beside the summary where the
+/// context starts (`compactor.contextStart`) changes nothing. Null when none
+/// applies, so the current turn's effort is the anchor. Reads summaries into
+/// `arena`.
 pub fn sessionAnchor(arena: Allocator, history: []const types.HistoryTurn) Allocator.Error!?types.ReasoningEffort {
+    const context_start = compactor.contextStart(history);
     var anchor: ?types.ReasoningEffort = null;
     for (history, 0..) |turn, index| {
         if (session.isSupersededResume(history, index)) continue;
         const saved = switch (turn) {
             .compacted_summary => |entry| {
+                if (index != context_start) continue;
                 anchor = try blockAnchor(arena, entry.summary);
                 continue;
             },
