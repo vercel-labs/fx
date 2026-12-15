@@ -3671,6 +3671,8 @@ test "a wait for a child's end goes on while the child is only stopped" {
     const Continuer = struct {
         fn run(stopped_pid: std.posix.pid_t) void {
             awaitStopLanded(stopped_pid) catch return;
+            // The child is the test's own and still stopped, so the signal
+            // cannot fail; the wait's result shows whether it went on.
             std.posix.kill(stopped_pid, .CONT) catch {};
         }
     };
