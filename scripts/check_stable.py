@@ -21,7 +21,8 @@ MARKERS = (
     b"Run the matching hooks for an event",
     b"Watch CI, PRs, logs, or deploys",
     b"__fx_runner__",
-    b"provider_usage_unattributed",
+    b"provider_usage",
+    b"/trust yes",
     b"live steering on ",
     b"Record the repository's state at each turn's start",
 )
@@ -65,6 +66,10 @@ def check_commands(binary: Path, home: Path) -> None:
     # A profile that relies on isolation must not silently start a local agent.
     for name in ("sandbox_execution", "remove_env_secrets"):
         settings.write_text(json.dumps({"experimental": {name: True}}))
+        checks = json.loads(run("doctor", "config", "--json", status=1))["checks"]
+        startup = [check for check in checks if check["name"] == "startup"]
+        if len(startup) != 1 or startup[0]["status"] != "fail" or name not in startup[0]["detail"]:
+            raise ValueError(f"stable doctor did not explain why {name} blocks startup")
         result = json.loads(run("ask", "--json", "test", status=1))
         if result["error"] != "UnsupportedIsolationSetting" or result["steps"] != 0:
             raise ValueError(f"stable did not stop before starting a turn with {name}")

@@ -165,14 +165,14 @@ pub const busy_line = "/trust is still reading or saving. Wait for it to finish.
 /// must be thread-safe, and returns; `collect` shows its end.
 pub fn run(app: anytype, state: *State, job_alloc: std.mem.Allocator, rest: []const u8, hooks_enabled: bool) !void {
     const words = std.mem.trim(u8, rest, " \t");
-    if (words.len > 0 and !std.mem.eql(u8, words, "yes")) return notice(app, .warning, usage_line);
+    if (words.len > 0) {
+        if (comptime !experiment_build.included) return notice(app, .warning, "/trust takes no arguments.");
+        if (!std.mem.eql(u8, words, "yes")) return notice(app, .warning, usage_line);
+    }
     // Trust comes only from the person: fx's own agent gets no list and no grant, of hooks or of .mcp.json servers,
     // with hooks on or off. This is the one check on this path, and it comes before any file is read.
     if (hooks_trust.refusedForAgent(io_mod.getenv("AI_AGENT"))) return notice(app, .warning, agent_line);
-    if (comptime !experiment_build.included) {
-        if (words.len != 0) return notice(app, .warning, "/trust takes no arguments.");
-        return app_mcp_runtime.trustFolder(app);
-    }
+    if (comptime !experiment_build.included) return app_mcp_runtime.trustFolder(app);
     if (state.running()) return notice(app, .warning, busy_line);
     if (words.len == 0) return list(app, state, job_alloc, hooks_enabled);
     return confirm(app, state, job_alloc);

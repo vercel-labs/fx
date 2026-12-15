@@ -258,7 +258,12 @@ pub fn collect(
         null,
         config_runtime.modelEnvOverride(),
     );
-    try appendResolvedStartupCheck(&snapshot, if (areas.contains(.config)) &checks else null, alloc, selection, .{
+    const blocked = !experiment_build.included and detailed.unsupported_isolation.any();
+    if (areas.contains(.config) and blocked) {
+        const detail = try formatConfigLoadFailure(alloc, "cannot start fx", error.UnsupportedIsolationSetting);
+        try appendCheckOwned(&checks, alloc, .startup, .fail, detail);
+    }
+    try appendResolvedStartupCheck(&snapshot, if (areas.contains(.config) and !blocked) &checks else null, alloc, selection, .{
         .permission_mode = detailed.settings.permission_mode,
         .max_agent_steps = detailed.settings.max_agent_steps,
     }, default_agent_step_limit);
