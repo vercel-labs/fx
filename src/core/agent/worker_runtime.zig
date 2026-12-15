@@ -409,9 +409,6 @@ pub const PendingUserPrompts = struct {
     }
 };
 
-/// What the exit counts of one worker (`WorkerRuntime.closeQueueForExit`): the prompts no request carried, queued
-/// or taken as steering (`recorded`, `unrecorded`), and apart from them the steering a request carried that may not
-/// have reached the provider, since no response byte came back (`unconfirmed`). Each steer is in one group only.
 /// The steering a turn took that the session it was taken in still owes (`WorkerRuntime.takeStrandedSteering`):
 /// what no request carried, and what a request carried with no response byte back, by whether the session log
 /// keeps it.
@@ -425,6 +422,10 @@ pub const StrandedSteering = struct {
     }
 };
 
+/// What the exit, or a close or a switch that drops the agent, counts of one worker
+/// (`WorkerRuntime.closeQueueForExit`): the prompts no request carried, queued or taken as steering (`recorded`,
+/// `unrecorded`), and apart from them the steering a request carried that may not have reached the provider, since
+/// no response byte came back (`unconfirmed`). Each steer is in one group only.
 pub const ExitQueueCount = struct {
     recorded: usize = 0,
     unrecorded: usize = 0,
@@ -2737,6 +2738,12 @@ pub const WorkerRuntime = struct {
         self.worker_cancel_requested.store(true, .seq_cst);
     }
 
+    /// The turn took what steering stopped it for, so it goes on.
+    fn spendSteeringCancelLocked(self: *WorkerRuntime) void {
+        self.steering_cancel_turn_id = null;
+        self.worker_cancel_requested.store(false, .seq_cst);
+    }
+
     fn withdrawUnadmittedInput(accepted_hooks: ?AcceptedInputHooks, maybe_id: ?u64) void {
         if (comptime !runtime_profile.host.durable_sessions) return;
         const input_id = maybe_id orelse return;
@@ -2940,22 +2947,31 @@ pub const WorkerRuntime = struct {
                 if (self.steering_cancel_turn_id != turn_id or self.switchHeldLocked()) return .interrupt;
                 const messages = try self.takeSteeringLocked(alloc, result_alloc, turn_id);
                 if (messages.len == 0) return .interrupt;
-                self.steering_cancel_turn_id = null;
-                self.worker_cancel_requested.store(false, .seq_cst);
+                self.spendSteeringCancelLocked();
                 return .{ .continue_turn = messages };
             },
             .model, .finalizing => {
-                if (cancel_requested or self.switchHeldLocked()) return .none;
+                if (self.switchHeldLocked()) return .none;
+                // A cancel steering asked for, such as the one the tools phase's end asks for as a reply finishes,
+                // is spent here with what it asked for, as libfx's `releaseSteeringInterrupt` does. Any other
+                // cancel, such as the person's, ends the turn.
+                const steering_cancel = cancel_requested and
+                    (self.steering_cancel_turn_id == turn_id or self.handed_off_turn_id == turn_id);
+                if (cancel_requested and !steering_cancel) return .none;
                 for (self.queued_prompts.items) |prompt| {
                     if (prompt.delivery.activeTurnId() == turn_id and !sameTurnSteeringEligible(prompt)) {
                         self.handed_off_turn_id = turn_id;
                         self.hand_off_prompt_turn_id = prompt.turn_id;
                         self.clearToolYieldLocked();
+                        if (steering_cancel) self.spendSteeringCancelLocked();
                         return .handoff;
                     }
                 }
                 const messages = try self.takeSteeringLocked(alloc, result_alloc, turn_id);
-                if (messages.len != 0) self.clearToolYieldLocked();
+                if (messages.len != 0) {
+                    self.clearToolYieldLocked();
+                    if (steering_cancel) self.spendSteeringCancelLocked();
+                }
                 if (kind == .finalizing and messages.len == 0) self.direct_steering_closed = true;
                 debug_trace.eventf("worker", "steering_taken", .{ .turn_id = turn_id }, "worker={x} kind={s} count={d} closed={}", .{ @intFromPtr(self), @tagName(kind), messages.len, self.direct_steering_closed });
                 return if (messages.len == 0)
@@ -3077,15 +3093,6 @@ pub const WorkerRuntime = struct {
             debug_trace.logf("worker", "steering taken for session switch unsent={d} unconfirmed={d}", .{ stranded.unsent.total(), stranded.unconfirmed.total() });
         }
         return stranded;
-    }
-
-    /// Gives back what `takeStrandedSteering` took, when the switch failed and the person stays in the session
-    /// that owes it: that session's next request carries it again.
-    pub fn giveBackStrandedSteering(self: *WorkerRuntime, stranded: StrandedSteering) void {
-        self.worker_mutex.lockUncancelable(io_mod.getIo());
-        defer self.worker_mutex.unlock(io_mod.getIo());
-        self.steering_unsent.add(stranded.unsent);
-        self.steering_unconfirmed.add(stranded.unconfirmed);
     }
 
     /// A response byte of turn `turn_id`'s model request came back: the provider has the request, and with it
@@ -4422,12 +4429,13 @@ pub const WorkerRuntime = struct {
         return pendingUserPromptsIn(self.queued_prompts.items, runtime_profile.host.durable_sessions);
     }
 
-    /// The exit's count of this worker's queue (`countPendingUserPrompts`) and of the steering a turn took but no
-    /// model request carried (`steering_unsent`), also when a cancel already ended that turn, taken in the same
-    /// step that closes the queue: from here no queued prompt starts or joins the running turn, and no request
-    /// with that steering leaves (`admitModelRequest`), so none counted is sent after (R3.8). Apart from them it
-    /// counts the steering a request carried with no response byte back (`steering_in_flight`,
-    /// `steering_unconfirmed`), which the exit names as steering that may not have reached the model.
+    /// The last count of this worker, at fx's exit or as a close or a switch drops its agent: its queue
+    /// (`countPendingUserPrompts`) and the steering a turn took but no model request carried (`steering_unsent`),
+    /// also when a cancel already ended that turn, taken in the same step that closes the queue: from here no
+    /// queued prompt starts or joins the running turn, and no request with that steering leaves
+    /// (`admitModelRequest`), so none counted is sent after (R3.8). Apart from them it counts the steering a request
+    /// carried with no response byte back (`steering_in_flight`, `steering_unconfirmed`), which the caller names as
+    /// steering that may not have reached the model.
     pub fn closeQueueForExit(self: *WorkerRuntime) ExitQueueCount {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
@@ -7379,7 +7387,7 @@ test "a prompt turn waits to start until the provider admits its first request, 
     try std.testing.expectEqual(wait.Name.starting_turn, starting.name);
     try std.testing.expect(starting.started_ms > 0);
 
-    // The provider's admission publishes the turn's phase just before the request can go out.
+    // The turn's first phase comes as its first step begins.
     try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = first.turn_id, .step_id = 1, .phase = .thinking } });
     try std.testing.expectEqual(@as(?wait.Wait, null), runtime.turnWait());
     runtime.finishProcessing();
@@ -8789,7 +8797,7 @@ fn earlierUnjudged(combo: usize, index: usize, base: usize) bool {
     return false;
 }
 
-test "a switch takes the steering its session owes, and a failed switch gives it back for the exit to count" {
+test "a switch takes the steering its session owes, and leaves none for the next session's requests or exit" {
     const alloc = std.testing.allocator;
     var output = std.heap.ArenaAllocator.init(alloc);
     defer output.deinit();
@@ -8828,12 +8836,6 @@ test "a switch takes the steering its session owes, and a failed switch gives it
     const after_take = taken.closeQueueForExit();
     try std.testing.expectEqual(@as(usize, 0), after_take.total());
     try std.testing.expectEqual(@as(usize, 0), after_take.unconfirmed.total());
-
-    // A switch that failed leaves the person in the session that owes it: the exit counts it again.
-    runtime.giveBackStrandedSteering(stranded);
-    const counted = runtime.closeQueueForExit();
-    try std.testing.expectEqual(@as(usize, 1), counted.unrecorded);
-    try std.testing.expectEqual(@as(usize, 1), counted.unconfirmed.unrecorded);
 }
 
 test "a parent's steer that a boundary takes shows as feedback with its raw text" {
@@ -9459,6 +9461,74 @@ test "an image steer that waited for a step's tools ends the turn to run next on
     try std.testing.expect(!runtime.turnEndsByExplicitCancel(41));
     try std.testing.expectEqual(SteeringBoundaryResult.interrupt, try runtime.takeSteeringBoundary(alloc, 41, .cancelled));
     try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
+}
+
+// From #6478's deep review (FXC-4720): a reply that ended the tools phase as it finished asked the turn to stop for
+// the steer that waited, and the boundary right after the reply then took nothing while that cancel stood, so the
+// steer ran as a turn of its own.
+test "a boundary after the tools phase ended takes the steer that waited and spends the cancel it asked for" {
+    const alloc = std.testing.allocator;
+    for ([_]SteeringBoundaryKind{ .model, .finalizing }) |kind| {
+        errdefer std.debug.print("boundary: {s}\n", .{@tagName(kind)});
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        runtime.worker_processing = true;
+        runtime.active_turn_id = 41;
+        try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .running } });
+        try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "steer during the provider's search", "model"));
+        try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .working } });
+        try std.testing.expect(runtime.isCancelRequested());
+
+        const guidance = try expectContinuedSteering(try runtime.takeSteeringBoundary(alloc, 41, kind));
+        defer freeSteeringMessages(alloc, guidance);
+        try std.testing.expectEqual(@as(usize, 1), guidance.len);
+        try std.testing.expectEqualStrings("steer during the provider's search", guidance[0].text);
+        // The turn goes on with the steer, so nothing stops its Stop hooks or its next request.
+        try std.testing.expect(!runtime.isCancelRequested());
+        try std.testing.expect(!runtime.cancellationStopsTurn());
+        try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
+    }
+}
+
+test "a boundary after the tools phase ended hands the turn off to an image steer and spends the cancel it asked for" {
+    const alloc = std.testing.allocator;
+    for ([_]SteeringBoundaryKind{ .model, .finalizing }) |kind| {
+        errdefer std.debug.print("boundary: {s}\n", .{@tagName(kind)});
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        runtime.worker_processing = true;
+        runtime.active_turn_id = 41;
+        try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .running } });
+        try runtime.admitInteractivePrompt(alloc, try makeImagePrompt(alloc, "look at this screenshot", "model"));
+        try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .working } });
+        try std.testing.expect(runtime.isCancelRequested());
+
+        try std.testing.expectEqual(SteeringBoundaryResult.handoff, try runtime.takeSteeringBoundary(alloc, 41, kind));
+        // The finished reply ends the turn as completed, and its Stop hooks still run: no cancel stops them.
+        try std.testing.expect(!runtime.isCancelRequested());
+        try std.testing.expect(!runtime.turnEndsByExplicitCancel(41));
+        try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
+    }
+}
+
+test "the person's cancel after a steer's own still ends the turn at a boundary after the tools phase" {
+    const alloc = std.testing.allocator;
+    for ([_]SteeringBoundaryKind{ .model, .finalizing }) |kind| {
+        errdefer std.debug.print("boundary: {s}\n", .{@tagName(kind)});
+        var runtime = WorkerRuntime{};
+        defer runtime.deinit(alloc);
+        runtime.worker_processing = true;
+        runtime.active_turn_id = 41;
+        try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .running } });
+        try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "steer, then Escape", "model"));
+        try runtime.pushEvent(alloc, .{ .turn_phase_update = .{ .turn_id = 41, .step_id = 7, .phase = .working } });
+        runtime.requestInteractiveCancel(.ask);
+
+        try std.testing.expectEqual(SteeringBoundaryResult.none, try runtime.takeSteeringBoundary(alloc, 41, kind));
+        try std.testing.expect(runtime.isCancelRequested());
+        try std.testing.expect(runtime.turnEndsByExplicitCancel(41));
+        try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
+    }
 }
 
 test "steering that waited for a step's tools leaves a turn that a session switch holds going once the tools phase ends" {
