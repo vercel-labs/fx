@@ -378,6 +378,13 @@ fn answerTooLarge() permission_auto_classifier.TransportOutcome {
     return .{ .failed = .{ .kind = .dropped, .error_name = "jev_answer_too_large" } };
 }
 
+/// How a review whose answer ended short of its Content-Length ends: fx drops
+/// the part that came, as it drops a garbled answer, and sends it again.
+fn answerCutOff() permission_auto_classifier.TransportOutcome {
+    debug_trace.logf("permission", "event=auto_review_typesafe_transport result=failed kind=dropped reason=jev_answer_cut_off", .{});
+    return .{ .failed = .{ .kind = .dropped, .error_name = "jev_answer_cut_off" } };
+}
+
 /// The status of a review request; its body is in the room `sendReview` owns.
 const FetchStatus = struct {
     status: std.http.Status,
@@ -459,6 +466,7 @@ fn sendReview(
         // The full room refused the answer's next byte; a write that failed
         // with room left was the request's own.
         if (err == error.WriteFailed and out.end == answer_buffer.len) return answerTooLarge();
+        if (err == error.HttpBodyCutOff) return answerCutOff();
         const outcome = fetchErrorOutcome(err, cancel_flag.load(.seq_cst));
         debug_trace.logf("permission", "event=auto_review_typesafe_transport result={s} kind={s} reason=fetch_error error={s}", .{
             @tagName(outcome),
@@ -775,6 +783,29 @@ test "a jev review its server never answers ends on cancel" {
     try std.testing.expectEqual(permission_auto_classifier.TransportOutcome.cancelled, outcome);
 }
 
+test "a jev answer cut short of its Content-Length is a dropped send, not a decision" {
+    // The part that came is a whole clear decision, which must not be read.
+    var server = try FakeJevServer.init(.cut_ok);
+    defer server.deinit();
+    try server.start();
+    var cancel = std.atomic.Value(bool).init(false);
+    var config = Config{ .api_key = "test-key", .endpoint = server.url };
+    const deadline: std.Io.Clock.Timestamp = .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(5000) });
+    const outcome = try sendReview(@ptrCast(&config), std.testing.allocator, "jev-latest", "{}", deadline, &cancel);
+    const failure = switch (outcome) {
+        .failed => |failure| failure,
+        .completion => |owned| {
+            var held = owned;
+            held.deinit(std.testing.allocator);
+            return error.TestUnexpectedResult;
+        },
+        .cancelled => return error.TestUnexpectedResult,
+    };
+    // Dropped, as a garbled answer is, so the review sends it again.
+    try std.testing.expectEqual(permission_auto_classifier.TransportFailure.Kind.dropped, failure.kind);
+    try std.testing.expect(failure.temporary());
+}
+
 test "a request that fails on a proxy's 407 is not sent again; network failures are" {
     const Kind = permission_auto_classifier.TransportFailure.Kind;
     const rejected = fetchErrorOutcome(error.ProxyAuthenticationRequired, false);
@@ -879,7 +910,9 @@ const FakeJevServer = struct {
     /// padding, `padded_len` bytes in all, framed as `framing` says.
     /// `stalled`: reads the request and never answers; it closes the
     /// connection once the test ends or `stalled_hold_ms` passes.
-    const Mode = enum { ok, internal_error, echoing_unauthorized, padded_ok, padded_internal_error, budget_refused, stalled };
+    /// `cut_ok`: names a Content-Length `cut_bytes` past the body it sends.
+    const Mode = enum { ok, internal_error, echoing_unauthorized, padded_ok, padded_internal_error, budget_refused, stalled, cut_ok };
+    const cut_bytes = 64;
     /// How long a `stalled` server holds the request. A client that waits it
     /// out has no bound of its own.
     const stalled_hold_ms = 10_000;
@@ -1021,14 +1054,14 @@ const FakeJevServer = struct {
             return;
         }
         const body: []const u8 = switch (self.mode) {
-            .ok, .padded_ok => ok_body,
+            .ok, .padded_ok, .cut_ok => ok_body,
             .internal_error, .padded_internal_error => "internal error",
             .echoing_unauthorized => echoing_body_head,
             .budget_refused => budget_body,
             .stalled => unreachable,
         };
         const status: []const u8 = switch (self.mode) {
-            .ok, .padded_ok => "200 OK",
+            .ok, .padded_ok, .cut_ok => "200 OK",
             .internal_error, .padded_internal_error => "500 Internal Server Error",
             .echoing_unauthorized => "401 Unauthorized",
             .budget_refused => "402 Payment Required",
@@ -1038,9 +1071,10 @@ const FakeJevServer = struct {
         const pad: usize = switch (self.mode) {
             .echoing_unauthorized => echoing_body_pad,
             .padded_ok, .padded_internal_error => self.padded_len - body.len,
-            .ok, .internal_error, .budget_refused, .stalled => 0,
+            .ok, .internal_error, .budget_refused, .stalled, .cut_ok => 0,
         };
         const body_end: []const u8 = if (self.mode == .echoing_unauthorized) "\"}}" else "";
+        const missing: usize = if (self.mode == .cut_ok) cut_bytes else 0;
         var write_buffer: [4096]u8 = undefined;
         var writer = stream.writer(zio, &write_buffer);
         if (self.framing == .chunked) {
@@ -1060,7 +1094,7 @@ const FakeJevServer = struct {
         try writer.interface.print("HTTP/1.1 {s}\r\ncontent-type: application/json\r\n", .{status});
         // Without a Content-Length, the body ends where the server closes the
         // connection, after this function returns.
-        if (self.framing == .content_length) try writer.interface.print("content-length: {d}\r\n", .{body.len + pad + body_end.len});
+        if (self.framing == .content_length) try writer.interface.print("content-length: {d}\r\n", .{body.len + pad + body_end.len + missing});
         try writer.interface.print("connection: close\r\n\r\n{s}", .{body});
         try writer.interface.splatByteAll(if (self.mode == .padded_ok) ' ' else 'x', pad);
         try writer.interface.writeAll(body_end);
