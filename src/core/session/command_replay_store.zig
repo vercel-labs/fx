@@ -1201,14 +1201,15 @@ pub const Reader = struct {
                 var header: [frame_header_bytes]u8 = undefined;
                 try readExactInto(&self.file, self.offset, &header);
                 const decoded = try decodeFrameHeader(&header);
-                self.byte_stream = decoded.stream;
-                self.offset = try std.math.add(usize, self.offset, frame_header_bytes);
+                const payload_start = try std.math.add(usize, self.offset, frame_header_bytes);
                 const payload_end = try std.math.add(
                     usize,
-                    self.offset,
+                    payload_start,
                     decoded.payload_len,
                 );
                 if (payload_end > self.size) return error.TruncatedReplayFrame;
+                self.byte_stream = decoded.stream;
+                self.offset = payload_start;
                 self.frame_remaining = decoded.payload_len;
             }
 
@@ -2144,11 +2145,14 @@ test "the agent's projection takes a replay in runs and makes the blocks it made
     try capture.appendAcceptedRequired(arena, .stderr, "second\n");
     for (0..2) |_| try capture.appendAcceptedRequired(arena, .stdout, half);
     // One byte before the halves moves each page run off the limit, so the
-    // run that reaches the limit holds more bytes than the line has room for.
+    // run that reaches the limit holds more bytes than the line has room for,
+    // and its break is the run's last byte, past that room.
+    const half_line = try arena.dupe(u8, half);
+    half_line[half_line.len - 1] = '\n';
     try capture.appendAcceptedRequired(arena, .stderr, "third\n");
     try capture.appendAcceptedRequired(arena, .stdout, "p");
-    for (0..2) |_| try capture.appendAcceptedRequired(arena, .stdout, half);
-    try capture.appendAcceptedRequired(arena, .stdout, "\n");
+    try capture.appendAcceptedRequired(arena, .stdout, half);
+    try capture.appendAcceptedRequired(arena, .stdout, half_line);
     try capture.appendAcceptedRequired(arena, .stderr, "z\n");
     for (0..4) |_| try capture.appendAcceptedRequired(arena, .stdout, half);
     try capture.appendAcceptedRequired(arena, .stdout, "tail");
@@ -2328,7 +2332,7 @@ test "command replay reader rejects descriptor and frame corruption" {
 
     // Each corruption comes after a whole frame, so a check finds it only if
     // it reads past the first frame, as a read of the replay does.
-    const whole_frame = "\x00\x02\x00\x00\x00\x00\x00\x00\x00ok";
+    const whole_frame = "\x01\x02\x00\x00\x00\x00\x00\x00\x00ok";
     const corruptions = [_]struct { handle: []const u8, tail: []const u8, err: anyerror }{
         .{
             .handle = "fx-command-replay-short-header.bin",
@@ -2371,6 +2375,23 @@ test "command replay reader rejects descriptor and frame corruption" {
         var runs = try Reader.open(alloc, &capability, descriptor);
         defer runs.deinit();
         try std.testing.expectError(corruption.err, runs.validateToEnd());
+
+        // A failed look leaves the reader where the first frame ended, as a
+        // failed `next` does.
+        var looks = try Reader.open(alloc, &capability, descriptor);
+        defer looks.deinit();
+        const run = (try looks.peekRun()) orelse return error.TestExpectedFrame;
+        looks.takeRun(run.bytes.len);
+        const offset = looks.offset;
+        try std.testing.expectError(corruption.err, looks.peekRun());
+        try std.testing.expectEqual(offset, looks.offset);
+        try std.testing.expectEqual(Stream.stderr, looks.byte_stream);
+        try std.testing.expectEqual(@as(usize, 0), looks.frame_remaining);
+
+        try std.testing.expectError(
+            corruption.err,
+            Capture.canonicalizeFramedBytes(alloc, bytes, max_frame_payload_bytes),
+        );
     }
 
     try std.testing.expectError(

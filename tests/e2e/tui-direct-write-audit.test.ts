@@ -1734,6 +1734,108 @@ describe("tui: direct-write audit", () => {
     expect(failedFixtures(fixtures)).toEqual([]);
   }, FIXTURE_AUDITS_TIMEOUT_MS);
 
+  // A pointer to an acquirer, or to the handle a call of one gives, holds
+  // what the acquirer or the handle holds, also when it is taken directly
+  // from `std.Io.File`. A pointer the struct holds is the struct's own, in a
+  // file whose top level may hold one, so only the function's use of it is
+  // unowned.
+  test("checks a pointer taken with & to std.Io.File's acquirer, its call, or a struct acquirer's call", () => {
+    const structFixture = (name: string, pointer: string, body: string[], primitives: string[]): Fixture => ({
+      name,
+      path: "src/ui/transcript/runtime.zig",
+      accepted: false,
+      functionName: "rogue",
+      primitives,
+      source: [
+        `const std = @import("std");`,
+        `const S = struct {`,
+        `    const out = std.Io.File.stdout;`,
+        `    const p = ${pointer};`,
+        `    fn rogue(io: std.Io) void {`,
+        ...body.map((line) => `        ${line}`),
+        `    }`,
+        `};`,
+      ].join("\n"),
+    });
+    const fixtures: Fixture[] = [];
+    for (const stream of ["stdout", "stderr"] as const) {
+      const pointer = `&std.Io.File.${stream}`;
+      fixtures.push(
+        structFixture(
+          `a call through .* of a struct's ${pointer}`,
+          pointer,
+          [`p.*().writeStreamingAll(io, "leak") catch {};`],
+          ["stdio_acquisition_write"],
+        ),
+        structFixture(
+          `a write of a name that holds a call through .* of a struct's ${pointer}`,
+          pointer,
+          [`const h = p.*();`, `h.writeStreamingAll(io, "leak") catch {};`],
+          ["stdio_acquisition", "stdio_write"],
+        ),
+      );
+    }
+    for (const pointer of ["&std.Io.File.stdout()", "&S.out()"]) {
+      for (const target of ["p", "p.*"] as const) {
+        fixtures.push(
+          structFixture(
+            `a write of ${target}, where the struct's p holds ${pointer}`,
+            pointer,
+            [`${target}.writeStreamingAll(io, "leak") catch {};`],
+            ["stdio_write"],
+          ),
+          structFixture(
+            `a buffered writer of ${target}, where the struct's p holds ${pointer}`,
+            pointer,
+            [`var buf: [64]u8 = undefined;`, `_ = std.Io.File.Writer.initStreaming(${target}, io, &buf);`],
+            ["buffered_stdio_acquisition"],
+          ),
+        );
+      }
+    }
+    for (const target of ["p", "p.*"] as const) {
+      for (const call of ["initStreaming", "writeStreamingAll"] as const) {
+        const use = call === "initStreaming"
+          ? [`    var buf: [64]u8 = undefined;`, `    _ = std.Io.File.Writer.initStreaming(${target}, io, &buf);`]
+          : [`    ${target}.writeStreamingAll(io, "leak") catch {};`];
+        fixtures.push({
+          name: `a ${call} of ${target}, where p holds &std.Io.File.stdout()`,
+          path: "src/core/buffered_writers.zig",
+          accepted: false,
+          functionName: "rogue",
+          primitives: ["stdio_acquisition", call === "initStreaming" ? "buffered_stdio_acquisition" : "stdio_write"],
+          source: [
+            `const std = @import("std");`,
+            `fn rogue(io: std.Io) void {`,
+            `    const p = &std.Io.File.stdout();`,
+            ...use,
+            `}`,
+          ].join("\n"),
+        });
+      }
+    }
+    fixtures.push({
+      name: "a write through a pointer to a call of a struct's other function",
+      path: "src/ui/transcript/runtime.zig",
+      accepted: true,
+      source: [
+        `const std = @import("std");`,
+        `const S = struct {`,
+        `    const out = std.Io.File.stdout;`,
+        `    fn logFile() std.Io.File {`,
+        `        return undefined;`,
+        `    }`,
+        `    fn open(io: std.Io) void {`,
+        `        const p = &S.logFile();`,
+        `        p.writeStreamingAll(io, "log") catch {};`,
+        `    }`,
+        `};`,
+      ].join("\n"),
+    });
+    expect(fixtures).toHaveLength(17);
+    expect(failedFixtures(fixtures)).toEqual([]);
+  }, FIXTURE_AUDITS_TIMEOUT_MS);
+
   // A rule names whole primitives, so a rule for a stdio acquisition or write
   // allows no longer primitive that holds its name unless it names that one
   // too: an acquisition and a write on one line are one site,
