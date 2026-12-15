@@ -12709,6 +12709,25 @@ test "a providers record a newer fx saved is kept as it is while the totals go o
     try testing.expectEqualStrings("{\"v\":9,\"rows\":\"new\"}", saved.saved.foreign);
 }
 
+test "a providers record nested past the depth Stringify writes is kept while the totals go on counting (D121)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "test-model".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+    const levels = 300;
+    const deep = @as([levels]u8, @splat('[')) ++ @as([levels]u8, @splat(']'));
+    _ = try s.write(&.{.{ .set = .{ .key = .usage, .value = "{\"input_tokens\":4,\"providers\":" ++ deep ++ "}" } }});
+    try s.recordUsage(.{ .usage = .{ .input_tokens = 1 }, .source = .{ .provider = "gateway", .request_id = "gen_1" } });
+    const saved = try savedProviderUsage(s, a);
+    try testing.expectEqual(@as(?u64, 5), saved.totals.input_tokens);
+    try testing.expectEqualStrings(&deep, saved.saved.foreign);
+}
+
 test "a saved item's or piece's text reads only from a JSON string" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
