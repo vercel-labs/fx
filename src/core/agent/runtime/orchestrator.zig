@@ -4487,10 +4487,11 @@ fn prepareDeferredDynamicCandidate(
 fn preparedTerminalExecution(
     alloc: Allocator,
     tool_registry: tool_dispatch.Registry,
+    offered: tool_dispatch.OfferedTools,
     call: ToolCall,
     terminal: tool_preparation.Terminal,
 ) Allocator.Error!ToolExecutionResult {
-    const outputs = try preparedTerminalOutputs(alloc, tool_registry, call, terminal);
+    const outputs = try preparedTerminalOutputs(alloc, tool_registry, offered, call, terminal);
     return .{
         .status = switch (terminal.status) {
             .success => .success,
@@ -4504,13 +4505,14 @@ fn preparedTerminalExecution(
 fn preparedTerminalOutputs(
     alloc: Allocator,
     tool_registry: tool_dispatch.Registry,
+    offered: tool_dispatch.OfferedTools,
     call: ToolCall,
     terminal: tool_preparation.Terminal,
 ) Allocator.Error!struct { model: []const u8, display: ?[]const u8 = null } {
     if (terminal.model_output) |model_output| return .{ .model = model_output, .display = terminal.display_output };
     return switch (terminal.kind) {
         .unsupported => blk: {
-            const texts = try tool_dispatch.unsupportedToolOutputTexts(alloc, tool_registry, call.name);
+            const texts = try tool_dispatch.unsupportedToolOutputTexts(alloc, tool_registry, offered, call.name);
             break :blk .{ .model = texts.model, .display = texts.display };
         },
         else => unreachable,
@@ -4533,6 +4535,7 @@ test "a prepared call of a tool fx does not know names it as visible text" {
         const shown = try preparedTerminalExecution(
             arena,
             empty_registry,
+            .{},
             .{ .id = "odd-tool", .name = case.name, .arguments_json = "{}" },
             .{ .kind = .unsupported },
         );
@@ -4543,6 +4546,7 @@ test "a prepared call of a tool fx does not know names it as visible text" {
     const passed = try preparedTerminalExecution(
         arena,
         empty_registry,
+        .{},
         .{ .id = "x", .name = "read_file", .arguments_json = "{}" },
         .{ .kind = .validation_failure, .model_output = kept },
     );
@@ -4561,6 +4565,7 @@ test "FXC-2576: a prepared terminal keeps its plain display text beside the mode
     const validation = try preparedTerminalExecution(
         arena,
         empty_registry,
+        .{},
         .{ .id = "call_fetch", .name = "web_fetch", .arguments_json = "{}" },
         .{ .kind = .validation_failure, .model_output = model, .display_output = plain },
     );
@@ -4572,6 +4577,7 @@ test "FXC-2576: a prepared terminal keeps its plain display text beside the mode
     const unsupported = try preparedTerminalExecution(
         arena,
         empty_registry,
+        .{},
         .{ .id = "odd", .name = "odd\"tool", .arguments_json = "{}" },
         .{ .kind = .unsupported },
     );
@@ -5819,6 +5825,7 @@ fn finishPreparedCallsOnCancellation(
                         results[i] = try preparedTerminalExecution(
                             arena,
                             deps.tool_registry,
+                            .{ .builtin = config.advertised_tool_names, .dynamic = advertised_dynamic_tool_names },
                             call,
                             terminal,
                         );
@@ -9207,6 +9214,16 @@ fn prepareExternalFailureDiagnostic(
     raw: []const u8,
     fallback: []const u8,
 ) !types.ModelFailureDiagnostic {
+    const text = try providerFailureText(alloc, raw, fallback, types.ModelFailureDiagnostic.max_bytes);
+    defer alloc.free(text);
+    return types.ModelFailureDiagnostic.init(text);
+}
+
+/// A provider's failure text as fx shows it: `fallback: raw`, unless `raw`
+/// starts with its own code, with keys masked, then cut to `max_bytes`
+/// (`text_utils.cutOutsideLinks`) and made terminal-safe (R4.6). The caller
+/// owns the result.
+fn providerFailureText(alloc: Allocator, raw: []const u8, fallback: []const u8, max_bytes: usize) ![]u8 {
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     const owned_source = if (trimmed.len > 0 and !hasDiagnosticIdentifier(trimmed))
         try alloc.print("{s}: {s}", .{ fallback, trimmed })
@@ -9216,18 +9233,37 @@ fn prepareExternalFailureDiagnostic(
     const source = owned_source orelse if (trimmed.len > 0) trimmed else fallback;
     // A provider can quote a key it cut short, which `maskSecrets` finds
     // only whole; the cut below could also drop its `...` (R4.8).
-    var mask_arena = std.heap.ArenaAllocator.init(alloc);
-    defer mask_arena.deinit();
-    const masked = try text_utils.maskSecretsCutShort(mask_arena.allocator(), source);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const masked = try text_utils.maskSecretsCutShort(arena, source);
+    const kept = text_utils.cutOutsideLinks(try arena.alloc(u8, max_bytes), masked);
+    // The text is already cut, so its encoding is not cut again.
+    var encoded = try text_utils.encodeTerminalSafe(alloc, kept, std.math.maxInt(usize));
+    if (encoded.bytes.len > 0) return encoded.bytes;
+    encoded.deinit(alloc);
+    return alloc.dupe(u8, fallback);
+}
 
-    var encoded = try text_utils.encodeTerminalSafe(
-        alloc,
-        masked,
-        types.ModelFailureDiagnostic.max_bytes,
+/// The text that ends a turn whose request the provider refused: the model it
+/// refused, so the person can pick another, and the provider's whole message,
+/// links included. Allocated with `arena`.
+fn providerRefusalText(arena: Allocator, model: []const u8, completion: types.ModelCompletion, fallback: []const u8) ![]u8 {
+    const message = try providerFailureText(arena, completion.provider_failure_detail orelse "", fallback, types.provider_failure_detail_max_bytes);
+    return arena.print("The provider refused the request to {f}.\n└ {s}", .{ text_utils.terminalSafe(model), message });
+}
+
+test "a refusal names the model and keeps the provider's whole message with its link" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const message = "cyber_policy: This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request. If you're doing authorized security work that requires more cyber permissive safeguards, apply for Daybreak access via https://platform.openai.com/settings/organization/status-and-access before retrying.";
+    try std.testing.expectEqualStrings(
+        "The provider refused the request to openai/gpt-5.5.\n└ " ++ message,
+        try providerRefusalText(arena_state.allocator(), "openai/gpt-5.5", .{ .provider_failure_detail = message }, "provider_error"),
     );
-    defer encoded.deinit(alloc);
-    if (encoded.bytes.len == 0) return types.ModelFailureDiagnostic.init(fallback);
-    return types.ModelFailureDiagnostic.init(encoded.bytes);
+    // The short form a status line shows leaves the link out rather than cut it.
+    const short = try prepareExternalFailureDiagnostic(std.testing.allocator, message, "provider_error");
+    try std.testing.expect(std.mem.endsWith(u8, short.view(), "apply for Daybreak access via..."));
 }
 
 fn hasDiagnosticIdentifier(text: []const u8) bool {
@@ -14775,7 +14811,7 @@ fn processQueuedPromptLoop(
                     attempt_completion.tool_calls.len,
                 });
                 if (attempt_completion.provider_failure_cause == .non_retryable) {
-                    try deps.pushTurnFailureNotice(diagnostic.view());
+                    try deps.pushTurnFailureNotice(try providerRefusalText(arena, gateway_model, attempt_completion, finish_reason.label()));
                     restorePromptAfterTerminalFailure(deps, job, config);
                     const failed_assistant_source = stream_ctx.interruption_source_or("");
                     if (stop_state.retained_candidate == null and
@@ -16249,6 +16285,7 @@ fn processQueuedPromptLoop(
                                 precomputed_results[group_index] = try preparedTerminalExecution(
                                     arena,
                                     deps.tool_registry,
+                                    .{ .builtin = config.advertised_tool_names, .dynamic = advertised_dynamic_tool_names },
                                     parallel_call,
                                     terminal,
                                 );
@@ -16820,6 +16857,7 @@ fn processQueuedPromptLoop(
                         const terminal_outputs = try preparedTerminalOutputs(
                             arena,
                             deps.tool_registry,
+                            .{ .builtin = config.advertised_tool_names, .dynamic = advertised_dynamic_tool_names },
                             tool_call,
                             terminal,
                         );
