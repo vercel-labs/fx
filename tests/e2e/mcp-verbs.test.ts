@@ -2053,10 +2053,12 @@ describe("/mcp in the shell", () => {
       await tui.waitForText(/^ {2}slow +• connecting/m, 10_000);
       await blinks("connecting");
 
-      // Connected, it still waits for its first tools, and says so on its row.
+      // Connected, it still waits for its first tools: its row blinks, with
+      // no count, since fx doesn't know it yet.
       answerInitialize();
-      await tui.waitForText(/^ {2}slow +• ready · 0 tools/m, 10_000);
-      await blinks("ready · 0 tools");
+      await tui.waitForText(/^ {2}slow +• ready +profile\s*$/m, 10_000);
+      await blinks("ready");
+      expect(lineWith(await tui.capturePane(), "slow")).not.toContain("tools");
 
       // Its screen blinks it on the status and on the tools it waits for.
       await tui.sendKeys("Enter");
@@ -2124,10 +2126,12 @@ for await (const line of createInterface({ input: process.stdin })) {
       await tui.waitForText(/^ {2}gated +• connecting/m, 10_000);
       await markerBlinks(tui, "connecting");
 
-      // Started, it still waits for its first tools, and says so on its row.
+      // Started, it still waits for its first tools: its row blinks, with
+      // no count, since fx doesn't know it yet.
       writeFileSync(initializeGate, "go");
-      await tui.waitForText(/^ {2}gated +• ready · 0 tools/m, 10_000);
-      await markerBlinks(tui, "ready · 0 tools");
+      await tui.waitForText(/^ {2}gated +• ready +profile\s*$/m, 10_000);
+      await markerBlinks(tui, "ready");
+      expect(lineWith(await tui.capturePane(), "gated")).not.toContain("tools");
 
       writeFileSync(toolsListGate, "go");
       await tui.waitForText(/^ {2}gated +ready · 1 tool/m, 15_000);

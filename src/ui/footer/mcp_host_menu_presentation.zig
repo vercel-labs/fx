@@ -2761,7 +2761,7 @@ test "a server that connects, retries, or signs in blinks fx's working marker be
     try testing.expect(std.mem.find(u8, row.items, "•") == null);
 }
 
-test "a ready server whose first tools are on their way blinks the marker until they come" {
+test "a ready server whose first tools are on their way blinks the marker, with no count, until they come" {
     var listing = testStatus("listing", .ready);
     listing.tools_pending = true;
     var rows = [_]menu.Row{.{ .status = listing }};
@@ -2769,7 +2769,8 @@ test "a ready server whose first tools are on their way blinks the marker until 
     menu.open(&p.state);
     const pending = try render(p, 88);
     defer testing.allocator.free(pending);
-    try testing.expect(std.mem.find(u8, pending, "  listing                 • ready · 0 tools       profile\n") != null);
+    // fx doesn't know how many tools it has yet, so the row says no count, not 0.
+    try testing.expect(std.mem.find(u8, pending, "  listing                 • ready                 profile\n") != null);
     try testing.expect(p.showsLoading());
 
     rows[0].status.tools_pending = false;
