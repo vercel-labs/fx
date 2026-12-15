@@ -11492,10 +11492,25 @@ pub const TranscriptRuntime = struct {
                     receipt.projection_rebase_pending or !recovery_progress_compatible;
                 const recovery_tracks_semantic_progress =
                     receipt.tracks_semantic_progress and source_compatible;
+                const retained_semantic_progress_rows =
+                    if (recovery_progress_compatible and
+                    recovery_tracks_semantic_progress)
+                        receipt.remaining_semantic_progress_rows
+                    else
+                        0;
+                // New rows push rows off the top only past the view the
+                // recovery scrolls from once it pays what it owes, as a
+                // stable frame counts from its view; a row that lands in a
+                // free row scrolls nothing (FXC-3851). That view comes from
+                // the progress, not from the attempt's offset, which can be a
+                // history floor or a view painted at another area height.
                 const growth_rows: u32 = if (recovery_progress_compatible and
                     recovery_tracks_semantic_progress and
                     source_prefix_growth)
-                    target_total_visual_rows - receipt.attempt_total_visual_rows
+                    @min(
+                        target_total_visual_rows - receipt.attempt_total_visual_rows,
+                        target_offset -| (receipt.accepted_visual_offset +| retained_semantic_progress_rows),
+                    )
                 else
                     0;
                 const measured_resize_rebase =
@@ -11509,12 +11524,6 @@ pub const TranscriptRuntime = struct {
                     receipt.remaining_semantic_rows
                 else
                     0;
-                const retained_semantic_progress_rows =
-                    if (recovery_progress_compatible and
-                    recovery_tracks_semantic_progress)
-                        receipt.remaining_semantic_progress_rows
-                    else
-                        0;
                 const candidate_semantic_rows = retained_semantic_rows + growth_rows;
                 const candidate_semantic_progress_rows =
                     retained_semantic_progress_rows + growth_rows;
@@ -16207,28 +16216,16 @@ pub const TranscriptRuntime = struct {
             if (snapshotContainsEntry(entries, entry_id)) return true;
         }
         const page_bounds = bounds orelse return false;
-        for (block.pruned_ranges.items) |range| {
-            if (range.anchor_entry_id >= page_bounds.min and range.anchor_entry_id <= page_bounds.max) return true;
+        const ShownEntryIds = command_output_runtime.ShownEntryIds;
+        const lowest = ShownEntryIds.lowest(&block) orelse return false;
+        const highest = ShownEntryIds.highest(&block) orelse return false;
+        if (highest < page_bounds.min or lowest > page_bounds.max) return false;
+        // The block's own entry counts only when the page holds it.
+        var ids: ShownEntryIds = .{ .block = &block, .part = .live };
+        while (ids.next()) |id| {
+            if (id >= page_bounds.min and id <= page_bounds.max) return true;
         }
-        return sortedEntryIdsIntersect(block.source_entry_ids.items, page_bounds) or
-            sortedEntryIdsIntersect(block.live_entry_ids.items, page_bounds);
-    }
-
-    fn sortedEntryIdsIntersect(
-        ids: []const u32,
-        bounds: SnapshotEntryIdBounds,
-    ) bool {
-        var low: usize = 0;
-        var high = ids.len;
-        while (low < high) {
-            const middle = low + (high - low) / 2;
-            if (ids[middle] < bounds.min) {
-                low = middle + 1;
-            } else {
-                high = middle;
-            }
-        }
-        return low < ids.len and ids[low] <= bounds.max;
+        return false;
     }
 
     fn appendSnapshotEntryIds(
@@ -20883,6 +20880,25 @@ test "a Ctrl+O page that holds only a pruned range's anchor takes the command's 
         page,
         TranscriptRuntime.snapshotEntryIdBounds(page),
         runtime.notebook.command_output_blocks.items[0],
+    ));
+}
+
+test "a Ctrl+O page that holds only an entry a command's line shows takes the command's block" {
+    const alloc = std.testing.allocator;
+    var block: CommandOutputBlock = .{ .entry_id = 3 };
+    defer block.deinit(alloc);
+    try block.lines.append(alloc, .{ .stream = .stdout, .text = &.{}, .entry_id = 7 });
+    const page = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 7, .bytes = @constCast(""), .class = .command_output } }};
+    try std.testing.expect(TranscriptRuntime.snapshotCommandBlockIntersects(
+        &page,
+        TranscriptRuntime.snapshotEntryIdBounds(&page),
+        block,
+    ));
+    const other_page = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 8, .bytes = @constCast(""), .class = .command_output } }};
+    try std.testing.expect(!TranscriptRuntime.snapshotCommandBlockIntersects(
+        &other_page,
+        TranscriptRuntime.snapshotEntryIdBounds(&other_page),
+        block,
     ));
 }
 
