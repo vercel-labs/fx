@@ -47,7 +47,7 @@ import {
   ProcessToolFailed,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
-import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, endedJsonlLineTexts, endedLogLines, holdChildAnswerInOrder, type LogLine, logLines, logLinesWithCopies, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, rewriteLogLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, unlessGone, waitForRootTurnCommitted } from "./saved-sessions";
+import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, crc32c, endedJsonlLineTexts, endedLogLines, holdChildAnswerInOrder, type LogLine, logLines, logLinesWithCopies, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, rewriteLogLines, rootSessionIds, savedSessionIds, savedText, sealLogLine, sessionDir, storeRoot, unlessGone, waitForRootTurnCommitted } from "./saved-sessions";
 import { spawnFx } from "./fx-spawn";
 import { withoutCallDetails } from "./ask-tool-calls";
 
@@ -88,23 +88,6 @@ function env(fixture: Fixture, gateway: { baseUrl: string; chatUrl: string }) {
 
 
 
-
-const crcTable = (() => {
-  const table = new Uint32Array(256);
-  for (let n = 0; n < 256; n += 1) {
-    let c = n;
-    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0x82f63b78 ^ (c >>> 1) : c >>> 1;
-    table[n] = c >>> 0;
-  }
-  return table;
-})();
-
-/// CRC32C, computed here rather than trusted from the code under test.
-function crc32c(bytes: Uint8Array): number {
-  let crc = 0xffffffff;
-  for (const byte of bytes) crc = crcTable[(crc ^ byte) & 0xff]! ^ (crc >>> 8);
-  return (crc ^ 0xffffffff) >>> 0;
-}
 
 /// The log is whole: every line ends in a newline and carries a CRC32C over
 /// the bytes before `,"crc":"`, `seq` counts from 1 without gaps, and each
@@ -266,6 +249,10 @@ function askWithSizeLimit(fixture: Fixture, gateway: any, blocks: number, args: 
 
 test("the TypeScript CRC32C matches the standard check value", () => {
   expect(crc32c(Buffer.from("123456789"))).toBe(0xe3069283);
+});
+
+test("a sealed log line ends with the CRC32C of the bytes before its crc field", () => {
+  expect(sealLogLine({ v: 1, seq: 1, kind: "closed" })).toBe('{"v":1,"seq":1,"kind":"closed","crc":"09337930"}\n');
 });
 
 /// Kinds and item types, in order: `item:user`, `turn_committed`, ...

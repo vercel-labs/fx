@@ -334,6 +334,8 @@ pub const FakeGateway = struct {
     /// Requests whose first byte the turn let go (`DeliveryCertainty.beginDelivery`).
     delivered_requests: usize = 0,
     observe_request: ?*const fn (agent_stream_provider.ModelRequest) anyerror!void = null,
+    /// Notes each request it takes in this fake's `send_order`.
+    send_order_to: ?*FakeAgentRuntimeDeps = null,
     /// A continued tail means history projection ended on an assistant
     /// message. Only tests of that repair may accept it.
     allow_assistant_tail_continuation: bool = false,
@@ -423,6 +425,7 @@ pub const FakeGateway = struct {
         // (`net_proxy.open`).
         close_latch.holdWhileClosing("request");
         if (self.observe_request) |observe| try observe(request);
+        if (self.send_order_to) |hooks| hooks.noteSendOrder('R');
         const payload = request.prepared_request_body orelse
             try builtin_gateway.buildAgentRequest(alloc, request.data());
         defer if (request.prepared_request_body == null) alloc.free(payload);
@@ -911,6 +914,17 @@ pub const FakeAgentRuntimeDeps = struct {
     /// until its end (`session_log_turns`), counting the pieces it takes.
     enable_session_log: bool = false,
     session_log_pieces: usize = 0,
+    /// The next pieces `append_turn_piece` takes fail, as a session log whose
+    /// write does not land.
+    session_log_piece_failures: usize = 0,
+    /// Wires `sync_session_log`, which returns `session_sync_error` when set.
+    enable_session_sync: bool = false,
+    session_sync_error: ?anyerror = null,
+    /// What reached the session, and each request, in order: `T` a turn
+    /// piece, `S` a record the module saved, `Y` a sync of the log, and `R` a
+    /// request the gateway took (`FakeGateway.send_order_to`).
+    send_order: [64]u8 = @splat(0),
+    send_order_count: usize = 0,
     /// Records the session log took with its pieces: a send's record goes in
     /// the write before that send.
     session_log_record_saves: usize = 0,
@@ -1192,6 +1206,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .save_recovery_record = if (self.enable_recovery_record) saveRecoveryRecord else null,
             .append_turn_piece = if (self.enable_session_log) appendSessionLogPiece else null,
             .session_log_turns = self.enable_session_log,
+            .sync_session_log = if (self.enable_session_sync) syncSessionLog else null,
             .save_prompt_images = if (self.enable_prompt_image_save) savePromptImages else null,
             .mark_turn_yielded = if (self.enable_turn_yield_marks) markTurnYielded else null,
             .hold_for_restart = if (self.restart_hold_end != null) holdForRestart else null,
@@ -1469,7 +1484,12 @@ pub const FakeAgentRuntimeDeps = struct {
 
     fn appendSessionLogPiece(raw: *anyopaque, progress: runtime_deps.TurnProgress) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        if (self.session_log_piece_failures > 0) {
+            self.session_log_piece_failures -= 1;
+            return error.SessionCommitFailed;
+        }
         self.session_log_pieces += 1;
+        self.noteSendOrder('T');
         if (progress.recovery_record == .save) {
             self.session_log_record_saves += 1;
             self.noteRecordSave('P');
@@ -1484,6 +1504,23 @@ pub const FakeAgentRuntimeDeps = struct {
         if (self.record_save_count == self.record_saves.len) return;
         self.record_saves[self.record_save_count] = kind;
         self.record_save_count += 1;
+    }
+
+    fn noteSendOrder(self: *FakeAgentRuntimeDeps, kind: u8) void {
+        if (self.send_order_count == self.send_order.len) return;
+        self.send_order[self.send_order_count] = kind;
+        self.send_order_count += 1;
+    }
+
+    /// `send_order` as it is so far.
+    pub fn sendOrder(self: *const FakeAgentRuntimeDeps) []const u8 {
+        return self.send_order[0..self.send_order_count];
+    }
+
+    fn syncSessionLog(raw: *anyopaque) !void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.noteSendOrder('Y');
+        if (self.session_sync_error) |err| return err;
     }
 
     fn savePromptImages(raw: *anyopaque, _: Allocator, _: []types.ImageAttachment) !void {
@@ -1506,6 +1543,7 @@ pub const FakeAgentRuntimeDeps = struct {
                 self.recovery_own_resend = saved.own_resend;
                 self.recovery_record_writes += 1;
                 self.noteRecordSave('S');
+                self.noteSendOrder('S');
             },
             .clear => {
                 self.recovery_record = null;

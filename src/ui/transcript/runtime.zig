@@ -5838,9 +5838,18 @@ pub fn wrapAssistantText(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
 const default_command_output_block_cap: usize = 1024 * 1024;
 const full_transcript_snapshot_clone_max_bytes: usize = 8 * 1024 * 1024;
 /// The most history bytes one frame writes into scrollback while rows are
-/// owed above the live view, so a key waits for at most one such frame
-/// (`tests/tla/flow_ledger/FlowLedger.tla` FrameBudget).
+/// owed above the live view, so each such frame stays short
+/// (`tests/tla/flow_ledger/FlowLedger.tla` FrameBudget). A key never waits
+/// for one: it stops the frame before its write, and the frame that shows
+/// it writes none (KeyBeforeSlices).
 pub const history_bytes_per_frame: usize = 128 * 1024;
+/// The most flow bytes a frame feeds to find where its screen proof starts
+/// (`TranscriptRuntime.screenProofWire`): enough for any view a frame kept a
+/// state near, far less than a long resumed part, whose feed would start
+/// again in each frame a key stopped.
+const proof_feed_bytes: usize = 1024 * 1024;
+/// The same, for a frame that shows input.
+const proof_feed_bytes_with_input: usize = 16 * 1024;
 /// The smallest per-frame history budget `FX_TEST_HISTORY_SLICE_BYTES` may set.
 pub const min_test_history_bytes_per_frame: usize = 256;
 const history_slice_bytes_env = "FX_TEST_HISTORY_SLICE_BYTES";
@@ -6215,6 +6224,7 @@ const transcript_screen_fields = [_][:0]const u8{
     "viewport_clear_pending",
     "terminal_reset_pending",
     "render_requests",
+    "frame_checkpoint",
     "has_committed_frame",
     "committed_frame_layout",
     "footer_close_reset_owed",
@@ -6397,6 +6407,10 @@ pub const TranscriptRuntime = struct {
     /// It remains pending until the reset frame commits successfully.
     terminal_reset_pending: bool = false,
     render_requests: render_request.RenderRequestState = .{},
+    /// The input poll of the frame being built, for work a frame may give up
+    /// when a key waits: a screen proof that feeds a long flow
+    /// (`screenProofWire`). Null between frames.
+    frame_checkpoint: ?*build_checkpoint.BuildCheckpoint = null,
     /// Set after the frame commit path has successfully written and fed
     /// a frame. Resize-time invalid terminal dimensions before this point
     /// still use the startup error path.
@@ -11782,9 +11796,8 @@ pub const TranscriptRuntime = struct {
         // as they are.
         const history_behind_viewport = committed_projection_offset > anchor.history_visual_offset;
         // While rows are owed, a frame writes at most one byte budget of
-        // them, the oldest first, so a key waits for at most one such frame
-        // however much is owed (`tests/tla/flow_ledger/FlowLedger.tla`
-        // FrameBudget). Rows a taller footer displaces join the debt in
+        // them, the oldest first, so each frame stays short however much is
+        // owed (`tests/tla/flow_ledger/FlowLedger.tla` FrameBudget). Rows a taller footer displaces join the debt in
         // flow order.
         // While a Ctrl+O open waits for its page, a frame writes none of
         // them: the full transcript takes the screen next, and rows written
@@ -11795,7 +11808,13 @@ pub const TranscriptRuntime = struct {
             !anchor.normal_buffer_recovery_pending and
             self.full_transcript_open_request != null and
             !self.fullTranscriptActive();
-        const owed_slice_end: u32 = if (fill_paused_for_open)
+        // A frame that shows input fx just read writes none of them either,
+        // so a key never waits behind a slice; the next frame goes on with
+        // the fill (`tests/tla/flow_ledger/FlowLedger.tla` KeyBeforeSlices).
+        const fill_yields_to_input = history_behind_viewport and
+            !anchor.normal_buffer_recovery_pending and
+            self.render_requests.input_awaits_frame;
+        const owed_slice_end: u32 = if (fill_paused_for_open or fill_yields_to_input)
             anchor.history_visual_offset
         else if (history_behind_viewport or anchor.normal_buffer_recovery_pending)
             anchor.history_visual_offset +| historySliceRows(prepared, self.layout.cols, anchor.history_visual_offset, self.history_slice_bytes orelse history_bytes_per_frame)
@@ -13231,7 +13250,26 @@ pub const TranscriptRuntime = struct {
             if (states.boundaries.heldAtOrBefore(states.flow, flow, start, cols)) |boundary| boundary.known() else null
         else
             null;
-        var at_start = try transcript_painter.controlBoundaryAt(alloc, flow, cols, start, cached);
+        // The state at `start` comes from a feed of the flow since the last
+        // kept state: all of it right after a resume, until the history
+        // catch-up reaches the view and keeps a state there. A frame feeds
+        // at most `proof_feed_bytes`, a catch-up frame one slice budget, so
+        // it stays short, and a frame that shows input less; a key that
+        // comes stops the feed. A frame that does not feed proves
+        // nothing and paints the view (`tests/tla/screen_proof/ScreenProof.tla`
+        // Trust), as a catch-up frame does anyway.
+        const feed_bytes = start - if (cached) |boundary| boundary.offset else 0;
+        const feed_budget = if (self.render_requests.input_awaits_frame)
+            proof_feed_bytes_with_input
+        else if (self.historyCatchupPending())
+            history_bytes_per_frame
+        else
+            proof_feed_bytes;
+        if (feed_bytes > feed_budget) return null;
+        var at_start = transcript_painter.controlBoundaryAtInterruptible(alloc, flow, cols, start, cached, self.frame_checkpoint) catch |err| switch (err) {
+            error.InputPending => return null,
+            else => |other| return other,
+        };
         defer at_start.deinit(alloc);
         const append = try transcript_painter.prepareResumeDocumentAppend(alloc, flow, cols, start, end, false, .{
             .resume_bytes = at_start.resume_bytes,
@@ -14188,8 +14226,12 @@ pub const TranscriptRuntime = struct {
                     // part of, asks, so a debt no frame can move waits for a
                     // change (`tests/tla/flow_ledger/FlowLedger.tla`
                     // NoBusyFrames, Completes).
+                    // A frame that held them back for input asks too, so the
+                    // fill goes on without another key (KeyBeforeSlices).
                     (target.history_catchup_pending and
-                        (scroll_facts.semantic_rows > 0 or self.transcript_commit_state == .recovering))),
+                        (scroll_facts.semantic_rows > 0 or
+                            self.transcript_commit_state == .recovering or
+                            self.render_requests.input_awaits_frame))),
             .resize_reflow_rows = scroll_facts.resize_reflow_rows,
             .semantic_rows = scroll_facts.semantic_rows,
             .semantic_progress_rows = scroll_facts.semantic_progress_rows,
@@ -15320,6 +15362,32 @@ pub const TranscriptRuntime = struct {
                 source.preview.replaceable_row = self.replaceable_row;
                 source.replaceable_row = self.replaceable_row;
                 return source.clone(alloc);
+            }
+            // Once a frame committed, a source differs from the one prepared
+            // before only in the welcome cut, which it no longer carries
+            // (`adoptCommittedTranscriptSource`). So the first frame after a
+            // commit lends that one's text instead of preparing the whole
+            // history again, which a key typed then would wait for.
+            if (self.has_committed_frame) {
+                if (self.notebook.compact_transcript_source_cache.find(
+                    self.notebook.full_transcript_content_revision,
+                    self.layout.cols,
+                    false,
+                )) |before_commit| {
+                    var after_commit = try before_commit.clone(alloc);
+                    after_commit.welcome_cut_line = null;
+                    const cached = self.notebook.compact_transcript_source_cache.insert(alloc, .{
+                        .source = after_commit,
+                        .content_revision = self.notebook.full_transcript_content_revision,
+                        .cols = self.layout.cols,
+                        .has_committed_frame = true,
+                    });
+                    cached.preview.cursor_row = self.cursor_row;
+                    cached.preview.cursor_col = self.cursor_col;
+                    cached.preview.replaceable_row = self.replaceable_row;
+                    cached.replaceable_row = self.replaceable_row;
+                    return cached.clone(alloc);
+                }
             }
         }
 
