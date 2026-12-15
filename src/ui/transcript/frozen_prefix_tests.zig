@@ -790,6 +790,51 @@ test "output into the running command keeps every action and refreshes only its 
     _ = try expectSameAsFull(alloc, &runtime);
 }
 
+test "output into the running command renders its block when a row of another class keeps an override" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    const running = types.ToolLifecycleId{ .turn_id = 1, .call_id = "running" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = running,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"make\"}",
+    } });
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, running, .stdout, "one\ntwo\nthree\n", true);
+    // The compact view shows a block row only when its entry has another
+    // class, and only then does the memo keep an override for it.
+    const shown = runtime.notebook.command_output_blocks.items[0].lines.items[1].entry_id.?;
+    try std.testing.expect(transcript_store.setRawEntryClass(&runtime, shown, .tool_status));
+    try prepare(alloc, &runtime);
+    try std.testing.expectEqual(@as(usize, 1), keptBlockOverrides(&runtime, shown));
+
+    // A new line changes no action, so the frame refreshes only the overrides,
+    // and the kept override makes it render the block again.
+    try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, running, .stdout, "four\n", true);
+    const builds = Builds.start();
+    const refreshes = source_preparation.override_refreshes_for_test;
+    const rendered = source_preparation.override_blocks_rendered_for_test;
+    try prepare(alloc, &runtime);
+    try std.testing.expectEqual(@as(usize, 0), builds.count());
+    try std.testing.expectEqual(refreshes + 1, source_preparation.override_refreshes_for_test);
+    try std.testing.expectEqual(rendered + 1, source_preparation.override_blocks_rendered_for_test);
+    try std.testing.expectEqual(@as(usize, 1), keptBlockOverrides(&runtime, shown));
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
+/// The block overrides the memo keeps for the entry with id `entry_id`.
+fn keptBlockOverrides(runtime: *const TranscriptRuntime, entry_id: u32) usize {
+    var count: usize = 0;
+    for (runtime.notebook.derived.memo.overrides.items) |override| {
+        if (override.kind != .command_output) continue;
+        if (runtime.notebook.entries.items[override.index].id() == entry_id) count += 1;
+    }
+    return count;
+}
+
 test "output into the running command finds its rows by their order, and by a map once an insert breaks it" {
     const alloc = std.testing.allocator;
     var runtime = testRuntime();
