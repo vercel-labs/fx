@@ -30,6 +30,7 @@ const render_engine = @import("../render_engine.zig");
 const question_resolution = render_engine.question_resolution;
 const source_preparation = @import("source_preparation.zig");
 const derived = @import("derived/derived.zig");
+const tool_group_projection = @import("tool_group_projection.zig");
 const replaceable_line = @import("replaceable_line.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const user_message_card = @import("../assistant/user_message_card.zig");
@@ -3051,8 +3052,10 @@ pub const tail_entry_id: u32 = std.math.maxInt(u32);
 
 /// Replaces the assistant tail with `entries`. Takes ownership of `entries`.
 pub fn setAssistantTail(self: anytype, alloc: Allocator, entries: []TranscriptEntry) void {
+    const was_shown = self.assistant_tail.items.len > 0;
     freeAssistantTail(self, alloc);
     self.assistant_tail = .fromOwnedSlice(entries);
+    noteTailShownChange(self, was_shown);
     requestTranscriptPaint(self);
 }
 
@@ -3060,7 +3063,20 @@ pub fn setAssistantTail(self: anytype, alloc: Allocator, entries: []TranscriptEn
 pub fn clearAssistantTail(self: anytype, alloc: Allocator) void {
     if (self.assistant_tail.items.len == 0) return;
     freeAssistantTail(self, alloc);
+    noteTailShownChange(self, true);
     requestTranscriptPaint(self);
+}
+
+/// A shown tail closes the tool group the entries end with, which then reads
+/// as ended (`tool_group_projection.zig` `groupStaysOpen`), so the tail's
+/// coming or going notes the last entry, and that group projects again. With
+/// no such group, a streamed word rebuilds nothing.
+fn noteTailShownChange(self: anytype, was_shown: bool) void {
+    if (comptime !@hasField(@TypeOf(self.*), "notebook")) return;
+    if (was_shown == (self.assistant_tail.items.len > 0)) return;
+    const entries = self.notebook.entries.items;
+    if (!tool_group_projection.endsInGroupedCall(entries, self.notebook.tool_details.items)) return;
+    derived.noteAt(&self.notebook, entries.len - 1);
 }
 
 /// Frees the assistant tail without a paint request.

@@ -178,6 +178,13 @@ export type CompactionReply =
   | { kind: "refuses_updates" }
   /** The provider refuses the compaction request as longer than its context window. */
   | { kind: "overflow" }
+  /** A whole block the other family writes, which this model cannot read. */
+  | { kind: "other_family" }
+  /** An OpenAI block with its item ID and no sealed content, or empty content. */
+  | { kind: "no_sealed_content" }
+  | { kind: "empty_sealed_content" }
+  /** An Anthropic block whose signed text is only blanks. */
+  | { kind: "blank_text" }
   | { kind: "hold" };
 
 export type Observed = {
@@ -328,6 +335,25 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
             { type: "finish", finishReason: family.name === "anthropic" ? { unified: "other", raw: "compaction" } : { unified: "stop" }, usage: usage(raw) },
           ]);
         }
+        // The malformed blocks below are never registered: a later request
+        // that sends one is refused, as a provider refuses a block it cannot read.
+        case "other_family": {
+          const other = family.name === "anthropic" ? FAMILIES.openai : FAMILIES.anthropic;
+          return new Response(other.compactionReply(`BLK_${other.name}_for_${family.name}`), { headers: { "content-type": "text/event-stream" } });
+        }
+        case "no_sealed_content":
+        case "empty_sealed_content":
+          return fakeGatewaySse([
+            { type: "custom", kind: "openai.compaction", providerMetadata: { openai: { type: "compaction", itemId: "BLK_unsealed", ...(answer.kind === "empty_sealed_content" ? { encryptedContent: "" } : {}) } } },
+            { type: "finish", finishReason: { unified: "stop" }, usage: usage(raw) },
+          ]);
+        case "blank_text":
+          return fakeGatewaySse([
+            { type: "text-start", id: "0", providerMetadata: { anthropic: { type: "compaction", signature: "BLK_blank" } } },
+            { type: "text-delta", id: "0", delta: "   " },
+            { type: "text-end", id: "0" },
+            { type: "finish", finishReason: { unified: "other", raw: "compaction" }, usage: usage(raw) },
+          ]);
         case "hold":
           options.onHold?.(request);
           return new Promise<Response>(() => {});
