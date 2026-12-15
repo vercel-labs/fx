@@ -1764,9 +1764,15 @@ const FakeTool = struct {
     fn authorizeBashTool(raw: *anyopaque, arena: Allocator, request_id: []const u8, operation: capability_mod.BashToolRequest) anyerror!capability_mod.Authorization {
         _ = .{ arena, request_id, operation };
         const self: *FakeTool = @ptrCast(@alignCast(raw));
+        const io = io_mod.getIo();
         self.authorizing.store(true, .release);
         _ = self.bash_tool_authorize_calls.fetchAdd(1, .acq_rel);
         self.calls_at_last_bash_check.store(self.file_calls.load(.acquire), .release);
+        // The check holds until the test opens the gate (`releaseGate` wakes it).
+        bridge.mutex.lockUncancelable(io);
+        bridge.changed.broadcast(io);
+        while (self.gate.load(.acquire)) bridge.changed.waitUncancelable(io, &bridge.mutex);
+        bridge.mutex.unlock(io);
         if (self.fail) return error.PermissionCheckFailed;
         return if (self.allow) .{ .allow = .{ .prepared = @ptrCast(self) } } else .{ .deny = "Denied by the test." };
     }
@@ -2209,12 +2215,16 @@ test "two bridged asks queue on the prompt lock, and the second is checked only 
     var tool: FakeTool = .{};
     tool.gate.store(true, .release);
     const registration = try register(tool.agentCapability(), null, "", .{});
+    errdefer {
+        releaseGate(&tool);
+        endCommandAndUnfollow(registration);
+    }
     const variables = registration.environment();
     const address = try std.Io.net.UnixAddress.init(variables[0].value);
     const token = wire.parseToken(variables[1].value).?;
     const options = [_][]const u8{ "A", "B" };
 
-    // The first ask's check waits on the gate while its request holds the prompt lock.
+    // The first ask's check holds on the gate while its request holds the prompt lock.
     const first = try address.connect(io);
     defer first.close(io);
     var first_buffer: [512]u8 = undefined;
@@ -2236,7 +2246,7 @@ test "two bridged asks queue on the prompt lock, and the second is checked only 
         }
     }.done);
 
-    tool.gate.store(false, .release);
+    releaseGate(&tool);
     try waitOnBridge(&registration.in_use, struct {
         fn done(in_use: *u32) bool {
             return in_use.* == 0;
