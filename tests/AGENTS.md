@@ -15,6 +15,7 @@ Pick the lowest layer that proves the behavior, and extend the closest existing 
 | CLI, ACP, or TUI behavior of the built binary | A root `tests/e2e/*.test.ts` file; terminal flows use `tui-*.test.ts` |
 | fx against the official MCP client conformance suite | `tests/e2e/conformance/`, an isolated npm project |
 | Evidence tooling for terminal rendering bugs | `tests/e2e/render-lab/` |
+| A rendering, terminal, ACP, or session bug that came back, replayed through the built fx across chunk boundaries | A case in `tests/e2e/real-path-corpus/`, which its README describes |
 | Task quality or tool choice with real models | `tests/evals/` |
 | Saved inputs for a fuzz test | `tests/fuzz/corpus/<target>/`, with the target listed in `tests/fuzz/targets.json` |
 | A protocol or crash-safety design, checked with TLC | A folder under `tests/tla/` named after the module it models |
@@ -32,6 +33,8 @@ tests/
 │   ├── conformance/       MCP conformance package, run with npm
 │   ├── session-compat/    sessions written by this build and the last stable release open in both;
 │   │                      run.sh downloads the release, and session-compat.yml runs it
+│   ├── real-path-corpus/  fixed cases from past bugs, each asserting the screen and the saved session;
+│   │                      real-path-corpus.yml runs the cases a change covers
 │   └── render-lab/        rendering evidence tool
 ├── evals/                 model-backed evals, run only on request
 ├── fixtures/

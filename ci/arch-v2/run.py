@@ -8,7 +8,9 @@ On every pull request it runs each check file, ci/arch-v2/FXC-<n>.json
 (check_files.py), and fails when one is weaker than on the base commit. On a
 pull request with the `architecture` label it also checks the PR text, the diff
 against its kind, the frozen E2E tests and TLA+ models (pr_rules.py), and shows
-the size change from the Binary Size report (size_report.py).
+the size change from the Binary Size report (size_report.py). On any other
+pull request it runs the lane check (scripts/check_architecture_lane.py): such
+a pull request may not create the new folders or move files the v2 work moves.
 
 Task 11 of the plan removes this folder and .github/workflows/arch-v2.yml.
 """
@@ -25,14 +27,16 @@ import tempfile
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
+sys.path.insert(1, str(REPO_ROOT))
 
 import check_files  # noqa: E402
 import pr_rules  # noqa: E402
 import size_report  # noqa: E402
+from scripts import check_architecture_lane as lane  # noqa: E402
 
-LABEL = "architecture"
-REPO_ROOT = HERE.parents[1]
+LABEL = lane.LABEL
 # Binary Size takes up to 45 minutes.
 DEFAULT_SIZE_WAIT_SECONDS = 60 * 60
 # GitHub takes at most 1 MiB of summary from one step.
@@ -76,6 +80,16 @@ def architecture_report(repo: pathlib.Path, base: str, head: str, body: str) -> 
     return [f"kind: {kind or 'unknown'}, {len(changes)} files changed"], failures
 
 
+def lane_report(repo: pathlib.Path, base: str, head: str) -> tuple[list[str], list[str]]:
+    try:
+        found = lane.problems(repo, base, head)
+    except lane.LaneError as error:
+        return ["lane check: cannot run"], [f"lane check: {error}"]
+    if not found:
+        return ["lane check: passes"], []
+    return [f"lane check: {len(found)} problems"], [f"lane check: {line}; {lane.HOW_TO_FIX}" for line in found]
+
+
 def ci(args: argparse.Namespace) -> int:
     event = json.loads(pathlib.Path(args.event).read_text(encoding="utf-8"))
     pull = event["pull_request"]
@@ -96,7 +110,10 @@ def ci(args: argparse.Namespace) -> int:
                 sizes = size_report.fetch(args.repo, args.head, int(pull["number"]), pathlib.Path(folder), args.size_wait_seconds)
             lines += [f"  {size.line()}" for size in sizes]
     else:
-        lines.append(f"no `{LABEL}` label: only the check files ran")
+        more_lines, more_failures = lane_report(REPO_ROOT, args.base, args.head)
+        lines += more_lines
+        failures += more_failures
+        lines.append(f"no `{LABEL}` label: the check files and the lane check ran")
     show(lines, failures)
     return 1 if failures else 0
 
