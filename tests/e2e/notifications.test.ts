@@ -296,7 +296,9 @@ test.skipIf(!tmuxAvailable())(
       await session.waitForText("Approve? [y/N]", TIMEOUT);
       expect(existsSync(marker)).toBe(false);
       await session.sendText("n");
-      await session.waitForText("NOTIFICATION_ASK_PERMISSION_COMPLETE", TIMEOUT);
+      // The reply starts at the screen's top after the prompt (FXC-3850),
+      // so tmux's dead-pane line can scroll it off the pane.
+      await session.waitForScrollbackText("NOTIFICATION_ASK_PERMISSION_COMPLETE", TIMEOUT);
       await session.waitForText("__FX_EXIT_0__", TIMEOUT);
 
       expect(existsSync(tracePath)).toBe(true);
