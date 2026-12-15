@@ -458,10 +458,7 @@ fn testSession(transport: *fixtures.FakeTransport, order: []const []const u8, st
 }
 
 fn expectStarted(immediate: ?Report) !void {
-    if (immediate) |report| {
-        std.debug.print("started with an immediate {any}\n", .{report.outcome});
-        return error.TestExpectedStart;
-    }
+    if (immediate != null) return error.TestExpectedStart;
 }
 
 fn reportOf(reports: []const Report, input: live_steering.Id) !*const Report {
