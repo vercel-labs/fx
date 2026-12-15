@@ -177,6 +177,12 @@
 //!   streamed reasoning, text, or a tool call's start has `first_output_ms`,
 //!   the time from its start to that output, even when it then failed or was
 //!   cancelled. Web search calls have none of the three.
+//!   A reply that came back with status 200 but did not answer its request
+//!   has `outcome`: `interrupted` (it stopped before its finish),
+//!   `provider_failure`, or `invalid_completion`; it is a failed call. Each
+//!   send of a turn's request has `try`, its number among the sends of that
+//!   request, and a failed one has `recovered_on_try` when a later try of the
+//!   same request answered and the ring holds it.
 //!   The `network` record also has `kept_failures`, the failed calls kept
 //!   apart from the ring, at most 32, which later successful calls never
 //!   push out (0 when none failed); `session.errors` counts every failed
