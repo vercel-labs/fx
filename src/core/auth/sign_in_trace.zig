@@ -243,18 +243,28 @@ test "sign-in events from several threads at once are all counted, in order" {
         fn write(index: usize) void {
             for (0..per_writer) |n| record(.lock_wait, n % 4 == 0, "writer={d} n={d}", .{ index, n });
         }
-        /// Its buffer has one slot past the ring, so a ring that held more
-        /// than its capacity shows it.
+        /// Reads both rings in turn. Its buffer has one slot past the larger
+        /// ring, so a ring that held more than its capacity shows it.
         fn read(done: *std.atomic.Value(bool), ordered: *std.atomic.Value(bool)) void {
-            var events: [ring_capacity + 1]Event = undefined;
+            var events: [@max(ring_capacity, failure_ring_capacity) + 1]Event = undefined;
             while (!done.load(.acquire)) {
-                const count = snapshot(&events);
-                if (count > ring_capacity) ordered.store(false, .release);
-                if (count < 2) continue;
-                for (1..@min(count, ring_capacity)) |i| {
-                    if (events[i].sequence <= events[i - 1].sequence) ordered.store(false, .release);
+                if (!holdsInOrder(events[0..snapshot(&events)], ring_capacity)) ordered.store(false, .release);
+                const kept = events[0..snapshotFailures(&events)];
+                if (!holdsInOrder(kept, failure_ring_capacity)) ordered.store(false, .release);
+                for (kept[0..@min(kept.len, failure_ring_capacity)]) |event| {
+                    if (!event.failed) ordered.store(false, .release);
                 }
             }
+        }
+        /// Whether a snapshot of a ring of `capacity` holds at most that
+        /// many events, each newer than the one before it.
+        fn holdsInOrder(events: []const Event, capacity: usize) bool {
+            if (events.len > capacity) return false;
+            if (events.len < 2) return true;
+            for (1..events.len) |i| {
+                if (events[i].sequence <= events[i - 1].sequence) return false;
+            }
+            return true;
         }
     };
     var done: std.atomic.Value(bool) = .init(false);
@@ -278,9 +288,12 @@ test "sign-in events from several threads at once are all counted, in order" {
     // left running can add its events, so the counts are lower bounds.
     try std.testing.expect(total() >= writers * per_writer);
     try std.testing.expect(failureCount() >= writers * per_writer / 4);
-    var events: [ring_capacity]Event = undefined;
+    // One slot past the larger ring, as the reader's.
+    var events: [@max(ring_capacity, failure_ring_capacity) + 1]Event = undefined;
     try std.testing.expectEqual(@as(usize, ring_capacity), snapshot(&events));
     try std.testing.expect(events[ring_capacity - 1].sequence >= writers * per_writer);
+    try std.testing.expectEqual(@as(usize, failure_ring_capacity), snapshotFailures(&events));
+    for (events[0..failure_ring_capacity]) |event| try std.testing.expect(event.failed);
 }
 
 test "sign-in events cut a long detail on a character boundary" {

@@ -11,6 +11,7 @@
 //!   {"v":1,"token":"<64 hex digits>","op":"help","tool":"mcp_linear_list_issues"}
 //!   {"v":1,"token":"<64 hex digits>","op":"hello"}
 //!   {"v":1,"token":"<64 hex digits>","op":"info"}
+//!   {"v":1,"token":"<64 hex digits>","op":"status","text":"linking 3/7"}
 //!
 //! and the bridge answers with one header line and the bytes it announces:
 //!
@@ -111,11 +112,14 @@ pub const Operation = union(enum) {
     /// `hello`'s answer and the session and agent the token's command acts
     /// for (`mcp_call.ContextOp.info`).
     info,
+    /// Sets the status line of the token's command to the text, which the
+    /// bridge cleans; empty clears it (`mcp_call.ContextOp.status`).
+    status: []const u8,
 
     /// The lookup this operation is, or null for a call or a context op.
     pub fn lookup(self: Operation) ?capability_mod.Lookup {
         return switch (self) {
-            .call, .hello, .info => null,
+            .call, .hello, .info, .status => null,
             .list => |server| .{ .list = server },
             .search => |query| .{ .search = query },
             .help => |tool| .{ .help = tool },
@@ -129,6 +133,7 @@ pub const Operation = union(enum) {
         return switch (self) {
             .hello => .hello,
             .info => .info,
+            .status => .status,
             .call, .list, .search, .help => null,
         };
     }
@@ -138,7 +143,7 @@ pub const Operation = union(enum) {
         return switch (self) {
             .call => |value| value.tool,
             .list, .search, .help => |text| text,
-            .hello, .info => "",
+            .hello, .info, .status => "",
         };
     }
 };
@@ -181,12 +186,19 @@ pub fn parseRequest(arena: Allocator, line: []const u8) RequestError!Request {
         .help => .{ .help = try nonEmptyString(object, "tool") },
         .hello => .hello,
         .info => .info,
+        .status => .{ .status = try stringField(object, "text") },
     };
     return .{
         .version = @intCast(version.integer),
         .token = parseToken(token.string),
         .operation = operation,
     };
+}
+
+fn stringField(object: std.json.ObjectMap, key: []const u8) RequestError![]const u8 {
+    const value = object.get(key) orelse return error.MalformedRequest;
+    if (value != .string) return error.MalformedRequest;
+    return value.string;
 }
 
 fn nonEmptyString(object: std.json.ObjectMap, key: []const u8) RequestError![]const u8 {
@@ -209,6 +221,7 @@ pub fn writeRequest(writer: *std.Io.Writer, token: mcp_call.Token, operation: Op
         .list => |server| try writeField(writer, "server", server),
         .search => |query| try writeField(writer, "query", query),
         .help => |tool| try writeField(writer, "tool", tool),
+        .status => |text| try writeField(writer, "text", text),
         .hello, .info => {},
     }
     try writer.writeAll("}\n");
@@ -455,6 +468,26 @@ test "a reply header nested 65 levels is malformed" {
     try std.testing.expectError(error.MalformedReply, parseHeader(arena_state.allocator(), headerNested(65)));
 }
 
+test "status carries its text, an empty one too, and is a context request; a status with no text or a text that is no string is malformed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const token: mcp_call.Token = @splat(0x03);
+    for ([_][]const u8{ "linking 3/7", "", "quote \" and \u{1b}[31m" }) |text| {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try writeRequest(&out.writer, token, .{ .status = text });
+        const line = out.written();
+        const parsed = try parseRequest(arena, line[0 .. line.len - 1]);
+        try std.testing.expectEqualStrings(text, parsed.operation.status);
+        try std.testing.expectEqual(mcp_call.ContextOp.status, parsed.operation.context().?);
+        try std.testing.expect(parsed.operation.lookup() == null);
+    }
+    const prefix = "{\"v\":1,\"token\":\"" ++ text_utils.repeat("03", 32) ++ "\",\"op\":\"status\"";
+    try std.testing.expectError(error.MalformedRequest, parseRequest(arena, prefix ++ "}"));
+    try std.testing.expectError(error.MalformedRequest, parseRequest(arena, prefix ++ ",\"text\":7}"));
+    try std.testing.expectError(error.MalformedRequest, parseRequest(arena, prefix ++ ",\"text\":null}"));
+}
+
 test "a reply header nested 64 levels still parses" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -471,6 +504,8 @@ test "fx mcp call's request and reply lines parse or are refused on fuzzed bytes
             "{\"v\":1,\"token\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"op\":\"help\",\"tool\":\"mcp_s_t\"}",
             "{\"v\":1,\"token\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"op\":\"hello\"}",
             "{\"v\":1,\"token\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"op\":\"info\"}",
+            "{\"v\":1,\"token\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"op\":\"status\",\"text\":\"linking 3/7\"}",
+            "{\"v\":1,\"token\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"op\":\"status\",\"text\":\"\"}",
             callLine(nestedArguments(128)),
             callLine(nestedArguments(300)),
             callLine(nestedArguments(129)),
@@ -489,8 +524,9 @@ test "every saved input of the mcp_call_wire_lines fuzz target starts with the l
 const fuzz_wire_line_bytes = 4096;
 
 /// Whatever the bytes, `parseRequest` and `parseHeader` each return a value or refuse, and never panic.
-/// A call that parses keeps arguments that are a JSON object within the limit. A header that parses
-/// writes back to the same status, reason, byte count, and too-large mark.
+/// A call that parses keeps arguments that are a JSON object within the limit. A status that parses
+/// writes back to the same text. A header that parses writes back to the same status, reason, byte
+/// count, and too-large mark.
 fn fuzzWireLines(_: void, smith: *std.testing.Smith) !void {
     var buffer: [fuzz_wire_line_bytes]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
@@ -505,6 +541,12 @@ fn fuzzWireLines(_: void, smith: *std.testing.Smith) !void {
                 const arguments = try std.json.parseFromSliceLeaky(std.json.Value, arena, call.arguments_json, .{});
                 try std.testing.expect(arguments == .object);
                 try std.testing.expect(!json_depth.exceedsDepth(call.arguments_json, max_arguments_depth));
+            },
+            .status => |text| {
+                var out: std.Io.Writer.Allocating = .init(arena);
+                try writeRequest(&out.writer, request.token orelse @splat(0), .{ .status = text });
+                const again = try parseRequest(arena, out.written()[0 .. out.written().len - 1]);
+                try std.testing.expectEqualStrings(text, again.operation.status);
             },
             else => {},
         }
