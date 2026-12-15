@@ -2095,10 +2095,13 @@ for (
       // The recalled image carries its bytes, checked against its digest, so
       // the file fx captured it into is never read again (D84).
       scenario.damage(historyImageSnapshotPath(before));
+      // The sent prompt stays in the transcript with the composer's bar, so
+      // only the composer's own row shows the recall, with the image under
+      // a fresh id.
+      const recalled = (pane: string) => lastComposerLine(pane) === "┃ [Image 2] remember image";
+      expect(recalled(await active.capturePane())).toBe(false);
       await active.sendKeys("Up");
-      // The sent prompt stays in the transcript as "┃ [Image 1] remember image",
-      // so only the composer's own row proves the recall, under a fresh id.
-      await active.waitForPane((pane) => lastComposerLine(pane) === "┃ [Image 2] remember image", TIMEOUT);
+      await active.waitForPane(recalled, TIMEOUT);
 
       expect(active.isAlive()).toBe(true);
       expect(readFileSync(stderrPath!, "utf8")).toBe("");
@@ -2131,13 +2134,13 @@ tmuxTest(
       TIMEOUT,
     );
 
+    // The sent prompt stays in the transcript with the composer's bar, so
+    // only the composer's own row shows the recall.
+    const recalled = (pane: string) =>
+      lastComposerLine(pane) === "┃ review history skill" && !composerContains(pane, "review · workspace .fx");
+    expect(recalled(await active.capturePane())).toBe(false);
     await active.sendKeys("Up");
-    await active.waitForPane(
-      (pane) =>
-        lastComposerLine(pane) === "┃ review history skill" &&
-        !composerContains(pane, "review · workspace .fx"),
-      TIMEOUT,
-    );
+    await active.waitForPane(recalled, TIMEOUT);
     await active.sendKeys("Enter");
     await waitForGatewayRequest(2);
 

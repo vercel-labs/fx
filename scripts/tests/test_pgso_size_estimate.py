@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -572,6 +573,25 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(NIGHT_SHA, payload["nightly_sha"])
             self.assertIn("aarch64-linux", payload["targets"])
             self.assertGreater(payload["targets"]["aarch64-linux"]["ratio"], 0.4)
+
+    def test_an_unwritable_output_json_keeps_the_estimate(self) -> None:
+        # The deep review of #6341: a failed write of the optional file
+        # replaced the whole estimate with a skip.
+        gh, _ = fake_gh(nightly_answers())
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-est-json-") as tmp:
+            root = pathlib.Path(tmp)
+            binary = root / "fx"
+            with binary.open("wb") as stream:
+                stream.truncate(16_900_000)
+            out_json = root / "estimate.json"
+            out_json.mkdir()
+            printed = io.StringIO()
+            with contextlib.redirect_stdout(printed):
+                lines, annotations = estimator.estimate_report(REPO, "aarch64-linux", binary, gh, output_json=out_json)
+            self.assertFalse(any(line.startswith("Skipped:") for line in lines), lines)
+            self.assertIn("- macOS arm64: about 8.514 MiB", "\n".join(lines))
+            self.assertEqual(1, len(annotations))
+            self.assertIn("::notice title=PGSO size estimate::could not write", printed.getvalue())
 
     def test_binary_size_runs_this_test(self) -> None:
         self.assertIn("scripts.tests.test_pgso_size_estimate", self.workflow)
