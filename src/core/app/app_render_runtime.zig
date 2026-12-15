@@ -2308,7 +2308,9 @@ pub fn Runtime(comptime App: type) type {
                     .screen_theme = screen_theme,
                     .keep_terminal_background = keep_terminal_background,
                     .trace_counters = if (frame_diff_trace) &counters else null,
-                    .checkpoint = checkpoint,
+                    // Only a frame that writes history into scrollback is
+                    // long enough to stop for a key before its write.
+                    .checkpoint = if (document_append.bytes.len > 0) checkpoint else null,
                     .observation = .{
                         .observer = &presentation_shell.ui_observer,
                         .row_provenance = observation_rows,
