@@ -1026,10 +1026,16 @@ test "direct output budget synchronizes concurrent producers and has one trip ow
         }
     };
     var threads: [32]std.Thread = undefined;
-    for (&threads) |*thread| {
-        thread.* = try std.Thread.spawn(.{}, Producer.run, .{ &budget, &trip_owners });
+    {
+        // Joins every started thread, a failed spawn included, before the
+        // values they point at go away.
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&threads) |*thread| {
+            thread.* = try std.Thread.spawn(.{}, Producer.run, .{ &budget, &trip_owners });
+            started += 1;
+        }
     }
-    for (threads) |thread| thread.join();
 
     try std.testing.expectEqual(@as(usize, 16), budget.admitted);
     try std.testing.expect(budget.tripped);
