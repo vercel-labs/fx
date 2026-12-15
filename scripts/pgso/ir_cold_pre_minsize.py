@@ -66,6 +66,7 @@ from scripts.pgso.model import (
 from scripts.zig_imports import display, show_error
 
 MAX_SMALL_CALLEE_INSNS = 150
+PROFILE_SUMMARY_CUTOFF_COLD = 600_000
 ATTR_INDEX_FUNCTION = 0xFFFFFFFF
 
 RESUME_FULL_TRANSCRIPT_KEEP_PREFIXES: tuple[str, ...] = (
@@ -199,6 +200,70 @@ def profiled_function_names(proftext: str) -> set[str]:
         else:
             idx += 1
     return names
+
+
+def profile_hot_function_names(
+    proftext: str,
+    *,
+    cutoff: int = PROFILE_SUMMARY_CUTOFF_COLD,
+) -> set[str]:
+    """Return profiled functions whose max counter is at or above LLVM's cold cutoff.
+
+    Synthetic histogram padding records (`__fx_profile_summary.*` and
+    `__pgso_cold_pad_*`) contribute to the global cutoff threshold, as LLVM's
+    `ProfileSummary` does, but are never returned as function names.
+    """
+    lines = proftext.splitlines()
+    total_lines = len(lines)
+    all_counters: list[int] = []
+    function_peaks: list[tuple[str, int]] = []
+    idx = 0
+    while idx < total_lines:
+        stripped = lines[idx].strip()
+        if (
+            stripped
+            and not stripped.startswith("#")
+            and idx + 5 < total_lines
+            and lines[idx + 1].startswith("# Func Hash:")
+            and lines[idx + 3].startswith("# Num Counters:")
+            and lines[idx + 5].startswith("# Counter Values:")
+        ):
+            try:
+                num_counters = int(lines[idx + 4].strip())
+                raw_counts = lines[idx + 6 : idx + 6 + num_counters]
+                if num_counters <= 0 or len(raw_counts) != num_counters:
+                    idx += 2
+                    continue
+                counters = [int(value.strip()) for value in raw_counts]
+            except ValueError:
+                idx += 2
+                continue
+            all_counters.extend(counters)
+            fn_name = stripped.split(";", 1)[-1] if ";" in stripped else stripped
+            if ":" in fn_name:
+                fn_name = fn_name.split(":", 1)[-1]
+            if not fn_name.startswith(("__fx_profile_summary.", "__pgso_cold_pad_")):
+                function_peaks.append((fn_name, max(counters)))
+            idx += 6 + num_counters
+        else:
+            idx += 1
+    total_count = sum(all_counters)
+    if total_count <= 0:
+        return set()
+    all_counters.sort(reverse=True)
+    target = (total_count * cutoff + 999_999) // 1_000_000
+    accumulated = 0
+    cold_threshold = all_counters[-1]
+    for value in all_counters:
+        accumulated += value
+        if accumulated >= target:
+            cold_threshold = value
+            break
+    return {
+        fn_name
+        for fn_name, peak in function_peaks
+        if peak > 0 and peak >= cold_threshold
+    }
 
 
 def invert_call_graph(callees: Mapping[str, Iterable[str]]) -> dict[str, set[str]]:

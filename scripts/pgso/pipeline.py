@@ -18,6 +18,7 @@ T = TypeVar("T")
 
 from scripts import zig_verbose
 from scripts.pgso.ir_cold_pre_minsize import (
+    PROFILE_SUMMARY_CUTOFF_COLD,
     apply_warning_round_update,
     check_profile_summary_equal,
     classify_unprofiled_bench_inlined,
@@ -26,6 +27,7 @@ from scripts.pgso.ir_cold_pre_minsize import (
     extract_return_path_warning_functions,
     initial_cold_mark,
     invert_call_graph,
+    profile_hot_function_names,
     profiled_function_names,
     require_zero_hash_warnings,
     select_hot_diff_unmark_targets,
@@ -124,7 +126,7 @@ USE_FLAGS = (
     "--disable-vp",
     "-pgo-kind=pgo-instr-use-pipeline",
     "-pgo-cold-func-opt=minsize",
-    "-profile-summary-cutoff-cold=600000",
+    f"-profile-summary-cutoff-cold={PROFILE_SUMMARY_CUTOFF_COLD}",
     f"-passes={PROFILE_PREPARATION_PASSES},default<O2>,mergefunc",
 )
 
@@ -132,7 +134,7 @@ USE_POST_PREP_FLAGS = (
     "--disable-vp",
     "-pgo-kind=pgo-instr-use-pipeline",
     "-pgo-cold-func-opt=minsize",
-    "-profile-summary-cutoff-cold=600000",
+    f"-profile-summary-cutoff-cold={PROFILE_SUMMARY_CUTOFF_COLD}",
     "-passes=default<O2>,mergefunc",
 )
 
@@ -2306,6 +2308,7 @@ def _prepare_cold_pre_minsize_context(
     profile: pathlib.Path,
     protected: set[str],
     baseline_return_path_warnings: set[str],
+    fallback_hot: list[tuple[str, ...] | None] | None = None,
 ) -> _ColdPreMinsizeContext:
     """Inspect baseline and post-prep IR, extract profile text, and seed `cold_mark`."""
     base_info = _inspect_bitcode_functions(
@@ -2316,6 +2319,8 @@ def _prepare_cold_pre_minsize_context(
         "cold-pre-minsize-base-inspect.json",
     )
     base_hot = set(base_info["hot"])
+    if fallback_hot is not None:
+        fallback_hot[0] = tuple(sorted(base_hot))
     base_opt = set(base_info["optsize"])
     base_min = set(base_info["minsize"])
     baseline_symbols = _defined_external_symbols(
@@ -2364,7 +2369,22 @@ def _prepare_cold_pre_minsize_context(
         orig_summary = _profile_summary_text(
             toolchain, paths, profile, "cold-pre-minsize-summary-orig.json"
         )
-        profiled_names = profiled_function_names(read_text(orig_proftext, "merged text profile"))
+        proftext = read_text(orig_proftext, "merged text profile")
+        profiled_names = profiled_function_names(proftext)
+        # Keep functions whose own profile count meets LLVM's cold cutoff out
+        # of `cold_mark`: an inlined hot helper reached from a cold wrapper
+        # through a larger hot caller must never be pre-marked `minsize`.
+        profile_hot = profile_hot_function_names(proftext)
+        if profile_hot:
+            protected = protected | profile_hot
+            k_roots, cold_mark = initial_cold_mark(
+                base_hot,
+                base_opt,
+                base_min,
+                protected,
+                prep_info,
+                require_keep_prefixes=False,
+            )
     return _ColdPreMinsizeContext(
         base_hot=base_hot,
         base_opt=base_opt,
@@ -2726,6 +2746,7 @@ def _refine_cold_pre_minsize(
     shutil.rmtree(stage_dir, ignore_errors=True)
     make_folder(stage_dir, "cold pre-minsize staging folder")
     attempts_counter = [0]
+    fallback_hot: list[tuple[str, ...] | None] = [None]
     try:
         ctx = _prepare_cold_pre_minsize_context(
             toolchain,
@@ -2735,6 +2756,7 @@ def _refine_cold_pre_minsize(
             profile=profile,
             protected=protected,
             baseline_return_path_warnings=baseline_return_path_warnings or set(),
+            fallback_hot=fallback_hot,
         )
         if not ctx.cold_mark:
             summary_record = {
@@ -2765,9 +2787,45 @@ def _refine_cold_pre_minsize(
         raise
     except PgsoError as error:
         _record_cold_pre_minsize_fallback(paths, str(error), attempts=attempts_counter[0])
-        return ()
+        if fallback_hot[0] is not None:
+            return fallback_hot[0]
+        return _inspect_hot_functions(toolchain, paths)
     finally:
         shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+def _inspect_hot_functions(toolchain: Toolchain, paths: PipelinePaths) -> tuple[str, ...]:
+    """Return hot `-O2` functions from `profile_use_base_bitcode` so outlining skips them."""
+    inspect_json = paths.candidate / f"{paths.binary_name}.hot-inspect.json"
+    try:
+        info = _inspect_bitcode_functions(
+            toolchain,
+            paths,
+            paths.profile_use_base_bitcode,
+            inspect_json,
+            "hot-no-outline-inspect.json",
+        )
+        result = tuple(sorted(info["hot"]))
+    except PgsoError as error:
+        # Fallback hot-list inspection is best-effort when cold pre-minsize is off.
+        one_line_reason = " ".join(str(error).split())
+        emit_progress(f"warning: hot no-outline inspection failed ({paths.selector}): {one_line_reason}")
+        try:
+            remove_file(inspect_json, "hot no-outline inspection JSON", missing_ok=True)
+        except PgsoError:
+            # Cleanup failure must not abort the fallback path.
+            pass
+        return ()
+    except BaseException as error:
+        remove_left_file(
+            inspect_json,
+            "hot no-outline inspection JSON",
+            error,
+            made=os.path.lexists(inspect_json),
+        )
+        raise
+    remove_file(inspect_json, "hot no-outline inspection JSON", missing_ok=True)
+    return result
 
 
 def _cold_pre_minsize_applied(logs_dir: pathlib.Path) -> tuple[bool, int]:
@@ -2907,19 +2965,22 @@ def apply_profile(
         if no_outline_functions is not None:
             _require_nonempty_file(no_outline_functions, "no-outline function list")
         hot_no_outline: tuple[str, ...] = ()
-        if enable_cold_pre_minsize and (production_flags or paths.selector == "fx"):
-            hot_no_outline = _refine_cold_pre_minsize(
-                toolchain,
-                paths,
-                seed_input=profile_use_input or paths.bitcode,
-                profile=profile,
-                opt_size_functions=opt_size_functions if listed.strip() else None,
-                no_outline_functions=no_outline_functions,
-                no_merge_functions=no_merge_functions,
-                baseline_return_path_warnings=extract_return_path_warning_functions(
-                    profile_use.stderr
-                ),
-            )
+        if production_flags or paths.selector == "fx":
+            if enable_cold_pre_minsize:
+                hot_no_outline = _refine_cold_pre_minsize(
+                    toolchain,
+                    paths,
+                    seed_input=profile_use_input or paths.bitcode,
+                    profile=profile,
+                    opt_size_functions=opt_size_functions if listed.strip() else None,
+                    no_outline_functions=no_outline_functions,
+                    no_merge_functions=no_merge_functions,
+                    baseline_return_path_warnings=extract_return_path_warning_functions(
+                        profile_use.stderr
+                    ),
+                )
+            else:
+                hot_no_outline = _inspect_hot_functions(toolchain, paths)
     except BaseException as error:
         # The first error stays the one raised; a staged module left behind
         # is noted on it, when ir_size made it or it is still to be seen. A
