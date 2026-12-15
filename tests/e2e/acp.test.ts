@@ -3564,7 +3564,7 @@ function noticeWrongLanguageReply() {
   ]);
 }
 
-const PROVIDER_ERROR_TEXT = "invalid_request_error: ACP_TURN_ENDING_PROVIDER_ERROR";
+const PROVIDER_ERROR_TEXT = `The provider refused the request to ${FAKE_GATEWAY_MODEL}.\n└ invalid_request_error: ACP_TURN_ENDING_PROVIDER_ERROR`;
 const LANGUAGE_FAILURE_TEXT =
   "The model answered in a different language.\n└ Retry, or name the language in your message.";
 

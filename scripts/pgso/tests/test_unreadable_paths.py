@@ -502,7 +502,7 @@ class UnreadablePathTests(unittest.TestCase):
     def llvm_tree(self) -> pathlib.Path:
         llvm_bin = self.root / "llvm" / "bin"
         llvm_bin.mkdir(parents=True)
-        for name in ("opt", "llc", "llvm-profdata", "llvm-ar", "llvm-nm", "llvm-link", "llvm-split", "llvm-dis", "llvm-objdump", "clang"):
+        for name in ("opt", "llc", "llvm-mc", "llvm-profdata", "llvm-ar", "llvm-nm", "llvm-link", "llvm-split", "llvm-dis", "llvm-objdump", "clang"):
             (llvm_bin / name).write_text("#!/bin/sh\n", encoding="utf-8")
             (llvm_bin / name).chmod(0o755)
         (self.root / "llvm" / "lib").mkdir()
