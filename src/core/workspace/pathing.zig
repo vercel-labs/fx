@@ -102,6 +102,24 @@ pub fn directoryIdentity(
     return fileIdentity(try descriptorDevice(dir.handle), stat);
 }
 
+/// The identity of the file that `path` names, through any symlinks. Its device, inode, and
+/// kind come from one stat, so they describe one file, and the path is never opened.
+pub fn pathIdentity(path: []const u8) std.Io.Dir.StatFileError!file_mutation_contract.FileIdentity {
+    const io = io_mod.getIo();
+    const cwd = std.Io.Dir.cwd();
+    switch (builtin_mod.target.os.tag) {
+        .linux => {
+            const statx = try io_mod.linuxStatx(io, cwd.handle, path, true);
+            return fileIdentity(linuxDevice(statx.dev_major, statx.dev_minor), try std.Io.Threaded.statFromLinux(&statx));
+        },
+        .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => {
+            const native = try io_mod.posixStat(io, cwd.handle, path, true);
+            return fileIdentity(darwinDevice(native.dev), std.Io.Threaded.statFromPosix(&native));
+        },
+        else => return fileIdentity(0, try io_mod.statFile(cwd, path, .{})),
+    }
+}
+
 pub fn descriptorDevice(handle: std.Io.File.Handle) FileIdentityError!u64 {
     return switch (builtin_mod.target.os.tag) {
         .linux => blk: {
@@ -128,8 +146,7 @@ pub fn descriptorDevice(handle: std.Io.File.Handle) FileIdentityError!u64 {
             while (true) {
                 var native = std.mem.zeroes(std.c.Stat);
                 switch (std.c.errno(std.c.fstat(handle, &native))) {
-                    // Darwin's dev_t is a signed i32 (devfs reports negative values), so widen its bits.
-                    .SUCCESS => break :blk @as(u32, @bitCast(native.dev)),
+                    .SUCCESS => break :blk darwinDevice(native.dev),
                     .INTR => {},
                     .NOMEM => return error.SystemResources,
                     .MFILE => return error.ProcessFdQuotaExceeded,
@@ -182,8 +199,7 @@ pub fn directoryEntryDevice(
                     &native,
                     std.c.AT.SYMLINK_NOFOLLOW,
                 ))) {
-                    // Darwin's dev_t is a signed i32 (devfs reports negative values), so widen its bits.
-                    .SUCCESS => break :blk @as(u32, @bitCast(native.dev)),
+                    .SUCCESS => break :blk darwinDevice(native.dev),
                     .INTR => {},
                     .NOMEM => return error.SystemResources,
                     .MFILE => return error.ProcessFdQuotaExceeded,
@@ -194,6 +210,11 @@ pub fn directoryEntryDevice(
         },
         else => 0,
     };
+}
+
+/// Darwin's dev_t is a signed i32 (devfs reports negative values), so widen its bits.
+fn darwinDevice(dev: std.c.dev_t) u64 {
+    return @as(u32, @bitCast(dev));
 }
 
 fn linuxDevice(major: u32, minor: u32) u64 {
