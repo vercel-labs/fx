@@ -110,7 +110,7 @@ fx prints into your terminal's scrollback instead of taking over the screen, so 
    ./zig-out/bin/fx replay /tmp/bug.fxtape --golden /tmp/bug.txt
    ```
 
-   `--golden` writes the final screen to a file that you can check in as the expected result.
+   `--golden` writes the final screen to a file that you can check in as the expected result. `--cells` prints the final screen as JSON, with each row's styled runs, the cursor, and the terminal modes.
 
 When a tmux test or a tape exposes a bug, reproduce it as a Zig unit test before you fix it, so the fix lands with its regression test.
 

@@ -217,6 +217,7 @@ const replay_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--frames", .description = "Render each captured frame" },
     .{ .flag = "--golden <path>", .description = "Write the final rendered grid to a file" },
     .{ .flag = "--frames-dir <path>", .description = "Write rendered frames to a directory" },
+    .{ .flag = "--cells", .description = "Print the final screen's text, styles, cursor, and modes as JSON" },
     json_option,
 };
 
@@ -625,7 +626,7 @@ const top_level_specs_src = [_]TopLevelSpec{
     .{
         .kind = .replay,
         .token = "replay",
-        .usage = "replay <tape> [--frames] [--json] [--golden <path>] [--frames-dir <path>]",
+        .usage = "replay <tape> [--frames] [--json] [--cells] [--golden <path>] [--frames-dir <path>]",
         .summary = "Replay a recorded terminal session",
         .hidden_from_top_level_help = true,
         .options = &replay_option_docs,
