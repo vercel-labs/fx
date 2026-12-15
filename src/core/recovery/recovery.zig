@@ -779,6 +779,7 @@ fn compactAndSend(state: *State, now_ms: u64) Plan {
 }
 
 fn askDailyLimit(state: *State, reset_after_ms: ?u32, now_ms: u64) Plan {
+    noteCause(state, .daily_limit, null);
     state.phase = .need_user;
     state.need = .daily_limit;
     state.flowing = false;
@@ -790,6 +791,7 @@ fn askDailyLimit(state: *State, reset_after_ms: ?u32, now_ms: u64) Plan {
 
 fn askUser(state: *State, need: Status.Need, now_ms: u64) Plan {
     if (need == .sign_in) return askSignIn(state, now_ms);
+    noteCause(state, needCause(need), null);
     state.phase = .need_user;
     state.need = need;
     state.flowing = false;
@@ -824,6 +826,7 @@ fn askSignIn(state: *State, now_ms: u64) Plan {
 /// Waits for the sign-in again after one of the wait's own resends failed.
 /// It keeps the wait's start, so the status counts the whole wait.
 fn waitForSignInAgain(state: *State, now_ms: u64) Plan {
+    noteCause(state, .sign_in, null);
     state.wait_until_ms = now_ms +| sign_in_poll_ms;
     state.phase = .need_user;
     state.need = .sign_in;
@@ -886,6 +889,21 @@ fn resendAfterSignIn(state: *State, now_ms: u64) Plan {
     state.need = null;
     state.retry_label = .after_sign_in;
     return sendNow(state, now_ms, .{});
+}
+
+/// The failure a question waits on. Every question records it, so the saved
+/// record names the wait it holds and never an earlier failure, such as a
+/// send fx could not make, which a relaunch sends by itself
+/// (`tests/tla/recovery/Recovery.tla` NotSentResendsOnRelaunch).
+fn needCause(need: Status.Need) Failure.Kind {
+    return switch (need) {
+        .sign_in => .sign_in,
+        .quota => .quota,
+        .content_filter => .content_filter,
+        .rejected => .rejected,
+        .too_long => .too_long,
+        .daily_limit => .daily_limit,
+    };
 }
 
 /// Records the failure the status line names, with fx's own words for it
@@ -2466,6 +2484,36 @@ test "a relaunch sends a request fx could not send once by itself, and asks agai
         const again = step(&resumed, .{ .failed = .{ .kind = .not_sent, .cause_text = "invalid gateway url" } }, 21_000);
         try testing.expect(again.send == null);
         try testing.expectEqual(Status.Kind.need_user, again.status.?.kind);
+    }
+}
+
+test "a question after a send fx could not make is asked again on relaunch, never sent by itself" {
+    const later_failures = [_]Failure{
+        .{ .kind = .rejected },
+        .{ .kind = .quota },
+        .{ .kind = .sign_in },
+        .{ .kind = .daily_limit },
+        .{ .kind = .too_long },
+    };
+    for (later_failures) |later| {
+        var state: State = .{};
+        _ = startNew(&state, 10_000, false);
+        // A request too long asks only once it went out compacted.
+        if (later.kind == .too_long) _ = step(&state, .{ .failed = .{ .kind = .too_long } }, 10_500);
+        _ = step(&state, .{ .failed = .{ .kind = .not_sent, .cause_text = "invalid gateway url" } }, 11_000);
+        try testing.expect(step(&state, .user_continue, 12_000).send != null);
+        const asked = step(&state, .{ .failed = later }, 13_000);
+        try testing.expect(asked.send == null);
+        try testing.expect(waitsForUser(&state));
+        for ([_]Record{ asked.save.?, step(&state, .closing, 14_000).save.? }) |saved| {
+            var resumed: State = .{};
+            const relaunch = step(&resumed, .{ .start = .{ .resume_from = saved } }, 20_000);
+            testing.expect(relaunch.send == null) catch |err| {
+                std.debug.print("a relaunch sent the request that waited on {s}\n", .{@tagName(later.kind)});
+                return err;
+            };
+            try testing.expect(waitsForUser(&resumed));
+        }
     }
 }
 

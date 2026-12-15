@@ -1316,7 +1316,7 @@ test.skipIf(!tmuxAvailable())(
         });
         const resumed = await waitForScrollbackMarkers(
           active,
-          [`* session resumed: ${title}`, marker],
+          [`» session resumed: ${title}`, marker],
           TIMEOUT,
         );
         expect(resumed).toContain(marker);
@@ -2423,7 +2423,7 @@ test.skipIf(!tmuxAvailable())(
       expect(compact).not.toContain(stderrTail);
 
       await active.sendText("/allowlist");
-      await active.waitForText("* allowlist: effective", TIMEOUT);
+      await active.waitForText("» allowlist: effective", TIMEOUT);
       expect(active.paneStatus()).toEqual({ dead: false, status: null });
       const sessionId = sessionIdFromHome(home);
 
@@ -5301,7 +5301,7 @@ test.skipIf(!tmuxAvailable())(
 
       await contender.sendKeys("Enter");
       const resumed = await waitForScrollback(contender, savedMarker);
-      expect(resumed).toContain(`* session resumed: ${savedTitle}`);
+      expect(resumed).toContain(`» session resumed: ${savedTitle}`);
       expect(resumed).not.toContain("session forked");
       await waitForSessionPickerClosed(contender);
       expect(rootSessionIds(home)).toEqual([id]);
@@ -5374,7 +5374,7 @@ test.skipIf(!tmuxAvailable())(
 
       await contender.sendLiteralText("f");
       const forked = await waitForScrollback(contender, savedMarker);
-      expect(forked).toContain("* session forked:");
+      expect(forked).toContain("» session forked:");
       expect(forked).toContain(`fx --resume ${id}`);
       await waitForSessionPickerClosed(contender);
       const roots = rootSessionIds(home);
@@ -5494,7 +5494,7 @@ test.skipIf(!tmuxAvailable())(
 
       await contender.sendKeys("Enter");
       const resumed = await waitForScrollback(contender, savedMarker);
-      expect(resumed).toContain(`* session resumed: ${savedTitle}`);
+      expect(resumed).toContain(`» session resumed: ${savedTitle}`);
       expect(resumed).toContain(savedMarker);
       expect(resumed).not.toContain("SessionBusy");
       await waitForSessionPickerClosed(contender);
@@ -8073,7 +8073,7 @@ test.skipIf(!tmuxAvailable())(
         `(\x1b[4m\x1b]8;;https://fx.sh/changelog#v${version}\x1b\\notes\x1b[0m`,
       );
       expect(noticeEscapes).toContain("\x1b]8;;\x1b\\)");
-      expect(resumed).not.toContain("* session resumed:");
+      expect(resumed).not.toContain("» session resumed:");
       expect(resumed).not.toMatch(/[*✓!✗⊘i] session: resumed:/);
 
       const argvLines = readFileSync(argvLogPath, "utf8").trim().split("\n");
@@ -13678,7 +13678,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("Restart fx there?", TIMEOUT);
       await active.sendLiteralText("n");
       const resumed = await waitForScrollback(active, workspaceBMarker);
-      expect(resumed).toContain("* session resumed: Save the workspace B transcript.");
+      expect(resumed).toContain("» session resumed: Save the workspace B transcript.");
       expect(resumed).toContain(workspaceBMarker);
       expect(resumed).not.toContain(workspaceAMarker);
       expect(active.isPaneAlive()).toBe(true);
@@ -14024,7 +14024,7 @@ test.skipIf(!tmuxAvailable())(
       );
       await active.sendKeys("Enter");
       const resumed = await waitForSessionPickerClosed(active);
-      expect(resumed).toContain(`* session resumed: Save ${savedMarkers[0]!}.`);
+      expect(resumed).toContain(`» session resumed: Save ${savedMarkers[0]!}.`);
       expect(resumed).toContain(savedMarkers[0]!);
 
       await active.sendText("/resume");
@@ -14032,10 +14032,10 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("Escape");
       const afterEscape = await waitForSessionPickerClosed(active);
       expect(await active.captureFullScrollback()).toContain(
-        `* session resumed: Save ${savedMarkers[0]!}.`,
+        `» session resumed: Save ${savedMarkers[0]!}.`,
       );
       expect(afterEscape).toContain(savedMarkers[0]!);
-      expect(afterEscape).not.toContain(`* session resumed: Save ${savedMarkers[10]!}.`);
+      expect(afterEscape).not.toContain(`» session resumed: Save ${savedMarkers[10]!}.`);
       expect(afterEscape).not.toContain(savedMarkers[10]!);
 
       await active.sendText("/resume");
@@ -14051,7 +14051,7 @@ test.skipIf(!tmuxAvailable())(
       );
       await active.sendKeys("Enter");
       const secondResume = await waitForSessionPickerClosed(active);
-      expect(secondResume).toContain(`* session resumed: Save ${savedMarkers[10]!}.`);
+      expect(secondResume).toContain(`» session resumed: Save ${savedMarkers[10]!}.`);
       expect(active.isPaneAlive()).toBe(true);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
@@ -15548,7 +15548,7 @@ test.skipIf(!tmuxAvailable())(
       const pane = await active.waitForText("RESUMED_ANSWER_7310", TIMEOUT);
       expect(pane).toContain("Resuming the interrupted request");
       // The killed turn reads as stopped, not as a failure.
-      expect(pane).toContain("⚠ fx stopped before this turn finished");
+      expect(pane).toContain("! fx stopped before this turn finished");
       expect(pane).not.toContain("✗ Failed");
       // The note is for the model; the transcript never shows it.
       expect(pane).not.toContain(RESUME_NOTE);
@@ -15908,11 +15908,11 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       const scrollback = await active.waitForStableScrollback((s) => s.includes(answer));
       const expectedRows = [
-        "* session resumed: Plan the trip.",
+        "» session resumed: Plan the trip.",
         "┃ Plan the trip.",
         "● Ran echo · 3 calls",
-        "⚠ fx stopped before this turn finished",
-        "* session: Resuming the interrupted request",
+        "! fx stopped before this turn finished",
+        "» session: Resuming the interrupted request",
         answer,
       ];
       let previousIndex = -1;
@@ -16455,7 +16455,7 @@ test.skipIf(!tmuxAvailable())(
       const pane = await active.capturePane();
       expect(pane).not.toContain(LOOP_NOTICE);
       // A closed window reads as stopped, not as cancelled.
-      expect(pane).toContain("⚠ fx stopped before this turn finished");
+      expect(pane).toContain("! fx stopped before this turn finished");
       expect(pane).not.toContain("⊘ Cancelled");
       expect(readFileSync(third.stderrPath, "utf8")).toBe("");
     } finally {
@@ -19343,8 +19343,8 @@ const endedTurnCases: Array<{
       { type: "finish", finishReason: { unified: "error" } },
     ]),
     end: async (session, prompt) => {
-      // The prompt goes back to the composer, as before.
-      await session.waitForPane((pane) => pane.includes("Request failed") && pane.includes(`┃ ${prompt}`) && turnSettled(pane), TIMEOUT);
+      // The provider's refusal ends the turn, and the prompt goes back to the composer, as before.
+      await session.waitForPane((pane) => pane.includes("The provider refused the request to") && pane.includes(`┃ ${prompt}`) && turnSettled(pane), TIMEOUT);
       await session.sendKeys("C-u");
       await session.waitForComposer(TIMEOUT);
     },

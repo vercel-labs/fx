@@ -135,10 +135,13 @@ def crossings(root: pathlib.Path) -> list[Crossing]:
                 real = None if target is None else real_path(resolved, target)
             except ImportPathError as error:
                 raise CheckError(f"{source}:{line}: {error}") from None
-            if target is None or target in seen:
+            if target is None:
+                continue
+            key = real if real is not None else target
+            if key in seen:
                 continue
             if target.startswith(rule.targets) or (real is not None and real.startswith(rule.targets)):
-                seen.add(target)
+                seen.add(key)
                 found.append(Crossing(source, line, target))
     return found
 
@@ -173,7 +176,7 @@ def check(root: pathlib.Path, write: bool = False) -> Result:
     try:
         baseline = count_baseline.read(root, BASELINE)
     except count_baseline.BaselineError as error:
-        return Result([str(error)], [])
+        return Result([display(str(error))], [])
     now = totals(counts)
     if baseline is None:
         if write:
