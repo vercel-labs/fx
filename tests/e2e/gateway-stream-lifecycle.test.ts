@@ -15757,6 +15757,44 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   });
 
+  test("fx ask --json suggests the offered tool closest to a name it does not know, and runs nothing", async () => {
+    const root = createFixtureRoot("close-tool-hint");
+    const tracePath = join(root.root, "trace.log");
+    writeFileSync(join(root.workspace, "notes.txt"), "alpha\n");
+    const responses = [
+      fakeGatewayToolCall("typo_1", "read_files", { path: "notes.txt" }),
+      fakeGatewayToolCall("far_1", "summon_wizard", { path: "notes.txt" }),
+      fakeGatewayFinalText("Recovered after the hint."),
+    ];
+    const gateway = startGateway(() =>
+      responses.shift() ?? new Response("unexpected request", { status: 500 })
+    );
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Read notes.txt."],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 15_000,
+        },
+      );
+      const json = parseAskJson(result.stdout);
+
+      expect(result.code).toBe(0);
+      expect(json.final_output).toBe("Recovered after the hint.");
+      expect(gateway.requestCount()).toBe(3);
+      expect(gateway.requests[1]!.body).toContain("Unsupported tool: read_files. Did you mean read_file?");
+      // A name close to no offered tool gets no guess.
+      expect(gateway.requests[2]!.body).toContain("Unsupported tool: summon_wizard\"");
+      expect(gateway.requests[2]!.body).not.toContain("Unsupported tool: summon_wizard. Did you mean");
+      // The suggestion is only a hint: fx never reads the file for the model.
+      expect(gateway.requests[2]!.body).not.toContain("alpha");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
   test("fx ask --json with context false and stdio MCP hints the shell tool when a model calls bash", async () => {
     const root = createFixtureRoot("bash-tool-hint-context-off-mcp");
     const tracePath = join(root.root, "trace.log");
