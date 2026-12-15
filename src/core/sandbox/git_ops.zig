@@ -994,13 +994,15 @@ pub fn validatePullPatch(patch_bytes: []const u8) ?[]const u8 {
 /// entry on pull (`vercel-labs/fx/227`), preventing compressed binary bombs.
 const max_binary_file_bytes: u64 = 16 * 1024 * 1024;
 
-/// Validates a unified git diff patch for pull safety (`vercel-labs/fx/197`, `vercel-labs/fx/222`, `vercel-labs/fx/227`).
+/// Validates a unified git diff patch for pull safety (`vercel-labs/fx/197`, `vercel-labs/fx/222`, `vercel-labs/fx/227`, `vercel-labs/fx/248`).
 pub fn validatePullPatchInWorktree(patch_bytes: []const u8, worktree_root: ?[]const u8) ?[]const u8 {
     if (patch_bytes.len > max_patch_bytes) return "patch exceeds maximum size limit";
 
     var seen_diff_header = false;
     var deleting_file = false;
     var in_hunk = false;
+    var hunk_old_rem: usize = 0;
+    var hunk_new_rem: usize = 0;
     var in_binary_patch = false;
     var binary_saw_literal = false;
     var total_binary_decoded: u64 = 0;
@@ -1023,6 +1025,9 @@ pub fn validatePullPatchInWorktree(patch_bytes: []const u8, worktree_root: ?[]co
                 if (in_binary_patch and !binary_saw_literal) {
                     return "patch contains a malformed binary patch without a bounded literal size";
                 }
+                if (in_hunk and !in_binary_patch and (hunk_old_rem != 0 or hunk_new_rem != 0)) {
+                    return "patch contains a truncated unified diff hunk";
+                }
                 if (validateFinishedPatchEntry(
                     worktree_root,
                     diff_a_buf[0..diff_a_len],
@@ -1042,6 +1047,8 @@ pub fn validatePullPatchInWorktree(patch_bytes: []const u8, worktree_root: ?[]co
             seen_diff_header = true;
             deleting_file = false;
             in_hunk = false;
+            hunk_old_rem = 0;
+            hunk_new_rem = 0;
             in_binary_patch = false;
             binary_saw_literal = false;
             saw_regular_mode = false;
@@ -1057,6 +1064,7 @@ pub fn validatePullPatchInWorktree(patch_bytes: []const u8, worktree_root: ?[]co
             return "patch contains unsupported non-git header lines";
         }
         if (in_binary_patch) {
+            if (line.len == 0) continue;
             if (std.mem.startsWith(u8, line, "delta ")) {
                 return "patch contains a compressed binary delta, which pull refuses to prevent unbounded expansion; use fx sandbox pull <path>";
             }
@@ -1073,6 +1081,10 @@ pub fn validatePullPatchInWorktree(patch_bytes: []const u8, worktree_root: ?[]co
                 }
                 total_binary_decoded += decoded_len;
                 binary_saw_literal = true;
+                continue;
+            }
+            if (!isValidGitBase85Line(line)) {
+                return "patch contains unexpected non-binary lines after GIT binary patch";
             }
             continue;
         }
@@ -1146,14 +1158,79 @@ pub fn validatePullPatchInWorktree(patch_bytes: []const u8, worktree_root: ?[]co
                 continue;
             }
             if (std.mem.startsWith(u8, line, "@@ ")) {
+                const counts = parseUnifiedHunkCounts(line) orelse
+                    return "patch contains a malformed unified diff hunk header";
                 in_hunk = true;
+                hunk_old_rem = counts.old_count;
+                hunk_new_rem = counts.new_count;
                 continue;
             }
+            if (line.len == 0) continue;
+            return "patch contains unsupported header lines";
+        } else {
+            // Strict unified hunk line accounting (`vercel-labs/fx/248`) so an
+            // appended traditional unified diff (`--- ...` / `+++ ...`) can never
+            // smuggle unvalidated file headers after entering the first hunk.
+            if (hunk_old_rem > 0 or hunk_new_rem > 0) {
+                if (line.len == 0) {
+                    if (hunk_old_rem > 0 and hunk_new_rem > 0) {
+                        hunk_old_rem -= 1;
+                        hunk_new_rem -= 1;
+                        continue;
+                    }
+                    return "patch contains unexpected blank line inside unified diff hunk";
+                }
+                switch (line[0]) {
+                    ' ' => {
+                        if (hunk_old_rem == 0 or hunk_new_rem == 0) {
+                            return "patch hunk context line exceeds declared hunk counts";
+                        }
+                        hunk_old_rem -= 1;
+                        hunk_new_rem -= 1;
+                        continue;
+                    },
+                    '-' => {
+                        if (hunk_old_rem == 0) {
+                            return "patch hunk removal line exceeds declared hunk counts";
+                        }
+                        hunk_old_rem -= 1;
+                        continue;
+                    },
+                    '+' => {
+                        if (hunk_new_rem == 0) {
+                            return "patch hunk addition line exceeds declared hunk counts";
+                        }
+                        hunk_new_rem -= 1;
+                        continue;
+                    },
+                    '\\' => {
+                        if (std.mem.eql(u8, line, "\\ No newline at end of file")) continue;
+                        return "patch contains unexpected backslash line inside unified diff hunk";
+                    },
+                    else => return "patch contains unexpected line inside unified diff hunk",
+                }
+            }
+            // Between hunks (or after final hunk of this git entry): only a trailing
+            // no-newline marker, the next `@@ ... @@` hunk header, or trailing empty line
+            // is permitted (`diff --git ` is handled at the top of the loop).
+            if (line.len == 0) continue;
+            if (std.mem.eql(u8, line, "\\ No newline at end of file")) continue;
+            if (std.mem.startsWith(u8, line, "@@ ")) {
+                const counts = parseUnifiedHunkCounts(line) orelse
+                    return "patch contains a malformed unified diff hunk header";
+                hunk_old_rem = counts.old_count;
+                hunk_new_rem = counts.new_count;
+                continue;
+            }
+            return "patch contains unexpected lines outside git diff hunks";
         }
     }
     if (seen_diff_header) {
         if (in_binary_patch and !binary_saw_literal) {
             return "patch contains a malformed binary patch without a bounded literal size";
+        }
+        if (in_hunk and !in_binary_patch and (hunk_old_rem != 0 or hunk_new_rem != 0)) {
+            return "patch contains a truncated unified diff hunk";
         }
         if (validateFinishedPatchEntry(
             worktree_root,
@@ -1167,6 +1244,43 @@ pub fn validatePullPatchInWorktree(patch_bytes: []const u8, worktree_root: ?[]co
         )) |reason| return reason;
     }
     return null;
+}
+
+fn parseUnifiedHunkCounts(line: []const u8) ?struct { old_count: usize, new_count: usize } {
+    if (!std.mem.startsWith(u8, line, "@@ -")) return null;
+    const after_minus = line["@@ -".len..];
+    const sp = std.mem.findScalar(u8, after_minus, ' ') orelse return null;
+    const old_spec = after_minus[0..sp];
+    const rest = after_minus[sp + 1 ..];
+    if (!std.mem.startsWith(u8, rest, "+")) return null;
+    const after_plus = rest[1..];
+    const end_hdr = std.mem.find(u8, after_plus, " @@") orelse return null;
+    const new_spec = after_plus[0..end_hdr];
+    const old_count = parseHunkRangeCount(old_spec) orelse return null;
+    const new_count = parseHunkRangeCount(new_spec) orelse return null;
+    return .{ .old_count = old_count, .new_count = new_count };
+}
+
+fn parseHunkRangeCount(spec: []const u8) ?usize {
+    if (spec.len == 0) return null;
+    if (std.mem.findScalar(u8, spec, ',')) |comma| {
+        _ = std.fmt.parseInt(usize, spec[0..comma], 10) catch return null;
+        return std.fmt.parseInt(usize, spec[comma + 1 ..], 10) catch null;
+    }
+    _ = std.fmt.parseInt(usize, spec, 10) catch return null;
+    return 1;
+}
+
+fn isValidGitBase85Line(line: []const u8) bool {
+    if (line.len < 2) return false;
+    const first = line[0];
+    if (!((first >= 'A' and first <= 'Z') or (first >= 'a' and first <= 'z'))) return false;
+    for (line[1..]) |b| {
+        const ok = std.ascii.isAlphanumeric(b) or
+            std.mem.findScalar(u8, "!#$%&()*+-;<=>?@^_`{|}~", b) != null;
+        if (!ok) return false;
+    }
+    return true;
 }
 
 fn isAllowedRegularMode(mode: []const u8) bool {
@@ -2240,4 +2354,39 @@ test "validatePullPatch bounds GIT binary patch literal sizes and rejects binary
     try std.testing.expect(!isSafeRelativePatchPath("sub/.gi\u{FEFF}t/hooks/pre-commit"));
     try std.testing.expect(!isSafeRelativePatchPath("sub/GIT~1/config"));
     try std.testing.expect(isSafeRelativePatchPath("sub/caf\u{00E9}.txt"));
+
+    // 6. Appended traditional unified diff after a valid git hunk or binary patch is rejected (fx/248).
+    const smuggled_after_hunk =
+        \\diff --git a/ok.txt b/ok.txt
+        \\index 1111111..2222222 100644
+        \\--- a/ok.txt
+        \\+++ b/ok.txt
+        \\@@ -1 +1 @@
+        \\-old
+        \\+new
+        \\--- a/link
+        \\+++ b/link
+        \\@@ -1 +1 @@
+        \\-README.md
+        \\+/etc/passwd
+        \\
+    ;
+    try std.testing.expect(validatePullPatch(smuggled_after_hunk) != null);
+
+    const smuggled_after_binary =
+        \\diff --git a/bin.dat b/bin.dat
+        \\new file mode 100644
+        \\index 0000000..1111111
+        \\GIT binary patch
+        \\literal 4
+        \\LcmZQzU|<0R002M$
+        \\
+        \\--- a/link
+        \\+++ b/link
+        \\@@ -1 +1 @@
+        \\-README.md
+        \\+/etc/passwd
+        \\
+    ;
+    try std.testing.expect(validatePullPatch(smuggled_after_binary) != null);
 }
