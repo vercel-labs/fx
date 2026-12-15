@@ -6203,6 +6203,54 @@ test "a pinned welcome over a long overflow writes every row once" {
     try expectNamedRowsOnceInOrder(rows.items, &names);
 }
 
+test "a row after a frame the terminal took no byte of lands in a free row of the TUI and scrolls nothing" {
+    // FXC-3851: the frame after one that took no byte recovers it, and its
+    // new row fits under the others, so no row leaves the top.
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    var screen = try FillScrollback.init(40, 12);
+    defer screen.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    for ([_][]const u8{ "row 1\n", "row 2\n" }) |line| {
+        _ = try h.shell.appendRawTranscriptEntryClassified(alloc, line, .unknown_raw);
+    }
+    try fillFrame(&h, &screen, &input, &approval);
+
+    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "row 3\n", .unknown_raw);
+    var none = PartialFrameSink{ .file = h.file, .accept = 0, .shell = &h.shell };
+    h.shell.test_frame_sink = none.sink();
+    try fillFrame(&h, &screen, &input, &approval);
+    h.shell.test_frame_sink = null;
+
+    _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "row 4\n", .unknown_raw);
+    try fillFrame(&h, &screen, &input, &approval);
+    var frames: usize = 0;
+    while (!try fillWritten(&h)) : (frames += 1) {
+        if (frames >= 4) return error.TestRowsNeverWritten;
+        try fillFrame(&h, &screen, &input, &approval);
+    }
+
+    errdefer std.debug.print("scrollback rows: {d}\n", .{screen.rows.items.len});
+    try std.testing.expectEqual(@as(usize, 0), screen.rows.items.len);
+    var rows = try screen.allRows(alloc, h.shell.committed_frame_layout.transcript_area.bottom);
+    defer freeFillRows(alloc, &rows);
+    var named: usize = 0;
+    for (rows.items) |row| {
+        if (row.len == 0) continue;
+        var want_buf: [16]u8 = undefined;
+        try std.testing.expectEqualStrings(try std.mem.print(&want_buf, "row {d}", .{named + 1}), row);
+        named += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 4), named);
+    try expectFillScrollbackIsStore(&h, &screen, &.{});
+}
+
 test "frames after a pinned welcome reach a stable commit while rows keep arriving, and write every row once" {
     // The pin lasts while no frame reached the terminal whole
     // (`has_committed_frame`), so a busy terminal that cuts the first frames
@@ -15555,6 +15603,20 @@ fn expectLiveRowsAfterCutLandOnce(h: *Harness, screen: *FillScrollback, input: *
     try expectFillScrollbackIsStore(h, screen, &.{});
 }
 
+/// As `expectLiveRowsAfterCutLandOnce`, but the three live rows land before
+/// the first recovery frame, which then has more rows than free screen rows.
+fn expectLiveRowsInOneFrameAfterCutLandOnce(h: *Harness, screen: *FillScrollback, input: *InputRuntime, approval: *approval_prompt.ApprovalPrompt) !void {
+    for ([_][]const u8{ "live A\n", "live B\n", "live C\n" }) |row| {
+        _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, row, .unknown_raw);
+    }
+    var frames: usize = 0;
+    while (!try fillWritten(h)) : (frames += 1) {
+        if (frames >= 40) return error.TestLiveRowsNeverWritten;
+        try fillFrame(h, screen, input, approval);
+    }
+    try expectFillScrollbackIsStore(h, screen, &.{});
+}
+
 /// The length of the band replay of `kind`, the frame after
 /// `setUpBandReplay`, taken whole on a fresh terminal.
 fn bandReplayFrameLen(kind: BandReplayKind, shifted: bool) !usize {
@@ -15760,6 +15822,9 @@ const RewriteShrink = struct {
     /// A two-row draft grows the footer before the next frame, so that
     /// frame also displaces rows into history (`geometry_rebase`).
     footer_growth: bool = true,
+    /// The live rows after the cut land before one frame, so the first
+    /// recovery frame scrolls rows from its progress.
+    live_rows_in_one_frame: bool = false,
 };
 
 /// Brings `h` to a stable anchor that shows a six-row notice, then
@@ -15844,6 +15909,11 @@ test "a rewrite that shrinks a notice while the footer grows, cut before its fir
 
 test "a rewrite that shrinks a notice while the footer grows, cut after any byte, then live rows, keeps every row once" {
     for ([_]usize{ 0, 3 }) |raw_rows| try sweepRewriteShrink(.{ .raw_rows = raw_rows });
+}
+
+test "a rewrite that shrinks a notice while the footer grows, cut after any byte, then live rows in one frame, keeps every row once" {
+    // The sweep that catches a proof one row too long, without the plant.
+    try sweepRewriteShrink(.{ .raw_rows = 0, .live_rows_in_one_frame = true });
 }
 
 test "a rewrite that shrinks a notice with no footer growth, cut after any byte, then live rows, keeps every row once" {
@@ -16409,7 +16479,11 @@ fn sweepRewriteShrink(shape: RewriteShrink) !void {
         defer approval.deinit(alloc);
         try std.testing.expectEqual(frame_len, try cutRewriteShrink(&h, &screen, &input, &approval, shape, accept));
         _ = h.last_frame.cut orelse return error.TestFrameNotCut;
-        try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
+        if (shape.live_rows_in_one_frame) {
+            try expectLiveRowsInOneFrameAfterCutLandOnce(&h, &screen, &input, &approval);
+        } else {
+            try expectLiveRowsAfterCutLandOnce(&h, &screen, &input, &approval);
+        }
     }
 }
 
@@ -16657,10 +16731,12 @@ test "the cut sweeps catch a screen proof that counts one row too many" {
     // The planted bug proves one row under the rows the shadow shows. It
     // breaks a law only when a scroll pushes that row before a paint
     // repairs it, which a rewrite cut at every byte reaches
-    // (`tests/tla/screen_proof/ScreenProof.tla` Trust).
+    // (`tests/tla/screen_proof/ScreenProof.tla` Trust). Live rows that land
+    // one per frame fit the free rows under the cut and scroll nothing
+    // (FXC-3851), so they land in one frame here, which must scroll.
     screen_proof.test_plant = .one_row_too_many;
     defer screen_proof.test_plant = .none;
-    try std.testing.expectError(error.TestScrollbackIsNotTheStore, sweepRewriteShrink(.{ .raw_rows = 0 }));
+    try std.testing.expectError(error.TestScrollbackIsNotTheStore, sweepRewriteShrink(.{ .raw_rows = 0, .live_rows_in_one_frame = true }));
 }
 
 fn expectHistoryFillCompletesOnSmallWriteTty(per_write: usize, lines: usize) !void {

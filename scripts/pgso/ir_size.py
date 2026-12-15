@@ -2950,15 +2950,14 @@ MUST_TAIL = 2
 RETURN_INDEX = 0
 
 
-def _speed_optimized(llvm: Llvm, fn) -> bool:
+def _speed_optimized(llvm: Llvm, fn, size: tuple[int, ...]) -> bool:
     # As in ir_cold_pre_minsize.inspect: neither size attribute means hot.
-    return not any(
-        llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, llvm.kind(attr))
-        for attr in ("minsize", "optsize")
-    )
+    return not any(llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, attr) for attr in size)
 
 
-def _can_zeroextend_call(llvm: Llvm, fn, call, incompatible: tuple[int, ...]) -> bool:
+def _can_zeroextend_call(
+    llvm: Llvm, fn, call, incompatible: tuple[int, ...], size: tuple[int, ...]
+) -> bool:
     if not llvm.IsACallInst(call) or llvm.CalledValue(call) != fn:
         return False
     if llvm.InstructionCallConv(call) != FAST_CALL_CONV or llvm.CalledFunctionType(call) != llvm.GlobalValueType(fn):
@@ -2971,24 +2970,24 @@ def _can_zeroextend_call(llvm: Llvm, fn, call, incompatible: tuple[int, ...]) ->
     if any(llvm.GetOperand(call, i) == fn for i in range(llvm.NumArgOperands(call))):
         return False
     caller = llvm.BlockParent(llvm.InstParent(call))
-    return not _speed_optimized(llvm, caller)
+    return not _speed_optimized(llvm, caller, size)
 
 
 def _zeroext_calls(
-    llvm: Llvm, fn, i16, incompatible: tuple[int, ...], naked: int
+    llvm: Llvm, fn, i16, incompatible: tuple[int, ...], naked: int, size: tuple[int, ...]
 ) -> list:
     if llvm.IsDeclaration(fn) or llvm.GetLinkage(fn) not in (INTERNAL_LINKAGE, PRIVATE_LINKAGE):
         return []
     if llvm.FunctionCallConv(fn) != FAST_CALL_CONV or llvm.GetReturnType(llvm.GlobalValueType(fn)) != i16:
         return []
     if (
-        _speed_optimized(llvm, fn)
+        _speed_optimized(llvm, fn, size)
         or llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, naked)
         or any(llvm.GetEnumAttrAt(fn, RETURN_INDEX, attr) for attr in incompatible)
     ):
         return []
     calls = _users(llvm, fn)
-    if not calls or not all(_can_zeroextend_call(llvm, fn, call, incompatible) for call in calls):
+    if not calls or not all(_can_zeroextend_call(llvm, fn, call, incompatible, size) for call in calls):
         return []
     # The caller's return ABI must also match a musttail call it makes.
     if any(llvm.IsACallInst(inst) and llvm.TailCallKind(inst) == MUST_TAIL for inst in _instructions(llvm, fn)):
@@ -3003,13 +3002,14 @@ def zeroext_i16(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
     i16 = llvm.Int16Ty(ctx)
     incompatible = tuple(llvm.kind(name) for name in ("signext", "noext", "inreg", "zeroext"))
     naked = llvm.kind("naked")
-    if not all((*incompatible, naked)):
-        raise PassError("LLVM does not recognize the i16 return attributes")
+    size = tuple(llvm.kind(name) for name in ("minsize", "optsize"))
+    if not all((*incompatible, naked, *size)):
+        raise PassError("LLVM does not recognize the i16 return or function size attributes")
     attr = llvm.CreateEnumAttr(ctx, llvm.kind("zeroext"), 0)
     changed_functions = changed_calls = 0
     fn = llvm.FirstFunction(mod)
     while fn:
-        calls = _zeroext_calls(llvm, fn, i16, incompatible, naked)
+        calls = _zeroext_calls(llvm, fn, i16, incompatible, naked, size)
         if calls:
             llvm.AddAttr(fn, RETURN_INDEX, attr)
             for call in calls:
