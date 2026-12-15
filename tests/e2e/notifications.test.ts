@@ -684,6 +684,38 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 4,
 );
 
+test.skipIf(!tmuxAvailable())(
+  "an instance whose turn fails while its subagent is on screen reports the error to the terminal",
+  async () => {
+    const mainStep = heldReply();
+    let mainAsked!: () => void;
+    const mainWaits = new Promise<void>((done) => (mainAsked = done));
+    await withSubagentRun(async (body) => {
+      if (!isMainRequest(body)) return sseText("alpha_done", "ALPHA_DONE");
+      if (!body.includes('"main_alpha"')) return sseToolCalls([messageSubagent("main_alpha", "alpha", "ALPHA_TASK")]);
+      // Main's turn still runs while the person moves to alpha. It then asks
+      // for one more step, past its step limit, so the turn fails.
+      mainAsked();
+      await mainStep.promise;
+      return sseToolCalls([{ id: `main_more_${body.length}`, tool: "shell", input: { request: { action: "run", command: "true" } } }]);
+    }, async (session, trace) => {
+      await session.sendText("RUN_USER go");
+      await mainWaits;
+      // Alpha's own record clears once its turn has ended and been applied.
+      await waitForTraceText(trace, (value) => SUBAGENT_CLEARED.test(value));
+      await showAgent(session, "alpha");
+      const offset = trace().length;
+      mainStep.release();
+      const ended = await waitForTraceText(trace, (value) => value.slice(offset).includes(STATUS_SETTLED));
+      const settled = traceLines(ended.slice(offset), STATUS_SETTLED);
+      // Main's turn failed, so the terminal hears "error", not "idle".
+      expect(settled).not.toEqual([]);
+      expect(settled.every((line) => line.includes("settled=error"))).toBe(true);
+    }, { env: { FX_MAX_AGENT_STEPS: "2" } });
+  },
+  TIMEOUT * 4,
+);
+
 // The safety reviewer's answer when it refuses the request, so no review completes.
 function reviewerRefuses(): Response {
   return new Response(JSON.stringify({ error: { message: "unauthorized" } }), { status: 401, headers: { "content-type": "application/json" } });
