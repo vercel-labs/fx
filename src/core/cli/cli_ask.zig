@@ -1483,6 +1483,10 @@ const AskContext = struct {
             .interactive = false,
             .lifecycle_view = self.lifecycle_view,
             .lifecycle_scope = self.lifecycleContext().scope,
+            .user_hooks = if (self.user_hooks) |*rt| rt else null,
+            .hook_trust_required = true,
+            .hook_notice_ctx = @ptrCast(self),
+            .push_hook_notice = pushHookNotice,
             .agent_trace = self.lifecycleContext().agentTrace(),
             .user_turn_id = self.user_turn_id,
         };

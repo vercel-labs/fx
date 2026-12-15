@@ -940,6 +940,9 @@ test "a failed toolbox open says why and what to do next, by the name it was giv
         fn authorize(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const u8) anyerror!mcp_call_capability.Authorization {
             return error.TestUnexpectedCall;
         }
+        fn authorizeFile(_: *anyopaque, _: Allocator, _: []const u8, _: mcp_call_capability.FileRequest) anyerror!mcp_call_capability.Authorization {
+            return error.TestUnexpectedCall;
+        }
         fn call(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const u8, _: @FieldType(mcp_call_capability.Authorization, "allow"), _: *std.atomic.Value(bool)) anyerror!mcp_call_capability.CallOutcome {
             return error.TestUnexpectedCall;
         }
@@ -950,7 +953,7 @@ test "a failed toolbox open says why and what to do next, by the name it was giv
     var context: u8 = 0;
     const with_mcp: tool_dispatch.DispatchContext = .{
         .allocator = std.testing.allocator,
-        .mcp_call_capability = .{ .context = &context, .authorize_fn = Failing.authorize, .call_fn = Failing.call, .lookup_fn = Failing.lookup },
+        .mcp_call_capability = .{ .context = &context, .authorize_fn = Failing.authorize, .authorize_file_fn = Failing.authorizeFile, .call_fn = Failing.call, .lookup_fn = Failing.lookup },
     };
     const Case = struct { ctx: tool_dispatch.DispatchContext, args: []const u8, says: []const []const u8 };
     const cases = [_]Case{
@@ -1116,7 +1119,7 @@ const BallastFixture = struct {
     const glob_definition = "{\"type\":\"function\",\"name\":\"glob_files\",\"description\":\"Find files.\",\"inputSchema\":{\"type\":\"object\"}}";
     var unused: u8 = 0;
     const runner: tool_dispatch.ToolboxRun = .{ .context = &unused, .explain_texts_fn = explain, .describe_fn = describe, .search_fn = searchBuiltins };
-    const mcp: mcp_call_capability.Capability = .{ .context = &unused, .authorize_fn = authorize, .call_fn = callTool, .lookup_fn = lookup };
+    const mcp: mcp_call_capability.Capability = .{ .context = &unused, .authorize_fn = authorize, .authorize_file_fn = authorizeFile, .call_fn = callTool, .lookup_fn = lookup };
 
     fn fill(arena: Allocator) Allocator.Error!void {
         @memset(try arena.alloc(u8, ballast_bytes), 'b');
@@ -1141,6 +1144,9 @@ const BallastFixture = struct {
         return .{ .status = .ok, .bytes = try arena.dupe(u8, "list_issues: Lists issues.\n") };
     }
     fn authorize(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const u8) anyerror!mcp_call_capability.Authorization {
+        return error.TestUnexpectedCall;
+    }
+    fn authorizeFile(_: *anyopaque, _: Allocator, _: []const u8, _: mcp_call_capability.FileRequest) anyerror!mcp_call_capability.Authorization {
         return error.TestUnexpectedCall;
     }
     fn callTool(_: *anyopaque, _: Allocator, _: []const u8, _: []const u8, _: []const u8, _: @FieldType(mcp_call_capability.Authorization, "allow"), _: *std.atomic.Value(bool)) anyerror!mcp_call_capability.CallOutcome {

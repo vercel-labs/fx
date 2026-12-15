@@ -428,6 +428,11 @@ jobs:
       - name: Model-check the bash tool's session
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/bash_tool/check.sh
 
+      # The Bun driver that walks the real file path along this model runs in
+      # tla-tool-bridge.yml.
+      - name: Model-check the bash tool's file-change model (TLC only)
+        run: FX_TLA_TOOL_BRIDGE_TLC_ONLY=1 TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/tool_bridge/check.sh
+
       - name: Model-check live steering and its planted bugs
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/live_steering/check.sh
       - name: Model-check one turn with user hooks and its planted bugs
@@ -2077,6 +2082,7 @@ jobs:
             tests/tla/team_readiness/check.sh
             tests/tla/terminal/check.sh
             tests/tla/terminal_hangup/check.sh
+            tests/tla/tool_bridge/check.sh
             tests/tla/transcript_window/check.sh
             tests/tla/tui_close/check.sh
             tests/tla/turn_cancel/check.sh

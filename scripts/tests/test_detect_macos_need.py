@@ -25,6 +25,7 @@ LABEL_WORKFLOW_LABELS = {
     "tla-configured-provider.yml": "ci:tla-configured-provider",
     "tla-mcp-call.yml": "ci:tla-mcp-call",
     "tla-mods.yml": "ci:tla-mods",
+    "tla-tool-bridge.yml": "ci:tla-tool-bridge",
 }
 
 

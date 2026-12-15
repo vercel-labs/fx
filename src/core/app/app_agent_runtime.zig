@@ -26,6 +26,7 @@ const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
+const tool_bridge = @import("../tool_bridge/tool_bridge.zig");
 const hooks = @import("../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
 const cond_wait = @import("../shared/cond_wait.zig");
@@ -622,9 +623,36 @@ pub fn Runtime(comptime App: type) type {
                     .push_fn = app_callbacks.Bindings(App).pushNestedToolLifecycle,
                     .save_bridge_call_fn = app_callbacks.Bindings(App).saveNestedBridgeCall,
                 },
+                // Only the bridge publishes a bridged file change (`tool_bridge.supported`).
+                .nested_file_publisher = if (comptime tool_bridge.supported) .{
+                    .context = @ptrCast(agent),
+                    .publish_fn = app_callbacks.Bindings(App).publishNestedCommittedFile,
+                    .added_marker = app_callbacks.Bindings(App).nestedFileAddedMarker(),
+                    .removed_marker = app_callbacks.Bindings(App).nestedFileRemovedMarker(),
+                } else null,
                 .subagent_status_renderer = app_callbacks.Bindings(App).subagentStatusRenderer(agent),
                 .lifecycle_view = app.lifecycle_view,
                 .lifecycle_scope = lifecycleContext(app, agent).scope,
+                .user_hooks = userHooks(app),
+                .hook_trust_required = true,
+                .hook_notice_ctx = @ptrCast(agent),
+                .push_hook_notice = if (comptime @hasField(App, "user_hooks")) app_callbacks.Bindings(App).agentPushHookNotice else null,
+                .profile_allows_edit_file = if (comptime agents.hasAgentField(App, "profile"))
+                    profiles.allowsTool(
+                        &agent.profile.profile,
+                        "edit_file",
+                        if (comptime @hasField(App, "toolbox_behind")) app.toolbox_behind.slice() else &toolbox.default_behind,
+                    )
+                else
+                    true,
+                .profile_allows_write_file = if (comptime agents.hasAgentField(App, "profile"))
+                    profiles.allowsTool(
+                        &agent.profile.profile,
+                        "write_file",
+                        if (comptime @hasField(App, "toolbox_behind")) app.toolbox_behind.slice() else &toolbox.default_behind,
+                    )
+                else
+                    true,
                 .program_identity = if (childRun(agent)) |run| run.programIdentity() else null,
                 .agent_trace = lifecycleContext(app, agent).agentTrace(),
                 .user_turn_id = agent.worker.activeTurnId(),

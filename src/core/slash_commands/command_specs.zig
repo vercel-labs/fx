@@ -40,6 +40,7 @@ pub const TopLevelKind = enum {
     config,
     theme,
     completion,
+    tool,
     hook,
     mod,
 };

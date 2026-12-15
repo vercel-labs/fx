@@ -30,6 +30,7 @@ const poll_once = @import("../shared/poll_once.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const command_runner = @import("../execution/command_runner.zig");
 const capability_mod = @import("capability.zig");
+const edit_blocks = @import("edit_blocks.zig");
 const mcp_call = @import("core.zig");
 const wire = @import("wire.zig");
 const sweep = @import("sweep.zig");
@@ -119,6 +120,9 @@ pub const Facts = struct {
     /// Whether the session has MCP tools, so `call`, `list`, `search`, and
     /// `help` can find one.
     mcp_tools: bool = false,
+    /// Whether the command is a bash tool program, which may change files through
+    /// `fx tool`. Only such a program's requests get the file handler.
+    file_ops: bool = false,
 };
 
 /// One running command, registered as an owner. It ends when the command
@@ -1055,6 +1059,7 @@ fn refusalMessage(reason: wire.Reason) []const u8 {
         .busy => entries_full_text,
         .malformed => "The request was not an fx mcp call request. Send requests with the fx that started the session.",
         .too_large => "The request is over 1 MiB. Pass smaller arguments.",
+        .file_tool_unavailable => capability_mod.file_tool_unavailable_text,
     };
 }
 
@@ -1390,6 +1395,7 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
     }
     const capability = check.capability;
     const authorization = check.authorization;
+    const file_refused = check.file_refused;
     // A reply owed already came while the request waited for a turn.
     const waited_for: Wait = if (live.reply != null) .turn else .room;
     const queued_ms = io_mod.awakeMilliTimestamp();
@@ -1458,7 +1464,7 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
         .tool_error => .{ .status = .tool_error, .bytes = kept.?.bytes },
         // A client from before `too_large` reads it as a failure with these words.
         .failed => .{ .status = .failed, .too_large = kept.?.status == .too_large, .bytes = kept.?.bytes },
-        .denied => .{ .status = .denied, .bytes = authorization.deny },
+        .denied => if (file_refused) .{ .status = .refused, .reason = .file_tool_unavailable, .bytes = authorization.deny } else .{ .status = .denied, .bytes = authorization.deny },
         // Its server had no room (the call's own words), or the queue's wait ran out.
         .busy => .{ .status = .refused, .reason = .busy, .bytes = if (kept) |value| value.bytes else queueFullText(arena, wait_ms) },
         .ended => .{ .status = .refused, .reason = .closed, .bytes = endedText(reply_event, waited_for) },
@@ -1514,6 +1520,9 @@ const Check = struct {
     /// Null when the agent could not open one; the check then denies.
     capability: ?capability_mod.Capability,
     authorization: capability_mod.Authorization,
+    /// A file change from a command that is not a bash tool program: refused as
+    /// fx tool's, with no check.
+    file_refused: bool = false,
 
     /// Opens the agent's capability with the rows in the follower's group, if
     /// one follows the command, and checks the call. A lookup reads tool
@@ -1530,6 +1539,7 @@ const Check = struct {
             .row = row,
             .root_user_intent_context = registration.root_user_intent_context,
             .cancel = cancel,
+            .file_ops = registration.facts.file_ops,
         }) catch |err| return .{
             .capability = null,
             .authorization = .{ .deny = if (err == error.AgentEnded)
@@ -1537,21 +1547,15 @@ const Check = struct {
             else
                 fmt_rt.allocPrint(arena, "fx could not check this call for its agent: {s}", .{@errorName(err)}) catch "fx could not check this call for its agent." },
         };
+        const file_refused = switch (operation) {
+            .edit, .write => capability.authorize_file_fn == null,
+            .call, .list, .search, .help, .hello, .info => false,
+        };
         return .{
             .capability = capability,
-            .authorization = switch (operation) {
-                .call => |value| blk: {
-                    registration.prompt.lockUncancelable(io);
-                    defer registration.prompt.unlock(io);
-                    // The client may have left while this request waited for the lock. Then no
-                    // prompt opens for it, and the core frees its slot with the answer.
-                    bridge.mutex.lockUncancelable(io);
-                    const waiting = mcp_call.stageOf(&bridge_state, id) == .authorizing;
-                    bridge.mutex.unlock(io);
-                    if (!waiting) break :blk .{ .deny = "The request left before its permission check." };
-                    break :blk capability.authorize(arena, request_id, value.tool, value.arguments_json) catch |err|
-                        .{ .deny = arena.print("The permission check for {f} failed: {s}", .{ text_utils.terminalSafe(value.tool), @errorName(err) }) catch "The permission check failed." };
-                },
+            .file_refused = file_refused,
+            .authorization = if (file_refused) .{ .deny = capability_mod.file_tool_unavailable_text } else switch (operation) {
+                .call, .edit, .write => gatedCheck(arena, capability, registration, id, request_id, operation),
                 .list, .search, .help => .{ .allow = .{} },
                 // `serve` answers a context request before it is admitted.
                 .hello, .info => .{ .deny = "fx answers a question about the session without a check." },
@@ -1567,6 +1571,33 @@ const Check = struct {
         };
     }
 };
+
+/// Checks a call or a file change under the prompt lock, so one prompt runs at
+/// a time. The request waits here for the lock; if its client left while it
+/// waited, no prompt opens for it, and the core frees its slot with the answer.
+fn gatedCheck(
+    arena: Allocator,
+    capability: capability_mod.Capability,
+    registration: *Registration,
+    id: mcp_call.RequestId,
+    request_id: []const u8,
+    operation: wire.Operation,
+) capability_mod.Authorization {
+    const io = io_mod.getIo();
+    registration.prompt.lockUncancelable(io);
+    defer registration.prompt.unlock(io);
+    bridge.mutex.lockUncancelable(io);
+    const waiting = mcp_call.stageOf(&bridge_state, id) == .authorizing;
+    bridge.mutex.unlock(io);
+    if (!waiting) return .{ .deny = "The request left before its permission check." };
+    const checked = switch (operation) {
+        .call => |value| capability.authorize(arena, request_id, value.tool, value.arguments_json),
+        .edit => |value| capability.authorizeFile(arena, request_id, .{ .edit = value }),
+        .write => |value| capability.authorizeFile(arena, request_id, .{ .write = value }),
+        .list, .search, .help, .hello, .info => unreachable, // no check for a lookup or a context request
+    };
+    return checked catch |err| .{ .deny = arena.print("The permission check for {f} failed: {s}", .{ text_utils.terminalSafe(operation.subject()), @errorName(err) }) catch "The permission check failed." };
+}
 
 const KeptOutcome = struct {
     status: capability_mod.CallStatus,
@@ -1603,7 +1634,7 @@ fn runKeepingOutcome(
     return .{ .status = outcome.status, .bytes = bytes, .owned = true };
 }
 
-/// Runs an admitted request's work: its MCP call, or its lookup.
+/// Runs an admitted request's work: its MCP call, its file change, or its lookup.
 fn runOperation(
     arena: Allocator,
     capability: capability_mod.Capability,
@@ -1613,7 +1644,12 @@ fn runOperation(
     cancel: *std.atomic.Value(bool),
 ) anyerror!capability_mod.CallOutcome {
     if (operation.lookup()) |question| return capability.lookup(arena, question, cancel);
-    return capability.call(arena, request_id, operation.call.tool, operation.call.arguments_json, allowed, cancel);
+    return switch (operation) {
+        .call => |value| capability.call(arena, request_id, value.tool, value.arguments_json, allowed, cancel),
+        // A file change's authority holds its call, so the tool and arguments are empty.
+        .edit, .write => capability.call(arena, request_id, operation.subject(), "", allowed, cancel),
+        .list, .search, .help, .hello, .info => unreachable, // answered by the lookup above, or before admission
+    };
 }
 
 /// An agent whose permission check and call the test controls.
@@ -1635,6 +1671,11 @@ const FakeTool = struct {
     /// The cancel of the check opened last, kept while `cancel_stops_check`.
     check_cancel: std.atomic.Value(?*std.atomic.Value(bool)) = .init(null),
     authorizing: std.atomic.Value(bool) = .init(false),
+    /// File permission checks begun, and file changes run. The fake changes nothing.
+    file_authorize_calls: std.atomic.Value(u32) = .init(0),
+    file_calls: std.atomic.Value(u32) = .init(0),
+    /// The registration offers no file handler, as a shell command's does.
+    no_files: bool = false,
     calls: std.atomic.Value(u32) = .init(0),
     /// When above zero, a call answers with this many bytes, after it asks
     /// its arena for `work_bytes` more, as a real call's copies do.
@@ -1671,7 +1712,31 @@ const FakeTool = struct {
         const intent = opening.root_user_intent_context[0..@min(opening.root_user_intent_context.len, self.last_intent.len)];
         @memcpy(self.last_intent[0..intent.len], intent);
         self.last_intent_len.store(intent.len, .release);
-        return .{ .context = raw, .authorize_fn = authorize, .call_fn = run, .lookup_fn = lookup };
+        return .{ .context = raw, .authorize_fn = authorize, .authorize_file_fn = if (self.no_files) null else authorizeFile, .call_fn = run, .lookup_fn = lookup };
+    }
+
+    fn authorizeFile(raw: *anyopaque, arena: Allocator, request_id: []const u8, file: capability_mod.FileRequest) anyerror!capability_mod.Authorization {
+        _ = .{ arena, request_id, file };
+        const self: *FakeTool = @ptrCast(@alignCast(raw));
+        self.authorizing.store(true, .release);
+        {
+            const io = io_mod.getIo();
+            bridge.mutex.lockUncancelable(io);
+            defer bridge.mutex.unlock(io);
+            _ = self.file_authorize_calls.fetchAdd(1, .acq_rel);
+            // Tells a test that waits for file checks that one began.
+            bridge.changed.broadcast(io);
+            // `releaseGate` and the check's cancel (`agentEnded`) each wake this wait.
+            while (self.gate.load(.acquire)) {
+                if (self.check_cancel.load(.acquire)) |cancel| if (cancel.load(.acquire)) return error.Cancelled;
+                bridge.changed.waitTimeout(io, &bridge.mutex, .{ .duration = .{ .raw = .fromMilliseconds(wake_safety_poll_ms), .clock = .awake } }) catch |err| switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => return err,
+                };
+            }
+        }
+        if (self.fail) return error.PermissionCheckFailed;
+        return if (self.allow) .{ .allow = .{ .prepared = @ptrCast(self) } } else .{ .deny = "Denied by the test." };
     }
 
     fn lookup(raw: *anyopaque, arena: Allocator, question: capability_mod.Lookup, cancel: *std.atomic.Value(bool)) anyerror!capability_mod.CallOutcome {
@@ -1696,8 +1761,12 @@ const FakeTool = struct {
     }
 
     fn run(raw: *anyopaque, arena: Allocator, request_id: []const u8, tool: []const u8, arguments_json: []const u8, allowed: @FieldType(capability_mod.Authorization, "allow"), cancel: *std.atomic.Value(bool)) anyerror!capability_mod.CallOutcome {
-        _ = .{ request_id, allowed };
+        _ = request_id;
         const self: *FakeTool = @ptrCast(@alignCast(raw));
+        if (allowed.prepared != null) {
+            _ = self.file_calls.fetchAdd(1, .acq_rel);
+            return .{ .status = .ok, .bytes = try arena.print("file {s}\n", .{tool}) };
+        }
         _ = self.calls.fetchAdd(1, .acq_rel);
         self.calling.store(true, .release);
         _ = self.most_running.fetchMax(self.running.fetchAdd(1, .acq_rel) + 1, .acq_rel);
@@ -1754,7 +1823,7 @@ fn waitFor(flag: *const std.atomic.Value(bool)) !void {
     }
 }
 
-const client = @import("../mcp_host/mcp_call_client.zig");
+const client = @import("client.zig");
 
 /// Ends the command and its shell call's following, then settles the bridge.
 fn endCommandAndUnfollow(registration: *Registration) void {
@@ -2075,6 +2144,94 @@ test "a command that leaves while its call waits for permission runs nothing" {
     io_mod.sleep(4 * poll_ms * std.time.ns_per_ms);
     tool.gate.store(false, .release);
     endCommandAndUnfollow(registration);
+    try std.testing.expectEqual(@as(u32, 0), tool.calls.load(.acquire));
+}
+
+test "an edit and a write go through their permission check, then their call" {
+    if (!supported) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tool: FakeTool = .{};
+    const registration = try register(tool.agentCapability(), null, "", .{});
+    const variables = registration.environment();
+    const socket_path = variables[0].value;
+    const token = wire.parseToken(variables[1].value).?;
+    const blocks = [_]edit_blocks.Edit{
+        .{ .search = "a\n", .replace = "b\n" },
+        .{ .search = "c\n", .replace = "" },
+    };
+
+    const edit = try client.call(arena, std.testing.io, socket_path, token, .{ .edit = .{ .path = "notes.txt", .blocks = &blocks } });
+    try std.testing.expectEqual(wire.Status.ok, edit.header.status);
+    try std.testing.expectEqualStrings("file notes.txt\n", edit.bytes);
+
+    const write = try client.call(arena, std.testing.io, socket_path, token, .{ .write = .{ .path = "new.txt", .content = "" } });
+    try std.testing.expectEqual(wire.Status.ok, write.header.status);
+    try std.testing.expectEqualStrings("file new.txt\n", write.bytes);
+
+    try std.testing.expectEqual(@as(u32, 2), tool.file_authorize_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), tool.file_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), tool.calls.load(.acquire));
+    endCommandAndUnfollow(registration);
+}
+
+test "a file change on a registration with no file handler is refused as fx tool's, and no check runs" {
+    if (!supported) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tool: FakeTool = .{ .no_files = true };
+    const registration = try register(tool.agentCapability(), null, "", .{});
+    const variables = registration.environment();
+    const socket_path = variables[0].value;
+    const token = wire.parseToken(variables[1].value).?;
+    const blocks = [_]edit_blocks.Edit{.{ .search = "a\n", .replace = "b\n" }};
+
+    const edit = try client.call(arena, std.testing.io, socket_path, token, .{ .edit = .{ .path = "notes.txt", .blocks = &blocks } });
+    try std.testing.expectEqual(wire.Status.refused, edit.header.status);
+    try std.testing.expectEqual(wire.Reason.file_tool_unavailable, edit.header.reason.?);
+    const write = try client.call(arena, std.testing.io, socket_path, token, .{ .write = .{ .path = "new.txt", .content = "x" } });
+    try std.testing.expectEqual(wire.Reason.file_tool_unavailable, write.header.reason.?);
+
+    try std.testing.expectEqual(@as(u32, 0), tool.file_authorize_calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), tool.file_calls.load(.acquire));
+    endCommandAndUnfollow(registration);
+}
+
+test "an edit whose client leaves while its permission check waits applies nothing" {
+    if (!supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tool: FakeTool = .{};
+    tool.gate.store(true, .release);
+    const registration = try register(tool.agentCapability(), null, "", .{});
+    const variables = registration.environment();
+    const address = try std.Io.net.UnixAddress.init(variables[0].value);
+    const blocks = [_]edit_blocks.Edit{.{ .search = "a\n", .replace = "b\n" }};
+    const stream = try address.connect(io);
+    var buffer: [4096]u8 = undefined;
+    var writer = stream.writer(io, &buffer);
+    try wire.writeRequest(&writer.interface, wire.parseToken(variables[1].value).?, .{ .edit = .{ .path = "notes.txt", .blocks = &blocks } });
+    try writer.interface.flush();
+    try waitForAtLeast(&tool.file_authorize_calls, 1);
+
+    // The check waits on the gate, as for a prompt. The client leaves, and the
+    // request leaves its permission check, so the change must never run.
+    stream.close(io);
+    try waitOnBridge(@as(usize, 0), struct {
+        fn done(want: usize) bool {
+            return entriesInLocked(.authorizing) == want;
+        }
+    }.done);
+    releaseGate(&tool);
+    try waitOnBridge(&registration.in_use, struct {
+        fn done(in_use: *u32) bool {
+            return in_use.* == 0;
+        }
+    }.done);
+    endCommandAndUnfollow(registration);
+
+    try std.testing.expectEqual(@as(u32, 0), tool.file_calls.load(.acquire));
     try std.testing.expectEqual(@as(u32, 0), tool.calls.load(.acquire));
 }
 
@@ -2865,6 +3022,15 @@ fn releaseLinger(tool: *FakeTool) void {
     bridge.mutex.lockUncancelable(io);
     defer bridge.mutex.unlock(io);
     tool.linger.store(false, .release);
+    bridge.changed.broadcast(io);
+}
+
+/// Opens `tool`'s permission gate and wakes the file checks that wait on it.
+fn releaseGate(tool: *FakeTool) void {
+    const io = io_mod.getIo();
+    bridge.mutex.lockUncancelable(io);
+    defer bridge.mutex.unlock(io);
+    tool.gate.store(false, .release);
     bridge.changed.broadcast(io);
 }
 

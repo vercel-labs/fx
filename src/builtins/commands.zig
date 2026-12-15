@@ -263,6 +263,11 @@ const hook_subcommands = [_]command_specs.SubcommandDoc{
 };
 
 /// The `fx mcp` subcommands.
+const tool_subcommands = [_]command_specs.SubcommandDoc{
+    .{ .usage = "edit PATH", .description = "Change a file with SEARCH/REPLACE blocks on stdin" },
+    .{ .usage = "write PATH", .description = "Write a whole file from stdin" },
+};
+
 const mcp_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "list", .description = "List configured servers; starts none", .options = &mcp_list_option_docs },
     .{ .usage = "show NAME", .description = "Connect to a server: status, version, and tools", .options = &mcp_show_option_docs },
@@ -500,6 +505,18 @@ const top_level_specs_src = [_]TopLevelSpec{
         .subcommands = &mcp_subcommands,
     },
     .{
+        .kind = .tool,
+        .token = "tool",
+        .usage = "tool edit PATH | tool write PATH",
+        .summary = "Change a file from a program that the experimental bash tool runs",
+        .subcommands = &tool_subcommands,
+        .details = &.{
+            "The change goes through fx's permission rules and review, as an edit the agent makes itself. Send the change on stdin.",
+            "Experimental: it works only in programs that the bash tool runs, with experimental.bash_tool on.",
+            "Exit codes: 0 changed; 1 failed; 2 the change or the command line is wrong; 3 no running fx program to reach; 4 busy; 5 denied; 6 the change did not apply.",
+        },
+    },
+    .{
         .kind = .hook,
         .token = "hook",
         .aliases = &.{"hooks"},
@@ -725,6 +742,7 @@ const top_level_help_groups_src = [_]TopLevelHelpGroup{
         .{ .kind = .status, .usage = "status" },
         .{ .kind = .doctor, .usage = "doctor <area...|--all>" },
         .{ .kind = .mcp, .usage = "mcp <command> ..." },
+        .{ .kind = .tool, .usage = "tool edit|write PATH" },
         .{ .kind = .hook, .usage = "hook <command> ..." },
         .{ .kind = .mod, .usage = "mod|mods <command> ..." },
         .{ .kind = .slack, .usage = "slack <install|status|refresh>" },

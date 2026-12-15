@@ -368,6 +368,56 @@ test "lockPaths reads whole paths while another thread pushes past the cap" {
     tracker.unlockPaths();
 }
 
+const PushRun = struct {
+    tracker: *ChangeTracker,
+    alloc: Allocator,
+    op: FileOperation,
+    entered: std.atomic.Value(bool) = .init(false),
+    finished: std.atomic.Value(bool) = .init(false),
+    failed: bool = false,
+
+    fn run(self: *PushRun) void {
+        self.entered.store(true, .release);
+        self.tracker.pushOperation(self.alloc, self.op) catch {
+            self.failed = true;
+        };
+        self.finished.store(true, .release);
+    }
+};
+
+test "a push waits while another holder has the tracker's lock" {
+    const alloc = std.testing.allocator;
+    var tracker: ChangeTracker = .{};
+    defer tracker.deinit(alloc);
+    const io = io_mod.getIo();
+    var run: PushRun = .{
+        .tracker = &tracker,
+        .alloc = alloc,
+        .op = .{
+            .kind = .write,
+            .path = try alloc.dupe(u8, "/tracked/held.txt"),
+            .previous_content = null,
+            .timestamp_ms = 1,
+        },
+    };
+
+    tracker.mutex.lockUncancelable(io);
+    const thread = try std.Thread.spawn(.{}, PushRun.run, .{&run});
+    // Wait for the push to begin. It must then wait for the lock, so it stores nothing yet.
+    while (!run.entered.load(.acquire)) std.Thread.yield() catch {};
+    // A push that ignored the lock finishes within these yields; one that waits never does.
+    for (0..1000) |_| std.Thread.yield() catch {};
+    const finished_while_held = run.finished.load(.acquire);
+    const stored_while_held = tracker.stack.items.len;
+    // Release before any assertion, so a failure cannot leave the push blocked.
+    tracker.mutex.unlock(io);
+    thread.join();
+    try std.testing.expect(!finished_while_held);
+    try std.testing.expectEqual(@as(usize, 0), stored_while_held);
+    try std.testing.expect(!run.failed);
+    try std.testing.expectEqual(@as(usize, 1), tracker.stack.items.len);
+}
+
 test "undoLast returns empty on an initially empty stack" {
     const alloc = std.testing.allocator;
     var tracker: ChangeTracker = .{};

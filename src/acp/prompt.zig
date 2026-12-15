@@ -1351,6 +1351,10 @@ const AcpContext = struct {
                 .workspace_root = session.workspace_root,
                 .session_id = session.session_id,
             },
+            .user_hooks = if (comptime !host_target.is_wasm) self.state.hooksRuntime() else null,
+            .hook_trust_required = true,
+            .hook_notice_ctx = @ptrCast(self),
+            .push_hook_notice = if (comptime !host_target.is_wasm) pushHookNotice else null,
             .agent_trace = .{ .kind = .main },
         };
         if (comptime !host_target.is_wasm) {

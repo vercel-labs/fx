@@ -672,8 +672,11 @@ test {
     _ = @import("core/themes/themes.zig");
     _ = @import("core/tool_bridge/bridge.zig");
     _ = @import("core/tool_bridge/capability.zig");
+    _ = @import("core/tool_bridge/client.zig");
     _ = @import("core/tool_bridge/core.zig");
+    _ = @import("core/tool_bridge/edit_blocks.zig");
     _ = @import("core/tool_bridge/sweep.zig");
+    _ = @import("core/tool_bridge/tool_command.zig");
     _ = @import("core/tool_bridge/wire.zig");
     _ = @import("core/tool_repair/tool_repair.zig");
     _ = @import("core/tooling/capability_retrieval.zig");
