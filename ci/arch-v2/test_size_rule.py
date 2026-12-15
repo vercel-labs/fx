@@ -19,6 +19,7 @@ BASE_SHA = "b" * 40
 MERGE_SHA = "e" * 40
 BASE_BYTES = 19_000_000
 BODY = "Ticket: FXC-7\nKind: docs\nSize: see the report\n"
+REAL_RUN = subprocess.run
 REASON = "Size reason: adds the session table the TUI reads\n"
 
 
@@ -38,7 +39,11 @@ class StrictSizeTests(test_run.CiCase):
         """Runs run.py ci on an `architecture` pull request whose Binary Size
         run uploaded `reports` (target -> report.json; None: no artifact)."""
 
-        def download(argv: list[str], **_: object) -> subprocess.CompletedProcess:
+        def download(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess:
+            # size_report's subprocess is the shared module, so the runner's
+            # git calls come here too.
+            if argv[:3] != ["gh", "run", "download"]:
+                return REAL_RUN(argv, **kwargs)
             name, folder = argv[argv.index("-n") + 1], pathlib.Path(argv[argv.index("-D") + 1])
             target = next(t for t in size_report.TARGETS if size_report.artifact_name(t, 7) == name)
             if reports.get(target) is None:
@@ -133,3 +138,10 @@ class StrictSizeTests(test_run.CiCase):
         self.addCleanup(path.unlink, missing_ok=True)
         path.write_text(json.dumps(body), encoding="utf-8")
         return path
+
+    def test_the_template_names_the_reason_line_and_the_label(self) -> None:
+        template = (test_run.REPO_ROOT / ".github" / "pull_request_template.md").read_text(encoding="utf-8")
+        self.assertIn(f"`{size_rule.REASON_FIELD}:`", template)
+        self.assertIn(f"`{size_rule.OK_LABEL}`", template)
+        # A comment line, so it never counts as a filled reason.
+        self.assertEqual([], [line for line in template.split("\n") if line.startswith(f"{size_rule.REASON_FIELD}:")])

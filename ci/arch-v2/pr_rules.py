@@ -42,15 +42,21 @@ class FileChange:
     hunks: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = ()  # (removed, added) for each hunk
 
 
+def field_values(body: str, field: str) -> list[str]:
+    """The filled values of every `<field>:` line that starts a line of the PR
+    text."""
+    lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    found = [line[len(field) + 1 :].strip() for line in lines if line.startswith(f"{field}:")]
+    return [value for value in found if value]
+
+
 def text_problems(body: str) -> tuple[str | None, list[str]]:
     """The kind the PR text names, and what is wrong with its three lines.
     Each line must appear exactly once, at the start of a line."""
-    lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     problems = []
     values = {}
     for field in ("Ticket", "Kind", "Size"):
-        found = [line[len(field) + 1 :].strip() for line in lines if line.startswith(f"{field}:")]
-        found = [value for value in found if value]
+        found = field_values(body, field)
         if len(found) != 1:
             problems.append(f"the PR text needs exactly one filled `{field}:` line, found {len(found)}")
         else:

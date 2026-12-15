@@ -63,6 +63,8 @@ def check_file(state: str, *checks: dict) -> str:
     return json.dumps({"ticket": "FXC-7", "state": state, "checks": list(checks)})
 
 
+# Both targets measured, and neither grew: the size rule passes them.
+UNCHANGED_SIZES = [size_report.TargetSize(target, 0, 5, 5, "") for target in size_report.TARGETS]
 PASSING = {"name": "true", "argv": ["true"], "passes": True}
 FAILING = {"name": "false", "argv": ["false"], "passes": False}
 
@@ -692,7 +694,7 @@ class CiTests(CiCase):
         self.repo.write("src/host/x.zig", "const x = 1;\n")
         self.head = self.repo.commit()
         body = "Ticket: FXC-7\nKind: new code\nSize: 0 bytes\n"
-        with mock.patch.object(size_report, "fetch", return_value=[]):
+        with mock.patch.object(size_report, "fetch", return_value=UNCHANGED_SIZES):
             self.assertEqual(0, self.ci(["architecture"], body))
         self.assertNotIn("lane check", self.summary.read_text(encoding="utf-8"))
 
@@ -704,9 +706,8 @@ class CiTests(CiCase):
         self.assertIn("- lane check: scripts/architecture_move_map.txt is missing", self.summary.read_text(encoding="utf-8"))
 
     def test_an_architecture_pull_request_shows_its_size(self) -> None:
-        size = size_report.TargetSize("x86_64-linux", 0, 5, 5, "")
         body = "Ticket: FXC-7\nKind: docs\nSize: 0 bytes\n"
-        with mock.patch.object(size_report, "fetch", return_value=[size]) as fetch:
+        with mock.patch.object(size_report, "fetch", return_value=UNCHANGED_SIZES) as fetch:
             self.assertEqual(0, self.ci(["architecture"], body))
         self.assertEqual(("o/r", self.head, 7), fetch.call_args.args[:3])
         self.assertEqual(run.DEFAULT_SIZE_WAIT_SECONDS, fetch.call_args.args[4])

@@ -513,9 +513,13 @@ When adding features, consider their impact on startup latency. The `fx help` pa
 ## Binary Size Observability
 
 Every pull request runs `.github/workflows/binary-size.yml`, which builds the
-Linux x86_64 and Linux arm64 targets and their base commit on native runners,
-reports the size change, and smoke-tests the pull request binary with
-`scripts/smoke-binary.sh`. Pull requests do not measure the macOS targets,
+Linux x86_64 and Linux arm64 targets of the pull request's merge commit and of
+its base on native runners, reports the size change, and smoke-tests the pull
+request binary with
+`scripts/smoke-binary.sh`. The base is the merge commit's first parent, `main`
+as the merge has it (`scripts/ci-diff-base.sh`), not the base the pull request
+recorded, so the change holds only the pull request's own bytes after `main`
+moves. Pull requests do not measure the macOS targets,
 because the required macOS arm64 check waits for the same few macOS runners.
 Each push to `main` measures all four release targets against the `main`
 commit before it, smoke-tests them, and caches that commit's binaries, so a

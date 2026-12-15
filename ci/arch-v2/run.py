@@ -7,8 +7,10 @@
 On every pull request it runs each check file, ci/arch-v2/FXC-<n>.json
 (check_files.py), and fails when one is weaker than on the base commit. On a
 pull request with the `architecture` label it also checks the PR text, the diff
-against its kind, the frozen E2E tests and TLA+ models (pr_rules.py), and shows
-the size change from the Binary Size report (size_report.py). On any other
+against its kind, the frozen E2E tests and TLA+ models (pr_rules.py), and the
+size change from the Binary Size report (size_report.py): growth needs a
+`Size reason:` line, and 16 KB or more, or a size that cannot be read, needs
+the `size-ok` label (size_rule.py). On any other
 pull request it runs the lane check (scripts/check_architecture_lane.py): such
 a pull request may not create the new folders or move files the v2 work moves.
 
@@ -34,6 +36,7 @@ sys.path.insert(1, str(REPO_ROOT))
 import check_files  # noqa: E402
 import pr_rules  # noqa: E402
 import size_report  # noqa: E402
+import size_rule  # noqa: E402
 from scripts import check_architecture_lane as lane  # noqa: E402
 
 LABEL = lane.LABEL
@@ -101,14 +104,15 @@ def ci(args: argparse.Namespace) -> int:
         failures += more_failures
         lines.append("size (Binary Size report):")
         if failures:
-            # The size never fails a pull request, so a failed one need not
-            # wait up to an hour for it.
+            # The pull request fails anyway, so it need not wait up to an
+            # hour for its size.
             lines.append("  not read: the failures below come first")
         else:
             print(f"waiting up to {args.size_wait_seconds} seconds for the Binary Size run", flush=True)
             with tempfile.TemporaryDirectory() as folder:
                 sizes = size_report.fetch(args.repo, args.head, int(pull["number"]), pathlib.Path(folder), args.size_wait_seconds)
             lines += [f"  {size.line()}" for size in sizes]
+            failures += size_rule.problems(sizes, labels, pull.get("body") or "")
     else:
         more_lines, more_failures = lane_report(REPO_ROOT, args.base, args.head)
         lines += more_lines
