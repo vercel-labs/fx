@@ -13202,6 +13202,36 @@ test "a provider switch while a request fx could not send waits ends the turn as
     try expectPromptRestored(&hooks, job);
 }
 
+test "a provider switch never hands a subagent's report back to the composer as the person's words" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .pre_admission_error = error.TestProviderSerializationFailed },
+        .{ .content = "MUST_NOT_RUN" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.record_restored_prompt = true;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var end_flag: std.atomic.Value(bool) = .init(false);
+    hooks.continue_on_need_user = &end_flag;
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_end_flag = &end_flag;
+    // A subagent's report opened this turn of the main conversation.
+    var job = fixture.job();
+    job.author = .child;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    // Sent again from the composer, the report would speak as the person.
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_models.items.len);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+    try std.testing.expect(logIndex(&hooks, "restore_failed_prompt:user prompt") == null);
+}
+
 test "a send fx could not make after its last OS error or out of memory still ends the turn where the person can answer" {
     const alloc = std.testing.allocator;
     const cases = [_][]const FakeCompletion{

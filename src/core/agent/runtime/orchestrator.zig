@@ -9023,9 +9023,11 @@ fn restorePromptAfterSwitch(deps: *const AgentRuntimeDeps, job: QueuedPrompt, or
 }
 
 /// Puts the main conversation's prompt back in the composer and withdraws
-/// its accepted input. A subagent has no composer.
+/// its accepted input. A subagent has no composer, and only the person's own
+/// prompt goes back: the composer sends what it holds as the person's words,
+/// so a subagent's report or a parent's task would speak as them (R4.4).
 fn handPromptBack(deps: *const AgentRuntimeDeps, job: QueuedPrompt, origin: runtime_config.TurnOrigin) void {
-    if (origin != .root) return;
+    if (origin != .root or job.author != .user) return;
     const restore = deps.restore_failed_prompt orelse return;
     const prompt = std.mem.trim(u8, job.prompt, " \t\r\n");
     if (prompt.len == 0) return;
