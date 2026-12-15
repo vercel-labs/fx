@@ -1884,21 +1884,26 @@ const child_dumped_code: i32 = 3; // CLD_DUMPED
 /// child stays uncollected: it remains a process table entry, so its pid, its
 /// process group id and its session id stay reserved for it until the owner
 /// collects it with `std.process.Child.wait`. Only that call may collect it.
-/// A pid of 0 or less names no one child, so it fails.
+/// A pid of 0 or less names no one child, so it fails. A child that only
+/// stopped has not ended, so the wait goes on.
 pub fn waitUntilExitedUncollected(pid: std.posix.pid_t) !ChildEnd {
     if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) {
         return error.ProcessTreeUnsupported;
     }
     if (pid <= 0) return error.WaitForChildFailed;
     var info: std.c.siginfo_t = undefined;
-    @memset(std.mem.asBytes(&info), 0);
     while (true) {
+        @memset(std.mem.asBytes(&info), 0);
         const result = waitid(wait_for_pid, @intCast(pid), &info, wait_exited | wait_leave_waitable);
         switch (std.c.errno(result)) {
-            .SUCCESS => break,
+            .SUCCESS => if (reportsExit(info.code)) break,
             .INTR => continue,
             else => return error.WaitForChildFailed,
         }
+        // macOS reports a child that only stopped, though only exits were
+        // asked for, and reports it again at once to the next such wait, so
+        // the child is looked at in steps until it no longer runs.
+        waitWhileStopped(pid);
     }
     const status: u32 = @bitCast(switch (builtin.target.os.tag) {
         .linux => info.fields.common.second.sigchld.status,
@@ -1961,6 +1966,16 @@ pub fn waitWhileRunning(io: std.Io, pid: std.posix.pid_t) std.Io.Cancelable!void
     var step_ms = running_check_first_step_ms;
     while (childIsRunning(pid)) {
         try io.sleep(.fromMilliseconds(step_ms), .awake);
+        step_ms = @min(step_ms * 2, running_check_max_step_ms);
+    }
+}
+
+/// `waitWhileRunning` without a cancel, for `waitUntilExitedUncollected`,
+/// whose callers wait on threads of their own.
+fn waitWhileStopped(pid: std.posix.pid_t) void {
+    var step_ms = running_check_first_step_ms;
+    while (childIsRunning(pid)) {
+        io_mod.sleep(@intCast(step_ms * std.time.ns_per_ms));
         step_ms = @min(step_ms * 2, running_check_max_step_ms);
     }
 }
@@ -3560,7 +3575,12 @@ test "a stopped child still runs and is held, and is no exited one" {
         .stdout = .ignore,
         .stderr = .ignore,
     });
-    defer if (child.id != null) child.kill(io);
+    defer if (child.id != null) {
+        // A stopped child ignores std's SIGTERM, which `kill` then waits on;
+        // a child that already ended needs no SIGKILL.
+        std.posix.kill(child.id.?, .KILL) catch {};
+        child.kill(io);
+    };
     const pid = child.id.?;
 
     try std.posix.kill(pid, .STOP);
@@ -3575,7 +3595,26 @@ test "a stopped child still runs and is held, and is no exited one" {
     try std.testing.expect(childIsRunning(pid));
     try std.testing.expect(!exitedChildIsUncollected(pid));
     try std.testing.expect(childHeldUntilCollected(pid));
-    try std.posix.kill(pid, .KILL);
+}
+
+test "a wait for a child's end goes on while the child is only stopped" {
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    // The child stops itself, and its own helper lets it go on, so the wait
+    // below begins while it is stopped or before it stops.
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "(sleep 0.5; kill -CONT $$) & kill -STOP $$; exit 3" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer if (child.id != null) {
+        // A stopped child ignores std's SIGTERM, which `kill` then waits on;
+        // a child that already ended needs no SIGKILL.
+        std.posix.kill(child.id.?, .KILL) catch {};
+        child.kill(io);
+    };
+    try std.testing.expectEqual(ChildEnd{ .exited = 3 }, try waitUntilExitedUncollected(child.id.?));
 }
 
 test "a wait for a pid of 0 or less fails instead of waiting for another process" {

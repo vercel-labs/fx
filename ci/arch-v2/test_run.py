@@ -148,6 +148,30 @@ class KindTests(RepoTestCase):
         self.repo.write("scripts/detect-ci-need.sh", "  src/host/serve/*|src/host/) need=1 ;;\n")
         self.assertEqual([], pr_rules.kind_problems("move", self.changes(base)))
 
+    def test_a_path_added_to_a_case_arm_passes_in_a_move(self) -> None:
+        # scripts/arch-move.py adds a moved file to the case arm whose glob
+        # took it, so CI starts the same jobs for it.
+        text = 'case "$path" in\n  src/acp/*)\n    acp=true ;;\n  src/core/session/* | \\\n    build.zig)\n    s=true ;;\nesac\n'
+        self.repo.write("scripts/detect-ci-need.sh", text)
+        base = self.repo.commit()
+        self.repo.write(
+            "scripts/detect-ci-need.sh",
+            text.replace("src/acp/*)", "src/acp/* | src/host/x.zig)").replace("build.zig)", "build.zig | src/journal/s.zig)"),
+        )
+        self.assertEqual([], pr_rules.kind_problems("move", self.changes(base)))
+
+    def test_planted_move_that_adds_a_word_or_a_pipe_stage_fails(self) -> None:
+        text = '  src/acp/*)\n    acp=true ;;\nout=$(cat src/a.txt)\n'
+        self.repo.write("scripts/detect-ci-need.sh", text)
+        base = self.repo.commit()
+        for old, new in (("src/acp/*)", "src/acp/* | other)"), ("src/acp/*)", "src/acp/* | src/b/*) x=1"), ("src/a.txt)", "src/a.txt | scripts/f.sh)")):
+            with self.subTest(new):
+                self.repo.write("scripts/detect-ci-need.sh", text.replace(old, new))
+                self.assertEqual(
+                    ["scripts/detect-ci-need.sh: a move PR changes only path lines"],
+                    pr_rules.kind_problems("move", self.changes(base)),
+                )
+
     def test_planted_move_that_reorders_lines_fails(self) -> None:
         text = "const a = 1;\nconst b = 2;\nconst c = 3;\n"
         self.repo.write("src/main.zig", text)
