@@ -87,6 +87,7 @@ pub const Accounts = struct {
 
     /// Cancels every fetch in flight, waits for each, and frees everything.
     pub fn deinit(self: *Accounts) void {
+        self.cancelFetches();
         for (&self.dashboards.values) |*dashboard| dashboard.deinit();
         self.freeConfigured();
         self.* = init(self.gpa, self.host);
@@ -141,7 +142,19 @@ pub const Accounts = struct {
     /// Waits for every fetch in flight, as `Dashboard.waitForFetchUnless`
     /// does: once `stop` is set, it cancels them.
     pub fn waitForFetchesUnless(self: *Accounts, stop: *const std.atomic.Value(bool)) void {
+        for (&self.dashboards.values) |*dashboard| {
+            if (!dashboard.awaitFetchUnless(stop)) {
+                self.cancelFetches();
+                break;
+            }
+        }
         for (&self.dashboards.values) |*dashboard| dashboard.waitForFetchUnless(stop);
+    }
+
+    /// Cancels every fetch at once, so they all end together rather than one
+    /// after another (RULES.md R2.4, R2.5).
+    fn cancelFetches(self: *Accounts) void {
+        for (&self.dashboards.values) |*dashboard| dashboard.cancelFetch();
     }
 
     /// Changes whenever the overview may differ; redraw when it moves.
@@ -218,6 +231,13 @@ const FakeProviders = struct {
     held: std.EnumArray(Service, std.atomic.Value(bool)) = .initFill(.init(false)),
     entered: std.EnumArray(Service, std.atomic.Value(bool)) = .initFill(.init(false)),
     unreadable: std.EnumArray(Service, std.atomic.Value(bool)) = .initFill(.init(false)),
+    /// A sign-in's token that no request should carry, and how many did.
+    stale_bearer: ?[]const u8 = null,
+    stale_requests: usize = 0,
+    /// Each service's request in flight's cancel flag.
+    cancels: std.EnumArray(Service, ?*std.atomic.Value(bool)) = .initFill(null),
+    /// A held request saw its cancel while another held request had none yet.
+    cancelled_alone: std.atomic.Value(bool) = .init(false),
 
     const gateway_body = "{\"results\":[{\"model\":\"anthropic/claude-opus-5.5\",\"request_count\":10,\"input_tokens\":5,\"total_cost\":2.5}]}";
     const codex_body = "{\"plan_type\":\"plus\",\"rate_limit\":{\"allowed\":true,\"limit_reached\":false,\"primary_window\":{\"used_percent\":18,\"limit_window_seconds\":18000,\"reset_after_seconds\":7200,\"reset_at\":null},\"secondary_window\":{\"used_percent\":37,\"limit_window_seconds\":604800,\"reset_after_seconds\":345600,\"reset_at\":null}},\"credits\":{\"has_credits\":false,\"unlimited\":false,\"balance\":null}}";
@@ -256,10 +276,22 @@ const FakeProviders = struct {
             self.mutex.lockUncancelable(testing.io);
             defer self.mutex.unlock(testing.io);
             self.requests.getPtr(request.service).* += 1;
+            if (self.stale_bearer) |stale| {
+                if (std.mem.eql(u8, stale, request.bearer)) self.stale_requests += 1;
+            }
+            self.cancels.set(request.service, cancel);
+        }
+        defer {
+            self.mutex.lockUncancelable(testing.io);
+            defer self.mutex.unlock(testing.io);
+            self.cancels.set(request.service, null);
         }
         self.entered.getPtr(request.service).store(true, .release);
         while (self.held.getPtr(request.service).load(.acquire)) {
-            if (cancel.load(.acquire)) return error.Cancelled;
+            if (cancel.load(.acquire)) {
+                self.noteCancelled(request.service);
+                return error.Cancelled;
+            }
             std.atomic.spinLoopHint();
         }
         if (cancel.load(.acquire)) return error.Cancelled;
@@ -272,6 +304,16 @@ const FakeProviders = struct {
             .google => google_body,
         };
         return .{ .status = 200, .body = try alloc.dupe(u8, body) };
+    }
+
+    fn noteCancelled(self: *FakeProviders, cancelled: Service) void {
+        self.mutex.lockUncancelable(testing.io);
+        defer self.mutex.unlock(testing.io);
+        for (std.enums.values(Service)) |service| {
+            if (service == cancelled or !self.held.getPtr(service).load(.acquire)) continue;
+            const other = self.cancels.get(service) orelse continue;
+            if (!other.load(.acquire)) self.cancelled_alone.store(true, .release);
+        }
     }
 
     fn count(self: *FakeProviders, service: Service) usize {
@@ -658,4 +700,85 @@ test "a sign-in dropped before its queued fetch ran frees the fetch" {
     try accounts.open(.{});
     accounts.tick();
     try testing.expectEqual(@as(usize, 0), providers.count(.grok));
+}
+
+fn openHeldGrokAndGoogle(accounts: *Accounts, providers: *FakeProviders) !void {
+    var connections: Connections = .{};
+    connections.built_in.set(.grok, .{ .credential = grok_plan });
+    connections.built_in.set(.google, .{ .credential = google_plan });
+    providers.hold(.grok);
+    providers.hold(.google);
+    try accounts.open(connections);
+    providers.waitEntered(.grok);
+    providers.waitEntered(.google);
+}
+
+test "a stop cancels every account's fetch before it waits for any" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var providers: FakeProviders = .{};
+    var accounts = Accounts.init(testing.allocator, providers.host(home));
+    defer accounts.deinit();
+
+    try openHeldGrokAndGoogle(&accounts, &providers);
+    const stop: std.atomic.Value(bool) = .init(true);
+    accounts.waitForFetchesUnless(&stop);
+    try testing.expect(!providers.cancelled_alone.load(.acquire));
+    var overview = try accounts.snapshot(testing.allocator);
+    defer overview.deinit();
+    try testing.expect(rowOf(&overview, .grok).?.status != .fetching);
+    try testing.expect(rowOf(&overview, .google).?.status != .fetching);
+}
+
+test "deinit cancels every account's fetch before it waits for any" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var providers: FakeProviders = .{};
+    var accounts = Accounts.init(testing.allocator, providers.host(home));
+
+    try openHeldGrokAndGoogle(&accounts, &providers);
+    accounts.deinit();
+    try testing.expect(!providers.cancelled_alone.load(.acquire));
+}
+
+test "a sign-in that turns unusable before its queued fetch ran never sends it" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try testHome(&tmp);
+    defer testing.allocator.free(home);
+    var providers: FakeProviders = .{ .stale_bearer = grok_plan.bearer };
+    var accounts = Accounts.init(testing.allocator, providers.host(home));
+    defer accounts.deinit();
+    accounts.dashboards.getPtr(.grok).inline_fetches = true;
+
+    var usable: Connections = .{};
+    usable.built_in.set(.grok, .{ .credential = grok_plan });
+    var expired: Connections = .{};
+    expired.built_in.set(.grok, .{ .unavailable = .refresh_needed });
+    try accounts.open(usable);
+    try accounts.open(expired);
+    accounts.tick();
+    try testing.expectEqual(@as(usize, 0), providers.count(.grok));
+    {
+        var overview = try accounts.snapshot(testing.allocator);
+        defer overview.deinit();
+        try testing.expectEqual(Status{ .unavailable = .refresh_needed }, rowOf(&overview, .grok).?.status);
+    }
+
+    // The next sign-in fetches with its own token at once.
+    var other: Connections = .{};
+    other.built_in.set(.grok, .{ .credential = other_grok_plan });
+    try accounts.open(other);
+    accounts.tick();
+    try testing.expect(providers.count(.grok) > 0);
+    try testing.expectEqual(@as(usize, 0), providers.stale_requests);
+    var overview = try accounts.snapshot(testing.allocator);
+    defer overview.deinit();
+    try testing.expect(rowOf(&overview, .grok).?.status == .ready);
 }

@@ -176,7 +176,7 @@ pub fn build(b: *std.Build) void {
     test_paths.addOptionPathUntracked("source_root", b.path("src"));
     const test_paths_module = test_paths.createModule();
     exe.root_module.addImport("test_paths", test_paths_module);
-    for (staged_labs) |lab| addStagedLab(b, exe.root_module, target, optimize, lab);
+    addStagedLabs(b, exe.root_module, target, optimize);
     // The unit tests for the Linux PGSO step that relinks them from
     // transformed code. It builds them position independent: a test there
     // defines the wasm host's `extern "fx"` functions itself, and Zig rejects
@@ -1113,54 +1113,56 @@ fn refuseTestRunsWithTmux(b: *std.Build) void {
     }
 }
 
-/// A lab that a TLA+ driver builds from a staged copy of `src/`, some copies
-/// with planted bugs, so it passes the lab's root file in with
-/// `-D<step>-root`. The lab imports every module fx's own root module
-/// imports, so a module added to fx reaches the lab too.
+/// A lab a TLA+ driver builds from a staged copy of `src/`, some copies with
+/// planted bugs, so the driver passes the lab's root file in. The lab imports
+/// every module fx's own root module imports, so a module added to fx reaches
+/// the lab too.
 const StagedLab = struct {
     step: []const u8,
+    root_option: []const u8,
     exe: []const u8,
-    root_file: []const u8,
-    what: []const u8,
+    description: []const u8,
 };
 
 const staged_labs = [_]StagedLab{
-    // tests/tla/drivers/mods/driver.ts serve-walk
-    .{ .step = "mods-serve-lab", .exe = "lab_serve", .root_file = "lab_serve_root.zig", .what = "the mod store serve-walk lab" },
-    // tests/tla/drivers/gateway_charge/walk.ts
-    .{ .step = "gateway-charge-lab", .exe = "gateway_charge_lab", .root_file = "gateway_charge_lab_root.zig", .what = "the Gateway charge walk lab" },
+    // The `serve-walk` lab of `tests/tla/drivers/mods/driver.ts`.
+    .{ .step = "mods-serve-lab", .root_option = "mods-serve-lab-root", .exe = "lab_serve", .description = "the mod store serve-walk lab" },
+    // The lab of `tests/tla/drivers/talker/driver.ts`.
+    .{ .step = "talker-lab", .root_option = "talker-lab-root", .exe = "talker_lab", .description = "the Fast Talker attempts lab" },
+    // The lab of `tests/tla/drivers/gateway_charge/walk.ts`.
+    .{ .step = "gateway-charge-lab", .root_option = "gateway-charge-lab-root", .exe = "gateway_charge_lab", .description = "the Gateway charge walk lab" },
 };
 
-fn addStagedLab(
+fn addStagedLabs(
     b: *std.Build,
     fx_root: *std.Build.Module,
     target: std.Build.ResolvedTarget,
     optimize: std.lang.Optimize,
-    lab: StagedLab,
 ) void {
-    const option = b.fmt("{s}-root", .{lab.step});
-    const step = b.step(lab.step, b.fmt("Build {s} from -D{s}", .{ lab.what, option }));
-    const root = b.option(
-        std.Build.LazyPath,
-        option,
-        b.fmt("Root file of {s}, in a staged copy of src/", .{lab.what}),
-    ) orelse {
-        step.dependOn(&b.addFail(b.fmt("{s} needs -D{s}=<staged src>/{s}", .{ lab.step, option, lab.root_file })).step);
-        return;
-    };
-    const exe = b.addExecutable(.{
-        .name = lab.exe,
-        .root_module = b.createModule(.{
-            .root_source_file = root,
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        }),
-    });
-    for (fx_root.import_table.keys(), fx_root.import_table.values()) |name, module| {
-        exe.root_module.addImport(name, module);
+    for (staged_labs) |staged| {
+        const step = b.step(staged.step, b.fmt("Build {s} from -D{s}", .{ staged.description, staged.root_option }));
+        const root = b.option(
+            std.Build.LazyPath,
+            staged.root_option,
+            b.fmt("Root file of {s}, in a staged copy of src/", .{staged.description}),
+        ) orelse {
+            step.dependOn(&b.addFail(b.fmt("{s} needs -D{s}=<staged src>/<lab root>.zig", .{ staged.step, staged.root_option })).step);
+            continue;
+        };
+        const lab = b.addExecutable(.{
+            .name = staged.exe,
+            .root_module = b.createModule(.{
+                .root_source_file = root,
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+            }),
+        });
+        for (fx_root.import_table.keys(), fx_root.import_table.values()) |name, module| {
+            lab.root_module.addImport(name, module);
+        }
+        step.dependOn(&b.addInstallArtifact(lab, .{}).step);
     }
-    step.dependOn(&b.addInstallArtifact(exe, .{}).step);
 }
 
 var cached_cold_blobs: ?*std.Build.Module = null;

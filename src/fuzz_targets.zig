@@ -21,6 +21,7 @@ test {
     _ = @import("core/auth/google_session.zig");
     _ = @import("core/slack/install.zig");
     _ = @import("core/session_usage/session_usage.zig");
+    _ = @import("core/talker/reply.zig");
     _ = @import("usage/cache.zig");
     _ = @import("usage/google.zig");
     _ = @import("core/auth/pending_revocation.zig");
