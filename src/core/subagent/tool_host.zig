@@ -6530,11 +6530,7 @@ test "FXC-4566: the subagent tool's description names the code each full queue o
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     for ([_]bool{ true, false }) |steerable| {
-        const code = try fullQueueCode(arena, steerable);
-        if (std.mem.find(u8, description, code) == null) {
-            std.debug.print("the subagent description does not name {s}, which a full queue returns\n", .{code});
-            return error.TestUnexpectedResult;
-        }
+        try expectBodyHas(description, try fullQueueCode(arena, steerable));
     }
 }
 
