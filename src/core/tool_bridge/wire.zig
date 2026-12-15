@@ -177,6 +177,7 @@ pub const RequestError = error{ MalformedRequest, OutOfMemory };
 
 /// Parses one request line. The result borrows from `arena`.
 pub fn parseRequest(arena: Allocator, line: []const u8) RequestError!Request {
+    if (line.len > max_request_bytes) return error.MalformedRequest;
     if (json_depth.exceedsDepth(line, max_request_depth)) return error.MalformedRequest;
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -879,7 +880,7 @@ test "a call request whose arguments nest deeper than the limit is refused, not 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    for ([_]usize{ 300, json_depth.max_depth }) |array_levels| {
+    for ([_]usize{ 300, max_arguments_depth }) |array_levels| {
         const line = try nestedCallLine(arena, array_levels);
         try std.testing.expectError(error.MalformedRequest, parseRequest(arena, line));
     }
@@ -902,8 +903,8 @@ test "a call request whose arguments nest at the limit parses and round-trips" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // `arguments` itself is level 1, plus `json_depth.max_depth - 1` array levels.
-    const line = try nestedCallLine(arena, json_depth.max_depth - 1);
+    // `arguments` itself is level 1, plus `max_arguments_depth - 1` array levels.
+    const line = try nestedCallLine(arena, max_arguments_depth - 1);
     const parsed = try parseRequest(arena, line);
     const token = parsed.token orelse return error.TestExpectedToken;
     var out: std.Io.Writer.Allocating = .init(arena);
@@ -920,7 +921,7 @@ test "a request line nested one level past the limit is refused, even outside ar
 
     // The envelope object is level 1 of the line, so the line takes
     // `json_depth.max_depth` array levels after it, and one more is refused.
-    for ([_]usize{ json_depth.max_depth, json_depth.max_depth + 1 }) |array_levels| {
+    for ([_]usize{ max_request_depth - 1, max_request_depth }) |array_levels| {
         var out: std.Io.Writer.Allocating = .init(arena);
         const hex = tokenHex(@splat(0xab));
         try out.writer.print("{{\"v\":1,\"token\":\"{s}\",\"op\":\"list\",\"server\":\"s\",\"extra\":", .{&hex});
@@ -928,7 +929,7 @@ test "a request line nested one level past the limit is refused, even outside ar
         try out.writer.splatByteAll(']', array_levels);
         try out.writer.writeAll("}");
         const line = out.written();
-        if (array_levels == json_depth.max_depth) {
+        if (array_levels == max_request_depth - 1) {
             _ = try parseRequest(arena, line);
         } else {
             try std.testing.expectError(error.MalformedRequest, parseRequest(arena, line));

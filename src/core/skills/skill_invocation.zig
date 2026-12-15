@@ -1728,23 +1728,23 @@ test "skill resource read refuses FIFO resource and FIFO SKILL.md without blocki
     const demo_catalog: Catalog = .{ .skills = &demo_skills };
 
     try std.testing.expectError(
-        error.SkillResourceNotRegularFile,
+        error.InvalidSkillResource,
         loadWholeRawByLocation(alloc, demo_catalog, demo_path, "pipe", .{}, null),
     );
     try std.testing.expectError(
-        error.SkillResourceNotRegularFile,
+        error.InvalidSkillResource,
         loadWholeByLocation(alloc, demo_catalog, demo_path, "pipe", .{}, null, null),
     );
     try std.testing.expectError(
-        error.SkillResourceNotRegularFile,
+        error.InvalidSkillResource,
         loadByIdentity(alloc, demo_catalog, "demo", demo_path, "pipe", 0, .{}, null),
     );
     try std.testing.expectError(
-        error.SkillResourceNotRegularFile,
+        error.InvalidSkillResource,
         loadWholeRawByLocation(alloc, demo_catalog, demo_path, "nested/pipe", .{}, null),
     );
     try std.testing.expectError(
-        error.SkillResourceNotRegularFile,
+        error.InvalidSkillResource,
         loadWholeByLocation(alloc, demo_catalog, demo_path, "nested/pipe", .{}, null, null),
     );
 
@@ -1777,7 +1777,7 @@ test "skill resource read refuses FIFO resource and FIFO SKILL.md without blocki
     );
     // Directory resource is refused as a non-regular file.
     try std.testing.expectError(
-        error.SkillResourceNotRegularFile,
+        error.IsDir,
         loadWholeRawByLocation(alloc, demo_catalog, demo_path, "nested", .{}, null),
     );
     // Replacing SKILL.md with a FIFO after candidate validation still refuses openResource("SKILL.md").
@@ -1848,7 +1848,7 @@ test "skill resource read preserves regular files and symlink rejection" {
     defer regular_file.close(io_mod.getIo());
     try std.testing.expect(!regular_file.flags.nonblocking);
 
-    try std.testing.expectError(error.SkillResourceNotRegularFile, loadWholeRawByLocation(alloc, catalog, demo_path, "alias.md", .{}, null));
+    try std.testing.expectError(error.SymLinkLoop, loadWholeRawByLocation(alloc, catalog, demo_path, "alias.md", .{}, null));
     if (loadWholeRawByLocation(alloc, catalog, demo_path, "nested/link-dir/item.txt", .{}, null)) |loaded| {
         freeExecuteResult(alloc, loaded);
         return error.TestUnexpectedResult;

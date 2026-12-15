@@ -7266,13 +7266,13 @@ test "loadVisibleSkills and openValidatedSkillCandidate refuse FIFO entries with
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
-    try createTempFifoOrSkip(alloc, &tmp, "home/workspace/.codex/skills/direct-fifo/SKILL.md");
-    try createTempFifoOrSkip(alloc, &tmp, "home/workspace/.codex/skills/fifo-entry");
+    try createTempFifoOrSkip(alloc, &tmp, "home/workspace/.agents/skills/direct-fifo/SKILL.md");
+    try createTempFifoOrSkip(alloc, &tmp, "home/workspace/.agents/skills/fifo-entry");
     try createTempFifoOrSkip(alloc, &tmp, "home/workspace/fifo-target");
     try createTempSymlinkOrSkip(
         &tmp,
         "../../fifo-target",
-        "home/workspace/.codex/skills/linked-fifo-dir",
+        "home/workspace/.agents/skills/linked-fifo-dir",
     );
     try createTempFifoOrSkip(alloc, &tmp, "home/.fx/skills/managed-fifo/SKILL.md");
 
@@ -7289,7 +7289,7 @@ test "loadVisibleSkills and openValidatedSkillCandidate refuse FIFO entries with
     try std.testing.expectEqual(@as(usize, 0), discovery.skills.len);
     try std.testing.expectEqual(@as(usize, 3), discovery.diagnostics.len);
 
-    const direct_fifo_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".codex/skills/direct-fifo" });
+    const direct_fifo_path = try std.Io.Dir.path.join(alloc, &.{ workspace_root, ".agents/skills/direct-fifo" });
     defer alloc.free(direct_fifo_path);
     const open_res = try openValidatedSkillCandidate(alloc, .{
         .name = "direct-fifo",

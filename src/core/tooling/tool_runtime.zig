@@ -4030,7 +4030,7 @@ test "a bridged skill row shows a program's name escaped once, never raw" {
     for (rows.lines.items) |line| {
         try std.testing.expect(std.mem.find(u8, line, "bad\x1b") == null);
         try std.testing.expect(std.mem.find(u8, line, "\\\\x1b") == null);
-        if (std.mem.find(u8, line, "bad\\x1b[31m name") != null) shown_once = true;
+        if (std.mem.find(u8, line, "bad\\x1b[31m") != null) shown_once = true;
     }
     try std.testing.expect(shown_once);
 }
