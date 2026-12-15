@@ -4350,7 +4350,8 @@ pub fn Runtime(comptime App: type) type {
             const sender = if (owner_child) |child| (if (child.name.len > 0) child.name else child.id) else post.agent;
             const limit = target.worker.effectiveAgentTurnSettings().max_tool_result_bytes;
             const text = switch (post.kind) {
-                .report => try subagent_reports.message(app.alloc, .{
+                // `receiverOf` found the host's owner, so the host is alive.
+                .report => try post.host.reportMessage(app.alloc, .{
                     .agent = sender,
                     .child_id = post.child_id,
                     .work_id = post.work_id,

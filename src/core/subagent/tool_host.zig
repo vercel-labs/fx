@@ -37,6 +37,8 @@ const permission_request = @import("../permissions/permission_request.zig");
 const session = @import("../session/session.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const session_store = @import("../session/session_store.zig");
+const result_store = @import("../session/result_store.zig");
+const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
 const toolbox_core = @import("../tooling/toolbox.zig");
 const types = @import("../shared/types.zig");
@@ -2361,6 +2363,40 @@ pub const Runtime = struct {
         notice.emit(notice.context, text);
         // The registry's load traced each of them by id.
         debug_trace.logf("subagent", "unread notice counted children={d}", .{rest});
+    }
+
+    /// The text the owner reads for `report`, its output capped at
+    /// `max_output_bytes` as a tool result is. An output past the cap is
+    /// saved whole in the owner's session first, so the text keeps its start
+    /// and end and names the handle that reads the rest; read_tool_result
+    /// reads that session. When the copy can't be saved, the output is cut
+    /// as one with no copy. A sink calls this when it builds the report's
+    /// text, since only the agent that reads it knows its cap. Caller owns
+    /// the result.
+    pub fn reportMessage(self: *Runtime, alloc: Allocator, report: reports.Report, max_output_bytes: usize) error{OutOfMemory}![]u8 {
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var with_copy = report;
+        const whole = try tool_result_limits.prepareSanitizedOutput(a, report.output);
+        if (whole.len > max_output_bytes) with_copy.stored = self.saveReportCopy(a, report, whole);
+        return reports.message(alloc, with_copy, max_output_bytes);
+    }
+
+    /// Saves `whole`, the sanitized output of `report`, in the owner's
+    /// session and returns its handle, or null when it can't be saved.
+    /// `a` owns the handle.
+    fn saveReportCopy(self: *Runtime, a: Allocator, report: reports.Report, whole: []const u8) ?[]const u8 {
+        const capability = self.children.parent.childCapability() catch |err| {
+            debug_trace.eventf("mailbox", "report_copy_failed", .{}, "child={s} work_id={s} bytes={d} err={s}", .{ report.child_id, report.work_id, whole.len, @errorName(err) });
+            return null;
+        };
+        const handle = result_store.storeLargeResultManaged(a, capability, report.work_id, "subagent", whole) catch |err| {
+            debug_trace.eventf("mailbox", "report_copy_failed", .{}, "child={s} work_id={s} bytes={d} err={s}", .{ report.child_id, report.work_id, whole.len, @errorName(err) });
+            return null;
+        };
+        debug_trace.eventf("mailbox", "report_copy_saved", .{}, "child={s} work_id={s} bytes={d} handle={s}", .{ report.child_id, report.work_id, whole.len, handle });
+        return handle;
     }
 
     /// No work ends here, so no child's busy flag clears and no `wait` waits
@@ -5068,6 +5104,44 @@ fn mailboxRuntime(alloc: Allocator, fixture: *MailboxFixture, parent: *child_sta
     const runtime = try Runtime.create(alloc, &parent.children, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = fixture, .run_fn = MailboxFixture.run, .restart_waits_fn = MailboxFixture.restartWaits });
     runtime.report_sink = .{ .context = fixture, .post_fn = MailboxFixture.post };
     return runtime;
+}
+
+test "FXC-4565: a report past its reader's cap saves the whole output in the owner's session and names its handle" {
+    const alloc = std.testing.allocator;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    var output: [10_000]u8 = @splat('x');
+    @memcpy(output[0..5], "START");
+    @memcpy(output[output.len - 3 ..], "END");
+    const report: reports.Report = .{ .agent = "reviewer", .child_id = "c1", .work_id = "w1", .outcome = .completed, .output = &output };
+    const text = try runtime.reportMessage(alloc, report, 4096);
+    defer alloc.free(text);
+    const line = "The full answer is 10000 bytes, saved in this session. Read the rest with read_tool_result, handle ";
+    const at = std.mem.find(u8, text, line) orelse return std.testing.expectEqualStrings(line, text);
+    const rest = text[at + line.len ..];
+    // The line ends the output: the handle, a full stop, and the JSON string's end.
+    const handle = rest[0..std.mem.find(u8, rest, ".\"").?];
+    // read_tool_result's read of the whole copy: its bytes in a frame that
+    // names their range.
+    const capability = try parent.parent.childCapability();
+    const copy = try result_store.readByRangeManaged(alloc, capability, handle, 1, output.len);
+    defer alloc.free(copy);
+    try expectBodyHas(copy, "total_bytes=\"10000\"");
+    try expectBodyHas(copy, &output);
+
+    // An output under the cap is whole and names no handle.
+    var short = report;
+    short.output = "done";
+    const whole = try runtime.reportMessage(alloc, short, 4096);
+    defer alloc.free(whole);
+    try std.testing.expect(std.mem.find(u8, whole, "\"output\":\"done\"") != null);
+    try std.testing.expect(std.mem.find(u8, whole, "read_tool_result") == null);
 }
 
 /// One call of the subagent tool from the root, as its model would make it.

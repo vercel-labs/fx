@@ -2127,6 +2127,47 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
   );
 
   test(
+    "a subagent's answer past main's report limit reaches main with a handle to its saved copy, which main reads",
+    async () => {
+      // The app builds a report's text where it hands the report to main, so the long answer is saved there,
+      // in main's session (FXC-4565). The report keeps the answer's start and end and names the copy's handle.
+      const lines = Array.from({ length: 1400 }, (_, i) =>
+        i === 700 ? "SWITCH_MIDDLE: the cache key ignores the locale." : `Line ${i + 1} of the review: the tokenizer keeps its state between calls.`);
+      // About 97,000 bytes, past the 64 KiB a report keeps.
+      const answer = ["SWITCH_COPY_START", ...lines, "SWITCH_COPY_END"].join("\n");
+      let reportOutput = "";
+      let readResult = "";
+      await withFx(async (body) => {
+        if (!isMainRequest(body)) return text("child_answer", answer);
+        const read = toolResultText(body, "main_read");
+        if (read) {
+          readResult = read;
+          return text("main_read_done", "SWITCH_COPY_READ");
+        }
+        const latest = latestUserText(body);
+        if (latest.startsWith(REPORT_HEADER)) {
+          reportOutput = String(JSON.parse(latest.slice(REPORT_HEADER.length).trim().split("\n")[0]!).output);
+          const handle = /handle (result-[0-9a-z-]+\.txt)\.$/.exec(reportOutput)?.[1] ?? "NO_HANDLE";
+          return toolCall("main_read", "read_tool_result", { handle, query: "SWITCH_MIDDLE" });
+        }
+        if (!body.includes('"main_sub"')) {
+          return toolCall("main_sub", "subagent", { request: { action: "message", agent: "reviewer", message: "SWITCH_REVIEW_TASK" } });
+        }
+        return text("main_sent", "SWITCH_MAIN_SENT");
+      }, async (session) => {
+        await session.sendText("SWITCH_USER");
+        await session.waitForText("SWITCH_COPY_READ", 30_000);
+        // Only the end is checked, so a failure prints a short text.
+        expect(reportOutput.slice(-300)).toMatch(new RegExp(`SWITCH_COPY_END\\n\\nThe full answer is ${answer.length} bytes, saved in this session\\. Read the rest with read_tool_result, handle result-[0-9a-z-]+\\.txt\\.$`));
+        expect(reportOutput.startsWith("SWITCH_COPY_START")).toBe(true);
+        expect(reportOutput.includes("SWITCH_MIDDLE")).toBe(false);
+        expect(readResult).toContain("SWITCH_MIDDLE: the cache key ignores the locale.");
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a turn typed on a subagent's screen reports to main when the subagent reports every turn",
     async () => {
       let mainCalls = 0;

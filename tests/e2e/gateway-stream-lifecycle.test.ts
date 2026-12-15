@@ -13259,6 +13259,66 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   }, 40_000);
 
+  // A subagent's answer longer than the report limit reaches main as its
+  // start and end and a line that names a handle. fx saved the whole answer
+  // in main's session under that handle, so main reads the cut middle with
+  // read_tool_result (FXC-4565).
+  test("a subagent's answer past the report limit is saved whole, and main reads its cut middle by the report's handle", async () => {
+    const root = createFixtureRoot("subagent-report-copy");
+    const task = "COPY_TASK: review the parser.";
+    const lines = Array.from({ length: 1400 }, (_, i) =>
+      i === 700 ? "MIDDLE_MARK: the cache key ignores the locale." : `Line ${i + 1} of the review: the tokenizer keeps its state between calls.`,
+    );
+    // About 97,000 bytes, past the 64 KiB a report keeps.
+    const answer = ["COPY_START of the review.", ...lines, "COPY_END: fix the tokenizer first."].join("\n");
+    let report: Record<string, unknown> | null = null;
+    let readResult = "";
+    const gateway = startDynamicFakeGateway((body) => {
+      if (hasCurrentToolResult(body, "copy_read")) {
+        readResult = toolResultText(body, "copy_read");
+        return fakeGatewayFinalText("COPY_READ");
+      }
+      if (hasCurrentToolResult(body, "copy_start")) return fakeGatewayFinalText("COPY_SENT");
+      const latest = latestReport(body);
+      if (latest) {
+        report = latest;
+        const handle = /handle (result-[0-9a-z-]+\.txt)\.$/.exec(String(latest.output))?.[1] ?? "NO_HANDLE";
+        return fakeGatewayToolCall("copy_read", "read_tool_result", { handle, query: "MIDDLE_MARK" });
+      }
+      if (body.includes('"name":"subagent"')) {
+        return fakeGatewayToolCall("copy_start", "subagent", { request: { action: "message", agent: "reviewer", message: task } });
+      }
+      if (body.includes(task)) return fakeGatewayFinalText(answer);
+      return fakeGatewayFinalText("UNEXPECTED_CHILD_REQUEST");
+    }, { classifierDecision: "clear", models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    try {
+      const run = await runFx(["ask", "--json", "--auto", "Read a subagent's long review."], {
+        cwd: root.workspace,
+        env: { ...fixtureEnv(root, gateway, ""), FX_TRACE_LOG: undefined, FX_TRACE: undefined, FX_TRACE_SCOPES: undefined },
+        timeoutMs: 15_000,
+      });
+      expect(run.code).toBe(0);
+      expect(report).not.toBeNull();
+      const output = String(report!.output);
+      // The report keeps the answer's start and end, leaves out its middle,
+      // and ends with the line that names the copy. Only parts are checked,
+      // so a failure prints a short text.
+      expect(output.length).toBeLessThan(answer.length);
+      const tail = output.slice(-400);
+      expect(tail).toContain("COPY_END: fix the tokenizer first.\n\n");
+      expect(tail).toMatch(new RegExp(`\\n\\nThe full answer is ${answer.length} bytes, saved in this session\\. Read the rest with read_tool_result, handle result-[0-9a-z-]+\\.txt\\.$`));
+      expect(output.slice(0, 200)).toContain("COPY_START of the review.");
+      expect(output.includes("MIDDLE_MARK")).toBe(false);
+      // Main read the middle from the saved copy.
+      expect(readResult).toContain("MIDDLE_MARK: the cache key ignores the locale.");
+      expect(parseAskJson(run.stdout).output).toContain("COPY_READ");
+      expect(run.stderr).not.toMatch(/panic:|error:|unreachable/);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 20_000);
+
   // In fx ask a report that arrives while main's turn runs joins that turn at
   // its next step, as it does in the app, so main reads it before it answers.
   // wait says so, and no turn starts for the report.

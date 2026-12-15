@@ -645,13 +645,13 @@ const PendingToolProgress = struct {
 /// queue for the ask's next turn, which carries it as the child's.
 fn postAskReport(
     raw: ?*anyopaque,
-    _: *subagent_tool_host.Runtime,
+    tool_host: *subagent_tool_host.Runtime,
     delivery: subagent_tool_host.Delivery,
 ) subagent_tool_host.PostReportError!void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw.?));
     const alloc = std.heap.c_allocator;
     const text = switch (delivery) {
-        .report => |report| try subagent_reports.message(alloc, report, ctx.turn_settings.max_tool_result_bytes),
+        .report => |report| try tool_host.reportMessage(alloc, report, ctx.turn_settings.max_tool_result_bytes),
         // Its children share this host, so their parent is the ask's own agent.
         .message => |message| try subagent_reports.messageText(alloc, message.agent, message.child_id, message.text, ctx.turn_settings.max_tool_result_bytes, null, message.user_typed),
     };
