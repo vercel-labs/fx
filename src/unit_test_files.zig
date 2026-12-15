@@ -756,6 +756,7 @@ test {
     _ = @import("gateway/configured_responses.zig");
     _ = @import("gateway/configured_transport.zig");
     _ = @import("gateway/function_tools.zig");
+    _ = @import("gateway/gateway_charge.zig");
     _ = @import("gateway/gemini_errors.zig");
     _ = @import("gateway/gemini_interactions_protocol.zig");
     _ = @import("gateway/google_gemini.zig");
