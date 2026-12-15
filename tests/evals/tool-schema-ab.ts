@@ -180,6 +180,45 @@ export interface RecordedRequest {
   /** The response ran a provider-executed web search. */
   providerSearch: boolean;
   status: number;
+  /** The tool calls of the response, as the model streamed them. */
+  responseCalls?: ResponseToolCall[];
+}
+
+/** One tool call of a response stream, with the arguments the model wrote. */
+export interface ResponseToolCall {
+  id: string;
+  name: string;
+  inputRaw: string;
+  providerExecuted: boolean;
+}
+
+/**
+ * The tool calls of one response stream, in order: each `tool-call` part,
+ * and a call whose `tool-input-*` parts never ended in one, with its streamed
+ * input. These are the arguments before fx repairs them.
+ */
+export function parseStreamToolCalls(stream: string): ResponseToolCall[] {
+  const calls = new Map<string, ResponseToolCall & { final: boolean }>();
+  for (const line of stream.split("\n")) {
+    if (!line.startsWith("data: ") || !line.includes('"tool-')) continue;
+    let part: Record<string, unknown>;
+    try {
+      part = JSON.parse(line.slice(6)) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const providerExecuted = part.providerExecuted === true;
+    if (part.type === "tool-call" && typeof part.toolCallId === "string") {
+      const inputRaw = typeof part.input === "string" ? part.input : JSON.stringify(part.input ?? null);
+      calls.set(part.toolCallId, { id: part.toolCallId, name: String(part.toolName ?? ""), inputRaw, providerExecuted, final: true });
+    } else if (part.type === "tool-input-start" && typeof part.id === "string" && !calls.has(part.id)) {
+      calls.set(part.id, { id: part.id, name: String(part.toolName ?? ""), inputRaw: "", providerExecuted, final: false });
+    } else if (part.type === "tool-input-delta" && typeof part.id === "string" && typeof part.delta === "string") {
+      const call = calls.get(part.id);
+      if (call && !call.final) call.inputRaw += part.delta;
+    }
+  }
+  return [...calls.values()].map(({ final: _, ...call }) => call);
 }
 
 /** The usage the stream's last `finish` part reports, or null when it reports no count. */
@@ -312,6 +351,7 @@ export function startProxy(
       openStreams += 1;
       const { stream: toClient, done } = tapTextStream(stream, (text) => {
         record.usage = parseStreamUsage(text);
+        record.responseCalls = parseStreamToolCalls(text);
         record.providerSearch = /"toolName":"(exa_search|perplexity_search|parallel_search|web_search)"/.test(text);
       });
       pending.push(
@@ -725,6 +765,102 @@ export interface ToolCallRecord {
   resultType: string | null;
   resultText: string;
   error: boolean;
+  /** The arguments as the model streamed them; `input` is what fx ran. Null when no recorded response had the call. */
+  modelInputRaw?: string | null;
+  /** fx changed the model's arguments before it ran the call. */
+  repaired?: boolean;
+}
+
+/** One entry of the `tool_calls` that `fx ask --json` reports. */
+export interface FxToolCall {
+  name: string;
+  status: string;
+  callId?: string;
+  arguments?: unknown;
+  resultText?: string;
+}
+
+export function fxToolCallsFrom(doc: { tool_calls?: unknown }): FxToolCall[] {
+  if (!Array.isArray(doc.tool_calls)) return [];
+  return doc.tool_calls.map((c: Record<string, unknown>) => ({
+    name: String(c.name),
+    status: String(c.status),
+    ...(typeof c.call_id === "string" ? { callId: c.call_id } : {}),
+    ...(c.arguments !== undefined ? { arguments: c.arguments } : {}),
+    ...(typeof (c.result as { text?: unknown } | undefined)?.text === "string" ? { resultText: (c.result as { text: string }).text } : {}),
+  }));
+}
+
+/** JSON text with every object's keys sorted, or the text itself when it is not JSON. */
+function canonicalJson(raw: string): string {
+  const sorted = (value: unknown): unknown =>
+    Array.isArray(value)
+      ? value.map(sorted)
+      : value && typeof value === "object"
+        ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, sorted((value as Record<string, unknown>)[key])]))
+        : value;
+  try {
+    return JSON.stringify(sorted(JSON.parse(raw)));
+  } catch {
+    return raw.trim();
+  }
+}
+
+/**
+ * Every tool call of the root agent's turn: the calls in the root request,
+ * with their results, and the calls of its response that no later request
+ * carries, because the turn ended after them, with the outcome fx reported.
+ * Each call gets the arguments the model streamed, so a call fx repaired
+ * counts as repaired, not as one the model wrote right.
+ */
+export function runToolCalls(requests: RecordedRequest[], root: RecordedRequest | null, fxCalls: FxToolCall[]): ToolCallRecord[] {
+  const calls = extractToolCalls(root?.prompt ?? []);
+  const known = new Set(calls.map((c) => c.id));
+  for (const streamed of root?.responseCalls ?? []) {
+    if (known.has(streamed.id)) continue;
+    const fx = fxCalls.find((c) => c.callId === streamed.id);
+    const inputRaw = fx?.arguments === undefined ? streamed.inputRaw : JSON.stringify(fx.arguments);
+    let input: Record<string, unknown> | null = null;
+    try {
+      const parsed = JSON.parse(inputRaw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) input = parsed;
+    } catch {}
+    const error = fx?.status === "error";
+    calls.push({
+      id: streamed.id,
+      name: streamed.name,
+      input,
+      inputRaw,
+      providerExecuted: streamed.providerExecuted,
+      resultType: fx ? (error ? "error-text" : "text") : null,
+      resultText: (fx?.resultText ?? "").slice(0, 2000),
+      error,
+    });
+  }
+  const streamedById = new Map<string, ResponseToolCall>();
+  for (const request of requests) for (const call of request.agent ? (request.responseCalls ?? []) : []) streamedById.set(call.id, call);
+  for (const call of calls) {
+    const streamed = streamedById.get(call.id);
+    call.modelInputRaw = streamed?.inputRaw ?? null;
+    // fx stores a stand-in for arguments that are not a JSON object and runs
+    // nothing, so only an object it changed counts as repaired.
+    call.repaired = streamed !== undefined && jsonObject(streamed.inputRaw) !== null && canonicalJson(streamed.inputRaw) !== canonicalJson(call.inputRaw);
+  }
+  return calls;
+}
+
+function jsonObject(raw: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The arguments the model wrote, when a recorded response had them, or else the ones fx ran. */
+export function modelInput(call: ToolCallRecord): Record<string, unknown> | null {
+  return call.modelInputRaw == null ? call.input : jsonObject(call.modelInputRaw);
 }
 
 function partText(output: unknown): string {
@@ -1311,6 +1447,8 @@ export interface RunResult {
   lateErrors: number;
   rejectedCalls: number;
   exitedCalls: number;
+  /** Calls whose arguments fx changed before it ran them; runs stored before it was added have none. */
+  repairedCalls?: number;
   offSchemaFields: string[];
   agentRequests: number;
   /** Each token total is null when an agent request did not report its part. */
@@ -1336,7 +1474,8 @@ const LATE_CALL_INDEX = 10;
 
 let nextPort = 18700 + Math.floor(Math.random() * 500);
 
-export async function runOne(arm: Arm, model: string, task: Task, trial: number, testKey: string, noSave = false): Promise<RunResult> {
+/** `upstream` replaces AI Gateway, for a test that serves scripted replies. */
+export async function runOne(arm: Arm, model: string, task: Task, trial: number, testKey: string, noSave = false, upstream?: string): Promise<RunResult> {
   // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
   const root = realpathSync(mkdtempSync(join("/tmp", `fx-schema-ab-${task.id}-`)));
   const port = nextPort++;
@@ -1361,7 +1500,7 @@ export async function runOne(arm: Arm, model: string, task: Task, trial: number,
     const { repo, home, trackerLog } = writeFixture(root);
     task.setup?.(repo);
     setupRan = true;
-    proxy = startProxy(arm.variant, testKey, arm.transform);
+    proxy = startProxy(arm.variant, testKey, arm.transform, { upstream });
     const prompt = task.prompt({ port });
     const timeoutSec = task.timeoutSec ?? 300;
     const started = Date.now();
@@ -1402,14 +1541,15 @@ export async function runOne(arm: Arm, model: string, task: Task, trial: number,
     await stopProxyOnce();
 
     let output = "";
-    let fxToolCalls: Array<{ name: string; status: string }> = [];
+    let fxCalls: FxToolCall[] = [];
     try {
       const doc = JSON.parse(stdout.slice(stdout.indexOf("{")));
       output = String(doc.final_output ?? doc.output ?? "");
-      fxToolCalls = (doc.tool_calls ?? []).map((c: { name?: string; status?: string }) => ({ name: String(c.name), status: String(c.status) }));
+      fxCalls = fxToolCallsFrom(doc);
     } catch {}
+    const fxToolCalls = fxCalls.map(({ name, status }) => ({ name, status }));
     const root_request = rootRequest(proxy.requests, prompt);
-    const calls = extractToolCalls(root_request?.prompt ?? []);
+    const calls = runToolCalls(proxy.requests, root_request, fxCalls);
     let check = { pass: false, reason: "oracle threw" };
     try {
       const webSearched = proxy.requests.some((r) => r.providerSearch);
@@ -1423,8 +1563,9 @@ export async function runOne(arm: Arm, model: string, task: Task, trial: number,
     const props = root_request?.toolProps ?? agent[0]?.toolProps ?? {};
     const offSchema = new Set<string>();
     for (const call of calls) {
-      if (!call.input || call.providerExecuted || !props[call.name]) continue;
-      for (const key of Object.keys(call.input)) if (!props[call.name].includes(key)) offSchema.add(`${call.name}.${key}`);
+      const input = modelInput(call);
+      if (!input || call.providerExecuted || !props[call.name]) continue;
+      for (const key of Object.keys(input)) if (!props[call.name].includes(key)) offSchema.add(`${call.name}.${key}`);
     }
     const targetCalls =
       task.tool === "web_search"
@@ -1454,6 +1595,7 @@ export async function runOne(arm: Arm, model: string, task: Task, trial: number,
       lateErrors: calls.slice(LATE_CALL_INDEX).filter((c) => c.error).length,
       rejectedCalls: calls.filter((c) => callFailure(c) === "rejected").length,
       exitedCalls: calls.filter((c) => callFailure(c) === "exited").length,
+      repairedCalls: calls.filter((c) => c.repaired).length,
       offSchemaFields: [...offSchema],
       agentRequests: agent.length,
       ...usageTotals(agent),
@@ -1540,6 +1682,7 @@ export interface GroupSummary {
   lateErrors: number;
   rejectedCalls: number;
   exitedCalls: number;
+  repairedCalls: number;
   missedTarget: number;
   offSchema: number;
   /** Each token mean is null when one of the group's runs left its total unknown. */
@@ -1573,6 +1716,7 @@ export function summarize(results: RunResult[], key: (r: RunResult) => string): 
       lateErrors: rs.reduce((s, r) => s + (r.lateErrors ?? 0), 0),
       rejectedCalls: rs.reduce((s, r) => s + (r.rejectedCalls ?? 0), 0),
       exitedCalls: rs.reduce((s, r) => s + (r.exitedCalls ?? 0), 0),
+      repairedCalls: rs.reduce((s, r) => s + (r.repairedCalls ?? 0), 0),
       missedTarget: rs.filter((r) => r.targetCalls === 0).length,
       offSchema: rs.reduce((s, r) => s + r.offSchemaFields.length, 0),
       meanInputTokens: mean((r) => r.inputTokens),
@@ -1587,11 +1731,11 @@ export function summarize(results: RunResult[], key: (r: RunResult) => string): 
 }
 
 export function table(rows: Record<string, GroupSummary>): string {
-  const header = "| group | runs | pass | target calls | target errors | all errors | rejected | exited | late calls | late errors | missed target | off-schema | mean input tok | mean cache read tok | mean cache write tok | mean output tok | mean requests | tools bytes |";
-  const rule = "|" + " --- |".repeat(18);
+  const header = "| group | runs | pass | target calls | target errors | all errors | rejected | exited | repaired | late calls | late errors | missed target | off-schema | mean input tok | mean cache read tok | mean cache write tok | mean output tok | mean requests | tools bytes |";
+  const rule = "|" + " --- |".repeat(19);
   const lines = Object.values(rows).map(
     (s) =>
-      `| ${[s.group, s.runs, s.pass, s.targetCalls, s.targetErrors, s.allErrors, s.rejectedCalls, s.exitedCalls, s.lateCalls, s.lateErrors, s.missedTarget, s.offSchema, s.meanInputTokens, s.meanCacheReadTokens, s.meanCacheWriteTokens, s.meanOutputTokens, s.meanRequests, s.toolsBytes].map((cell) => cell ?? "unknown").join(" | ")} |`,
+      `| ${[s.group, s.runs, s.pass, s.targetCalls, s.targetErrors, s.allErrors, s.rejectedCalls, s.exitedCalls, s.repairedCalls, s.lateCalls, s.lateErrors, s.missedTarget, s.offSchema, s.meanInputTokens, s.meanCacheReadTokens, s.meanCacheWriteTokens, s.meanOutputTokens, s.meanRequests, s.toolsBytes].map((cell) => cell ?? "unknown").join(" | ")} |`,
   );
   return [header, rule, ...lines].join("\n");
 }
