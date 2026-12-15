@@ -15,7 +15,7 @@
   "src/ui/footer/surface_frame.zig": 6,
   "src/ui/footer/usage_presentation.zig": 1,
   "src/ui/footer/wait_card_ui.zig": 1,
-  "src/ui/full_transcript_screen.zig": 7,
+  "src/ui/full_transcript_screen.zig": 6,
   "src/ui/input/runtime.zig": 2,
   "src/ui/render.zig": 1,
   "src/ui/render_engine/assistant_wrap.zig": 1,
