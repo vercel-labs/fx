@@ -3078,19 +3078,21 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
       };
       let id = requestedId ?? null;
       let seeded = seed === undefined || requestedId !== undefined;
-      const resolved = backend().then((created) => {
+      // The session's store, and a new session's id, found when the session
+      // is first used: opening it does no I/O and takes no id.
+      let resolving = null;
+      const resolved = () => (resolving ??= backend().then((created) => {
         id ??= mint(created.newSessionId());
         if (!created.validSessionId(id)) throw new TypeError(`${created.name} durability cannot hold session id ${JSON.stringify(id)}`);
         return { created, id };
-      });
-      void resolved.catch(() => {});
+      }));
       // With `inRequest`, a prompt runs here, in the request that took it,
       // where the durability allows (see `runInRequest`).
       // `fresh` is the log whose own write just created the session's run, so
       // the log is empty without reading it. That object, not a new one, goes
       // on: it holds what the creation showed of the log.
       const send = async (message, { inRequest = false, fresh = null } = {}) => {
-        const { created, id: sessionId } = await resolved;
+        const { created, id: sessionId } = await resolved();
         const extra = {
           ...(seeded ? {} : { seed }),
           ...(context === undefined ? {} : { context }),
@@ -3183,7 +3185,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
             try {
               const read = input === undefined || ready === null || aborted() ? input : await ready();
               const message = { type, messageId, ...(input === undefined ? {} : { input: read }) };
-              const { created, id: sessionId } = await resolved;
+              const { created, id: sessionId } = await resolved();
               const log = await created.session(sessionId);
               // The first prompt to a session id this process minted creates
               // its run before anything reads it. When that write made the
@@ -3302,7 +3304,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
               if (signal?.aborted) return null;
               let read = stored.input;
               if (stored.images) {
-                const { created, id: sessionId } = await resolved;
+                const { created, id: sessionId } = await resolved();
                 const log = await created.session(sessionId);
                 // A retry of a prompt the log already holds is answered from
                 // the log: its images are named, not written again.
@@ -3401,7 +3403,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
           return new ReadableStream({
             async pull(controller) {
               if (!reader) {
-                const { created, id: sessionId } = await resolved;
+                const { created, id: sessionId } = await resolved();
                 reader = await open((await created.session(sessionId)).ui);
                 if (!reader) return;
                 // A cancel that came as open() returned found neither reader.
@@ -3467,7 +3469,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
           // name is harmless, so a retry needs no check.
           let named = input;
           if (Array.isArray(input) && input.some((block) => block?.type === "image" && typeof block.data === "string")) {
-            const { created, id: sessionId } = await resolved;
+            const { created, id: sessionId } = await resolved();
             named = await storePromptImages((await created.session(sessionId)).images, input);
             if (closed) throw new Error(`${label} is closed`);
           }
@@ -3480,7 +3482,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
         },
         /** The session's state as opaque bytes, read without changing it. */
         async checkpoint() {
-          const { created, id: sessionId } = await resolved;
+          const { created, id: sessionId } = await resolved();
           const log = await created.session(sessionId);
           const state = foldSessionLog(await log.read());
           const readOnly = {

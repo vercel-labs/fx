@@ -447,7 +447,9 @@ if (durabilityKind !== "local") {
     const holding = new Promise((resolve) => { started = resolve; });
     holds.set("kappa-1", { started: () => started(), released: new Promise((resolve) => { release = resolve; }) });
     const before = ran.length;
-    // An agent joins its process's queue once used.
+    // An agent joins its process's queue once used. Both take deliveries,
+    // the first one first.
+    await first.newSessionId();
     await second.newSessionId();
     const turn = session.prompt("kappa", { messageId: "turn-k" });
     await holding;
@@ -480,7 +482,9 @@ if (durabilityKind !== "local") {
     const holding = new Promise((resolve) => { started = resolve; });
     holds.set("lambda-1", { started: () => started(), released: new Promise(() => {}) });
     const before = ran.length;
-    // An agent joins its process's queue once used.
+    // An agent joins its process's queue once used. Both take deliveries,
+    // the first one first.
+    await first.newSessionId();
     await second.newSessionId();
     const turn = session.prompt("lambda", { messageId: "turn-l" });
     await holding;
@@ -508,7 +512,9 @@ if (durabilityKind !== "local") {
     const holding = new Promise((resolve) => { started = resolve; });
     holds.set("phi2-1", { started: () => started(), released: new Promise(() => {}) });
     const before = ran.length;
-    // An agent joins its process's queue once used.
+    // An agent joins its process's queue once used. Both take deliveries,
+    // the first one first.
+    await first.newSessionId();
     await second.newSessionId();
     const turn = session.prompt("phi2", { messageId: "turn-phi2" });
     await holding;
@@ -2100,6 +2106,33 @@ test("a worker lives only while a delivery runs it", async () => {
   for (const name of ["pi", "rho", "sigma"]) await agent.session().prompt(name).result;
   for (let waited = 0; internals.liveWorkers() > 0 && waited < 2000; waited += 20) await sleep(20);
   assert.equal(internals.liveWorkers(), 0);
+  await agent.close();
+});
+
+test("opening a new session opens no store and takes no id until the session is used", async () => {
+  const base = await durabilityFor();
+  const dir = durabilityKind === "memory" ? null : dirs.at(-1);
+  const filesBefore = dir ? await readdir(dir) : [];
+  let opened = 0;
+  const counted = typeof base.create === "function"
+    ? { ...base, create() { opened += 1; return base.create(); } }
+    : { ...base, world() { opened += 1; return base.world(); } };
+  const idle = createAgent({ durability: counted });
+  idle.session();
+  await idle.close();
+  const agent = createAgent({ durability: counted });
+  const session = agent.session();
+  // An open that started anything has run its first steps by now: they
+  // take only promise callbacks, which all run before the next task.
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(opened, 0, "opening a session opened no store");
+  assert.equal(session.id, null);
+  if (dir) assert.deepEqual(await readdir(dir), filesBefore, "opening a session wrote no file");
+  const turn = session.prompt("alpha");
+  const { sessionId } = await turn.accepted;
+  assert.equal(session.id, sessionId);
+  assert.equal((await turn.result).stopReason, "end_turn");
+  assert.equal(opened, 1);
   await agent.close();
 });
 
