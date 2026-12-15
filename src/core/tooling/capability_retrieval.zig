@@ -240,6 +240,59 @@ const Ranking = struct {
     }
 };
 
+/// Which words of a query decide whether a document matches. In a search of
+/// one server, a word of its name chose the server: it adds to the score of a
+/// tool whose own text holds it, but only the query's other words decide
+/// which tools match, so the name added to a query never changes what it
+/// finds (`tool_search.rank` leaves the server's name, the aliases, the tags,
+/// and the instructions out of such a search's documents). A query of every
+/// word of the name and nothing else lists the server's tools. A query of
+/// only part of the name, such as `billing` of `acme-billing`, can be a word
+/// of the tools as well, so its words decide, and it lists the tools when no
+/// tool holds them.
+const DecidingWords = struct {
+    decides: [lexical_relevance.max_query_tokens]bool,
+    count: usize,
+    names_server: bool,
+    part_of_server_name: bool,
+};
+
+fn deciding(request: Request) DecidingWords {
+    var words: DecidingWords = .{ .decides = undefined, .count = 0, .names_server = false, .part_of_server_name = false };
+    const token_count = request.query.token_count;
+    for (0..token_count) |index| {
+        const server_word = if (request.server) |server|
+            lexical_relevance.wordFrequency(server, request.query.tokenAt(index)) > 0
+        else
+            false;
+        words.decides[index] = !server_word;
+        if (!server_word) words.count += 1;
+    }
+    if (token_count == 0 or words.count > 0) return words;
+    if (holdsEveryWord(request.query, request.server.?)) {
+        words.names_server = true;
+        return words;
+    }
+    @memset(words.decides[0..token_count], true);
+    words.count = token_count;
+    words.part_of_server_name = true;
+    return words;
+}
+
+/// Whether `query` holds every word of `text`, ignoring ASCII case.
+fn holdsEveryWord(query: *const lexical_relevance.PreparedQuery, text: []const u8) bool {
+    // A text too long to split as a query is never named whole, so its
+    // words search as words.
+    const text_words = lexical_relevance.prepare(text) catch return false;
+    next_word: for (0..text_words.token_count) |text_index| {
+        for (0..query.token_count) |query_index| {
+            if (std.ascii.eqlIgnoreCase(text_words.tokenAt(text_index), query.tokenAt(query_index))) continue :next_word;
+        }
+        return false;
+    }
+    return true;
+}
+
 /// Every document that matches `request`'s query, best first; an empty query
 /// lists every document in stable-key order. The caller frees the result
 /// with `deinit`.
@@ -248,20 +301,11 @@ fn rankMatches(alloc: Allocator, request: Request, documents: []const Document) 
     var ranked_count: usize = 0;
     const stats = corpusStats(documents);
     var document_frequencies: [lexical_relevance.max_query_tokens]usize = undefined;
-    // In a search of one server, a word of its name chose the server, so it
-    // counts only for a tool whose own text holds it (`tool_search.rank`
-    // leaves the server's name and the aliases out of such a search's
-    // documents), and a query of only such words lists the server's tools.
-    var server_word: [lexical_relevance.max_query_tokens]bool = undefined;
-    var other_tokens: usize = 0;
     for (0..request.query.token_count) |index| {
-        const token = request.query.tokenAt(index);
-        document_frequencies[index] = corpusDocumentFrequency(documents, token);
-        server_word[index] = if (request.server) |server| lexical_relevance.wordFrequency(server, token) > 0 else false;
-        if (!server_word[index]) other_tokens += 1;
+        document_frequencies[index] = corpusDocumentFrequency(documents, request.query.tokenAt(index));
     }
-    const lists_all = request.query.raw.len == 0 or
-        (request.query.token_count > 0 and other_tokens == 0);
+    const words = deciding(request);
+    var lists_all = request.query.raw.len == 0 or words.names_server;
 
     for (documents, 0..) |document, document_index| {
         // In a search of every server, a server's name selects its tools.
@@ -275,29 +319,28 @@ fn rankMatches(alloc: Allocator, request: Request, documents: []const Document) 
         // A query holds up to `lexical_relevance.max_query_tokens` words, more
         // than these counters hold, so they saturate.
         var primary_hits: u8 = 0;
-        var secondary_hits: u8 = 0;
+        var evidence_hits: u8 = 0;
         var held_tokens: u8 = 0;
         var score: f64 = 0;
         const primary_length = primaryLength(document);
         const secondary_length = secondaryLength(document);
-        var counted_tokens = other_tokens;
         for (0..request.query.token_count) |token_index| {
             const token = request.query.tokenAt(token_index);
             const primary_tf = primaryTermFrequency(document, token);
             const secondary_tf = secondaryTermFrequency(document, token);
             if (primary_tf > 0) primary_hits +|= 1;
-            if (secondary_tf > 0 and secondaryTokenProvidesEvidence(
-                token,
-                document_frequencies[token_index],
-                documents.len,
-                request.relevance_policy,
-                request.server != null,
-            )) {
-                secondary_hits +|= 1;
-            }
             if (primary_tf == 0 and secondary_tf == 0) continue;
-            if (server_word[token_index]) counted_tokens += 1;
-            held_tokens +|= 1;
+            if (words.decides[token_index]) {
+                held_tokens +|= 1;
+                if (primary_tf > 0) evidence_hits +|= 1;
+                if (secondary_tf > 0 and secondaryTokenProvidesEvidence(
+                    token,
+                    document_frequencies[token_index],
+                    documents.len,
+                    request.relevance_policy,
+                    request.server != null,
+                )) evidence_hits +|= 1;
+            }
 
             const idf = inverseDocumentFrequency(
                 documents.len,
@@ -316,10 +359,10 @@ fn rankMatches(alloc: Allocator, request: Request, documents: []const Document) 
         }
 
         const clear_match = clearMatch(
-            counted_tokens,
+            words.count,
             exact_identity,
             held_tokens,
-            primary_hits +| secondary_hits,
+            evidence_hits,
         );
         if (!lists_all and !clear_match) continue;
         ranked[ranked_count] = .{
@@ -329,6 +372,13 @@ fn rankMatches(alloc: Allocator, request: Request, documents: []const Document) 
             .primary_hits = primary_hits,
         };
         ranked_count += 1;
+    }
+    if (ranked_count == 0 and words.part_of_server_name) {
+        for (ranked, 0..) |*slot, document_index| {
+            slot.* = .{ .document_index = document_index, .exact_identity = false, .score = 0, .primary_hits = 0 };
+        }
+        ranked_count = documents.len;
+        lists_all = true;
     }
 
     if (lists_all) {
@@ -846,6 +896,15 @@ test "in a search of one server, a word of its name counts only for a tool whose
         scopedToolDocument("get_receipt", "mcp_acme-billing_get_receipt", "Return a printable invoice for one order."),
         scopedToolDocument("billing_report", "mcp_acme-billing_billing_report", "Sum up a month."),
     };
+    const api = [_]Document{
+        scopedToolDocument("get_receipt", "mcp_api_get_receipt", "Return the api invoice for one order."),
+        scopedToolDocument("get_plain", "mcp_api_get_plain", "Return a plain invoice."),
+    };
+    const shop_ids = [_]Document{
+        scopedToolDocument("echo", "mcp_shop_echo", "Echo a shop invoice back by id."),
+        scopedToolDocument("lookup", "mcp_shop_lookup", "Look up an order by id."),
+        scopedToolDocument("list_orders", "mcp_shop_list_orders", "List the orders of one customer."),
+    };
     const Case = struct { server: []const u8, documents: []const Document, query: []const u8, found: []const usize };
     const cases = [_]Case{
         .{ .server = "shop", .documents = &shop, .query = "shop whalebone zzz", .found = &.{} },
@@ -862,6 +921,18 @@ test "in a search of one server, a word of its name counts only for a tool whose
         .{ .server = "acme-billing", .documents = &acme, .query = "acme billing invoice", .found = &.{0} },
         .{ .server = "acme-billing", .documents = &acme, .query = "acme-billing report", .found = &.{1} },
         .{ .server = "acme-billing", .documents = &acme, .query = "acme-billing", .found = &.{ 1, 0 } },
+        // Part of the name searches by its words, and lists the tools when none holds them.
+        .{ .server = "acme-billing", .documents = &acme, .query = "billing", .found = &.{1} },
+        .{ .server = "acme-billing", .documents = &acme, .query = "acme", .found = &.{ 1, 0 } },
+        // The server's name finds what the other words find, ranking first a
+        // tool whose own text holds it, also when a word is too short to be
+        // evidence alone.
+        .{ .server = "api", .documents = &api, .query = "invoice", .found = &.{ 1, 0 } },
+        .{ .server = "api", .documents = &api, .query = "api invoice", .found = &.{ 0, 1 } },
+        .{ .server = "shop", .documents = &shop_ids, .query = "id", .found = &.{ 1, 0 } },
+        .{ .server = "shop", .documents = &shop_ids, .query = "shop id", .found = &.{ 0, 1 } },
+        .{ .server = "shop", .documents = &shop_ids, .query = "invoice extra", .found = &.{} },
+        .{ .server = "shop", .documents = &shop_ids, .query = "shop invoice extra", .found = &.{} },
     };
     for (cases) |case| {
         const query = try lexical_relevance.prepare(case.query);
