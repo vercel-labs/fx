@@ -14697,7 +14697,7 @@ describe("cli: MCP profile", () => {
     }
   });
 
-  test.skipIf(platform() === "win32")("list, add, and ask say what's wrong with an ~/.fx/mcp.json fx can't read", async () => {
+  test.skipIf(platform() === "win32")("list and add say what's wrong with an ~/.fx/mcp.json fx can't read, and ask answers without MCP and says it", async () => {
     const linkLoop = "~/.fx/mcp.json is a link that loops or passes through too many links; replace it with a plain file";
     const tooLarge = "~/.fx/mcp.json is over 1 MB, the most fx reads; make it smaller";
     const cases = [
@@ -14706,7 +14706,7 @@ describe("cli: MCP profile", () => {
         make: (path: string) => symlinkSync("mcp.json", path),
         list: `fx mcp: ${linkLoop}\n`,
         add: "Couldn't add probe to ~/.fx/mcp.json: it is a link that loops or passes through too many links; replace it with a plain file.\n",
-        ask: `fx ask: ${linkLoop}\n`,
+        why: linkLoop,
       },
       {
         label: "over 1 MB",
@@ -14714,13 +14714,13 @@ describe("cli: MCP profile", () => {
           writeFileSync(path, JSON.stringify({ mcpServers: {}, pad: "x".repeat(1024 * 1024) }), { mode: 0o600 }),
         list: `fx mcp: ${tooLarge}\n`,
         add: "Couldn't add probe to ~/.fx/mcp.json: it is over 1 MB, the most fx reads; make it smaller.\n",
-        ask: `fx ask: ${tooLarge}\n`,
+        why: tooLarge,
       },
       {
         label: "fifo",
         // Opening a fifo for reading waits for a writer, and nothing writes here.
         make: (path: string) => expect(spawnSync("mkfifo", [path]).status).toBe(0),
-        ask: "fx ask: ~/.fx/mcp.json isn't a plain file; replace it with one\n",
+        why: "~/.fx/mcp.json isn't a plain file; replace it with one",
       },
     ];
     for (const item of cases) {
@@ -14728,9 +14728,10 @@ describe("cli: MCP profile", () => {
       const home = join(root, "home");
       const profilePath = join(home, ".fx", "mcp.json");
       mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
-      const gateway = startFakeGateway([]);
+      const gateway = startFakeGateway([fakeGatewayFinalText("Done without MCP.")]);
       try {
         item.make(profilePath);
+        const made = lstatSync(profilePath);
         const env = { HOME: home, ...NO_GATEWAY_AUTH };
         if (item.list) {
           const list = await runFx(["mcp", "list"], { cwd: root, env });
@@ -14740,7 +14741,7 @@ describe("cli: MCP profile", () => {
           const add = await runFx(["mcp", "add", "probe", "--", "/bin/echo", "hi"], { cwd: root, env });
           expect({ label: item.label, code: add.code, stderr: add.stderr }).toEqual({ label: item.label, code: 1, stderr: item.add });
         }
-        // fx ask stops in words before it sends any model request.
+        // fx ask answers without MCP, says why once, and leaves the file as it was.
         const askEnv = {
           HOME: home,
           AI_GATEWAY_API_KEY: "mcp-unreadable-key",
@@ -14751,8 +14752,15 @@ describe("cli: MCP profile", () => {
           FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
         };
         const ask = await runFx(["ask", "--no-save", "Do nothing."], { cwd: root, env: askEnv });
-        expect({ label: item.label, code: ask.code, stderr: ask.stderr }).toEqual({ label: item.label, code: 1, stderr: item.ask });
-        expect(gateway.requestCount()).toBe(0);
+        expect({ label: item.label, code: ask.code, stderr: ask.stderr }).toEqual({
+          label: item.label,
+          code: 0,
+          stderr: `[notice] fx started without MCP: ${item.why}. fx left the file as it is; run fx doctor mcp to see what to fix.\n`,
+        });
+        expect(ask.stdout).toContain("Done without MCP.");
+        expect(gateway.requestCount()).toBeGreaterThan(0);
+        const kept = lstatSync(profilePath);
+        expect({ label: item.label, ino: kept.ino, size: kept.size, mtime: kept.mtimeMs }).toEqual({ label: item.label, ino: made.ino, size: made.size, mtime: made.mtimeMs });
       } finally {
         gateway.stop();
         rmSync(root, { recursive: true, force: true });
