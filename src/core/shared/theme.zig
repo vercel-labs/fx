@@ -124,7 +124,7 @@ pub const fx_dark: Theme = withDistinctSlotEscapes(.{
     .statusline_style = "\x1b[38;5;245m",
     .tag_style = "\x1b[1;38;5;255m",
     .subtitle_style = "\x1b[1;38;5;255m",
-    .system_notice_label_style = "\x1b[1;38;5;252m",
+    .system_notice_label_style = "\x1b[1;38;5;255m",
     .system_notice_text_style = "\x1b[38;5;250m",
     .dim_style = "\x1b[38;5;245m",
     .warning_style = "\x1b[38;5;252m",
@@ -168,7 +168,7 @@ pub const fx_light: Theme = withDistinctSlotEscapes(.{
     .statusline_style = "\x1b[38;5;241m",
     .tag_style = "\x1b[1;38;5;235m",
     .subtitle_style = "\x1b[1;38;5;235m",
-    .system_notice_label_style = "\x1b[1;38;5;238m",
+    .system_notice_label_style = "\x1b[1;38;5;235m",
     .system_notice_text_style = "\x1b[38;5;241m",
     .dim_style = "\x1b[38;5;247m",
     .warning_style = "\x1b[38;5;238m",
@@ -921,9 +921,9 @@ fn sgrParameterValue(part: []const u8) ?u16 {
 /// `vt_emulator.Grid.extendedColorAt` reads it. A group with a colon is no
 /// semicolon mode or operand, so the 0 of `38;5:1;0` and of `38;2;1:2;0;0`
 /// resets, as tmux 3.6 reads it. `sgrHasParam`, `theme_retint`, the pacer's
-/// SGR tracker, and the terminal engine's colorless SGR writer read colors
-/// with this one rule. It reads at most 4
-/// parameters, however long `rest` is.
+/// SGR tracker, the terminal engine's colorless SGR writer, and the
+/// transcript's `sgrEndsStyles` read colors with this one rule. It reads at
+/// most 4 parameters, however long `rest` is.
 pub fn semicolonColorOperands(rest: []const u8) usize {
     var parts = std.mem.splitScalar(u8, rest, ';');
     const mode = parts.next() orelse return 0;
