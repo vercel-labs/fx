@@ -1698,7 +1698,10 @@ only by quitting):
   - **Once per request:** a reply whose provider and id match an open
     entry is the same request again, such as a repeated confirmation: its
     newest evidence replaces the entry's, so a confirmed price replaces a
-    pending one, and the D92 totals do not count it again. A request keeps
+    pending one and newer counts replace older ones, while a count the
+    reply leaves out keeps the one the entry knows. The D92 totals do not
+    count it again: they move by the same change to its counts, so they
+    count it once at its newest counts. A request keeps
     the row it was first counted in. A reply with no id, and the oldest open
     entry once 16 are open, settle into their row for good; the same id
     after that counts as a new request. A retry the provider charged again
@@ -1712,7 +1715,8 @@ only by quitting):
     unattributed: the first request this fx records starts an empty record,
     and the totals go on counting past it. A record of another version, or
     one that breaks these rules, is a newer fx's or a damaged one: fx keeps
-    it as it read it and counts only the totals (R3.5). A release from
+    its bytes as it read them, at any depth, and counts only the totals
+    (R3.5). A release from
     before D121 reads the totals and passes over `providers`, and its next
     write drops the record, which leaves the rest unattributed again.
   - **Limits:** at most 44 rows: each built-in provider in every billing

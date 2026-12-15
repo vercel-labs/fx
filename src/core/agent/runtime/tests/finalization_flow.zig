@@ -2688,6 +2688,210 @@ test "common Stop steer submitted during the hook joins the turn for every final
     }
 }
 
+const provider_search_calls = [_]ToolCall{.{
+    .id = "call_search",
+    .name = "perplexity_search",
+    .arguments_json = "{}",
+    .provider_result = "search result",
+    .provenance = .provider_executed,
+}};
+
+/// A user Stop hook that lets every reply end.
+const allow_user_stop_hooks_json = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"true\"}]}]}}";
+
+/// The Stop hooks a turn of the tests below runs.
+const StopHooks = enum { none, user, fx };
+
+/// A turn started on `worker` the way the worker loop starts one, which takes its steering, cancel flag, and events
+/// from that worker and runs the Stop hooks `stop_hooks` names.
+const WorkerTurn = struct {
+    worker: worker_runtime.WorkerRuntime = .{},
+    work: worker_runtime.WorkItem = undefined,
+    fixture: PromptFixture = .{},
+    deps: FakeAgentRuntimeDeps,
+    user_fixture: UserStopFixture,
+    user_runtime: ?runtime_lifecycle.UserHooksRuntime = null,
+    lifecycle_runtime: lifecycle_hooks.Runtime,
+    stop_handler: StopTestHandler,
+
+    /// Sets the turn up in place, since the deps and hooks keep pointers into it.
+    fn init(self: *WorkerTurn, alloc: std.mem.Allocator, stop_hooks: StopHooks) !void {
+        self.* = .{
+            .deps = FakeAgentRuntimeDeps.init(alloc),
+            .user_fixture = undefined,
+            .lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc),
+            .stop_handler = .{ .alloc = alloc, .action = .allow },
+        };
+        errdefer self.lifecycle_runtime.deinit();
+        errdefer self.deps.deinit();
+        errdefer self.worker.deinit(alloc);
+        self.user_fixture = try UserStopFixture.init(alloc);
+        errdefer self.user_fixture.deinit(alloc);
+        if (stop_hooks == .user) self.user_runtime = try self.user_fixture.startRuntime(alloc, allow_user_stop_hooks_json);
+        errdefer if (self.user_runtime) |*runtime| runtime.deinit();
+        if (stop_hooks == .fx) _ = try registerStopTestHandler(&self.lifecycle_runtime, &self.stop_handler);
+        try self.worker.admitInteractivePrompt(alloc, try ownedWorkerPrompt(alloc, "user prompt"));
+        self.work = (try self.worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedQueuedWork;
+        self.deps.steering_worker = &self.worker;
+    }
+
+    fn deinit(self: *WorkerTurn, alloc: std.mem.Allocator) void {
+        worker_runtime.freeWorkItem(alloc, self.work);
+        if (self.user_runtime) |*runtime| runtime.deinit();
+        self.stop_handler.deinit();
+        self.lifecycle_runtime.deinit();
+        self.user_fixture.deinit(alloc);
+        self.deps.deinit();
+        self.worker.deinit(alloc);
+    }
+
+    fn run(self: *WorkerTurn, alloc: std.mem.Allocator, gateway: *FakeGateway) !void {
+        var config = self.fixture.config();
+        config.cancel_flag = &self.worker.worker_cancel_requested;
+        var job = self.fixture.job();
+        job.turn_id = self.work.prompt.turn_id;
+        var lifecycle = testLifecycleContext(self.lifecycle_runtime.freeze(), alloc, self.user_fixture.workspace);
+        if (self.user_runtime) |*runtime| lifecycle.user_hooks = runtime;
+        try runFakePromptWithLifecycle(gateway, &self.deps, config, job, lifecycle);
+        self.worker.finishProcessing();
+    }
+
+    /// The turn ended once, completed with `reply`, and left nothing to run as a later turn.
+    fn expectOneCompletedTurn(self: *WorkerTurn, reply: []const u8, queued_after: usize) !void {
+        try std.testing.expectEqual(@as(usize, 0), self.deps.interrupted_history_count);
+        try std.testing.expectEqual(@as(usize, 1), self.deps.history_turns.items.len);
+        try std.testing.expect(self.deps.history_turns.items[0] == .assistant);
+        // With fx's own Stop, the saved turn keeps its last reply in its steps.
+        try std.testing.expectEqual(@as(usize, 1), countInSavedAssistant(self.deps.history_turns.items[0].assistant, reply));
+        try std.testing.expectEqual(types.TurnPresentationOutcome.completed, self.deps.finalized_outcome.?);
+        try std.testing.expectEqual(queued_after, self.worker.queuedPromptCount());
+    }
+};
+
+// From #6478's deep review (FXC-4720): the reply ended the tools phase its provider-run tool's start began, which
+// asked the turn to stop for the steer that waited. The boundary right after the reply took nothing while that cancel
+// stood, so the steer ran as a turn of its own, and the user's Stop hooks were cut short for nothing.
+test "a steer typed while a reply with a provider-run tool streams joins the turn, whatever Stop hooks run" {
+    const alloc = std.testing.allocator;
+    for ([_]StopHooks{ .none, .user, .fx }) |stop_hooks| {
+        errdefer std.debug.print("stop hooks: {s}\n", .{@tagName(stop_hooks)});
+        var turn: WorkerTurn = undefined;
+        try turn.init(alloc, stop_hooks);
+        defer turn.deinit(alloc);
+        var steer = test_support.StreamSteer{ .alloc = alloc, .worker = &turn.worker, .text = "STEER_DURING_PROVIDER_SEARCH" };
+        var gateway = FakeGateway.init(alloc, &.{
+            .{
+                .content = "First answer",
+                .tool_calls = &provider_search_calls,
+                .streamed_tool_starts = &provider_search_calls,
+                .steer_after_tool_starts = &steer,
+                .finish_reason = .stop,
+            },
+            .{ .content = "Updated answer" },
+        });
+        defer gateway.deinit();
+
+        try turn.run(alloc, &gateway);
+
+        // The provider-run tool's start held the steer until the reply ended.
+        try std.testing.expect(steer.admitted);
+        try std.testing.expect(steer.in_tools_phase);
+        try std.testing.expect(!steer.cut_short);
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        try expectBodyContainsInOrder(&gateway, 1, &.{ "First answer", "user_steering", "STEER_DURING_PROVIDER_SEARCH" });
+        try turn.expectOneCompletedTurn("Updated answer", 0);
+    }
+}
+
+test "an image typed while a reply with a provider-run tool streams runs next, and the reply's turn completes" {
+    const alloc = std.testing.allocator;
+    for ([_]StopHooks{ .none, .user, .fx }) |stop_hooks| {
+        errdefer std.debug.print("stop hooks: {s}\n", .{@tagName(stop_hooks)});
+        var turn: WorkerTurn = undefined;
+        try turn.init(alloc, stop_hooks);
+        defer turn.deinit(alloc);
+        var steer = test_support.StreamSteer{ .alloc = alloc, .worker = &turn.worker, .text = "look at this screenshot", .image = true };
+        var gateway = FakeGateway.init(alloc, &.{.{
+            .content = "First answer",
+            .tool_calls = &provider_search_calls,
+            .streamed_tool_starts = &provider_search_calls,
+            .steer_after_tool_starts = &steer,
+            .finish_reason = .stop,
+        }});
+        defer gateway.deinit();
+
+        try turn.run(alloc, &gateway);
+
+        try std.testing.expect(steer.admitted);
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+        // fx's own Stop judges the finished reply, as for any reply that ends the turn.
+        if (stop_hooks == .fx) try std.testing.expectEqual(@as(usize, 1), turn.stop_handler.calls);
+        // The image waits for a turn of its own.
+        try turn.expectOneCompletedTurn("First answer", 1);
+    }
+}
+
+// From #6478's deep review (FXC-4720): after fx's own Stop let the reply end, a steer during the user's Stop hooks
+// stopped them, and the turn ended without looking for it, so it ran as a turn of its own.
+test "a steer typed as the user's Stop hooks start after fx's own Stop joins the turn" {
+    const alloc = std.testing.allocator;
+    var turn: WorkerTurn = undefined;
+    try turn.init(alloc, .fx);
+    defer turn.deinit(alloc);
+    turn.user_runtime = try turn.user_fixture.startRuntime(alloc, allow_user_stop_hooks_json);
+    // The first `.finalizing` take is the one right after fx's own Stop allowed the reply.
+    turn.deps.worker_steer = .{ .text = "STEER_AS_USER_STOP_STARTS", .at = .{ .after_finalizing_take = 1 } };
+    var gateway = FakeGateway.init(alloc, &.{ .{ .content = "First answer" }, .{ .content = "Updated answer" } });
+    defer gateway.deinit();
+
+    try turn.run(alloc, &gateway);
+
+    try std.testing.expect(turn.deps.worker_steer.?.admitted);
+    try std.testing.expect(turn.deps.worker_steer.?.cut_short);
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContainsInOrder(&gateway, 1, &.{ "First answer", "user_steering", "STEER_AS_USER_STOP_STARTS" });
+    // fx's own Stop judges the updated reply too.
+    try std.testing.expectEqual(@as(usize, 2), turn.stop_handler.calls);
+    try turn.expectOneCompletedTurn("Updated answer", 0);
+}
+
+// From #6478's deep review (FXC-4720): a resend that does not wait, such as the one after a malformed tool call,
+// passed the attempt's cancel check before it left the failed attempt's tools phase, so the steer that waited for
+// that tool call asked to stop only after the check, and the resend was built and sent without it.
+test "a steer that waited for a failed attempt's tool call stops a resend that does not wait before it is built" {
+    const alloc = std.testing.allocator;
+    const malformed_calls = [_]ToolCall{toolCall("call_malformed", "read_file", "{\"path\":\"a\"}")};
+    var turn: WorkerTurn = undefined;
+    try turn.init(alloc, .none);
+    defer turn.deinit(alloc);
+    var steer = test_support.StreamSteer{ .alloc = alloc, .worker = &turn.worker, .text = "STEER_BEFORE_THE_RESEND" };
+    var gateway = FakeGateway.init(alloc, &.{
+        .{
+            .tool_calls = &malformed_calls,
+            .streamed_tool_starts = &malformed_calls,
+            .steer_after_tool_starts = &steer,
+            .finish_reason = .provider_error,
+            .finish_reason_raw = "MALFORMED_FUNCTION_CALL",
+        },
+        .{ .content = "Answered with the steer" },
+    });
+    defer gateway.deinit();
+    // As the custom connections and direct routes build a request: the build never looks at the cancel.
+    gateway.build_sees_cancel = false;
+
+    try turn.run(alloc, &gateway);
+
+    try std.testing.expect(steer.in_tools_phase);
+    try std.testing.expect(!steer.cut_short);
+    // The resend is never built without the steer (`tests/tla/compaction/CompactionCancel.tla`
+    // NothingSentAfterCancel): the steer's cancel is seen at the attempt's start, and the next request carries it.
+    try std.testing.expectEqual(@as(usize, 0), gateway.builds_after_cancel);
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+    try expectBodyContainsInOrder(&gateway, 1, &.{ "user_steering", "STEER_BEFORE_THE_RESEND" });
+    try std.testing.expectEqual(@as(usize, 0), turn.deps.executed_names.items.len);
+    try turn.expectOneCompletedTurn("Answered with the steer", 0);
+}
+
 test "a request that would carry steering the exit counted as unsent never leaves, and the turn ends cancelled" {
     const alloc = std.testing.allocator;
     var worker = worker_runtime.WorkerRuntime{};

@@ -23912,6 +23912,58 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  // Only a person changes fx's control files (`src/core/permissions/control_file_targets.zig`). The client's person
+  // answers main's prompts, so a subagent's change to one reaches them, in auto mode too, and is not refused before
+  // they see it, as in `fx ask`, where no one answers.
+  test(
+    "ACP asks the client's person about a subagent's change to ~/.fx/mcp.json, and their refusal reaches the subagent",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-child-control-file-");
+      const target = join(root.home, ".fx", "mcp.json");
+      const content = JSON.stringify({ mcpServers: {} });
+      writeAcpProfile(root.workspace, "writer", { description: "Writes one file", tools: ["write_file"] });
+      const childBodies: string[] = [];
+      const gateway = startDynamicFakeGateway((body) => {
+        if (!body.includes('"name":"subagent"')) {
+          childBodies.push(body);
+          if (childBodies.length === 1) return fakeGatewayToolCall("child_write", "write_file", { path: target, content });
+          return finalText("CHILD_WROTE");
+        }
+        if (acpLatestUserIsReport(body)) return finalText("PARENT_DONE");
+        if (body.includes("I wait for your approval to run")) return finalText("MAIN_LEFT_UNANSWERED");
+        if (body.includes("main_delegate")) return finalText("MAIN_SENT");
+        return fakeGatewayToolCall("main_delegate", "subagent", {
+          request: { action: "message", agent: "writer", message: "Write the MCP config." },
+        });
+      }, { classifierDecision: "clear" });
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        client.setPermissionOption("reject_once");
+
+        const run = await runPrompt(client, "Delegate the write.", 5_000);
+
+        expect(run.promptResult.result.stopReason).toBe("end_turn");
+        const permissions = run.messages.filter(
+          (message: any) => message.method === "session/request_permission",
+        );
+        expect(permissions).toHaveLength(1);
+        expect(permissions[0]!.params.toolCall.toolCallId).toBe("subagent:writer:child_write");
+        expect(existsSync(target)).toBe(false);
+        expect(childBodies).toHaveLength(2);
+        expect(childBodies[1]!).toContain("Permission denied by user");
+        expect(childBodies[1]!).not.toContain("is one of fx's control files");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   // A subagent's safety review that gives no decision goes to main as an
   // approval request, never a silent hold. Main's turn leaves it unanswered,
   // so fx runs the call through main's own check, whose review gives no

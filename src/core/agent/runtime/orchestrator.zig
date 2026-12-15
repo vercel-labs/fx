@@ -823,6 +823,39 @@ fn steerAfterCancelledStop(
     return true;
 }
 
+/// Whether the turn goes on once fx's own Stop let the reply end: steering
+/// that waited out that Stop, a continue request from the user's Stop hooks,
+/// which run only now, or steering that stopped those hooks, which joins the
+/// turn as steering before them does. False ends the turn with the reply.
+fn continueAfterFxStopAllowed(
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    within_turn_suffix: *std.ArrayList(ChatMessage),
+    finalization: *TurnFinalizationGuard,
+    turn_id: u64,
+    stop_state: *CommonStopState,
+    user_hooks: *runtime_user_hooks.TurnHooks,
+    user_stop_message: ?[]const u8,
+    reply: []const u8,
+    can_continue: bool,
+) !bool {
+    if (can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state)) return true;
+    const message = user_stop_message orelse if (can_continue)
+        user_hooks.stop(arena, reply, stop_state.user_stop_continuations)
+    else
+        null;
+    if (message) |text| {
+        stop_state.user_stop_continuations += 1;
+        try within_turn_suffix.append(arena, .{
+            .role = .user,
+            .content = text,
+            .recovery_prompt = true,
+        });
+        return true;
+    }
+    return can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state);
+}
+
 /// The resend a step's request planned after a failed attempt.
 const PlannedResend = struct {
     strategy: *?resend_strategy.Strategy,
@@ -8383,6 +8416,22 @@ fn isTerminalProviderExecutedCompletion(completion: types.ModelCompletion) bool 
     return content.len > 0 and types.allToolCallsProviderExecuted(completion.tool_calls);
 }
 
+/// The replay that goes with `reply`, the text a turn keeps for a reply the
+/// provider finished. Its text parts index `provider_content`. When the
+/// stream changed the text, such as with a paragraph break after a tool with
+/// no row, those parts would put the provider's options on other text, so
+/// only the replay's other parts stay.
+fn replayForProviderReply(
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    replay: ?types.ProviderReplay,
+    reply: []const u8,
+    provider_content: []const u8,
+) !?types.ProviderReplay {
+    if (std.mem.eql(u8, reply, provider_content)) return replay;
+    return try deps.agent_stream_provider.projectReplay(arena, replay, &.{}, false, true);
+}
+
 fn hasProviderExecutedCall(tool_calls: []const types.ToolCall) bool {
     for (tool_calls) |call| {
         if (call.provenance == .provider_executed) return true;
@@ -12487,7 +12536,10 @@ fn processQueuedPromptLoop(
             // NothingSentAfterCancel and RecoveryNeverFailsOnCancel). A build
             // or a capability question that sees the cancel comes back here
             // too. No attempt before this one gave a reply the step kept, so
-            // steering seen here joins this step.
+            // steering seen here joins this step. A failed attempt's tool
+            // calls never run, so its tools phase ends first, and the steer
+            // that waited for them is seen here too.
+            if (reset_stream_for_next_attempt) runtime_assistant_stream.endToolsPhase(&stream_ctx);
             if (config.cancel_flag.load(.seq_cst)) switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn)) {
                 .steered => {
                     steering_joins_step = true;
@@ -15435,23 +15487,8 @@ fn processQueuedPromptLoop(
             stop_state.dispatched = true;
             switch (stop_outcome) {
                 .allow => {
-                    if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                        try continue_steering_after_stop(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state))
+                    if (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(config.agent_step_limit, step + 1)))
                         continue :agent_steps_loop;
-                    // A continue request from the user's Stop hooks. It is asked here only when fx's own Stop ran first.
-                    const message = user_stop_message orelse if (agent_steps.allowsStep(config.agent_step_limit, step + 1))
-                        user_hooks.stop(arena, rendered, stop_state.user_stop_continuations)
-                    else
-                        null;
-                    if (message) |text| {
-                        stop_state.user_stop_continuations += 1;
-                        try within_turn_suffix.append(arena, .{
-                            .role = .user,
-                            .content = text,
-                            .recovery_prompt = true,
-                        });
-                        continue :agent_steps_loop;
-                    }
                     stop_state.user_stop_done = true;
                     stop_state.terminal_materializing = true;
                     try finishCommonAssistantTerminal(
@@ -18185,14 +18222,21 @@ fn processQueuedPromptLoop(
             pending_image_ids = transition.pending_ids;
         }
         // The streamed text, as on the other paths: it holds the paragraph
-        // break after a tool with no row that the provider's content lacks,
-        // and it matches the reply that keeps the provider's replay. The
-        // arena holds it, since the step's stream frees its text when the
-        // step ends and the turn can go on with it.
+        // break after a tool with no row that the provider's content lacks.
+        // The arena holds it, since the step's stream frees its text when the
+        // step ends and the turn can go on with it. Its replay keeps text
+        // parts only while it is the provider's content
+        // (`src/core/agent/runtime/tests/gateway_flow.zig` "a paragraph break
+        // after a tool with no row never moves the provider's signature onto
+        // other text").
         const terminal_reply: ?[]const u8 = if (!terminal_provider_completion)
             null
         else
             try arena.dupe(u8, if (std.mem.trim(u8, partial_assistant, " \t\r\n").len > 0) partial_assistant else completion.content.?);
+        const terminal_replay = if (terminal_reply) |reply|
+            try replayForProviderReply(deps, arena, final_provider_replay, reply, completion.content.?)
+        else
+            null;
         const retry_limit = runtime_tool_admission.finishRetryBatches(
             &malformed_arguments_retry,
             &terminal_validation_retry,
@@ -18218,7 +18262,7 @@ fn processQueuedPromptLoop(
                     finalization,
                     turn_id,
                     terminal_reply orelse "",
-                    if (terminal_reply != null) final_provider_replay else null,
+                    terminal_replay,
                     .cancelled,
                 ))
             {
@@ -18325,7 +18369,7 @@ fn processQueuedPromptLoop(
             }
 
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, raw_final, final_provider_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
+                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, raw_final, terminal_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
             {
                 try endReply(deps);
                 continue;
@@ -18367,7 +18411,7 @@ fn processQueuedPromptLoop(
                     null,
                     &finish_trace,
                     "assistant",
-                    .{ .role = .assistant, .content = partial_assistant, .provider_replay = final_provider_replay },
+                    .{ .role = .assistant, .content = history_text, .provider_replay = terminal_replay },
                 );
                 return;
             }
@@ -18376,7 +18420,7 @@ fn processQueuedPromptLoop(
             try within_turn_suffix.append(arena, .{
                 .role = .assistant,
                 .content = retained_final,
-                .provider_replay = final_provider_replay,
+                .provider_replay = terminal_replay,
                 .standalone_response = true,
             });
             stop_state.retained_candidate = retained_final;
@@ -18429,23 +18473,8 @@ fn processQueuedPromptLoop(
             stop_state.dispatched = true;
             switch (stop_outcome) {
                 .allow => {
-                    if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                        try continue_steering_after_stop(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state))
+                    if (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(config.agent_step_limit, step + 1)))
                         continue :agent_steps_loop;
-                    // A continue request from the user's Stop hooks. It is asked here only when fx's own Stop ran first.
-                    const message = user_stop_message orelse if (agent_steps.allowsStep(config.agent_step_limit, step + 1))
-                        user_hooks.stop(arena, rendered, stop_state.user_stop_continuations)
-                    else
-                        null;
-                    if (message) |text| {
-                        stop_state.user_stop_continuations += 1;
-                        try within_turn_suffix.append(arena, .{
-                            .role = .user,
-                            .content = text,
-                            .recovery_prompt = true,
-                        });
-                        continue :agent_steps_loop;
-                    }
                     stop_state.user_stop_done = true;
                     stop_state.terminal_materializing = true;
                     try finishCommonAssistantTerminal(
