@@ -8966,6 +8966,27 @@ describe("MCP deny rules by permission mode", () => {
     }
   }, 400_000);
 
+  // A subagent's first toolbox menu names the tools of a list fx holds, under
+  // the rules of the subagent's own mode, as the TUI's subagents' menus do
+  // (src/core/subagent/agent_adapter.zig childMenuTools).
+  test("an fx ask subagent's first menu names the tools of a list its parent loaded", async () => {
+    const run = await runPaths({ bin: FX_BIN, mode: "auto", agent: "child", rules: {}, only: [], parentFirst: [`open_small:${SMALL_TOOL}`], label: "child-menu" });
+    ok(run);
+    expect(run.childPrompt).toContain("- fixture (1 tool): echo\\n");
+  }, 240_000);
+
+  test("guard: an fx ask subagent in auto under a host in full access leaves a denied tool out of its first menu", async () => {
+    const run = await runPaths({
+      bin: FX_BIN, mode: "full", childMode: "auto", agent: "child", rules: { [SMALL_TOOL]: "deny" }, only: [],
+      parentFirst: [`open_small:${SMALL_TOOL}`], label: "child-menu-deny",
+    });
+    ok(run);
+    // The parent, in full access, loaded the list and found the tool.
+    expect(run.texts[`parent:p_open_small_${SMALL_TOOL}`]).toContain(`"name":"${SMALL_TOOL}"`);
+    expect(run.childPrompt).toContain("- fixture\\n");
+    expect(run.childPrompt).not.toContain("- fixture (1 tool)");
+  }, 240_000);
+
   test("fault: a server that is down answers the same in full access and in auto", async () => {
     const auto = await runPaths({ bin: FX_BIN, mode: "auto", rules: {}, down: true, readOnly: true, label: "down-auto" });
     const full = await runPaths({ bin: FX_BIN, mode: "full", rules: {}, down: true, readOnly: true, label: "down-full" });

@@ -3184,7 +3184,10 @@ pub fn handlePromptWithInputId(
     if (comptime !host_target.is_wasm) if (state.cfg.allowsAcpMcp()) if (session.mcp_host) |h| {
         const toolbox_arena = dynamic_tool_arena.allocator();
         agent_config.toolbox_mcp_servers = try h.catalog.serverNames(toolbox_arena);
-        agent_config.toolbox_mcp_tools = h.catalog.menuTools(toolbox_arena, agent_config.toolbox_mcp_servers, permissions.mcpRules(ctx.permissionMode(), session.permission_rules));
+        agent_config.toolbox_mcp_tools = .{
+            .reader = h.catalog.toolNamesReader(),
+            .rules = try types.dupePermissionRuleSet(toolbox_arena, permissions.mcpRules(ctx.permissionMode(), session.permission_rules)),
+        };
     };
     maybeStartAcpTitleTask(state, session, owned_prompt, recovery_checkpoint != null, ctx.observer);
     scope.complete_title_task = true;
@@ -3532,6 +3535,7 @@ pub fn runSubagentChild(
     };
     return subagent_agent_adapter.run(.{
         .toolbox_behind = child_projection.toolbox_builtins,
+        .mcp_tool_names = if (ctx.mcpHost()) |h| h.catalog.toolNamesReader() else null,
         .host = subagent_host,
         .tool_context = ctx.toolContextWithSignIn(subagent_sign_in, &.{}),
         .provider_set = state.cfg.provider_set,

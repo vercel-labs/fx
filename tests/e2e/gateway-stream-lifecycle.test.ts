@@ -12054,8 +12054,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       }
       if (body.includes(childPrompt)) {
         // The child's toolbox lists the parent's server, whose tools it runs
-        // through toolbox.
-        expect(taggedBlock(body, "toolbox")).toContain("MCP servers\n- fixture\n");
+        // through toolbox, with the tools of the list the parent loaded.
+        expect(taggedBlock(body, "toolbox")).toContain("MCP servers\n- fixture (257 tools): echo, network_tool_01, ");
         childRequested = true;
         return fakeGatewayFinalText("Child with large MCP catalog complete.");
       }

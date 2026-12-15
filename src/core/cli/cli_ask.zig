@@ -375,6 +375,7 @@ fn runAskChild(
     sign_in.apply(&tool_context);
     return subagent_agent_adapter.run(.{
         .toolbox_behind = child_projection.toolbox_builtins,
+        .mcp_tool_names = if (ctx.mcp_host) |h| h.catalog.toolNamesReader() else null,
         .host = ctx.subagent_host orelse return error.ProviderFailed,
         .tool_context = tool_context,
         .provider_set = ctx.cfg.provider_set,
@@ -2872,7 +2873,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     var toolbox_arena_state = std.heap.ArenaAllocator.init(alloc);
     scope.toolbox_arena_state = &toolbox_arena_state;
     const toolbox_mcp_servers = try toolboxMcpServerNames(toolbox_arena_state.allocator(), &ctx);
-    const toolbox_mcp_tools = toolboxMcpTools(toolbox_arena_state.allocator(), &ctx, toolbox_mcp_servers);
+    const toolbox_mcp_tools = try toolboxMcpTools(toolbox_arena_state.allocator(), &ctx);
     const turn_config: agent_runtime.Config = .{
         .system_prompt = cfg.prompt_policy.system_prompt,
         .model_prompt_overlay = cfg.prompt_policy.modelPromptOverlay(ctx.model),
@@ -3637,9 +3638,14 @@ fn toolboxMcpServerNames(arena: Allocator, ctx: *AskContext) ![]const []const u8
     return live_host.catalog.serverNames(arena);
 }
 
-fn toolboxMcpTools(arena: Allocator, ctx: *AskContext, servers: []const []const u8) []const toolbox.ServerTools {
-    const live_host = ctx.mcp_host orelse return &.{};
-    return live_host.catalog.menuTools(arena, servers, permissions.mcpRules(ctx.permission_mode, ctx.permission_rules));
+/// Where the run's first toolbox menu reads its servers' tool names, under a
+/// copy of the rules in `arena`, which outlives the turn.
+fn toolboxMcpTools(arena: Allocator, ctx: *AskContext) !?toolbox.MenuTools {
+    const live_host = ctx.mcp_host orelse return null;
+    return .{
+        .reader = live_host.catalog.toolNamesReader(),
+        .rules = try types.dupePermissionRuleSet(arena, permissions.mcpRules(ctx.permission_mode, ctx.permission_rules)),
+    };
 }
 
 fn snapshotMcpDefinition(raw_ctx: *anyopaque, arena: Allocator, name: []const u8, known: tool_mcp_runtime.Binding) !tool_mcp_runtime.DefinitionSnapshot {
