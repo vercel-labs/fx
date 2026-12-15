@@ -99,9 +99,13 @@ pub fn renderRows(
     };
 }
 
-/// `renderRows` that counts its work for `checkpoint`: the bytes of the
-/// Markdown before it parses them, then each entry's render (R2.1,
-/// FXC-4617).
+/// How much Markdown `renderRowsInterruptible` hands the parser between two
+/// counts of its work, in bytes: one checkpoint quota.
+const markdown_piece_bytes: usize = build_checkpoint.work_quota;
+
+/// `renderRows` that counts its work for `checkpoint`: each piece of the
+/// Markdown as it parses it, then each entry's render, so a pending key stops
+/// a long document (R2.1, FXC-4617).
 pub fn renderRowsInterruptible(
     alloc: Allocator,
     markdown: []const u8,
@@ -109,7 +113,6 @@ pub fn renderRowsInterruptible(
     styles: transcript_blocks.Styles,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) ![]u8 {
-    try build_checkpoint.consume(checkpoint, markdown.len);
     var collector = Collector{ .alloc = alloc };
     defer collector.deinit();
 
@@ -135,7 +138,14 @@ pub fn renderRowsInterruptible(
         .code = &code_completion,
         .thematic_rule = &thematic_rule_completion,
     };
-    try processor.pushWithCompletions(alloc, markdown, &out, completions);
+    // The parser holds a line until its end, so the pieces parse as the whole.
+    var start: usize = 0;
+    while (start < markdown.len) {
+        const end = @min(markdown.len, start + markdown_piece_bytes);
+        try build_checkpoint.consume(checkpoint, end - start);
+        try processor.pushWithCompletions(alloc, markdown[start..end], &out, completions);
+        start = end;
+    }
     try processor.flushWithCompletions(alloc, &out, completions);
     try collector.flushText(&out);
 
@@ -603,4 +613,38 @@ test "markdown document frees its entries on allocation failure" {
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Check.run, .{});
+}
+
+// From #6570's deep review (FXC-4780): the Markdown went to the parser whole
+// after one count, so a key that came in while it parsed waited for all of
+// it (R2.1).
+test "a key that comes in while the Markdown parses stops the render before it parses the rest" {
+    const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+    const test_alloc = std.testing.allocator;
+    var markdown: std.ArrayList(u8) = .empty;
+    defer markdown.deinit(test_alloc);
+    var index: usize = 0;
+    while (markdown.items.len < 16 * build_checkpoint.work_quota) : (index += 1) {
+        try markdown.print(test_alloc, "Line **{d}** of the `document`.\n", .{index});
+        if (index % 32 == 31) try markdown.appendSlice(test_alloc, "\n| A | B |\n|---|---|\n| 1 | 2 |\n\n");
+    }
+    // The key comes in after the first poll.
+    const Probe = struct {
+        polls: usize = 0,
+
+        fn inputPending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.polls += 1;
+            return self.polls > 1;
+        }
+    };
+    var counted: testing_allocator.LiveBytes = .{ .child = test_alloc };
+    const alloc = counted.allocator();
+    var probe = Probe{};
+    var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.inputPending);
+    const stopped: anyerror!void = if (renderRowsInterruptible(alloc, markdown.items, 80, .{}, &checkpoint)) |rows| alloc.free(rows) else |err| err;
+    try std.testing.expectError(error.InputPending, stopped);
+    try std.testing.expectEqual(@as(usize, 2), probe.polls);
+    // It stopped before it held the parse of the whole document.
+    try std.testing.expect(counted.peak < markdown.items.len / 2);
 }

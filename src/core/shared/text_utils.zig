@@ -100,6 +100,55 @@ pub fn utf8PrefixByBytes(text: []const u8, max_bytes: usize) []const u8 {
     return text[0..utf8BackwardBoundary(text, max_bytes)];
 }
 
+const cut_mark = "...";
+
+/// `text` cut to fit `buf`, with a "..." mark where it was cut. The cut falls
+/// on a whole character and never inside a link: a word that holds "://"
+/// stays whole or is left out, because a cut link opens the wrong page.
+/// Returns `text` itself when it fits, else a slice of `buf`.
+pub fn cutOutsideLinks(buf: []u8, text: []const u8) []const u8 {
+    if (text.len <= buf.len) return text;
+    if (buf.len < cut_mark.len) return buf[0..0];
+    const kept = std.mem.trimEnd(u8, prefixOutsideLinks(text, buf.len - cut_mark.len), " \t\r\n");
+    @memcpy(buf[0..kept.len], kept);
+    @memcpy(buf[kept.len..][0..cut_mark.len], cut_mark);
+    return buf[0 .. kept.len + cut_mark.len];
+}
+
+/// The longest start of `text` within `max_bytes` that ends on a whole
+/// character and outside every word that holds "://".
+fn prefixOutsideLinks(text: []const u8, max_bytes: usize) []const u8 {
+    const prefix = utf8PrefixByBytes(text, max_bytes);
+    if (prefix.len == text.len) return prefix;
+    const spaces = " \t\r\n";
+    const word_start = if (std.mem.findLastAny(u8, prefix, spaces)) |space| space + 1 else 0;
+    const word_end = std.mem.findAnyPos(u8, text, prefix.len, spaces) orelse text.len;
+    const ends_between_words = word_start == prefix.len or word_end == prefix.len;
+    if (ends_between_words or std.mem.find(u8, text[word_start..word_end], "://") == null) return prefix;
+    return prefix[0..word_start];
+}
+
+test "a cut never falls inside a link" {
+    const link = "https://platform.openai.com/settings/organization/status-and-access";
+    const text = "apply for Daybreak access via " ++ link ++ " before retrying.";
+    var whole: [text.len]u8 = undefined;
+    try std.testing.expectEqualStrings(text, cutOutsideLinks(&whole, text));
+    var buf: [64]u8 = undefined;
+    // The cut would fall in the link, so the link is left out.
+    try std.testing.expectEqualStrings("apply for Daybreak access via...", cutOutsideLinks(&buf, text));
+    // A cut just after the link keeps it whole.
+    var after: ["apply for Daybreak access via ".len + link.len + "...".len]u8 = undefined;
+    try std.testing.expectEqualStrings("apply for Daybreak access via " ++ link ++ "...", cutOutsideLinks(&after, text));
+    // A cut inside a plain word stays where it is, on a whole character.
+    var plain: [10]u8 = undefined;
+    try std.testing.expectEqualStrings("é é...", cutOutsideLinks(&plain, "é é é é é é"));
+    try std.testing.expectEqualStrings("abcdefg...", cutOutsideLinks(&plain, "abcdefghijklmnop"));
+    // A link that fills the start leaves only the mark.
+    try std.testing.expectEqualStrings("...", cutOutsideLinks(&plain, link));
+    var tiny: [2]u8 = undefined;
+    try std.testing.expectEqualStrings("", cutOutsideLinks(&tiny, text));
+}
+
 pub fn normalizeLineEndingsInPlace(bytes: []u8) []u8 {
     var read: usize = 0;
     var write: usize = 0;
@@ -983,6 +1032,48 @@ pub fn maskSecretsInto(out: []u8, text: []const u8) []const u8 {
     return maskSecretsIntoScan(out, text).masked;
 }
 
+/// The end of what `maskSecrets` returns for `text[from..]`, read with
+/// the words before `from` for context: the last `out.len` bytes, or all of
+/// it when it is shorter. A secret that starts before `from` and runs past
+/// it is left out whole. Unlike `maskSecretsInto`, it reads all of `text`,
+/// so a caller bounds `text` for a bounded cost. A result as long as `out`
+/// may start inside a marker or a UTF-8 sequence, and it holds no secret
+/// byte. It allocates nothing, takes no lock, and logs nothing.
+pub fn maskSecretsTailInto(out: []u8, text: []const u8, from: usize) []const u8 {
+    var tail: TailKeeper = .{ .out = out };
+    var spans: SecretSpans = .{ .text = text };
+    var written: usize = 0;
+    while (spans.next()) |span| {
+        if (span.prefix_end >= from) {
+            tail.write(text[@max(written, from)..span.prefix_end]);
+            tail.write(redaction_marker);
+        }
+        written = span.prefix_end + span.value_len;
+    }
+    tail.write(text[@min(@max(written, from), text.len)..]);
+    return tail.finish();
+}
+
+/// Keeps the last `out.len` bytes written to it, in a ring.
+const TailKeeper = struct {
+    out: []u8,
+    total: usize = 0,
+
+    fn write(self: *TailKeeper, bytes: []const u8) void {
+        if (self.out.len > 0) {
+            const skipped = bytes.len -| self.out.len;
+            for (bytes[skipped..], self.total + skipped..) |byte, at| self.out[at % self.out.len] = byte;
+        }
+        self.total += bytes.len;
+    }
+
+    fn finish(self: *TailKeeper) []const u8 {
+        if (self.total <= self.out.len) return self.out[0..self.total];
+        if (self.out.len > 0) std.mem.rotate(u8, self.out, self.total % self.out.len);
+        return self.out;
+    }
+};
+
 /// What `maskSecretsIntoScan` wrote, and how far its span search read in `text`.
 const IntoScan = struct { masked: []const u8, searched_to: usize };
 
@@ -1154,6 +1245,41 @@ test "maskSecretsInto output is a prefix of maskSecrets with no secret body at e
             }
         }
     }
+}
+
+test "maskSecretsTailInto keeps the end of the masked text at every buffer size" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var buf: [256]u8 = undefined;
+    const texts = [_][]const u8{
+        "token=1 token=1 token=1 done",
+        "mysql -p1 -p1 -p1 done",
+        "no secret at all",
+        "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz0123456789ABCD done",
+        "export GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789\n\u{1F600} end",
+        "",
+    };
+    for (texts) |text| {
+        const want = try maskSecrets(arena_state.allocator(), text);
+        for (0..buf.len + 1) |size| {
+            const got = maskSecretsTailInto(buf[0..size], text, 0);
+            try std.testing.expectEqualStrings(want[want.len -| size..], got);
+        }
+    }
+}
+
+test "maskSecretsTailInto reads the words before its start, and leaves out a secret the start splits" {
+    var buf: [64]u8 = undefined;
+    const mysql = "mysql -p1 -p2 done";
+    const from = std.mem.find(u8, mysql, " -p2").?;
+    try std.testing.expectEqualStrings(" -p[redacted] done", maskSecretsTailInto(&buf, mysql, from));
+    const assignment = "token=abcdef0123456789 rest";
+    const value_start = std.mem.find(u8, assignment, "=").? + 1;
+    try std.testing.expectEqualStrings("[redacted] rest", maskSecretsTailInto(&buf, assignment, value_start));
+    for (value_start + 1..std.mem.find(u8, assignment, " ").?) |inside| {
+        try std.testing.expectEqualStrings(" rest", maskSecretsTailInto(&buf, assignment, inside));
+    }
+    try std.testing.expectEqualStrings("", maskSecretsTailInto(&buf, assignment, assignment.len));
 }
 
 /// Whether `c` can be part of a run of secret bytes. Keys and tokens are
@@ -5528,8 +5654,8 @@ fn maskedBytesWithin(text: []const u8, from: usize, to: usize) usize {
 /// side of it, the size of a
 /// `maskSecretsInto` buffer, the length of the text before the token, and the
 /// rest as the text around it. Every byte of the token is masked; the
-/// `maskSecretsInto` output is a prefix of the `maskSecrets` output; and
-/// valid UTF-8 stays valid.
+/// `maskSecretsInto` output is a prefix of the `maskSecrets` output, and the
+/// `maskSecretsTailInto` output is its end; and valid UTF-8 stays valid.
 fn fuzzMaskSecrets(_: void, smith: *std.testing.Smith) !void {
     var input_buf: [mask_input_capacity]u8 = undefined;
     var input: PieceFuzzInput = .{ .bytes = input_buf[0..smith.slice(&input_buf)] };
@@ -5558,6 +5684,7 @@ fn fuzzMaskSecrets(_: void, smith: *std.testing.Smith) !void {
     const masked = try maskSecrets(arena, text);
     var into_buf: [into_size_step_bytes * 255]u8 = undefined;
     try std.testing.expect(std.mem.startsWith(u8, masked, maskSecretsInto(into_buf[0..into_size], text)));
+    try std.testing.expectEqualStrings(masked[masked.len -| into_size..], maskSecretsTailInto(into_buf[0..into_size], text, 0));
     if (std.unicode.utf8ValidateSlice(text)) try std.testing.expect(std.unicode.utf8ValidateSlice(masked));
 }
 
