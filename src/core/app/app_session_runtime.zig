@@ -8004,8 +8004,9 @@ pub fn Runtime(comptime App: type) type {
                 defer arena_state.deinit();
                 const arena = arena_state.allocator();
                 const name = if (comptime @hasField(@TypeOf(sink.*), "agent")) if (sink.agent) |agent| try replayedMcpToolName(app, agent, sink, arena, record.tool) else null else null;
-                // A file change's row is saved with its text; an MCP call's row is rebuilt from its tool.
-                const status = if (record.summary) |summary| try arena.dupe(u8, summary) else blk: {
+                // A file change's row is saved with its text, shown with its control characters as
+                // visible escapes (RULES.md R4.6); an MCP call's row is rebuilt from its tool.
+                const status = if (record.summary) |summary| try arena.print("{f}", .{text_utils.terminalSafe(summary)}) else blk: {
                     const words = try mcp_tool_words.words(arena, record.tool, name, "");
                     break :blk try tooling_presentation.bridgeCallRowSummary(arena, words, record.outcome);
                 };
@@ -11508,6 +11509,22 @@ test "a resume shows a saved bridged file row as it ended, and an old MCP row as
         &.{ .completed, .completed, .completed, .failed, .completed },
         app.completed_tool_outcomes.items,
     );
+}
+
+test "a resume shows a control character in a saved file row's text as visible text" {
+    const alloc = std.testing.allocator;
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+    var fixture: BridgeReplayFixture = .{};
+    // A saved record holds no C0 byte (`types.validBridgeCallRecord`), but a C1 CSI is valid UTF-8.
+    fixture.bridge_calls[0].tool = "edit_file";
+    fixture.bridge_calls[0].summary = "Failed a\u{9b}2J.txt";
+
+    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), fixture.execution());
+
+    const statuses = app.completed_tool_statuses.items;
+    try std.testing.expectEqual(@as(usize, 5), statuses.len);
+    try std.testing.expectEqualStrings("Failed a\\u{009b}2J.txt", std.mem.trimEnd(u8, statuses[1], "\n"));
 }
 
 test "a resumed MCP call names the server and tool its session recorded, and a failed one keeps its reason" {
