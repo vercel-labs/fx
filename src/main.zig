@@ -38,6 +38,17 @@ pub const debug = struct {
     pub const handleSegfault = if (builtin.is_test) std.debug.defaultHandleSegfault else crash_panic.handleSegfault;
 };
 
+/// Each thread's alternate signal stack, where that segfault handler runs.
+/// Zig keeps it in thread-local storage, which the C library writes when a
+/// thread starts, so all of it is resident in every thread. A stripped build
+/// prints no stack trace, and its crash path writes about 8 KiB of the stack,
+/// so it keeps 64 KiB; macOS refuses less than 32 KiB. A build with debug info
+/// walks the stack there, about 130 KiB in a Debug build, and keeps Zig's
+/// 256 KiB. `scripts/check_static_tls.py` holds the release binary to it.
+pub const std_options: std.Options = .{
+    .signal_stack_size = if (builtin.strip_debug_info) 64 * 1024 else 256 * 1024,
+};
+
 const app_lifecycle = @import("core/app/app_lifecycle.zig");
 const provider_runtime = @import("core/app/provider_runtime.zig");
 const auth_runtime = @import("core/auth/auth_runtime.zig");
