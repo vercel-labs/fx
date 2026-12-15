@@ -1092,6 +1092,8 @@ test "token pass check: a credits answer from team preparation retires the runni
         .gateway_credits = old_team.provider(),
     };
     defer app.token_pass_check.deinit();
+    // Before the deinit, which awaits the old check, when a check fails first.
+    defer old_team.release();
     defer app.selected_model.deinit(alloc);
     try app.selected_model.appendSlice(alloc, "gpt-5.4-mini");
     var shown: @import("../agents/agents.zig").Agent = .{};

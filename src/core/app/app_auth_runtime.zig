@@ -1058,10 +1058,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Reports blocked provider interaction without changing the composer.
         pub fn reject_provider_picker_if_busy(app: *App, agent: *AppAgent) !bool {
-            // A request waiting for the sign-in fx opened has nothing in
-            // flight; it reads the new credential when it continues.
-            const turn_busy = turnBlocksProviderSwitch(app, agent) and !requestWaitsForSignIn(app, agent);
-            if (!auth_transition.provider_work_busy(turn_busy, agent.worker.queuedPromptCount())) return false;
+            if (!providerWorkBusy(app, agent)) return false;
             try status_note.showOn(app, .{
                 .topic = "provider",
                 .tone = .neutral,
@@ -1069,6 +1066,16 @@ pub fn Runtime(comptime App: type) type {
             });
             app.shell.render_requests.request(.footer);
             return true;
+        }
+
+        /// Whether `agent`'s active or queued work holds its provider and
+        /// credential, so the person's `/provider` choices wait for it. A
+        /// request that waits for the person's answer, or for the sign-in fx
+        /// opened, has nothing in flight; it reads the new choice when it
+        /// continues.
+        fn providerWorkBusy(app: *App, agent: *AppAgent) bool {
+            const turn_busy = turnBlocksProviderSwitch(app, agent) and !requestWaitsForSignIn(app, agent);
+            return auth_transition.provider_work_busy(turn_busy, agent.worker.queuedPromptCount());
         }
 
         fn beginProviderPickerInventoryRefresh(
@@ -2391,9 +2398,11 @@ pub fn Runtime(comptime App: type) type {
         /// that passed its credential check waits to start, or a provider's preparation runs, none opens and none
         /// changes the credential: the prompt keeps the credential its check chose, as a provider switch waits for
         /// it (`startProviderSwitch`). A sign-in also waits for active and queued work, as it would switch the
-        /// provider under it. Two sign-ins are let through: the one that renews `agent`'s own request that waits
-        /// for it, on that request's provider (`renewsOwnWaitingRequest`), and, past a preparation, the one a prompt in
-        /// `awaiting_auth` waits for, which has not passed its check (such a prompt does not block it either).
+        /// provider under it, and so do a source choice and a key save (`providerWorkBusy`), but for a key that a
+        /// prompt in `awaiting_auth` or a worker's key prompt waits for. Two sign-ins are let through: the one that
+        /// renews `agent`'s own request that waits for it, on that request's provider (`renewsOwnWaitingRequest`),
+        /// and, past a preparation, the one a prompt in `awaiting_auth` waits for, which has not passed its check
+        /// (such a prompt does not block it either).
         /// Returns true when it refused and said why.
         fn refuseCredentialChange(app: *App, agent: *AppAgent, change: CredentialChange) !bool {
             switch (change) {
@@ -2422,17 +2431,22 @@ pub fn Runtime(comptime App: type) type {
                     try writeAuthNotice(app, .{ .topic = "auth", .tone = .warning, .body = sign_out_busy_message });
                     return true;
                 },
-                .source_choice => if (pendingPromptBlocksPreparation(app, agent)) {
+                .source_choice => if (pendingPromptBlocksPreparation(app, agent) or
+                    (!promptAwaitsSignIn(agent) and providerWorkBusy(app, agent)))
+                {
                     try status_note.showOn(app, .{ .topic = "auth", .tone = .neutral, .body = credential_busy_message });
                     return true;
                 },
                 .api_key_save => {
-                    if (pendingPromptBlocksPreparation(app, agent)) {
+                    // The prompt may wait for this key, as for a sign-in.
+                    const key_awaited = promptAwaitsSignIn(agent);
+                    if (pendingPromptBlocksPreparation(app, agent) or
+                        (!key_awaited and !keyAskedByWorker(app) and providerWorkBusy(app, agent)))
+                    {
                         try status_note.showOn(app, .{ .topic = "auth", .tone = .neutral, .body = credential_busy_message });
                         return true;
                     }
-                    // The prompt may wait for this key, as for a sign-in.
-                    if (promptAwaitsSignIn(agent)) return false;
+                    if (key_awaited) return false;
                 },
                 .team_choice => if (pendingPromptBlocksPreparation(app, agent)) {
                     try status_note.showOn(app, .{ .topic = "provider", .tone = .neutral, .body = provider_busy_message });
@@ -2452,6 +2466,14 @@ pub fn Runtime(comptime App: type) type {
         fn noteSignInRefused(app: *App, agent: *AppAgent, provider: model_provider.ProviderId, reason: SignInRefusal) void {
             sign_in_trace.record(.sign_in_start, false, "outcome=refused provider={t} reason={t}", .{ provider, reason });
             if (!promptAwaitsSignIn(agent)) cancelPromptRetryAfterAuth(app, agent);
+        }
+
+        /// Whether the key field is the Gemini key prompt a worker opened
+        /// (`provider_picker_runtime.openGoogleApiKeyPrompt`). That worker's
+        /// turn waits for the key, so its save does not wait for the turn.
+        fn keyAskedByWorker(app: *const App) bool {
+            if (comptime !@hasField(App, "input_runtime")) return false;
+            return app.input_runtime.modelPickerHoldingDraft() == .google_api_key;
         }
 
         /// Whether the screen agent's prompt waits for a sign-in, after its credential check found none usable.
@@ -6407,6 +6429,54 @@ test "an API key saves only while no prompt that passed its credential check wai
         };
         try std.testing.expectEqual(saves, app.auth.api_key_save_count);
         try std.testing.expectEqual(1 - saves, app.notice_write_count - notices_before);
+    }
+}
+
+test "an API key save and a source choice wait for active and queued work, but not for a wait on the person, a prompt that waits for the key, or a worker's key prompt" {
+    const R = Runtime(TestApp);
+    const Work = enum { none, queued, active_turn, answer_wait, answer_wait_queued, sign_in_wait, awaiting_auth_queued, worker_key_prompt };
+    for (std.enums.values(Work)) |work| {
+        errdefer std.debug.print("work={t}\n", .{work});
+        var app: TestApp = .{};
+        defer app.deinit();
+        app.auth.select_result = true;
+        app.auth.api_key_entry_active = true;
+        defer _ = app.shell.worker_status_state().clear();
+        switch (work) {
+            .none => {},
+            .queued => app.agent().worker.queued_prompts = 1,
+            .active_turn => app.agent().stream.active = true,
+            .answer_wait, .answer_wait_queued => {
+                app.agent().stream.active = true;
+                app.shell.worker_status_state().set_route_recovery(.{ .kind = .need_user });
+                if (work == .answer_wait_queued) app.agent().worker.queued_prompts = 1;
+            },
+            .sign_in_wait => {
+                app.agent().stream.active = true;
+                app.shell.worker_status_state().set_route_recovery(.{ .kind = .need_user, .need = .sign_in });
+            },
+            .awaiting_auth_queued => {
+                app.agent().submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+                app.agent().submission.pending.?.phase = .awaiting_auth;
+                app.agent().worker.queued_prompts = 1;
+            },
+            // The running turn's worker asked for a Gemini key and waits for it.
+            .worker_key_prompt => {
+                app.agent().stream.active = true;
+                app.input_runtime.setDraftAsideForModelPicker(.google_api_key);
+            },
+        }
+        defer app.agent().submission.pending = null;
+        const refused = switch (work) {
+            .queued, .active_turn, .answer_wait_queued => true,
+            .none, .answer_wait, .sign_in_wait, .awaiting_auth_queued, .worker_key_prompt => false,
+        };
+
+        try std.testing.expect(try R.routeAuthPickerByte(&app, (&app).agent(), '\r'));
+        try std.testing.expectEqual(@as(usize, if (refused) 0 else 1), app.auth.api_key_save_count);
+        if (work == .worker_key_prompt) continue;
+        const choice = try R.applySourceChoice(&app, (&app).agent(), .stored_key);
+        try std.testing.expectEqual(if (refused) R.SourceChoice.busy else R.SourceChoice.switched, choice);
     }
 }
 

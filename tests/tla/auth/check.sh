@@ -188,10 +188,15 @@ CDPATH='' cd -- "$(dirname -- "$0")/."
 # Design A's run also counts how often TLC evaluates each part of
 # LoginRoutes.tla (-coverage). A part it never evaluates is a branch that no
 # behavior reaches, and fails the check unless a "\* coverage:" comment on its
-# line, or right above the definition that holds it, says why.
+# line, or right above the definition that holds it, says why. A log with no
+# counts fails too, since then no line was checked.
 login_routes_unreached() {
     log="$tlc_work/LoginRoutes-design-a.log"
     [ -f "$log" ] || return 0
+    if ! grep -q '^The coverage statistics' "$log"; then
+        echo "FAIL  LoginRoutes-design-a: TLC printed no coverage statistics (see $log)"
+        return 1
+    fi
     # TLC prints its counts again at the end of a run; the last block is final.
     awk '/^The coverage statistics/ { block = "" } { block = block $0 "\n" } END { printf "%s", block }' "$log" |
         sed -n 's/^ *line \([0-9]*\), col [0-9]* to line [0-9]*, col [0-9]* of module LoginRoutes: 0$/\1/p' |
