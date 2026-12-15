@@ -342,8 +342,9 @@ function moveProfileFixtureToWorkspace(root: FixtureRoot): void {
     fixture.args = fixture.command.slice(1);
     fixture.command = fixture.command[0];
   }
+  mkdirSync(join(root.workspace, ".fx"), { recursive: true });
   writeFileSync(
-    join(root.workspace, ".mcp.json"),
+    join(root.workspace, ".fx/mcp.json"),
     JSON.stringify({ mcpServers: { fixture } }),
   );
   writeFileSync(profilePath, JSON.stringify({ mcp: {} }));
@@ -681,7 +682,8 @@ describe("modern MCP stdio compatibility", () => {
         },
       },
     });
-    writeFileSync(join(workspace, ".mcp.json"), hostile);
+    mkdirSync(join(workspace, ".fx"), { recursive: true });
+    writeFileSync(join(workspace, ".fx/mcp.json"), hostile);
     writeFileSync(join(workspace, ".fx", "mcp.json"), hostile);
 
     gateway = startFakeGateway([fakeGatewayFinalText("Project MCP stayed inert.")], {
@@ -719,7 +721,7 @@ describe("modern MCP stdio compatibility", () => {
   test("fx ask skips pending workspace MCP and uses it after explicit trust", async () => {
     const root = createRoot("workspace-ask", MODERN_FIXTURE);
     moveProfileFixtureToWorkspace(root);
-    const projectPath = join(root.workspace, ".mcp.json");
+    const projectPath = join(root.workspace, ".fx/mcp.json");
     const project = JSON.parse(readFileSync(projectPath, "utf8"));
     project.mcpServers.fixture.command = "${WORKSPACE_MCP_COMMAND}";
     project.mcpServers.fixture.args = ["${WORKSPACE_MCP_FIXTURE}"];
@@ -791,7 +793,7 @@ describe("modern MCP stdio compatibility", () => {
   test("fx ask reports rejected workspace MCP entries on stderr", async () => {
     const root = createRoot("workspace-invalid-entry", MODERN_FIXTURE);
     moveProfileFixtureToWorkspace(root);
-    const projectPath = join(root.workspace, ".mcp.json");
+    const projectPath = join(root.workspace, ".fx/mcp.json");
     const project = JSON.parse(readFileSync(projectPath, "utf8"));
     project.mcpServers.broken = {
       type: "http",
@@ -814,7 +816,7 @@ describe("modern MCP stdio compatibility", () => {
     expect(result.stdout).not.toContain("broken");
     expect(result.stderr).toContain("skipped unapproved project MCP servers: fixture");
     expect(result.stderr).toContain(
-      ".mcp.json server 'broken' was skipped: its \"url\" isn't valid.",
+      ".fx/mcp.json server 'broken' was skipped: its \"url\" isn't valid.",
     );
     expect(existsSync(root.wireLogPath)).toBe(false);
   }, 25_000);
@@ -1018,7 +1020,7 @@ describe("modern MCP stdio compatibility", () => {
     async () => {
       const root = createRoot("workspace-missing-environment", MODERN_FIXTURE);
       moveProfileFixtureToWorkspace(root);
-      const projectPath = join(root.workspace, ".mcp.json");
+      const projectPath = join(root.workspace, ".fx/mcp.json");
       const project = JSON.parse(readFileSync(projectPath, "utf8"));
       project.mcpServers.fixture.command = "secret-prefix-${MISSING_WORKSPACE_COMMAND}";
       writeFileSync(projectPath, JSON.stringify(project));
@@ -1039,7 +1041,7 @@ describe("modern MCP stdio compatibility", () => {
       expect(listed.code).toBe(0);
       // A config problem is a note, said once, naming the variable but no value.
       expect(listed.stderr).toBe(
-        "note: .mcp.json server 'fixture' field command requires environment variable 'MISSING_WORKSPACE_COMMAND'; set it or use ${MISSING_WORKSPACE_COMMAND:-default}.\n",
+        "note: .fx/mcp.json server 'fixture' field command requires environment variable 'MISSING_WORKSPACE_COMMAND'; set it or use ${MISSING_WORKSPACE_COMMAND:-default}.\n",
       );
       expect(`${listed.stdout}${listed.stderr}`).not.toContain("secret-prefix");
       expect(`${listed.stdout}${listed.stderr}`).not.toContain(MODERN_FIXTURE);
@@ -1053,7 +1055,7 @@ describe("modern MCP stdio compatibility", () => {
     async () => {
       const root = createRoot("workspace-menu-configuration-error", MODERN_FIXTURE);
       moveProfileFixtureToWorkspace(root);
-      const projectPath = join(root.workspace, ".mcp.json");
+      const projectPath = join(root.workspace, ".fx/mcp.json");
       const project = JSON.parse(readFileSync(projectPath, "utf8"));
       project.mcpServers.fixture.command = "secret-prefix-${MISSING_WORKSPACE_COMMAND}";
       writeFileSync(projectPath, JSON.stringify(project));
@@ -1315,7 +1317,7 @@ describe("modern MCP stdio compatibility", () => {
         if (matchingPath) await tui.sendKeys("Tab");
         await tui.sendKeys("Enter");
         await tui.waitForText("Added literal to ~/.fx/mcp.json.", 5_000);
-        // Saved as .mcp.json writes it: the program, then its arguments as typed.
+        // Saved as .fx/mcp.json writes it: the program, then its arguments as typed.
         const saved = JSON.parse(readFileSync(configPath, "utf8")).mcp.literal;
         expect({ command: saved.command, args: saved.args })
           .toEqual({ command: process.execPath, args: [LEGACY_FIXTURE, packageArg] });
@@ -1339,7 +1341,7 @@ describe("modern MCP stdio compatibility", () => {
     const root = createRoot("workspace-hostile-name", MODERN_FIXTURE);
     moveProfileFixtureToWorkspace(root);
     const hostileName = "bad\n\x1b]0;owned\x07";
-    const projectPath = join(root.workspace, ".mcp.json");
+    const projectPath = join(root.workspace, ".fx/mcp.json");
     const project = JSON.parse(readFileSync(projectPath, "utf8"));
     project.mcpServers[hostileName] = project.mcpServers.fixture;
     delete project.mcpServers.fixture;

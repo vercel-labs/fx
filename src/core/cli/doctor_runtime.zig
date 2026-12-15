@@ -1334,7 +1334,7 @@ fn appendMcpConfigCheck(
 }
 
 /// One failure for each issue the MCP config inspection found: a server of
-/// `~/.fx/mcp.json` or of the project's `.mcp.json` that does not load
+/// `~/.fx/mcp.json` or of the project's `.fx/mcp.json` that does not load
 /// (`builtin_mcp.inspectLocalConfig`), which reads the profile as the runtime
 /// does, so one bad entry never fails the file (`appendMcpConfigCheck`).
 fn appendMcpIssueChecks(checks: *std.ArrayList(Check), alloc: Allocator, issues: []const mcp_health.ConfigurationIssue) !void {
@@ -1342,7 +1342,7 @@ fn appendMcpIssueChecks(checks: *std.ArrayList(Check), alloc: Allocator, issues:
         if (issue.mod_name) |mod_name| {
             try appendCheckPrintedFix(checks, alloc, .mcp_config, .fail, try alloc.dupe(u8, issue.message), "fix {s}/mods/{s}/mod.json, then " ++ Area.again(.mcp), .{ profile_paths.displayRoot(), mod_name });
         } else {
-            const fix = if (issue.profile) profile_paths.displayText("fix ~/.fx/mcp.json, then " ++ Area.again(.mcp)) else "fix .mcp.json, then " ++ Area.again(.mcp);
+            const fix = if (issue.profile) profile_paths.displayText("fix ~/.fx/mcp.json, then " ++ Area.again(.mcp)) else "fix .fx/mcp.json, then " ++ Area.again(.mcp);
             try appendCheckOwnedStaticFix(checks, alloc, .mcp_config, .fail, try alloc.dupe(u8, issue.message), fix);
         }
     }
@@ -1754,8 +1754,8 @@ test "each MCP config issue is a failure with a fix" {
         checks.deinit(alloc);
     }
     const issues = [_]mcp_health.ConfigurationIssue{
-        .{ .message = @constCast(".mcp.json server 'unknown' was skipped: invalid_json.") },
-        .{ .message = @constCast(".mcp.json server 'odd' was skipped: its \"type\" isn't valid.") },
+        .{ .message = @constCast(".fx/mcp.json server 'unknown' was skipped: invalid_json.") },
+        .{ .message = @constCast(".fx/mcp.json server 'odd' was skipped: its \"type\" isn't valid.") },
     };
     try appendMcpIssueChecks(&checks, alloc, &issues);
     try std.testing.expectEqual(issues.len, checks.items.len);
@@ -1763,7 +1763,7 @@ test "each MCP config issue is a failure with a fix" {
         try std.testing.expectEqual(CheckName.mcp_config, check.name);
         try std.testing.expectEqual(CheckStatus.fail, check.status);
         try std.testing.expectEqualStrings(issue.message, check.detail);
-        try std.testing.expectEqualStrings("fix .mcp.json, then run fx doctor mcp again", check.fix.?);
+        try std.testing.expectEqualStrings("fix .fx/mcp.json, then run fx doctor mcp again", check.fix.?);
     }
 
     var mod_checks: std.ArrayList(Check) = .empty;
@@ -2062,7 +2062,7 @@ test "the mod clash checks that run out of memory at any allocation leak nothing
 fn checkEveryMcpIssue(alloc: Allocator) !void {
     var checks: std.ArrayList(Check) = .empty;
     defer releaseChecks(alloc, &checks);
-    var plain = ".mcp.json server 'odd' was skipped: its \"type\" isn't valid.".*;
+    var plain = ".fx/mcp.json server 'odd' was skipped: its \"type\" isn't valid.".*;
     var profile = "~/.fx/mcp.json server 'odd' was skipped: invalid_json.".*;
     var in_mod = "~/.fx/mods/alpha/mod.json server 'web' was skipped: fx won't send its Authorization header.".*;
     var mod_name = "alpha".*;
@@ -2074,7 +2074,7 @@ fn checkEveryMcpIssue(alloc: Allocator) !void {
     try appendMcpIssueChecks(&checks, alloc, &issues);
     try std.testing.expectEqual(issues.len, checks.items.len);
     try std.testing.expectEqualStrings(&in_mod, checks.items[2].detail);
-    try std.testing.expectEqualStrings("fix .mcp.json, then run fx doctor mcp again", checks.items[0].fix.?);
+    try std.testing.expectEqualStrings("fix .fx/mcp.json, then run fx doctor mcp again", checks.items[0].fix.?);
     try std.testing.expectEqualStrings("fix ~/.fx/mods/alpha/mod.json, then run fx doctor mcp again", checks.items[2].fix.?);
 }
 

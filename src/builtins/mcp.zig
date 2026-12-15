@@ -329,7 +329,7 @@ pub fn composeHostConfigs(
 }
 
 /// A server name a terminal can't show as is, such as one with an escape
-/// sequence in a repository's `.mcp.json`, never reaches a terminal or the
+/// sequence in a repository's `.fx/mcp.json`, never reaches a terminal or the
 /// model: the server is skipped with a note, which escapes the name.
 fn skipUnprintableNames(
     alloc: Allocator,
@@ -988,7 +988,7 @@ fn inspectionOf(alloc: Allocator, tmp: *std.testing.TmpDir, profile: []const u8,
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
     try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
     try writeTempFile(tmp, "home/.fx/mcp.json", profile);
-    if (project) |text| try writeTempFile(tmp, "workspace/.mcp.json", text);
+    if (project) |text| try writeTempFile(tmp, "workspace/.fx/mcp.json", text);
     const home = try tmpDirPath(alloc, tmp.dir, "home");
     defer alloc.free(home);
     const workspace_root = try tmpDirPath(alloc, tmp.dir, "workspace");
@@ -1043,7 +1043,7 @@ test "a bad profile entry is noted before the project's notes, and a bad project
     try std.testing.expect(issues[0].profile);
     try std.testing.expect(std.mem.startsWith(u8, issues[0].message, "~/.fx/mcp.json server 'bad' was skipped"));
     try std.testing.expect(!issues[1].profile);
-    try std.testing.expectEqualStrings(".mcp.json server 'odd' was skipped: its \"url\" isn't valid.", issues[1].message);
+    try std.testing.expectEqualStrings(".fx/mcp.json server 'odd' was skipped: its \"url\" isn't valid.", issues[1].message);
 }
 
 test "a misspelled key of the profile stays a warning and adds no issue, and the entries under the real key still show" {
@@ -1119,7 +1119,7 @@ test "workspace MCP loading expands command args environment and HTTP headers" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try writeTempFile(&tmp, "workspace/.mcp.json",
+    try writeTempFile(&tmp, "workspace/.fx/mcp.json",
         \\{"mcpServers":{"local":{"command":"${MCP_COMMAND}","args":["--token=${MCP_TOKEN}","${MCP_OPTIONAL:-fallback}"],"env":{"TOKEN":"${MCP_TOKEN}"}},"remote":{"type":"http","url":"https://example.test/mcp","headers":{"X-MCP-Token":"Bearer ${MCP_TOKEN}"}}}}
     );
     const workspace_root = try tmpDirPath(alloc, tmp.dir, "workspace");
@@ -1156,7 +1156,7 @@ test "fx mcp approve saves the approval of a project server" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    try writeTempFile(&tmp, "workspace/.mcp.json",
+    try writeTempFile(&tmp, "workspace/.fx/mcp.json",
         \\{"mcpServers":{"fixture":{"command":"fixture-server"}}}
     );
     const home = try tmpDirPath(alloc, tmp.dir, "home");
@@ -1666,8 +1666,9 @@ test "loadNativeConfigs and inspectLocalConfig merge profile, mods, and project 
         .sub_path = "home/.fx/mcp.json",
         .data = "{\"mcp\":{\"win_prof\":{\"command\":\"prof-cmd\"}}}",
     });
+    try tmp.dir.createDirPath(io, "workspace/.fx");
     try tmp.dir.writeFile(io, .{
-        .sub_path = "workspace/.mcp.json",
+        .sub_path = "workspace/.fx/mcp.json",
         .data = "{\"mcpServers\":{\"win_mod\":{\"command\":\"proj-cmd\"},\"proj_only\":{\"command\":\"only-cmd\"}}}",
     });
     try tmp.dir.writeFile(io, .{
@@ -1689,7 +1690,7 @@ test "loadNativeConfigs and inspectLocalConfig merge profile, mods, and project 
     defer inherited.deinit();
     try composeHostConfigs(alloc, &loaded, &.{}, &inherited);
 
-    // Order: win_prof (profile), win_mod (alpha, shadows .mcp.json), proj_only (workspace).
+    // Order: win_prof (profile), win_mod (alpha, shadows .fx/mcp.json), proj_only (workspace).
     // `clash` loads from neither; `needs_env` is held back by ${FX_MISSING_MOD_ENV}.
     try std.testing.expectEqual(@as(usize, 3), loaded.configs.items.len);
     try std.testing.expectEqualStrings("win_prof", loaded.configs.items[0].name);
@@ -2251,7 +2252,8 @@ test "a load stamps the bytes it read: the files' stamp while they stay so, not 
 
     // Every input: the profile, the project's file and its approval, and a mod.
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/mcp.json", .data = "{\"mcpServers\":{\"a\":{\"command\":\"true\"},\"b\":{\"command\":\"true\"}}}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "workspace/.mcp.json", .data = "{\"mcpServers\":{\"p\":{\"command\":\"true\"}}}" });
+    try tmp.dir.createDirPath(io, "workspace/.fx");
+    try tmp.dir.writeFile(io, .{ .sub_path = "workspace/.fx/mcp.json", .data = "{\"mcpServers\":{\"p\":{\"command\":\"true\"}}}" });
     const approved = try alloc.print("{{\"workspaces\":{{\"{s}\":{{\"" ++ project_config.enabled_servers_key ++ "\":[\"p\"]}}}}}}", .{workspace});
     defer alloc.free(approved);
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = approved });
@@ -2346,7 +2348,8 @@ test "the MCP config reload keeps a cancel at every catch it goes on from, and p
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "home/.fx/mods");
     try tmp.dir.createDirPath(io, "workspace");
-    try tmp.dir.writeFile(io, .{ .sub_path = "workspace/.mcp.json", .data = "{\"mcpServers\":{\"p\":{\"command\":\"true\"}}}" });
+    try tmp.dir.createDirPath(io, "workspace/.fx");
+    try tmp.dir.writeFile(io, .{ .sub_path = "workspace/.fx/mcp.json", .data = "{\"mcpServers\":{\"p\":{\"command\":\"true\"}}}" });
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
     defer alloc.free(home);
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
@@ -2373,16 +2376,19 @@ test "the MCP config reload keeps a cancel at every catch it goes on from, and p
         .{ .name = "mod pins", .plan = .{ .cancel = .real_path, .cancel_path = "mods" } },
         // The project's MCP choices: the settings store opens the home folder first.
         .{ .name = "choices", .plan = .{ .cancel = .open_dir, .cancel_path = home, .exact = true } },
-        // A regular file's open (`io_mod.openExistingRegularFile`) checks the file first, with a stat.
-        .{ .name = "project file open", .plan = .{ .cancel = .stat_file, .cancel_path = ".mcp.json" }, .passes_up = true },
+        // The project's `.fx` folder opens first, without following a link.
+        .{ .name = "project folder open", .plan = .{ .cancel = .open_dir, .cancel_path = "workspace/.fx" }, .passes_up = true },
+        // A regular file's open (`io_mod.openExistingRegularFile`) checks the file first, with a stat. Only the
+        // project's file is named relative to its folder.
+        .{ .name = "project file open", .plan = .{ .cancel = .stat_file, .cancel_path = "mcp.json", .exact = true }, .passes_up = true },
         // The profile's `mcp.json` is the load's first read; it passes the cancel up.
         .{ .name = "profile read", .plan = .{ .cancel = .file_read }, .passes_up = true, .denied_fails = true, .profile = true },
         // `settings.json`, the first read of the choices, passes the cancel up to the choices catch.
         .{ .name = "settings read", .plan = .{ .cancel = .file_read }, .settings = true },
         .{ .name = "project file read", .plan = .{ .cancel = .file_read }, .passes_up = true },
         // The stamps of the files as they are now: the project's, the profile's, and the choices.
-        .{ .name = "project stamp", .plan = .{ .cancel = .stat_file, .cancel_path = ".mcp.json" }, .stamp = true },
-        .{ .name = "profile stamp", .plan = .{ .cancel = .stat_file, .cancel_path = ".fx/mcp.json" }, .stamp = true },
+        .{ .name = "project stamp", .plan = .{ .cancel = .stat_file, .cancel_path = "mcp.json", .exact = true }, .stamp = true },
+        .{ .name = "profile stamp", .plan = .{ .cancel = .stat_file, .cancel_path = "home/.fx/mcp.json" }, .stamp = true },
         .{ .name = "choices stamp", .plan = .{ .cancel = .open_dir, .cancel_path = home, .exact = true }, .stamp = true },
     };
     // Where a stat skips the Io's own `dirStatFile`, as on macOS, the same plan answers it.

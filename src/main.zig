@@ -2934,8 +2934,8 @@ const App = struct {
         return self.mcp.takeHostNotices();
     }
 
-    pub fn takeStartupTrustNotice(self: *App) Allocator.Error!?[]const u8 {
-        return self.mcp.takeStartupTrustNotice(self.alloc, self.workspace_root);
+    pub fn takeStartupMcpNotice(self: *App) Allocator.Error!?[]const u8 {
+        return self.mcp.takeStartupMcpNotice(self.alloc, self.workspace_root);
     }
 
     pub fn runModVerbs(self: *App, rest: []const u8) !void {

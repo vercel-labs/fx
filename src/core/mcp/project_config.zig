@@ -21,6 +21,17 @@ const McpHttpHeaderEnv = mcp_contract.McpHttpHeaderEnv;
 const McpServerConfig = mcp_contract.McpServerConfig;
 const McpTransport = mcp_contract.McpTransport;
 
+/// fx's own project MCP file, relative to the workspace root. fx never reads
+/// another tool's file, such as Claude Code's `.mcp.json` (`RULES.md` R4.10).
+pub const project_file = project_folder ++ "/" ++ project_file_name;
+pub const project_folder = ".fx";
+pub const project_file_name = "mcp.json";
+
+/// Claude Code's project MCP file. fx never opens it; a project that has it and no `.fx/mcp.json` is told where fx
+/// reads project servers (`workspace_config.claudeProjectFileNotice`).
+pub const claude_project_file = ".mcp.json";
+pub const claude_project_file_notice = "This project has a .mcp.json, which is Claude Code's file, and fx doesn't read it. To use its MCP servers in fx, move them to .fx/mcp.json.";
+
 pub const enabled_servers_key = "enabledMcpjsonServers";
 pub const disabled_servers_key = "disabledMcpjsonServers";
 pub const enable_all_key = "enableAllProjectMcpServers";
@@ -193,7 +204,7 @@ fn entryProblem(err: anyerror) EntryProblem {
 }
 
 pub const WorkspaceDiagnostic = struct {
-    /// About `~/.fx/mcp.json` rather than `.mcp.json`.
+    /// About `~/.fx/mcp.json` rather than `.fx/mcp.json`.
     profile: bool = false,
     mod_name: ?[]u8 = null,
     mod_list: ?[]u8 = null,
@@ -351,7 +362,7 @@ fn diagnosticFileAlloc(alloc: Allocator, diagnostic: WorkspaceDiagnostic) Alloca
         defer encoded_mod.deinit(alloc);
         return fmt_rt.allocPrint(alloc, "{s}/mods/{s}/mod.json", .{ profile_paths.displayRoot(), encoded_mod.bytes });
     }
-    return alloc.dupe(u8, if (diagnostic.profile) profile_paths.displayText("~/.fx/mcp.json") else ".mcp.json");
+    return alloc.dupe(u8, if (diagnostic.profile) profile_paths.displayText("~/.fx/mcp.json") else project_file);
 }
 
 pub const WorkspaceParseResult = struct {
@@ -750,7 +761,7 @@ pub fn misspelledKeyHolding(alloc: Allocator, text: []const u8, name: ?[]const u
 
 /// Why the reader skips the server `name` in `text`, or null when it loads it.
 /// `profile` says which file `text` is: ~/.fx/mcp.json, or a workspace's
-/// .mcp.json, which has its own rules. The text goes through the entry points
+/// .fx/mcp.json, which has its own rules. The text goes through the entry points
 /// the runtime loads each file with, so the reader's rules are never copied. A
 /// server held back only for a ${VAR} that isn't set has no reason of its own:
 /// `fx mcp add` saves it, and `show` names the variable.
@@ -877,7 +888,7 @@ pub fn expandApprovedWorkspaceConfigs(
 
 /// Expands `${VAR}` in profile servers too, as the MCP host does; a
 /// server that can't be expanded is dropped
-/// with a diagnostic, as in `.mcp.json`.
+/// with a diagnostic, as in `.fx/mcp.json`.
 pub fn expandProfileConfigs(
     alloc: Allocator,
     configs: *std.ArrayList(McpServerConfig),
@@ -1280,7 +1291,7 @@ pub fn mergeNative(
 }
 
 /// Merges `primary` (`~/.fx/mcp.json`), then `mod_configs` (mods in name order),
-/// then `workspace` (`.mcp.json`) into one list without changing `primary` +
+/// then `workspace` (`.fx/mcp.json`) into one list without changing `primary` +
 /// `workspace` semantics when `mod_configs` is empty. Consumes all three lists.
 pub fn mergeNativeWithMods(
     alloc: Allocator,
@@ -1399,7 +1410,7 @@ test "entryProblemIn names why the reader skips an entry, and holds back none fo
     try std.testing.expectEqual(EntryProblem.variable, (try entryProblemIn(alloc, true, text, "var")).?);
     try std.testing.expect(try entryProblemIn(alloc, true, text, "unset") == null);
     try std.testing.expect(try entryProblemIn(alloc, true, text, "ok") == null);
-    // .mcp.json has its own rules: it takes an Authorization header, and not an insecure address.
+    // .fx/mcp.json has its own rules: it takes an Authorization header, and not an insecure address.
     try std.testing.expect(try entryProblemIn(alloc, false, text, "auth") == null);
     try std.testing.expectEqual(EntryProblem.url_insecure, (try entryProblemIn(alloc, false, text, "insecure")).?);
     // Not in the file at all.
@@ -2059,7 +2070,7 @@ test "a server that sets required or a non-default restart_limit gets a note nam
     try std.testing.expectEqualStrings("~/.fx/mcp.json server 'gated' sets \"required\", which fx ignores; remove it.", first);
     const second = try renderWorkspaceDiagnostic(alloc, notes.items[1]);
     defer alloc.free(second);
-    try std.testing.expectEqualStrings(".mcp.json server 'retry' sets \"restart_limit\", which fx ignores; remove it.", second);
+    try std.testing.expectEqualStrings(".fx/mcp.json server 'retry' sets \"restart_limit\", which fx ignores; remove it.", second);
 }
 
 test "profile document accepts mcpServers alias and preserves strict entry parsing" {
@@ -2669,8 +2680,8 @@ test "a project entry fx can't read says why in words" {
     defer result.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), result.configs.items.len);
     const expected = [_][]const u8{
-        ".mcp.json server 'odd' was skipped: its \"type\" isn't valid.",
-        ".mcp.json server 'plain' was skipped: it isn't a JSON object.",
+        ".fx/mcp.json server 'odd' was skipped: its \"type\" isn't valid.",
+        ".fx/mcp.json server 'plain' was skipped: it isn't a JSON object.",
     };
     try std.testing.expectEqual(expected.len, result.diagnostics.items.len);
     for (result.diagnostics.items, expected) |note, words| {
@@ -2691,7 +2702,7 @@ test "a server reads \"shared\": false, and a value that isn't a bool says so" {
     try std.testing.expectEqual(@as(usize, 1), result.diagnostics.items.len);
     const said = try renderWorkspaceDiagnostic(alloc, result.diagnostics.items[0]);
     defer alloc.free(said);
-    try std.testing.expectEqualStrings(".mcp.json server 'odd' was skipped: its \"shared\" isn't valid.", said);
+    try std.testing.expectEqualStrings(".fx/mcp.json server 'odd' was skipped: its \"shared\" isn't valid.", said);
     // A profile server with the same value fails outright, as its other fields do.
     try std.testing.expectError(
         error.McpConfigInvalidShared,
@@ -2711,12 +2722,12 @@ test "a profile server defaults to shared" {
 test "a note about a whole MCP config file names the file and why, not a server" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { diagnostic: WorkspaceDiagnostic, want: []const u8 }{
-        .{ .diagnostic = .{ .cause = .invalid_json }, .want = ".mcp.json was skipped: it isn't valid JSON, so fx loads none of its servers." },
-        .{ .diagnostic = .{ .cause = .root_must_be_object }, .want = ".mcp.json was skipped: it isn't a JSON object, so fx loads none of its servers." },
-        .{ .diagnostic = .{ .cause = .servers_must_be_object }, .want = ".mcp.json was skipped: its \"mcpServers\" isn't a JSON object, so fx loads none of its servers." },
-        .{ .diagnostic = .{ .cause = .invalid_entry, .file_problem = .not_regular_file }, .want = ".mcp.json was skipped: it is a directory, device, FIFO, socket, or link, not a plain file, so fx loads none of its servers." },
-        .{ .diagnostic = .{ .cause = .invalid_entry, .file_problem = .too_large }, .want = ".mcp.json was skipped: it is larger than 1 MiB, so fx loads none of its servers." },
-        .{ .diagnostic = .{ .cause = .invalid_entry, .file_problem = .unreadable }, .want = ".mcp.json was skipped: fx can't read it, so fx loads none of its servers." },
+        .{ .diagnostic = .{ .cause = .invalid_json }, .want = ".fx/mcp.json was skipped: it isn't valid JSON, so fx loads none of its servers." },
+        .{ .diagnostic = .{ .cause = .root_must_be_object }, .want = ".fx/mcp.json was skipped: it isn't a JSON object, so fx loads none of its servers." },
+        .{ .diagnostic = .{ .cause = .servers_must_be_object }, .want = ".fx/mcp.json was skipped: its \"mcpServers\" isn't a JSON object, so fx loads none of its servers." },
+        .{ .diagnostic = .{ .cause = .invalid_entry, .file_problem = .not_regular_file }, .want = ".fx/mcp.json was skipped: it is a directory, device, FIFO, socket, or link, not a plain file, so fx loads none of its servers." },
+        .{ .diagnostic = .{ .cause = .invalid_entry, .file_problem = .too_large }, .want = ".fx/mcp.json was skipped: it is larger than 1 MiB, so fx loads none of its servers." },
+        .{ .diagnostic = .{ .cause = .invalid_entry, .file_problem = .unreadable }, .want = ".fx/mcp.json was skipped: fx can't read it, so fx loads none of its servers." },
     };
     for (cases) |case| {
         const rendered = try renderWorkspaceDiagnostic(alloc, case.diagnostic);

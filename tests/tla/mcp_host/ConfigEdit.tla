@@ -1,6 +1,6 @@
 ---- MODULE ConfigEdit ----
 \* How `fx mcp add` and `fx mcp remove` edit ~/.fx/mcp.json (the profile) and
-\* a project's .mcp.json, and what fx's reader then loads from the result.
+\* a project's .fx/mcp.json, and what fx's reader then loads from the result.
 \*
 \* Code:
 \*   - src/core/mcp_host/config_file.zig update: under the profile lock, read
@@ -46,7 +46,7 @@
 \* Entry classes. "ok" loads from either file. "bad" is skipped from either: a
 \* URL that isn't https or loopback http, a user name in the URL, a
 \* reserved or duplicate header, a malformed ${ }. "auth" is an Authorization
-\* header, which the profile skips and .mcp.json loads. An unset ${VAR} is not
+\* header, which the profile skips and .fx/mcp.json loads. An unset ${VAR} is not
 \* a class: the reader holds that server back until the variable is set, and
 \* add still saves it.
 \*

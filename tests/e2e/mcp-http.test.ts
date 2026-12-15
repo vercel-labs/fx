@@ -1326,8 +1326,9 @@ describe("modern MCP Streamable HTTP", () => {
       join(root.home, ".fx", "mcp.json"),
       JSON.stringify({ mcp: {} }),
     );
+    mkdirSync(join(root.workspace, ".fx"), { recursive: true });
     writeFileSync(
-      join(root.workspace, ".mcp.json"),
+      join(root.workspace, ".fx/mcp.json"),
       JSON.stringify({
         mcpServers: {
           fixture: {

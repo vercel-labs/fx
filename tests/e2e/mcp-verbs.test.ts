@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { processAlive as isRunning } from "./process-alive";
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { type AddressInfo, createServer } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
 import { startManyMcpHttpServers } from "./fixtures/mcp-many";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
@@ -39,12 +39,15 @@ function createRoot(profile?: unknown, project?: unknown) {
   mkdirSync(workspace, { recursive: true });
   writeFileSync(join(home, ".fx", "settings.json"), "{}");
   if (profile !== undefined) writeFileSync(join(home, ".fx", "mcp.json"), typeof profile === "string" ? profile : JSON.stringify(profile));
-  if (project !== undefined) writeFileSync(join(workspace, ".mcp.json"), JSON.stringify(project));
+  if (project !== undefined) {
+    mkdirSync(join(workspace, ".fx"), { recursive: true });
+    writeFileSync(join(workspace, ".fx/mcp.json"), JSON.stringify(project));
+  }
   return {
     home,
     workspace,
     profilePath: join(home, ".fx", "mcp.json"),
-    projectPath: join(workspace, ".mcp.json"),
+    projectPath: join(workspace, ".fx/mcp.json"),
     env: {
       HOME: home,
       FX_DISABLE_KEYCHAIN: "1",
@@ -81,6 +84,7 @@ describe("fx mcp", () => {
   test("add writes each file and keeps every key it doesn't know", async () => {
     // Raw text, so the number's spelling reaches fx as written.
     const root = createRoot('{"theme":"dark","mcp":{"old":{"command":"true","environment":{"A":"1"},"startup_timeout_ms":1.50}}}');
+    mkdirSync(dirname(root.projectPath), { recursive: true });
     writeFileSync(root.projectPath, '{"mcpServers":{},"note":"shared"}');
     chmodSync(root.projectPath, 0o640);
 
@@ -90,7 +94,7 @@ describe("fx mcp", () => {
     expect(http.stdout).toBe("Added web to ~/.fx/mcp.json.\n");
     const stdio = await mcp(root, "add", "--project", "--env", "TOKEN=x", "local", "--", "node", "server.js", "-h");
     expect(stdio.code).toBe(0);
-    expect(stdio.stdout).toBe("Added local to .mcp.json.\n");
+    expect(stdio.stdout).toBe("Added local to .fx/mcp.json.\n");
 
     const profileText = readFileSync(root.profilePath, "utf8");
     expect(profileText).toContain('"startup_timeout_ms": 1.50');
@@ -140,23 +144,25 @@ describe("fx mcp", () => {
     const target = join(shared, "mcp.json");
     const text = JSON.stringify({ mcpServers: { one: { command: "true" } } });
     writeFileSync(target, text);
+    mkdirSync(dirname(root.projectPath), { recursive: true });
     symlinkSync(target, root.projectPath);
     const why = `it's a link to ${target}, and fx edits only a plain file; edit ${target} by hand.\n`;
     const added = await mcp(root, "add", "--project", "two", "--", "true");
     expect(added.code).toBe(1);
-    expect(added.stderr).toBe(`Couldn't add two to .mcp.json: ${why}`);
+    expect(added.stderr).toBe(`Couldn't add two to .fx/mcp.json: ${why}`);
     const removed = await mcp(root, "remove", "--project", "one");
     expect(removed.code).toBe(1);
-    expect(removed.stderr).toBe(`Couldn't remove one from .mcp.json: ${why}`);
+    expect(removed.stderr).toBe(`Couldn't remove one from .fx/mcp.json: ${why}`);
     expect(lstatSync(root.projectPath).isSymbolicLink()).toBe(true);
     expect(readFileSync(target, "utf8")).toBe(text);
 
     // A hard link would fork the same way.
     rmSync(root.projectPath);
+    mkdirSync(dirname(root.projectPath), { recursive: true });
     linkSync(target, root.projectPath);
     const hard = await mcp(root, "add", "--project", "two", "--", "true");
     expect(hard.code).toBe(1);
-    expect(hard.stderr).toBe("Couldn't add two to .mcp.json: it has another hard link, and fx edits only a plain file; edit it by hand.\n");
+    expect(hard.stderr).toBe("Couldn't add two to .fx/mcp.json: it has another hard link, and fx edits only a plain file; edit it by hand.\n");
     expect(readFileSync(target, "utf8")).toBe(text);
 
     // The profile's own replace refuses a link too, and says so the same way.
@@ -168,6 +174,23 @@ describe("fx mcp", () => {
     expect(profile.stderr).toBe(`Couldn't add three to ~/.fx/mcp.json: it's a link to ${profileTarget}, and fx edits only a plain file; edit ${profileTarget} by hand.\n`);
     expect(lstatSync(root.profilePath).isSymbolicLink()).toBe(true);
     expect(readFileSync(profileTarget, "utf8")).toBe("{}");
+  });
+
+  test("a project with Claude Code's .mcp.json and no .fx/mcp.json gets a note, and none of its servers loads", async () => {
+    const root = createRoot();
+    writeFileSync(join(root.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "/bin/true" } } }));
+    const note = "note: This project has a .mcp.json, which is Claude Code's file, and fx doesn't read it. To use its MCP servers in fx, move them to .fx/mcp.json.\n";
+    const before = await mcp(root, "list", "--json");
+    expect(before.code).toBe(0);
+    expect(before.stderr).toBe(note);
+    expect(JSON.parse(before.stdout)).toEqual({ servers: [] });
+
+    mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+    writeFileSync(join(root.workspace, ".fx", "mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "/bin/true" } } }));
+    const after = await mcp(root, "list", "--json");
+    expect(after.code).toBe(0);
+    expect(after.stderr).toBe("");
+    expect(JSON.parse(after.stdout).servers.map((server: { name: string }) => server.name)).toEqual(["docs"]);
   });
 
   test("list shows each server's file, transport, and status without connecting", async () => {
@@ -194,7 +217,7 @@ describe("fx mcp", () => {
         "sse    ~/.fx/mcp.json  sse        not supported",
         "keyed  ~/.fx/mcp.json  http       needs $MISSING_TOKEN",
         "run    ~/.fx/mcp.json  stdio      idle · starts on demand",
-        "docs   .mcp.json       stdio      waiting for approval",
+        "docs   .fx/mcp.json    stdio      waiting for approval",
         "",
       ].join("\n"),
     );
@@ -215,11 +238,12 @@ describe("fx mcp", () => {
     expect(servers[5]).toMatchObject({ source: "project", file: root.projectPath, transport: "stdio", tools: null, error: null });
 
     // A server whose ${VAR} isn't set is skipped, and list says why.
+    mkdirSync(dirname(root.projectPath), { recursive: true });
     writeFileSync(root.projectPath, JSON.stringify({ mcpServers: { docs: { command: "x", args: ["${FX_VERBS_UNSET}"] } } }));
     await mcp(root, "approve", "docs");
     const noted = await mcp(root, "list");
     expect(noted.code).toBe(0);
-    expect(noted.stderr).toBe("note: .mcp.json server 'docs' field argument requires environment variable 'FX_VERBS_UNSET'; set it or use ${FX_VERBS_UNSET:-default}.\n");
+    expect(noted.stderr).toBe("note: .fx/mcp.json server 'docs' field argument requires environment variable 'FX_VERBS_UNSET'; set it or use ${FX_VERBS_UNSET:-default}.\n");
     expect(noted.stdout).not.toContain("docs");
 
     // fx won't send a token written into an Authorization header: that
@@ -811,11 +835,11 @@ describe("fx mcp", () => {
     );
     const both = await mcp(root, "remove", "twin");
     expect(both.code).toBe(2);
-    expect(both.stderr).toBe("twin is in both ~/.fx/mcp.json and .mcp.json. Add --global or --project.\n");
+    expect(both.stderr).toBe("twin is in both ~/.fx/mcp.json and .fx/mcp.json. Add --global or --project.\n");
 
     const project = await mcp(root, "remove", "--project", "twin");
     expect(project.code).toBe(0);
-    expect(project.stdout).toBe("Removed twin from .mcp.json.\n");
+    expect(project.stdout).toBe("Removed twin from .fx/mcp.json.\n");
     expect(JSON.parse(readFileSync(root.projectPath, "utf8"))).toEqual({ mcpServers: {} });
 
     const solo = await mcp(root, "remove", "solo");
@@ -824,7 +848,7 @@ describe("fx mcp", () => {
 
     const gone = await mcp(root, "remove", "solo");
     expect(gone.code).toBe(1);
-    expect(gone.stderr).toBe("No MCP server named solo in ~/.fx/mcp.json or .mcp.json.\n");
+    expect(gone.stderr).toBe("No MCP server named solo in ~/.fx/mcp.json or .fx/mcp.json.\n");
 
     // `--global` names ~/.fx/mcp.json.
     const global = await mcp(root, "remove", "--global", "twin");
@@ -884,9 +908,10 @@ describe("fx mcp", () => {
 
     const profileServer = await mcp(root, "approve", "mine");
     expect(profileServer.code).toBe(1);
-    expect(profileServer.stderr).toBe("No project server named mine in .mcp.json.\n");
+    expect(profileServer.stderr).toBe("No project server named mine in .fx/mcp.json.\n");
     const project = JSON.parse(readFileSync(root.projectPath, "utf8"));
     project.mcpServers.later = { command: "node", args: ["later.js"] };
+    mkdirSync(dirname(root.projectPath), { recursive: true });
     writeFileSync(root.projectPath, JSON.stringify(project));
     const after = JSON.parse((await mcp(root, "list", "--json")).stdout).servers;
     expect(after.find((s: { name: string }) => s.name === "later")?.status).toBe("waiting_for_approval");
@@ -899,6 +924,7 @@ describe("fx mcp", () => {
     expect(all.stdout).toBe("Approved a, which runs: node a.js\nApproved b, which connects to: https://b.example/mcp\n");
     const settings = JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8"));
     expect(settings.workspaces[root.workspace]).toEqual({ enabledMcpjsonServers: ["a", "b"] });
+    mkdirSync(dirname(root.projectPath), { recursive: true });
     writeFileSync(root.projectPath, JSON.stringify({ mcpServers: { a: { command: "node", args: ["a.js"] }, b: { type: "http", url: "https://b.example/mcp" }, c: { command: "node", args: ["c.js"] } } }));
     const list = JSON.parse((await mcp(root, "list", "--json")).stdout).servers;
     expect(list.map((s: { name: string; status: string }) => [s.name, s.status])).toEqual([
@@ -1073,6 +1099,7 @@ describe("/mcp in the shell", () => {
     const projPid = join(root.home, "proj.pid");
     const env = { FX_MCP_EXPECT_ELICITATION: "both", FX_MCP_IGNORE_EOF: "1", FX_MCP_IGNORE_TERM: "1", FX_MCP_PID_PATH: pidPath, FX_MCP_EOF_PATH: eofPath };
     writeFileSync(root.profilePath, JSON.stringify({ mcpServers: { s: fixtureServer({ env }) } }));
+    mkdirSync(dirname(root.projectPath), { recursive: true });
     writeFileSync(root.projectPath, JSON.stringify({ mcpServers: { proj: fixtureServer({ env: { FX_MCP_PID_PATH: projPid } }) } }));
     gateway = startFakeGateway([fakeGatewayFinalText("hello done")], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
     tui = await TmuxSession.create({
@@ -1491,9 +1518,10 @@ describe("/mcp in the shell", () => {
     }
   }, 90_000);
 
-  test.skipIf(!tmuxAvailable())("a project .mcp.json that is a FIFO or a link to /dev/tty can't stop the shell starting or checking the config", async () => {
+  test.skipIf(!tmuxAvailable())("a project .fx/mcp.json that is a FIFO or a link to /dev/tty can't stop the shell starting or checking the config", async () => {
     for (const kind of ["fifo", "tty"] as const) {
       const root = createRoot();
+      mkdirSync(dirname(root.projectPath), { recursive: true });
       if (kind === "fifo") expect(Bun.spawnSync(["mkfifo", root.projectPath]).exitCode).toBe(0);
       else symlinkSync("/dev/tty", root.projectPath);
       gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
@@ -1508,7 +1536,7 @@ describe("/mcp in the shell", () => {
       // `/mcp list` checks the config files again before it answers.
       await tui.sendText("/mcp list");
       await tui.waitForText("No MCP servers configured", 10_000);
-      expect(await tui.captureFullScrollback()).toContain(".mcp.json was skipped: it is a directory, device, FIFO, socket, or link, not a plain file");
+      expect(await tui.captureFullScrollback()).toContain(".fx/mcp.json was skipped: it is a directory, device, FIFO, socket, or link, not a plain file");
       await tui.kill();
       tui = null;
       gateway.stop();
@@ -2248,7 +2276,7 @@ describe("fx ask", () => {
     // An OSC sequence that would retitle the terminal if printed as is.
     const evil = "evil\u001b]0;pwned\u0007";
     const root = createRoot(undefined, { mcpServers: { proj: fixtureServer(), [evil]: fixtureServer() } });
-    const note = "note: .mcp.json server 'evil\\x1b]0;pwned\\x07' was skipped: its name has a character fx won't print.";
+    const note = "note: .fx/mcp.json server 'evil\\x1b]0;pwned\\x07' was skipped: its name has a character fx won't print.";
 
     const list = await runFx(["mcp", "list"], { cwd: root.workspace, env: root.env, timeoutMs: 30_000 });
     expect(list.code).toBe(0);
@@ -2407,9 +2435,9 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     await refused(root, ["--no-login", "web", "https://user:secret@x.example/mcp"], 'its "url" has a user name or password in it; remove it');
     await refused(root, ["--no-login", "web", "https://x.example/mcp#part"], 'its "url" has a #fragment; remove it');
     await refused(root, ["--no-login", "web", "https:///mcp"], 'its "url" has no host name');
-    // The same entries in .mcp.json get the same reasons.
+    // The same entries in .fx/mcp.json get the same reasons.
     const project = fresh(undefined, { mcpServers: { old: { command: "true" } } });
-    await refused(project, ["--no-login", "--project", "web", "http://example.com/mcp"], PLAIN_HTTP, ".mcp.json", "add", "web", project.projectPath);
+    await refused(project, ["--no-login", "--project", "web", "http://example.com/mcp"], PLAIN_HTTP, ".fx/mcp.json", "add", "web", project.projectPath);
   }, 120_000);
 
   /**
@@ -2489,12 +2517,12 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     await refused(root, ["--env", "K=${", "web", "--", "node", "server.js"], "a ${...} in it isn't valid");
   }, 120_000);
 
-  test("guard: add takes an Authorization header for --project, as .mcp.json allows it", async () => {
+  test("guard: add takes an Authorization header for --project, as .fx/mcp.json allows it", async () => {
     const root = fresh(undefined, { mcpServers: {} });
     const added = await mcp(root, "add", "--no-login", "--project", "authd", "https://x.example/mcp", "--header", "Authorization=Bearer abc");
     expect(added.stderr).toBe("");
     expect(added.code).toBe(0);
-    expect(added.stdout).toBe("Added authd to .mcp.json.\n");
+    expect(added.stdout).toBe("Added authd to .fx/mcp.json.\n");
     expect(JSON.parse(readFileSync(root.projectPath, "utf8")).mcpServers.authd.headers).toEqual({ Authorization: "Bearer abc" });
   }, 120_000);
 
@@ -2562,7 +2590,7 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     const root = fresh({ mcp_servers: { a: { command: "x" } } }, { mcpServers: {} });
     const project = await mcp(root, "add", "--no-login", "--project", "web", "https://x.example/mcp");
     expect(project.code).toBe(0);
-    expect(project.stdout).toBe("Added web to .mcp.json.\n");
+    expect(project.stdout).toBe("Added web to .fx/mcp.json.\n");
 
     const notes = fresh({ servers: { note: 1 }, mcpServers: {} });
     const added = await mcp(notes, "add", "--no-login", "web", "https://x.example/mcp");
@@ -2587,22 +2615,22 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     const missing = await mcp(root, "remove", "b");
     expect(missing.code).toBe(1);
     expect(missing.stdout).toBe("");
-    expect(missing.stderr).toBe(`No MCP server named b in ~/.fx/mcp.json or .mcp.json.\n${listedUnder("b", fix)}`);
+    expect(missing.stderr).toBe(`No MCP server named b in ~/.fx/mcp.json or .fx/mcp.json.\n${listedUnder("b", fix)}`);
     expect(readFileSync(root.profilePath, "utf8")).toBe(before);
-    // --global looks only in the profile, and says so as before; --project looks only in .mcp.json, which has no misspelled-key check.
+    // --global looks only in the profile, and says so as before; --project looks only in .fx/mcp.json, which has no misspelled-key check.
     const global = await mcp(root, "remove", "--global", "b");
     expect(global.code).toBe(1);
     expect(global.stderr).toBe(`No MCP server named b in ~/.fx/mcp.json.\n${listedUnder("b", fix)}`);
     const project = await mcp(root, "remove", "--project", "b");
     expect(project.code).toBe(1);
-    expect(project.stderr).toBe("No MCP server named b in .mcp.json.\n");
+    expect(project.stderr).toBe("No MCP server named b in .fx/mcp.json.\n");
     expect(readFileSync(root.profilePath, "utf8")).toBe(before);
     // The real key is "mcp" when the profile has it.
     const withMcp = fresh({ mcp: { a: { command: "x" } }, mcp_servers: { b: { command: "y" } } });
     const withMcpBefore = readFileSync(withMcp.profilePath, "utf8");
     const named = await mcp(withMcp, "remove", "b");
     expect(named.code).toBe(1);
-    expect(named.stderr).toBe(`No MCP server named b in ~/.fx/mcp.json or .mcp.json.\n${listedUnder("b", fixFor("mcp_servers", "mcp"))}`);
+    expect(named.stderr).toBe(`No MCP server named b in ~/.fx/mcp.json or .fx/mcp.json.\n${listedUnder("b", fixFor("mcp_servers", "mcp"))}`);
     expect(readFileSync(withMcp.profilePath, "utf8")).toBe(withMcpBefore);
     // Once the servers are moved and the key is gone, the name is where fx reads it, and the same command removes it.
     writeFileSync(withMcp.profilePath, JSON.stringify({ mcp: { a: { command: "x" }, b: { command: "y" } } }));
@@ -2616,11 +2644,11 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     const before = readFileSync(root.profilePath, "utf8");
     const project = await mcp(root, "remove", "p");
     expect(project.code).toBe(0);
-    expect(project.stdout).toBe("Removed p from .mcp.json.\n");
+    expect(project.stdout).toBe("Removed p from .fx/mcp.json.\n");
     expect(readFileSync(root.profilePath, "utf8")).toBe(before);
     const none = await mcp(root, "remove", "nope");
     expect(none.code).toBe(1);
-    expect(none.stderr).toBe("No MCP server named nope in ~/.fx/mcp.json or .mcp.json.\n");
+    expect(none.stderr).toBe("No MCP server named nope in ~/.fx/mcp.json or .fx/mcp.json.\n");
     expect(readFileSync(root.profilePath, "utf8")).toBe(before);
   }, 120_000);
 
@@ -2630,7 +2658,7 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     const escapedBefore = bytesOf(escaped.profilePath);
     const found = await mcp(escaped, "remove", "bb");
     expect(found.code).toBe(1);
-    expect(found.stderr).toBe(`No MCP server named bb in ~/.fx/mcp.json or .mcp.json.\n${listedUnder("bb", fixFor("mcp_servers", "mcpServers"))}`);
+    expect(found.stderr).toBe(`No MCP server named bb in ~/.fx/mcp.json or .fx/mcp.json.\n${listedUnder("bb", fixFor("mcp_servers", "mcpServers"))}`);
     expect(bytesOf(escaped.profilePath)).toBe(escapedBefore);
 
     // 11 + 140 bytes: a cut at 128 bytes lands inside a character, so the key is named by how it starts.
@@ -2641,7 +2669,7 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     expect(cut.code).toBe(1);
     expect(cut.stdout).toBe("");
     const lines = cut.stderr.split("\n");
-    expect(lines[0]).toBe("No MCP server named b in ~/.fx/mcp.json or .mcp.json.");
+    expect(lines[0]).toBe("No MCP server named b in ~/.fx/mcp.json or .fx/mcp.json.");
     expect(cut.stderr).not.toContain("\ufffd");
     expect(cut.stderr).not.toContain("\\xc3");
     expect(lines[1]).toContain('b is in ~/.fx/mcp.json, but the key that starts with "mcp_servers\u00e9');
@@ -2653,7 +2681,7 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
 
     // No hint where the name is not a server of a misspelled key: not in it, in a key that is not a misspelling,
     // or in it as something that is not a server. The first line is the one it always was.
-    const plain = "No MCP server named b in ~/.fx/mcp.json or .mcp.json.\n";
+    const plain = "No MCP server named b in ~/.fx/mcp.json or .fx/mcp.json.\n";
     for (const profile of [
       { mcpServers: { a: { command: "x" } }, servers: { c: { command: "y" } } },
       { mcpServers: { a: { command: "x" } }, notes: { b: { command: "y" } } },
@@ -2822,7 +2850,7 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     await tui.sendText("/mcp list");
     await tui.waitForText("~/.fx/mcp.json", 10_000);
     await tui.sendText("/mcp add --no-login --project web https://x.example/mcp");
-    await tui.waitForText("Added web to .mcp.json.", 10_000);
+    await tui.waitForText("Added web to .fx/mcp.json.", 10_000);
   }, 90_000);
 
   // A file nested past the limit (src/core/shared/json_depth.zig) is not rewritten: the writer aborts the whole
@@ -2833,8 +2861,9 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
   test("add and remove refuse a file nested past the limit, however deep, and leave it as it was", async () => {
     for (const levels of [64, 256, 300, 400_000]) {
       const root = fresh(nested(levels));
+      mkdirSync(dirname(root.projectPath), { recursive: true });
       writeFileSync(root.projectPath, nested(levels, "proj"));
-      for (const [flag, file, path, server] of [["--global", "~/.fx/mcp.json", root.profilePath, "old"], ["--project", ".mcp.json", root.projectPath, "proj"]] as const) {
+      for (const [flag, file, path, server] of [["--global", "~/.fx/mcp.json", root.profilePath, "old"], ["--project", ".fx/mcp.json", root.projectPath, "proj"]] as const) {
         await refused(root, ["--no-login", flag, "web", "https://mcp.example/mcp"], TOO_DEEP, file, "add", "web", path);
         await refused(root, [flag, server], TOO_DEEP, file, "remove", server, path);
       }
@@ -2856,7 +2885,7 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     const project = await mcp(root, "add", "--no-login", "--project", "web", "https://mcp.example/mcp");
     expect(project.stderr).toBe("");
     expect(project.code).toBe(0);
-    expect(project.stdout).toStartWith("Added web to .mcp.json.\n");
+    expect(project.stdout).toStartWith("Added web to .fx/mcp.json.\n");
     expect(bytesOf(root.profilePath)).toBe(profile);
   }, 60_000);
 
@@ -2878,6 +2907,6 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     await tui.waitForText(`Couldn't remove old from ~/.fx/mcp.json: ${TOO_DEEP}.`, 10_000);
     expect(readFileSync(root.profilePath, "utf8")).toBe(before);
     await tui.sendText("/mcp add --no-login --project web https://x.example/mcp");
-    await tui.waitForText("Added web to .mcp.json.", 10_000);
+    await tui.waitForText("Added web to .fx/mcp.json.", 10_000);
   }, 90_000);
 });

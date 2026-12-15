@@ -1664,7 +1664,8 @@ describe("MCP tool names", () => {
       const settings: Record<string, unknown> = { permission: { "mcp_files_*": "allow", mcp_files_delete: "deny" } };
       if (held === "rejected") settings.workspaces = { [listed.workspace]: { disabledMcpjsonServers: ["files_dev"] } };
       writeFileSync(join(listed.home, ".fx", "settings.json"), JSON.stringify(settings));
-      writeFileSync(join(listed.workspace, ".mcp.json"), JSON.stringify({ mcpServers: { files_dev: { command: "files-dev-never-starts" } } }));
+      mkdirSync(join(listed.workspace, ".fx"), { recursive: true });
+      writeFileSync(join(listed.workspace, ".fx/mcp.json"), JSON.stringify({ mcpServers: { files_dev: { command: "files-dev-never-starts" } } }));
       let names: Record<string, string> = {};
       const run = await askIn(listed, [
         fakeGatewayToolCall(`list_${held}`, "toolbox", { search: "", server: "files" }),

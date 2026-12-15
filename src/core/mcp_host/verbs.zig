@@ -12,6 +12,7 @@ const json_depth = @import("../shared/json_depth.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const project_config = @import("../mcp/project_config.zig");
+const workspace_config = @import("../mcp/workspace_config.zig");
 const config_file = @import("config_file.zig");
 const credentials = @import("credentials.zig");
 const kept_sign_outs = @import("kept_sign_outs.zig");
@@ -346,7 +347,7 @@ const overview = [_][2][]const u8{
     .{ "remove NAME", "remove a server and its login" },
     .{ "login NAME", "sign in to an HTTP server" },
     .{ "logout NAME", "sign out and delete the login" },
-    .{ "approve NAME | --all", "approve project servers from .mcp.json" },
+    .{ "approve NAME | --all", "approve project servers from .fx/mcp.json" },
     .{ "reject NAME", "reject a project server" },
     .{ "call TOOL [JSON | -]", "run an MCP tool from a command fx runs" },
     .{ "call list | search | help", "find MCP tools and their arguments" },
@@ -373,7 +374,7 @@ pub fn writeUsage(w: *Writer, surface: Surface, verb: ?Verb) Writer.Error!void {
             \\       {s} add [--global | --project] [--env K=V]... NAME -- COMMAND [ARGS...]
             \\       {s} add [--global | --project] [--no-login] slack
             \\  --global    write mcp.json in the fx profile (~/.fx, or $FX_HOME), the default
-            \\  --project   write ./.mcp.json
+            \\  --project   write ./.fx/mcp.json
             \\  --no-login  don't sign in to an HTTP server that needs a login
             \\
         , .{ p, p, p }),
@@ -713,6 +714,14 @@ fn whyNot(arena: Allocator, err: anyerror, path: []const u8) ![]const u8 {
     // The profile's replace refuses a link itself (DurablePathUnsafe).
     if (err != error.Linked and err != error.DurablePathUnsafe) return describe(err);
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    // A project write also refuses a linked `.fx` folder. A folder that is not a link
+    // fails readLink, and the file's own checks below say why.
+    if (std.Io.Dir.path.dirname(path)) |folder| {
+        if (std.Io.Dir.readLinkAbsolute(io_mod.getIo(), folder, &buffer)) |n| {
+            const target = try safe(arena, buffer[0..n]);
+            return try fmt_rt.allocPrint(arena, "its folder is a link to {s}, and fx writes only into a plain folder; replace the link with a folder", .{target});
+        } else |_| {}
+    }
     const n = std.Io.Dir.readLinkAbsolute(io_mod.getIo(), path, &buffer) catch {
         // Not a link: a regular file with another hard link, or a special
         // file such as a fifo.
@@ -787,7 +796,7 @@ const Paths = struct { profile: []const u8, project: []const u8, mods_dir: []con
 fn paths(c: Context, arena: Allocator) !Paths {
     return .{
         .profile = try profile_paths.mcpConfigPath(arena, c.home),
-        .project = try std.Io.Dir.path.join(arena, &.{ c.workspace_root, ".mcp.json" }),
+        .project = try std.Io.Dir.path.join(arena, &.{ c.workspace_root, project_config.project_file }),
         .mods_dir = try profile_paths.modsDir(arena, c.home),
     };
 }
@@ -795,13 +804,13 @@ fn paths(c: Context, arena: Allocator) !Paths {
 fn fileLabel(file: config_file.File) []const u8 {
     return switch (file) {
         .profile => profile_paths.displayText("~/.fx/mcp.json"),
-        .project => ".mcp.json",
+        .project => project_config.project_file,
     };
 }
 
 fn sourceLabel(arena: Allocator, status: Status) Allocator.Error![]const u8 {
     return switch (status.source) {
-        .workspace => ".mcp.json",
+        .workspace => project_config.project_file,
         .profile, .acp => profile_paths.displayText("~/.fx/mcp.json"),
         .mod => fmt_rt.allocPrint(arena, "mod {s}", .{try safe(arena, status.mod_name orelse "unknown")}),
     };
@@ -831,6 +840,7 @@ fn list(c: Context, arena: Allocator, json: bool) !u8 {
     const statuses: []Status = if (host) |h| try h.runtime.statuses(arena) else try arena.alloc(Status, 0);
     if (host) |h| if (h.runtime.shareHome()) |share_home| peekOwner(arena, share_home, statuses, c.surface);
     if (host) |h| try writeNotes(c, arena, h);
+    if (workspace_config.claudeProjectFileNotice(c.workspace_root)) |notice| try fmt_rt.print(c.err, "note: {s}\n", .{notice});
     const p = try paths(c, arena);
     if (json) {
         try writeListJson(c.out, arena, statuses, p);
@@ -1220,11 +1230,11 @@ fn remove(c: Context, arena: Allocator, name: []const u8, only: ?config_file.Fil
     const in_profile = (only == null or only == .profile) and try defines(c, arena, .profile, p.profile, name);
     const in_project = (only == null or only == .project) and try defines(c, arena, .project, p.project, name);
     if (in_profile and in_project) {
-        try fmt_rt.print(c.err, "{s} is in both {s}/mcp.json and .mcp.json. Add --global or --project.\n", .{ try safe(arena, name), profile_paths.displayRoot() });
+        try fmt_rt.print(c.err, "{s} is in both {s}/mcp.json and .fx/mcp.json. Add --global or --project.\n", .{ try safe(arena, name), profile_paths.displayRoot() });
         return 2;
     }
     if (!in_profile and !in_project) {
-        const where = if (only) |f| fileLabel(f) else profile_paths.displayText("~/.fx/mcp.json or .mcp.json");
+        const where = if (only) |f| fileLabel(f) else profile_paths.displayText("~/.fx/mcp.json or .fx/mcp.json");
         try fmt_rt.print(c.err, "No MCP server named {s} in {s}.\n", .{ try safe(arena, name), where });
         // The profile may list the name under a servers key that fx doesn't read: say so, and write nothing.
         if (only == null or only == .profile) {
@@ -1252,7 +1262,7 @@ fn remove(c: Context, arena: Allocator, name: []const u8, only: ?config_file.Fil
     defer if (url) |u| c.gpa.free(u);
     var forgot = false;
     var kept: ?struct { store: credentials.Store, err: anyerror } = null;
-    // A `.mcp.json` server's login is its workspace's own. A server with no
+    // A `.fx/mcp.json` server's login is its workspace's own. A server with no
     // URL has none, so the store isn't looked for.
     if (url) |u| {
         const store = credentials.Store.detect(arena, c.home);
@@ -1296,7 +1306,7 @@ fn trust(c: Context, arena: Allocator, action: project_config.ProjectMcpAction) 
     }
     if (targets.items.len == 0) {
         switch (action) {
-            .approve, .reject => |name| try fmt_rt.print(c.err, "No project server named {s} in .mcp.json.\n", .{try safe(arena, name)}),
+            .approve, .reject => |name| try fmt_rt.print(c.err, "No project server named {s} in .fx/mcp.json.\n", .{try safe(arena, name)}),
             else => try fmt_rt.print(c.err, "No project servers are waiting for approval.\n", .{}),
         }
         return 1;
@@ -1961,12 +1971,12 @@ test "list lines up its columns and keeps hostile names inert" {
     try testing.expectEqualStrings(
         \\NAME      SOURCE          TRANSPORT  STATUS
         \\context7  ~/.fx/mcp.json  http       ready · 2 tools
-        \\x\x1b[2J  .mcp.json       stdio      waiting for approval
+        \\x\x1b[2J  .fx/mcp.json    stdio      waiting for approval
         \\
     , out.written());
 
     var json: Writer.Allocating = .init(a);
-    try writeListJson(&json.writer, a, statuses[0..1], .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
+    try writeListJson(&json.writer, a, statuses[0..1], .{ .profile = "/h/.fx/mcp.json", .project = "/w/.fx/mcp.json" });
     try testing.expectEqualStrings(
         \\{"servers":[{"name":"context7","source":"profile","file":"/h/.fx/mcp.json","transport":"http","status":"ready","login":null,"error":null,"tools_error":null,"tools_left_out":null,"tools":2}]}
         \\
@@ -1995,7 +2005,7 @@ test "a refused tool list shows in the status, the JSON and a line of show, and 
 
     // `error` still says a server is down, and this one is not; `status` and `tools` keep their meaning.
     var json: Writer.Allocating = .init(a);
-    try writeListJson(&json.writer, a, statuses[0..2], .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
+    try writeListJson(&json.writer, a, statuses[0..2], .{ .profile = "/h/.fx/mcp.json", .project = "/w/.fx/mcp.json" });
     try testing.expectEqualStrings(
         \\{"servers":[{"name":"none","source":"profile","file":"/h/.fx/mcp.json","transport":"stdio","status":"ready","login":null,"error":null,"tools_error":"\"tools\" is not a list","tools_left_out":null,"tools":0},{"name":"older","source":"profile","file":"/h/.fx/mcp.json","transport":"stdio","status":"ready","login":null,"error":null,"tools_error":"\"tools\" is not a list","tools_left_out":null,"tools":3}]}
         \\
@@ -2098,13 +2108,13 @@ test "an MCP file fx can't read gets fx's words, and only mcp.json's own errors 
     );
     try testing.expectEqualStrings(profile_paths.displayText("~/.fx/mcp.json isn't valid JSON"), profileConfigNotice(error.McpConfigInvalidJson).?);
     // The same failures from a file this can't name, such as the project's
-    // .mcp.json, keep their own words.
+    // .fx/mcp.json, keep their own words.
     try testing.expect(profileConfigNotice(error.SymLinkLoop) == null);
     try testing.expect(profileConfigNotice(error.AccessDenied) == null);
     try testing.expectEqualStrings("an MCP config file is a link that loops or passes through too many links; replace it with a plain file", describe(error.SymLinkLoop));
     try testing.expectEqualStrings("an MCP config file is over 1 MB, the most fx reads; make it smaller", describe(error.StreamTooLong));
-    try testing.expectEqualStrings("it is a link that loops or passes through too many links; replace it with a plain file", try whyNot(a, error.SymLinkLoop, "/example/.mcp.json"));
-    try testing.expectEqualStrings("it is over 1 MB, the most fx reads; make it smaller", try whyNot(a, error.StreamTooLong, "/example/.mcp.json"));
+    try testing.expectEqualStrings("it is a link that loops or passes through too many links; replace it with a plain file", try whyNot(a, error.SymLinkLoop, "/example/.fx/mcp.json"));
+    try testing.expectEqualStrings("it is over 1 MB, the most fx reads; make it smaller", try whyNot(a, error.StreamTooLong, "/example/.fx/mcp.json"));
 }
 
 test "tools fx left out are said once, in the same words, by show's line and the JSON, and kept tools say nothing" {
@@ -2141,7 +2151,7 @@ test "tools fx left out are said once, in the same words, by show's line and the
     escaped.name = "escaped";
     const statuses = [_]Status{ kept, one, mixed, escaped };
     var json: Writer.Allocating = .init(a);
-    try writeListJson(&json.writer, a, &statuses, .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json" });
+    try writeListJson(&json.writer, a, &statuses, .{ .profile = "/h/.fx/mcp.json", .project = "/w/.fx/mcp.json" });
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, json.written(), .{});
     const servers = parsed.object.get("servers").?.array.items;
     try testing.expect(servers[0].object.get("tools_left_out").? == .null);
@@ -2171,7 +2181,7 @@ test "list and show format mod servers with mod <name> text and source/mod/file 
     try testing.expectEqualStrings("mod alpha", try sourceLabel(a, statuses[0]));
 
     var json: Writer.Allocating = .init(a);
-    try writeListJson(&json.writer, a, statuses[0..1], .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json", .mods_dir = "/h/.fx/mods" });
+    try writeListJson(&json.writer, a, statuses[0..1], .{ .profile = "/h/.fx/mcp.json", .project = "/w/.fx/mcp.json", .mods_dir = "/h/.fx/mods" });
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, json.written(), .{});
     const entry = parsed.object.get("servers").?.array.items[0].object;
     try testing.expectEqualStrings("mod", entry.get("source").?.string);
@@ -2198,7 +2208,7 @@ test "golden byte-exact mcp_host verbs usage, JSON, and status formatting" {
         .{ .name = "web", .source = .profile, .transport = .http, .state = .idle, .signed_in = true, .tools = 4, .tools_known = true },
     };
     var lj: Writer.Allocating = .init(a);
-    try writeListJson(&lj.writer, a, &statuses, .{ .profile = "/h/.fx/mcp.json", .project = "/w/.mcp.json", .mods_dir = "/h/.fx/mods" });
+    try writeListJson(&lj.writer, a, &statuses, .{ .profile = "/h/.fx/mcp.json", .project = "/w/.fx/mcp.json", .mods_dir = "/h/.fx/mods" });
     try testing.expectEqualStrings(
         "{\"servers\":[{\"name\":\"srv\",\"source\":\"profile\",\"file\":\"/h/.fx/mcp.json\",\"transport\":\"http\",\"status\":\"ready\",\"login\":null,\"error\":\"warn\",\"tools_error\":null,\"tools_left_out\":null,\"tools\":2},{\"name\":\"m1\",\"source\":\"mod\",\"mod\":\"alpha\",\"file\":\"/h/.fx/mods/alpha/mod.json\",\"transport\":\"stdio\",\"status\":\"idle\",\"login\":null,\"error\":null,\"tools_error\":null,\"tools_left_out\":{\"count\":1,\"reason\":\"a name or schema is missing\"},\"tools\":null},{\"name\":\"web\",\"source\":\"profile\",\"file\":\"/h/.fx/mcp.json\",\"transport\":\"http\",\"status\":\"idle\",\"login\":\"saved\",\"error\":null,\"tools_error\":null,\"tools_left_out\":null,\"tools\":4}]}\n",
         lj.written(),
@@ -2225,7 +2235,7 @@ test "golden byte-exact mcp_host verbs usage, JSON, and status formatting" {
     }
     var h: u64 = 0xcbf29ce484222325;
     for (u_out.written()) |b| h = (h ^ b) *% 0x100000001b3;
-    try testing.expectEqual(@as(u64, 15268701721315517181), h);
+    try testing.expectEqual(@as(u64, 782419373985064597), h);
 
     var bad_utf8: Writer.Allocating = .init(a);
     try writeJsonUsage(&bad_utf8.writer, "usage", "fx mcp", "bad\xff");

@@ -797,8 +797,9 @@ function createRoot(
 function moveAuthFixtureToWorkspace(root: ReturnType<typeof createRoot>): void {
   const profilePath = join(root.home, ".fx", "mcp.json");
   const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+  mkdirSync(join(root.workspace, ".fx"), { recursive: true });
   writeFileSync(
-    join(root.workspace, ".mcp.json"),
+    join(root.workspace, ".fx/mcp.json"),
     JSON.stringify({ mcpServers: { fixture: profile.mcp.fixture } }),
   );
   writeFileSync(profilePath, JSON.stringify({ mcp: {} }));
@@ -3517,7 +3518,7 @@ describe("MCP login", () => {
     }
   }, 30_000);
 
-  test("an approved .mcp.json server doesn't use a login saved for another server with its name and URL", async () => {
+  test("an approved .fx/mcp.json server doesn't use a login saved for another server with its name and URL", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
     const root = createRoot(auth);
@@ -3534,15 +3535,16 @@ describe("MCP login", () => {
     expect(auth.requests.slice(before).some((r) => (r.authorization ?? "").includes(ACCESS_INITIAL))).toBe(false);
   }, 30_000);
 
-  test("an approved .mcp.json server keeps its own login, in its own workspace only", async () => {
+  test("an approved .fx/mcp.json server keeps its own login, in its own workspace only", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
     const root = createRoot(auth);
     moveAuthFixtureToWorkspace(root);
-    // A second workspace with the same .mcp.json.
+    // A second workspace with the same .fx/mcp.json.
     const other = join(root.root, "other");
     mkdirSync(other, { recursive: true });
-    writeFileSync(join(other, ".mcp.json"), readFileSync(join(root.workspace, ".mcp.json")));
+    mkdirSync(join(other, ".fx"), { recursive: true });
+    writeFileSync(join(other, ".fx/mcp.json"), readFileSync(join(root.workspace, ".fx/mcp.json")));
     const env = v2Env(root);
     for (const cwd of [root.workspace, other]) {
       expect((await runFx(["mcp", "approve", "fixture"], { cwd, env })).code).toBe(0);

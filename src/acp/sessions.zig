@@ -4234,8 +4234,9 @@ test "ACP project MCP loading expands workspace environment templates" {
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
     try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace/.fx");
     try tmp.dir.writeFile(io_mod.getIo(), .{
-        .sub_path = "workspace/.mcp.json",
+        .sub_path = "workspace/.fx/mcp.json",
         .data =
         \\{"mcpServers":{"expanded":{"command":"${ACP_MCP_COMMAND}","args":["${ACP_MCP_ARG:-fallback}"],"env":{"TOKEN":"${ACP_MCP_TOKEN}"}}}}
         ,
@@ -4355,8 +4356,9 @@ test "ACP host-disabled new load and resume skip project MCP effects" {
         .{marker_path},
     );
     defer alloc.free(project_json);
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace/.fx");
     try tmp.dir.writeFile(io_mod.getIo(), .{
-        .sub_path = "workspace/.mcp.json",
+        .sub_path = "workspace/.fx/mcp.json",
         .data = project_json,
     });
     try tmp.dir.writeFile(io_mod.getIo(), .{

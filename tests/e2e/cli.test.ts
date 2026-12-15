@@ -4997,7 +4997,7 @@ describe("cli: status", () => {
   );
 
   test(
-    "status, status --json and doctor name why fx skips a plain-http server of .mcp.json that is not local",
+    "status, status --json and doctor name why fx skips a plain-http server of .fx/mcp.json that is not local",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-mcp-url-reason-")));
       const gateway = startFakeGateway([]);
@@ -5006,8 +5006,9 @@ describe("cli: status", () => {
         const workspace = join(root, "workspace");
         mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
         mkdirSync(workspace);
+        mkdirSync(join(workspace, ".fx"), { recursive: true });
         writeFileSync(
-          join(workspace, ".mcp.json"),
+          join(workspace, ".fx/mcp.json"),
           JSON.stringify({
             mcpServers: {
               web: { type: "http", url: "http://example.com/mcp" },
@@ -5031,9 +5032,9 @@ describe("cli: status", () => {
         const doctorJson = await runFx(["doctor", "mcp", "--json"], { cwd: workspace, env });
 
         // The reason is the URL's own, so a person knows what to change. Another URL fault keeps the generic words.
-        const web = ".mcp.json server 'web' was skipped: fx uses plain http only for localhost, 127.0.0.1 and [::1]; use https.";
-        const odd = ".mcp.json server 'odd' was skipped: its \"url\" isn't valid.";
-        const fix = "\n               fix: fix .mcp.json, then run fx doctor mcp again\n";
+        const web = ".fx/mcp.json server 'web' was skipped: fx uses plain http only for localhost, 127.0.0.1 and [::1]; use https.";
+        const odd = ".fx/mcp.json server 'odd' was skipped: its \"url\" isn't valid.";
+        const fix = "\n               fix: fix .fx/mcp.json, then run fx doctor mcp again\n";
 
         expect(statusText.code, statusText.stderr).toBe(0);
         expect(statusText.stdout).toContain(`[status] mcp_configuration_issue=${web}\n`);
@@ -5082,7 +5083,8 @@ describe("cli: status", () => {
           }) + "\n",
           { mode: 0o600 },
         );
-        writeFileSync(join(workspace, ".mcp.json"), JSON.stringify({ mcpServers: { project: { type: "http", url: "http://127.0.0.1:2/mcp", enabled: false } } }) + "\n");
+        mkdirSync(join(workspace, ".fx"), { recursive: true });
+        writeFileSync(join(workspace, ".fx/mcp.json"), JSON.stringify({ mcpServers: { project: { type: "http", url: "http://127.0.0.1:2/mcp", enabled: false } } }) + "\n");
         const env = {
           HOME: home,
           AI_GATEWAY_API_KEY: "mcp-profile-entry-key",
@@ -14938,8 +14940,9 @@ describe("cli: MCP profile", () => {
   test.skipIf(platform() === "win32")("an MCP config of exactly 1 MiB is read and edited, and an edit that would make it larger writes nothing", async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cli-mcp-limit-")));
     const home = join(root, "home");
-    const project = join(root, ".mcp.json");
+    const project = join(root, ".fx/mcp.json");
     mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+    mkdirSync(join(root, ".fx"), { recursive: true });
     const env = { HOME: home, ...NO_GATEWAY_AUTH };
     const mib = 1024 * 1024;
     const sized = (key: string, name: string) => {
@@ -14959,12 +14962,12 @@ describe("cli: MCP profile", () => {
       expect({ code: add.code, stdout: add.stdout, stderr: add.stderr }).toEqual({
         code: 1,
         stdout: "",
-        stderr: "Couldn't add extra to .mcp.json: written back, it would be over 1 MB, the most fx reads; make it smaller by hand first.\n",
+        stderr: "Couldn't add extra to .fx/mcp.json: written back, it would be over 1 MB, the most fx reads; make it smaller by hand first.\n",
       });
       expect(readFileSync(project, "utf8")).toBe(before);
 
       const remove = await runFx(["mcp", "remove", "--project", "theirs"], { cwd: root, env });
-      expect({ code: remove.code, stdout: remove.stdout, stderr: remove.stderr }).toEqual({ code: 0, stdout: "Removed theirs from .mcp.json.\n", stderr: "" });
+      expect({ code: remove.code, stdout: remove.stdout, stderr: remove.stderr }).toEqual({ code: 0, stdout: "Removed theirs from .fx/mcp.json.\n", stderr: "" });
 
       // fx writes an edited file back indented, so a remove can make a compact
       // file larger; one that would pass the limit is refused, not written.
@@ -14974,7 +14977,7 @@ describe("cli: MCP profile", () => {
       expect({ code: grows.code, stdout: grows.stdout, stderr: grows.stderr }).toEqual({
         code: 1,
         stdout: "",
-        stderr: "Couldn't remove a from .mcp.json: written back, it would be over 1 MB, the most fx reads; make it smaller by hand first.\n",
+        stderr: "Couldn't remove a from .fx/mcp.json: written back, it would be over 1 MB, the most fx reads; make it smaller by hand first.\n",
       });
       expect(readFileSync(project, "utf8")).toBe(compact);
     } finally {

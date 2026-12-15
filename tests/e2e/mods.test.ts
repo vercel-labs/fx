@@ -3673,8 +3673,9 @@ describe("mod MCP servers", () => {
           },
         }),
       );
+      mkdirSync(join(f.workspace, ".fx"), { recursive: true });
       writeFileSync(
-        join(f.workspace, ".mcp.json"),
+        join(f.workspace, ".fx/mcp.json"),
         JSON.stringify({
           mcpServers: {
             modsrv: { command: process.execPath, args: [MODERN_STDIO_FIXTURE], env: { FX_MCP_RESULT_TEXT: "PROJECT_SHOULD_LOSE" } },

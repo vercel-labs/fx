@@ -1,6 +1,6 @@
-//! `/trust`: trusts the workspace folder for its hooks and for the servers of its .mcp.json. When hooks wait for
+//! `/trust`: trusts the workspace folder for its hooks and for the servers of its .fx/mcp.json. When hooks wait for
 //! trust, `/trust` lists each hook file with its hooks, and `/trust yes` turns them on, so the person reads what they
-//! trust first. A folder with only .mcp.json servers to trust is trusted in one step, as before.
+//! trust first. A folder with only .fx/mcp.json servers to trust is trusted in one step, as before.
 //!
 //! The hook part reads and parses the hook files and the trust file, and `/trust yes` may wait up to 3 s for the trust
 //! file's lock, so each runs as one job off the UI thread, an `std.Io` task, as the `/hook` verbs do
@@ -164,7 +164,7 @@ pub const busy_line = "/trust is still reading or saving. Wait for it to finish.
 pub fn run(app: anytype, state: *State, job_alloc: std.mem.Allocator, rest: []const u8, hooks_enabled: bool) !void {
     const words = std.mem.trim(u8, rest, " \t");
     if (words.len > 0 and !std.mem.eql(u8, words, "yes")) return notice(app, .warning, usage_line);
-    // Trust comes only from the person: fx's own agent gets no list and no grant, of hooks or of .mcp.json servers,
+    // Trust comes only from the person: fx's own agent gets no list and no grant, of hooks or of .fx/mcp.json servers,
     // with hooks on or off. This is the one check on this path, and it comes before any file is read.
     if (hooks_trust.refusedForAgent(io_mod.getenv("AI_AGENT"))) return notice(app, .warning, agent_line);
     if (state.running()) return notice(app, .warning, busy_line);
@@ -172,7 +172,7 @@ pub fn run(app: anytype, state: *State, job_alloc: std.mem.Allocator, rest: []co
     return confirm(app, state, job_alloc);
 }
 
-/// `/trust`: starts the job that lists the hooks that wait for trust. With hooks off, it trusts the .mcp.json
+/// `/trust`: starts the job that lists the hooks that wait for trust. With hooks off, it trusts the .fx/mcp.json
 /// servers at once.
 fn list(app: anytype, state: *State, job_alloc: std.mem.Allocator, hooks_enabled: bool) !void {
     state.drop();
@@ -215,7 +215,7 @@ pub fn collect(app: anytype, state: *State) !bool {
     return true;
 }
 
-/// The end of a review: a refusal, the list for `/trust yes`, or, with nothing waiting, the .mcp.json servers.
+/// The end of a review: a refusal, the list for `/trust yes`, or, with nothing waiting, the .fx/mcp.json servers.
 fn showReview(app: anytype, state: *State, listed_value: folder_trust.Review) !void {
     var listed = listed_value;
     var kept = false;
@@ -240,7 +240,7 @@ fn writeListing(app: anytype, listed: *const folder_trust.Review, has_servers: b
     defer text.deinit();
     try text.writer.print("/trust turns on these hooks in {f}:\n", .{text_utils.terminalSafe(app.workspace_root)});
     try folder_trust.writeListing(&text.writer, listed.files);
-    if (has_servers) try text.writer.writeAll("It also trusts the servers in .mcp.json.\n");
+    if (has_servers) try text.writer.writeAll("It also trusts the servers in .fx/mcp.json.\n");
     try text.writer.writeAll(listed_last_line ++ "\n");
     var lines = std.mem.splitScalar(u8, text.written(), '\n');
     while (lines.next()) |line| {
@@ -249,7 +249,7 @@ fn writeListing(app: anytype, listed: *const folder_trust.Review, has_servers: b
     }
 }
 
-/// The end of `/trust yes`: why nothing was recorded, or the .mcp.json servers and the confirmation.
+/// The end of `/trust yes`: why nothing was recorded, or the .fx/mcp.json servers and the confirmation.
 fn showApply(app: anytype, applied: folder_trust.ApplyError!bool) !void {
     _ = applied catch |err| {
         const body = switch (err) {
@@ -477,11 +477,12 @@ test "/trust inside fx's own agent is refused before it reads a hook file, and o
     try testing.expectEqualStrings(usage_line, app.last());
 }
 
-test "/trust with hooks off inside fx's own agent is refused, and trusts no .mcp.json server" {
+test "/trust with hooks off inside fx's own agent is refused, and trusts no .fx/mcp.json server" {
     const alloc = testing.allocator;
     var folder = try TestFolder.init(alloc);
     defer folder.deinit(alloc);
-    try folder.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/.mcp.json", .data = "{\"mcpServers\":{\"docs\":{\"command\":\"true\"}}}" });
+    try folder.tmp.dir.createDirPath(io_mod.getIo(), "workspace/.fx");
+    try folder.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/.fx/mcp.json", .data = "{\"mcpServers\":{\"docs\":{\"command\":\"true\"}}}" });
     try folder.env.put("AI_AGENT", "fx");
     io_mod.setEnvironMap(&folder.env);
     defer io_mod.resetEnvironForTest();
@@ -545,7 +546,7 @@ test "/trust with hooks off is the MCP trust: a folder with no servers has nothi
 
     try trustStep(&app, &state, "", false);
     try testing.expectEqual(@as(usize, 1), app.notices.items.len);
-    try testing.expectEqualStrings("This folder's .mcp.json has no servers to trust.", app.last());
+    try testing.expectEqualStrings("This folder's .fx/mcp.json has no servers to trust.", app.last());
     try testing.expect(state.pending == null);
 }
 

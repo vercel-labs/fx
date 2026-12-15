@@ -438,7 +438,7 @@ test "cancel does nothing to a /hook job that Esc cannot stop" {
     state.finish();
 }
 
-test "/hook untrust after a plain /hook trust takes back the .mcp.json servers too, with no error" {
+test "/hook untrust after a plain /hook trust takes back the .fx/mcp.json servers too, with no error" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -452,7 +452,8 @@ test "/hook untrust after a plain /hook trust takes back the .mcp.json servers t
         .sub_path = "workspace/.fx/hooks.json",
         .data = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"g\",\"command\":\"true\"}]}]}}",
     });
-    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/.mcp.json", .data = "{\"mcpServers\":{\"docs\":{\"command\":\"true\"}}}" });
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace/.fx");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/.fx/mcp.json", .data = "{\"mcpServers\":{\"docs\":{\"command\":\"true\"}}}" });
     // The settings store finds the profile through HOME, as the app does.
     var env = std.process.Environ.Map.init(alloc);
     defer env.deinit();
@@ -468,7 +469,7 @@ test "/hook untrust after a plain /hook trust takes back the .mcp.json servers t
         const output = try waitFinished(&state);
         try testing.expectEqualStrings("", output.err);
         if (std.mem.eql(u8, verb, "untrust")) {
-            try testing.expect(std.mem.find(u8, output.out, "its hooks and the servers in .mcp.json") != null);
+            try testing.expect(std.mem.find(u8, output.out, "its hooks and the servers in .fx/mcp.json") != null);
         }
         state.finish();
     }

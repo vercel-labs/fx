@@ -258,7 +258,7 @@ const hook_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "list", .description = "List the hooks for this workspace and whether each runs", .options = &hook_option_docs },
     .{ .usage = "show ID", .description = "Show one hook: its event, matcher, command, file, and trust", .options = &hook_option_docs },
     .{ .usage = "trust", .description = "Trust this folder's hooks and your own new or changed hook files, after a list of each hook", .options = &hook_option_docs },
-    .{ .usage = "untrust", .description = "Remove this folder's trust, so its hooks and the servers in .mcp.json wait for trust again", .options = &hook_option_docs },
+    .{ .usage = "untrust", .description = "Remove this folder's trust, so its hooks and the servers in .fx/mcp.json wait for trust again", .options = &hook_option_docs },
     .{ .usage = "enable ID", .description = "Let a disabled hook run again in this workspace", .options = &hook_option_docs },
     .{ .usage = "disable ID", .description = "Stop a hook from running in this workspace", .options = &hook_option_docs },
     .{ .usage = "test EVENT", .description = "Run the matching hooks for an event on a sample input, trusted or not, and show what they answered; the hook commands really run", .options = &hook_test_options },
@@ -278,7 +278,7 @@ const mcp_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "remove NAME", .description = "Remove a server and its login", .options = &mcp_scope_option_docs },
     .{ .usage = "login NAME", .description = "Sign in to an HTTP server", .options = &mcp_login_option_docs },
     .{ .usage = "logout NAME", .description = "Sign out and delete the login" },
-    .{ .usage = "approve NAME", .description = "Approve a project server from .mcp.json", .options = &mcp_approve_option_docs },
+    .{ .usage = "approve NAME", .description = "Approve a project server from .fx/mcp.json", .options = &mcp_approve_option_docs },
     .{ .usage = "reject NAME", .description = "Reject a project server" },
     .{
         .usage = "call TOOL [JSON | -]",
@@ -295,11 +295,11 @@ const mcp_subcommands = [_]command_specs.SubcommandDoc{
 // parses and completion offers.
 
 /// `--global` names ~/.fx/mcp.json, the default, and `--project` the
-/// project's .mcp.json.
+/// project's .fx/mcp.json.
 const mcp_scope_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--global", .description = "Use mcp.json in the fx profile (~/.fx, or $FX_HOME), the default" },
     .{ .flag = "--profile", .description = "", .replacement = "use --global" },
-    .{ .flag = "--project", .description = "Use the project's .mcp.json" },
+    .{ .flag = "--project", .description = "Use the project's .fx/mcp.json" },
 };
 const mcp_add_option_docs = mcp_scope_option_docs ++ [_]command_specs.OptionDoc{
     .{ .flag = "--env <KEY=VALUE>", .description = "Set an environment variable for a command server" },
@@ -1059,7 +1059,7 @@ const slash_specs_src = [_]SlashSpec{
     .{ .kind = .shell, .command = "/shell", .help_entry = "/shell reload", .completion_description = "reload shell startup files for commands", .presentation_category = .workspace, .has_args = true, .requires_args = true, .accepts_payload = true },
     .{ .kind = .sandbox, .command = "/sandbox", .help_entry = "/sandbox setup", .completion_description = "choose the Vercel team and project for remote commands", .presentation_category = .workspace, .has_args = true, .accepts_payload = true },
     .{ .kind = .monitor, .command = "/monitor", .help_entry = "/monitor [list|stop <id>]", .completion_description = "list or stop running monitors", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
-    .{ .kind = .trust, .command = "/trust", .help_entry = "/trust [yes]", .completion_description = "trust this folder's hooks and .mcp.json servers, after a list of each", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
+    .{ .kind = .trust, .command = "/trust", .help_entry = "/trust [yes]", .completion_description = "trust this folder's hooks and .fx/mcp.json servers, after a list of each", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .version, .command = "/version", .help_entry = "/version", .completion_description = "show the fx version", .presentation_category = .general },
     .{ .kind = .quit, .command = "/quit", .aliases = &.{"/exit"}, .help_entry = "/quit", .completion_description = "exit the interactive shell", .presentation_category = .general, .show_in_welcome = true },
 };

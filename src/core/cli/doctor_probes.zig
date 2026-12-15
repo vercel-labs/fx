@@ -45,6 +45,7 @@ const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const testing_close_hold = @import("../shared/testing_close_hold.zig");
 const testing_pid = @import("../shared/testing_pid.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
+const project_config = @import("../mcp/project_config.zig");
 const doctor_runtime = @import("doctor_runtime.zig");
 const child_status = @import("doctor_child_status.zig");
 const status_words = @import("../mcp_host/status_words.zig");
@@ -1011,7 +1012,7 @@ fn statusFix(alloc: Allocator, s: mcp_runtime.Status) Allocator.Error![]u8 {
 /// an ACP client gives `acp` servers, and doctor never runs under one.
 fn configFile(alloc: Allocator, s: mcp_runtime.Status) Allocator.Error![]u8 {
     return switch (s.source) {
-        .workspace => alloc.dupe(u8, ".mcp.json"),
+        .workspace => alloc.dupe(u8, project_config.project_file),
         .profile, .acp => alloc.dupe(u8, profile_paths.displayText("~/.fx/mcp.json")),
         .mod => fmt_rt.allocPrint(alloc, "{s}/mods/{s}/mod.json", .{ profile_paths.displayRoot(), s.mod_name orelse "unknown" }),
     };
@@ -1351,7 +1352,7 @@ test "a server whose name fx mcp would read as an option gets no child and a ren
     try std.testing.expectEqual(CheckStatus.warn, checks.items[0].status);
     try std.testing.expectEqualStrings("-x was not checked: fx mcp show reads a name that starts with \"-\" as an option", checks.items[0].detail);
     const profile_fix = "rename the server in ~/.fx/mcp.json so its name does not start with \"-\"";
-    const project_fix = "rename the server in .mcp.json so its name does not start with \"-\"";
+    const project_fix = "rename the server in .fx/mcp.json so its name does not start with \"-\"";
     try std.testing.expectEqualStrings(profile_fix, checks.items[0].fix.?);
     try std.testing.expectEqualStrings(project_fix, checks.items[1].fix.?);
     try std.testing.expectEqualStrings("-w is waiting for approval", checks.items[2].detail);

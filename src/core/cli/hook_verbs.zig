@@ -6,6 +6,7 @@ const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
+const project_config = @import("../mcp/project_config.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const error_words = @import("../shared/error_words.zig");
 const json_depth = @import("../shared/json_depth.zig");
@@ -783,10 +784,10 @@ fn trustSaveMessage(arena: Allocator, trust_file: []const u8, err: anyerror) ![]
 }
 
 /// The project MCP file that the trust step also covers, as `/trust` does.
-const project_mcp_file = ".mcp.json";
+const project_mcp_file = project_config.project_file;
 
 /// `fx hook trust`: lists and turns on every hook of this folder that does not run yet, and the person's own new or
-/// changed hook files, and trusts the servers in the folder's `.mcp.json`. Saves the trust file only when it changes.
+/// changed hook files, and trusts the servers in the folder's `.fx/mcp.json`. Saves the trust file only when it changes.
 fn runHookTrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, home: []const u8, trust_file: []const u8, format: output_contracts.OutputFormat) !u8 {
     var listed = try folder_trust.review(alloc, .{ .home = home, .workspace_root = ctx.workspace_root });
     defer listed.deinit();
@@ -794,7 +795,7 @@ fn runHookTrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, ho
         return writeHookFailure(alloc, ctx, json, "hook_trust", "FolderRefused", folder_trust.refusalText(refusal));
     }
     // The trust file can turn unreadable after the command's first read; then the step trusts nothing, not even the
-    // servers in .mcp.json.
+    // servers in .fx/mcp.json.
     if (listed.trust_refused) return writeTrustStepFailure(alloc, ctx, json, "hook_trust", error.TrustRefused);
     const has_mcp = projectMcpExists(arena, ctx.workspace_root);
     if (!listed.isEmpty()) {
@@ -823,8 +824,8 @@ fn runHookTrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, ho
     return writeRendered(alloc, ctx, snapshot, format);
 }
 
-/// Why the trust of the servers in `.mcp.json` was not saved. fx keeps that trust in the profile's settings, not in
-/// `.mcp.json`, so the words name the path of the settings save that failed: fx's folder, the save's lock, or the
+/// Why the trust of the servers in `.fx/mcp.json` was not saved. fx keeps that trust in the profile's settings, not in
+/// `.fx/mcp.json`, so the words name the path of the settings save that failed: fx's folder, the save's lock, or the
 /// settings file. Allocated with `arena`.
 fn mcpTrustSaveFailure(arena: Allocator, home: []const u8, failure: config_runtime.CommitFailure) ![]const u8 {
     const words = try arena.print("{f}", .{error_words.of(failure.err)});
@@ -843,7 +844,7 @@ fn projectMcpExists(arena: Allocator, workspace_root: []const u8) bool {
 }
 
 /// `fx hook untrust`: takes back what `fx hook trust` gave: this folder's trust, the approvals of its own hook files,
-/// and the flag that trusts every server in its .mcp.json. A server the person approved or rejected by itself keeps
+/// and the flag that trusts every server in its .fx/mcp.json. A server the person approved or rejected by itself keeps
 /// that choice.
 fn runHookUntrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, home: []const u8, trust_file: []const u8, format: output_contracts.OutputFormat) !u8 {
     const removed = folder_trust.untrust(alloc, home, ctx.workspace_root) catch |err| return writeTrustStepFailure(alloc, ctx, json, "hook_untrust", err);
@@ -1243,7 +1244,7 @@ test "fx's own agent is refused trust, untrust, enable, and disable before the h
     try std.testing.expect(needsSettings(&.{ "enable", "lint" }, false));
 }
 
-test "the trust step refuses a trust file it cannot read before it trusts any .mcp.json server" {
+test "the trust step refuses a trust file it cannot read before it trusts any .fx/mcp.json server" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1253,7 +1254,8 @@ test "the trust step refuses a trust file it cannot read before it trusts any .m
     defer alloc.free(home);
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace);
-    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/.mcp.json", .data = "{\"mcpServers\":{\"docs\":{\"command\":\"true\"}}}" });
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace/.fx");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/.fx/mcp.json", .data = "{\"mcpServers\":{\"docs\":{\"command\":\"true\"}}}" });
     // The trust file turns unreadable after the command's first read: the step itself must still refuse it.
     try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/hooks-trust.json", .data = "not json" });
     var env = std.process.Environ.Map.init(alloc);
@@ -1281,7 +1283,7 @@ test "the trust step refuses a trust file it cannot read before it trusts any .m
     defer alloc.free(trust_file);
     try std.testing.expectEqual(exit_failure, try runHookTrust(alloc, ctx, arena_state.allocator(), true, home, trust_file, .json));
     try std.testing.expect(std.mem.find(u8, out.written(), "\"code\":\"TrustFileRefused\"") != null);
-    // Nothing was trusted: no settings file, so no .mcp.json flag.
+    // Nothing was trusted: no settings file, so no .fx/mcp.json flag.
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io_mod.getIo(), "home/.fx/settings.json", .{}));
 }
 

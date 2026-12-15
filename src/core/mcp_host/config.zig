@@ -59,7 +59,7 @@ pub const Server = struct {
     always_loaded: bool = false,
     /// The variable a `missing_env` or `invalid_env` server names.
     missing: ?[]const u8 = null,
-    /// The workspace a `.mcp.json` server comes from: its saved login is that
+    /// The workspace a `.fx/mcp.json` server comes from: its saved login is that
     /// workspace's own. Null for every other server.
     workspace: ?[]const u8 = null,
     /// Its launch config matches other sessions' often enough to run one copy
@@ -148,7 +148,7 @@ pub fn resolve(
     arena: Allocator,
     configs: []const McpServerConfig,
     inherited: *const std.process.Environ.Map,
-    /// The workspace whose `.mcp.json` servers these are.
+    /// The workspace whose `.fx/mcp.json` servers these are.
     workspace_root: []const u8,
     /// The person's home directory, where a shared global server with no
     /// `cwd` starts, so it never runs in one repo's directory.
@@ -353,7 +353,7 @@ fn envVar(comptime key: []const u8, comptime value: []const u8) mcp_contract.Mcp
     return .{ .key = @constCast(key), .value = @constCast(value) };
 }
 
-test "an approved .mcp.json server keeps its login under its own workspace, never the profile's" {
+test "an approved .fx/mcp.json server keeps its login under its own workspace, never the profile's" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

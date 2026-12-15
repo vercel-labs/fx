@@ -7,7 +7,7 @@ const Allocator = std.mem.Allocator;
 
 pub const ConfigurationIssue = struct {
     message: []u8,
-    /// The entry is in `~/.fx/mcp.json`, not the project's `.mcp.json`.
+    /// The entry is in `~/.fx/mcp.json`, not the project's `.fx/mcp.json`.
     profile: bool = false,
     mod_name: ?[]u8 = null,
 

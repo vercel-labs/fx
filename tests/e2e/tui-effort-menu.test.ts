@@ -2234,7 +2234,8 @@ function prepareComposerMenus(workspace: string): void {
   const dir = join(workspace, ".agents", "skills", "demo");
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "SKILL.md"), "---\nname: demo\ndescription: A skill for the menu test\n---\n\nbody\n");
-  writeFileSync(join(workspace, ".mcp.json"), JSON.stringify({ mcpServers: { proj: { command: "node", args: ["proj.js"] } } }));
+  mkdirSync(join(workspace, ".fx"), { recursive: true });
+  writeFileSync(join(workspace, ".fx/mcp.json"), JSON.stringify({ mcpServers: { proj: { command: "node", args: ["proj.js"] } } }));
 }
 
 test.skipIf(!tmuxAvailable())("Ctrl+C closes each menu that borrows the composer and clears its query, and a later Ctrl+C still arms the exit", async () => {

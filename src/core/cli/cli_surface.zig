@@ -7233,7 +7233,7 @@ fn appendMcpAreaChecks(
             .name = .mcp_config,
             .status = .fail,
             .detail = try details.print("the MCP config could not be read: {f}", .{error_words.named(reason)}),
-            .fix = profile_paths.displayText("check that .mcp.json and ~/.fx/mcp.json can be read, then " ++ doctor_areas.Area.again(.mcp)),
+            .fix = profile_paths.displayText("check that .fx/mcp.json and ~/.fx/mcp.json can be read, then " ++ doctor_areas.Area.again(.mcp)),
         });
     };
     const configured = inspection.snapshot.servers.len;
@@ -9244,7 +9244,7 @@ test "top-level MCP approve runs without interactive startup" {
     // The test config loads no host, so there is no project server to approve.
     try std.testing.expectEqual(RunResult.handled_failure, result);
     try std.testing.expectEqualStrings("", capture.stdout.written());
-    try std.testing.expectEqualStrings("No project server named fixture in .mcp.json.\n", capture.stderr.written());
+    try std.testing.expectEqualStrings("No project server named fixture in .fx/mcp.json.\n", capture.stderr.written());
 }
 
 test "top-level MCP and usage treat a relative HOME as unset" {
@@ -11116,7 +11116,7 @@ test "doctor mcp still names the servers it did not check when a config issue sh
     try std.testing.expect(std.mem.find(u8, out, "\"status\":\"warn\",\"detail\":\"1 MCP server was not checked: fx could not load them\",\"fix\":\"fx mcp list\"") != null);
 }
 
-const unreadable_mcp_line_for_test = "\"name\":\"mcp_config\",\"area\":\"mcp\",\"status\":\"fail\",\"detail\":\"the MCP config could not be read: access was denied\",\"fix\":\"check that .mcp.json and ~/.fx/mcp.json can be read, then run fx doctor mcp again\"";
+const unreadable_mcp_line_for_test = "\"name\":\"mcp_config\",\"area\":\"mcp\",\"status\":\"fail\",\"detail\":\"the MCP config could not be read: access was denied\",\"fix\":\"check that .fx/mcp.json and ~/.fx/mcp.json can be read, then run fx doctor mcp again\"";
 
 test "doctor mcp says the MCP config could not be read, not that no server is configured" {
     const alloc = std.testing.allocator;

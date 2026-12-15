@@ -430,7 +430,7 @@ pub const Options = struct {
     /// when an HTTP server needs it, so `start` never waits for the Keychain
     /// and stdio-only configs never touch it.
     credentials: union(enum) { detect: []const u8, store: credentials.Store },
-    /// The workspace whose `.mcp.json` servers keep their own logins.
+    /// The workspace whose `.fx/mcp.json` servers keep their own logins.
     workspace_root: []const u8 = "",
     notify: ?Notify = null,
     /// The questions fx's UI on this surface can ask, declared to servers so
