@@ -57,6 +57,7 @@ const session_permission_state = @import("../permissions/session_permission_stat
 const session_child_store = @import("../session/session_child_store.zig");
 const command_replay_store = @import("../session/command_replay_store.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const url_reader = @import("../shared/url_reader.zig");
 const error_words = @import("../shared/error_words.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const experiments = @import("../config/experiments.zig");
@@ -1775,7 +1776,7 @@ fn bashToolRowInfo(arena: Allocator, specs: tool_dispatch.Registry, operation: m
         },
         .web_fetch => |req| blk: {
             // Redact credentials and signed query values before building any row or saved summary (RULES.md R1.8, R4.8).
-            const display_url = try text_utils.redactUrlForDisplay(arena, req.url);
+            const display_url = try url_reader.displayAlloc(arena, req.url);
             break :blk .{
                 .tool = "web_fetch",
                 .action = try webRowAction(arena, specs, "web_fetch", try rowPath(arena, display_url)),

@@ -149,7 +149,7 @@ pub const Operation = union(enum) {
         return switch (self) {
             .hello => .hello,
             .info => .info,
-            .call, .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .list, .search, .help => null,
+            .call, .edit, .write, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close, .web_fetch, .web_search, .list, .search, .help => null,
         };
     }
 
