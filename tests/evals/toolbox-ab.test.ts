@@ -6,8 +6,10 @@ import type { RecordedRequest } from "./prompt-cache-ab";
 import {
   MARKERS,
   TASKS,
+  candidateFailures,
   loadToolboxAbConfigFromEnv,
   mainAgentRequests,
+  missingEvidence,
   runTask,
   runToolboxAbComparison,
   sideTotals,
@@ -29,11 +31,37 @@ const request = (toolNames: string[], usage: RecordedRequest["usage"]): Recorded
 const usage = (noCache: number, cacheRead: number, cacheWrite = 0) => ({ noCache, cacheRead, cacheWrite });
 
 describe("toolbox A/B helpers", () => {
-  test("only requests whose tools include read_file are the main agent's", () => {
+  test("the main agent's requests are the ones that send tools, but the reviewer's, wherever read_file is placed", () => {
     const main = request(["read_file", "toolbox"], usage(10, 0));
-    const reviewer = request(["decide"], usage(5, 0));
+    // A tool placement can move read_file behind toolbox.
+    const placed = request(["shell", "toolbox"], usage(10, 0));
+    const reviewer = request(["permission_decision", "read_prior_result"], usage(5, 0));
     const title = { seq: ++seq, path: "/v4/ai/language-model", body: { prompt: [], tools: [] }, usage: null };
-    expect(mainAgentRequests([main, reviewer, title])).toEqual([main]);
+    const untooled = { seq: ++seq, path: "/v4/ai/language-model", body: { prompt: [] }, usage: null };
+    expect(mainAgentRequests([main, placed, reviewer, title, untooled])).toEqual([main, placed]);
+  });
+
+  test("a conversation is no evidence without a main-agent request or its usage, and the candidate's also fails on a wrong answer, an unclean exit, or a changed tool list", () => {
+    const right = `It returned ${MARKERS.mcp}.`;
+    const summarize = (requests: RecordedRequest[], answer = right, exitedCleanly = true) =>
+      summarizeConversation(requests, { task: "mcp", side: "candidate", model: "m", answer, exitedCleanly });
+    const good = summarize([request(["toolbox"], usage(10, 0)), request(["toolbox"], usage(2, 8))]);
+    expect(missingEvidence(good)).toEqual([]);
+    expect(candidateFailures(good)).toEqual([]);
+
+    // Only the reviewer's request: the task never reached the main agent.
+    const none = summarize([request(["permission_decision"], usage(5, 0))]);
+    expect(missingEvidence(none)).toEqual(["no main-agent request reached the proxy"]);
+    expect(candidateFailures(none)).toEqual(["no main-agent request reached the proxy"]);
+
+    const noUsage = summarize([request(["toolbox"], null), request(["toolbox"], usage(2, 8))]);
+    expect(missingEvidence(noUsage)).toEqual(["1 main-agent request reported no usage"]);
+
+    expect(candidateFailures(summarize([request(["toolbox"], usage(10, 0))], "PINEAPPLE"))).toEqual(["the answer is wrong"]);
+    expect(candidateFailures(summarize([request(["toolbox"], usage(10, 0))], right, false))).toEqual(["fx did not exit cleanly"]);
+    const changed = summarize([request(["toolbox"], usage(10, 0)), request(["toolbox", "mcp_fixture_echo"], usage(2, 8))]);
+    expect(missingEvidence(changed)).toEqual([]);
+    expect(candidateFailures(changed)).toEqual(["the main agent sent 2 tool lists"]);
   });
 
   test("a conversation counts its tool lists and the later requests' cached input", () => {
@@ -259,11 +287,16 @@ const live =
 
 describe.skipIf(!live)("toolbox A/B (live models)", () => {
   test(
-    "the candidate's conversations never change their tools",
+    "the candidate's conversations answer right and never change their tools, and both sides' conversations are evidence",
     async () => {
-      const { totals } = await runToolboxAbComparison();
-      const candidate = totals.find((t) => t.side === "candidate")!;
-      expect(candidate.toolsChanged).toBe(0);
+      const { summaries } = await runToolboxAbComparison();
+      expect(summaries.length).toBeGreaterThan(0);
+      const failures = summaries.flatMap((summary) =>
+        (summary.side === "candidate" ? candidateFailures(summary) : missingEvidence(summary)).map(
+          (why) => `${summary.model} ${summary.task} ${summary.side}: ${why}`,
+        ),
+      );
+      expect(failures).toEqual([]);
     },
     24 * 60 * 60 * 1000,
   );
