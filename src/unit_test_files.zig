@@ -185,6 +185,7 @@ test {
     _ = @import("core/auth/plan.zig");
     _ = @import("core/auth/provider_catalog.zig");
     _ = @import("core/auth/provider_picker_catalog.zig");
+    _ = @import("core/auth/save_gate.zig");
     _ = @import("core/auth/secret.zig");
     _ = @import("core/auth/session_presence.zig");
     _ = @import("core/auth/sign_in_trace.zig");
@@ -201,6 +202,8 @@ test {
     _ = @import("core/cli/cli_surface.zig");
     _ = @import("core/cli/cli_theme.zig");
     _ = @import("core/cli/completion.zig");
+    _ = @import("core/cli/decision_line.zig");
+    _ = @import("core/cli/decision_exit_fuzz.zig");
     _ = @import("core/cli/doctor_areas.zig");
     _ = @import("core/cli/doctor_child_status.zig");
     _ = @import("core/cli/doctor_probes.zig");
@@ -655,6 +658,9 @@ test {
     _ = @import("core/subagent/tool_host.zig");
     _ = @import("core/subagent/tool_provider.zig");
     _ = @import("core/subagent/usage_ledger.zig");
+    _ = @import("core/talker/reply.zig");
+    _ = @import("core/talker/request.zig");
+    _ = @import("core/talker/talker.zig");
     _ = @import("core/task_snapshot/task_snapshot.zig");
     _ = @import("core/team_readiness/team_readiness.zig");
     _ = @import("core/terminal/action_executor.zig");

@@ -121,6 +121,15 @@ pub const LateRest = struct {
         return self.active() and self.until_end_marker;
     }
 
+    /// The drop ends only at its end marker's delivery, as a decision's
+    /// does: for a paste over a menu, where Enter acts as on a decision,
+    /// such as `/settings` setting the permission mode
+    /// (vercel-labs/fx#6281 review B3).
+    pub fn holdToEndMarker(self: *LateRest) void {
+        std.debug.assert(self.active());
+        self.until_end_marker = true;
+    }
+
     /// The paste's late end marker came. The drop goes on to the end of this
     /// delivery (`endsAtDelivery`).
     pub fn noteEndMarker(self: *LateRest) void {

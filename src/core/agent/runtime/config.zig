@@ -77,6 +77,11 @@ pub const Config = struct {
     /// person sent is lost (`tests/tla/recovery/Resume.tla` QuitKeepsWait).
     /// Null where a turn's request cannot wait for the person.
     exit_flag: ?*const std.atomic.Value(bool) = null,
+    /// Set by the turn while its request waits to be sent again, so the
+    /// exit that `exit_flag` names leaves the turn's workspace captures
+    /// running until it saves its start capture
+    /// (`WorkerRuntime.requestShutdown`). Null where `exit_flag` is.
+    resend_wait_flag: ?*std.atomic.Value(bool) = null,
     workspace_root: []const u8 = "",
     access_scope: ?workspace_access.AccessScope = null,
     origin: TurnOrigin = .root,
