@@ -498,12 +498,12 @@ fn completeSignIn(
     return completion;
 }
 
-fn saveSignIn(_: ?*anyopaque, alloc: Allocator, completion: login_flow.SignInCompletion) !void {
+fn saveSignIn(_: ?*anyopaque, alloc: Allocator, completion: login_flow.SignInCompletion, gate: login_flow.SaveGate) !void {
     const account = switch (completion) {
         .google => |account| account,
         .vercel, .chatgpt, .grok => return error.InvalidSignInCompletion,
     };
-    var mutation = try google_session.beginMutation(alloc);
+    var mutation = try google_session.beginCancellableMutation(alloc, gate.cancel_flag);
     defer mutation.deinit(alloc);
 
     var record = if (mutation.record) |*existing|
@@ -524,6 +524,7 @@ fn saveSignIn(_: ?*anyopaque, alloc: Allocator, completion: login_flow.SignInCom
         .dpop_nonce = account.dpop_nonce,
         .granted_scopes = account.granted_scopes,
     }, true);
+    if (!gate.enter()) return error.Cancelled;
     try mutation.save(alloc, record);
 }
 
@@ -621,10 +622,7 @@ pub fn runLoginWithOptions(
     var stdin_url: StdinManualUrlReader = .{};
     defer stdin_url.deinit();
     while (true) {
-        if (sigint.requested()) {
-            _ = runtime.cancel(alloc);
-            return error.Interrupted;
-        }
+        if (sigint.requested()) return endOnInterrupt(&runtime, alloc);
         if (try stdin_url.poll()) |pasted| {
             defer stdin_url.clear();
             _ = runtime.submitManualCode(alloc, pasted) catch |err| switch (err) {
@@ -646,18 +644,37 @@ pub fn runLoginWithOptions(
                 try login_flow.failIfTerminalHungUp(if (stdin_url.closed) std.posix.STDIN_FILENO else null, std.posix.STDOUT_FILENO);
                 try io_mod.getIo().sleep(.fromMilliseconds(50), .awake);
             },
-            .succeeded => |completion| {
-                var owned = completion;
-                defer owned.deinit(alloc);
-                return switch (owned) {
-                    .google => |account| try alloc.dupe(u8, account.email),
-                    else => return error.InvalidGoogleOAuthResponse,
-                };
-            },
+            .succeeded => |completion| return connectedEmail(alloc, completion),
             .failed => |err| return err,
             .cancelled => return if (sigint.requested()) error.Interrupted else error.GoogleAccessDenied,
         }
     }
+}
+
+/// Ends a CLI sign-in on Ctrl+C. A cancel that comes after the login was
+/// saved is too late, so the sign-in's own end stands, and an interrupted
+/// sign-in never leaves a saved login (`tests/tla/gemini_auth/GoogleSignInCancel.tla`
+/// ToldMatchesSaved). Returns the connected email, owned by the caller.
+fn endOnInterrupt(runtime: *login_flow.SignInRuntime, alloc: Allocator) ![]u8 {
+    if (runtime.cancel(alloc)) return error.Interrupted;
+    // The cancel did not wait: a save that passed its gate still ends on its
+    // own, and its end is what fx reports.
+    runtime.awaitSave(null);
+    return switch (runtime.pollTransition(alloc)) {
+        .succeeded => |completion| connectedEmail(alloc, completion),
+        .failed => |err| err,
+        .none, .cancelled => error.Interrupted,
+    };
+}
+
+/// The email of a sign-in's completion, owned by the caller. Frees `completion`.
+fn connectedEmail(alloc: Allocator, completion: login_flow.SignInCompletion) ![]u8 {
+    var owned = completion;
+    defer owned.deinit(alloc);
+    return switch (owned) {
+        .google => |account| try alloc.dupe(u8, account.email),
+        else => error.InvalidGoogleOAuthResponse,
+    };
 }
 
 const StdinManualUrlReader = struct {
@@ -1009,10 +1026,14 @@ pub fn activeEmailInto(alloc: Allocator, out: []u8) ?[]const u8 {
     return out[0..safe.bytes.len];
 }
 
+/// `expected_subject` is the account the caller holds; a load that would
+/// refresh or adopt another account fails with `error.GoogleAccountChanged`.
+/// Null takes the active account.
 pub fn loadAccess(
     alloc: Allocator,
     transport: oauth_transport.Provider,
     mode: RefreshMode,
+    expected_subject: ?[]const u8,
 ) !?Access {
     if (mode == .stored) {
         var account = (try google_session.loadActiveAccount(alloc)) orelse return null;
@@ -1032,7 +1053,11 @@ pub fn loadAccess(
         .replace_rejected => |token| token,
     };
 
-    switch (google_refresh.decide(active.asSavedAccess(), rejected, now_s)) {
+    switch (google_refresh.decideForAccount(active.subject, active.asSavedAccess(), expected_subject, rejected, now_s)) {
+        .account_changed => {
+            debug_trace.logf("auth", "Google refresh refused: the active account is not the one this login holds", .{});
+            return error.GoogleAccountChanged;
+        },
         .sign_in_required => return error.GoogleSignInRequired,
         .adopt => return try cloneAccess(alloc, active.*),
         .refresh => {},
@@ -2090,6 +2115,107 @@ test "Google manual fallback refuses bare code and accepts full callback URL" {
     try testing.expectEqualStrings("4/abc", cb.code);
 }
 
+const SignInTokenTransport = struct {
+    nonce: []const u8 = "",
+
+    fn provider(self: *SignInTokenTransport) oauth_transport.Provider {
+        return .{ .context = self, .execute_fn = execute };
+    }
+
+    fn execute(raw: ?*anyopaque, a: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+        const self: *SignInTokenTransport = @ptrCast(@alignCast(raw.?));
+        const id_token = try buildTestIdToken(a, accepted_issuer_https, "test-client-id", nowSeconds() + 3600, self.nonce, "sub-save-wait", "save-wait@example.com");
+        defer a.free(id_token);
+        const body = try a.print(
+            "{{\"access_token\":\"fxsentinel-l3-access\",\"refresh_token\":\"fxsentinel-l3-refresh\",\"expires_in\":3599,\"token_type\":\"Bearer\",\"scope\":\"openid {s}\",\"id_token\":\"{s}\"}}",
+            .{ required_scope, id_token },
+        );
+        return .{ .disposition = .accepted, .status = 200, .body = body };
+    }
+};
+
+/// Starts a Google sign-in through `transport` and pastes its callback URL,
+/// so the worker exchanges the code and goes on to save. The caller frees the
+/// returned query, which `transport` borrows its nonce from.
+fn startPastedSignIn(runtime: *login_flow.SignInRuntime, alloc: Allocator, transport: *SignInTokenTransport) !AuthQueryParams {
+    try testing.expect(try startSignIn(runtime, alloc, transport.provider()));
+    var params = try AuthQueryParams.fromRuntime(alloc, runtime);
+    errdefer params.deinit(alloc);
+    transport.nonce = params.nonce;
+    const pasted = try alloc.print("{s}?code=4%2Fsave-wait&state={s}", .{ params.redirect_uri, params.state });
+    defer alloc.free(pasted);
+    try testing.expect(try runtime.submitManualCode(alloc, pasted));
+    return params;
+}
+
+/// Far below the 17 s lock wait, and far above its 10 ms tries.
+const cancel_ends_lock_wait_within_ms: i64 = 2_000;
+
+test "cancel while saveSignIn waits on google-auth.lock leaves no saved login" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var home = try TestHome.initDefaultClient(alloc);
+    defer home.deinit();
+
+    var transport: SignInTokenTransport = .{};
+    var params: ?AuthQueryParams = null;
+    defer if (params) |*query| query.deinit(alloc);
+    var runtime: login_flow.SignInRuntime = .{};
+    defer runtime.deinit(alloc);
+
+    // Another fx holds google-auth.lock, so the sign-in's save waits for it.
+    // It lets go before `runtime.deinit` awaits the worker on every way out.
+    var other_fx = try google_session.beginMutation(alloc);
+    var other_fx_holds = true;
+    defer if (other_fx_holds) other_fx.deinit(alloc);
+    var save_waits: std.Io.Event = .unset;
+    leased_lock.test_busy_event.store(&save_waits, .release);
+    defer leased_lock.test_busy_event.store(null, .release);
+
+    params = try startPastedSignIn(&runtime, alloc, &transport);
+    try testing.expect(testing_event.setInTime(&save_waits));
+
+    // The person cancels while the other fx still holds the lock: `cancel`
+    // retires the attempt at once, and the save's lock wait ends at the
+    // attempt's cancel, so the retired attempt ends while the hold lasts.
+    try testing.expect(runtime.cancel(alloc));
+    try testing.expectEqual(std.meta.Tag(login_flow.SignInTransition).cancelled, std.meta.activeTag(runtime.pollTransition(alloc)));
+    runtime.awaitRetired(io_mod.awakeMilliTimestamp() + cancel_ends_lock_wait_within_ms);
+    // The issuer granted the tokens, so they are kept for the caller to revoke.
+    var late = runtime.takeLate() orelse return error.TestExpectedLateTokens;
+    defer late.tokens.deinit(alloc);
+    try testing.expectEqualStrings("fxsentinel-l3-refresh", late.tokens.refresh_token.?);
+
+    other_fx.deinit(alloc);
+    other_fx_holds = false;
+    var saved = try google_session.loadActiveAccount(alloc);
+    defer if (saved) |*account| account.deinit(alloc);
+    try testing.expectEqual(@as(?[]const u8, null), if (saved) |account| account.subject else null);
+}
+
+test "a Ctrl+C after the Google login was saved reports the saved login" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var home = try TestHome.initDefaultClient(alloc);
+    defer home.deinit();
+
+    var transport: SignInTokenTransport = .{};
+    var params: ?AuthQueryParams = null;
+    defer if (params) |*query| query.deinit(alloc);
+    var runtime: login_flow.SignInRuntime = .{};
+    defer runtime.deinit(alloc);
+    params = try startPastedSignIn(&runtime, alloc, &transport);
+    // The save landed and the worker returned before the Ctrl+C.
+    try runtime.awaitEndForTest(5_000);
+
+    const email = try endOnInterrupt(&runtime, alloc);
+    defer alloc.free(email);
+    try testing.expectEqualStrings("save-wait@example.com", email);
+    var saved = (try google_session.loadActiveAccount(alloc)) orelse return error.TestExpectedSavedLogin;
+    defer saved.deinit(alloc);
+    try testing.expectEqualStrings("sub-save-wait", saved.subject);
+}
+
 test "Google sign-in runtime saves account through pasted callback URL and refuses bare code" {
     const alloc = testing.allocator;
     var home = try TestHome.initDefaultClient(alloc);
@@ -2482,7 +2608,7 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
         }
     };
     var nonce_probe = NonceProbe{};
-    var access = (try loadAccess(alloc, .{ .context = &nonce_probe, .execute_fn = NonceProbe.execute }, .if_needed)).?;
+    var access = (try loadAccess(alloc, .{ .context = &nonce_probe, .execute_fn = NonceProbe.execute }, .if_needed, null)).?;
     defer access.deinit(alloc);
     try testing.expectEqual(@as(usize, 2), nonce_probe.calls);
     try testing.expect(nonce_probe.saw_nonce_on_second);
@@ -2494,7 +2620,7 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
     // 2. 503 keeps the saved account.
     try testing.expectError(
         error.GoogleOAuthRequestFailed,
-        loadAccess(alloc, FixedResponseTransport(503, "{}").provider(), .force),
+        loadAccess(alloc, FixedResponseTransport(503, "{}").provider(), .force, null),
     );
     var kept = (try google_session.loadActiveAccount(alloc)) orelse return error.TestExpectedKeptGoogleAccount;
     kept.deinit(alloc);
@@ -2502,7 +2628,7 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
     // 3. invalid_grant removes the account and returns GoogleSignInRequired.
     try testing.expectError(
         error.GoogleSignInRequired,
-        loadAccess(alloc, FixedResponseTransport(400, "{\"error\":\"invalid_grant\"}").provider(), .force),
+        loadAccess(alloc, FixedResponseTransport(400, "{\"error\":\"invalid_grant\"}").provider(), .force, null),
     );
     try testing.expect((try google_session.loadActiveAccount(alloc)) == null);
 
@@ -2517,7 +2643,7 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
         });
         try testing.expectError(
             error.InvalidGoogleSession,
-            loadAccess(alloc, oauth_transport.unavailable_provider, .if_needed),
+            loadAccess(alloc, oauth_transport.unavailable_provider, .if_needed, null),
         );
         try tmp_fx.deleteFile(testing.io, google_session.auth_file_name);
     }
@@ -2550,7 +2676,7 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
         }
     };
     var clock_probe = ClockProbe{};
-    var clock_access = (try loadAccess(alloc, .{ .context = &clock_probe, .execute_fn = ClockProbe.execute }, .if_needed)).?;
+    var clock_access = (try loadAccess(alloc, .{ .context = &clock_probe, .execute_fn = ClockProbe.execute }, .if_needed, null)).?;
     defer clock_access.deinit(alloc);
     try testing.expectEqual(@as(usize, 2), clock_probe.calls);
     try testing.expect(clock_probe.saw_server_iat);
@@ -2604,7 +2730,7 @@ fn concurrentRefreshCase(opts: struct { fail_after_joins: bool = false }) !void 
         err: ?anyerror = null,
 
         fn run(self: *@This()) void {
-            if (loadAccess(std.testing.allocator, self.transport, .if_needed)) |maybe_access| {
+            if (loadAccess(std.testing.allocator, self.transport, .if_needed, null)) |maybe_access| {
                 if (maybe_access) |access_val| {
                     var owned = access_val;
                     self.token = std.testing.allocator.dupe(u8, owned.access_token) catch null;
@@ -2653,6 +2779,120 @@ fn concurrentRefreshCase(opts: struct { fail_after_joins: bool = false }) !void 
     try testing.expectEqual(@as(usize, 1), probe.calls.load(.seq_cst));
     try testing.expectEqualStrings("ya29.shared-new", w1.token.?);
     try testing.expectEqualStrings("ya29.shared-new", w2.token.?);
+}
+
+test "a load that holds no account yet uses, and refreshes when due, only the account active under google-auth.lock" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var home = try TestHome.initDefaultClient(alloc);
+    defer home.deinit();
+
+    const seed: [dpop.seed_bytes]u8 = @splat(0x43);
+    const encoded_key = try dpop.encodeSecretKeyAlloc(alloc, try dpop.keyPairFromSeed(seed));
+    defer secret.zeroAndFree(alloc, encoded_key);
+    const Input = struct {
+        fn of(sub: []const u8, refresh_token: []const u8, access_token: []const u8, access_exp_s: i64, key: []const u8) google_session.AccountInput {
+            return .{
+                .subject = sub,
+                .email = "user@example.com",
+                .client_id = "test-client-id",
+                .refresh_token = refresh_token,
+                .refresh_token_expires_at_s = nowSeconds() + 86400,
+                .access_token = access_token,
+                .access_token_expires_at_s = access_exp_s,
+                .dpop_private_key = key,
+                .granted_scopes = &.{ "openid", required_scope },
+            };
+        }
+    };
+    const Probe = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        sent_b: std.atomic.Value(bool) = .init(false),
+        sent_other: std.atomic.Value(bool) = .init(false),
+        fn execute(raw: ?*anyopaque, a: Allocator, request: oauth_transport.Request) !oauth_transport.Response {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.calls.fetchAdd(1, .seq_cst);
+            if (std.mem.find(u8, request.payload orelse "", "fxsentinel-load-refresh-B") != null) {
+                self.sent_b.store(true, .seq_cst);
+            } else {
+                self.sent_other.store(true, .seq_cst);
+            }
+            return .{
+                .disposition = .accepted,
+                .status = 200,
+                .body = try a.dupe(u8, "{\"access_token\":\"ya29.load-B-new\",\"expires_in\":3599}"),
+            };
+        }
+    };
+    const Worker = struct {
+        transport: oauth_transport.Provider,
+        access: ?Access = null,
+        err: ?anyerror = null,
+        fn run(self: *@This()) void {
+            self.access = loadAccess(std.testing.allocator, self.transport, .if_needed, null) catch |err| {
+                self.err = err;
+                return;
+            };
+        }
+    };
+    const Case = struct { b_access_exp_s: i64, b_access: []const u8, sends: usize };
+    // B's token due, so the load refreshes B; and B's token live, so it adopts it.
+    const cases = [_]Case{
+        .{ .b_access_exp_s = nowSeconds() - 10, .b_access = "ya29.load-B-new", .sends = 1 },
+        .{ .b_access_exp_s = nowSeconds() + 3600, .b_access = "ya29.load-B-live", .sends = 0 },
+    };
+    for (cases) |case| {
+        {
+            var mutation = try google_session.beginMutation(alloc);
+            defer mutation.deinit(alloc);
+            var record = google_session.Record{};
+            defer record.deinit(alloc);
+            // A, active and due, so a load that read it would refresh A.
+            try record.upsertAccount(alloc, Input.of("sub-A", "1//fxsentinel-load-refresh-A", "ya29.load-A", nowSeconds() - 10, encoded_key), true);
+            try mutation.save(alloc, record);
+        }
+        var probe: Probe = .{};
+        var worker: Worker = .{ .transport = .{ .context = &probe, .execute_fn = Probe.execute } };
+        defer if (worker.access) |*access| access.deinit(alloc);
+
+        // Another fx holds google-auth.lock while it signs in B and makes it
+        // active; the load waits for the lock and holds no account until it
+        // reads the record inside it.
+        var other_fx = (try google_session.beginExistingMutation(alloc)).?;
+        var other_fx_holds = true;
+        defer if (other_fx_holds) other_fx.deinit(alloc);
+        var load_waits: std.Io.Event = .unset;
+        leased_lock.test_busy_event.store(&load_waits, .release);
+        defer leased_lock.test_busy_event.store(null, .release);
+        const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+        {
+            defer thread.join();
+            // Lets the load go on every way out, before the join.
+            defer if (other_fx_holds) {
+                other_fx.deinit(alloc);
+                other_fx_holds = false;
+            };
+            try testing.expect(testing_event.setInTime(&load_waits));
+            const record = &(other_fx.record orelse return error.TestExpectedSavedRecord);
+            const b_access = if (case.sends == 0) case.b_access else "ya29.load-B-due";
+            try record.upsertAccount(alloc, Input.of("sub-B", "1//fxsentinel-load-refresh-B", b_access, case.b_access_exp_s, encoded_key), true);
+            try other_fx.save(alloc, record.*);
+        }
+
+        try testing.expectEqual(@as(?anyerror, null), worker.err);
+        const access = worker.access orelse return error.TestExpectedAccess;
+        try testing.expectEqualStrings("sub-B", access.account_id);
+        try testing.expectEqualStrings(case.b_access, access.access_token);
+        try testing.expectEqual(case.sends, probe.calls.load(.seq_cst));
+        try testing.expectEqual(case.sends == 1, probe.sent_b.load(.seq_cst));
+        try testing.expect(!probe.sent_other.load(.seq_cst));
+        var saved = (try google_session.load(alloc)).?;
+        defer saved.deinit(alloc);
+        try testing.expectEqualStrings("sub-B", saved.active_account_sub.?);
+        try testing.expectEqualStrings("1//fxsentinel-load-refresh-A", saved.findAccount("sub-A").?.refresh_token);
+        try testing.expectEqualStrings("ya29.load-A", saved.findAccount("sub-A").?.access_token);
+        try testing.expectEqualStrings(case.b_access, saved.findAccount("sub-B").?.access_token);
+    }
 }
 
 test "Google revoke posts token without DPoP and deletes local tokens even when offline" {

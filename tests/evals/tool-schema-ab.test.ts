@@ -23,7 +23,10 @@ import {
   runToolCalls,
   startProxy,
   summarize,
+  table,
   transformStream,
+  usageOf,
+  usageTotals,
   type RecordedRequest,
   type RunResult,
   type Task,
@@ -117,6 +120,54 @@ describe("tool schema A/B helpers", () => {
     expect(parseStreamUsage('data: {"type":"text-delta"}')).toBeNull();
   });
 
+  test("a count the finish part leaves out is unknown, not a measured zero", () => {
+    expect(parseStreamUsage('data: {"type":"finish","finishReason":{"unified":"stop"}}')).toBeNull();
+    expect(parseStreamUsage('data: {"type":"finish","usage":{"inputTokens":{"total":200}}}')).toEqual({
+      input: 200,
+      cacheRead: null,
+      cacheWrite: null,
+      output: null,
+    });
+    expect(parseStreamUsage('data: {"type":"finish","usage":{"inputTokens":{"total":200,"cacheRead":0,"cacheWrite":0},"outputTokens":{"total":3}}}')).toEqual({
+      input: 200,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: 3,
+    });
+    expect(usageOf({ inputTokens: { total: 9 }, outputTokens: 2 })).toEqual({ input: 9, cacheRead: null, cacheWrite: null, output: 2 });
+    expect(usageOf(undefined)).toBeNull();
+  });
+
+  test("a run's token total is unknown when an agent request did not report its part", () => {
+    const request = (usage: RecordedRequest["usage"]): RecordedRequest => ({
+      seq: 1,
+      agent: true,
+      toolsHash: null,
+      toolsBytes: 0,
+      toolProps: {},
+      prompt: [],
+      usage,
+      providerSearch: false,
+      status: 200,
+    });
+    const noUsage = parseStreamUsage('data: {"type":"finish","finishReason":{"unified":"stop"}}');
+    expect(usageTotals([request(noUsage), request(noUsage)])).toEqual({
+      inputTokens: null,
+      cacheReadTokens: null,
+      cacheWriteTokens: null,
+      outputTokens: null,
+      usageMissing: 2,
+    });
+    const full = { input: 50, cacheRead: 40, cacheWrite: 5, output: 7 };
+    expect(usageTotals([request(full), request({ ...full, cacheRead: null })])).toEqual({
+      inputTokens: 100,
+      cacheReadTokens: null,
+      cacheWriteTokens: 10,
+      outputTokens: 14,
+      usageMissing: 0,
+    });
+  });
+
   test("tool calls pair with their results and error outputs count as errors", () => {
     const calls = extractToolCalls([
       user("go"),
@@ -165,6 +216,10 @@ describe("tool schema A/B helpers", () => {
     const rows = summarize([run("A", true, 1, 100), run("A", false, 0, 300), run("B", true, 2, 50)], (r) => r.arm);
     expect(rows.A).toMatchObject({ runs: 2, pass: 1, allErrors: 1, missedTarget: 1, meanInputTokens: 200, meanCacheReadTokens: 100, meanCacheWriteTokens: 50, meanRequests: 2 });
     expect(rows.B).toMatchObject({ runs: 1, pass: 1, missedTarget: 0, meanInputTokens: 50 });
+    const unknownRead = { ...run("C", true, 1, 300), cacheReadTokens: null } as RunResult;
+    const withUnknown = summarize([run("C", true, 1, 100), unknownRead], (r) => r.arm);
+    expect(withUnknown.C).toMatchObject({ meanInputTokens: 200, meanCacheReadTokens: null, meanCacheWriteTokens: 50 });
+    expect(table(withUnknown)).toContain("| 200 | unknown | 50 |");
   });
 
   test("a number matches only as a whole number", () => {

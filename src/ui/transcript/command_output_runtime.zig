@@ -332,6 +332,10 @@ fn noteBlock(shell: anytype, index: usize) void {
     if (ShownEntryIds.lowest(block)) |id| derived.noteRowsFromLowestEntryId(&shell.notebook, id);
 }
 
+/// In test builds, the maps `EntryIndex` built because its entries were out
+/// of order.
+pub var entry_index_maps_for_test: usize = 0;
+
 /// Every entry id a block's compact render can show a line on: its first
 /// entry, its live and source entries, its lines' own entries, and its
 /// pruned ranges' anchors (`renderCompactCommandOutputWithProcessPresentation`).
@@ -412,6 +416,77 @@ pub const ShownEntryIds = struct {
             .pruned => self.block.pruned_ranges.items[index].anchor_entry_id,
             .done => null,
         };
+    }
+};
+
+/// Where each entry from `start` on is, by its id. Entries go in with rising
+/// ids, so the walk that finds the lowest id usually finds them in order, and
+/// a lookup is then a binary search; a running command's thousands of output
+/// rows then cost one comparison each, with no map. Entries out of order, as
+/// an insert leaves them, get a map, which keeps an id's first entry. A
+/// preparation's override refresh and a decoded output write both find rows
+/// with it.
+pub const EntryIndex = struct {
+    entries: []const transcript_blocks.TranscriptEntry,
+    start: usize,
+    lowest_id: u32,
+    ascending: bool,
+    map: std.AutoHashMapUnmanaged(u32, usize) = .empty,
+
+    pub fn init(
+        alloc: Allocator,
+        entries: []const transcript_blocks.TranscriptEntry,
+        start: usize,
+        checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    ) !EntryIndex {
+        var self: EntryIndex = .{ .entries = entries, .start = start, .lowest_id = std.math.maxInt(u32), .ascending = true };
+        var previous: ?u32 = null;
+        for (entries[start..]) |entry| {
+            try build_checkpoint.tick(checkpoint);
+            const id = entry.id();
+            if (previous) |before| {
+                if (id <= before) self.ascending = false;
+            }
+            previous = id;
+            self.lowest_id = @min(self.lowest_id, id);
+        }
+        if (self.ascending) return self;
+        if (builtin.is_test) entry_index_maps_for_test += 1;
+        errdefer self.map.deinit(alloc);
+        for (entries[start..], start..) |entry, index| {
+            try build_checkpoint.tick(checkpoint);
+            const result = try self.map.getOrPut(alloc, entry.id());
+            if (!result.found_existing) result.value_ptr.* = index;
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *EntryIndex, alloc: Allocator) void {
+        self.map.deinit(alloc);
+    }
+
+    pub fn get(self: *const EntryIndex, id: u32) ?usize {
+        if (!self.ascending) return self.map.get(id);
+        var low = self.start;
+        var high = self.entries.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            const middle_id = self.entries[middle].id();
+            if (middle_id == id) return middle;
+            if (middle_id < id) low = middle + 1 else high = middle;
+        }
+        return null;
+    }
+
+    /// Whether `block` shows a line on an entry from `start` on. With the
+    /// entries in order, a block whose highest id reaches the lowest one may
+    /// show none of them only when entries before `start` are out of order;
+    /// its render then finds no entry and adds no override.
+    pub fn blockShowsAny(self: *const EntryIndex, block: *const CommandOutputBlock) bool {
+        if (self.ascending) return true;
+        var ids: ShownEntryIds = .{ .block = block };
+        while (ids.next()) |id| if (self.map.contains(id)) return true;
+        return false;
     }
 };
 
@@ -892,15 +967,14 @@ fn prepareBlockEntryUpdates(shell: anytype, alloc: Allocator, block_index: usize
     for (block.pruned_ranges.items) |range| {
         first = @min(first, lastEntryIndexWithId(entries, range.anchor_entry_id) orelse 0);
     }
-    var entry_indices: std.AutoHashMapUnmanaged(u32, usize) = .empty;
-    defer entry_indices.deinit(alloc);
-    for (entries[first..], first..) |entry, index| {
-        if (entry != .raw_bytes) continue;
-        const result = try entry_indices.getOrPut(alloc, entry.raw_bytes.id);
-        if (!result.found_existing) result.value_ptr.* = index;
-    }
+    var index_of = EntryIndex.init(alloc, entries, first, null) catch |err| switch (err) {
+        error.InputPending => unreachable,
+        else => |other| return other,
+    };
+    defer index_of.deinit(alloc);
     for (projection.entries.items) |shown| {
-        const index = entry_indices.get(shown.entry_id) orelse continue;
+        const index = index_of.get(shown.entry_id) orelse continue;
+        if (entries[index] != .raw_bytes) continue;
         const desired = projection.bytes.items[shown.byte_start..shown.byte_end];
         if (std.mem.eql(u8, entries[index].raw_bytes.bytes, desired)) continue;
         const bytes = try alloc.dupe(u8, desired);
@@ -3014,6 +3088,67 @@ test "a block's change notes the first entry it shows, also one only its line or
         noteBlock(&shell, index);
         try std.testing.expectEqual(first, shell.notebook.derived.floor());
     }
+}
+
+test "a block's highest shown id reads each part's last id and every pruned range" {
+    const alloc = std.testing.allocator;
+    var block: CommandOutputBlock = .{};
+    defer block.deinit(alloc);
+    try expectHighest(&block, null);
+    block.entry_id = 0;
+    try expectHighest(&block, 0);
+
+    // Lines that went in without an entry follow the last one that has one.
+    try block.lines.appendSlice(alloc, &.{
+        .{ .stream = .stdout, .text = &.{}, .entry_id = 4 },
+        .{ .stream = .stdout, .text = &.{}, .entry_id = 6 },
+        .{ .stream = .stdout, .text = &.{} },
+        .{ .stream = .stderr, .text = &.{} },
+    });
+    try expectHighest(&block, 6);
+    try block.live_entry_ids.appendSlice(alloc, &.{ 2, 3 });
+    try block.source_entry_ids.appendSlice(alloc, &.{ 1, 5 });
+    try expectHighest(&block, 6);
+
+    // A trim can prune any lines, so the highest anchor need not be the last.
+    try block.pruned_ranges.appendSlice(alloc, &.{
+        .{ .anchor_entry_id = 7, .start_record = 0, .end_record = 1 },
+        .{ .anchor_entry_id = 9, .start_record = 1, .end_record = 2 },
+        .{ .anchor_entry_id = 8, .start_record = 2, .end_record = 3 },
+    });
+    try expectHighest(&block, 9);
+}
+
+test "an entry index finds each id from its start, and an id's first entry when ids repeat" {
+    const alloc = std.testing.allocator;
+    const Case = struct { ids: []const u32, start: usize, mapped: bool, lowest: u32, found: []const ?usize };
+    // Each case looks up ids 1 to 6. The first entry sits before the start.
+    const cases = [_]Case{
+        .{ .ids = &.{ 5, 1, 2, 3 }, .start = 1, .mapped = false, .lowest = 1, .found = &.{ 1, 2, 3, null, null, null } },
+        .{ .ids = &.{ 5, 1, 3, 2 }, .start = 1, .mapped = true, .lowest = 1, .found = &.{ 1, 3, 2, null, null, null } },
+        .{ .ids = &.{ 5, 1, 2, 2, 6 }, .start = 1, .mapped = true, .lowest = 1, .found = &.{ 1, 2, null, null, null, 4 } },
+        .{ .ids = &.{5}, .start = 1, .mapped = false, .lowest = std.math.maxInt(u32), .found = &.{ null, null, null, null, null, null } },
+    };
+    for (cases) |case| {
+        var entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty;
+        defer entries.deinit(alloc);
+        for (case.ids) |id| try entries.append(alloc, .{ .raw_bytes = .{ .id = id, .bytes = @constCast(""), .class = .command_output } });
+        const maps = entry_index_maps_for_test;
+        var index_of = try EntryIndex.init(alloc, entries.items, case.start, null);
+        defer index_of.deinit(alloc);
+        try std.testing.expectEqual(@intFromBool(case.mapped), entry_index_maps_for_test - maps);
+        try std.testing.expectEqual(case.lowest, index_of.lowest_id);
+        for (case.found, 1..) |want, id| try std.testing.expectEqual(want, index_of.get(@intCast(id)));
+    }
+}
+
+/// Expects the whole walk's highest id to be `want`, and `highest` to read it.
+fn expectHighest(block: *const CommandOutputBlock, want: ?u32) !void {
+    var ids: ShownEntryIds = .{ .block = block };
+    var walked: ?u32 = null;
+    while (ids.next()) |id| walked = @max(walked orelse id, id);
+    try std.testing.expectEqual(want, walked);
+    try std.testing.expectEqual(want, ShownEntryIds.highest(block));
 }
 
 test "a block owns every entry it shows, also one only its line shows" {
