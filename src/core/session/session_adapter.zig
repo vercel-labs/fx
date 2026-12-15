@@ -968,13 +968,14 @@ pub fn listLive(store: *Store, alloc: Allocator, workspace: ?[]const u8) !sessio
 /// writer lock as `pid` names it.
 fn liveSession(store: *Store, arena: Allocator, scratch: Allocator, item: sm.Summary, pid: ?i64) !session_store.LiveSession {
     const summary = try summaryOf(arena, scratch, item);
-    const peeked = store.manager.peek(scratch, item.id) catch |err| switch (err) {
+    var peeked = store.manager.peek(store.manager.gpa, item.id) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             debug_trace.logf("session", "event=live_peek_failed session={s} err={s}", .{ item.id, @errorName(err) });
             return .{ .summary = summary, .saved_model = null, .state = .unknown, .agents = &.{}, .pid = pid };
         },
     };
+    defer peeked.deinit(store.manager.gpa);
     return .{
         .summary = summary,
         .saved_model = try savedModel(arena, peeked.state.prefs),
@@ -1076,7 +1077,11 @@ fn liveAgents(store: *Store, arena: Allocator, scratch: Allocator, parent: []con
         const address = try std.mem.concat(arena, u8, &.{ parent, "/", name });
         var nested: []const session_store.LiveAgent = &.{};
         if (depth < max_agent_depth) {
-            if (store.manager.peek(scratch, child.id)) |peeked| {
+            // Freed before the next subagent's, so a listing holds one
+            // state for each level it reads down.
+            if (store.manager.peek(store.manager.gpa, child.id)) |peeked_value| {
+                var peeked = peeked_value;
+                defer peeked.deinit(store.manager.gpa);
                 nested = try liveAgents(store, arena, scratch, address, peeked.state.children.items, depth + 1);
             } else |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -1172,24 +1177,33 @@ const AgentLookup = union(enum) {
 pub fn resolveAgent(store: *Store, arena: Allocator, address: AgentAddress) !AgentLookup {
     // Only `parseSessionTarget` makes one, and it names at least one subagent.
     std.debug.assert(address.depth >= 1);
-    var peeked = store.manager.peek(arena, address.root) catch |err| return switch (err) {
-        error.NotFound, error.InvalidArgument => error.SessionNotFound,
-        else => err,
-    };
+    // Each parent's state is freed once its child is read, so `arena`
+    // keeps only what the lookup returns.
+    const gpa = store.manager.gpa;
+    var peeked = try peekAgentParent(store, address.root);
+    defer peeked.deinit(gpa);
     if (peeked.role != .root) return error.SessionNotFound;
     var parent: []const u8 = address.root;
     for (address.names(), 0..) |name, index| {
         const children = peeked.state.children.items;
         const child = (try newestNamed(arena, children, name)) orelse
             return .{ .missing = .{ .parent = parent, .name = name, .names = try agentNames(arena, children) } };
-        if (index + 1 == address.depth) return .{ .found = child.id };
+        if (index + 1 == address.depth) return .{ .found = try arena.dupe(u8, child.id) };
         parent = try std.mem.concat(arena, u8, &.{ parent, "/", name });
-        peeked = store.manager.peek(arena, child.id) catch |err| return switch (err) {
-            error.NotFound, error.InvalidArgument => error.SessionNotFound,
-            else => err,
-        };
+        const next = try peekAgentParent(store, child.id);
+        peeked.deinit(gpa);
+        peeked = next;
     }
     unreachable;
+}
+
+/// Session `id`'s state, in the store's allocator. A missing session is
+/// `error.SessionNotFound`.
+fn peekAgentParent(store: *Store, id: []const u8) !sm.Peeked {
+    return store.manager.peek(store.manager.gpa, id) catch |err| switch (err) {
+        error.NotFound, error.InvalidArgument => error.SessionNotFound,
+        else => err,
+    };
 }
 
 /// The names of the subagents in `children` that are not closed for good,
@@ -1328,12 +1342,26 @@ pub const Recovered = struct {
 /// A v1 session is salvaged as v1's recover salvaged it (D64). Caller owns
 /// the result.
 pub fn recover(store: *Store, alloc: Allocator, id: []const u8) !Recovered {
+    const copy = (try openRecoveryCopy(store, id)) orelse return salvageV1(store, alloc, id);
+    defer copy.release();
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
     const sa = scratch.allocator();
-    // Line 1 names the session's kind and workspace, however damaged the rest is.
-    var first = store.manager.read(sa, id, .start, .forward, 1) catch |err| return switch (err) {
-        error.NotFound, error.InvalidArgument => salvageV1(store, alloc, id),
+    var restored = try restoreFrom(.{ .store = store, .id = copy.id(), .handle = copy }, alloc, sa, try copy.state(sa), null);
+    defer restored.deinit(alloc);
+    const copy_id = try alloc.dupe(u8, copy.id());
+    errdefer alloc.free(copy_id);
+    copy.close() catch |err| debug_trace.logf("session", "event=sessions_v2_recovered_close_failed session={s} err={s}", .{ copy_id, @errorName(err) });
+    return .{ .id = copy_id, .history_len = restored.history.len, .files_complete = store.copyFiles(id, copy_id) };
+}
+
+/// The copy `fx session recover` makes of root session `id`, open, or null
+/// when v2 does not hold `id`.
+fn openRecoveryCopy(store: *Store, id: []const u8) !?sm.Session {
+    // Line 1 names the session's kind and workspace, however damaged the
+    // rest is. It is freed before the copy's turns are restored.
+    var first = store.manager.read(store.manager.gpa, id, .start, .forward, 1) catch |err| return switch (err) {
+        error.NotFound, error.InvalidArgument => null,
         else => err,
     };
     defer first.deinit();
@@ -1343,17 +1371,10 @@ pub fn recover(store: *Store, alloc: Allocator, id: []const u8) !Recovered {
         else => return error.InvalidSessionFormat,
     };
     if (created.role != .root) return error.SessionNotFound;
-    const copy = store.manager.openFork(.{ .source = id, .at = .last_good, .workspace = created.workspace, .host = .ask }) catch |err| return switch (err) {
+    return store.manager.openFork(.{ .source = id, .at = .last_good, .workspace = created.workspace, .host = .ask }) catch |err| switch (err) {
         error.NotFound, error.ChildSession => error.SessionNotFound,
         else => err,
     };
-    defer copy.release();
-    var restored = try restoreFrom(.{ .store = store, .id = copy.id(), .handle = copy }, alloc, sa, try copy.state(sa), null);
-    defer restored.deinit(alloc);
-    const copy_id = try alloc.dupe(u8, copy.id());
-    errdefer alloc.free(copy_id);
-    copy.close() catch |err| debug_trace.logf("session", "event=sessions_v2_recovered_close_failed session={s} err={s}", .{ copy_id, @errorName(err) });
-    return .{ .id = copy_id, .history_len = restored.history.len, .files_complete = store.copyFiles(id, copy_id) };
 }
 
 /// `fx session recover` on a session only v1 holds (D64). Caller owns the
@@ -1740,14 +1761,15 @@ fn doctorV1(store: *Store, alloc: Allocator, report: *Doctor, limit: usize, stop
                     continue;
                 };
                 if (!present) continue;
-                const child_state_value = store.manager.peek(a, child.id) catch |err| switch (err) {
+                var child_peeked = store.manager.peek(store.manager.gpa, child.id) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => {
                         debug_trace.logf("session", "event=doctor_v1_child_unread session={s} err={s}", .{ child.id, @errorName(err) });
                         continue;
                     },
                 };
-                if (try parseV1Source(a, child_state_value.state.v1_source)) |source| {
+                defer child_peeked.deinit(store.manager.gpa);
+                if (try parseV1Source(a, child_peeked.state.v1_source)) |source| {
                     if (source.keeps()) report.keeps_left_out += 1;
                 }
             }
@@ -4440,7 +4462,8 @@ pub const Session = struct {
         var accepted: std.ArrayList(AcceptedItem) = .empty;
         defer freeAcceptedItems(alloc, &accepted);
         for (inputs) |input| {
-            var page = try src.readTo(alloc, .{ .at = input.line }, .forward, 1);
+            // In the store's allocator, as `scanPendingAcceptedInputs` reads.
+            var page = try src.readTo(src.store.manager.gpa, .{ .at = input.line }, .forward, 1);
             defer page.deinit();
             if (page.damaged or page.entries.len != 1) return null;
             const entry = page.entries[0];
@@ -7479,12 +7502,15 @@ fn cleanLeftovers(store: *Store, alloc: Allocator, root_id: []const u8, state: *
     }
     for (state.children.items) |child| {
         if (!leftFolder(store, child.id)) continue;
-        const peeked = store.manager.peek(a, child.id) catch |err| {
+        var peeked = store.manager.peek(store.manager.gpa, child.id) catch |err| {
             debug_trace.logf("convert", "action=CleanRefused session={s} err={s}", .{ child.id, @errorName(err) });
             continue;
         };
+        defer peeked.deinit(store.manager.gpa);
+        // Only the source outlives the state, which is freed before the next child's.
+        const source = if (peeked.state.v1_source) |raw| a.dupe(u8, raw) catch return else null;
         ids.append(a, child.id) catch return;
-        sources.append(a, peeked.state.v1_source) catch return;
+        sources.append(a, source) catch return;
     }
     if (ids.items.len == 0) return;
     var v1 = session_store.Store.initReadOnlyFromHome(alloc, store.home, "/") catch |err| {
@@ -11225,19 +11251,26 @@ const TestHome = struct {
     tmp: testing.TmpDir,
     home: []u8,
     store: Store,
+    /// The allocator the store was opened in.
+    gpa: Allocator,
 
     fn init(t: *TestHome) !void {
+        try t.initWith(testing.allocator);
+    }
+
+    fn initWith(t: *TestHome, gpa: Allocator) !void {
         // Iterable, so Linux gives a real descriptor that `fsync` accepts
         // when a test makes `.fx` here (`io_mod.syncVerifiedDir`).
         t.tmp = testing.tmpDir(.{ .iterate = true });
         errdefer t.tmp.cleanup();
         t.home = try io_mod.dirRealpathAlloc(testing.allocator, t.tmp.dir, ".");
         errdefer testing.allocator.free(t.home);
-        t.store = try Store.open(testing.allocator, t.home);
+        t.gpa = gpa;
+        t.store = try Store.open(gpa, t.home);
     }
 
     fn deinit(t: *TestHome) void {
-        t.store.deinit(testing.allocator);
+        t.store.deinit(t.gpa);
         testing.allocator.free(t.home);
         t.tmp.cleanup();
     }
@@ -12221,6 +12254,213 @@ test "a read of how a turn stopped holds one page of the log at a time, however 
     try testing.expect(long < short + short / 2);
 }
 
+test "a read of the pending inputs the folded state names keeps only the inputs in the caller's arena, not the lines it read" {
+    var p: CountedProfile = undefined;
+    try p.init();
+    defer p.deinit();
+    var model = "m".*;
+    const s = try Session.create(p.counted(), &p.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    try commitPlainTurn(s, "first");
+    const inputs = 32;
+    var text: [4096]u8 = @splat('t');
+    for (0..inputs) |_| _ = try s.recordInputAccepted(&text);
+    var reader = s.pendingInputsReader();
+    defer reader.deinit();
+    try testing.expect(reader.folded != null);
+    reader.up_to_seq = null;
+    var arena_live: testing_allocator.LiveBytes = .{ .child = p.counted() };
+    var arena = std.heap.ArenaAllocator.init(arena_live.allocator());
+    defer arena.deinit();
+    const pending = try reader.read(arena.allocator(), null);
+    try testing.expectEqual(@as(usize, inputs), pending.ids.len);
+    // The texts the result keeps, and room for its lists. A read that
+    // keeps each accept line it read holds every text twice.
+    try testing.expect(arena_live.live < inputs * text.len * 3 / 2);
+}
+
+/// The most bytes a recover holds in its caller's allocator, for a session
+/// saved in a folder whose path is `workspace_bytes` long.
+fn recoverPeak(workspace_bytes: usize) !usize {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var workspace: [4096]u8 = @splat('w');
+    workspace[0] = '/';
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, workspace[0..workspace_bytes], .ask, testSeed(&model));
+    try commitPlainTurn(s, "first");
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    var live: testing_allocator.LiveBytes = .{ .child = testing_allocator.no_resize };
+    var recovered = try recover(&t.store, live.allocator(), id);
+    defer recovered.deinit(live.allocator());
+    try testing.expectEqual(@as(usize, 1), recovered.history_len);
+    return live.peak;
+}
+
+test "a recover keeps none of the source's first line in its caller's memory while it restores the copy" {
+    // Line 1 names the folder. A recover that keeps it until the end holds
+    // a longer folder path in its caller's memory through the restore.
+    const short = try recoverPeak(2);
+    const long = try recoverPeak(4096);
+    try testing.expect(long -| short < 1024);
+}
+
+/// The most bytes a live listing holds over one live session with `agents`
+/// subagents, each with 64 KB of instructions.
+fn liveListingPeak(agents: usize) !usize {
+    var p: CountedProfile = undefined;
+    try p.init();
+    defer p.deinit();
+    var model = "m".*;
+    const s = try Session.create(p.counted(), &p.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    try commitPlainTurn(s, "first");
+    const instructions = try testing.allocator.alloc(u8, 64 * 1024);
+    defer testing.allocator.free(instructions);
+    @memset(instructions, 'i');
+    var id_buffer: [32]u8 = undefined;
+    var data_buffer: [32]u8 = undefined;
+    for (0..agents) |index| {
+        const child_id = try std.mem.print(&id_buffer, "1786460757753-kid{d}", .{index});
+        const data = try std.mem.print(&data_buffer, "{{\"agent\":\"helper-{d}\"}}", .{index});
+        try s.appendChildLines(&.{.{ .spawned = .{ .child = child_id, .work_id = "w1", .data = data } }});
+        // A child reaches the disk with its first turn.
+        const child = try Session.openChild(p.counted(), &p.store, s.id(), child_id, "/w", childSeed(&model, instructions));
+        defer child.close();
+        try commitPlainTurn(child, "task");
+    }
+    const before = p.mark();
+    var list = try listLive(&p.store, p.counted(), null);
+    defer list.deinit();
+    try testing.expectEqual(@as(usize, 1), list.sessions.len);
+    try testing.expectEqual(agents, list.sessions[0].agents.len);
+    return p.live.peak - before;
+}
+
+test "a live listing holds one subagent's state at a time, however many subagents a session has" {
+    const few = try liveListingPeak(2);
+    const many = try liveListingPeak(8);
+    try testing.expect(many < few + few / 2);
+}
+
+test "an agent address keeps only what it found in the caller's arena, not the states it read" {
+    var p: CountedProfile = undefined;
+    try p.init();
+    defer p.deinit();
+    var model = "m".*;
+    const s = try Session.create(p.counted(), &p.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    try commitPlainTurn(s, "first");
+    const reviewer_id = "1786460757753-reviewer";
+    const helper_id = "1786460757753-helper";
+    try s.appendChildLines(&.{.{ .spawned = .{ .child = reviewer_id, .work_id = "w1", .data = "{\"agent\":\"reviewer\"}" } }});
+    // The reviewer's own state holds 256 KB of instructions.
+    const instructions = try testing.allocator.alloc(u8, 256 * 1024);
+    defer testing.allocator.free(instructions);
+    @memset(instructions, 'i');
+    {
+        const reviewer = try Session.openChild(p.counted(), &p.store, s.id(), reviewer_id, "/w", childSeed(&model, instructions));
+        defer reviewer.close();
+        try commitPlainTurn(reviewer, "task");
+        try reviewer.appendChildLines(&.{.{ .spawned = .{ .child = helper_id, .work_id = "w1", .data = "{\"agent\":\"helper\"}" } }});
+    }
+    const text = try std.mem.concat(testing.allocator, u8, &.{ s.id(), "/reviewer/helper" });
+    defer testing.allocator.free(text);
+    var arena_live: testing_allocator.LiveBytes = .{ .child = p.counted() };
+    var arena = std.heap.ArenaAllocator.init(arena_live.allocator());
+    defer arena.deinit();
+    const lookup = try resolveAgent(&p.store, arena.allocator(), (try parseSessionTarget(text)).agent);
+    try testing.expectEqualStrings(helper_id, lookup.found);
+    try testing.expect(arena_live.live < 16 * 1024);
+}
+
+/// The size of the title `bigConvertedFamily` gives each subagent.
+const big_title_bytes = 512 * 1024;
+
+/// Converts a v1 family of a root and two subagents whose every v1 folder
+/// stays, as a file too large to copy keeps it (D62), and gives each
+/// subagent's converted copy a `big_title_bytes` title. Returns their ids,
+/// root first.
+fn bigConvertedFamily(t: *TestHome, v1: *V1Home) ![]const []const u8 {
+    const io = io_mod.getIo();
+    const family = try v1.fixture("family", 3);
+    for (family) |id| {
+        var commands = try t.tmp.dir.createDirPathOpen(io, try v1.sessionPath(id, "logs/commands"), .{});
+        defer commands.close(io);
+        var file = try commands.createFile(io, "replay.bin", .{});
+        defer file.close(io);
+        // Sparse: no disk for the hole.
+        try file.setLength(io, sm.max_blob_bytes + 1);
+    }
+    var report = try convertAll(&t.store, testing.allocator);
+    defer report.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), report.converted);
+    const title = try testing.allocator.alloc(u8, big_title_bytes);
+    defer testing.allocator.free(title);
+    @memset(title, 't');
+    var model = "m".*;
+    for (family[1..]) |id| {
+        const child = try Session.openChild(testing.allocator, &t.store, family[0], id, v1.workspace, testSeed(&model));
+        defer child.close();
+        try child.rename(title);
+    }
+    for (family) |id| try testing.expect(V1Home.exists(t, id));
+    return family;
+}
+
+/// The most bytes one peek of a `bigConvertedFamily` subagent holds, in
+/// the store's allocator, which `live` counts.
+fn bigSubagentPeekPeak(t: *TestHome, live: *testing_allocator.LiveBytes, family: []const []const u8) !usize {
+    const before = live.live;
+    live.peak = before;
+    var peeked = try t.store.manager.peek(t.store.manager.gpa, family[1]);
+    peeked.deinit(t.store.manager.gpa);
+    return live.peak - before;
+}
+
+test "doctor holds one converted subagent's state at a time while it counts what older fx folders keep" {
+    var live: testing_allocator.LiveBytes = .{ .child = testing_allocator.no_resize };
+    var t: TestHome = undefined;
+    try t.initWith(live.allocator());
+    defer t.deinit();
+    var v1 = try V1Home.init(&t);
+    defer v1.deinit();
+    const family = try bigConvertedFamily(&t, &v1);
+    const one_peek = try bigSubagentPeekPeak(&t, &live, family);
+    var report: Doctor = .{};
+    defer report.deinit(live.allocator());
+    const before = live.live;
+    live.peak = before;
+    try doctorV1(&t.store, live.allocator(), &report, 64, null);
+    try testing.expectEqual(@as(usize, 3), report.keeps_left_out);
+    // A doctor that keeps the first subagent's state while it reads the
+    // second holds that state on top of one peek's own peak.
+    try testing.expect(live.peak - before < one_peek + big_title_bytes / 2);
+}
+
+test "a leftover clean holds one converted subagent's state at a time" {
+    var live: testing_allocator.LiveBytes = .{ .child = testing_allocator.no_resize };
+    var t: TestHome = undefined;
+    try t.initWith(live.allocator());
+    defer t.deinit();
+    var v1 = try V1Home.init(&t);
+    defer v1.deinit();
+    const family = try bigConvertedFamily(&t, &v1);
+    const one_peek = try bigSubagentPeekPeak(&t, &live, family);
+    var root = try t.store.manager.peek(testing.allocator, family[0]);
+    defer root.deinit(testing.allocator);
+    const before = live.live;
+    live.peak = before;
+    cleanLeftovers(&t.store, live.allocator(), family[0], &root.state);
+    // Each member's copy left a file out, so each keeps its folder.
+    for (family) |id| try testing.expect(V1Home.exists(&t, id));
+    try testing.expect(live.peak - before < one_peek + big_title_bytes / 2);
+}
+
 test "a resume and a history range hold one page of the log at a time, however long the log is" {
     // Two pages of settings lines, then eight: a read that keeps the pages
     // it read holds four times as much for the longer log.
@@ -12498,6 +12738,25 @@ test "a providers record a newer fx saved is kept as it is while the totals go o
     const saved = try savedProviderUsage(s, a);
     try testing.expectEqual(@as(?u64, 5), saved.totals.input_tokens);
     try testing.expectEqualStrings("{\"v\":9,\"rows\":\"new\"}", saved.saved.foreign);
+}
+
+test "a providers record nested past the depth Stringify writes is kept while the totals go on counting (D121)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "test-model".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .ask, testSeed(&model));
+    defer s.close();
+    const levels = 300;
+    const deep = @as([levels]u8, @splat('[')) ++ @as([levels]u8, @splat(']'));
+    _ = try s.write(&.{.{ .set = .{ .key = .usage, .value = "{\"input_tokens\":4,\"providers\":" ++ deep ++ "}" } }});
+    try s.recordUsage(.{ .usage = .{ .input_tokens = 1 }, .source = .{ .provider = "gateway", .request_id = "gen_1" } });
+    const saved = try savedProviderUsage(s, a);
+    try testing.expectEqual(@as(?u64, 5), saved.totals.input_tokens);
+    try testing.expectEqualStrings(&deep, saved.saved.foreign);
 }
 
 test "a saved item's or piece's text reads only from a JSON string" {
