@@ -1,5 +1,6 @@
 {
   "targets": [
+    {"name": "talker_reply", "module": "fx", "test": "a Talker reply decodes or is refused on fuzzed bytes", "iterations": 200000},
     {"name": "snapshot_state", "module": "session_manager", "test": "a snapshot state decodes or is refused on fuzzed bytes", "iterations": 100000},
     {"name": "monitor_record", "module": "fx", "test": "a monitor record reads on fuzzed bytes and what it saves reads back", "iterations": 480000},
     {"name": "monitor_every", "module": "fx", "test": "a monitor every duration parses or is refused on fuzzed bytes", "iterations": 400000},
