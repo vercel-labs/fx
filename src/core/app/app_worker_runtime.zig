@@ -15,6 +15,7 @@ const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const personal_shortcut_runtime = @import("personal_shortcut_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const loop_trace = @import("../shared/loop_trace.zig");
 const diff_mod = @import("../output/diff.zig");
 const command_output_content = @import("../tooling/command_output_content.zig");
 const io_mod = @import("../shared/io.zig");
@@ -1763,6 +1764,7 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
                 first_event = false;
+                loop_trace.noteEvent(@tagName(event));
                 var drain_owns_current = true;
                 defer if (drain_owns_current) {
                     worker_runtime.freeWorkerEvent(batch.alloc, event);
@@ -2050,7 +2052,12 @@ pub fn Runtime(comptime App: type) type {
                         // its own. The status line returns to normal activity.
                         const was_waiting_for_sign_in = app.shell.worker_status_state().waitsForSignIn();
                         const was_waiting = app.shell.worker_status_state().waitsForUser();
-                        if (comptime @hasDecl(@TypeOf(agent.worker), "noteRecoveryStatusShown")) agent.worker.noteRecoveryStatusShown();
+                        // A stale `.need_user` tick queued before the person's
+                        // answer must not mark the answer read; the worker's
+                        // next non-waiting status (such as `.retrying`) does.
+                        if (status.kind != .need_user) {
+                            if (comptime @hasDecl(@TypeOf(agent.worker), "noteRecoveryStatusShown")) agent.worker.noteRecoveryStatusShown();
+                        }
                         if (status.kind == .recovered or status.kind == .failed) {
                             _ = app.shell.worker_status_state().clear_route_recovery();
                         } else {
@@ -2412,8 +2419,11 @@ pub fn Runtime(comptime App: type) type {
 
         fn resetStream(app: *App, agent: *AppAgent, clear_route_recovery: bool) void {
             agent.stream = .{};
-            if (clear_route_recovery and app.shell.worker_status_state().clear()) {
-                app.shell.render_requests.request(.footer);
+            if (clear_route_recovery) {
+                if (comptime @hasDecl(@TypeOf(agent.worker), "noteRecoveryStatusShown")) agent.worker.noteRecoveryStatusShown();
+                if (app.shell.worker_status_state().clear()) {
+                    app.shell.render_requests.request(.footer);
+                }
             }
             app.shell.resetCommandOutputDisplay(app.alloc, "worker inactive");
         }
@@ -2450,7 +2460,7 @@ pub fn Runtime(comptime App: type) type {
             if (!agent.stream.active or update.turn_id != agent.worker.activeTurnId()) return;
             if (update.step_id < agent.stream.phase_step_id) return;
 
-            agent.stream.phase = update.phase;
+            agent.stream.phase = activity_status.shownTurnPhase(agent.stream.phase, update.phase);
             agent.stream.phase_step_id = update.step_id;
             // Also when the phase stays: its first update comes as the turn's
             // first step begins, which ends the turn's wait to start, so the
@@ -4150,6 +4160,25 @@ test "core.app_worker_runtime next admitted model step returns running to thinki
 
     try std.testing.expectEqual(types.TurnPhase.thinking, app.agent().stream.phase);
     try std.testing.expectEqual(@as(u64, 13), app.agent().stream.phase_step_id);
+}
+
+test "core.app_worker_runtime the next step after tools keeps Running until it shows what it does" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+
+    app.agent().worker.processing = true;
+    app.agent().worker.active_turn_id = 7;
+    app.agent().stream = .{ .active = true, .phase = .running, .phase_step_id = 12 };
+    // The step after the tools begins, and its model has done nothing yet.
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .turn_phase_update = .{ .turn_id = 7, .step_id = 13, .phase = .working } });
+    try tickNoop(&app);
+    try std.testing.expectEqual(types.TurnPhase.running, app.agent().stream.phase);
+    try std.testing.expectEqual(@as(u64, 13), app.agent().stream.phase_step_id);
+
+    // It writes: the row says so.
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .turn_phase_update = .{ .turn_id = 7, .step_id = 13, .phase = .generating } });
+    try tickNoop(&app);
+    try std.testing.expectEqual(types.TurnPhase.generating, app.agent().stream.phase);
 }
 
 test "manual compaction schedules initial repaint animation and terminal expiry without a stream" {
