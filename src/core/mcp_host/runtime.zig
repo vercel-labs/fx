@@ -559,6 +559,9 @@ const Request = struct {
         /// Starts a server's tool list without anyone waiting for it. The
         /// name is one of `servers()`, which outlive the runtime.
         need: []const u8,
+        /// Starts the tool list of every server whose tool names fx holds
+        /// none of (`prepareUnlisted`), without anyone waiting for it.
+        need_unlisted,
         /// The tools of a server's list fx already holds. It never starts the
         /// server or asks it for its list.
         known_tools: []const u8,
@@ -583,7 +586,7 @@ const Request = struct {
         /// Whether handling it could start a server.
         fn mayStart(k: Kind) bool {
             return switch (k) {
-                .tools, .need, .call, .login, .finish_login, .pick_up => true,
+                .tools, .need, .need_unlisted, .call, .login, .finish_login, .pick_up => true,
                 .known_tools, .cancel, .logout, .answer, .reload => false,
             };
         }
@@ -596,7 +599,7 @@ const Request = struct {
                 .call => |c| c.server,
                 .login => |l| l.server,
                 .finish_login => |f| f.server,
-                .known_tools, .pick_up, .cancel, .logout, .answer, .reload => null,
+                .known_tools, .need_unlisted, .pick_up, .cancel, .logout, .answer, .reload => null,
             };
         }
     };
@@ -1387,6 +1390,22 @@ pub const Runtime = struct {
         };
     }
 
+    /// Starts getting the tool list of every server whose tool names fx holds
+    /// none of, in memory or kept from a last list (`saved_tool_names.zig`),
+    /// without waiting, so the model gets their names for the next prompt. The
+    /// first prompt asks for it; every other server waits until something
+    /// needs it, so a launch runs no MCP process
+    /// (`tests/tla/mcp_host/HostLifecycle.tla` `QuietLaunch`,
+    /// `UnlistedStartedAfterPrompt`).
+    pub fn prepareUnlisted(r: *Runtime) Error!void {
+        const req = try r.gpa.create(Request);
+        req.* = .{ .kind = .need_unlisted, .alloc = r.gpa, .owned = true };
+        r.post(req) catch |err| {
+            r.gpa.destroy(req);
+            return err;
+        };
+    }
+
     /// Takes the changed config in place: a server whose config is the same
     /// keeps running, with its connection, calls, sign-in, and tools. The
     /// rest go: a removed one stops, its calls ending cancelled, and one
@@ -1716,6 +1735,22 @@ pub const Runtime = struct {
         }
     }
 
+    /// Whether fx holds names of server `i`'s tools: a list it accepted, or
+    /// names it kept from a last list that it can read. Owner thread only.
+    fn namesHeld(r: *Runtime, i: usize) bool {
+        if (r.statusOf(i)) |st| if (st.tools_known) return true;
+        if (comptime host_target.is_wasm) return false;
+        const dir = r.options.tool_names_dir orelse return false;
+        const key = r.resolved.servers[i].list_key orelse return false;
+        var scratch: std.heap.ArenaAllocator = .init(r.gpa);
+        defer scratch.deinit();
+        const names = saved_tool_names.read(scratch.allocator(), dir, key) catch |err| {
+            debug_trace.logf("mcp", "MCP saved tool names not read server={s} err={s}", .{ r.resolved.servers[i].name, @errorName(err) });
+            return false;
+        };
+        return names != null;
+    }
+
     /// Removes the names fx kept of server `i`'s tools, and writes them again with the next list it accepts.
     fn forgetToolNames(r: *Runtime, i: usize) void {
         r.flags[i].names_kept = null;
@@ -1864,6 +1899,18 @@ pub const Runtime = struct {
                 if (r.engineServer(name) != null) r.needToolsOf(name) catch |err| {
                     debug_trace.logf("mcp", "MCP tool list not started server={s} err={s}", .{ name, @errorName(err) });
                 };
+                r.finish(req, .ok);
+            },
+            .need_unlisted => {
+                // Each start goes through the queue as its own `.need`, so it waits, as one does, while the process a
+                // reload dropped under the server's name still stops, and a server never runs twice
+                // (`tests/tla/mcp_host/HostLifecycle.tla` `OneProcessPerServer`).
+                for (r.resolved.servers, 0..) |s, i| {
+                    if (s.held != null or r.namesHeld(i)) continue;
+                    r.prepare(s.name) catch |err| {
+                        debug_trace.logf("mcp", "MCP tool list not started server={s} err={s}", .{ s.name, @errorName(err) });
+                    };
+                }
                 r.finish(req, .ok);
             },
             .reload => |c| r.finish(req, .{ .reloaded = try r.applyReload(c.configs, c.inherited, c.mod_pins, c.mods_root) }),
@@ -3456,6 +3503,7 @@ pub const Runtime = struct {
     // these and is sent there instead.
 
     fn needToolsOf(r: *Runtime, name: []const u8) (engine.Error || shared_servers.Error)!void {
+        r.takeLoginBeforeFirstStart(name);
         if (r.shared) |*s| if (s.has(name)) {
             s.needTools(name) catch |err| {
                 if (err != error.SharingUnavailable) return err;
@@ -3465,6 +3513,20 @@ pub const Runtime = struct {
             return;
         };
         return r.engine.needTools(name);
+    }
+
+    /// Before server `name` first starts, it takes the newest saved login: the logins fx read when it started may be
+    /// older, since a server now starts when something first needs it, which can be long after the launch, and
+    /// another fx may have signed in meanwhile (`pickUpLogin`). A server that started before has its own login.
+    fn takeLoginBeforeFirstStart(r: *Runtime, name: []const u8) void {
+        const i = r.serverIndex(name) orelse return;
+        const attempts = r.flags[i].attempts;
+        if (attempts.failed or attempts.ready) return;
+        const st = r.statusOf(i) orelse return;
+        if (st.phase != .idle or st.tools_known) return;
+        _ = r.pickUpLogin(i) catch |err| {
+            debug_trace.logf("mcp", "MCP saved login not read before the first start server={s} err={s}", .{ name, @errorName(err) });
+        };
     }
 
     /// What the host's reading makes of server `name`'s list now, read again only when the list changed: the tools it
@@ -3490,6 +3552,7 @@ pub const Runtime = struct {
     }
 
     fn callOnServer(r: *Runtime, name: []const u8, tool: []const u8, arguments: ?[]const u8) (engine.Error || shared_servers.Error)!engine.Handle {
+        r.takeLoginBeforeFirstStart(name);
         if (r.shared) |*s| if (s.has(name)) {
             const handle_ = s.call(name, tool, arguments) catch |err| {
                 if (err != error.SharingUnavailable) return err;

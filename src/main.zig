@@ -2919,6 +2919,8 @@ const App = struct {
     /// in a shell.
     pub fn runMcpVerbs(self: *App, rest: []const u8) !void {
         _ = self.refreshMcpHostFromFiles(self.screenAgent());
+        // The person asks about MCP: the servers fx holds no tool names of start, as at a first prompt.
+        self.mcp.noteFirstUse();
         try self.mcp.runVerbs(io_mod.homeDir() orelse "", self.workspace_root, rest);
     }
 
@@ -2961,6 +2963,7 @@ const App = struct {
 
     pub fn openMcpHostMenu(self: *App) void {
         _ = self.refreshMcpHostFromFiles(self.screenAgent());
+        self.mcp.noteFirstUse();
         self.mcp.openHostMenu();
     }
 
@@ -2988,10 +2991,6 @@ const App = struct {
     /// How this process's MCP sign-ins ended, for `/trace`.
     pub fn mcpHostSignInEvents(_: *App, alloc: Allocator) Allocator.Error!mcp_host.sign_in_events.Snapshot {
         return mcp_host.sign_in_events.snapshot(alloc);
-    }
-
-    pub fn startMcpHostServers(self: *App) void {
-        self.mcp.startHostServers();
     }
 
     /// Rebuilds what `/mcp` completes, the `/mcp` menu, and the status line
