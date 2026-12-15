@@ -11632,6 +11632,10 @@ test "fx ask JSON hides URL userinfo of a refused toolbox run of web_fetch" {
     const calls = [_][]const u8{
         "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"http://alice:hunter2@example.com/a\"},\"note\":1}",
         "{\"run\":\"web_fetch\",\"arguments\":\"{\\\"url\\\":\\\"http://alice:hunter2@example.com/a\\\"}\",\"note\":1}",
+        "{\"run\":\"web_fetch\",\"url\":\"http://alice:hunter2@example.com/a\"}",
+        // Carried: the record names the run, with the spaces toolbox keeps.
+        "{\"run\":\" web_fetch \",\"arguments\":{\"url\":\"http://alice:hunter2@example.com/a\"}}",
+        "{\"run\":\"toolbox\",\"arguments\":{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"http://alice:hunter2@example.com/a\"}},\"note\":1}",
     };
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();

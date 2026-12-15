@@ -296,13 +296,20 @@ pub const View = struct {
 /// address. A shorter panel shows fewer, its `State.window`.
 pub const server_window: usize = 12;
 
+/// The servers the list keeps with `filter` typed, by their place in `rows`.
+pub fn listKeeps(rows: []const Row, filter: []const u8) fuzzy_match.Filter(ServerMatches) {
+    return .init(.{ .rows = rows, .filter = filter }, rows.len);
+}
+
 /// What `s` shows of `rows` with `filter` typed, the list's rows going into
-/// `buf`. On a server's screen `filter` narrows its tools instead.
+/// `buf`. On a server's screen `filter` narrows its tools instead. The keys
+/// and the screen must see the same list, so `buf` holds every row, or none
+/// when the caller wants only the open server.
 pub fn viewOf(s: *const State, rows: []const Row, filter: []const u8, tools: Tools, buf: []Row) View {
     var n: usize = 0;
     var open_row: ?Row = null;
     var attention_len: usize = 0;
-    const servers: fuzzy_match.Filter(ServerMatches) = .init(.{ .rows = rows, .filter = filter }, rows.len);
+    const servers = listKeeps(rows, filter);
     // The servers that need attention first, then the ones that work, each
     // group by name.
     for ([_]bool{ true, false }) |attention_pass| {
