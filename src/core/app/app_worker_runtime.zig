@@ -79,6 +79,54 @@ pub const DrainPass = struct {
     }
 };
 
+/// What each kind of worker event recently cost a drain, so a drain starts
+/// an event only when the budget it has left covers it. A tool's end or a
+/// command's end can take tens of milliseconds, and one that starts just
+/// before the deadline holds the keys that much past it. Each estimate is a
+/// decaying maximum: a higher cost replaces it at once, and each lower one
+/// takes an eighth off, so a rare spike stops counting after a few events.
+pub const EventCosts = struct {
+    ns: [kind_count]i128 = @splat(0),
+
+    const Kind = std.meta.Tag(WorkerEvent);
+    const kind_count = @typeInfo(Kind).@"enum".field_names.len;
+
+    pub fn estimate(self: *const EventCosts, kind: Kind) i128 {
+        return self.ns[@backingInt(kind)];
+    }
+
+    pub fn observe(self: *EventCosts, kind: Kind, cost_ns: i128) void {
+        const slot = &self.ns[@backingInt(kind)];
+        slot.* = @max(cost_ns, slot.* - @divTrunc(slot.*, 8));
+    }
+};
+
+/// Whether a drain with `deadline_ns` starts, at `now_ns`, an event expected
+/// to cost `estimate_ns`. A drain with no deadline starts every event.
+fn eventFitsBudget(now_ns: i128, deadline_ns: ?i128, estimate_ns: i128) bool {
+    const deadline = deadline_ns orelse return true;
+    return now_ns + estimate_ns < deadline;
+}
+
+test "an event starts only while the budget left covers its estimate" {
+    try std.testing.expect(eventFitsBudget(0, null, std.math.maxInt(i64)));
+    try std.testing.expect(eventFitsBudget(100, 200, 99));
+    try std.testing.expect(!eventFitsBudget(100, 200, 100));
+    try std.testing.expect(!eventFitsBudget(200, 200, 0));
+}
+
+test "an event cost estimate takes a new high at once and decays by an eighth" {
+    var costs: EventCosts = .{};
+    const kind: EventCosts.Kind = .command_output_complete;
+    costs.observe(kind, 800);
+    try std.testing.expectEqual(@as(i128, 800), costs.estimate(kind));
+    costs.observe(kind, 10);
+    try std.testing.expectEqual(@as(i128, 700), costs.estimate(kind));
+    costs.observe(kind, 900);
+    try std.testing.expectEqual(@as(i128, 900), costs.estimate(kind));
+    try std.testing.expectEqual(@as(i128, 0), costs.estimate(.command_output));
+}
+
 /// The hidden agent whose drain a pass guarantees: one of the `waiting_count`
 /// hidden agents with queued events, a different one each pass in turn.
 pub fn guaranteedDrainIndex(waiting_count: usize, pass_number: u64) ?usize {
@@ -537,11 +585,6 @@ fn startsSegment(event: WorkerEvent) bool {
 
 /// Whether a time-bounded drain has passed its deadline; never for an
 /// unbounded one.
-fn budgetSpent(deadline_ns: ?i128) bool {
-    const deadline = deadline_ns orelse return false;
-    return io_mod.nanoTimestamp() >= deadline;
-}
-
 /// Events a segment scan has read, in test builds, so a test can check that
 /// a drain reads each event of a long turn a fixed number of times.
 var segment_scan_steps_for_test: usize = 0;
@@ -1752,9 +1795,14 @@ pub fn Runtime(comptime App: type) type {
             var interrupted_segment = segmentInterrupted(batch.segment.state, taken.cancelled_turn_id);
             var first_event = true;
 
+            var local_costs: EventCosts = .{};
+            const costs: *EventCosts = if (comptime @hasField(App, "drain_costs")) &app.drain_costs else &local_costs;
+
             events: while (batch.claim()) |event| {
+                const event_kind = std.meta.activeTag(event);
+                const event_start_ns = io_mod.nanoTimestamp();
                 if (!first_event) {
-                    if (budgetSpent(deadline_ns)) {
+                    if (!eventFitsBudget(event_start_ns, deadline_ns, costs.estimate(event_kind))) {
                         try retainClaimedEventAndSuffixForBudget(agent, &batch);
                         break :events;
                     }
@@ -1765,6 +1813,7 @@ pub fn Runtime(comptime App: type) type {
                 }
                 first_event = false;
                 loop_trace.noteEvent(@tagName(event));
+                defer costs.observe(event_kind, io_mod.nanoTimestamp() - event_start_ns);
                 var drain_owns_current = true;
                 defer if (drain_owns_current) {
                     worker_runtime.freeWorkerEvent(batch.alloc, event);
@@ -3134,6 +3183,7 @@ const FakeSubagents = struct {
 
 const FakeApp = struct {
     alloc: std.mem.Allocator,
+    drain_costs: EventCosts = .{},
     main_agent: struct {
         approval_prompt: FakeApprovalPrompt = .{},
         question_prompt: FakeQuestionPrompt = .{},
@@ -7205,6 +7255,31 @@ test "a time-bounded drain with a large budget applies the whole batch" {
     try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), std.time.ns_per_s * 60);
     try std.testing.expectEqual(@as(usize, 3), capture.texts.items.len);
     try std.testing.expect(!app.main_agent.worker.takeDrainContinuationDue());
+}
+
+test "a drain leaves an event whose cost estimate the budget left cannot cover for the next pass" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    var capture = BudgetCapture{};
+    defer capture.deinit();
+    try queueBudgetEvents(&app, &.{ .{ .text = "a" }, .{ .text = "b" }, .{ .text = "c" } });
+    const kind = std.meta.activeTag(app.main_agent.worker.events.pending()[0]);
+    const budget_ns: i128 = std.time.ns_per_s * 60;
+    // After the first event's cheap cost takes an eighth off, the estimate
+    // still passes the whole budget.
+    app.drain_costs.observe(kind, 10 * budget_ns);
+
+    try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), budget_ns);
+    try std.testing.expectEqual(@as(usize, 1), capture.texts.items.len);
+    try std.testing.expectEqual(@as(usize, 2), app.main_agent.worker.events.pending().len);
+    try std.testing.expect(app.main_agent.worker.takeDrainContinuationDue());
+
+    // The first event of a pass always runs, so the queue still empties.
+    try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), budget_ns);
+    try Runtime(FakeApp).tickWithinBudget(&app, (&app).agent(), capture.handlers(&app), budget_ns);
+    const shown = try capture.joined();
+    defer std.testing.allocator.free(shown);
+    try std.testing.expectEqualStrings("a,b,c", shown);
 }
 
 test "a time-bounded split keeps an earlier turn's tail when a later turn is cancelled" {

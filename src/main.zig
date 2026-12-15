@@ -815,6 +815,8 @@ const App = struct {
     /// The loop pass whose drain budget every agent's tick shares, while
     /// `tickAgentsInOnePass` runs; outside it each tick has its own budget.
     drain_pass: ?app_worker_runtime.DrainPass = null,
+    /// What each worker event kind recently cost a drain (`app_worker_runtime.EventCosts`).
+    drain_costs: app_worker_runtime.EventCosts = .{},
     drain_pass_count: u64 = 0,
     /// Every agent the app runs besides the first instance: the other
     /// instances, in launch order, and the subagents, in the order they
