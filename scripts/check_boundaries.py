@@ -635,6 +635,18 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             "An agent reaches no screen through the files it imports:",
         ),
     ),
+    "bash-results": (
+        FrontDoor(
+            "src/core/bash_results",
+            "bash_results.zig",
+            "Only src/core/bash_results/bash_results.zig may be imported from outside the bash results module:",
+        ),
+        OwnImports(
+            "src/core/bash_results",
+            "The bash results module may import only std and its own files:",
+            names=frozenset({"std", "fuzz_corpus"}),
+        ),
+    ),
     "bash-session": (
         FrontDoor(
             "src/core/bash_session",
