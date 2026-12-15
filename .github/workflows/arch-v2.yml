@@ -4,7 +4,10 @@ name: arch-v2
 # runs the check files in ci/arch-v2/. A pull request with the `architecture`
 # label also gets its text, its diff, and its size checked; the size comes from
 # the Binary Size run of the same commit, so this workflow builds no fx binary.
-# Editing the text or a label runs it again. Task 11 of the plan removes it.
+# A pull request without the label gets the lane check instead
+# (scripts/check_architecture_lane.py): it may not create the new folders or
+# move the files that the v2 work moves. Editing the text or a label runs it
+# again. Task 11 of the plan removes it.
 
 on:
   pull_request:

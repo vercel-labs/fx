@@ -22,6 +22,11 @@ from scripts import check_architecture_lane as lane
 HERE = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
 GOOD_BODY = "Moves one file.\n\nTicket: FXC-1\nKind: move\nSize: 0 bytes, a pure move\n"
+# A file name with a color escape, a right-to-left override, a line break,
+# and a byte that is not UTF-8 (read with surrogateescape), and how the
+# runner must show it: every one escaped, on one line.
+HOSTILE_NAME = "a\x1b[31m\u202e\nb\udcff"
+HOSTILE_SHOWN = "a\\x1b[31m\\u202e\\x0ab\\xff"
 
 
 class GitRepo:
@@ -48,6 +53,15 @@ class GitRepo:
 
     def commit(self) -> str:
         self.git("add", "-A")
+        return self.commit_index()
+
+    def stage(self, path: str, text: str) -> None:
+        """Adds `path` to the index only, so its name may hold bytes that a
+        file system refuses, such as a name that is not UTF-8."""
+        blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=self.root, check=True, capture_output=True, input=text.encode()).stdout
+        self.git("update-index", "--add", "--cacheinfo", f"100644,{blob.decode().strip()},{path}")
+
+    def commit_index(self) -> str:
         self.git("commit", "-q", "--allow-empty", "-m", "fixture")
         return self.git("rev-parse", "HEAD").strip()
 
@@ -107,6 +121,27 @@ class KindTests(RepoTestCase):
         self.repo.write("src/a.zig", "const std = @import(\"std\");\nconst x = 1;\n" + "pub fn f() void {}\n" * 20)
         self.repo.write("src/main.zig", "const a = @import(\"a.zig\");\n")
         return self.repo.commit()
+
+    def test_a_large_edited_move_is_still_a_move(self) -> None:
+        # git stops looking for edited renames past diff.renameLimit; `-l0`
+        # lifts the limit, as in scripts/check_architecture_lane.py.
+        for n in range(30):
+            self.repo.write(f"src/old/f{n}.zig", f"const v{n} = {n};\n" * 20)
+        base = self.repo.commit()
+        self.repo.git("config", "diff.renameLimit", "1")
+        for n in range(30):
+            self.repo.move(f"src/old/f{n}.zig", f"src/host/g{n}.zig")
+            self.repo.write(f"src/host/g{n}.zig", f"const v{n} = {n};\n" * 19 + "const edited = true;\n")
+        self.assertEqual(["R"] * 30, [c.status for c in self.changes(base)])
+
+    def test_a_revision_cannot_become_a_git_option(self) -> None:
+        # As an option, `--output=<file>...HEAD` would make git diff write
+        # that file and list no change.
+        base = self.move_base()
+        written = self.repo.root.parent / f"{self.repo.root.name}-written"
+        with self.assertRaises(subprocess.CalledProcessError):
+            pr_rules.diff_changes(self.repo.root, f"--output={written}", base)
+        self.assertFalse(pathlib.Path(f"{written}...{base}").exists())
 
     def test_pure_move_with_path_rewrites_passes(self) -> None:
         base = self.move_base()
@@ -366,6 +401,12 @@ class CheckFileTests(RepoTestCase):
     def base_with(self, text: str) -> str:
         self.repo.write(self.path, text)
         return self.repo.commit()
+
+    def test_a_base_cannot_become_a_git_option(self) -> None:
+        self.base_with(check_file("enforced", PASSING))
+        with self.assertRaises(subprocess.CalledProcessError) as raised:
+            check_files.base_files(self.repo.root, "--abbrev=4")
+        self.assertIn(b"Not a valid object name --abbrev=4", raised.exception.stderr)
 
     def test_planted_check_file_weaker_than_main_fails(self) -> None:
         base = self.base_with(check_file("enforced", PASSING))
@@ -660,8 +701,20 @@ class CiTests(RepoTestCase):
         pull = {"number": 7, "body": body, "labels": [{"name": name} for name in labels]}
         event.write_text(json.dumps({"pull_request": pull}), encoding="utf-8")
         args = ["ci", "--base", self.base, "--head", self.head, "--event", str(event), "--repo", "o/r"]
-        with mock.patch("sys.stdout"):
-            return run.main(args)
+        stdout = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        with mock.patch("sys.stdout", stdout):
+            code = run.main(args)
+            stdout.flush()
+        self.stdout = stdout.buffer.getvalue().decode("utf-8")
+        return code
+
+    def assert_shown_safely(self, expected_line: str) -> None:
+        """`expected_line` is a whole line of the job log and of the step
+        summary, and neither holds a character that drives a terminal or
+        changes the layout around it."""
+        for shown in (self.stdout, self.summary.read_text(encoding="utf-8")):
+            self.assertIn(f"\n{expected_line}\n", shown)
+            self.assertFalse(any(char in shown for char in "\x1b\u202e\r"), shown)
 
     def test_an_unlabeled_pull_request_runs_the_check_files_and_the_lane_check(self) -> None:
         with mock.patch.object(size_report, "fetch") as fetch:
@@ -682,6 +735,32 @@ class CiTests(RepoTestCase):
         summary = self.summary.read_text(encoding="utf-8")
         self.assertIn("lane check: 1 problems", summary)
         self.assertIn("- lane check: src/host/x.zig: creates src/host/, a new fx-architect v2 folder; keep the files", summary)
+
+    def test_planted_unlabeled_pull_request_with_a_hostile_name_shows_it_escaped(self) -> None:
+        # The lane check reads git's paths with surrogateescape, and a path
+        # is outside text (RULES.md R3.1, R4.6).
+        self.repo.stage(f"src/host/{HOSTILE_NAME}.zig", "const x = 1;\n")
+        self.head = self.repo.commit_index()
+        self.assertEqual(1, self.ci([], "no lines"))
+        self.assert_shown_safely(f"- lane check: src/host/{HOSTILE_SHOWN}.zig: creates src/host/, a new fx-architect v2 folder; {lane.HOW_TO_FIX}")
+
+    def test_planted_architecture_pull_request_with_a_hostile_name_shows_it_escaped(self) -> None:
+        self.repo.stage(f"docs/{HOSTILE_NAME}.txt", "x\n")
+        self.head = self.repo.commit_index()
+        body = "Ticket: FXC-7\nKind: docs\nSize: 0 bytes\n"
+        with mock.patch.object(size_report, "fetch") as fetch:
+            self.assertEqual(1, self.ci(["architecture"], body))
+        fetch.assert_not_called()
+        self.assert_shown_safely(f"- docs/{HOSTILE_SHOWN}.txt: a docs PR changes only Markdown files")
+
+    def test_planted_check_output_with_escapes_keeps_its_lines_and_shows_the_escapes(self) -> None:
+        stdout = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        with mock.patch("sys.stdout", stdout):
+            run.show(["ok"], ["ci/arch-v2/FXC-7.json: check 'c' failed:\n\x1b[31mred\x1b[0m\r\u202eend"])
+            stdout.flush()
+        self.stdout = stdout.buffer.getvalue().decode("utf-8")
+        self.assert_shown_safely("- ci/arch-v2/FXC-7.json: check 'c' failed:")
+        self.assert_shown_safely("\\x1b[31mred\\x1b[0m\\x0d\\u202eend")
 
     def test_the_same_change_with_the_architecture_label_skips_the_lane_check(self) -> None:
         self.repo.write("src/host/x.zig", "const x = 1;\n")
@@ -730,14 +809,15 @@ class CiTests(RepoTestCase):
 
     def test_planted_failure_with_a_name_that_is_not_utf8_is_shown(self) -> None:
         # pr_rules reads git's paths with surrogateescape, so a name that is
-        # not UTF-8 reaches show() as lone surrogates.
+        # not UTF-8 reaches show() as lone surrogates. The PR text is JSON,
+        # whose `\ud800` escape is a lone surrogate too, but not a byte.
         stdout = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
         with mock.patch("sys.stdout", stdout):
-            run.show(["ok"], ["docs/bad\udcff.txt: a docs PR changes only Markdown files"])
+            run.show(["ok"], ["docs/bad\udcff.txt: a docs PR changes only Markdown files", "text \ud800 end"])
             stdout.flush()
-        expected = "docs/bad\ufffd.txt: a docs PR changes only Markdown files"
-        self.assertIn(expected, stdout.buffer.getvalue().decode("utf-8"))
-        self.assertIn(expected, self.summary.read_text(encoding="utf-8"))
+        self.stdout = stdout.buffer.getvalue().decode("utf-8")
+        self.assert_shown_safely("- docs/bad\\xff.txt: a docs PR changes only Markdown files")
+        self.assert_shown_safely("- text \ufffd end")
 
     def test_planted_huge_check_output_is_cut_in_the_summary(self) -> None:
         with mock.patch("sys.stdout"):
