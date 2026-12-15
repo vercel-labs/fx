@@ -506,6 +506,17 @@ test "FXC-4866: validate names every field outside the schema, in every place, i
     }
 }
 
+/// Whether `args_json` is a question batch this tool would ask, by the same
+/// rules. Scratch memory comes from `arena`.
+pub fn validBatch(arena: Allocator, args_json: []const u8) Allocator.Error!bool {
+    var position: ParsePosition = .{};
+    _ = parseQuestionBatch(arena, args_json, &position) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return true;
+}
+
 /// Parses the batch into `arena`. On a question or option error, `position`
 /// names the failing one.
 fn parseQuestionBatch(
