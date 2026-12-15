@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { spawn as nodeSpawn } from "node:child_process";
 import { processAlive } from "./process-alive";
+import { spawnFx } from "./fx-spawn";
 import { execFileSync } from "node:child_process";
 import {
   chmodSync,
@@ -6092,9 +6092,10 @@ describe("fx tool and fx mcp call without MCP servers", () => {
     const root = createRoot();
     writeFileSync(join(root.workspace, "app.py"), "print('a')\n");
     const command =
-      'echo "socket=[$FX_MCP_CALL_SOCKET] token=[$FX_MCP_CALL_TOKEN]"; "' +
+      'echo "socket=[$FX_MCP_CALL_SOCKET] token=[$FX_MCP_CALL_TOKEN]"; ' +
+      'err=$("' +
       FX_BIN +
-      '" tool edit app.py <<\'EOF\'\n<<<<<<< SEARCH\nprint(\'a\')\n=======\nprint(\'b\')\n>>>>>>> REPLACE\nEOF\necho "exit=$?"';
+      '" tool edit app.py <<\'EOF\' 2>&1\n<<<<<<< SEARCH\nprint(\'a\')\n=======\nprint(\'b\')\n>>>>>>> REPLACE\nEOF\n); rc=$?; printf "err=[%s]\\nexit=%s\\n" "$err" "$rc"';
     const gateway = startFakeGateway([
       fakeGatewayToolCall("run_tool_edit", "shell", { action: "run", command }),
       fakeGatewayFinalText("Checked.\n"),
@@ -6890,8 +6891,7 @@ describe("slice 6 break-it", () => {
     });
     gateways.push(gateway);
 
-    const child = nodeSpawn(
-      FX_BIN,
+    const child = spawnFx(
       ["ask", "--json", "--yolo", ...BASH_SETTING, "Hold on agent wait."],
       {
         cwd: root.workspace,
@@ -6986,8 +6986,7 @@ describe("slice 6 break-it", () => {
     });
     gateways.push(gateway);
 
-    const child = nodeSpawn(
-      FX_BIN,
+    const child = spawnFx(
       ["ask", "--json", "--yolo", ...BASH_SETTING, "Start helper and wait."],
       {
         cwd: root.workspace,
