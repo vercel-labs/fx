@@ -2949,6 +2949,68 @@ test.skipIf(!tmuxAvailable())(
   TEST_TIMEOUT,
 );
 
+// A reply whose only tool call the provider ran, a web search, ends the turn, so the user's Stop hook judges it. The
+// person steers while that hook runs: no tool of fx's runs, so the steer stops the hook and joins the turn, as after
+// a plain reply, instead of running as a turn of its own (FXC-4720).
+test.skipIf(!tmuxAvailable())(
+  "steering during a Stop hook after a reply with a provider-run search stops the hook and joins the turn",
+  async () => {
+    const fixture = makeFixture();
+    const pidFile = join(fixture.workspace, "stop-steer.pid");
+    const fifo = join(fixture.workspace, "stop-steer.fifo");
+    const onceFile = join(fixture.workspace, "stop-steer.once");
+    const tracePath = join(fixture.root, "trace.log");
+    makeFifo(fifo);
+    writeProjectHooks(fixture, {
+      hooks: { Stop: [{ hooks: [{ type: "command", id: "stop-steer", command: STEP1_HOOK_CMD, timeout: 60 }] }] },
+    });
+    await trust(fixture, "stop-steer");
+    const turnBodies: string[] = [];
+    const gateway = startDynamicFakeGateway((raw) => {
+      if (raw.includes("Generate a short title")) return fakeGatewayFinalText("Stop steer title");
+      turnBodies.push(raw);
+      if (turnBodies.length > 1) return fakeGatewayFinalText("STEERED_AFTER_STOP_DONE");
+      return fakeGatewaySse([
+        { type: "tool-input-start", id: "provider_search", toolName: "exa_search" },
+        { type: "tool-call", toolCallId: "provider_search", toolName: "exa_search", input: { query: "STOP_STEER_QUERY" }, providerExecuted: true },
+        { type: "tool-result", toolCallId: "provider_search", toolName: "exa_search", result: { results: [{ title: "result", url: "https://example.com/r" }] } },
+        { type: "text-delta", id: "answer", delta: "SEARCHED_ANSWER" },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+    }, { models: () => catalog });
+    const { session } = await launchGateway(fixture, gateway, {
+      REV_ONCE: onceFile, REV_FIFO: fifo, REV_PID: pidFile, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "worker",
+    });
+    let hookPid: number | undefined;
+    try {
+      const hookGone = untilWritersGone(fifo);
+      await session.sendText("Search the web.");
+      await untilChange(fixture.workspace, () => pidWritten(pidFile));
+      hookPid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(processGroupAlive(hookPid)).toBe(true);
+      expect(turnBodies).toHaveLength(1);
+
+      await session.sendText("STEER_DURING_STOP_HOOK");
+      expect(await hookStoppedWithin(hookGone, COMPACT_HOOK_STOP_MS)).toBe(true);
+      await session.waitForReplyAndTurnEnd("STEERED_AFTER_STOP_DONE", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      expect(turnBodies).toHaveLength(2);
+      expect(turnBodies[1]).toContain("SEARCHED_ANSWER");
+      expect(turnBodies[1]).toContain("<user_steering>");
+      expect(turnBodies[1]).toContain("STEER_DURING_STOP_HOOK");
+      expect(readFileSync(tracePath, "utf8")).not.toContain("event=steering_deferred_to_next_turn");
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).not.toContain("Cancelled");
+      // fx stopped the hook to let the steer in; the hook did not fail. \s+ also catches a line that wraps.
+      expect(scrollback).not.toMatch(/failed:\s+was\s+cancelled/);
+      expect(readFileSync(join(fixture.root, "stderr.log"), "utf8")).toBe("");
+    } finally {
+      if (hookPid !== undefined && processGroupAlive(hookPid)) process.kill(-hookPid, "SIGKILL");
+    }
+  },
+  TEST_TIMEOUT,
+);
+
 // The steer must not spend the step budget: the step's request is rebuilt with the steer and answered.
 test.skipIf(!tmuxAvailable())(
   "steering during PreCompact at FX_MAX_AGENT_STEPS=1 still answers",
@@ -3140,6 +3202,130 @@ for (const [exit, name] of [
     expect(count(printed, UNSAVED_DOUBT_EXIT_LINE)).toBe(1);
     expect(count(printed, UNSAVED_STEER_EXIT_LINE)).toBe(0);
     expect(turnRequests).toBe(2);
+  },
+  TEST_TIMEOUT,
+);
+
+// A cancelled turn of an unsaved session leaves a steer that no request carried, or one whose request got no answer,
+// and the person starts a new session. The new session's requests carry none of the old history, so the switch names
+// the steer in the new session, once, and leaves no count of it for the new session's exit to name again (R3.8).
+// With /quit in the same burst as /new, no frame shows the switch's notice, so the exit writes it as an owed notice:
+// still once, and its own count names nothing more.
+for (const [stranded, quit, name, line] of [
+  ["unsent", "after_notice", "/new names the steer an unsaved session's cancelled turn took but no request carried, once", UNSAVED_STEER_EXIT_LINE],
+  ["doubt", "after_notice", "/new names the steer whose request got no answer in an unsaved session, once", UNSAVED_DOUBT_EXIT_LINE],
+  ["unsent", "burst", "/new and /quit in one burst name the steer no request carried once", UNSAVED_STEER_EXIT_LINE],
+  ["doubt", "burst", "/new and /quit in one burst name the steer whose request got no answer once", UNSAVED_DOUBT_EXIT_LINE],
+  // A turn in the new session, then /quit: the new session's request carries none of the old steer, so only the
+  // switch can name it.
+  ["unsent", "after_turn", "a turn in the session /new opened does not drop the steer the switch stranded", UNSAVED_STEER_EXIT_LINE],
+  ["doubt", "after_turn", "a turn in the session /new opened does not drop the steer whose request got no answer", UNSAVED_DOUBT_EXIT_LINE],
+] as const) test.skipIf(!tmuxAvailable())(
+  name,
+  async () => {
+    const fixture = makeFixture();
+    writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({
+      experimental: { hooks: true }, auto_compact_percent: AUTO_COMPACT_PERCENT,
+    }));
+    const letters = "a b c d e f g h i j k l m n o p q r s t";
+    // Only the unsent case reads the large file, whose preview makes the next request compact first.
+    writeFileSync(join(fixture.workspace, "a.txt"), `${letters}\n${`${letters}\n`.repeat(999)}`);
+    const pidFile = join(fixture.root, "switch-pre.pid");
+    const countFile = join(fixture.root, "switch-pre.count");
+    const hookRuns = () => (existsSync(countFile) ? Number(readFileSync(countFile, "utf8").trim()) : 0);
+    const startedFile = join(fixture.root, "command-started");
+    const goFile = join(fixture.root, "command-go");
+    const tracePath = join(fixture.root, "trace.log");
+    const traced = (event: string) => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes(`event=${event}`);
+    writeProjectHooks(fixture, {
+      hooks: { PreCompact: [{ hooks: [{ type: "command", id: "switch-pre", command: RUN_COUNTING_HOOK_CMD, timeout: 60 }] }] },
+    });
+    await trust(fixture, "switch-pre");
+    // A regular file where the sessions folder goes: fx starts, but keeps no session.
+    writeFileSync(join(fixture.home, ".fx", "sessions"), "not a folder");
+    const steer = stranded === "unsent" ? "STEER_STRANDED_UNSENT" : "STEER_STRANDED_NO_ANSWER";
+    let turnRequests = 0;
+    let steerRequestHeld = false;
+    const gateway = startDynamicFakeGateway((raw) => {
+      const request = JSON.parse(raw);
+      const summary = (request.toolChoice?.type === "none" && request.tools?.length === 0) ||
+        raw.includes("Write the compaction notes") || raw.includes("Your notes on the turns above left some out");
+      if (summary) return fakeGatewayFinalText(COMPACT_SUMMARY);
+      turnRequests++;
+      if (turnRequests === 1) {
+        const hold = {
+          type: "tool-call",
+          toolCallId: "switch-hold",
+          toolName: "shell",
+          input: { request: { action: "run", yield_time_ms: 30_000, command: `touch '${startedFile}'; while [ ! -f '${goFile}' ]; do sleep 0.1; done` } },
+        };
+        const read = { type: "tool-call", toolCallId: "switch-read-a", toolName: "read_file", input: { path: "a.txt", line_count: 1000 } };
+        const calls = stranded === "unsent" ? [read, hold] : [hold];
+        return fakeGatewaySse([...calls, { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }]);
+      }
+      if (raw.includes(steer)) {
+        steerRequestHeld = true;
+        return new Promise<Response>(() => {});
+      }
+      if (raw.includes("NEW_SESSION_PROMPT")) return fakeGatewayFinalText("NEW_SESSION_DONE");
+      return fakeGatewayFinalText("UNEXPECTED_TURN");
+    }, { models: () => autoCatalog });
+    const session = await TmuxSession.create({
+      cwd: fixture.workspace,
+      stderrPath: join(fixture.root, "stderr.log"),
+      isolated: true,
+      width: 120,
+      height: 40,
+      remainOnExit: true,
+      env: fxEnv(fixture, gateway, {
+        REV_PID: pidFile,
+        REV_COUNT: countFile,
+        FX_TEST_STEER_YIELD_GRACE_MS: "600000",
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "worker",
+      }),
+    });
+    shell = { session, gateway, fixture };
+    try {
+      await session.waitForText("Sessions are not saved", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Run the command.");
+      expect(await waitForCondition(() => existsSync(startedFile), TIMEOUT)).toBe(true);
+      await session.sendText(steer);
+      await session.waitForPane((pane) => pane.split("\n").some((row) => row.includes("┋") && row.includes(steer)), TIMEOUT);
+      writeFileSync(goFile, "");
+      // The next step takes the steer; then its PreCompact hook holds before any request, or its request leaves
+      // and gets no answer.
+      const held = () => stranded === "unsent" ? hookRuns() === 1 : steerRequestHeld;
+      expect(await waitForCondition(() => traced("prompt_steering_consumed") && held(), TIMEOUT)).toBe(true);
+
+      // The worker says when the switch took the steering from it.
+      const switchTook = () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("steering taken for session switch");
+      if (quit === "burst") {
+        session.sendKeysImmediate(["/new", "Enter", "/quit", "Enter"]);
+        expect(await waitForCondition(switchTook, TIMEOUT)).toBe(true);
+      } else if (quit === "after_turn") {
+        // No wait for the switch's notice or its trace: the count below shows whether the steer was lost.
+        await session.sendText("/new");
+        await session.waitForComposer(TIMEOUT);
+        await session.sendText("NEW_SESSION_PROMPT");
+        await session.waitForReplyAndTurnEnd("NEW_SESSION_DONE", TIMEOUT);
+        await session.sendText("/quit");
+      } else {
+        await session.sendText("/new");
+        await session.waitForPane((pane) => pane.includes(line), TIMEOUT);
+        expect(switchTook()).toBe(true);
+        await session.waitForComposer(TIMEOUT);
+        await session.sendText("/quit");
+      }
+      expect(await waitForCondition(() => session.paneStatus().dead, TIMEOUT)).toBe(true);
+      expect(session.paneStatus().status).toBe(0);
+      const printed = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+      expect(count(printed, line)).toBe(1);
+    } finally {
+      const hookPid = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8").trim()) : undefined;
+      if (hookPid !== undefined && processGroupAlive(hookPid)) process.kill(-hookPid, "SIGKILL");
+    }
   },
   TEST_TIMEOUT,
 );

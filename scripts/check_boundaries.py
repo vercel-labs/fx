@@ -366,6 +366,7 @@ TRANSCRIPT_DETAIL_SETTERS = (
     "attachHistoricalToolCallWithoutResult",
     "attachHistoricalToolDetailResolved",
     "attachSubagentReportDetail",
+    "commitCompactToolRows",
     "commitToolDetailTerminal",
     "commitToolPresentationGroup",
     "keepCancelledSummary",
@@ -621,6 +622,19 @@ ACTS = (
     r"Allocator",
 )
 
+# What the session usage module may not hold in its production code: ACTS but
+# an allocator, which its caller hands in to read and write the saved record,
+# and std.Io.Writer, which writes only to the memory or stream its owner gives
+# it, such as an amount formatted into a buffer.
+SESSION_USAGE_ACTS = (
+    r"std\.(?:fs|posix|os|process|Thread|time|heap|crypto\.random)(?![A-Za-z0-9_])",
+    r"std\.Io(?![A-Za-z0-9_]|\.Writer(?![A-Za-z0-9_]))",
+    r"std\.debug\.print",
+)
+
+# What Zig allows between `pub` and `fn`.
+FN_QUALIFIERS = r'(?:(?:inline|noinline|export|extern(?:\s+"[^"\n]*")?)\s+)*'
+
 RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | FieldSwitchScan | TargetPickScan | NameFrontDoor | StartDoor, ...]] = {
     "agents": (
         FrontDoor("src/core/agents", "agents.zig", "Only src/core/agents/agents.zig may be imported from outside the agents folder:"),
@@ -743,6 +757,33 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
                 ("src/core/workspace/grep_search.zig", "runGitForTest"),
                 ("src/tools/filesystem/glob_files.zig", "runGitForTest"),
             ),
+        ),
+    ),
+    "live-steering": (
+        FrontDoor("src/core/live_steering", "live_steering.zig", "Only src/core/live_steering/live_steering.zig may be imported from outside the live steering module:"),
+        OwnImports("src/core/live_steering", "The live steering module may import only std and its own files:"),
+        Scan("src/core/live_steering", ACTS, "The live steering module decides and never acts: no I/O, clocks, threads, allocation, or mutable globals outside its tests:", globals=True),
+        Scan(
+            ("src/core/live_steering/live_steering.zig",),
+            (
+                # A second operation: any public function but State.step.
+                rf"\bpub\s+{FN_QUALIFIERS}fn\s+(?!step\s*\()",
+                # A re-export: a public constant whose value is an import, a
+                # name in another namespace, or a function under another name,
+                # such as `pub const decide = State.step;`.
+                r"\bpub\s+const\s+\w+\s*(?::[^=]*)?=\s*&?\s*(?:@import\b|[a-z_]\w*\s*\.|(?:[A-Z]\w*\s*\.\s*)+[a-z_]\w*\s*;)",
+            ),
+            "State.step is the only operation of the live steering module, so every host decides each event the same way "
+            "(RULES.md R1.4, R1.7). Keep other functions private, and declare public types and constants in "
+            "live_steering.zig itself rather than re-exporting them:",
+        ),
+        Scan(
+            "src/core/live_steering",
+            # A method of a type: zig fmt indents every declaration inside one.
+            (rf"^\s+pub\s+{FN_QUALIFIERS}fn\b",),
+            "A type in a private live steering file has no public methods: State's fields reach every caller, so a "
+            "method there would be a second operation. Give the front door a top-level function instead:",
+            allowed=("src/core/live_steering/live_steering.zig",),
         ),
     ),
     "mods-store": (
@@ -1014,6 +1055,23 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             # differs from the native one in far more than the store (hooks,
             # MCP, the client's system prompt, catalogs): host kind.
             picks_allowed_in=(("src/acp/server.zig", "dispatch"),),
+        ),
+    ),
+    "session-usage": (
+        FrontDoor("src/core/session_usage", "session_usage.zig", "Only src/core/session_usage/session_usage.zig may be imported from outside the session usage module:"),
+        OwnImports(
+            "src/core/session_usage",
+            "The session usage module may import only std and its own files, so tests/tla/drivers/session_usage/walk.ts builds it alone:",
+            names=frozenset({"std", "fuzz_seed", "fuzz_corpus"}),
+        ),
+        Scan(
+            "src/core/session_usage",
+            SESSION_USAGE_ACTS,
+            "The session usage module is pure: no I/O, clocks, threads, heaps of its own, or mutable globals outside its tests:",
+            globals=True,
+            # The fuzz test's body, which std.testing.fuzz takes as a
+            # function, so it cannot sit inside the test block.
+            allowed_in=(("src/core/session_usage/session_usage.zig", "fuzzSavedValue"),),
         ),
     ),
     "team-readiness": (

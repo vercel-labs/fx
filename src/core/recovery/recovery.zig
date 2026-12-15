@@ -513,14 +513,16 @@ fn onTick(state: *State, now_ms: u64) Plan {
     };
 }
 
-/// Whether a user's answer would change anything now: `user_continue`
-/// answers a wait for the user, or waits for the answer of a sign-in resend
-/// on the wire, and `sign_in_closed` resends a wait for a sign-in. fx traces
-/// an answer that would not, since that drops what the user did.
+/// Whether a user's answer would change anything now: `user_continue` and
+/// `model_picked` answer a wait for the user, or wait for the answer of a
+/// sign-in resend on the wire, and `sign_in_closed` resends a wait for a
+/// sign-in. fx traces an answer that would not, since that drops what the
+/// user did.
 pub fn usesAnswer(state: *const State, event: Event) bool {
+    const answer_lands = state.phase == .need_user or (state.phase == .sending and state.polling);
     return switch (event) {
-        .user_continue => (state.phase == .need_user and needTakesContinue(state.need)) or (state.phase == .sending and state.polling),
-        .model_picked => state.phase == .need_user,
+        .user_continue => answer_lands and !(state.phase == .need_user and !needTakesContinue(state.need)),
+        .model_picked => answer_lands,
         .sign_in_closed => state.phase == .need_user and state.need == .sign_in,
         else => true,
     };
@@ -574,17 +576,22 @@ fn onSignInClosed(state: *State, now_ms: u64) Plan {
 }
 
 fn onUserContinue(state: *State, now_ms: u64) Plan {
-    // A sign-in that finishes while a resend is on the wire waits for that
+    if (state.phase == .need_user and !needTakesContinue(state.need)) return .{};
+    return onAnswer(state, now_ms);
+}
+
+/// A picked model answers every wait a continue answers, and a daily limit.
+fn onModelPicked(state: *State, now_ms: u64) Plan {
+    return onAnswer(state, now_ms);
+}
+
+fn onAnswer(state: *State, now_ms: u64) Plan {
+    // An answer while a sign-in wait's resend is on the wire waits for that
     // resend's answer, which may already be the good one.
     if (state.phase == .sending and state.polling) {
         state.continue_pending = true;
         return .{};
     }
-    if (state.phase != .need_user or !needTakesContinue(state.need)) return .{};
-    return answerWait(state, now_ms);
-}
-
-fn onModelPicked(state: *State, now_ms: u64) Plan {
     if (state.phase != .need_user) return .{};
     return answerWait(state, now_ms);
 }
@@ -1858,6 +1865,17 @@ test "a daily limit takes a model pick at once, and no plain continue" {
     // The pick answered the wait, so it asks nothing more.
     try testing.expect(!usesAnswer(&state, .model_picked));
     try testing.expectEqual(Plan{}, step(&state, .model_picked, 4_000));
+}
+
+test "a model pick during a sign-in wait's resend sends again at once when the resend fails" {
+    var state: State = .{};
+    _ = startNew(&state, 0, false);
+    _ = fail(&state, .sign_in, 1_000);
+    _ = step(&state, .tick, 181_000);
+    try testing.expect(usesAnswer(&state, .model_picked));
+    const early = step(&state, .model_picked, 181_500);
+    try testing.expect(early.send == null and early.status == null);
+    try testing.expect(fail(&state, .sign_in, 182_000).send != null);
 }
 
 test "a plain continue answers every wait but a daily limit's" {

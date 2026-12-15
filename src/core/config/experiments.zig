@@ -33,6 +33,13 @@ pub const Experiment = enum {
     /// like a secret's, but the ones `env_allow` names
     /// (`src/core/config/env_secrets.zig`).
     remove_env_secrets,
+    /// Each provider's share of a session's usage, saved beside the session's
+    /// token totals (`src/core/session_usage/session_usage.zig`, D121).
+    provider_usage,
+    /// Live steering v2: a Fast Talker answers a steer while the main agent
+    /// keeps working, with the model and effort `fast_talker` sets
+    /// (`src/core/config/fast_talker.zig`). Off, fx keeps v1.
+    live_steering,
 };
 
 const experiment_count = @typeInfo(Experiment).@"enum".field_names.len;

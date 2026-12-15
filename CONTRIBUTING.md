@@ -233,6 +233,7 @@ CI retries a failed end-to-end file once. A file that passes only on the retry g
 - A Zig file's macOS, BSD, or Linux code: a changed line that picks a path by the build's OS (such as `builtin.os.tag == .macos`, `isDarwin()`, or `std.os.linux`) or imports a darwin file, or a changed line in or next to such code, in a function or struct it is or picks, or in a function that calls it. A file named for macOS, such as `darwin_pidinfo.zig`, counts whole, and so does a file that is not UTF-8 or whose brackets do not balance. A `.macos` passed as data, a comment, or a string does not count. `scripts/zig_platform_code.py` decides
 - `build.zig` or `build.zig.zon`
 - The macOS signing script
+- The signing tests that the macOS unit job runs, `scripts/tests/test_macos_signing.py` and `scripts/tests/test_signed_macos.py`, and every file they load, such as `scripts/compare_signed_macos.py` and the `scripts/pgso/` modules it imports
 - The native SDK addon
 - An end-to-end file listed in `tests/e2e/macos-platform-tests.json`
 - A shared end-to-end helper that reads the platform

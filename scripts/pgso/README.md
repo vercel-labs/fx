@@ -253,7 +253,12 @@ shipped `fx` build and log a warning while continuing on non-`fx` artifacts. For
 the `fx` candidate and transformed `unit_tests`, `cold-memops` then rewrites
 non-volatile, constant-length (`> 16` bytes) `llvm.memcpy`, `llvm.memmove`, and
 `llvm.memset` intrinsics inside `minsize` functions into `nobuiltin` libc calls,
-leaving hot functions inline. `globaldce,verify` then drops the dead constants.
+leaving hot functions inline. On `x86_64-linux`, both run it with
+`--fixed-helpers`: a `memcpy` of one length, or a `memset` of one length and
+constant byte, of at most 128 bytes that appears at least 24 times instead
+calls one internal `preserve_allcc` helper made of fixed moves, so the caller
+passes no length and keeps its registers live across the call.
+`globaldce,verify` then drops the dead constants.
 Benchmark artifacts receive the other size passes (excluding `cold-memops`) so
 their candidates keep the production code shape. The macOS candidate link passes
 `-deduplicate` for Apple `ld` identical-code folding and `-no_compact_unwind`:
@@ -261,6 +266,18 @@ fx builds without unwind tables, and newer Apple linkers otherwise emit about
 160 KB of compact unwind data. The Linux candidate and
 transformed unit-test links emit `-data-sections` and `--addrsig` on objects and
 link with `--icf=safe`.
+
+Before arm64 code generation, `zeroext-i16` lets callers test a 16-bit return
+value without masking off the upper bits. It changes a private or internal
+`fastcc` definition and all its calls together. It leaves hot functions and
+their direct callees alone, and skips a function if its address escapes, a
+call has a different signature, or a return attribute or `musttail` call
+prevents the change. This runs on fx, measured benchmarks, and transformed
+unit tests. If the pass, verification, or link fails, the build retries with
+the original bitcode. `logs/zeroext-i16.json` and the candidate manifest's
+`zeroext_i16` entry record the reason. If the summary file isn't writable,
+`logs/zeroext-i16-fallback.json` takes precedence until the next successful
+summary write.
 
 `python3 -m scripts.pgso.distributed plan` emits deterministic, non-empty
 GitHub Actions matrices. The remaining distributed subcommands are workflow

@@ -498,7 +498,7 @@ pub const TopLevelRegistry = struct {
     interactive_hint: PackedSpan = .{ .off = 0, .len = 0 },
     notes: PackedSpan = .{ .off = 0, .len = 0 },
     exclude_mods: bool = false,
-    exclude_session_current: bool = false,
+    exclude_child_cooperation: bool = false,
 
     pub fn fromSpec(comptime spec: TopLevelRegistrySpec) TopLevelRegistry {
         return packCatalog(spec, .{}).registry;
@@ -510,11 +510,12 @@ pub const TopLevelRegistry = struct {
         return copy;
     }
 
-    /// The registry without `fx session current`, as help and completion show
-    /// it while the `child_cooperation` experiment is off.
-    pub fn withoutSessionCurrent(self: TopLevelRegistry) TopLevelRegistry {
+    /// The registry without `fx session current` and `fx session info`, as
+    /// help and completion show it while the `child_cooperation` experiment is
+    /// off.
+    pub fn withoutChildCooperation(self: TopLevelRegistry) TopLevelRegistry {
         var copy = self;
-        copy.exclude_session_current = true;
+        copy.exclude_child_cooperation = true;
         return copy;
     }
 
@@ -523,11 +524,16 @@ pub const TopLevelRegistry = struct {
     }
 
     pub fn specSubcommands(self: TopLevelRegistry, spec: PackedTopLevelSpec) []const PackedSubcommand {
-        const subcommands = self.subcommands[spec.subcommands_start..][0..spec.subcommands_len];
-        // `current` is the session command's last subcommand, so leaving it out takes no copy.
-        if (self.exclude_session_current and spec.kind == .session and subcommands.len > 0 and
-            std.mem.eql(u8, subcommands[subcommands.len - 1].name(self.blob), "current"))
-            return subcommands[0 .. subcommands.len - 1];
+        var subcommands = self.subcommands[spec.subcommands_start..][0..spec.subcommands_len];
+        // `current`, `info`, and `status` are the session command's last
+        // subcommands, so leaving them out takes no copy.
+        if (self.exclude_child_cooperation and spec.kind == .session) {
+            while (subcommands.len > 0) {
+                const last = subcommands[subcommands.len - 1].name(self.blob);
+                if (!std.mem.eql(u8, last, "current") and !std.mem.eql(u8, last, "info") and !std.mem.eql(u8, last, "status")) break;
+                subcommands = subcommands[0 .. subcommands.len - 1];
+            }
+        }
         return subcommands;
     }
 

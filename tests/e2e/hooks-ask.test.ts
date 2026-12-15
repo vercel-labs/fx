@@ -19,6 +19,7 @@ import {
 } from "./tmux-helpers";
 import { spawnFx } from "./fx-spawn";
 import { withoutCallDetails } from "./ask-tool-calls";
+import { PROVIDER_KEY_ERROR_MASKED, PROVIDER_KEY_MARK, providerKeyErrorResponse } from "./provider-key-error";
 
 // Hooks inside a real `fx ask` turn against a fake model. Each test checks what fx sent to the
 // model (the request bodies) and what it did (files on disk), not internal state.
@@ -2108,4 +2109,38 @@ describe("fx ask hooks report the mode the turn runs under", () => {
     expect(modes(child)).toEqual(["PreModelRequest auto", "SubagentStart auto", "SubagentStop auto"]);
     for (const payload of all.filter((payload) => payload.agent_id === undefined)) expect(payload.permission_mode).toBe("full-access");
   }, TIMEOUT * 2);
+});
+
+// A provider's error can quote the key it refused. A StopFailure hook is a program fx does not own,
+// so it gets the error with each key masked, whole or cut short (RULES.md R4.8).
+describe("fx ask StopFailure hooks and provider keys", () => {
+  test("a StopFailure hook gets the provider's error with every key it quotes masked", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const payloadPath = join(root.workspace, "stop-failure.json");
+    writeProjectHooks(root, { hooks: { StopFailure: [{ hooks: [{ type: "command", command: `cat > "${payloadPath}"` }] }] } });
+
+    const { result } = await ask(root, "Say hi.", [providerKeyErrorResponse()]);
+
+    expect(result.code).not.toBe(0);
+    const payload = JSON.parse(readFileSync(payloadPath, "utf8")) as { hook_event_name: string; status: number; error: string };
+    expect(payload.error).not.toContain(PROVIDER_KEY_MARK);
+    expect([payload.hook_event_name, payload.status, JSON.parse(payload.error).error.message]).toEqual(["StopFailure", 403, PROVIDER_KEY_ERROR_MASKED]);
+  }, TIMEOUT);
+
+  test("a StopFailure hook gets no start of a key that fx's 4096-byte clip of the error cuts", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const payloadPath = join(root.workspace, "stop-failure.json");
+    writeProjectHooks(root, { hooks: { StopFailure: [{ hooks: [{ type: "command", command: `cat > "${payloadPath}"` }] }] } });
+    // The provider quotes a key it cut short itself. Its cut marker `...`
+    // would let a mask find it, but fx's clip falls after the first dot.
+    const filler = "a".repeat(4096 - "vck_E2eStrad.".length - 1);
+    const body = `${filler} vck_E2eStrad... and more of the provider's text`;
+
+    const { result } = await ask(root, "Say hi.", [new Response(body, { status: 403 })]);
+
+    expect(result.code).not.toBe(0);
+    const payload = JSON.parse(readFileSync(payloadPath, "utf8")) as { hook_event_name: string; status: number; error: string };
+    expect([payload.hook_event_name, payload.status, payload.error.includes(PROVIDER_KEY_MARK), payload.error.includes("vck_")]).toEqual(["StopFailure", 403, false, false]);
+    expect(payload.error.startsWith(filler)).toBe(true);
+  }, TIMEOUT);
 });
