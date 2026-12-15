@@ -2846,13 +2846,15 @@ function turnView({ messageId, resumeRequest = null, start }) {
   const result = new Promise((resolve, reject) => { settle = { resolve, reject }; });
   void result.catch(() => {});
   const wake = () => { for (const waiter of waiters.splice(0)) waiter(); };
+  // `result` and the `turn_end` line of `readable` report a repeat alike.
+  const marked = (end) => (repeated ? { ...end, repeated: true } : end);
   const finish = (value, error) => {
     if (done) return;
     done = true;
     if (error) {
       failure = error;
       settle.reject(error);
-    } else settle.resolve(repeated ? { ...value, repeated: true } : value);
+    } else settle.resolve(marked(value));
     wake();
   };
   const started = start();
@@ -2874,7 +2876,7 @@ function turnView({ messageId, resumeRequest = null, start }) {
         // A turn that already ended still tells a viewer how, so a route
         // returning `readable` sends its outcome.
         const { messageId: _id, ...rest } = settled;
-        events.push({ type: "turn_end", messageId, ...rest });
+        events.push(marked({ type: "turn_end", messageId, ...rest }));
         return finish(settled);
       }
       // A view of a turn already running ranks from what came before it;
@@ -2913,7 +2915,7 @@ function turnView({ messageId, resumeRequest = null, start }) {
             id = event.messageId;
           }
           if (event.messageId !== id) continue;
-          events.push({ ...event, cursor });
+          events.push({ ...(event.type === "turn_end" ? marked(event) : event), cursor });
           wake();
           if (event.type === "turn_end") {
             if (gaveUp) clearTimeout(gaveUp);

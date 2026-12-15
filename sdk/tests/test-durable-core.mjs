@@ -823,6 +823,92 @@ test("a retry while its turn runs reports it repeated, as a retry after it ended
   }
 });
 
+// The turn's end in `readable` until it is read, or for at most 10 s.
+const readableEnd = async (turn) => {
+  const lines = await readLines(turn.readable, Infinity, 10_000, (read) => read.some((line) => line.type === "turn_end"));
+  return lines.find((line) => line.type === "turn_end");
+};
+
+// A route that returns a retry's `readable` sends the outcome its `result`
+// has, also while the turn runs.
+test("a retry while its turn runs sends repeated on its readable's turn_end, as on its result", async () => {
+  const agent = createAgent({ durability: await durabilityFor() });
+  try {
+    const session = agent.session();
+    const before = prompted.length;
+    const { holding, release } = holdStep("liveread-1");
+    const first = session.prompt("liveread", { messageId: "turn-liveread" });
+    await holding;
+    const live = session.prompt("liveread", { messageId: "turn-liveread" });
+    await live.accepted;
+    const liveEnd = readableEnd(live);
+    const firstEnd = readableEnd(first);
+    release();
+    const [ended, original] = await Promise.all([liveEnd, firstEnd]);
+    assert.equal(ended?.stopReason, "end_turn");
+    assert.equal(ended.repeated, true, "the retry's readable reports a repeat");
+    assert.equal((await live.result).repeated, true, "the retry's result reports a repeat");
+    assert.equal(original?.repeated, undefined, "the first send's readable is not a repeat");
+    assert.deepEqual(prompted.slice(before), ["turn-liveread"], "the turn ran once");
+  } finally {
+    await agent.close();
+  }
+});
+
+// Until a turn takes its id, the log cannot tell an earlier send that queued
+// the prompt from one that failed after storing it, so a retry then follows
+// the turn without `repeated`, as `FxTurnResult.repeated` says.
+test("a retry while its turn waits behind another follows it once, without repeated", async () => {
+  const agent = createAgent({ durability: await durabilityFor() });
+  try {
+    const session = agent.session();
+    const before = prompted.length;
+    const { holding, release } = holdStep("blocking-1");
+    const blocking = session.prompt("blocking", { messageId: "turn-blocking" });
+    await holding;
+    const waiting = session.prompt("waiting", { messageId: "turn-waiting" });
+    await waiting.accepted;
+    const retry = session.prompt("waiting", { messageId: "turn-waiting" });
+    await retry.accepted;
+    const retryEnd = readableEnd(retry);
+    release();
+    const [ended, first, result] = await Promise.all([retryEnd, waiting.result, retry.result, blocking.result]);
+    assert.equal(first.stopReason, "end_turn");
+    assert.equal(result.stopReason, "end_turn", "the retry reports the waiting turn's outcome");
+    assert.equal(result.repeated, undefined, "the turn had not started when the retry came");
+    assert.equal(ended?.repeated, undefined, "the retry's readable says the same");
+    assert.deepEqual(prompted.slice(before), ["turn-blocking", "turn-waiting"], "the waiting turn ran once");
+  } finally {
+    await agent.close();
+  }
+});
+
+// A retry whose signal had already aborted stores nothing and cancels
+// nothing, so it follows the turn an earlier send started as a repeat.
+test("a retry with an aborted signal while its turn runs follows it as a repeat, and cancels nothing", async () => {
+  const agent = createAgent({ durability: await durabilityFor() });
+  try {
+    const session = agent.session();
+    const before = prompted.length;
+    const { holding, release } = holdStep("liveabort-1");
+    const first = session.prompt("liveabort", { messageId: "turn-liveabort" });
+    await holding;
+    const retry = session.prompt("liveabort", { messageId: "turn-liveabort", signal: AbortSignal.abort() });
+    await retry.accepted;
+    const retryEnd = readableEnd(retry);
+    release();
+    const [ended, original, result] = await Promise.all([retryEnd, first.result, retry.result]);
+    assert.equal(original.stopReason, "end_turn", "the turn the retry followed was not cancelled");
+    assert.equal(original.repeated, undefined, "the first send is not a repeat");
+    assert.equal(result.stopReason, "end_turn");
+    assert.equal(result.repeated, true, "the retry's result reports a repeat");
+    assert.equal(ended?.repeated, true, "the retry's readable reports a repeat");
+    assert.deepEqual(prompted.slice(before), ["turn-liveabort"], "the turn ran once");
+  } finally {
+    await agent.close();
+  }
+});
+
 // A harness whose turns are one record each, with a checkpoint saved after
 // every turn, as fx's engine saves one once its records pass a size: the
 // session's checkpoints then go past every message id a checkpoint lists in
@@ -2433,6 +2519,7 @@ if (durabilityKind === "memory") {
     ]).finally(() => clearTimeout(timer));
     assert.equal(result.stopReason, "error");
     assert.equal(result.error.message, "no engine");
+    assert.equal(result.repeated, true, "the failure is the earlier send's turn, so the retry reports a repeat");
     await agent.close();
   });
 }
