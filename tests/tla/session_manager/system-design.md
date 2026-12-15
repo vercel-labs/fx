@@ -490,9 +490,10 @@ reused as ideas; no v1 code is shared.
     only the last two lines (`OpenTurnParts.tla` `OlderReads`).
   - A fork copies a line of `v` 2 as `v` 1, with a new checksum, so an older
     fx opens the fork. A fork, and a copy of a child, fails with
-    `UnsupportedVersion` at a source line of a version newer than the
-    manager reads, as a resume does, so it never writes such a line again
-    as a version it knows (`session.zig` `forkReads`).
+    `UnsupportedVersion` when a line of its source, before or after the
+    fork point or the child's cut, has a version newer than the manager
+    reads, as a resume does, so it never writes such a line again as a
+    version it knows (`session.zig` `forkReads`, `forkReadsRest`).
 - **Migration (D8, D16):** on every start with v2 as the default, during the
   one-release window, an fx background task converts every v1 session with
   at least one turn that isn't in v2 yet. It runs after startup and never on
@@ -1711,6 +1712,12 @@ only by quitting):
     every request saved before it. A resume or a fork reads the newest
     value; nothing replays a saved request into it, so a replay adds
     nothing, and each request the resumed turn sends again counts.
+  - **Gateway prices:** an AI Gateway request's price is the debit its
+    finish frame confirms, `gatewayCost`, surcharges included
+    (`src/gateway/gateway_charge.zig`); without one it is pending while its
+    generation id can still confirm one, and unavailable otherwise. A
+    request that a stop ends after its finish keeps a confirmed price
+    (`tests/tla/gateway_charge/GatewayCharge.tla` StopKeepsConfirmed).
   - **Older sessions:** a value with no `providers` keeps its totals
     unattributed: the first request this fx records starts an empty record,
     and the totals go on counting past it. A record of another version, or

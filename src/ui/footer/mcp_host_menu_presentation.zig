@@ -96,9 +96,9 @@ pub const Projection = struct {
         switch (p.state.screen) {
             .list => {
                 if (p.reloading) return true;
-                var buf: [256]menu.Row = undefined;
-                for (menu.viewOf(&p.state, p.rows, p.filter, p.tools, &buf).rows) |r| {
-                    if (loads(r)) return true;
+                const kept = menu.listKeeps(p.rows, p.filter);
+                for (p.rows, 0..) |r, position| {
+                    if (kept.keeps(position) and loads(r)) return true;
                 }
                 return false;
             },
@@ -169,8 +169,7 @@ pub fn menuRowCount(alloc: Allocator, p: Projection, width: u16, budget: u16) !u
     const wanted: usize = switch (p.state.screen) {
         .list => blk: {
             // Every server's lines, filtered or not, so typing never shrinks the list.
-            var buf: [256]menu.Row = undefined;
-            const shown = @max(listLines(menu.viewOf(&p.state, p.rows, "", p.tools, &buf)), 1);
+            const shown = @max(listLinesOf(p.rows.len, attentionCount(p.rows)), 1);
             break :blk 1 + (if (p.rows.len == 0) 2 else shown) + @as(usize, @intFromBool(p.notes > 0)) + @as(usize, @intFromBool(p.reloading));
         },
         .server => if (p.openRow()) |r| try serverRows(alloc, p, r, width) else 1,
@@ -289,13 +288,24 @@ fn signInLinkRow(alloc: Allocator, url: []const u8, width: u16) !Row {
 /// the servers that need attention, and a blank line between them and the
 /// servers that work after them.
 fn listLines(v: menu.View) usize {
-    return v.rows.len + extraLines(v);
+    return listLinesOf(v.rows.len, v.attention_len);
+}
+
+/// The list's lines for `servers` servers, `attention` of which need attention.
+fn listLinesOf(servers: usize, attention: usize) usize {
+    return servers + extraLines(servers, attention);
 }
 
 /// The heading, and the blank line when servers that work follow.
-fn extraLines(v: menu.View) usize {
-    if (v.attention_len == 0) return 0;
-    return if (v.attention_len < v.rows.len) 2 else 1;
+fn extraLines(servers: usize, attention: usize) usize {
+    if (attention == 0) return 0;
+    return if (attention < servers) 2 else 1;
+}
+
+fn attentionCount(rows: []const menu.Row) usize {
+    var count: usize = 0;
+    for (rows) |r| count += @intFromBool(menu.needsAttention(r.status));
+    return count;
 }
 
 /// The list line the `i`th row of `v` is on.
@@ -311,11 +321,11 @@ fn rowOfLine(v: menu.View, line: usize) ?usize {
     return if (line <= v.attention_len) line - 1 else line - 2;
 }
 
-/// What every row of a frame draws from, prepared once for the frame: a
-/// separate confirmation's lines, or a server screen with its waiting
-/// address wrapped. The list needs nothing.
+/// What every row of a frame draws from, prepared once for the frame: the
+/// list's servers after the filter, a separate confirmation's lines, or a
+/// server screen with its waiting address wrapped.
 const FrameText = union(enum) {
-    list,
+    list: ListFrame,
     /// Null when the open server is gone.
     server: ?ServerScreen,
     confirm: []const ConfirmLine,
@@ -323,10 +333,22 @@ const FrameText = union(enum) {
     /// The text is in `arena`.
     fn prepare(arena: Allocator, p: Projection, width: u16) !FrameText {
         if (!hasTitleGap(p)) return .{ .confirm = try confirmLines(arena, p, width) };
-        if (p.state.screen == .list) return .list;
+        if (p.state.screen == .list) {
+            const view = menu.viewOf(&p.state, p.rows, p.filter, p.tools, try arena.alloc(menu.Row, p.rows.len));
+            return .{ .list = .{ .view = view, .status_width = try statusWidth(arena, view.rows, width) } };
+        }
         const r = p.openRow() orelse return .{ .server = null };
         return .{ .server = try p.screen(arena, r, width) };
     }
+};
+
+/// The list as one frame draws it, prepared once for all its rows.
+const ListFrame = struct {
+    /// Every server the filter keeps, the same list the keys move in
+    /// (`hostMenuKey`), so the row drawn selected is the one Enter opens.
+    view: menu.View,
+    /// The status column's width, the same on every row (`statusWidth`).
+    status_width: usize,
 };
 
 fn composeRow(alloc: Allocator, p: Projection, index: u16, width: u16, row_count: u16) !Row {
@@ -343,7 +365,7 @@ fn composeRowFrom(alloc: Allocator, arena: Allocator, p: Projection, text: Frame
     const shifted = if (index > 1) index - 1 else index;
     return switch (text) {
         .confirm => |lines| confirmRowFrom(alloc, arena, p, lines, index, width, row_count),
-        .list => if (index == 1) .empty else listRow(alloc, arena, p, shifted, width, row_count - 1),
+        .list => |list| if (index == 1) .empty else listRow(alloc, arena, p, list, shifted, width, row_count - 1),
         .server => |s| if (index == 1) .empty else serverRow(alloc, arena, p, s orelse return .empty, shifted, width, row_count - 1),
     };
 }
@@ -363,7 +385,7 @@ pub fn composeRows(alloc: Allocator, p: Projection, width: u16, row_count: u16) 
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const text: FrameText = if (row_count > 0 and width > 0 and p.active()) try FrameText.prepare(arena, p, width) else .list;
+    const text: FrameText = if (row_count > 0 and width > 0 and p.active()) try FrameText.prepare(arena, p, width) else .{ .list = .{ .view = .{ .rows = &.{} }, .status_width = 0 } };
     while (made < row_count) : (made += 1) rows[made] = try composeRowFrom(alloc, arena, p, text, made, width, row_count);
     return rows;
 }
@@ -383,9 +405,8 @@ fn listHeading(alloc: Allocator, name: []const u8, width: u16) !Row {
     return row;
 }
 
-fn listRow(alloc: Allocator, arena: Allocator, p: Projection, index: u16, width: u16, row_count: u16) !Row {
-    var buf: [256]menu.Row = undefined;
-    const view = menu.viewOf(&p.state, p.rows, p.filter, p.tools, &buf);
+fn listRow(alloc: Allocator, arena: Allocator, p: Projection, list: ListFrame, index: u16, width: u16, row_count: u16) !Row {
+    const view = list.view;
     const rows = view.rows;
     if (index == 0) return title(alloc, "MCP servers", width);
     const has_note = p.notes > 0;
@@ -411,7 +432,7 @@ fn listRow(alloc: Allocator, arena: Allocator, p: Projection, index: u16, width:
     if (line >= listLines(view)) return .empty;
     const i = rowOfLine(view, line) orelse
         return if (line == 0) listHeading(alloc, "Needs attention", width) else .empty;
-    return serverListRow(alloc, arena, rows[i], i == selected, width, try statusWidth(arena, rows, width), p.marker_phase);
+    return serverListRow(alloc, arena, rows[i], i == selected, width, list.status_width, p.marker_phase);
 }
 
 /// The row under the servers while a changed config loads: fx's working
@@ -449,6 +470,7 @@ fn statusStart(width: u16) usize {
 fn statusWidth(arena: Allocator, rows: []const menu.Row, width: u16) !usize {
     const start = statusStart(width);
     if (width < 64) return @as(usize, width) -| start;
+    if (builtin.is_test) test_status_width_scans += 1;
     var want: usize = 22;
     for (rows) |r| {
         const marker_width = if (loads(r)) row_text.loading_marker_width else 0;
@@ -458,6 +480,9 @@ fn statusWidth(arena: Allocator, rows: []const menu.Row, width: u16) !usize {
     const room = @as(usize, width) -| start -| (2 + 7);
     return @min(want, @max(room, 22));
 }
+
+/// Test builds only: how many times `statusWidth` read every row's status.
+var test_status_width_scans: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
 
 /// A server on its way to ready, to its first tools, or to a login: its status
 /// shows fx's working marker.
@@ -913,8 +938,7 @@ pub fn hintVariants(p: Projection) []const []const u8 {
 
 /// The servers the list shows after the composer's filter.
 fn shownServerCount(p: Projection) usize {
-    var buf: [256]menu.Row = undefined;
-    return menu.viewOf(&p.state, p.rows, p.filter, p.tools, &buf).rows.len;
+    return menu.listKeeps(p.rows, p.filter).count();
 }
 
 fn serverHints(p: Projection) []const []const u8 {
@@ -1070,6 +1094,104 @@ test "a long list scrolls to a selection below the servers that need attention" 
     try testing.expect(std.mem.startsWith(u8, last[(std.mem.findScalarLast(u8, last, '\n') orelse 0) + 1 ..], "  srv07 "));
 }
 
+/// The server the list draws selected, as `composeRows` draws it.
+fn drawnSelection(p: Projection, width: u16) ![]const u8 {
+    const rows = try composeRows(testing.allocator, p, width, try menuRowCount(testing.allocator, p, width, max_inline_rows));
+    defer {
+        for (rows) |*row| row.deinit(testing.allocator);
+        testing.allocator.free(rows);
+    }
+    for (rows) |row| {
+        // A server's row opens with its style; the heading opens with its indent.
+        if (!std.mem.startsWith(u8, row.items, ui_render.selected_completion_style)) continue;
+        const text = try stripped(row.items);
+        const name = std.mem.trimStart(u8, text, " ");
+        for (p.rows) |r| {
+            if (std.mem.startsWith(u8, name, r.status.name) and (name.len == r.status.name.len or name[r.status.name.len] == ' ')) return r.status.name;
+        }
+    }
+    return error.NoSelectedRow;
+}
+
+test "past 256 servers, the row the list draws selected is the one Enter opens" {
+    // In config order s000 to s255, then aaa, which sorts first.
+    const count = 257;
+    const rows = try testing.allocator.alloc(menu.Row, count);
+    defer testing.allocator.free(rows);
+    const names = try testing.allocator.alloc([4]u8, count);
+    defer testing.allocator.free(names);
+    for (rows, names, 0..) |*r, *n, i| {
+        const name = if (i == count - 1) "aaa" else try std.mem.print(n, "s{d:0>3}", .{i});
+        r.* = .{ .status = testStatus(name, .waiting_for_approval) };
+    }
+    // The keys see every server, as `hostMenuKey` does.
+    const keys_buf = try testing.allocator.alloc(menu.Row, count);
+    defer testing.allocator.free(keys_buf);
+    var p: Projection = .{ .rows = rows };
+    for ([_]usize{ 0, 1, 255 }) |downs| {
+        menu.open(&p.state);
+        for (0..downs) |_| _ = menu.press(&p.state, menu.viewOf(&p.state, rows, "", .loading, keys_buf), .down);
+        const drawn = try drawnSelection(p, 88);
+        var state = p.state;
+        const opened = switch (menu.press(&state, menu.viewOf(&state, rows, "", .loading, keys_buf), .enter)) {
+            .open => |name| name,
+            else => return error.TestUnexpectedResult,
+        };
+        try testing.expectEqualStrings(opened, drawn);
+    }
+    // The list counts, shows, and blinks every server the filter keeps.
+    menu.open(&p.state);
+    p.filter = "aaa";
+    try testing.expectEqualStrings("aaa", try drawnSelection(p, 88));
+    try testing.expectEqualStrings("↑↓ navigate     enter open     esc close", hintVariants(p)[0]);
+    p.filter = "";
+    try testing.expect(!p.showsLoading());
+    rows[count - 1].status.state = .connecting;
+    try testing.expect(p.showsLoading());
+}
+
+test "the list's height counts every server's lines without allocating" {
+    // Every third server needs attention: s000, s003, and on to s297.
+    const count = 300;
+    var rows: [count]menu.Row = undefined;
+    var names: [count][4]u8 = undefined;
+    for (&rows, &names, 0..) |*r, *n, i| {
+        r.* = .{ .status = testStatus(try std.mem.print(n, "s{d:0>3}", .{i}), if (i % 3 == 0) .waiting_for_approval else .ready) };
+    }
+    const Case = struct { rows: []const menu.Row, height: u16 };
+    const cases = [_]Case{
+        // The title, its gap, the heading, and the server.
+        .{ .rows = rows[0..1], .height = 4 },
+        .{ .rows = rows[1..3], .height = 4 },
+        // The heading and the blank line between the groups.
+        .{ .rows = &rows, .height = 2 + count + 2 },
+    };
+    for (cases) |case| {
+        // A filter never shrinks the list.
+        var p: Projection = .{ .rows = case.rows, .filter = "s1" };
+        menu.open(&p.state);
+        var failing: std.testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+        try testing.expectEqual(case.height, try menuRowCount(failing.allocator(), p, 88, 400));
+        try testing.expectEqual(@as(usize, 0), failing.allocations);
+    }
+}
+
+test "a frame measures the status column once for all its rows" {
+    const count = 20;
+    var rows: [count]menu.Row = undefined;
+    var names: [count][3]u8 = undefined;
+    for (&rows, &names, 0..) |*r, *n, i| r.* = .{ .status = testStatus(try std.mem.print(n, "s{d:0>2}", .{i}), .ready) };
+    var p: Projection = .{ .rows = &rows };
+    menu.open(&p.state);
+    test_status_width_scans = 0;
+    const drawn = try composeRows(testing.allocator, p, 88, max_inline_rows);
+    defer {
+        for (drawn) |*row| row.deinit(testing.allocator);
+        testing.allocator.free(drawn);
+    }
+    try testing.expectEqual(@as(usize, 1), test_status_width_scans);
+}
+
 test "an idle server's row and screen say its saved login, as fx mcp list does" {
     var plain = testStatus("plain", .idle);
     plain.signed_in = true;
@@ -1154,6 +1276,12 @@ test "a refused tool list shows whole in the list where the row has room, and in
     try testing.expect(std.mem.find(u8, narrow, "ready · 3 tools") == null);
     try testing.expect(std.mem.find(u8, narrow, "newer list refused") != null);
     try testing.expect(std.mem.find(u8, narrow, "\u{2026}") == null);
+
+    // A filter that keeps no long row takes the column back to its 22.
+    p.filter = "plain";
+    const filtered = try render(p, 88);
+    defer testing.allocator.free(filtered);
+    try testing.expectEqualStrings("  plain                   idle                    profile", rowOfServer(filtered, "plain").?);
 
     // A view with no long row keeps its 22 columns.
     const quiet = [_]menu.Row{.{ .status = plain }};

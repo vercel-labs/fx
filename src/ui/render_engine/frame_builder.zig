@@ -8,6 +8,7 @@ const frame_scroll_plan = @import("frame_scroll_plan.zig");
 const frame_surface = @import("frame_surface.zig");
 const paint_plan = @import("paint_plan.zig");
 const terminal_diff = @import("terminal_diff.zig");
+const build_checkpoint = @import("build_checkpoint.zig");
 const transcript_blocks = @import("transcript_blocks.zig");
 const ui_observer = @import("ui_observer.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
@@ -70,6 +71,8 @@ pub const BuildFrameOptions = struct {
     keep_terminal_background: bool = false,
     trace_counters: ?*TraceCounters = null,
     observation: ?FrameObservation = null,
+    /// `terminal_diff.FrameCommitInput.checkpoint`.
+    checkpoint: ?*build_checkpoint.BuildCheckpoint = null,
 };
 
 pub const FrameObservation = struct {
@@ -138,6 +141,7 @@ pub fn buildAndFlushFrame(
     try surface.validate();
     const result = try terminal_diff.flushFrame(.{
         .previous = shadow,
+        .checkpoint = options.checkpoint,
         .surface = &surface,
         .repaint_window = repaint_window,
         .synchronized_update = plan.synchronized_update,

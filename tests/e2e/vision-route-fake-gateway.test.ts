@@ -21,7 +21,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, REPO_ROOT, runFx } from "../evals/eval-helpers";
 import { jpegHeader, jpegPixelSize, paddedPng, solidPng, storedScreenshotPng } from "./fixtures/image-encoding";
-import { fakeGatewaySse, fakeGatewayTitleDefault, hasEmptyComposer, startDynamicFakeGateway, TITLE_GENERATION_MARKER, TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
+import { fakeGatewaySse, fakeGatewayTitleDefault, hasEmptyComposer, startDynamicFakeGateway, TITLE_GENERATION_MARKER, TmuxSession, tmuxAvailable, shellQuote, droppedPath } from "./tmux-helpers";
 import { copyV1Fixture, rootSessionIds, savedText, sessionDir } from "./saved-sessions";
 import { withoutCallDetails } from "./ask-tool-calls";
 
@@ -778,8 +778,8 @@ describe("Vision route fake Gateway", () => {
           height: 50,
         });
         await session.waitForPane(hasEmptyComposer, TIMEOUT);
-        // A terminal pastes a copied screenshot's file path with its spaces escaped.
-        await session.pasteText(shotPath.replaceAll(" ", "\\ "));
+        // A terminal pastes a copied screenshot's file path with its spaces and quotes escaped.
+        await session.pasteText(droppedPath(shotPath));
         await session.waitForText("JPEG copy of", TIMEOUT);
         const draft = await session.captureFullScrollback();
         expect(draft).toContain("[Image 1]");
@@ -1665,7 +1665,7 @@ describe("Vision route fake Gateway", () => {
         });
         await session.waitForPane(hasEmptyComposer, TIMEOUT);
         await session.sendLiteral("/image ");
-        await session.pasteText(photoPath);
+        await session.pasteText(droppedPath(photoPath));
         const draft = await session.captureFullScrollback();
         expect(draft).toContain("[Image 1]");
         expect(draft).not.toContain("/image ");
@@ -1685,7 +1685,7 @@ describe("Vision route fake Gateway", () => {
         );
         expect(body).toContain("then read_file the copy.");
 
-        await session.pasteText(`/image ${photoPath}`);
+        await session.pasteText(`/image ${droppedPath(photoPath)}`);
         const secondDraft = await session.captureFullScrollback();
         expect(secondDraft).toContain("[Image 2]");
         expect(secondDraft).not.toContain("/image ");

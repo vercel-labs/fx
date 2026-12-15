@@ -4,6 +4,7 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const build_options = @import("build_options");
 const agents = @import("../agents/agents.zig");
 const composer_menu = @import("composer_menu.zig");
+const composer_clipboard = @import("composer_clipboard.zig");
 const ComposerMenu = composer_menu.ComposerMenu;
 const activity_status = @import("../output/activity_status.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
@@ -15,6 +16,7 @@ const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
 const app_hook_job_runtime = @import("app_hook_job_runtime.zig");
 const app_monitor_runtime = @import("app_monitor_runtime.zig");
 const app_trace_job_runtime = @import("app_trace_job_runtime.zig");
+const app_theme_runtime = @import("app_theme_runtime.zig");
 const monitor = @import("../monitor/monitor.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const app_bootstrap_runtime = @import("app_bootstrap_runtime.zig");
@@ -1916,7 +1918,7 @@ pub fn Handlers(comptime App: type) type {
                 try status_note.showOn(app, .{
                     .topic = "clipboard",
                     .tone = .@"error",
-                    .body = "Failed to copy to clipboard.",
+                    .body = composer_clipboard.copy_failed_note,
                 });
                 return;
             }
@@ -2650,10 +2652,10 @@ fn themeCatalog(app: anytype, held: *?themes.Catalog) !*const themes.Catalog {
     return &held.*.?;
 }
 
-/// `/theme <name>` applies a theme now and saves it as the `theme` setting,
-/// as `fx config set theme <name>` does. Bare `/theme` names the current
-/// theme and the choices. A theme file that does not load says why, and the
-/// current theme stays.
+/// `/theme <name>` applies a theme now, or once no finalize reads the theme,
+/// and saves it as the `theme` setting, as `fx config set theme <name>` does.
+/// Bare `/theme` names the current theme and the choices. A theme file that
+/// does not load says why, and the current theme stays.
 fn handleThemeCommand(app: anytype, rest: []const u8) !void {
     const App = @TypeOf(app.*);
     const value = std.mem.trim(u8, rest, " \t");
@@ -2674,40 +2676,90 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
         try app.writeDomainNotice(.{ .topic = "theme", .tone = .neutral, .body = body.written() }, true);
         return;
     };
-    if (parsed == .named) {
-        const result = try themes.check(app.alloc, parsed.named, ui_render.themeModeLight());
-        if (result != .loads) {
-            var held: ?themes.Catalog = null;
-            defer if (held) |*list| list.deinit();
-            const list = try themeCatalog(app, &held);
-            // The list also holds files whose name /theme cannot take.
-            const broken: ?themes.Broken = switch (result) {
-                .broken => |found| found,
-                else => broken: {
-                    // The list keeps such a name escaped.
-                    const escaped = try app.alloc.print("{f}", .{text_utils.terminalSafe(parsed.named)});
-                    defer app.alloc.free(escaped);
-                    break :broken if (list.find(escaped)) |entry| themes.brokenOf(entry) else null;
-                },
-            };
-            var body: std.Io.Writer.Allocating = .init(app.alloc);
-            defer body.deinit();
-            if (broken) |*found| {
-                try themes.writeBroken(&body.writer, found);
-                try body.writer.writeAll(", so ");
-                try themes.writeOutcome(&body.writer, try themes.shownValue(app.alloc, ui_render.themeModeLight()));
-                try body.writer.writeAll(" · fix the file, or pick another with /theme");
-            } else {
-                try body.writer.print("no theme named {f}; choose ", .{text_utils.terminalSafe(parsed.named)});
-                try themes.writeChoices(&body.writer, list);
-            }
-            try app.writeDomainNotice(.{ .topic = "", .tone = .@"error", .body = body.written() }, true);
+    if (parsed == .named and !try namedThemeLoads(app, parsed.named)) return;
+    if (comptime !@hasDecl(App, "applyThemeSetting")) return;
+
+    if (comptime @hasDecl(App, "sessionPickerOpenHoldsTheme")) {
+        if (app.sessionPickerOpenHoldsTheme()) {
+            // A finalize reads the theme on its worker, so the switch waits
+            // for it, as the terminal's and another surface's do
+            // (`tests/tla/session_picker/SessionOpen.tla` ThemeChange).
+            app.theme_sync.holdChoice(parsed.text());
+            debug_trace.logf("theme", "event=theme_choice_held reason=session_picker_open", .{});
+            try saveThemeChoice(app, parsed);
+            const held_body = try app.alloc.print("{f} · applies once the session open ends", .{text_utils.terminalSafe(parsed.text())});
+            defer app.alloc.free(held_body);
+            try status_note.showNamedOn(app, .{ .topic = "theme", .tone = .neutral, .body = held_body });
             return;
         }
     }
-    if (comptime !@hasDecl(App, "applyThemeSetting")) return;
-
     const named_applied = try app.applyThemeSetting(parsed.text());
+    try saveThemeChoice(app, parsed);
+    try reportThemeApplied(app, parsed, named_applied);
+}
+
+/// Applies the theme `/theme` chose while a finalize held the theme, once
+/// the hold ended (`main.zig` `collectThemeFacts`).
+pub fn applyHeldThemeChoice(app: anytype) !void {
+    const App = @TypeOf(app.*);
+    const choice = app.theme_sync.takeHeldChoice() orelse return;
+    const parsed = themes.parseValue(choice.text()) orelse return;
+    // The note that the choice waits ends with the hold, whatever comes of it.
+    if (comptime @hasField(App, "status_note")) {
+        app.status_note.clear();
+        app.shell.render_requests.request(.footer);
+    }
+    // A theme file can change while the choice waits.
+    if (parsed == .named and !try namedThemeLoads(app, parsed.named)) {
+        debug_trace.logf("theme", "event=theme_choice_refused reason=does_not_load", .{});
+        app_theme_runtime.Runtime(App).noteSettingsNaming(app, parsed.text()) catch |err| {
+            // The next settings check may say it again; nothing else depends on it.
+            debug_trace.logf("theme", "theme_settings_note_failed err={s}", .{@errorName(err)});
+        };
+        return;
+    }
+    debug_trace.logf("theme", "event=theme_choice_applied", .{});
+    const named_applied = try app.applyThemeSetting(parsed.text());
+    try reportThemeApplied(app, parsed, named_applied);
+}
+
+/// Whether the named theme `name` loads. When it does not, says why, and the
+/// current theme stays.
+fn namedThemeLoads(app: anytype, name: []const u8) !bool {
+    const result = try themes.check(app.alloc, name, ui_render.themeModeLight());
+    if (result == .loads) return true;
+    var held: ?themes.Catalog = null;
+    defer if (held) |*list| list.deinit();
+    const list = try themeCatalog(app, &held);
+    // The list also holds files whose name /theme cannot take.
+    const broken: ?themes.Broken = switch (result) {
+        .broken => |found| found,
+        else => broken: {
+            // The list keeps such a name escaped.
+            const escaped = try app.alloc.print("{f}", .{text_utils.terminalSafe(name)});
+            defer app.alloc.free(escaped);
+            break :broken if (list.find(escaped)) |entry| themes.brokenOf(entry) else null;
+        },
+    };
+    var body: std.Io.Writer.Allocating = .init(app.alloc);
+    defer body.deinit();
+    if (broken) |*found| {
+        try themes.writeBroken(&body.writer, found);
+        try body.writer.writeAll(", so ");
+        try themes.writeOutcome(&body.writer, try themes.shownValue(app.alloc, ui_render.themeModeLight()));
+        try body.writer.writeAll(" · fix the file, or pick another with /theme");
+    } else {
+        try body.writer.print("no theme named {f}; choose ", .{text_utils.terminalSafe(name)});
+        try themes.writeChoices(&body.writer, list);
+    }
+    try app.writeDomainNotice(.{ .topic = "", .tone = .@"error", .body = body.written() }, true);
+    return false;
+}
+
+/// Saves `/theme`'s choice as the `theme` setting, and says what keeps it
+/// from showing now or at the next start.
+fn saveThemeChoice(app: anytype, parsed: themes.Value) !void {
+    const App = @TypeOf(app.*);
     // A host that owns configuration, such as a browser, has no settings
     // file, so the theme lasts for this session there.
     if (comptime !runtime_profile.allows(App, .js_host_config)) {
@@ -2731,11 +2783,14 @@ fn handleThemeCommand(app: anytype, rest: []const u8) !void {
         defer app.alloc.free(env_body);
         try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = env_body }, true);
     }
+}
 
+/// Says which theme `/theme`'s choice shows now.
+fn reportThemeApplied(app: anytype, parsed: themes.Value, named_applied: bool) !void {
     if (parsed == .named and !named_applied) {
         // fx applies a named theme only in a terminal of its own mode.
         const mode = if (shared_theme.current().light) "light" else "dark";
-        const body = try app.alloc.print("{f} · not a {s} theme, so fx shows its own colors in this {s} terminal", .{ text_utils.terminalSafe(value), mode, mode });
+        const body = try app.alloc.print("{f} · not a {s} theme, so fx shows its own colors in this {s} terminal", .{ text_utils.terminalSafe(parsed.named), mode, mode });
         defer app.alloc.free(body);
         try app.writeDomainNotice(.{ .topic = "theme", .tone = .warning, .body = body }, true);
         return;
@@ -3667,8 +3722,8 @@ test "skills install groups command notice fragments for entry replay" {
 
     const rendered = try transcript_runtime.renderEntriesToBytes(alloc, app.shell.notebook.entries.items, 80, .{});
     defer alloc.free(rendered);
-    try std.testing.expect(std.mem.startsWith(u8, rendered, "* skills: Installing from "));
-    try std.testing.expect(std.mem.find(u8, rendered, "\n\n* skills: Installed: root-skill") != null);
+    try std.testing.expect(std.mem.startsWith(u8, rendered, "» skills: Installing from "));
+    try std.testing.expect(std.mem.find(u8, rendered, "\n\n» skills: Installed: root-skill") != null);
     try std.testing.expect(std.mem.endsWith(u8, rendered, "  Installed: nested-skill"));
 }
 

@@ -2,6 +2,7 @@ const std = @import("std");
 const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const observation = @import("../../core/agent/runtime/observation.zig");
 const question_answer = @import("../../core/agent/question_answer.zig");
+const question_form = @import("../../core/agent/question_form.zig");
 const question_prompt = @import("../../core/agent/question_prompt.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const core_types = @import("../../core/shared/types.zig");
@@ -24,7 +25,18 @@ pub const cancel_sentinel = "(user cancelled the question)";
 pub const sent_to_parent_text = "fx sent your question to your parent, not to the user. Its answer arrives as a message from your parent, which starts your next turn once this one ends. End this turn now with a short status, unless other work in your task does not need the answer.";
 const not_sent_lead = "fx could not send your question to your parent: ";
 const not_sent_tail = " Decide from your task, or end your turn with the question as your report.";
-pub const not_available_sentinel = "(ask_user_question is only available in the interactive shell; ask the user freeform instead)";
+/// What a call reads where no one can answer it, such as `fx ask`, which
+/// does not offer the tool: from a session saved where it was offered, or a
+/// model that calls it anyway.
+pub const no_answer_route_text = "ask_user_question is not available in this run: no person or parent can answer a question here. Do not call it again. Decide from your task, or end your turn and ask your question in plain text in your final reply.";
+/// What a call reads when the person gave no answer in the time the host
+/// waits for one.
+pub const timed_out_text = "The user did not answer your question in time. Decide from your task, or end your turn and ask your question in plain text in your final reply.";
+/// What a call reads when the host's form cannot show its questions in full.
+pub const too_long_text = std.fmt.comptimePrint(
+    "Your questions are too long to show the user in full, so fx did not ask them. Ask again with each question and option label at most {d} bytes, and all questions with their option descriptions at most {d} bytes.",
+    .{ question_form.max_title_bytes, question_form.max_message_bytes },
+);
 
 const invalid_args_sentinel = "(ask_user_question: invalid arguments; provide {questions})";
 const question_count_sentinel = std.fmt.comptimePrint(
@@ -177,7 +189,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     const input = erased.as(Input);
     if (ctx.questions_go_to_parent) return askParent(ctx, input.args_json);
     const request = ctx.ask_question_batch orelse {
-        return .{ .success = try ctx.allocator.dupe(u8, not_available_sentinel) };
+        return .{ .failure = try ctx.allocator.dupe(u8, no_answer_route_text) };
     };
     const output = executeWithRequester(ctx.allocator, ctx.scratch_allocator, input.args_json, .{
         .observer = ctx.observer,
@@ -187,6 +199,8 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
         .request = request,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.QuestionTimedOut => return .{ .failure = try ctx.allocator.dupe(u8, timed_out_text) },
+        error.QuestionsTooLong => return .{ .failure = try ctx.allocator.dupe(u8, too_long_text) },
         else => return tool_result_errors.failureForError(ctx, try fmt_rt.allocPrint(ctx.allocator, "ask_user_question failed: {s}", .{@errorName(err)}), err),
     };
     return .{ .success = output };
@@ -245,7 +259,7 @@ fn writeParentQuestion(writer: *std.Io.Writer, entries: []const core_types.Quest
             try writer.writeAll("\n");
         }
     }
-    try writer.writeAll("\nAnswer with the subagent tool: action \"message\" to me, with the answer. If only the user can answer, ask the user with ask_user_question and tell them who asks and why, then send me their answer.");
+    try writer.writeAll("\nAnswer with the subagent tool: action \"message\" to me, with the answer. If only the user can answer, ask the user, with ask_user_question if you have it, and tell them who asks and why, then send me their answer.");
 }
 
 /// The caller owns the returned text, allocated in `result_alloc`. The parsed
@@ -418,6 +432,17 @@ test "validate refuses a field outside the schema in the batch, a question, or a
             try std.testing.expectEqual(@as(?[]u8, null), reason);
         }
     }
+}
+
+/// Whether `args_json` is a question batch this tool would ask, by the same
+/// rules. Scratch memory comes from `arena`.
+pub fn validBatch(arena: Allocator, args_json: []const u8) Allocator.Error!bool {
+    var position: ParsePosition = .{};
+    _ = parseQuestionBatch(arena, args_json, &position) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return true;
 }
 
 /// Parses the batch into `arena`. On a question or option error, `position`
@@ -1410,25 +1435,48 @@ test "ask_user_question validation rejects legacy permission references before p
     try std.testing.expectEqualStrings(legacy_permission_request_sentinel, failure);
 }
 
-test "ask_user_question noninteractive returns sentinel before parsing" {
+test "ask_user_question with no one to answer fails before parsing, and one the user leaves too long or the form cannot show fails with why" {
     const alloc = std.testing.allocator;
-    const decoded = try decode(.{ .allocator = alloc }, "not-json");
-    const input = switch (decoded) {
-        .failure => |body| {
-            defer alloc.free(body);
-            return error.TestExpectedEqual;
-        },
-        .input => |owned| owned,
+    const Late = struct {
+        fn request(_: ?*anyopaque, _: Allocator, _: []const core_types.QuestionBatchEntry) anyerror!?[][]u8 {
+            return error.QuestionTimedOut;
+        }
     };
-    defer input.deinit(alloc);
+    const TooLong = struct {
+        fn request(_: ?*anyopaque, _: Allocator, _: []const core_types.QuestionBatchEntry) anyerror!?[][]u8 {
+            return error.QuestionsTooLong;
+        }
+    };
+    const cases = [_]struct { args: []const u8, ctx: tool_dispatch.DispatchContext, says: []const u8 }{
+        .{ .args = "not-json", .ctx = .{ .allocator = alloc }, .says = no_answer_route_text },
+        .{
+            .args = "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}",
+            .ctx = .{ .allocator = alloc, .ask_question_batch = Late.request },
+            .says = timed_out_text,
+        },
+        .{
+            .args = "{\"questions\":[{\"question\":\"Continue?\",\"options\":[{\"label\":\"Yes\"},{\"label\":\"No\"}]}]}",
+            .ctx = .{ .allocator = alloc, .ask_question_batch = TooLong.request },
+            .says = too_long_text,
+        },
+    };
+    for (cases) |case| {
+        const decoded = try decode(case.ctx, case.args);
+        const input = switch (decoded) {
+            .failure => |body| {
+                defer alloc.free(body);
+                return error.TestExpectedEqual;
+            },
+            .input => |owned| owned,
+        };
+        defer input.deinit(alloc);
 
-    const result = try call(.{ .allocator = alloc }, input);
-    defer result.deinit(alloc);
-
-    switch (result) {
-        .rich => return error.TestUnexpectedRichResult,
-        .success => |body| try std.testing.expectEqualStrings(not_available_sentinel, body),
-        .failure => return error.TestExpectedEqual,
+        const result = try call(case.ctx, input);
+        defer result.deinit(alloc);
+        switch (result) {
+            .failure => |body| try std.testing.expectEqualStrings(case.says, body),
+            else => return error.TestExpectedEqual,
+        }
     }
 }
 
@@ -1518,7 +1566,7 @@ test "a subagent's question goes to its parent as its message, with every option
     try std.testing.expectEqualStrings("parent", fixture.agent.?);
     try std.testing.expectEqualStrings(
         "I have a question for you. fx sends it to you instead of the user.\n\n1. What should I inspect?\n   - The open file: Name it.\n   - The workspace\n\n" ++
-            "Answer with the subagent tool: action \"message\" to me, with the answer. If only the user can answer, ask the user with ask_user_question and tell them who asks and why, then send me their answer.",
+            "Answer with the subagent tool: action \"message\" to me, with the answer. If only the user can answer, ask the user, with ask_user_question if you have it, and tell them who asks and why, then send me their answer.",
         fixture.sent.?,
     );
     try std.testing.expectEqualStrings(sent_to_parent_text, result.success);
