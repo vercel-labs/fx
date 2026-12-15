@@ -684,6 +684,38 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 4,
 );
 
+test.skipIf(!tmuxAvailable())(
+  "an instance whose turn fails while its subagent is on screen reports the error to the terminal",
+  async () => {
+    const mainStep = heldReply();
+    let mainAsked!: () => void;
+    const mainWaits = new Promise<void>((done) => (mainAsked = done));
+    await withSubagentRun(async (body) => {
+      if (!isMainRequest(body)) return sseText("alpha_done", "ALPHA_DONE");
+      if (!body.includes('"main_alpha"')) return sseToolCalls([messageSubagent("main_alpha", "alpha", "ALPHA_TASK")]);
+      // Main's turn still runs while the person moves to alpha. It then asks
+      // for one more step, past its step limit, so the turn fails.
+      mainAsked();
+      await mainStep.promise;
+      return sseToolCalls([{ id: `main_more_${body.length}`, tool: "shell", input: { request: { action: "run", command: "true" } } }]);
+    }, async (session, trace) => {
+      await session.sendText("RUN_USER go");
+      await mainWaits;
+      // Alpha's own record clears once its turn has ended and been applied.
+      await waitForTraceText(trace, (value) => SUBAGENT_CLEARED.test(value));
+      await showAgent(session, "alpha");
+      const offset = trace().length;
+      mainStep.release();
+      const ended = await waitForTraceText(trace, (value) => value.slice(offset).includes(STATUS_SETTLED));
+      const settled = traceLines(ended.slice(offset), STATUS_SETTLED);
+      // Main's turn failed, so the terminal hears "error", not "idle".
+      expect(settled).not.toEqual([]);
+      expect(settled.every((line) => line.includes("settled=error"))).toBe(true);
+    }, { env: { FX_MAX_AGENT_STEPS: "2" } });
+  },
+  TIMEOUT * 4,
+);
+
 // The safety reviewer's answer when it refuses the request, so no review completes.
 function reviewerRefuses(): Response {
   return new Response(JSON.stringify({ error: { message: "unauthorized" } }), { status: 401, headers: { "content-type": "application/json" } });
@@ -920,6 +952,100 @@ test.skipIf(!tmuxAvailable())(
       settings: { experimental: { monitor: true } },
       env: { FX_TEST_MONITOR_GAP_MS: "100", FX_TRACE_SCOPES: "notifications,program_status,worker" },
     });
+  },
+  TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a monitor event's turn that a person's message joined still plays its turn-end sound after a hard stop and resume",
+  async () => {
+    // Each wait is bounded, since a SIGKILL leaves the first monitor's command running.
+    const waitFor = (file: string) => `i=0; while [ ! -e ${file} ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done`;
+    const first = `${waitFor("go1")}; echo tick-1; ${waitFor("go2")}; exit 0`;
+    const second = `${waitFor("go3")}; exit 0`;
+    const fixture = createNotificationRoot(undefined, { experimental: { monitor: true } });
+    const tick = heldReply();
+    let tickAsked = false;
+    let resumed = false;
+    let killed = false;
+    let resumedBody = "";
+    let session: TmuxSession | null = null;
+    const gateway = startDynamicFakeGateway(async (body) => {
+      const latest = latestUserText(body);
+      if (latest.includes("RUN_USER again")) return sseText(`main_again_${body.length}`, "MAIN_AGAIN");
+      if (body.includes('"resumed_watch"')) return sseText(`main_resumed_${body.length}`, "MAIN_RESUMED_DONE");
+      if (body.includes("USER_STEER")) {
+        if (!resumed) {
+          // The person's message joined the monitor event's turn: stop fx
+          // before the reply, with no close and no save.
+          process.kill(session!.processPid(), "SIGKILL");
+          killed = true;
+          return sseText(`main_never_${body.length}`, "NEVER_SEEN");
+        }
+        resumedBody = body;
+        return sseToolCalls([{ id: "resumed_watch", tool: "monitor", input: { action: "start", command: second, label: "again" } }]);
+      }
+      if (latest.includes("tick-1")) {
+        tickAsked = true;
+        await tick.promise;
+        return sseText(`main_tick_${body.length}`, "MAIN_SAW_TICK");
+      }
+      if (!body.includes('"main_watch"')) {
+        return sseToolCalls([{ id: "main_watch", tool: "monitor", input: { action: "start", command: first, label: "steps" } }]);
+      }
+      return sseText(`main_watching_${body.length}`, "MAIN_WATCHING");
+    });
+    const firstTracePath = join(fixture.root, "trace-first.log");
+    const resumedTracePath = join(fixture.root, "trace-resumed.log");
+    const stderrPath = join(fixture.root, "stderr.log");
+    const env = (tracePath: string) => ({
+      ...notificationEnv(fixture.home, gateway, tracePath),
+      FX_PERMISSION_MODE: "full-access",
+      FX_TRACE_SCOPES: "notifications,program_status,worker",
+      FX_TEST_MONITOR_GAP_MS: "100",
+    });
+    const readTrace = (path: string) => () => (existsSync(path) ? readFileSync(path, "utf8") : "");
+    try {
+      session = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN), cwd: fixture.workspace, env: env(firstTracePath), remainOnExit: true, width: 120, height: 40,
+      });
+      await session.waitForComposer(TIMEOUT);
+      const firstTrace = readTrace(firstTracePath);
+      await session.sendText("RUN_USER watch");
+      await session.waitForReplyAndTurnEnd("MAIN_WATCHING", TIMEOUT);
+      writeFileSync(join(fixture.workspace, "go1"), "");
+      await waitForTraceText(firstTrace, () => tickAsked);
+      await session.sendText("USER_STEER what does the tick mean?");
+      await waitForTraceText(firstTrace, (value) =>
+        traceLines(value, "event=steering_admission").some((line) => line.includes("targeted=true")));
+      tick.release();
+      await waitForTraceText(firstTrace, () => killed);
+      await session.waitForPane(() => session!.paneStatus().dead, TIMEOUT);
+      await session.kill();
+
+      resumed = true;
+      writeFileSync(stderrPath, "");
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --continue`, cwd: fixture.workspace, env: env(resumedTracePath), stderrPath, width: 120, height: 40,
+      });
+      const resumedTrace = readTrace(resumedTracePath);
+      await session.waitForReplyAndTurnEnd("MAIN_RESUMED_DONE", TIMEOUT);
+      // The resumed turn answers the monitor's event and the person's message.
+      expect(resumedBody).toContain("tick-1");
+      expect(resumedBody).toContain("USER_STEER");
+      await session.waitForComposer(TIMEOUT);
+      const final = await endOneMoreTurn(session, resumedTrace);
+      // The resumed turn ended while its new monitor ran, and the person's
+      // message makes it theirs; then the turn after it.
+      expect(traceLines(final, MONITOR_CUE_DROPPED)).toEqual([]);
+      expect(traceLines(final, TURN_END_SOUND)).toHaveLength(2);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } finally {
+      for (const file of ["go2", "go3"]) writeFileSync(join(fixture.workspace, file), "");
+      if (session) await session.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
   },
   TIMEOUT * 4,
 );
