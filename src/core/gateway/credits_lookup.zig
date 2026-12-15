@@ -320,18 +320,27 @@ fn finishLeftForExit(lookup: *const Lookup, task: *Task) void {
 
 test "credits lookup cleanup after exit leaves a task the lookup still holds to its deinit, which frees it once" {
     if (builtin.single_threaded) return error.SkipZigTest;
-    var retired_fake: HeldCredits = .{};
+    // Runs on through its cancel, so the second start cannot find it ended
+    // and free it.
+    var retired_fake: HeldCredits = .{ .ignores_cancel = true };
     var running_fake: HeldCredits = .{};
     var lookup: Lookup = .{};
     defer lookup.deinit();
-    retired_fake.release();
-    running_fake.release();
+    // Before the deinit, which awaits the tasks, when a check fails first.
+    defer retired_fake.release();
+    defer running_fake.release();
 
     try std.testing.expectEqual(Start.started, try lookup.start(retired_fake.provider(), .{ .credential = null, .tenant = null }, null, 0));
     const retired_task = lookup.task.?;
     lookup.cancel();
     try std.testing.expectEqual(Start.started, try lookup.start(running_fake.provider(), .{ .credential = null, .tenant = null }, null, 1));
     const running_task = lookup.task.?;
+    try std.testing.expect(lookup.retired == retired_task);
+    // Both end first, and the cleanup must still leave them to the deinit.
+    retired_fake.release();
+    running_fake.release();
+    retired_task.done.waitUncancelable(io_mod.getIo());
+    running_task.done.waitUncancelable(io_mod.getIo());
 
     finishLeftForExit(&lookup, retired_task);
     finishLeftForExit(&lookup, running_task);
