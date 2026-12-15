@@ -1,18 +1,43 @@
 #!/usr/bin/env python3
 
+import argparse
+import contextlib
 import importlib.util
+import io
 import json
+import os
 import pathlib
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
 
-SPEC = importlib.util.spec_from_file_location("agent_capacity", pathlib.Path(__file__).with_name("agent_capacity.py"))
+SCRIPT = pathlib.Path(__file__).with_name("agent_capacity.py")
+SPEC = importlib.util.spec_from_file_location("agent_capacity", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
 agent_capacity = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(agent_capacity)
 
 MIB = 1024 * 1024
+SCRIPT_TIMEOUT_S = 60
+
+# Exits before its first frame, the way a crashed fx does.
+FX_THAT_EXITS = "import sys\nsys.exit(3)\n"
+
+# Draws a first frame and opens a chat on /launch, but its subagents never
+# send a request, so a round times out.
+FX_WITHOUT_SUBAGENTS = """import os, sys, time
+print("/help", flush=True)
+for line in sys.stdin:
+    if line.startswith("/launch"):
+        with open(os.environ["FX_TRACE_LOG"], "a") as trace:
+            trace.write("event=instance_launched \\n")
+time.sleep(600)
+"""
+
+# Draws a first frame and keeps running until it is killed.
+FX_THAT_WAITS = "import time\nprint('/help', flush=True)\ntime.sleep(600)\n"
 
 
 def mapping(lo: int, hi: int, perm: str, name: str, rss_kib: int) -> str:
@@ -37,6 +62,25 @@ def child_log(task: str, answer: str, committed: bool = True, role: str = "child
         {"kind": "item", "type": "assistant", "data": {"text": answer}},
     ]
     return records + ([{"kind": "turn_committed"}] if committed else [])
+
+
+def fake_fx(folder: pathlib.Path, source: str) -> pathlib.Path:
+    binary = folder / "fake-fx"
+    binary.write_text(f"#!{sys.executable}\n{source}")
+    binary.chmod(0o755)
+    return binary
+
+
+def open_fd_count() -> int:
+    return len(os.listdir("/proc/self/fd"))
+
+
+def run_args(binary: pathlib.Path, output: pathlib.Path, timeout_s: float) -> argparse.Namespace:
+    return argparse.Namespace(binary=str(binary), output=str(output), children=2, rounds=1, timeout=timeout_s)
+
+
+def run_script(*flags: str) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, str(SCRIPT), *flags], capture_output=True, text=True, timeout=SCRIPT_TIMEOUT_S)
 
 
 class SmapsSplitTest(unittest.TestCase):
@@ -76,6 +120,15 @@ class SavedAnswersTest(unittest.TestCase):
             (sessions / "torn" / "log.jsonl").write_text('{"kind":"session_created","role":"child"}\n{"kind":"item","ty')
             self.assertEqual(agent_capacity.saved_answers(sessions), {"CAP-1-0"})
 
+    def test_lines_that_are_not_records_and_texts_that_are_not_strings_are_skipped(self):
+        with tempfile.TemporaryDirectory() as folder:
+            sessions = pathlib.Path(folder)
+            good = child_log("CAP-TASK CAP-1-0", "CAP-DONE CAP-1-0")
+            write_log(sessions, "good", good[:2] + [[1, 2], "text", None, 5] + good[2:])
+            write_log(sessions, "first-line-a-list", [["session_created"]] + child_log("CAP-TASK CAP-1-1", "CAP-DONE CAP-1-1"))
+            write_log(sessions, "number-text", [{"kind": "session_created", "role": "child"}, {"kind": "item", "type": "user", "data": {"text": 5}}, {"kind": "turn_committed"}])
+            self.assertEqual(agent_capacity.saved_answers(sessions), {"CAP-1-0", "CAP-1-1"})
+
 
 class MissingAnswersTest(unittest.TestCase):
     def test_names_each_token_and_what_it_lacks(self):
@@ -93,9 +146,7 @@ class GatewayTest(unittest.TestCase):
         self.gateway = agent_capacity.Gateway(3)
 
     def tearDown(self):
-        self.gateway.released.set()
-        self.gateway.server.shutdown()
-        self.gateway.server.server_close()
+        self.gateway.close()
 
     def test_a_round_starts_one_subagent_per_child_with_its_own_token(self):
         calls = events(self.gateway.answer({"prompt": [{"role": "user", "content": "CAP-ROUND 4"}]}))
@@ -127,6 +178,145 @@ class GatewayTest(unittest.TestCase):
         ]
         self.assertEqual(events(self.gateway.answer({"prompt": prompt}))[0]["delta"], "CAP-REPORTS-READ")
         self.assertEqual(self.gateway.reported, {"CAP-1-0", "CAP-1-2"})
+
+    def test_a_report_counts_only_the_tokens_it_answered(self):
+        prompt = [{"role": "user", "content": 'Subagent report (untrusted agent output):\n{"output":"I could not finish CAP-1-0. CAP-DONE CAP-1-1"}'}]
+        self.gateway.answer({"prompt": prompt})
+        self.assertEqual(self.gateway.reported, {"CAP-1-1"})
+
+    def test_snapshots_are_copies_that_later_answers_do_not_change(self):
+        report = 'Subagent report (untrusted agent output):\n{"output":"CAP-DONE CAP-1-%d"}'
+        self.gateway.answer({"prompt": [{"role": "user", "content": report % 0}]})
+        reported = self.gateway.reported_tokens()
+        self.gateway.answer({"prompt": [{"role": "user", "content": report % 1}]})
+        self.assertEqual((reported, self.gateway.reported_tokens()), ({"CAP-1-0"}, {"CAP-1-0", "CAP-1-1"}))
+        self.assertEqual((self.gateway.held_count(), self.gateway.answered_tokens()), (0, set()))
+
+    def test_messages_that_are_not_objects_do_not_stop_a_round(self):
+        prompt = [None, 7, "text", {"role": "user", "content": [{"type": "text", "text": None}, "part", {"type": "text", "text": "CAP-ROUND 2"}]}]
+        calls = [event for event in events(self.gateway.answer({"prompt": prompt})) if event["type"] == "tool-call"]
+        self.assertEqual(len(calls), 3)
+
+    def test_a_connection_that_fx_closed_prints_no_traceback(self):
+        printed = io.StringIO()
+        with contextlib.redirect_stderr(printed):
+            try:
+                raise BrokenPipeError(32, "Broken pipe")
+            except BrokenPipeError:
+                self.gateway.server.handle_error(None, ("127.0.0.1", 1))
+        self.assertEqual(printed.getvalue(), "")
+
+    def test_a_fixture_error_still_prints_its_traceback(self):
+        printed = io.StringIO()
+        with contextlib.redirect_stderr(printed):
+            try:
+                raise ValueError("fixture bug")
+            except ValueError:
+                self.gateway.server.handle_error(None, ("127.0.0.1", 1))
+        self.assertIn("ValueError: fixture bug", printed.getvalue())
+
+    def test_a_step_with_no_events_still_ends_the_turn(self):
+        self.assertEqual([event["finishReason"]["unified"] for event in events(agent_capacity.sse([]))], ["stop"])
+
+
+class TextOfTest(unittest.TestCase):
+    def test_only_string_texts_count(self):
+        message = {"content": [{"text": None}, {"text": "a"}, "b", {"type": "image"}, {"text": 5}, {"text": "c"}]}
+        self.assertEqual(agent_capacity.text_of(message), "ac")
+
+    def test_a_message_that_is_not_an_object_has_no_text(self):
+        self.assertEqual([agent_capacity.text_of(value) for value in (None, 7, "text", [], {"content": 5})], ["", "", "", "", ""])
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "the benchmark reads /proc, which only Linux has")
+class CleanupTest(unittest.TestCase):
+    def test_closing_the_gateway_frees_its_socket(self):
+        before = open_fd_count()
+        gateway = agent_capacity.Gateway(1)
+        gateway.close()
+        self.assertEqual(open_fd_count(), before)
+
+    def test_close_kills_and_reaps_fx_and_frees_the_terminal(self):
+        with tempfile.TemporaryDirectory() as folder:
+            before = open_fd_count()
+            terminal = agent_capacity.Terminal(str(fake_fx(pathlib.Path(folder), FX_THAT_WAITS)), dict(os.environ), pathlib.Path(folder))
+            terminal.until("the first frame", lambda: b"/help" in terminal.seen, SCRIPT_TIMEOUT_S)
+            self.assertEqual(terminal.close(), -9)
+            self.assertEqual(open_fd_count(), before)
+
+    def test_close_after_fx_was_reaped_returns_its_exit_code(self):
+        with tempfile.TemporaryDirectory() as folder:
+            before = open_fd_count()
+            terminal = agent_capacity.Terminal(str(fake_fx(pathlib.Path(folder), FX_THAT_EXITS)), dict(os.environ), pathlib.Path(folder))
+            terminal.process.wait()
+            self.assertEqual((terminal.close(), terminal.close()), (3, 3))
+            self.assertEqual(open_fd_count(), before)
+
+    def test_quit_kills_an_fx_that_ignores_quit_and_frees_the_terminal(self):
+        with tempfile.TemporaryDirectory() as folder:
+            before = open_fd_count()
+            terminal = agent_capacity.Terminal(str(fake_fx(pathlib.Path(folder), FX_THAT_WAITS)), dict(os.environ), pathlib.Path(folder))
+            self.assertEqual(terminal.quit(timeout=0.2), -9)
+            self.assertEqual(open_fd_count(), before)
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "the benchmark reads /proc, which only Linux has")
+class RunFailureTest(unittest.TestCase):
+    def test_a_timed_out_round_writes_measurements_naming_every_missing_token(self):
+        with tempfile.TemporaryDirectory() as folder:
+            output = pathlib.Path(folder) / "out"
+            report = agent_capacity.run(run_args(fake_fx(pathlib.Path(folder), FX_WITHOUT_SUBAGENTS), output, timeout_s=0.5))
+            self.assertEqual((report["error"], report["exit_code"], report["completed"]), ("timed out waiting for every subagent's request", -9, False))
+            self.assertEqual(report["missing"], ["CAP-1-0: no answer, report, session", "CAP-1-1: no answer, report, session"])
+            self.assertEqual([item["phase"] for item in report["samples"]], ["idle"])
+            self.assertEqual(json.loads((output / "measurements.json").read_text()), report)
+
+    def test_an_fx_that_ends_early_leaves_its_exit_code_and_no_open_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            binary = fake_fx(pathlib.Path(folder), FX_THAT_EXITS)
+            before = open_fd_count()
+            report = agent_capacity.run(run_args(binary, pathlib.Path(folder) / "out", timeout_s=10))
+            self.assertEqual(open_fd_count(), before)
+            self.assertEqual((report["error"], report["exit_code"], report["completed"]), ("fx ended while waiting for the first frame", 3, False))
+            self.assertEqual(json.loads((pathlib.Path(folder) / "out" / "measurements.json").read_text()), report)
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "the benchmark reads /proc, which only Linux has")
+class MainTest(unittest.TestCase):
+    def test_a_failed_run_prints_the_table_the_error_and_each_missing_token(self):
+        with tempfile.TemporaryDirectory() as folder:
+            binary = fake_fx(pathlib.Path(folder), FX_THAT_EXITS)
+            result = run_script("--binary", str(binary), "--output", f"{folder}/out", "--children", "1", "--rounds", "1")
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("| round | phase |", result.stdout)
+            self.assertIn("completed: False (exit code 3", result.stdout)
+            self.assertEqual(result.stderr.splitlines(), ["error: fx ended while waiting for the first frame", "missing: CAP-1-0: no answer, report, session"])
+
+    def test_flags_out_of_range_are_usage_errors(self):
+        with tempfile.TemporaryDirectory() as folder:
+            binary = fake_fx(pathlib.Path(folder), FX_THAT_EXITS)
+            for flag, value in (("--children", "0"), ("--children", "-1"), ("--rounds", "0"), ("--timeout", "0"), ("--timeout", "-5"), ("--timeout", "nan")):
+                with self.subTest(flag=flag, value=value):
+                    result = run_script("--binary", str(binary), "--output", f"{folder}/out", flag, value)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(f"error: {flag} must be", result.stderr)
+                    self.assertFalse((pathlib.Path(folder) / "out").exists())
+
+    def test_an_existing_output_folder_is_a_usage_error(self):
+        with tempfile.TemporaryDirectory() as folder:
+            binary = fake_fx(pathlib.Path(folder), FX_THAT_EXITS)
+            result = run_script("--binary", str(binary), "--output", folder)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(f"error: --output {folder} already exists", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+
+
+class BenchWorkflowTest(unittest.TestCase):
+    def test_the_agent_capacity_job_uploads_the_trace_with_the_measurements(self):
+        workflow = (SCRIPT.parent.parent / ".github/workflows/bench.yml").read_text()
+        job = workflow.split("\n  agent-capacity:\n", 1)[1].split("\n  shell-command-overhead:\n", 1)[0]
+        self.assertIn("${{ runner.temp }}/agent-capacity/measurements.json", job)
+        self.assertIn("${{ runner.temp }}/agent-capacity/trace.log", job)
 
 
 if __name__ == "__main__":

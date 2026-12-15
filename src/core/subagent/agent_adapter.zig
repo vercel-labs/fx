@@ -598,7 +598,8 @@ pub fn childSystemPrompt(
     const base_prompt = if (profile) |value| try profiles.systemPrompt(alloc, value, base) else base;
     const with_role = try alloc.print(
         "{s}\n\n<subagent_role>\nYou are the subagent \"{s}\", started by \"{s}\". When work it gives you " ++
-            "ends, your output reaches it on its own as your report. To message it sooner, for example when the " ++
+            "ends, your output becomes your report, which reaches it on its own unless it asked to hear only of " ++
+            "failures. To message it sooner, for example when the " ++
             "user asks you to tell {s} something, call the subagent tool with action \"message\" and agent " ++
             "\"parent\", if you have that tool. Your questions go to {s}, never the user: ask_user_question sends " ++
             "them to it, and its answer comes back as a message.\n</subagent_role>",
@@ -1475,7 +1476,8 @@ test "a child's system prompt names it and who started it, then wraps the run's 
     defer arena.deinit();
     const role: Role = .{ .name = "reviewer", .parent = "main" };
     const expected_role = "<subagent_role>\nYou are the subagent \"reviewer\", started by \"main\". When work it " ++
-        "gives you ends, your output reaches it on its own as your report. To message it sooner, for example when " ++
+        "gives you ends, your output becomes your report, which reaches it on its own unless it asked to hear only " ++
+        "of failures. To message it sooner, for example when " ++
         "the user asks you to tell main something, call the subagent tool with action \"message\" and agent " ++
         "\"parent\", if you have that tool. Your questions go to main, never the user: ask_user_question sends " ++
         "them to it, and its answer comes back as a message.\n</subagent_role>";

@@ -172,7 +172,7 @@ while IFS= read -r -d '' path; do
     scripts/tests/test_macos_signing.py | scripts/tests/test_signed_macos.py | scripts/compare_signed_macos.py | \
       scripts/tests/__init__.py | scripts/tests/workflow_text.py | scripts/zig_verbose.py | \
       scripts/pgso/__init__.py | scripts/pgso/ir_cold_pre_minsize.py | scripts/pgso/linux.py | scripts/pgso/macos.py | \
-      scripts/pgso/model.py | scripts/pgso/pipeline.py | scripts/pgso/platforms.py | scripts/pgso/profile_supplement.py | \
+      scripts/pgso/model.py | scripts/pgso/outliner_suffix.py | scripts/pgso/pipeline.py | scripts/pgso/platforms.py | scripts/pgso/profile_supplement.py | \
       scripts/pgso/qualify.py | scripts/pgso/runner.py | scripts/pgso/toolchain.py)
       require "$path: the macOS signing tests run it" ;;
     # The build job runs the size report action's comparison script with macOS

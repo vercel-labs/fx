@@ -50,6 +50,7 @@ esac""")
         for name in (
             "opt",
             "llc",
+            "llvm-mc",
             "llvm-profdata",
             "llvm-ar",
             "llvm-nm",
@@ -262,6 +263,7 @@ esac""",
 
         self.assertEqual((self.llvm_bin / "llvm-link").resolve(), toolchain.llvm_link)
         self.assertEqual((self.llvm_bin / "llvm-split").resolve(), toolchain.llvm_split)
+        self.assertEqual((self.llvm_bin / "llvm-mc").resolve(), toolchain.llvm_mc)
 
     def test_discover_rejects_a_missing_llvm_split(self) -> None:
         (self.llvm_bin / "llvm-split").unlink()

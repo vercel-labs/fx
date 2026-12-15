@@ -73,15 +73,17 @@ pub const SemanticNotice = struct {
 };
 
 /// Status glyph leading every semantic notice, keyed by tone. Tool activity owns "●",
-/// so notices use other marks; "⚠" matches the status line's warning sign, and "*" avoids the footer's middot.
+/// so notices use other marks. A neutral notice leads with "»", a quiet mark
+/// that no other part of the screen uses, and a warning with "!". The renderer
+/// draws every glyph bold.
 pub fn noticeGlyph(tone: NoticeTone) []const u8 {
     return switch (tone) {
         .information => "i",
         .success => "✓",
-        .warning => "⚠",
+        .warning => "!",
         .@"error" => "✗",
         .cancelled => "⊘",
-        .neutral => "*",
+        .neutral => "»",
     };
 }
 
@@ -563,6 +565,11 @@ pub const ModelRecoveryAction = enum {
     delivering_response,
 };
 
+/// The most of a provider's own failure text fx keeps, cut by
+/// `text_utils.cutOutsideLinks`. It holds a whole provider message, such as
+/// OpenAI's `cyber_policy` refusal with its link, so the person reads all of it.
+pub const provider_failure_detail_max_bytes: usize = 600;
+
 pub const ModelFailureDiagnostic = struct {
     pub const max_bytes: usize = 256;
 
@@ -585,17 +592,9 @@ pub const ModelFailureDiagnostic = struct {
 
     pub fn init(text: []const u8) ModelFailureDiagnostic {
         var diagnostic: ModelFailureDiagnostic = .{};
-        if (text.len <= max_bytes) {
-            @memcpy(diagnostic.bytes[0..text.len], text);
-            diagnostic.len = @intCast(text.len);
-            return diagnostic;
-        }
-
-        const marker = "...";
-        const prefix = text_utils.utf8PrefixByBytes(text, max_bytes - marker.len);
-        @memcpy(diagnostic.bytes[0..prefix.len], prefix);
-        @memcpy(diagnostic.bytes[prefix.len .. prefix.len + marker.len], marker);
-        diagnostic.len = @intCast(prefix.len + marker.len);
+        const kept = text_utils.cutOutsideLinks(&diagnostic.bytes, text);
+        if (kept.ptr != @as([*]const u8, &diagnostic.bytes)) @memcpy(diagnostic.bytes[0..kept.len], kept);
+        diagnostic.len = @intCast(kept.len);
         return diagnostic;
     }
 
@@ -3234,6 +3233,8 @@ pub const ModelCompletion = struct {
     delivery_ambiguous: bool = false,
     provider_result_identity_failure: ?ProviderResultIdentityFailure = null,
     provider_failure_cause: ?ProviderFailureCause = null,
+    /// The provider's own words for the failure, at most
+    /// `provider_failure_detail_max_bytes`.
     provider_failure_detail: ?[]const u8 = null,
     /// Provider-owned opaque response items for the next stateless request in this turn.
     provider_state_json: ?[]const u8 = null,
@@ -3241,6 +3242,9 @@ pub const ModelCompletion = struct {
     /// The provider's own reason for `finish_reason`, for notices and traces.
     finish_reason_raw: ProviderFinishRaw = .{},
     usage: Usage = .{},
+    /// What the reply says the request cost. Only AI Gateway's stream
+    /// decoder sets it (`src/gateway/gateway_charge.zig`).
+    price: session_usage.Price = .unavailable,
 };
 
 pub fn validGatewayGenerationId(id: []const u8) bool {
