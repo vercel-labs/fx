@@ -54,6 +54,9 @@ pub const interactive_drain_budget_ns: i128 = 32 * std.time.ns_per_ms;
 pub const DrainAllowance = union(enum) {
     /// Events until this many nanoseconds pass; the first is always applied.
     budget_ns: i128,
+    /// Only events whose cost estimate fits in this many nanoseconds, the
+    /// first one too: an agent the pass does not guarantee an event.
+    fitting_ns: i128,
     /// No event this pass; the queue waits for a later one.
     none,
 };
@@ -62,6 +65,8 @@ pub const DrainAllowance = union(enum) {
 /// busy subagents cannot hold keys N times longer than one. The agent on
 /// screen and one hidden agent, which the caller rotates from pass to pass,
 /// still apply one event after it is spent, so no agent's queue stalls.
+/// Every other agent applies only events that fit in what is left, so N
+/// hidden agents cannot each start a costly event just before the deadline.
 pub const DrainPass = struct {
     deadline_ns: i128,
     screen_key: usize,
@@ -73,8 +78,9 @@ pub const DrainPass = struct {
 
     pub fn allowanceFor(self: DrainPass, now_ns: i128, agent_key: usize) DrainAllowance {
         const left_ns = self.deadline_ns - now_ns;
-        if (left_ns > 0) return .{ .budget_ns = left_ns };
-        if (agent_key == self.screen_key or agent_key == self.guaranteed_key) return .{ .budget_ns = 0 };
+        const guaranteed = agent_key == self.screen_key or agent_key == self.guaranteed_key;
+        if (guaranteed) return .{ .budget_ns = @max(left_ns, 0) };
+        if (left_ns > 0) return .{ .fitting_ns = left_ns };
         return .none;
     }
 };
@@ -137,7 +143,7 @@ pub fn guaranteedDrainIndex(waiting_count: usize, pass_number: u64) ?usize {
 test "a drain pass shares one budget and still lets the screen and one hidden agent apply an event" {
     const pass = DrainPass.begin(1_000, 32, 7, 9);
     try std.testing.expectEqual(DrainAllowance{ .budget_ns = 22 }, pass.allowanceFor(1_010, 7));
-    try std.testing.expectEqual(DrainAllowance{ .budget_ns = 22 }, pass.allowanceFor(1_010, 8));
+    try std.testing.expectEqual(DrainAllowance{ .fitting_ns = 22 }, pass.allowanceFor(1_010, 8));
     try std.testing.expectEqual(DrainAllowance{ .budget_ns = 0 }, pass.allowanceFor(1_032, 7));
     try std.testing.expectEqual(DrainAllowance{ .budget_ns = 0 }, pass.allowanceFor(1_040, 9));
     try std.testing.expectEqual(DrainAllowance.none, pass.allowanceFor(1_032, 8));
@@ -1464,6 +1470,7 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             switch (allowance) {
                 .budget_ns => |budget_ns| try tickWithDrainBudget(app, agent, event_handlers, budget_ns),
+                .fitting_ns => |budget_ns| try tickWithDrain(app, agent, event_handlers, .{ .fitting = budget_ns }),
                 .none => try tickWithDrain(app, agent, event_handlers, .none),
             }
         }
@@ -1480,6 +1487,8 @@ pub fn Runtime(comptime App: type) type {
         const Drain = union(enum) {
             /// Apply events, until the budget when there is one.
             events: ?i128,
+            /// Apply only events that fit in the budget, the first one too.
+            fitting: i128,
             none,
         };
 
@@ -1491,7 +1500,8 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             if (!try authorizeInteractiveAdmission(app, agent)) return;
             switch (drain) {
-                .events => |budget_ns| try drainEvents(app, agent, event_handlers, budget_ns),
+                .events => |budget_ns| try drainEvents(app, agent, event_handlers, budget_ns, true),
+                .fitting => |budget_ns| try drainEvents(app, agent, event_handlers, budget_ns, false),
                 // The loop must come back for the events at once.
                 .none => agent.worker.noteDrainDeferred(),
             }
@@ -1762,7 +1772,8 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        fn drainEvents(app: *App, agent: *AppAgent, handlers: WorkerEventHandlers, budget_ns: ?i128) !void {
+        /// `first_always`: the first event runs whatever its cost estimate.
+        fn drainEvents(app: *App, agent: *AppAgent, handlers: WorkerEventHandlers, budget_ns: ?i128, first_always: bool) !void {
             errdefer if (comptime @hasDecl(@TypeOf(agent.worker), "failPendingHistoryPublication")) {
                 agent.worker.failPendingHistoryPublication(error.HistoryPublicationDeliveryFailed);
             };
@@ -1801,11 +1812,13 @@ pub fn Runtime(comptime App: type) type {
             events: while (batch.claim()) |event| {
                 const event_kind = std.meta.activeTag(event);
                 const event_start_ns = io_mod.nanoTimestamp();
+                if ((!first_event or !first_always) and
+                    !eventFitsBudget(event_start_ns, deadline_ns, costs.estimate(event_kind)))
+                {
+                    try retainClaimedEventAndSuffixForBudget(agent, &batch);
+                    break :events;
+                }
                 if (!first_event) {
-                    if (!eventFitsBudget(event_start_ns, deadline_ns, costs.estimate(event_kind))) {
-                        try retainClaimedEventAndSuffixForBudget(agent, &batch);
-                        break :events;
-                    }
                     if (startsSegment(event)) {
                         batch.startSegmentAtClaimed();
                         interrupted_segment = segmentInterrupted(batch.segment.state, taken.cancelled_turn_id);
@@ -7280,6 +7293,26 @@ test "a drain leaves an event whose cost estimate the budget left cannot cover f
     const shown = try capture.joined();
     defer std.testing.allocator.free(shown);
     try std.testing.expectEqualStrings("a,b,c", shown);
+}
+
+test "an agent the pass does not guarantee starts no event that its share cannot cover" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    var capture = BudgetCapture{};
+    defer capture.deinit();
+    try queueBudgetEvents(&app, &.{ .{ .text = "a" }, .{ .text = "b" } });
+    const kind = std.meta.activeTag(app.main_agent.worker.events.pending()[0]);
+    const budget_ns: i128 = std.time.ns_per_s * 60;
+    app.drain_costs.observe(kind, 10 * budget_ns);
+
+    try Runtime(FakeApp).tickWithinAllowance(&app, (&app).agent(), capture.handlers(&app), .{ .fitting_ns = budget_ns });
+    try std.testing.expectEqual(@as(usize, 0), capture.texts.items.len);
+    try std.testing.expectEqual(@as(usize, 2), app.main_agent.worker.events.pending().len);
+    try std.testing.expect(app.main_agent.worker.takeDrainContinuationDue());
+
+    // A guaranteed allowance still applies the first event.
+    try Runtime(FakeApp).tickWithinAllowance(&app, (&app).agent(), capture.handlers(&app), .{ .budget_ns = budget_ns });
+    try std.testing.expectEqual(@as(usize, 1), capture.texts.items.len);
 }
 
 test "a time-bounded split keeps an earlier turn's tail when a later turn is cancelled" {
