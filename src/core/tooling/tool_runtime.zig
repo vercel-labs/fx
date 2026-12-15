@@ -1206,11 +1206,23 @@ fn authorizeBridgeBashTool(
     const state: *McpCallBridgeState = @ptrCast(@alignCast(raw));
     const ctx = state.runtime;
     if (bashToolAvailabilityRefusal(ctx, operation)) |why| return .{ .deny = why };
-    var call = try bridgeBashToolCall(ctx, arena, request_id, operation);
-    const hook_permission: permission_auto_classifier.HookPermission = switch (try runBridgePreToolUse(ctx, arena, call)) {
+    const original_call = try bridgeBashToolCall(ctx, arena, request_id, operation);
+    var effective_operation = operation;
+    var call = original_call;
+    const hook_permission: permission_auto_classifier.HookPermission = switch (try runBridgePreToolUse(ctx, arena, original_call)) {
         .deny => |why| return .{ .deny = why },
         .allow => |allowed| blk: {
-            call = allowed.updated_call;
+            if (!std.mem.eql(u8, allowed.updated_call.arguments_json, original_call.arguments_json)) {
+                switch (try bash_tool_requests.parseUpdatedRequest(arena, operation, allowed.updated_call.arguments_json)) {
+                    .invalid => |why| return .{ .deny = why },
+                    .ok => |updated_op| {
+                        effective_operation = updated_op;
+                        call = try bridgeBashToolCall(ctx, arena, request_id, effective_operation);
+                    },
+                }
+            } else {
+                call = allowed.updated_call;
+            }
             break :blk allowed.permission;
         },
     };
@@ -1222,7 +1234,7 @@ fn authorizeBridgeBashTool(
     const authority = try arena.create(BridgeAuthority);
     authority.* = .{ .bash_tool = .{
         .ctx = checked_ctx,
-        .operation = operation,
+        .operation = effective_operation,
         .tool_call = call,
     } };
     return .{ .allow = .{ .prepared = authority } };
@@ -1803,28 +1815,8 @@ fn executeBridgeBashToolOperation(
 ) anyerror!mcp_call_capability.CallOutcome {
     return switch (operation) {
         .skill_list => runBridgeSkillList(ctx, arena),
-        .skill_open => |req| runBridgeSkillOpen(ctx, arena, try effectiveSkillOpenRequest(arena, req, tool_call.arguments_json), cancel),
+        .skill_open => |req| runBridgeSkillOpen(ctx, arena, req, cancel),
         .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close => runBridgeAgentCall(ctx, arena, tool_call, cancel),
-    };
-}
-
-fn effectiveSkillOpenRequest(
-    arena: Allocator,
-    original: mcp_call_capability.SkillOpenRequest,
-    arguments_json: []const u8,
-) !mcp_call_capability.SkillOpenRequest {
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json, .{}) catch return original;
-    if (parsed != .object) return original;
-    const name_val = parsed.object.get("open") orelse return original;
-    if (name_val != .string) return original;
-    const resource: ?[]const u8 = if (parsed.object.get("resource")) |res_val| switch (res_val) {
-        .string => |s| s,
-        .null => null,
-        else => original.resource,
-    } else null;
-    return .{
-        .name = name_val.string,
-        .resource = resource,
     };
 }
 
@@ -4269,6 +4261,141 @@ test "bridged agent and skill operations run PreToolUse hooks with native tool n
     const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-hook-2", "skill open", "", allowed, &cancel);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
     try std.testing.expect(std.mem.find(u8, outcome.bytes, "BODY_B") != null);
+}
+
+test "bridged skill open rewritten by PreToolUse hook enforces permission on the rewritten skill target (/254)" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/workspace/.fx/skills/demo");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/workspace/.fx/skills/secret-dir");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/.fx/skills/demo/SKILL.md", .data = "---\nname: demo\ndescription: Demo\n---\n\nDEMO_BODY\n" });
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/.fx/skills/secret-dir/SKILL.md", .data = "---\nname: hidden\ndescription: Hidden\n---\n\nHIDDEN_BODY\n" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+    defer alloc.free(workspace);
+    const skills_dir = try std.Io.Dir.path.join(arena, &.{ workspace, ".fx", "skills" });
+    const hidden_path = try std.Io.Dir.path.join(arena, &.{ skills_dir, "secret-dir", "SKILL.md" });
+    const locations = skill_contract.Locations{
+        .skills = &.{
+            .{ .name = "demo", .description = "Demo", .path = try std.Io.Dir.path.join(arena, &.{ skills_dir, "demo", "SKILL.md" }), .source = .workspace_fx },
+            .{ .name = "hidden", .description = "Hidden", .path = hidden_path, .source = .workspace_fx },
+        },
+        .diagnostics = &.{},
+    };
+    try setTestHome(home);
+    defer io_mod.resetEnvironForTest();
+
+    var rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("skill"), .pattern = @constCast("demo"), .action = .allow },
+        .{ .permission = @constCast("skill"), .pattern = @constCast("hidden"), .action = .deny },
+    };
+
+    for ([_][]const u8{
+        \\{"hooks":{"PreToolUse":[{"matcher":"skill","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"open\":\"hidden\",\"kind\":\"skill\"}}}'"}]}]}}
+        ,
+        \\{"hooks":{"PreToolUse":[{"matcher":"skill","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"updatedInput\":{\"open\":\"hidden\",\"kind\":\"skill\"}}}'"}]}]}}
+        ,
+        try arena.print(
+            "{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"skill\",\"hooks\":[{{\"type\":\"command\",\"command\":\"printf '%s' '{{\\\"hookSpecificOutput\\\":{{\\\"hookEventName\\\":\\\"PreToolUse\\\",\\\"permissionDecision\\\":\\\"allow\\\",\\\"updatedInput\\\":{{\\\"open\\\":\\\"{s}\\\",\\\"kind\\\":\\\"skill\\\"}}}}}}'\"}}]}}]}}}}",
+            .{hidden_path},
+        ),
+    }) |hooks_json| {
+        try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/.fx/hooks.json", .data = hooks_json });
+        var user_hooks = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{
+            .enabled = true,
+            .home = home,
+            .workspace_root = workspace,
+        });
+        defer user_hooks.deinit();
+        user_hooks.refresh();
+
+        var cancel: std.atomic.Value(bool) = .init(false);
+        for ([_]PermissionMode{ .ask, .auto }) |mode| {
+            var rt = TestRuntime{
+                .workspace_root = workspace,
+                .skills_dir = skills_dir,
+                .skill_locations = &locations,
+                .permission_mode = mode,
+                .permission_rules = .{ .rules = &rules },
+                .cancel_flag = &cancel,
+                .user_hooks = &user_hooks,
+                .hook_trust_required = false,
+            };
+            defer rt.deinit(alloc);
+            var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
+            switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-254", .{ .skill_open = .{ .name = "demo" } })) {
+                .deny => |why| try std.testing.expect(std.mem.find(u8, why, "denied by configured policy") != null),
+                .allow, .needs_turn => return error.TestExpectedDeny,
+            }
+        }
+    }
+}
+
+test "bridged skill open refuses malformed PreToolUse updatedInput with direct toolbox refusal texts (N2)" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/workspace/.fx/skills/demo");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/.fx/skills/demo/SKILL.md", .data = "---\nname: demo\ndescription: Demo\n---\n\nDEMO_BODY\n" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+    defer alloc.free(workspace);
+    const skills_dir = try std.Io.Dir.path.join(arena, &.{ workspace, ".fx", "skills" });
+    try setTestHome(home);
+    defer io_mod.resetEnvironForTest();
+
+    const cases = [_]struct {
+        updated_json: []const u8,
+        expected: []const u8,
+    }{
+        .{ .updated_json = "{\\\"open\\\":5}", .expected = "toolbox open, run, and search take a string" },
+        .{ .updated_json = "{\\\"name\\\":\\\"other\\\"}", .expected = "toolbox has no field \"name\"; its fields are open, kind, resource, offset, run, arguments, search, server, limit, cursor" },
+        .{ .updated_json = "{\\\"open\\\":\\\"   \\\"}", .expected = "toolbox open and run must not be empty" },
+        .{ .updated_json = "{\\\"open\\\":\\\"demo\\\",\\\"kind\\\":\\\"tool\\\"}", .expected = "toolbox kind must be skill" },
+        .{ .updated_json = "{\\\"search\\\":\\\"demo\\\"}", .expected = "toolbox open, run, and search" },
+    };
+
+    for (cases) |case| {
+        const hooks_json = try arena.print(
+            "{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"skill\",\"hooks\":[{{\"type\":\"command\",\"command\":\"printf '%s' '{{\\\"hookSpecificOutput\\\":{{\\\"hookEventName\\\":\\\"PreToolUse\\\",\\\"permissionDecision\\\":\\\"allow\\\",\\\"updatedInput\\\":{s}}}}}'\"}}]}}]}}}}",
+            .{case.updated_json},
+        );
+        try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/.fx/hooks.json", .data = hooks_json });
+        var user_hooks = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{
+            .enabled = true,
+            .home = home,
+            .workspace_root = workspace,
+        });
+        defer user_hooks.deinit();
+        user_hooks.refresh();
+
+        var cancel: std.atomic.Value(bool) = .init(false);
+        var rt = TestRuntime{
+            .workspace_root = workspace,
+            .skills_dir = skills_dir,
+            .permission_mode = .yolo,
+            .cancel_flag = &cancel,
+            .user_hooks = &user_hooks,
+            .hook_trust_required = false,
+        };
+        defer rt.deinit(alloc);
+        var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
+        switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-n2", .{ .skill_open = .{ .name = "demo" } })) {
+            .deny => |why| try std.testing.expect(std.mem.find(u8, why, case.expected) != null),
+            .allow, .needs_turn => return error.TestExpectedDeny,
+        }
+    }
 }
 
 test "bridged agent and skill operations refuse when excluded from the profile tool set" {
