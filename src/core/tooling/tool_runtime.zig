@@ -1123,6 +1123,11 @@ fn executeRegisteredTool(
     return execution;
 }
 
+/// Whether this build serves bridged file changes. Only a bash tool program
+/// sends one, so a build without fx's own tools, such as libfx, whose agents
+/// run only their host's tools, leaves the file handler out.
+const bridge_file_changes = tool_bridge.supported and builtin_tools_built;
+
 /// A permission check and MCP call over one context: this tool call's own,
 /// for `toolbox {run}`, or one an agent built for one `fx mcp call` request
 /// (`AgentBridge`) (`src/core/tool_bridge/capability.zig`).
@@ -1138,7 +1143,7 @@ const McpCallBridgeState = struct {
         return .{
             .context = @ptrCast(self),
             .authorize_fn = authorizeBridgeCall,
-            .authorize_file_fn = if (comptime tool_bridge.supported) (if (self.file_ops) authorizeBridgeFile else null) else null,
+            .authorize_file_fn = if (comptime bridge_file_changes) (if (self.file_ops) authorizeBridgeFile else null) else null,
             .call_fn = runBridgeCall,
             .lookup_fn = lookupBridge,
         };
@@ -1816,8 +1821,8 @@ fn runBridgeCall(
     cancel: *std.atomic.Value(bool),
 ) anyerror!mcp_call_capability.CallOutcome {
     const state: *McpCallBridgeState = @ptrCast(@alignCast(raw));
-    // A file change exists only where the bridge does (`tool_bridge.supported`).
-    if (comptime tool_bridge.supported) {
+    // A file change exists only where this build serves one (`bridge_file_changes`).
+    if (comptime bridge_file_changes) {
         if (allowed.prepared) |prepared| {
             const authority: *BridgeFileAuthority = @ptrCast(@alignCast(prepared));
             return runBridgeFileCall(state.runtime, arena, request_id, authority, cancel);
