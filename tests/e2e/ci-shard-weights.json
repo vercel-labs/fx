@@ -110,5 +110,6 @@
   { "file": "trace-report.test.ts", "weight": 1 },
   { "file": "pty-hangup.test.ts", "weight": 2 },
   { "file": "process-alive.test.ts", "weight": 2 },
-  { "file": "sandbox-copy-consent.test.ts", "weight": 15 }
+  { "file": "sandbox-copy-consent.test.ts", "weight": 15 },
+  { "file": "sandbox.test.ts", "weight": 10 }
 ]

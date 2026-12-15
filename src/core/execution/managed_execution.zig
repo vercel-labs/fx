@@ -142,6 +142,13 @@ pub const StartCapturedInput = struct {
     /// Sent once: when the command this input starts has ended, or before
     /// `startCaptured` returns when the input starts none.
     end_notice: ?EndNotice = null,
+    /// When set, runs this launch string (e.g. `fx sandbox run ...`) instead of
+    /// executing `command` locally (`local_executor.PreparedCommand.approved_shell`).
+    run_command: ?[]const u8 = null,
+    /// Graceful stop budget after SIGTERM for a placed command.
+    termination_grace_ms: ?i64 = null,
+    /// Live remote destination pinned for this launch (`vercel-labs/fx/212`).
+    expected_destination: []const u8 = "",
 };
 
 /// Tells the caller that a command has ended, so what the caller holds for
@@ -542,11 +549,20 @@ const Entry = struct {
         else
             null;
         const command_ctx = try entryCommandContext(owned, input, command, cwd, environment);
+        if (!admittedFingerprint(input.authority).matches(command_ctx)) {
+            return error.CommandAuthorityContextMismatch;
+        }
         const authority = rebindAuthority(input.authority, command_ctx);
-        var route = try execution_router.prepareAuthorizedRoute(
+        const launch: ?execution_router.RunnerLaunch = if (input.run_command) |cmd| .{
+            .run_command = cmd,
+            .termination_grace_ms = input.termination_grace_ms,
+            .expected_destination = command_ctx.placement_destination,
+        } else null;
+        var route = try execution_router.prepareAuthorizedRouteWithLaunch(
             owned,
             command_ctx,
             authority,
+            launch,
         );
         errdefer route.deinit(owned);
         if (builtin.is_test) {
@@ -2447,6 +2463,9 @@ fn entryCommandContext(
     }
     if (approved.placement == .local) return command_ctx;
     command_ctx.placement = approved.placement;
+    if (input.expected_destination.len > 0) {
+        command_ctx.placement_destination = try owned.dupe(u8, input.expected_destination);
+    }
     return command_ctx;
 }
 
@@ -4545,4 +4564,77 @@ test "Entry.onProcessStarted resets activity_tracker so a rerun samples the new 
         _ = entry.sampleProcessActivityLocked() orelse return error.TestExpectedEqual;
         try std.testing.expectEqual(second.id.?, entry.activity_tracker.?.root.?.pid);
     }
+}
+
+test "Entry.init refuses local cwd symlink swap and remote destination mismatch (fx/212, fx/230)" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+
+    // 1. Local command whose execution cwd diverges from the admitted canonical
+    // resolved_cwd (e.g. symlink swap after approval, fx/230) must fail closed.
+    const local_auth = command_admission.CommandExecutionAuthority{ .shell_allowed = .{
+        .fingerprint = .init(.{
+            .command = "true",
+            .resolved_cwd = "/approved/dir",
+            .target_os = builtin.target.os.tag,
+            .environment = .legacy,
+        }),
+        .source = .yolo,
+    } };
+    try std.testing.expectError(
+        error.CommandAuthorityContextMismatch,
+        Entry.init(&runtime, .{
+            .execution_id = "local-cwd-swap",
+            .command = "true",
+            .cwd = "/substituted/dir",
+            .environment = .legacy,
+            .authority = local_auth,
+            .max_output_bytes = 4096,
+            .timeout_ms = null,
+            .command_artifact_dir = null,
+        }),
+    );
+
+    // Matching canonical cwd succeeds cleanly.
+    const local_entry = try Entry.init(&runtime, .{
+        .execution_id = "local-match",
+        .command = "true",
+        .cwd = "/approved/dir",
+        .environment = .legacy,
+        .authority = local_auth,
+        .max_output_bytes = 4096,
+        .timeout_ms = null,
+        .command_artifact_dir = null,
+    });
+    defer local_entry.deinit();
+
+    // 2. Remote command with mismatched expected_destination must fail closed with CommandAuthorityContextMismatch (fx/212).
+    const remote_auth = command_admission.CommandExecutionAuthority{ .shell_allowed = .{
+        .fingerprint = .init(.{
+            .command = "zig build",
+            .resolved_cwd = "/workspace",
+            .target_os = builtin.target.os.tag,
+            .environment = .legacy,
+            .placement = .remote,
+            .placement_destination = "team_a/prj_a",
+        }),
+        .source = .yolo,
+    } };
+    try std.testing.expectError(
+        error.CommandAuthorityContextMismatch,
+        Entry.init(&runtime, .{
+            .execution_id = "remote-mismatch",
+            .command = "zig build",
+            .cwd = "/workspace",
+            .environment = .legacy,
+            .authority = remote_auth,
+            .run_command = "fx sandbox run -- 'zig build'",
+            .expected_destination = "team_b/prj_b",
+            .max_output_bytes = 4096,
+            .timeout_ms = null,
+            .command_artifact_dir = null,
+        }),
+    );
 }

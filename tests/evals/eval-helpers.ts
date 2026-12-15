@@ -656,6 +656,8 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_RECORD_INPUT",
   "FX_MCP_CALL_SOCKET",
   "FX_MCP_CALL_TOKEN",
+  "FX_SANDBOX_EXPECTED_DESTINATION",
+  "FX_SANDBOX_OWNER",
   // The fx session that started a developer's tmux server, the subagent in
   // it, the fx outside that one, or that fx's binary, would reach every
   // test's fx.

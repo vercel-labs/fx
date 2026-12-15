@@ -21,12 +21,55 @@ pub fn foregroundResultComparisonLimit(
     return local_executor.foregroundResultComparisonLimit(route, approved_shell_limit);
 }
 
+pub const RunnerLaunch = struct {
+    run_command: []const u8,
+    termination_grace_ms: ?i64 = null,
+    /// Pinned remote destination bound from admission through execution (`vercel-labs/fx/212`).
+    expected_destination: []const u8 = "",
+};
+
 pub fn prepareAuthorizedRoute(
     alloc: std.mem.Allocator,
     command_ctx: command_admission.CommandContext,
     authority: command_admission.CommandExecutionAuthority,
 ) !PreparedCommandRoute {
+    return prepareAuthorizedRouteWithLaunch(alloc, command_ctx, authority, null);
+}
+
+pub fn prepareAuthorizedRouteWithLaunch(
+    alloc: std.mem.Allocator,
+    command_ctx: command_admission.CommandContext,
+    authority: command_admission.CommandExecutionAuthority,
+    launch: ?RunnerLaunch,
+) !PreparedCommandRoute {
     if (command_ctx.target_os != builtin.target.os.tag) return error.CommandTargetMismatch;
+    if (command_ctx.placement != .local) {
+        const runner = launch orelse return error.CommandAdmissionChanged;
+        switch (authority) {
+            // Remote commands run through `sh -c` in the sandbox without a local
+            // hardened direct executor (`safe_git`), so direct-only authority is
+            // never upgraded into remote shell execution.
+            .direct_only => return error.CommandAdmissionChanged,
+            .shell_allowed => |shell| {
+                if (!shell.fingerprint.matches(command_ctx)) {
+                    return error.CommandAuthorityContextMismatch;
+                }
+                if (shell.fingerprint.placement_destination.len == 0 or
+                    !std.mem.eql(u8, runner.expected_destination, shell.fingerprint.placement_destination))
+                {
+                    return error.CommandAuthorityContextMismatch;
+                }
+                return .{ .approved_shell = .{
+                    .command_ctx = command_ctx,
+                    .reason = .dynamic_shell,
+                    .source = shell.source,
+                    .grant_epoch = shell.grant_epoch,
+                    .run_command = try alloc.dupe(u8, runner.run_command),
+                    .termination_grace_ms = runner.termination_grace_ms,
+                } };
+            },
+        }
+    }
     return switch (authority) {
         .direct_only => |fingerprint| blk: {
             if (!fingerprint.matches(command_ctx)) return error.CommandAdmissionChanged;
@@ -265,6 +308,79 @@ test "router rejects shell fingerprint and target mismatches" {
             std.testing.allocator,
             changed_environment,
             shellAuthority(ctx, .interactive_once),
+        ),
+    );
+}
+
+test "remote placement refuses direct_only authority and requires shell_allowed" {
+    var remote_ctx = context("git status", false);
+    remote_ctx.placement = .remote;
+    remote_ctx.placement_destination = "team_1/prj_1";
+    remote_ctx.environment = .{ .clean = "/bin/zsh" };
+    const launch: RunnerLaunch = .{
+        .run_command = "fx sandbox run -- 'git status'",
+        .expected_destination = "team_1/prj_1",
+    };
+
+    try std.testing.expectError(
+        error.CommandAdmissionChanged,
+        prepareAuthorizedRouteWithLaunch(
+            std.testing.allocator,
+            remote_ctx,
+            directAuthority(remote_ctx),
+            launch,
+        ),
+    );
+
+    var route = try prepareAuthorizedRouteWithLaunch(
+        std.testing.allocator,
+        remote_ctx,
+        shellAuthority(remote_ctx, .auto_classifier),
+        launch,
+    );
+    defer route.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings(launch.run_command, route.approved_shell.run_command.?);
+}
+
+test "remote runner launch requires expected_destination to match approved fingerprint (fx/212)" {
+    var remote_ctx = context("zig build", false);
+    remote_ctx.placement = .remote;
+    remote_ctx.placement_destination = "team_a/prj_a";
+    remote_ctx.environment = .{ .clean = "/bin/zsh" };
+    const auth = shellAuthority(remote_ctx, .auto_classifier);
+
+    // Mismatched launch destination must be refused.
+    try std.testing.expectError(
+        error.CommandAuthorityContextMismatch,
+        prepareAuthorizedRouteWithLaunch(
+            std.testing.allocator,
+            remote_ctx,
+            auth,
+            .{ .run_command = "fx sandbox run -- 'zig build'", .expected_destination = "team_b/prj_b" },
+        ),
+    );
+
+    // Empty launch destination must be refused.
+    try std.testing.expectError(
+        error.CommandAuthorityContextMismatch,
+        prepareAuthorizedRouteWithLaunch(
+            std.testing.allocator,
+            remote_ctx,
+            auth,
+            .{ .run_command = "fx sandbox run -- 'zig build'", .expected_destination = "" },
+        ),
+    );
+
+    // Empty approved destination must be refused even when launch destination is empty.
+    var empty_dest_ctx = remote_ctx;
+    empty_dest_ctx.placement_destination = "";
+    try std.testing.expectError(
+        error.CommandAuthorityContextMismatch,
+        prepareAuthorizedRouteWithLaunch(
+            std.testing.allocator,
+            empty_dest_ctx,
+            shellAuthority(empty_dest_ctx, .auto_classifier),
+            .{ .run_command = "fx sandbox run -- 'zig build'", .expected_destination = "" },
         ),
     );
 }

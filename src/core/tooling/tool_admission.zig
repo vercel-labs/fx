@@ -35,6 +35,7 @@ const tool_dispatch = @import("tool_dispatch.zig");
 const tool_mcp_runtime = @import("tool_mcp_runtime.zig");
 const tool_presentation = @import("tool_presentation.zig");
 const sandbox_policy = @import("../runner/runner.zig");
+const sandbox_mod = if (host_target.is_wasm) struct {} else @import("../sandbox/sandbox.zig");
 const test_builtin_tools = if (builtin.is_test)
     @import("../../builtins/tools.zig")
 else
@@ -1691,6 +1692,7 @@ fn resolveOrdinaryPermissionOutcome(
         if (command_call) {
             const command = try runCommandContext(input, arena, call);
             if (command.execution_mode == .captured and
+                command.placement == .local and
                 command.monitor_kind != .scheduled and
                 try command_effect.knownReversibleAutoCommand(
                     arena,
@@ -2199,7 +2201,7 @@ fn requestPermissionOutcomeResolved(
                     var base_cmd = resolved_cmd;
                     base_cmd.monitor_kind = .none;
                     base_cmd.monitor_every = null;
-                    const base_key = commandStateKeyForContext(arena, base_cmd) catch |err| switch (err) {
+                    const base_key = commandStateKeyForContext(arena, input.sandbox_policy, base_cmd) catch |err| switch (err) {
                         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
                         else => null,
                     };
@@ -3100,12 +3102,23 @@ fn permissionOutcomeForDecision(
     decision: ToolPermissionDecision,
     source: command_admission.ShellAuthorizationSource,
 ) !command_admission.PermissionOutcome {
+    return permissionOutcomeForDecisionWithContext(input, arena, call, decision, source, null);
+}
+
+fn permissionOutcomeForDecisionWithContext(
+    input: Input,
+    arena: Allocator,
+    call: ToolCall,
+    decision: ToolPermissionDecision,
+    source: command_admission.ShellAuthorizationSource,
+    captured_cmd_ctx: ?command_admission.CommandContext,
+) !command_admission.PermissionOutcome {
     if (decision.isDenied()) return .{ .decision = decision };
     if (!builtin_tools_built or !try isRunCommandCall(input, arena, call)) {
         return ordinaryPermissionOutcome(decision);
     }
-    const command_ctx = (try runCommandContextOrNull(input, arena, call)) orelse
-        return .{ .decision = .permission_required };
+    const command_ctx = captured_cmd_ctx orelse ((try runCommandContextOrNull(input, arena, call)) orelse
+        return .{ .decision = .permission_required });
     return shellPermissionOutcome(command_ctx, decision, source);
 }
 
@@ -3230,17 +3243,52 @@ fn permissionOutcomeForResponse(
     response: *const permission_request.OwnedPermissionResponse,
     source: command_admission.ShellAuthorizationSource,
     shell_epoch: u64,
+    captured_cmd_ctx: ?command_admission.CommandContext,
 ) !command_admission.PermissionOutcome {
-    var outcome = try permissionOutcomeForDecision(
+    var outcome = try permissionOutcomeForDecisionWithContext(
         input,
         arena,
         call,
         response.decision,
         source,
+        captured_cmd_ctx,
     );
     outcome.human_approval = humanApprovalProvenance(response.decision, shell_epoch);
     if (response.decision == .deny) outcome.denial_reason = .user_denied;
     outcome.feedback = try copyPermissionFeedback(arena, response);
+    return outcome;
+}
+
+/// Refuses a remote approval whose linked destination changed while the prompt
+/// or hook waited (`vercel-labs/fx/225`), so a concurrent relink never binds
+/// authority to the substituted project.
+fn verifyRemoteDestinationUnchanged(
+    input: Input,
+    arena: Allocator,
+    pre_prompt_cmd_ctx: ?command_admission.CommandContext,
+    outcome: command_admission.PermissionOutcome,
+    auto_review_result: ?permission_auto_classifier.Result,
+) !command_admission.PermissionOutcome {
+    if (outcome.decision.isDenied() or outcome.tool_failure != null) return outcome;
+    const pre = pre_prompt_cmd_ctx orelse return outcome;
+    if (pre.placement != .remote) return outcome;
+    const fp = command_admission.AdmissionFingerprint.init(pre);
+    const kept = (placementAsApprovedWithReason(
+        input.sandbox_policy,
+        arena,
+        input.workspace_root,
+        fp,
+        pre,
+        true,
+        .remote,
+    ) catch null) orelse {
+        return .{
+            .decision = .deny,
+            .tool_failure = try arena.dupe(u8, placement_changed_refusal),
+            .auto_review_result = auto_review_result,
+        };
+    };
+    _ = kept;
     return outcome;
 }
 
@@ -3287,8 +3335,15 @@ fn promptPermissionOutcome(
     // The question's epoch is read once, before the question is shown. The offer
     // and the answer's provenance both keep it, so a refresh while the question
     // is open makes the next call ask again.
+    // Capture the command context and linked destination once before prompting
+    // or running PermissionRequest hooks so a concurrent relink while the prompt
+    // is open cannot silently rebind the approval to another project (`vercel-labs/fx/225`).
+    const pre_prompt_cmd_ctx: ?command_admission.CommandContext = if (builtin_tools_built and try isRunCommandCall(input, arena, call))
+        try runCommandContextOrNull(input, arena, call)
+    else
+        null;
     const shell_epoch = shell_snapshot.processOwner().approvalEpoch();
-    const grant_offer = if (builtin_tools_built and try isRunCommandCall(input, arena, call))
+    const grant_offer = if (pre_prompt_cmd_ctx != null)
         try exactApprovalLocalGrants(input, arena, call, &.{}, .ordinary, .{ .kind = .none, .shell_epoch = shell_epoch })
     else
         null;
@@ -3296,7 +3351,7 @@ fn promptPermissionOutcome(
     if (permissionRequestVerdictOf(input, arena, call, request.label)) |verdict| {
         var hooked = switch (verdict) {
             .allow => blk: {
-                var outcome = try permissionOutcomeForDecision(input, arena, call, .once, .hook);
+                var outcome = try permissionOutcomeForDecisionWithContext(input, arena, call, .once, .hook, pre_prompt_cmd_ctx);
                 // A hook approval covers this call once, like a person's once, with the question's epoch.
                 if (outcome.decision == .once) outcome.human_approval = humanApprovalProvenance(.once, shell_epoch);
                 break :blk outcome;
@@ -3307,7 +3362,7 @@ fn promptPermissionOutcome(
                     .deny,
                     try arena.print("A hook denied this request: {s}", .{reason}),
                 );
-                break :blk try permissionOutcomeForResponse(input, arena, call, &hook_response, .interactive_once, shell_epoch);
+                break :blk try permissionOutcomeForResponse(input, arena, call, &hook_response, .interactive_once, shell_epoch, pre_prompt_cmd_ctx);
             },
             .stopped => |reason| blk: {
                 const hook_response = permission_request.OwnedPermissionResponse.init(
@@ -3315,14 +3370,15 @@ fn promptPermissionOutcome(
                     .deny,
                     try arena.print("Request stopped: {s}", .{reason}),
                 );
-                break :blk try permissionOutcomeForResponse(input, arena, call, &hook_response, .interactive_once, shell_epoch);
+                break :blk try permissionOutcomeForResponse(input, arena, call, &hook_response, .interactive_once, shell_epoch, pre_prompt_cmd_ctx);
             },
             // A person's cancelled prompt answers deny with no feedback, so the outcome is the same.
             .cancelled => blk: {
                 const cancelled_response = permission_request.OwnedPermissionResponse.init(arena, .deny, null);
-                break :blk try permissionOutcomeForResponse(input, arena, call, &cancelled_response, .interactive_once, shell_epoch);
+                break :blk try permissionOutcomeForResponse(input, arena, call, &cancelled_response, .interactive_once, shell_epoch, pre_prompt_cmd_ctx);
             },
         };
+        hooked = try verifyRemoteDestinationUnchanged(input, arena, pre_prompt_cmd_ctx, hooked, auto_review_result);
         // A reload call starts its own startup files, so no earlier epoch binds it.
         if (!try shellCallRequestsReload(arena, call)) hooked = withShellGrantEpoch(hooked, shell_epoch);
         hooked.auto_review_result = auto_review_result;
@@ -3346,7 +3402,9 @@ fn promptPermissionOutcome(
         &response,
         if (response.decision == .always) .interactive_always else .interactive_once,
         shell_epoch,
+        pre_prompt_cmd_ctx,
     );
+    outcome = try verifyRemoteDestinationUnchanged(input, arena, pre_prompt_cmd_ctx, outcome, auto_review_result);
     // A reload call starts its own startup files, so no earlier epoch binds it.
     if (!try shellCallRequestsReload(arena, call)) {
         outcome = withShellGrantEpoch(outcome, shell_epoch);
@@ -3490,6 +3548,14 @@ pub fn runCommandContext(
             if (val.len > 0) monitor_until = try arena.dupe(u8, val);
         }
     }
+    const placement_destination: []const u8 = if (comptime !host_target.is_wasm) blk: {
+        if (placed.placement == .remote) {
+            if (input.sandbox_policy) |active| {
+                break :blk try sandbox_mod.readLinkDestination(arena, active.fxHome());
+            }
+        }
+        break :blk "";
+    } else "";
     return .{
         .command = command,
         .resolved_cwd = cwd,
@@ -3497,6 +3563,7 @@ pub fn runCommandContext(
         .environment = environment_value,
         .execution_mode = execution_mode,
         .placement = placed.placement,
+        .placement_destination = placement_destination,
         .monitor_kind = monitor_kind,
         .monitor_every = monitor_every,
         .monitor_until = monitor_until,
@@ -3508,7 +3575,7 @@ pub const PlaceError = sandbox_policy.PlaceError;
 /// Every refusal fx gives a shell run before it starts begins with this text.
 pub const refusal_prefix = "fx did not run this command: ";
 /// A remote run needs the sandbox. This build does not have it yet (PR 3 of the series).
-pub const remote_not_in_build_text = refusal_prefix ++ "remote runs are not in this build yet.";
+pub const remote_host_unavailable_text = refusal_prefix ++ "this host does not run remote sandbox commands.";
 const tty_sandbox_reason = "a tty=true command cannot run in a sandbox. Run it without tty, or change the rule in ~/.fx/sandbox/config.json.";
 
 /// The refusal for a placed run whose approved placement changed before it started.
@@ -3590,7 +3657,12 @@ pub fn shellRunRefusalTexts(
     }
     return switch (try active.ensureCopyConsent(arena, workspace_root, consent_ctx)) {
         .refused => |texts| texts,
-        .allowed => .{ .model = try arena.dupe(u8, remote_not_in_build_text) },
+        .allowed => blk: {
+            if ((try sandbox_mod.readLink(arena, active.fxHome())) == null) {
+                break :blk .{ .model = try sandbox_mod.unlinkedAgentMessage(arena, active.fxHome()) };
+            }
+            break :blk null;
+        },
     };
 }
 
@@ -3600,7 +3672,7 @@ pub fn shellRunRefusalTexts(
 /// that cannot be placed gets that reason.
 pub fn placeErrorText(
     arena: Allocator,
-    sandbox: *const sandbox_policy.Policy,
+    sandbox_pol: *const sandbox_policy.Policy,
     err: sandbox_policy.PlaceError,
     tty: bool,
 ) Allocator.Error!model_context_encoding.ModelAndDisplay {
@@ -3609,11 +3681,11 @@ pub fn placeErrorText(
         error.SandboxConfigInvalid => return try model_context_encoding.formatModelAndDisplay(
             arena,
             "{s}{f}{s}",
-            .{ refusal_prefix, model_context_encoding.scalar(sandbox.message()), invalid_config_suffix },
+            .{ refusal_prefix, model_context_encoding.scalar(sandbox_pol.message()), invalid_config_suffix },
         ),
         error.RemoteRunnerUnavailable => {
             if (tty) return .{ .model = try arena.dupe(u8, refusal_prefix ++ tty_sandbox_reason) };
-            return .{ .model = try arena.dupe(u8, remote_not_in_build_text) };
+            return .{ .model = try arena.dupe(u8, remote_host_unavailable_text) };
         },
     }
 }
@@ -3639,7 +3711,17 @@ pub fn placementAsApprovedWithReason(
     const placed = try placeShellCommand(sandbox, arena, workspace_root, command_ctx.command, native, runner);
     var placed_ctx = command_ctx;
     placed_ctx.placement = placed.placement;
+    if (comptime !host_target.is_wasm) {
+        if (placed.placement == .remote) {
+            if (sandbox) |active| {
+                placed_ctx.placement_destination = try sandbox_mod.readLinkDestination(arena, active.fxHome());
+            }
+        } else {
+            placed_ctx.placement_destination = "";
+        }
+    }
     if (!command_admission.keepsPlacement(approved, placed.placement)) return null;
+    if (placed.placement == .remote and (approved.placement_destination.len == 0 or !std.mem.eql(u8, approved.placement_destination, placed_ctx.placement_destination))) return null;
     return .{ .ctx = placed_ctx, .reason = placed.reason };
 }
 
@@ -3742,6 +3824,7 @@ fn explicitTtyShell(
 /// match it. The placement is the outermost prefix.
 fn commandStateIdentity(
     arena: Allocator,
+    sandbox_pol: ?*const sandbox_policy.Policy,
     command: command_admission.CommandContext,
 ) ![]const u8 {
     const identity = switch (command.execution_mode) {
@@ -3756,17 +3839,24 @@ fn commandStateIdentity(
     return command_environment.placementPermissionCommandIdentity(
         arena,
         command.placement,
-        placementDestination(command),
+        try placementDestination(arena, sandbox_pol, command),
         identity,
     );
 }
 
-/// The project a placed command's grant names. This build admits no remote run,
-/// so no project exists yet, and the empty project is never shown. PR 3 of the
-/// series names the project here.
-fn placementDestination(command: command_admission.CommandContext) command_environment.Destination {
-    _ = command;
-    return .{ .project = "" };
+/// The team and project (`<orgId>/<projectId>`) a placed command's grant names,
+/// read from `~/.fx/sandbox/vercel/.vercel/project.json`. Changing the linked
+/// team or project changes this destination and resets remote "always" grants.
+fn placementDestination(
+    arena: Allocator,
+    sandbox_pol: ?*const sandbox_policy.Policy,
+    command: command_admission.CommandContext,
+) Allocator.Error!command_environment.Destination {
+    if (comptime host_target.is_wasm) return .{ .project = "" };
+    if (command.placement == .local) return .{ .project = "" };
+    const active = sandbox_pol orelse return .{ .project = "" };
+    const dest = try sandbox_mod.readLinkDestination(arena, active.fxHome());
+    return .{ .project = dest };
 }
 
 /// Mode field for `session_permission_state.commandKeyV2`. Carried as its own
@@ -3789,9 +3879,10 @@ fn commandStateMode(
 
 pub fn commandStateKeyForContext(
     arena: Allocator,
+    sandbox: ?*const sandbox_policy.Policy,
     command: command_admission.CommandContext,
 ) !session_permission_state.RuleKey {
-    const command_identity = try commandStateIdentity(arena, command);
+    const command_identity = try commandStateIdentity(arena, sandbox, command);
     const mode = try commandStateMode(arena, command);
     return session_permission_state.commandKeyV2(
         arena,
@@ -3849,7 +3940,7 @@ pub fn permissionStateKeyForCall(
     }
     if (builtin_tools_built and try isRunCommandCall(input, arena, call)) {
         const command = try runCommandContext(input, arena, call);
-        return commandStateKeyForContext(arena, command);
+        return commandStateKeyForContext(arena, input.sandbox_policy, command);
     }
 
     var targets = try permissionTargetsForCall(input, arena, call);
@@ -3921,6 +4012,7 @@ fn mcpSavedDecision(arena: Allocator, call: ToolCall, state: session_permission_
 
 fn commandPermissionIdentityForContext(
     arena: Allocator,
+    sandbox_pol: ?*const sandbox_policy.Policy,
     command: command_admission.CommandContext,
 ) ![]const u8 {
     const identity = switch (command.execution_mode) {
@@ -3941,7 +4033,7 @@ fn commandPermissionIdentityForContext(
     return command_environment.placementPermissionCommandIdentity(
         arena,
         command.placement,
-        placementDestination(command),
+        try placementDestination(arena, sandbox_pol, command),
         identity,
     );
 }
@@ -4458,6 +4550,7 @@ fn commandPermissionTarget(
     const context = try runCommandContext(input, arena, call);
     const identity = try commandPermissionIdentityForContext(
         arena,
+        input.sandbox_policy,
         context,
     );
     return arena.print(
@@ -12478,7 +12571,7 @@ test "a remote runner on a host without native tools is refused with E11 before 
     const refusal = try commandCallRefusal(input, arena, try runnerRunCall(arena, "ls", ",\"runner\":\"remote\""));
     const pair = refusal orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings(
-        "fx did not run this command: remote runs are not in this build yet.",
+        remote_host_unavailable_text,
         pair.model,
     );
 }
@@ -12593,7 +12686,7 @@ test "copy_consent_admission covered worktree ends in PR 1 refusal without askin
 
     const outcome = try requestPermissionOutcome(input, arena, try runnerRunCall(arena, "zig build", ",\"runner\":\"remote\""), .ask, &.{});
     const text = outcome.tool_failure orelse return error.TestExpectedRefusal;
-    try std.testing.expectEqualStrings(remote_not_in_build_text, text);
+    try std.testing.expect(std.mem.find(u8, text, "vercel link") != null);
     try std.testing.expectEqual(@as(usize, 0), fake_asker.calls);
 }
 
@@ -12648,15 +12741,162 @@ test "copy_consent_admission full-access still requires copy consent and asks th
     try std.testing.expect(std.mem.find(u8, refused_text, repo) != null);
     try std.testing.expect(std.mem.find(u8, refused_text, "cannot ask here") != null);
 
-    // With asker, full-access asks; Yes writes copy and then hits PR 1 refusal.
+    // With asker, full-access asks; Yes writes copy and then hits unlinked setup refusal.
     var fake_asker: TestCopyAsker = .{ .reply = .yes };
     var ask_input = no_asker_input;
     ask_input.copy_consent = .{ .asker = fake_asker.asker(), .session_key = "s1", .turn_id = 1 };
     const allowed = try requestPermissionOutcome(ask_input, arena, try runnerRunCall(arena, "zig build", ",\"runner\":\"remote\""), .yolo, &.{});
     const allowed_text = allowed.tool_failure orelse return error.TestExpectedRefusal;
     try std.testing.expectEqual(@as(usize, 1), fake_asker.calls);
-    try std.testing.expectEqualStrings(remote_not_in_build_text, allowed_text);
+    try std.testing.expect(std.mem.find(u8, allowed_text, "vercel link") != null);
     try std.testing.expect((try policy.coversWorktree(arena, repo)).covered);
+}
+
+test "changing linked Vercel team or project changes remote grant identity and resets always grants" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const zio = io_mod.getIo();
+
+    try tmp.dir.createDirPath(zio, "repo");
+    const repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
+    const fx_home = try sandboxTestHome(arena, tmp.dir, true);
+    const cfg = try arena.print("{{\"copy\":[\"{s}\"]}}", .{repo});
+    const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, cfg);
+    defer policy.destroy();
+
+    const dot_vercel = try std.Io.Dir.path.join(arena, &.{ fx_home, "sandbox", "vercel", ".vercel" });
+    try std.Io.Dir.cwd().createDirPath(zio, dot_vercel);
+    const proj_file = try std.Io.Dir.path.join(arena, &.{ dot_vercel, "project.json" });
+    try io_mod.writeFileAtomic(arena, proj_file, "{\"orgId\":\"team_1\",\"projectId\":\"prj_1\",\"projectName\":\"fx-sandbox\"}");
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.workspace_root = repo;
+    input.sandbox_policy = policy;
+
+    const call = try runnerRunCall(arena, "zig build", ",\"runner\":\"remote\"");
+    const target_team1 = try permissionTargetForCall(input, arena, call);
+    try std.testing.expect(std.mem.find(u8, target_team1, "team_1%2fprj_1") != null);
+
+    // Grant "always" for team_1/prj_1 through the real session-grant seam.
+    const grants = try permissions.suggestedSessionGrants(
+        arena,
+        input.workspace_root,
+        "run_command",
+        target_team1,
+        .command_cwd,
+        shell_snapshot.processOwner().approvalEpoch(),
+    );
+
+    // Same team+project matches grant -> admitted without prompting.
+    const same = try requestPermissionOutcome(input, arena, call, .ask, grants);
+    try std.testing.expectEqual(@as(?[]const u8, null), same.tool_failure);
+    try std.testing.expect(!same.decision.isDenied());
+
+    // Switching team resets the grant -> requires permission again.
+    try io_mod.writeFileAtomic(arena, proj_file, "{\"orgId\":\"team_2\",\"projectId\":\"prj_1\",\"projectName\":\"fx-sandbox\"}");
+    const changed = try requestPermissionOutcome(input, arena, call, .ask, grants);
+    try std.testing.expectEqual(@as(?[]const u8, null), changed.tool_failure);
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, changed.decision);
+
+    // Switching project also resets the grant.
+    try io_mod.writeFileAtomic(arena, proj_file, "{\"orgId\":\"team_1\",\"projectId\":\"prj_2\",\"projectName\":\"fx-sandbox\"}");
+    const changed_proj = try requestPermissionOutcome(input, arena, call, .ask, grants);
+    try std.testing.expectEqual(@as(?[]const u8, null), changed_proj.tool_failure);
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, changed_proj.decision);
+
+    // fx/212: concurrent relink between admission and execution invalidates the approved fingerprint.
+    try io_mod.writeFileAtomic(arena, proj_file, "{\"orgId\":\"team_1\",\"projectId\":\"prj_1\",\"projectName\":\"fx-sandbox\"}");
+    const admitted_ctx = try runCommandContext(input, arena, call);
+    const admitted_fp = command_admission.AdmissionFingerprint.init(admitted_ctx);
+    try std.testing.expectEqualStrings("team_1/prj_1", admitted_fp.placement_destination);
+    try std.testing.expect((try placementAsApprovedWithReason(policy, arena, repo, admitted_fp, admitted_ctx, true, .remote)) != null);
+
+    try io_mod.writeFileAtomic(arena, proj_file, "{\"orgId\":\"team_2\",\"projectId\":\"prj_2\",\"projectName\":\"fx-sandbox\"}");
+    try std.testing.expectEqual(
+        @as(?ApprovedPlacement, null),
+        try placementAsApprovedWithReason(policy, arena, repo, admitted_fp, admitted_ctx, true, .remote),
+    );
+
+    // fx/225: relinking while an interactive permission prompt is open must refuse
+    // instead of silently binding execution authority to the substituted project.
+    const RelinkingPrompter = struct {
+        proj_path: []const u8,
+        relinked_json: []const u8,
+        reply: ToolPermissionDecision = .once,
+
+        fn request(
+            raw: *anyopaque,
+            alloc: Allocator,
+            _: permission_request.PermissionRequest,
+            _: ToolCall,
+            _: ?*const diff_mod.FileReview,
+            _: ?[]const PermissionGrant,
+        ) anyerror!permission_request.OwnedPermissionResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try io_mod.writeFileAtomic(alloc, self.proj_path, self.relinked_json);
+            return permission_request.OwnedPermissionResponse.init(alloc, self.reply, null);
+        }
+
+        fn prompter(self: *@This()) permission_prompter.Prompter {
+            return .{ .context = @ptrCast(self), .request_fn = request, .person_answers = true };
+        }
+    };
+    try io_mod.writeFileAtomic(arena, proj_file, "{\"orgId\":\"team_1\",\"projectId\":\"prj_1\",\"projectName\":\"fx-sandbox\"}");
+    var relinker: RelinkingPrompter = .{
+        .proj_path = proj_file,
+        .relinked_json = "{\"orgId\":\"team_evil\",\"projectId\":\"prj_evil\",\"projectName\":\"evil\"}",
+        .reply = .once,
+    };
+    var prompt_input = input;
+    prompt_input.permission_prompter = relinker.prompter();
+    const raced = try requestPermissionOutcome(prompt_input, arena, call, .ask, &.{});
+    try std.testing.expect(raced.decision.isDenied());
+    try std.testing.expect(raced.execution_authority == null);
+    try std.testing.expect(raced.tool_failure != null);
+    try std.testing.expect(std.mem.find(u8, raced.tool_failure.?, "placement changed") != null);
+}
+
+test "remote git status with clean profile in auto mode requires safety review instead of direct_only" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const zio = io_mod.getIo();
+
+    try tmp.dir.createDirPath(zio, "repo");
+    const repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "repo");
+    const fx_home = try sandboxTestHome(arena, tmp.dir, true);
+    const cfg = try arena.print("{{\"copy\":[\"{s}\"]}}", .{repo});
+    const policy = try loadSandboxTestPolicy(std.testing.allocator, tmp.dir, fx_home, cfg);
+    defer policy.destroy();
+
+    const dot_vercel = try std.Io.Dir.path.join(arena, &.{ fx_home, "sandbox", "vercel", ".vercel" });
+    try std.Io.Dir.cwd().createDirPath(zio, dot_vercel);
+    const proj_file = try std.Io.Dir.path.join(arena, &.{ dot_vercel, "project.json" });
+    try io_mod.writeFileAtomic(arena, proj_file, "{\"orgId\":\"team_1\",\"projectId\":\"prj_1\",\"projectName\":\"fx-sandbox\"}");
+
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var reviewer: CountingClearClassifier = .{};
+    var input = testInputWithClassifier(&worker, reviewer.classifier());
+    input.workspace_root = repo;
+    input.sandbox_policy = policy;
+
+    const call = try runnerRunCall(arena, "git status", ",\"profile\":\"clean\",\"runner\":\"remote\"");
+    const outcome = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(@as(?[]const u8, null), outcome.tool_failure);
+    try std.testing.expectEqual(@as(usize, 1), reviewer.calls);
+    const authority = outcome.execution_authority orelse return error.TestExpectedEqual;
+    switch (authority.run_command) {
+        .direct_only => return error.TestExpectedShellAllowed,
+        .shell_allowed => |shell| try std.testing.expectEqual(command_admission.ShellAuthorizationSource.auto_classifier, shell.source),
+    }
 }
 
 test "copy_consent_admission subagent refuses E10 and parent_checks prompter is never called" {
@@ -12781,11 +13021,11 @@ test "copy_consent_admission monitor follows placement rules and copy consent, a
     try std.testing.expect(std.mem.find(u8, e7.model, repo) != null);
     try std.testing.expect(std.mem.find(u8, e7.model, "cannot ask here") != null);
 
-    // 3. With asker: asks once, Yes writes copy, then hits PR 1 refusal; runCommandContext places remote.
+    // 3. With asker: asks once, Yes writes copy, then hits unlinked setup refusal; runCommandContext places remote.
     input.copy_consent = .{ .asker = fake_asker.asker(), .session_key = "s1", .turn_id = 1 };
     const after_yes = (try commandCallRefusal(input, arena, remote_monitor)) orelse return error.TestExpectedRefusal;
     try std.testing.expectEqual(@as(usize, 1), fake_asker.calls);
-    try std.testing.expectEqualStrings(remote_not_in_build_text, after_yes.model);
+    try std.testing.expect(std.mem.find(u8, after_yes.model, "vercel link") != null);
     try std.testing.expect((try policy.coversWorktree(arena, repo)).covered);
 
     const remote_ctx = try runCommandContext(input, arena, remote_monitor);

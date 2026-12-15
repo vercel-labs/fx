@@ -9,7 +9,6 @@ const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const command_admission = @import("../permissions/command_admission.zig");
 const command_contract = @import("../execution/command_contract.zig");
-const command_environment = @import("../execution/command_environment.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const io_mod = @import("../shared/io.zig");
@@ -709,13 +708,15 @@ pub fn Runtime(comptime App: type) type {
                                     .environment = fp.environment,
                                     .execution_mode = fp.execution_mode,
                                     .placement = fp.placement,
+                                    .placement_destination = fp.placement_destination,
                                     .monitor_kind = fp.monitor_kind,
                                     .monitor_every = fp.monitor_every,
                                 };
                                 // Check both the schedule-bound key and the base command key so
                                 // either `/permissions remember deny monitor ...` or
                                 // `/permissions remember deny shell ...` stops the schedule.
-                                if (tool_admission.commandStateKeyForContext(key_arena, scheduled_ctx) catch null) |resolved| {
+                                const sandbox_pol = if (comptime @hasField(App, "sandbox_policy")) app.sandbox_policy else null;
+                                if (tool_admission.commandStateKeyForContext(key_arena, sandbox_pol, scheduled_ctx) catch null) |resolved| {
                                     if (session_permission_state.decide(state, resolved) == .deny) {
                                         return "permission rule now denies this monitor";
                                     }
@@ -723,7 +724,7 @@ pub fn Runtime(comptime App: type) type {
                                 var base_ctx = scheduled_ctx;
                                 base_ctx.monitor_kind = .none;
                                 base_ctx.monitor_every = null;
-                                if (tool_admission.commandStateKeyForContext(key_arena, base_ctx) catch null) |resolved| {
+                                if (tool_admission.commandStateKeyForContext(key_arena, sandbox_pol, base_ctx) catch null) |resolved| {
                                     if (session_permission_state.decide(state, resolved) == .deny) {
                                         return "permission rule now denies this monitor";
                                     }
@@ -742,18 +743,29 @@ pub fn Runtime(comptime App: type) type {
                 var arena_state = std.heap.ArenaAllocator.init(app.alloc);
                 defer arena_state.deinit();
                 const arena = arena_state.allocator();
-                var cur_placement: command_environment.Placement = .local;
-                if (app.sandbox_policy) |policy| {
-                    const placed = policy.place(
-                        arena,
-                        if (comptime @hasField(App, "workspace_root")) app.workspace_root else fp.resolved_cwd,
-                        command,
-                        null,
-                    ) catch return "sandbox placement changed";
-                    cur_placement = placed.placement;
-                }
-                if (!command_admission.keepsPlacement(fp, cur_placement)) {
-                    return "sandbox placement changed";
+                const ws = if (comptime @hasField(App, "workspace_root")) app.workspace_root else fp.resolved_cwd;
+                const check_ctx: command_admission.CommandContext = .{
+                    .command = command,
+                    .resolved_cwd = fp.resolved_cwd,
+                    .target_os = fp.target_os,
+                    .environment = fp.environment,
+                    .execution_mode = fp.execution_mode,
+                    .placement = fp.placement,
+                    .placement_destination = fp.placement_destination,
+                    .monitor_kind = fp.monitor_kind,
+                    .monitor_every = fp.monitor_every,
+                };
+                const approved = tool_admission.placementAsApproved(
+                    app.sandbox_policy,
+                    arena,
+                    ws,
+                    fp,
+                    check_ctx,
+                    true,
+                    null,
+                ) catch return "sandbox placement changed";
+                if (approved == null) {
+                    return "sandbox placement or destination changed";
                 }
             }
             return null;

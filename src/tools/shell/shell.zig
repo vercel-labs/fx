@@ -40,6 +40,7 @@ const session_child_store = @import("../../core/session/session_child_store.zig"
 const types = @import("../../core/shared/types.zig");
 const workspace_access = @import("../../core/workspace/workspace_access.zig");
 const sandbox_runner = @import("../../core/runner/runner.zig");
+const sandbox_mod = if (host_target.is_wasm) struct {} else @import("../../core/sandbox/sandbox.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -967,6 +968,22 @@ fn callRun(
     var execution_id_buffer: [64]u8 = undefined;
     const execution_id = runtime.generatedId(&execution_id_buffer) catch |err|
         return runtimeFailure(ctx, err);
+    const remote_run_command: ?[]const u8 = if (comptime !host_target.is_wasm) blk: {
+        if (placed_ctx.placement != .remote) break :blk null;
+        const policy = ctx.sandbox_policy orelse break :blk null;
+        break :blk try sandbox_mod.buildRemoteLaunch(request_arena, .{
+            .workspace_root = ctx.workspace_root,
+            .cwd = cwd,
+            .command = command,
+            .env_names = policy.envNames(),
+            .expected_destination = if (placed_ctx.placement_destination.len > 0) placed_ctx.placement_destination else null,
+        });
+    } else null;
+    const remote_grace_ms: ?i64 = if (comptime !host_target.is_wasm) blk: {
+        if (placed_ctx.placement != .remote) break :blk null;
+        const policy = ctx.sandbox_policy orelse break :blk null;
+        break :blk @intCast(policy.graceMs());
+    } else null;
     const bridge_registration = if (bridgeServes(placed_ctx.placement)) registerWithBridge(ctx) else null;
     defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| mcp_call_bridge.unfollow(registration);
     var prepared = runtime.startCaptured(ctx.allocator, .{
@@ -978,6 +995,9 @@ fn callRun(
         .identity = ctx.program_identity,
         .extra_environment = if (bridge_registration) |registration| registration.environment() else &.{},
         .end_notice = if (comptime mcp_call_bridge.supported) (if (bridge_registration) |registration| bridgeEndNotice(registration) else null) else null,
+        .run_command = remote_run_command,
+        .termination_grace_ms = remote_grace_ms,
+        .expected_destination = placed_ctx.placement_destination,
         .max_output_bytes = ctx.max_command_output_bytes,
         .timeout_ms = timeout_ms,
         .command_artifact_dir = ctx.command_artifact_dir,
@@ -1926,8 +1946,8 @@ fn placeRunStart(
     };
     if (comptime !host_target.is_wasm) {
         if (placed.ctx.placement == .remote) {
-            if (ctx.sandbox_policy) |sandbox| {
-                const consent = sandbox.ensureCopyConsent(arena, ctx.workspace_root, ctx.copy_consent) catch |err| switch (err) {
+            if (ctx.sandbox_policy) |policy_ptr| {
+                const consent = policy_ptr.ensureCopyConsent(arena, ctx.workspace_root, ctx.copy_consent) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Cancelled, error.TerminalHungUp => return error.Cancelled,
                 };
@@ -1941,8 +1961,14 @@ fn placeRunStart(
                     },
                     .allowed => {},
                 }
+                if ((try sandbox_mod.readLink(arena, policy_ptr.fxHome())) == null) {
+                    const msg = try sandbox_mod.unlinkedAgentMessage(arena, policy_ptr.fxHome());
+                    tool_admission.traceRefusal("sandbox_unlinked", msg);
+                    return .{ .refused = .{ .failure = try ctx.allocator.dupe(u8, msg) } };
+                }
+            } else {
+                return .{ .refused = try placementFailure(ctx, error.RemoteRunnerUnavailable) };
             }
-            return .{ .refused = try placementFailure(ctx, error.RemoteRunnerUnavailable) };
         }
     }
     return .{ .placed = placed };
@@ -4994,9 +5020,14 @@ test "registered shell empty observation waits through one managed execution" {
         .{ .allocator = alloc, .workspace_root = "/tmp" },
         .clean,
     );
+    const tmp_cwd = try resolveCwd(
+        environment_arena_state.allocator(),
+        .{ .allocator = alloc, .workspace_root = "/tmp" },
+        "/tmp",
+    );
     const command_ctx = command_admission.CommandContext{
         .command = "sleep 2; printf done",
-        .resolved_cwd = "/tmp",
+        .resolved_cwd = tmp_cwd,
         .target_os = @import("builtin").target.os.tag,
         .environment = environment,
     };
@@ -5137,11 +5168,12 @@ test "a shell run that goes on in the background keeps only its result in the tu
     var environment_arena_state = std.heap.ArenaAllocator.init(alloc);
     defer environment_arena_state.deinit();
     const environment = try commandEnvironment(environment_arena_state.allocator(), .{ .allocator = alloc, .workspace_root = "/tmp" }, .clean);
+    const tmp_cwd = try resolveCwd(environment_arena_state.allocator(), .{ .allocator = alloc, .workspace_root = "/tmp" }, "/tmp");
     const command = "sleep 1; printf done";
     const authority = command_admission.CommandExecutionAuthority{ .shell_allowed = .{
         .fingerprint = .init(.{
             .command = command,
-            .resolved_cwd = "/tmp",
+            .resolved_cwd = tmp_cwd,
             .target_os = builtin.target.os.tag,
             .environment = environment,
         }),
@@ -5252,10 +5284,15 @@ const SteeringCancelTest = struct {
         arguments: []const u8,
         turn_id: u64,
     ) !Started {
+        const tmp_cwd = try resolveCwd(
+            self.environment_arena.allocator(),
+            .{ .allocator = self.alloc, .workspace_root = "/tmp" },
+            "/tmp",
+        );
         const authority = command_admission.CommandExecutionAuthority{ .shell_allowed = .{
             .fingerprint = .init(.{
                 .command = command,
-                .resolved_cwd = "/tmp",
+                .resolved_cwd = tmp_cwd,
                 .target_os = @import("builtin").target.os.tag,
                 .environment = self.environment,
             }),

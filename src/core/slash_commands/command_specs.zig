@@ -42,6 +42,7 @@ pub const TopLevelKind = enum {
     completion,
     hook,
     mod,
+    sandbox,
 };
 
 pub const SlashKind = enum {
