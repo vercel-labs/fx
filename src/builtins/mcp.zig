@@ -422,6 +422,8 @@ pub fn loadHost(
         break :blk null;
     };
     defer if (fx_home) |path| alloc.free(path);
+    const tool_names_dir: ?[]u8 = if (fx_home) |path| try std.Io.Dir.path.join(alloc, &.{ path, profile_paths.mcp_tool_names_dir_name }) else null;
+    defer if (tool_names_dir) |path| alloc.free(path);
     const h = try mcp_host.Host.create(alloc, io_mod.getIo(), loaded.configs.items, &inherited, .{
         .client_version = build_options.app_version,
         .credentials = .{ .detect = home },
@@ -433,6 +435,7 @@ pub fn loadHost(
         .share = if (fx_home) |path| .{ .fx_home = path } else null,
         .mod_pins = if (build_options.libfx) .{} else if (loaded.mod_pins != null) &loaded.mod_pins.? else null,
         .mods_root = if (build_options.libfx) .{} else loaded.mods_root,
+        .tool_names_dir = tool_names_dir,
     }, builtins);
     h.notes = notes;
     return h;

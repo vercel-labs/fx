@@ -96,7 +96,7 @@ pub fn nextChangeMs(waits: []const ?Wait, now_ms: i64) ?i64 {
 }
 
 /// What a running turn waits for: its own start, from its begin until its
-/// first request goes out, and a wait that takes over the row for a while,
+/// first step begins, and a wait that takes over the row for a while,
 /// such as the model list, which callers on several threads can hold at
 /// once. Once the turn is cancelled, it shows no wait until the next turn
 /// begins. Its owner keeps it under one lock.
@@ -119,7 +119,8 @@ pub const TurnWait = struct {
         self.* = .{ .own = .{ .name = .starting_turn, .started_ms = now_ms }, .generation = self.generation +% 1 };
     }
 
-    /// The turn's first request goes out, so it no longer waits to start.
+    /// The turn's first step begins and says the turn works, so it no
+    /// longer waits to start.
     pub fn settle(self: *TurnWait) void {
         self.own = null;
     }
