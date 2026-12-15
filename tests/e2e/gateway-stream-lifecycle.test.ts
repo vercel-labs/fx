@@ -16944,7 +16944,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(gateway.requestCount()).toBe(1);
       // The provider's own words still reach every place, without the key.
       expect(JSON.parse(result.stdout).notices.map((notice: { text: string }) => notice.text).join("\n")).toContain("invalid_api_key: refused");
-      expect(result.stderr).toContain("[notice] invalid_api_key: refused");
+      expect(result.stderr).toContain(`[notice] The provider refused the request to ${MODEL}.\n└ invalid_api_key: refused`);
       expect(trace).toContain("event=route_failure");
       expect(trace).toContain("detail=invalid_api_key: refused");
       for (const place of [result.stdout, result.stderr, trace, saved]) expect(place).not.toContain(key);
