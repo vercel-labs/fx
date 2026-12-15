@@ -17,6 +17,15 @@ fn isNoticeOnlyError(err: anyerror) bool {
     return err == error.RouteRecoveryStopped or err == error.CrashLoop;
 }
 
+/// Whether the work that just ended showed the text that ends its turn on an
+/// error, such as a provider's refusal, as its closing line. Clears the mark
+/// for the next work.
+fn takeTurnFailureTold(agent: anytype) bool {
+    if (comptime !@hasField(@TypeOf(agent.*), "turn_failure_told")) return false;
+    defer agent.turn_failure_told = false;
+    return agent.turn_failure_told;
+}
+
 fn compactionErrorHandled(work: worker_runtime.WorkItem, provenance: ?compaction_activity.ErrorProvenance, err: anyerror) bool {
     const failure = provenance orelse return false;
     if (failure.err != err) return false;
@@ -163,13 +172,14 @@ pub fn Runtime(comptime App: type) type {
             try flush_frame(app);
 
             var failure_provenance: ?compaction_activity.ErrorProvenance = null;
+            _ = takeTurnFailureTold(agent);
             app.processQueuedWork(agent, work, &failure_provenance) catch |err| {
                 settleCompactionWorkFailure(&agent.worker, work, err);
                 if (compactionErrorHandled(work, failure_provenance, err)) {
                     compactor.traceLog(true, "interactive error retained err={s}", .{@errorName(err)});
                 } else if (err == error.TurnYielded) {
                     try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = turnLeftNotice(agent) });
-                } else if (!isNoticeOnlyError(err)) {
+                } else if (!isNoticeOnlyError(err) and !takeTurnFailureTold(agent)) {
                     const body = try formatErrorBody(std.heap.c_allocator, "Request failed", err);
                     defer std.heap.c_allocator.free(body);
                     try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &.{
@@ -281,13 +291,14 @@ pub fn Runtime(comptime App: type) type {
                 defer worker_runtime.freeWorkItem(std.heap.c_allocator, work);
                 defer agent.worker.finishProcessing();
                 var failure_provenance: ?compaction_activity.ErrorProvenance = null;
+                _ = takeTurnFailureTold(agent);
                 app.processQueuedWork(agent, work, &failure_provenance) catch |err| {
                     settleCompactionWorkFailure(&agent.worker, work, err);
                     if (compactionErrorHandled(work, failure_provenance, err)) {
                         compactor.traceLog(true, "interactive error retained err={s}", .{@errorName(err)});
                     } else if (err == error.TurnYielded) {
                         try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = turnLeftNotice(agent) });
-                    } else if (!isNoticeOnlyError(err)) {
+                    } else if (!isNoticeOnlyError(err) and !takeTurnFailureTold(agent)) {
                         const body = try formatErrorBody(std.heap.c_allocator, "Request failed", err);
                         defer std.heap.c_allocator.free(body);
                         try agent.worker.pushEvent(std.heap.c_allocator, .{ .error_text = &.{
@@ -466,8 +477,12 @@ const TestWorkerApp = struct {
     main_agent: struct {
         worker: worker_runtime.WorkerRuntime = .{},
         worker_thread: ?std.Thread = null,
+        turn_failure_told: bool = false,
     } = .{},
     first_process_error: ?anyerror = null,
+    /// The first work shows the text that ends its turn, as a refusal does.
+    first_process_tells_failure: bool = false,
+    every_process_error: ?anyerror = null,
     shutdown_after_count: usize = 1,
     processed_count: usize = 0,
     successful_count: usize = 0,
@@ -486,8 +501,10 @@ const TestWorkerApp = struct {
         self.processed_count += 1;
         if (self.processed_count >= self.shutdown_after_count) self.agent().worker.requestShutdown();
         if (self.processed_count == 1) {
+            if (self.first_process_tells_failure) self.agent().turn_failure_told = true;
             if (self.first_process_error) |err| return err;
         }
+        if (self.every_process_error) |err| return err;
         self.successful_count += 1;
         self.saw_recovery_prompt = switch (work) {
             .prompt => |job| std.mem.eql(u8, job.prompt, "recovery"),
@@ -599,6 +616,37 @@ test "worker thread reports queued prompt failures as worker events" {
     }
 
     try std.testing.expect(saw_error);
+}
+
+test "a turn that showed why it failed gets no Request failed line, and the next turn does" {
+    var app = TestWorkerApp{
+        .first_process_tells_failure = true,
+        .every_process_error = error.ModelError,
+        .shutdown_after_count = 2,
+    };
+    defer app.deinit();
+
+    try Runtime(TestWorkerApp).startWorkerForWork(&app, (&app).agent());
+    try queuePrompt(&app, "refused");
+    try queuePrompt(&app, "failed without words");
+    const thread = app.agent().worker_thread.?;
+    thread.join();
+    app.agent().worker_thread = null;
+
+    var events = app.agent().worker.takeEvents();
+    defer events.deinit(std.heap.c_allocator);
+    defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+    var lines: usize = 0;
+    for (events.items) |event| switch (event) {
+        .error_text => |notice| {
+            lines += 1;
+            try std.testing.expectEqualStrings("Request failed: model error", notice.body);
+        },
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 2), app.processed_count);
+    try std.testing.expectEqual(@as(usize, 1), lines);
+    try std.testing.expect(!app.agent().turn_failure_told);
 }
 
 test "worker continues after project context selector failures" {

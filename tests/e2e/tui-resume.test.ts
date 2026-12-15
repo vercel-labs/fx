@@ -19261,8 +19261,8 @@ const endedTurnCases: Array<{
       { type: "finish", finishReason: { unified: "error" } },
     ]),
     end: async (session, prompt) => {
-      // The prompt goes back to the composer, as before.
-      await session.waitForPane((pane) => pane.includes("Request failed") && pane.includes(`┃ ${prompt}`) && turnSettled(pane), TIMEOUT);
+      // The provider's refusal ends the turn, and the prompt goes back to the composer, as before.
+      await session.waitForPane((pane) => pane.includes("The provider refused the request to") && pane.includes(`┃ ${prompt}`) && turnSettled(pane), TIMEOUT);
       await session.sendKeys("C-u");
       await session.waitForComposer(TIMEOUT);
     },

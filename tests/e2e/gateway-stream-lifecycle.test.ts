@@ -55,6 +55,7 @@ import {
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
 import { collectFiles, ipv6LoopbackAvailable, waitForPath } from "./fixtures/shared-helpers";
+import { CYBER_POLICY_REFUSAL } from "./fixtures/provider-refusals";
 import { bunSpawnFx, bunSpawnFxSync, spawnFx } from "./fx-spawn";
 import { withoutCallDetails } from "./ask-tool-calls";
 
@@ -16941,7 +16942,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(gateway.requestCount()).toBe(1);
       // The provider's own words still reach every place, without the key.
       expect(JSON.parse(result.stdout).notices.map((notice: { text: string }) => notice.text).join("\n")).toContain("invalid_api_key: refused");
-      expect(result.stderr).toContain("[notice] invalid_api_key: refused");
+      expect(result.stderr).toContain(`[notice] The provider refused the request to ${MODEL}.\n└ invalid_api_key: refused`);
       expect(trace).toContain("event=route_failure");
       expect(trace).toContain("detail=invalid_api_key: refused");
       for (const place of [result.stdout, result.stderr, trace, saved]) expect(place).not.toContain(key);
@@ -17031,6 +17032,45 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       rmSync(root.root, { recursive: true, force: true });
     }
   }, 20_000);
+
+  test("a provider's refusal ends fx ask on its whole message, naming the model it refused", async () => {
+    const root = createFixtureRoot("provider-refusal");
+    const tracePath = join(root.root, "trace.log");
+    const gateway = startGateway(() =>
+      sse(
+        `data: ${JSON.stringify({ type: "error", error: { code: "cyber_policy", message: CYBER_POLICY_REFUSAL, statusCode: 400 } })}\n\n` +
+          'data: {"type":"finish","finishReason":{"unified":"error"}}\n\n' +
+          "data: [DONE]\n\n",
+      )
+    );
+    const refusal = `The provider refused the request to ${MODEL}.\n└ cyber_policy: ${CYBER_POLICY_REFUSAL}`;
+    try {
+      // Text output ends on the refusal, with no line of fx's own after it.
+      const text = await runFx(["ask", "--auto", "--no-save", "Review this code."], {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway, tracePath),
+        timeoutMs: 15_000,
+      });
+      expect(text.code).toBe(1);
+      expect(text.stdout).toBe("");
+      expect(text.stderr).toBe(`[notice] ${refusal}\n`);
+
+      // JSON keeps its error code and carries the same words as a notice.
+      const json = await runFx(["ask", "--json", "--auto", "--no-save", "Review this code."], {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway, tracePath),
+        timeoutMs: 15_000,
+      });
+      const result = parseAskJson(json.stdout) as { exit_code: number; error?: string; notices?: { text: string }[] };
+      expect(json.code).toBe(1);
+      expect(result.error).toBe("ModelError");
+      expect(result.notices?.map((notice) => notice.text)).toEqual([refusal]);
+      expect(gateway.requestCount()).toBe(2);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   test("a non-retryable error code without a finish ends fx ask after one request", async () => {
     const root = createFixtureRoot("invalid-request-no-finish");
