@@ -24,7 +24,7 @@
 (* OneWakePerArm: each byte spends one arm that an event took, so a loop  *)
 (* that runs at its active rate, which never arms, gets no stream of wakes.*)
 (*                                                                          *)
-(* The `/resume` picker's first page (S4.10, D123) is one more event: its *)
+(* The `/resume` picker's first page (S4.10, D124) is one more event: its *)
 (* worker (PageWorker) pushes it once and notifies. While it is still to   *)
 (* come or not yet drawn, the loop arms before every poll, short ones too, *)
 (* so the page never waits for a poll's timeout (PageNeverWaits); the loop *)

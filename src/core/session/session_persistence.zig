@@ -343,7 +343,7 @@ pub const SessionPickerCatalogCache = struct {
     active_id: ?[]u8 = null,
     catalog: session_catalog_cache.ActionableSessionCatalog = .{},
     /// Set while the catalog is one scope's first page from the store's
-    /// recent file (D123): it lists nothing past that page, nor any other
+    /// recent file (D124): it lists nothing past that page, nor any other
     /// scope.
     page_scope: ?PageScope = null,
 
@@ -609,7 +609,7 @@ pub const SessionPickerLoad = struct {
         generation: u64,
         active_id: ?[]u8 = null,
         /// The page the picker shows first, which the worker reads from the
-        /// store's recent file before it lists every session (D123).
+        /// store's recent file before it lists every session (D124).
         first_page: ?FirstPage = null,
 
         pub const FirstPage = struct {
@@ -901,7 +901,7 @@ pub const SessionPickerLoad = struct {
     }
 
     /// Hands the loop the request's first page from the store's recent file,
-    /// when it can say, before the whole listing starts (D123).
+    /// when it can say, before the whole listing starts (D124).
     fn showRecentPage(task: *Task) void {
         defer {
             task.first_page_tried.store(true, .seq_cst);

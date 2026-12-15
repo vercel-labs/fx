@@ -33,7 +33,7 @@ import { startManyMcpHttpServers } from "../e2e/fixtures/mcp-many";
 import { TmuxSession } from "../e2e/tmux-helpers";
 import { requireAbsoluteExecutableBinary } from "./agent-quality-ab";
 import { CREDENTIAL_ENV_KEYS, fxChildEnv, plainEnv, runTeardown } from "./eval-helpers";
-import { DEFAULT_UPSTREAM, inputTotalOf, startRecordingProxy, sumOrUnknown, type RecordedRequest } from "./prompt-cache-ab";
+import { DEFAULT_UPSTREAM, inputTotalOf, offersReviewerTool, startRecordingProxy, sumOrUnknown, type RecordedRequest } from "./prompt-cache-ab";
 
 const MCP_FIXTURE = resolve(import.meta.dirname, "../e2e/fixtures/mcp-modern-stdio.mjs");
 
@@ -86,21 +86,18 @@ export const TASKS: Task[] = [
 ];
 
 interface Body {
-  tools?: Array<{ name?: string }>;
+  tools?: unknown;
 }
 
-/** The tool only auto mode's safety reviewer sends (src/core/permissions/auto_classifier.zig). */
-const REVIEWER_TOOL = "permission_decision";
-
 /**
- * The main agent's requests: those that send tools, but the safety
+ * The main agent's requests: those that send a list of tools, but the safety
  * reviewer's. Title requests send none. No built-in tool's name marks the
  * main agent, since a tool placement can move any of them behind toolbox.
  */
 export function mainAgentRequests(requests: RecordedRequest[]): RecordedRequest[] {
   return requests.filter((r) => {
-    const tools = (r.body as Body | null)?.tools ?? [];
-    return tools.length > 0 && !tools.some((tool) => tool.name === REVIEWER_TOOL);
+    const tools = (r.body as Body | null)?.tools;
+    return Array.isArray(tools) && tools.length > 0 && !offersReviewerTool(tools);
   });
 }
 

@@ -42,7 +42,7 @@ pub const Kind = enum {
     /// (`past_snapshot`). `err`: that reason. `offset`: the snapshot's end.
     reports_from_dropped,
     /// A first page could not come from the recent file, and the listing
-    /// reads the whole index instead (D123). `err`: why, such as
+    /// reads the whole index instead (D124). `err`: why, such as
     /// `index_replaced` or `too_far_behind`.
     recent_file_unused,
     /// The recent file could not be written; readers list from the index

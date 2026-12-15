@@ -2156,7 +2156,7 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
-  "the /resume first page comes from the recent file and lists the rows the whole listing lists (S4.10, D123)",
+  "the /resume first page comes from the recent file and lists the rows the whole listing lists (S4.10, D124)",
   async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-resume-first-page-")));
     const home = join(root, "home");
@@ -15607,6 +15607,88 @@ test.skipIf(!tmuxAvailable())(
       expect(resumed!.body).toContain("Plan the trip.");
       await active.waitForComposer(TIMEOUT);
       expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 3,
+);
+
+/// One step's three shell calls. The first touches `.ready-<tag>` once it
+/// runs; the others wait for it, since fx runs commands one at a time.
+function threeShellCalls(tag: string): Response {
+  const commands = [`touch .ready-${tag} && sleep 30`, "sleep 30", "sleep 30"];
+  return fakeGatewaySse([
+    ...commands.map((command, index) => ({
+      type: "tool-call",
+      toolCallId: `${tag}-${index + 1}`,
+      toolName: "shell",
+      input: { request: { action: "run", command, yield_time_ms: 30_000, timeout_ms: 600_000 } },
+    })),
+    { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+  ]);
+}
+
+test.skipIf(!tmuxAvailable())(
+  "one Ctrl+C over the three commands a resumed request ran asks once, live and after resume",
+  async () => {
+    const fixture = resumeFixture("fx-resume-one-cancel-");
+    const tracePath = join(fixture.root, "trace.log");
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes(RESUME_NOTE)) return threeShellCalls("resumed");
+      if (body.includes("Check the disk.")) return threeShellCalls("first");
+      return fakeGatewayFinalText("UNEXPECTED");
+    });
+    let active: TmuxSession | null = null;
+    try {
+      // fx dies while the step's commands run, as with a kill -9.
+      active = (await launchFx(fixture, gateway, "", "first")).session;
+      await active.sendText("Check the disk.");
+      await waitForCondition(() => existsSync(join(fixture.workspace, ".ready-first")), "the first command to run");
+      await endFx(active, "SIGKILL");
+      active = null;
+
+      // The resume sends the request again, the model runs three commands
+      // again, and one Ctrl+C stops them all.
+      const second = await launchFx(fixture, gateway, "--resume last", "second", {
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "session,interrupt",
+      });
+      active = second.session;
+      await waitForCondition(() => existsSync(join(fixture.workspace, ".ready-resumed")), "the resumed command to run");
+      await active.sendKeys("C-c");
+      await waitForScrollbackMarkers(active, [CANCELLED_COMMAND_NOTICE, "└ Cancelled sleep 30"]);
+      await waitForCondition(
+        () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=interrupt_persisted"),
+        "the cancelled turn on disk",
+      );
+      const live = await active.captureFullScrollback();
+      // Each command keeps its row, and the cancel shows one notice.
+      const resumedRequest = live.slice(live.indexOf("Resuming the interrupted request"));
+      expect(compactToolRows(resumedRequest)).toEqual([
+        "● 3 tool calls · 3 commands · 3 cancelled",
+        "├ Cancelled touch, sleep",
+        "├ Cancelled sleep 30",
+        "└ Cancelled sleep 30",
+        CANCELLED_COMMAND_NOTICE,
+      ]);
+      expect(countOccurrences(live, "What can fx do differently?")).toBe(1);
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
+      expect(readFileSync(second.stderrPath, "utf8")).toBe("");
+
+      // The saved turn shows one notice too.
+      const requestsBefore = gateway.requests.length;
+      const third = await launchFx(fixture, gateway, "--resume last", "third");
+      active = third.session;
+      const resumed = await waitForScrollbackMarkers(active, ["Resuming the interrupted request", CANCELLED_COMMAND_NOTICE]);
+      expect(countOccurrences(resumed, "What can fx do differently?")).toBe(1);
+      expect(gateway.requests.length).toBe(requestsBefore);
+      expect(readFileSync(third.stderrPath, "utf8")).toBe("");
     } finally {
       await active?.kill();
       gateway.stop();

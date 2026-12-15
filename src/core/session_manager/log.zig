@@ -418,7 +418,7 @@ pub const Log = struct {
     /// After a failed `append`: cuts the file back to the log's end, where the
     /// batch began, so no torn bytes stay for the next line to land before,
     /// and opens the log again. False, with the log still down, when the cut
-    /// fails too (D114).
+    /// fails too (D114, D123).
     pub fn cutBack(log: *Log) bool {
         if (log.status != .down) return false;
         log.s.setLength(log.file, log.end) catch return false;

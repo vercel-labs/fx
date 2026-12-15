@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stress /resume's first page (S4.10, D123) while the store changes under it.
+"""Stress /resume's first page (S4.10, D124) while the store changes under it.
 
 It makes a profile of --sessions saved sessions in two folders, lists it once
 so the recent file exists, and then for --seconds opens /resume again and

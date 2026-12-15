@@ -567,7 +567,7 @@ pub const Catalog = struct {
         // index took is a line past `stamp` too, which a reader folds again
         // to the same row; one the store refused, as while another fx holds
         // `index.lock`, is what the session's log says, and a reader checks
-        // each row it shows against its log anyway (D107, D123). The file
+        // each row it shows against its log anyway (D107, D124). The file
         // takes no lock, so a busy index does not keep it behind.
         cat.keepRecent(&index, stamp);
         return page;
@@ -576,7 +576,7 @@ pub const Catalog = struct {
     /// The first `limit` root sessions of `filter`, newest first, as `list`
     /// returns them, plus every later one with the same time as the last, so
     /// a caller that breaks ties another way still finds its own first page
-    /// in it. Null when the recent file cannot say (D123). Reads one block of
+    /// in it. Null when the recent file cannot say (D124). Reads one block of
     /// that file and the index lines appended since it, never the whole
     /// index, and checks only the rows it returns: one whose folder is gone
     /// is left out, and one whose log moved past its entry is read again
@@ -843,7 +843,7 @@ pub const Catalog = struct {
     /// Writes the recent file again from its own rows and the lines appended
     /// since, once those pass `recent_file.refresh_after_bytes`, so a first page
     /// never folds more than `recent_file.max_delta_bytes` however many windows
-    /// write (D123). `index` is the open `index.jsonl`, which ends at `size`
+    /// write (D124). `index` is the open `index.jsonl`, which ends at `size`
     /// with `last_line`: the caller holds `index.lock` and just wrote it.
     /// Best effort: the append already landed, and the file only saves time.
     fn refreshRecent(cat: Catalog, index: storage.File, size: u64, last_line: []const u8) void {
@@ -908,7 +908,7 @@ pub const Catalog = struct {
     }
 
     /// Writes the recent file of the folded `index`, which the index bytes
-    /// `stamp` name, unless the file already holds that stamp (D123). A
+    /// `stamp` name, unless the file already holds that stamp (D124). A
     /// store with no session and no file gets none, so a listing leaves an
     /// empty store as it was. Best effort, as `recent_file.write` is: running out
     /// of memory here costs only the time the file saves.
@@ -1472,7 +1472,7 @@ fn randomHistory(arena: std.mem.Allocator, random: std.Random) !struct { bytes: 
     return .{ .bytes = bytes.items, .ends = ends.items };
 }
 
-test "a recent scope after the lines appended since lists what the whole index lists, wherever it can place a row (D123)" {
+test "a recent scope after the lines appended since lists what the whole index lists, wherever it can place a row (D124)" {
     var prng = std.Random.DefaultPrng.init(0x5ece47);
     const random = prng.random();
     const filters = [_]Filter{ .all, .{ .workspace = "/w1" }, .{ .workspace = "/w2" }, .{ .workspace = "/w3" }, .{ .workspace = "/w4" } };
@@ -2262,7 +2262,7 @@ const catalog_model_tests = struct {
         try testing.expectEqualStrings(stale.items, after);
     }
 
-    test "a listing whose index writes the store refuses still writes the recent file, whose first page shows the log's facts (D107, D123)" {
+    test "a listing whose index writes the store refuses still writes the recent file, whose first page shows the log's facts (D107, D124)" {
         var tmp = testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
         const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);
@@ -2300,7 +2300,7 @@ const catalog_model_tests = struct {
         try testing.expectEqual(truth.updated, first.items[0].updated_ms);
     }
 
-    test "a kill while the recent file is written leaves the file it replaced, which still answers (D123)" {
+    test "a kill while the recent file is written leaves the file it replaced, which still answers (D124)" {
         var tmp = testing.tmpDir(.{ .iterate = true });
         defer tmp.cleanup();
         const base = try tmp.dir.realPathFileAlloc(io, ".", gpa);

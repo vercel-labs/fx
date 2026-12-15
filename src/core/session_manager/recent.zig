@@ -1,4 +1,4 @@
-//! L3: the recent file, `.index-recent` (D123).
+//! L3: the recent file, `.index-recent` (D124).
 //!
 //! The index lists sessions in no order, so a listing that reads it to show
 //! its first page reads every line. This file keeps, for each workspace and
@@ -526,7 +526,7 @@ fn trimmed(scope: Scope, limit: usize) Scope {
 
 // ---------------------------------------------------------------------------
 // Effectful shell. Every read failure is "the file cannot say", never an
-// error a listing reports: the index stays the authority (D123).
+// error a listing reports: the index stays the authority (D124).
 
 /// Bytes `[offset, offset + len)` of `file`, or null when the file is
 /// shorter. Allocates in `arena`.
@@ -1204,7 +1204,7 @@ const store_tests = struct {
         try store.expectFirstPagesMatch(null);
     }
 
-    test "a log a crash left ahead of its entry, past the rows a first page checks, takes its place at the next listing (D123)" {
+    test "a log a crash left ahead of its entry, past the rows a first page checks, takes its place at the next listing (D124)" {
         var store: Store = undefined;
         try store.init();
         defer store.deinit();
