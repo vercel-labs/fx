@@ -18,7 +18,7 @@
 (* step. Its socket then closes, and the bridge cancels the wait. The bash  *)
 (* call returns, and the next program starts, only after the bridge's calls *)
 (* for the last program have ended, because the bridge's teardown waits for *)
-(* them. The bridge holds no first call and no grace: main's design.        *)
+(* them. The bridge holds no first call and gives no grace.                 *)
 (***************************************************************************)
 EXTENDS Naturals
 

@@ -442,7 +442,7 @@ const Harness = struct {
     }
 
     /// The model's StartWait: a bridge request starts the subagent wait. The
-    /// bridge serves it while the program runs, yielded or not (main's design).
+    /// bridge serves it while the program runs, yielded or not.
     fn doStartWait(self: *Harness) !void {
         if (self.prog != .running or self.call != null or self.waits >= max_waits) return self.refuse("start_wait");
         self.waits += 1;
