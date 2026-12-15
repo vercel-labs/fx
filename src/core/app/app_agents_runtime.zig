@@ -3966,11 +3966,19 @@ pub fn Runtime(comptime App: type) type {
         /// shows a request that waits for the user: the screen's row for the
         /// agent on it, the one kept with its transcript for a hidden one.
         fn requestWaitsForUser(app: *App, target: ?*ChildAgent) bool {
+            const agent = targetAgent(app, target);
             // A request whose model pick a hook check holds is being answered, not waiting for the person, until the
             // hooks decide: so no card is lent for it, the footer and the list do not ask for it, and the keys stay
             // with the composer and the check (`tests/tla/subagent/ViewWaits.tla` CardYieldsToHeldPick).
             if (comptime @hasField(App, "hook_gate")) {
-                if (app.hook_gate.holdsPickFor(@intFromPtr(targetAgent(app, target)))) return false;
+                if (app.hook_gate.holdsPickFor(@intFromPtr(agent))) return false;
+            }
+            // The status row keeps the old wait until the worker's next status
+            // drains; once the person answered it, no stale card is lent back.
+            if (comptime agents.hasAgentField(App, "worker")) {
+                if (comptime @hasDecl(@TypeOf(agent.worker), "recoveryAnswerUnread")) {
+                    if (agent.worker.recoveryAnswerUnread()) return false;
+                }
             }
             if (target == app.agent_on_screen) {
                 if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;

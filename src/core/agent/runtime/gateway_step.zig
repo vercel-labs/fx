@@ -143,8 +143,8 @@ fn gatewayCallFacts(completion: types.ModelCompletion, sent_effort: *const ?type
         .generation_id = checkedText(completion.generation_id),
         .served_by = checkedText(completion.resolved_provider),
         .effort = if (sent_effort.*) |*effort| effort.label() else "",
-        .cache_read_tokens = if (completion.usage.cache_read_tokens) |tokens| clampTokenCount(tokens) else null,
-        .cache_write_tokens = if (completion.usage.cache_write_tokens) |tokens| clampTokenCount(tokens) else null,
+        .cache_read_tokens = clampTokenCount(completion.usage.cache_read_tokens),
+        .cache_write_tokens = clampTokenCount(completion.usage.cache_write_tokens),
     };
 }
 
@@ -310,6 +310,35 @@ test "cache counts reach the trace as reported: zero stays zero, unreported stay
     const huge = gatewayCallFacts(.{ .usage = .{ .cache_read_tokens = 1 << 40, .cache_write_tokens = 7 } }, &no_effort);
     try std.testing.expectEqual(@as(?u32, std.math.maxInt(u32)), huge.cache_read_tokens);
     try std.testing.expectEqual(@as(?u32, 7), huge.cache_write_tokens);
+}
+
+test "token counts reach the trace as reported: zero stays zero, unreported stays out, and huge ones clamp" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const unreported: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .content = "a" } } };
+    const zero: agent_stream_provider.Result = .{ .completed = .{ .completion = .{
+        .content = "b",
+        .usage = .{ .input_tokens = 0, .output_tokens = 0 },
+    } } };
+    const huge: agent_stream_provider.Result = .{ .completed = .{ .completion = .{
+        .content = "c",
+        .usage = .{ .input_tokens = 1 << 40, .output_tokens = 7 },
+    } } };
+    const failed: agent_stream_provider.Result = .{ .failed = .{ .kind = .server_error, .http_status = .internal_server_error } };
+    for ([_]agent_stream_provider.Result{ unreported, zero, huge, failed }) |result| {
+        recordProviderResultMetric("test/model", "", 0, result, .{}, null, null, null);
+    }
+
+    var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 4), diagnostics.snapshotNetworkCalls(&calls));
+    try std.testing.expectEqual(@as(?u32, null), calls[0].input_tokens);
+    try std.testing.expectEqual(@as(?u32, null), calls[0].output_tokens);
+    try std.testing.expectEqual(@as(?u32, 0), calls[1].input_tokens);
+    try std.testing.expectEqual(@as(?u32, 0), calls[1].output_tokens);
+    try std.testing.expectEqual(@as(?u32, std.math.maxInt(u32)), calls[2].input_tokens);
+    try std.testing.expectEqual(@as(?u32, 7), calls[2].output_tokens);
+    try std.testing.expectEqual(@as(?u32, null), calls[3].input_tokens);
+    try std.testing.expectEqual(@as(?u32, null), calls[3].output_tokens);
 }
 
 test "a reply's generation ID and served-by reach the trace only as valid text" {
@@ -613,8 +642,10 @@ fn failureMetricCode(kind: agent_stream_provider.FailureKind) u16 {
     };
 }
 
-fn clampTokenCount(value: ?u64) u32 {
-    const t = value orelse return 0;
+/// A reported token count clamped to the trace's range; null stays null, so an
+/// unreported count is not read as zero.
+fn clampTokenCount(value: ?u64) ?u32 {
+    const t = value orelse return null;
     return @intCast(@min(t, std.math.maxInt(u32)));
 }
 

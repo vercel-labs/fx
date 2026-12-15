@@ -1088,6 +1088,33 @@ describe("toolbox", () => {
     }
   }, 40_000);
 
+  test("a search in Japanese or French finds the skill whose description holds its words", async () => {
+    const root = createRoot();
+    writeSkill(root.home, "order-history", "注文履歴を検索します。", "Orders.");
+    writeSkill(root.home, "hotel-booking", "Faire une réservation d'hôtel.", "Hotels.");
+    const searches: Array<[string, Record<string, unknown>]> = [
+      ["japanese_words", { search: "検索 注文 履歴" }],
+      ["japanese_one_word", { search: "検索" }],
+      ["japanese_wide_space", { search: "注文履歴\u3000検索" }],
+      ["french_word", { search: "réservation" }],
+    ];
+    const active = start([...searches.map(([id, args]) => fakeGatewayToolCall(id, "toolbox", args)), fakeGatewayFinalText("TOOLBOX_ANY_SCRIPT_DONE")]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "注文履歴を探して。"], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("TOOLBOX_ANY_SCRIPT_DONE");
+    const last = body(modelRequests(active).at(-1)!);
+    const skills = (id: string) => (JSON.parse(resultValue(last, id)) as { skills: Array<{ name: string; description: string }> }).skills;
+    for (const id of ["japanese_words", "japanese_one_word", "japanese_wide_space"]) {
+      expect(skills(id).map((skill) => skill.name)).toEqual(["order-history"]);
+    }
+    expect(skills("japanese_words")[0]!.description).toBe("注文履歴を検索します。");
+    expect(skills("french_word").map((skill) => skill.name)).toEqual(["hotel-booking"]);
+  }, 40_000);
+
   test("in a search of one server, the server's name in the words neither matches nor ranks its tools", async () => {
     const root = createRoot();
     const searches: Array<[string, Record<string, unknown>]> = [
