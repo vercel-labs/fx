@@ -6509,8 +6509,7 @@ fn reviewerId(runtime: *Runtime, arena: Allocator) ![]const u8 {
 fn expectNoReportPromised(answer: []const u8) !void {
     for ([_][]const u8{ "Its report starts your next turn", "Its report arrives on its own" }) |promise| {
         if (std.mem.find(u8, answer, promise) != null) {
-            std.debug.print("the answer promises a report under never: {s}\n", .{answer});
-            return error.TestUnexpectedResult;
+            return std.testing.expectEqualStrings("an answer that promises no report under never", answer);
         }
     }
     try expectBodyHas(answer, "only a failure reports back");
