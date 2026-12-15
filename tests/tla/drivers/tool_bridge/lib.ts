@@ -167,9 +167,16 @@ export async function buildHarness(work: string, plant?: { file: string; find: s
     }
     writeFileSync(path, text.slice(0, first) + plant.replace + text.slice(first + plant.find.length));
   }
+  // The file path's debug trace imports the build_options module that
+  // build.zig makes for fx; the harness gets the option it reads, as fx sets it.
+  writeFileSync(join(work, "build_options.zig"), "pub const trace_log: bool = true;\n");
   const bin = join(work, "harness");
   const build = Bun.spawnSync(
-    ["zig", "build-exe", "-ODebug", "-lc", "harness.zig", `-femit-bin=${bin}`, "--cache-dir", join(REPO_ROOT, ".zig-cache")],
+    [
+      "zig", "build-exe", "-ODebug", "-lc",
+      "--dep", "build_options", "-Mroot=harness.zig", "-Mbuild_options=build_options.zig",
+      `-femit-bin=${bin}`, "--cache-dir", join(REPO_ROOT, ".zig-cache"),
+    ],
     { cwd: work, stdout: "pipe", stderr: "pipe" },
   );
   if (build.exitCode !== 0 || !existsSync(bin)) {

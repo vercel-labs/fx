@@ -1124,6 +1124,11 @@ fn executeRegisteredTool(
     return execution;
 }
 
+/// Whether this build serves bridged file changes. Only a bash tool program
+/// sends one, so a build without fx's own tools, such as libfx, whose agents
+/// run only their host's tools, leaves the file handler out.
+const bridge_file_changes = tool_bridge.supported and builtin_tools_built;
+
 /// A permission check and MCP call over one context: this tool call's own,
 /// for `toolbox {run}`, or one an agent built for one `fx mcp call` request
 /// (`AgentBridge`) (`src/core/tool_bridge/capability.zig`).
@@ -1139,7 +1144,7 @@ const McpCallBridgeState = struct {
         return .{
             .context = @ptrCast(self),
             .authorize_fn = authorizeBridgeCall,
-            .authorize_file_fn = if (comptime tool_bridge.supported) (if (self.file_ops) authorizeBridgeFile else null) else null,
+            .authorize_file_fn = if (comptime bridge_file_changes) (if (self.file_ops) authorizeBridgeFile else null) else null,
             .call_fn = runBridgeCall,
             .lookup_fn = lookupBridge,
         };
@@ -1817,8 +1822,8 @@ fn runBridgeCall(
     cancel: *std.atomic.Value(bool),
 ) anyerror!mcp_call_capability.CallOutcome {
     const state: *McpCallBridgeState = @ptrCast(@alignCast(raw));
-    // A file change exists only where the bridge does (`tool_bridge.supported`).
-    if (comptime tool_bridge.supported) {
+    // A file change exists only where this build serves one (`bridge_file_changes`).
+    if (comptime bridge_file_changes) {
         if (allowed.prepared) |prepared| {
             const authority: *BridgeFileAuthority = @ptrCast(@alignCast(prepared));
             return runBridgeFileCall(state.runtime, arena, request_id, authority, cancel);
@@ -1995,12 +2000,11 @@ fn fileToolActivityKind(tool: []const u8) types.ToolActivityKind {
     return if (std.mem.eql(u8, tool, "write_file")) .write else .edit;
 }
 
-/// A file's name in a row: the path, shortened at a character boundary when long.
+/// A file's name in a row, with its control bytes as visible escapes
+/// (RULES.md R4.6), shortened between escapes when long. An already encoded
+/// `display_path` comes out the same, since its escapes are printable.
 fn rowPath(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
-    if (path.len <= max_row_path_bytes) return path;
-    var end: usize = max_row_path_bytes - "...".len;
-    while (end > 0 and !std.unicode.utf8ValidateSlice(path[0..end])) end -= 1;
-    return arena.print("{s}...", .{path[0..end]});
+    return (try text_utils.encodeTerminalSafe(arena, path, max_row_path_bytes)).bytes;
 }
 
 /// The arguments a file row carries: the path alone, never the change's content.
@@ -2777,16 +2781,25 @@ const PublishRecorder = struct {
 const RowRecorder = struct {
     alloc: Allocator,
     lines: std.ArrayList([]u8) = .empty,
+    /// Each started row's `resolved_display_target`, when it has one.
+    targets: std.ArrayList([]u8) = .empty,
     saved: std.ArrayList(types.BridgeCallRecord) = .empty,
 
     fn deinit(self: *RowRecorder) void {
         for (self.lines.items) |line| self.alloc.free(line);
         self.lines.deinit(self.alloc);
+        for (self.targets.items) |target| self.alloc.free(target);
+        self.targets.deinit(self.alloc);
         self.saved.deinit(self.alloc);
     }
 
     fn push(raw: *anyopaque, event: types.ToolLifecycleEvent) anyerror!void {
         const self: *RowRecorder = @ptrCast(@alignCast(raw));
+        if (event == .authoritative_started) if (event.authoritative_started.resolved_display_target) |target| {
+            const copy = try self.alloc.dupe(u8, target);
+            errdefer self.alloc.free(copy);
+            try self.targets.append(self.alloc, copy);
+        };
         const line = switch (event) {
             .authoritative_started => |started| try self.alloc.print("started {s} {s}", .{ started.tool_name, @tagName(started.activity_kind) }),
             .progress => |progress| try self.alloc.dupe(u8, progress.text),
@@ -2988,6 +3001,76 @@ test "a failed bridged edit's row says Failed, and a denied one shows no row" {
     try std.testing.expect(denied == .deny);
     try std.testing.expectEqual(@as(usize, 0), denied_rows.lines.items.len);
     try std.testing.expectEqual(@as(usize, 0), denied_rows.saved.items.len);
+}
+
+/// Fails when `text` holds a control byte other than a color sequence that fx
+/// writes itself (ESC [ digits and semicolons m).
+fn expectOnlyColorEscapes(text: []const u8) !void {
+    var index: usize = 0;
+    while (index < text.len) : (index += 1) {
+        const byte = text[index];
+        if (byte == 0x1b) {
+            var end = index + 1;
+            if (end >= text.len or text[end] != '[') return error.TestUnexpectedControlByte;
+            end += 1;
+            while (end < text.len and (std.ascii.isDigit(text[end]) or text[end] == ';')) end += 1;
+            if (end >= text.len or text[end] != 'm') return error.TestUnexpectedControlByte;
+            index = end;
+            continue;
+        }
+        if (byte < 0x20 or byte == 0x7f) return error.TestUnexpectedControlByte;
+    }
+}
+
+test "a failed bridged change's row shows control bytes in its file's name as visible text" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    // An OSC 52 sequence would set the clipboard, and a bare ESC c would reset the terminal.
+    const name = "evil\x1b]52;c;aGk=\x07-\x1bc.txt";
+    const shown = "evil\\x1b]52;c;aGk=\\x07-\\x1bc.txt";
+    try writeBridgeTestFile(tmp, "workspace/" ++ name, "one\ntwo\n");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt = TestRuntime{ .workspace_root = workspace, .permission_mode = .yolo, .cancel_flag = &cancel };
+    defer rt.deinit(alloc);
+    const missing_block = [_]tool_bridge.edit_blocks.Edit{.{ .search = "gone\n", .replace = "x\n" }};
+
+    const cases = [_]struct { id: []const u8, path: []const u8, shown: []const u8 }{
+        // A block that is not in the file fails when the change is prepared, after its check.
+        .{ .id = "fx-mcp-call-40", .path = name, .shown = shown },
+        // A file that does not exist fails when its check resolves the target.
+        .{ .id = "fx-mcp-call-41", .path = "missing-" ++ name, .shown = "missing-" ++ shown },
+    };
+    for (cases) |case| {
+        var rows = RowRecorder{ .alloc = alloc };
+        defer rows.deinit();
+        var ctx = rt.context();
+        ctx.nested_tool_lifecycle = .{ .context = @ptrCast(&rows), .push_fn = RowRecorder.push, .save_bridge_call_fn = RowRecorder.save };
+        ctx.output_chunk_lifecycle_id = .{ .turn_id = 4, .call_id = "shell-call-9" };
+        var state = McpCallBridgeState{ .runtime = ctx };
+        const allowed = switch (try authorizeBridgeFile(@ptrCast(&state), arena, case.id, .{ .edit = .{ .path = case.path, .blocks = &missing_block } })) {
+            .allow => |value| value,
+            .needs_turn, .deny => return error.TestExpectedAllow,
+        };
+        const outcome = try runBridgeCall(@ptrCast(&state), arena, case.id, case.path, "", allowed, &cancel);
+        try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, outcome.status);
+
+        try std.testing.expectEqual(@as(usize, 3), rows.lines.items.len);
+        for (rows.lines.items) |line| try expectOnlyColorEscapes(line);
+        try std.testing.expect(std.mem.find(u8, rows.lines.items[1], case.shown) != null);
+        const failed = try arena.print("Failed {s}", .{case.shown});
+        try std.testing.expect(std.mem.find(u8, rows.lines.items[2], failed) != null);
+        try std.testing.expectEqual(@as(usize, 1), rows.targets.items.len);
+        try std.testing.expectEqualStrings(case.shown, rows.targets.items[0]);
+        try std.testing.expectEqual(@as(usize, 1), rows.saved.items.len);
+        try std.testing.expectEqualStrings(failed, rows.saved.items[0].summary orelse return error.TestUnexpectedResult);
+    }
 }
 
 test "a surface that records no bridged change logs that its undo entry and diff were not recorded" {
