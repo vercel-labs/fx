@@ -266,6 +266,44 @@ async function readRunningSteers(store, sessionId) {
   if (readers) await Promise.all([...readers].map((read) => read()));
 }
 
+// The prompts in this process that wait to hear their turn ended, by store,
+// session and turn: a worker here calls each once the turn's end is on the
+// stream, so a prompt nobody reads lets its signal go. It holds them weakly,
+// so each lives only while its signal does.
+const turnEndWatchers = (globalThis[Symbol.for("libfx.turnEndWatchers")] ??= new Map());
+const collectedWatchers = new FinalizationRegistry(({ key, ref }) => dropTurnEndWatcher(key, ref));
+
+function dropTurnEndWatcher(key, ref) {
+  const refs = turnEndWatchers.get(key);
+  if (!refs) return;
+  refs.delete(ref);
+  if (refs.size === 0) turnEndWatchers.delete(key);
+}
+
+function watchTurnEnd(store, sessionId, messageId, ended) {
+  const key = JSON.stringify([store, sessionId, messageId]);
+  const ref = new WeakRef(ended);
+  const refs = turnEndWatchers.get(key) ?? new Set();
+  refs.add(ref);
+  turnEndWatchers.set(key, refs);
+  collectedWatchers.register(ended, { key, ref }, ref);
+  return () => {
+    collectedWatchers.unregister(ref);
+    dropTurnEndWatcher(key, ref);
+  };
+}
+
+function turnEnded(store, sessionId, messageId) {
+  const key = JSON.stringify([store, sessionId, messageId]);
+  const refs = turnEndWatchers.get(key);
+  if (!refs) return;
+  turnEndWatchers.delete(key);
+  for (const ref of refs) {
+    collectedWatchers.unregister(ref);
+    ref.deref()?.();
+  }
+}
+
 // Times a turn's engine may stop under it before the turn is cancelled, or
 // ends with an error when it never started; and further times it may stop
 // while that cancel runs before the session can run no more turns.
@@ -1585,13 +1623,17 @@ function createWorldBackend(world, durability) {
 // out at once when no write is in flight; lines pushed during one go
 // together in the next. Each carries the worker's lease epoch, so a reader
 // can tell a replaced worker's late lines from its successor's.
-function uiWriter(log, onError, epoch) {
+// `onEnd(messageId)` hears each turn whose end line was written.
+function uiWriter(log, onError, epoch, onEnd = () => {}) {
   let queued = [];
+  let ends = [];
   let writing = null;
   const send = () => {
     const lines = queued;
+    const ended = ends;
     queued = [];
-    writing = log.ui.write(lines).catch(onError).then(() => {
+    ends = [];
+    writing = log.ui.write(lines).then(() => { for (const messageId of ended) onEnd(messageId); }, onError).then(() => {
       writing = null;
       if (queued.length > 0) send();
     });
@@ -1599,6 +1641,7 @@ function uiWriter(log, onError, epoch) {
   return {
     push(event) {
       queued.push(JSON.stringify(epoch === undefined ? event : { ...event, epoch }));
+      if (event.type === "turn_end") ends.push(event.messageId);
       if (!writing) send();
     },
     // Waits until every line pushed so far is written.
@@ -2135,7 +2178,7 @@ class SessionWorker {
       if (state.lastLease?.holder !== this.holder) return "fenced";
       cut = state.cut;
     }
-    const ui = uiWriter(log, (error) => agent.emit("ui.error", { sessionId: this.sessionId, error: error?.name ?? "Error" }), lease.epoch);
+    const ui = uiWriter(log, (error) => agent.emit("ui.error", { sessionId: this.sessionId, error: error?.name ?? "Error" }), lease.epoch, (messageId) => turnEnded(this.backend.store, this.sessionId, messageId));
     // When the lease runs out, as this worker last renewed it.
     let leaseExpiresAt = lease.expiresAt;
     // An image read that threw while the engine opened.
@@ -3197,7 +3240,10 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
               // the write would have returned it.
               const fresh = type === "prompt" && !aborted() && minted.delete(sessionId) && typeof log.fresh === "function" && await log.fresh();
               const queue = () => {
-                if (progress) progress.sent = true;
+                if (progress) {
+                  progress.watch?.(created.store, sessionId);
+                  progress.sent = true;
+                }
                 return send(message, { inRequest: type === "prompt", fresh: fresh ? log : null });
               };
               let attaching = type === "resume";
@@ -3335,15 +3381,28 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
           if (signal !== undefined && !signal.aborted) {
             // The prompt's own cancel: it stops this turn whether it runs or
             // still waits, and never a later one. A prompt whose send had not
-            // begun is never stored, so it needs none. Its listener goes once
-            // a reader of the view saw the turn end; listening reads nothing,
-            // so for a turn nobody reads it stays until the signal aborts, and
-            // a cancel of a turn that ended is spent at once.
+            // begun is never stored, so it needs none. Listening reads
+            // nothing: the listener goes once a worker in this process ended
+            // the turn, or a reader of the view saw it end. A turn that runs
+            // elsewhere and that nobody reads keeps it until the signal
+            // aborts, and a cancel of a turn that ended is spent at once.
+            let forgotten = false;
+            let unwatch = null;
+            const forget = () => {
+              forgotten = true;
+              signal.removeEventListener("abort", stop);
+              unwatch?.();
+            };
             const stop = () => {
+              forget();
               if (progress.sent) void send({ type: "cancel", messageId: newId("cnl"), target: messageId }).catch(() => {});
             };
+            // Set before the send begins, so a turn that ends at once is heard.
+            progress.watch = (store, sessionId) => {
+              if (!forgotten) unwatch = watchTurnEnd(store, sessionId, messageId, forget);
+            };
             signal.addEventListener("abort", stop, { once: true });
-            void turnEnds.get(turn).finally(() => signal.removeEventListener("abort", stop)).catch(() => {});
+            void turnEnds.get(turn).finally(forget).catch(() => {});
           }
           return turn;
         },

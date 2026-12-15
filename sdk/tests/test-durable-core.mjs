@@ -7,6 +7,7 @@
 //
 // LIBFX_TEST_ONLY=<part of a name> runs only the tests whose names contain it.
 import { strict as assert } from "node:assert";
+import { getEventListeners } from "node:events";
 import { mkdtemp, readdir, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2280,6 +2281,17 @@ if (durabilityKind === "world") {
     }
   });
 }
+
+test("a prompt's signal lets its turn go once the turn ends in this process, though nobody reads it", async () => {
+  const agent = createAgent({ durability: await durabilityFor() });
+  const session = agent.session();
+  const controller = new AbortController();
+  for (let index = 0; index < 5; index += 1) await session.prompt(`unread${index}`, { signal: controller.signal }).accepted;
+  // The session runs its turns in order, so the unread ones ended first.
+  assert.equal((await session.prompt("read").result).stopReason, "end_turn");
+  assert.equal(getEventListeners(controller.signal, "abort").length, 0, "no turn holds the signal");
+  await agent.close();
+});
 
 // A World durability whose session stream reads are counted.
 function countingStreamReads(durability) {
