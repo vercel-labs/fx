@@ -1162,8 +1162,11 @@ fn symlinkTargetAbsolute(arena: std.mem.Allocator, path: []const u8) !?[]const u
         return try std.Io.Dir.path.resolveAlloc(arena, &.{target});
     }
 
+    // The system reads a relative target from the folder the link really sits in, so `..` in it leaves that folder,
+    // not the path written to reach the link: the folder resolves first, through every symlink in it.
     const parent = std.Io.Dir.path.dirname(path) orelse return error.PathOutsideWorkspace;
-    return try std.Io.Dir.path.resolveAlloc(arena, &.{ parent, target });
+    const real_parent = try io_mod.realpathAlloc(arena, parent);
+    return try std.Io.Dir.path.resolveAlloc(arena, &.{ real_parent, target });
 }
 
 pub fn ensurePathInsideWorkspace(workspace_root: []const u8, absolute: []const u8) !void {
@@ -2561,4 +2564,26 @@ test "symlinkTargetAbsolute and resolveWorkspacePathEntryExisting return NotDir 
     try std.testing.expectError(error.NotDir, resolveWorkspacePathEntryExisting(arena, ws, "blocker/sub/child"));
     try std.testing.expectError(error.NotDir, resolveCreateTargetFromNearestExisting(arena, ws, ancestor_blocked));
     try std.testing.expectError(error.NotDir, resolveAbsoluteCreateTargetPath(arena, ancestor_blocked, 0));
+}
+
+test "a dangling relative symlink with .. resolves from the folder its link really sits in" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // `linked` is a symlink to `real/sub`, and the dangling link inside it names `../target.txt`: the system reads
+    // `..` from `real/sub`, the folder the link sits in, not from the path written through `linked`.
+    try tmp.dir.createDirPath(io, "real/sub");
+    try tmp.dir.symLink(io, "real/sub", "linked", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "../target.txt", "real/sub/dangling", .{});
+    const top = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+
+    const through_link = try std.Io.Dir.path.join(arena, &.{ top, "linked", "dangling" });
+    const expected = try std.Io.Dir.path.join(arena, &.{ top, "real", "target.txt" });
+    try std.testing.expectEqualStrings(expected, (try symlinkTargetAbsolute(arena, through_link)).?);
+    try std.testing.expectEqualStrings(expected, try resolveAbsoluteCreateTargetPath(arena, through_link, 0));
 }

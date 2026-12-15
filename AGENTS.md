@@ -192,6 +192,20 @@ Do not scatter help text or argument parsing across multiple files.
 
 Use the `fx-cli-shape` skill (`.fx/skills/fx-cli-shape/SKILL.md`) when you add, rename, remove, or review a user-facing control: a command, argument, flag, setting, env var, slash command, JSON output field, or exit code. It covers which mechanism to use, the name on every surface, and the controls that need a maintainer's approval.
 
+## Architecture direction
+
+fx is moving to the layout in `docs/architecture.md`. Only pull requests with the `architecture` label do that work.
+
+In every other pull request:
+
+* Do not create the new folders `src/host/`, `src/libfx/`, `src/frontend/`, or `src/bindings/`, do not move files into or out of them, and do not move a file listed in `scripts/architecture_move_map.txt`. Normal edits to files that are already there are fine. The lane check, `scripts/check-architecture-lane.sh`, looks for this, and `ci/arch-v2/run.py` runs the same check (`scripts/check_architecture_lane.py`) in the `arch-v2` workflow. The check sees a move only when git detects it as a rename, but the rule also holds for a file that is deleted and added again somewhere else.
+
+* Do not add an import that `scripts/check-architecture-ratchet.sh` counts: from `src/ui/` into `src/core/agent/`, `src/core/session/`, `src/core/tooling/`, `src/core/permissions/`, or `src/core/app/`, or from an engine folder that the script lists, such as `src/core/agent/` or `src/core/compactor/`, into `src/ui/` or `src/core/app/`. The `arch-v2` workflow runs it. If the change needs such an import, stop and say so.
+
+* Keep engine logic and screen code in separate files.
+
+* If the task seems to need an architecture move, file it in the Linear project `fx-architect-v2` and finish the task without the move.
+
 ## Configuration and State
 
 Profile configuration and runtime state lives under `~/.fx/`. Project `.fx.json` contains committed project defaults only.
@@ -517,13 +531,16 @@ as on a broken `main`, the check warns and reports no delta instead of failing.
 Each platform check compares the ReleaseSafe binary against its base commit and
 the checked-in ceilings in `scripts/binary-size-ceilings.json`. Per-PR growth
 warns at `+16 KiB` (`16,384` bytes) and records a budget failure at `+32 KiB`
-(`32,768` bytes) unless the pull request carries the `ci:size-growth` label;
-total size warns when remaining headroom drops below `64 KiB` (`0.062500 MiB`)
-and fails over the ceiling, and a ceiling edit must land in a pull request of
-its own. Enforcement starts in warn-only mode behind `ENFORCE_BUDGET = False`
-in `scripts/binary_size.py`. On a Linux growth warning or ceiling breach, the
-workflow retains both binaries and appends symbol-level attribution (top 10
-growing namespaces and top 15 growing functions) to the step summary. The full
+(`32,768` bytes) unless the pull request carries the `ci:size-growth` label,
+which the job reads when it runs, so a re-run sees a label added after a
+failure; total size warns when remaining headroom drops below `64 KiB`
+(`0.062500 MiB`) and fails over the ceiling, and a ceiling edit must land in a
+pull request of its own. Enforcement starts in warn-only mode behind
+`ENFORCE_BUDGET = False` in `scripts/binary_size.py`. On a Linux growth warning
+or ceiling breach, the workflow retains both binaries and appends symbol-level
+attribution (top 10 growing namespaces and top 15 growing functions) to the
+step summary: `scripts/binary_size_attribution.py` builds the base and the head
+once each with `-Dstrip=false`, each with the Zig its commit pins. The full
 macOS arm64, Linux arm64, and Linux x86_64 PGSO release qualifications remain
 authoritative for the production ceilings (8.750 MiB for macOS arm64, 9.000 MiB
 for Linux arm64, and 11.500 MiB for Linux x86_64) and performance gates.
