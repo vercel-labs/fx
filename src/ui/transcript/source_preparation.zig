@@ -1597,11 +1597,11 @@ pub const prefix_oracle = builtin.is_test;
 /// entries they read, so a test can bound what a write makes it rebuild.
 pub var projection_builds_for_test: usize = 0;
 pub var projection_entries_built_for_test: usize = 0;
+/// Preparations that kept every action and refreshed only the overrides.
+pub var override_refreshes_for_test: usize = 0;
 /// In test builds, the command blocks the memo's preparations rendered for
 /// their overrides.
 pub var override_blocks_rendered_for_test: usize = 0;
-/// Preparations that kept every action and refreshed only the overrides.
-pub var override_refreshes_for_test: usize = 0;
 
 /// Whether every projection a preparation takes from the notebook's memo is
 /// also built in full and compared: in every test build, where a mismatch
@@ -1911,7 +1911,7 @@ fn takeProjectionFromMemo(
         .reuse => return .{ .kept = memo },
         .overrides_from => |start| {
             if (builtin.is_test) override_refreshes_for_test += 1;
-            var overrides = try commandOutputOverridesFrom(self, alloc, start, checkpoint);
+            var overrides = try commandOutputOverridesFrom(self, alloc, start, keptBlockRows(memo, start), checkpoint);
             defer derived.freeOverrides(alloc, &overrides);
             try self.notebook.derived.memo.refreshOverridesFrom(alloc, start, entries, &overrides);
             self.notebook.derived.settle();
@@ -1941,7 +1941,7 @@ fn takeProjectionFromMemo(
     // A command block's override reads only its own block and detail, so the
     // memo's overrides before the first entry a write changed still hold.
     const overrides_start = reusableOverridesEnd(memo, entries, start, @min(floors.lowest(), covered));
-    var overrides = try commandOutputOverridesFrom(self, alloc, overrides_start, checkpoint);
+    var overrides = try commandOutputOverridesFrom(self, alloc, overrides_start, .render, checkpoint);
     defer derived.freeOverrides(alloc, &overrides);
 
     if (shadow) {
@@ -2045,6 +2045,7 @@ fn commandOutputOverridesFrom(
     self: anytype,
     alloc: Allocator,
     start: usize,
+    blocks_shown: BlockRows,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !std.ArrayList(derived.Override) {
     var overrides: std.ArrayList(derived.Override) = .empty;
@@ -2082,6 +2083,11 @@ fn commandOutputOverridesFrom(
         };
     }
 
+    if (blocks_shown == .all_hidden) {
+        // Test builds check the caller's claim (`BlockRows`).
+        if (builtin.is_test) try expectBlockRowsHidden(self, alloc, &index_of, lowest_id);
+        return overrides;
+    }
     for (blocks) |block| {
         try build_checkpoint.tick(checkpoint);
         // Every entry from `start` on has an id at least `lowest_id`.
@@ -2099,6 +2105,10 @@ fn commandOutputOverridesFrom(
         defer projection.deinit(alloc);
         for (projection.entries.items) |entry| {
             const index = index_of.get(entry.entry_id) orelse continue;
+            // The compact projection hides every command output entry, and
+            // an override goes only on a kept action, so such a row needs
+            // none (`tool_group_projection.zig` `fillProjection`).
+            if (derived.rawClass(entries[index]) == .command_output) continue;
             const bytes = try alloc.dupe(u8, projection.bytes.items[entry.byte_start..entry.byte_end]);
             overrides.append(alloc, .{ .index = index, .kind = .command_output, .bytes = bytes }) catch |err| {
                 alloc.free(bytes);
@@ -2107,6 +2117,44 @@ fn commandOutputOverridesFrom(
         }
     }
     return overrides;
+}
+
+/// `BlockRows.all_hidden` when the memo keeps no block override from `start`.
+fn keptBlockRows(memo: *const derived.Memo, start: usize) BlockRows {
+    for (memo.overrides.items) |override| {
+        if (override.kind == .command_output and override.index >= start) return .render;
+    }
+    return .all_hidden;
+}
+
+/// What the caller of `commandOutputOverridesFrom` knows of the blocks' rows
+/// from its start. `all_hidden`: the memo kept no block override from there,
+/// so at the blocks' last render every row they named from there was a
+/// command output entry, which the compact projection hides, and no write
+/// since changed an action, as a class change would (`derived/floors.zig`).
+/// The blocks then need no render.
+const BlockRows = enum { render, all_hidden };
+
+/// The test-build check of `BlockRows.all_hidden`: every row a block's
+/// compact render names from the start is a command output entry.
+fn expectBlockRowsHidden(self: anytype, alloc: Allocator, index_of: *const command_output_runtime.EntryIndex, lowest_id: u32) !void {
+    const entries = self.notebook.entries.items;
+    for (self.notebook.command_output_blocks.items) |block| {
+        if (blockHighestEntryId(&block) < lowest_id) continue;
+        if (!index_of.blockShowsAny(&block)) continue;
+        var projection = try command_output_runtime.renderCompactCommandOutputWithProcessPresentation(
+            alloc,
+            block,
+            self.command_output_render,
+            self.layout.cols,
+            command_output_runtime.processPresentationForBlock(self, block),
+        );
+        defer projection.deinit(alloc);
+        for (projection.entries.items) |entry| {
+            const index = index_of.get(entry.entry_id) orelse continue;
+            if (derived.rawClass(entries[index]) != .command_output) return error.TestBlockRowShown;
+        }
+    }
 }
 
 fn blockHighestEntryId(block: *const command_output_runtime.CommandOutputBlock) u32 {
@@ -2453,7 +2501,7 @@ test "command output override preserves a hidden projection entry" {
     try std.testing.expect(actions[0] == .hide);
 }
 
-test "command output overrides from an entry match a full build's from there, at any width" {
+test "command output overrides from an entry leave out what the compact projection hides, at any width" {
     const alloc = std.testing.allocator;
     const TestSource = struct {
         notebook: struct {
@@ -2474,7 +2522,7 @@ test "command output overrides from an entry match a full build's from there, at
     };
 
     // Entries in the order of their ids, as appends leave them; out of it, as
-    // an insert can; and with an id twice, where the id's first entry counts.
+    // an insert can; and with an id twice.
     const orders = [_][3]u32{ .{ 1, 2, 3 }, .{ 1, 3, 2 }, .{ 1, 2, 2 } };
     for (orders) |order| for ([_]u16{ 80, 0 }) |cols| {
         var source: TestSource = .{ .layout = .{ .cols = cols } };
@@ -2492,29 +2540,24 @@ test "command output overrides from an entry match a full build's from there, at
 
         var full = try buildCommandOutputOverrides(&source, alloc);
         defer full.deinit(alloc);
-        var from = try commandOutputOverridesFrom(&source, alloc, 1, null);
+        var from = try commandOutputOverridesFrom(&source, alloc, 1, .render, null);
         defer derived.freeOverrides(alloc, &from);
         // Only entries out of order need a map to find their rows.
         const ascending = order[0] < order[1] and order[1] < order[2];
         const mapped: usize = if (cols != 0 and !ascending) 1 else 0;
         try std.testing.expectEqual(mapped, command_output_runtime.entry_index_maps_for_test - maps);
 
-        // A full build draws no overrides at no width. With no entry 3, the
-        // pruned range's override applies to no row, so the refresh has none.
+        // A full build draws no overrides at no width. Its two land on
+        // command output entries, which the compact projection hides, so the
+        // memo's overrides from an entry leave them out. With no entry 3, the
+        // pruned range's override lands on no entry.
         try std.testing.expectEqual(@as(usize, if (cols == 0) 0 else 2), full.items.items.len);
-        const has_three = std.mem.findScalar(u32, &order, 3) != null;
-        try std.testing.expectEqual(@as(usize, if (cols == 0) 0 else if (has_three) 2 else 1), from.items.len);
-        var next: usize = 0;
         for (full.items.items) |want| {
+            try std.testing.expectEqual(transcript_blocks.TranscriptBlockKind.command_output, want.kind);
             const index = full.entry_indices.get(want.entry_id) orelse continue;
-            try std.testing.expect(next < from.items.len);
-            const got = from.items[next];
-            next += 1;
-            try std.testing.expectEqual(index, got.index);
-            try std.testing.expectEqual(want.kind, got.kind);
-            try std.testing.expectEqualStrings(want.bytes, got.bytes);
+            try std.testing.expectEqual(@as(?transcript_blocks.RawEntryClass, .command_output), derived.rawClass(source.notebook.entries.items[index]));
         }
-        try std.testing.expectEqual(from.items.len, next);
+        try std.testing.expectEqual(@as(usize, 0), from.items.len);
     };
 }
 
