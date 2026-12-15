@@ -142,6 +142,10 @@ pub const Agent = struct {
     /// that can wait longer.
     worker_ended: std.Io.Event = .unset,
     worker: worker_runtime.WorkerRuntime = .{},
+    /// Set when the work the worker runs showed the text that ends its turn
+    /// on an error (`AgentRuntimeDeps.pushTurnFailureNotice`), so the worker
+    /// adds no line of its own that only repeats it. Worker thread only.
+    turn_failure_told: bool = false,
     stream: types.StreamState = .{},
     /// The cancel whose transcript still says "Cancelling…", or null.
     cancel_notice: ?CancelNotice = null,

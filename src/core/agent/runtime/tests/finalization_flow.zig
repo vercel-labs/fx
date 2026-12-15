@@ -21,6 +21,8 @@ const hooks_host = @import("../../../hooks_host/hooks_host.zig");
 const agent_stream_provider = @import("../../stream_provider.zig");
 const RequestRecovery = @import("../request_recovery.zig").RequestRecovery;
 const agent_frame = @import("../../../shared/agent_frame.zig");
+const recovery_prompt = @import("../../../shared/recovery_prompt.zig");
+const continuation = @import("../../../continuation/continuation.zig");
 
 const ChatMessage = types.ChatMessage;
 const ToolCall = types.ToolCall;
@@ -4059,6 +4061,101 @@ test "a monitor's turn counts as one only while every message it answers is a mo
         if (case.steering.len > 0) try expectBodyContains(&gateway, 0, case.steering[0][0..12]);
         try std.testing.expectEqual(@as(usize, 1), hook_capture.calls);
         try std.testing.expectEqual(case.monitor_events_only, hook_capture.monitor_events_only[0]);
+    }
+}
+
+test "a resumed monitor's turn counts as one only while every message it saved is a monitor's event" {
+    const alloc = std.testing.allocator;
+    const monitor_event = agent_frame.monitor_header ++ "{\"agent\":\"ci\",\"source\":\"monitor\",\"message\":\"tick\"}\n";
+    const subagent_report = agent_frame.message_header ++ "{\"agent\":\"worker\",\"message\":\"done\"}\n";
+    const stalled_prompt = try recovery_prompt.saved(alloc, "continue the task");
+    defer alloc.free(stalled_prompt);
+    const cases = [_]struct {
+        saved: []const []const u8,
+        monitor_events_only: bool,
+    }{
+        .{ .saved = &.{}, .monitor_events_only = true },
+        .{ .saved = &.{monitor_event}, .monitor_events_only = true },
+        // fx's own steering: a boundary mark, its prompt to a stalled turn, and its resume notice.
+        .{ .saved = &.{ "", stalled_prompt, continuation.resume_notice }, .monitor_events_only = true },
+        // The person's message joined before the stop; the turn saved it without its envelope.
+        .{ .saved = &.{ monitor_event, "what does the tick mean?" }, .monitor_events_only = false },
+        .{ .saved = &.{subagent_report}, .monitor_events_only = false },
+    };
+    for (cases) |case| {
+        var hook_capture = PostTurnEndFinalizationCapture{};
+        var hook_runtime = lifecycle_hooks.Runtime.init(alloc);
+        defer hook_runtime.deinit();
+        try hook_runtime.registerPostTurnEnd(.{ .name = "capture", .ctx = &hook_capture, .run = PostTurnEndFinalizationCapture.run });
+        const completions = [_]FakeCompletion{.{ .content = "answered" }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.author = .child;
+        job.prompt = @constCast(monitor_event);
+        var steering: [3]types.PersistedSteering = undefined;
+        for (case.saved, steering[0..case.saved.len]) |text, *saved| {
+            saved.* = .{ .text = @constCast(text), .after_tool_step_count = 0 };
+        }
+        job.resumed.checkpoint = .{
+            .turn_id = job.turn_id,
+            .user = .{ .text = job.prompt, .author = .child },
+            .assistant_source = @constCast(""),
+            .execution = .{ .steering = steering[0..case.saved.len] },
+            .cause = .network_interrupted,
+            .action = .retrying_request,
+            .authority = .{ .provider = .gateway, .model = job.model },
+            .requested_fast_mode = false,
+            .fast_mode = false,
+            .max_provider_attempts = 3,
+            .consumed_provider_attempts = 0,
+        };
+
+        try runFakePromptWithLifecycle(&gateway, &deps, fixture.config(), job, testLifecycleContext(hook_runtime.freeze(), alloc, "/tmp/workspace"));
+
+        for (case.saved) |text| {
+            if (text.len > 0 and recovery_prompt.fromSaved(text) == null) try expectBodyContains(&gateway, 0, text[0..12]);
+        }
+        try std.testing.expectEqual(@as(usize, 1), hook_capture.calls);
+        try std.testing.expectEqual(case.monitor_events_only, hook_capture.monitor_events_only[0]);
+    }
+}
+
+test "one message from someone else keeps a monitor's turn theirs, whatever order or boundary it joins at" {
+    const alloc = std.testing.allocator;
+    const monitor_event = agent_frame.monitor_header ++ "{\"agent\":\"ci\",\"source\":\"monitor\",\"message\":\"tick\"}\n";
+    const monitor: worker_runtime.SteeringMessage = .{ .text = @constCast(monitor_event), .author = .child };
+    const person: worker_runtime.SteeringMessage = .{ .text = @constCast("what does the tick mean?"), .author = .user };
+    // The person's message in a monitor's frame is still the person's.
+    const spoofed: worker_runtime.SteeringMessage = .{ .text = @constCast(monitor_event), .author = .user };
+    const cases = [_]struct {
+        boundaries: []const []const worker_runtime.SteeringMessage,
+        monitor_events_only: bool,
+    }{
+        .{ .boundaries = &.{ &.{ monitor, monitor }, &.{monitor} }, .monitor_events_only = true },
+        .{ .boundaries = &.{&.{ person, monitor }}, .monitor_events_only = false },
+        .{ .boundaries = &.{&.{ monitor, person }}, .monitor_events_only = false },
+        .{ .boundaries = &.{ &.{person}, &.{monitor}, &.{ monitor, monitor } }, .monitor_events_only = false },
+        .{ .boundaries = &.{ &.{monitor}, &.{spoofed}, &.{monitor} }, .monitor_events_only = false },
+    };
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    const runtime_deps = deps.deps();
+    var hook_runtime = lifecycle_hooks.Runtime.init(alloc);
+    defer hook_runtime.deinit();
+    for (cases) |case| {
+        var finalization = TurnFinalizationGuard.init(&runtime_deps, 1, testLifecycleContext(hook_runtime.freeze(), alloc, "/tmp/workspace"));
+        defer finalization.deinit();
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.author = .child;
+        job.prompt = @constCast(monitor_event);
+        finalization.noteOpeningPrompt(job);
+        for (case.boundaries) |joined| finalization.noteJoined(joined);
+        try std.testing.expectEqual(case.monitor_events_only, finalization.monitor_events_only);
     }
 }
 
