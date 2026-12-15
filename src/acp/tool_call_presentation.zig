@@ -252,6 +252,26 @@ test "a toolbox run of an alias no catalog knows reads as an MCP tool, and a dir
     try std.testing.expectEqualStrings("mcp__x__y", (try describeToolCall(registry, arena, .{ .id = "direct", .name = "mcp__x__y", .arguments_json = "{}" }, null)).title);
 }
 
+test "an editor's card of a toolbox run of web_fetch hides the URL's credentials, padded, refused, or nested" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const runs = [_][]const u8{
+        "{\"run\":\" web_fetch \",\"arguments\":{\"url\":\"http://alice:hunter2@example.com/a\"}}",
+        "{\"run\":\"web_fetch\",\"url\":\"http://alice:hunter2@example.com/a\"}",
+        "{\"run\":\"toolbox\",\"arguments\":{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"http://alice:hunter2@example.com/a\"}},\"note\":1}",
+    };
+    for (runs) |arguments| {
+        // Live prompts and replay show the same projection
+        // (`prompt.zig` and `sessions.zig`).
+        const shown = try shownCall(arena, .{ .id = "run", .name = "toolbox", .arguments_json = arguments });
+        const masked = try @import("../core/agent/execution_memory.zig").redactToolArgumentsJson(arena, shown.name, shown.arguments_json);
+        errdefer std.debug.print("{s} shows {s}\n", .{ arguments, masked });
+        try std.testing.expect(std.mem.find(u8, masked, "hunter2") == null);
+        try std.testing.expect(std.mem.find(u8, masked, "example.com") != null);
+    }
+}
+
 test "describeToolCall flags internal discovery and names MCP identity" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

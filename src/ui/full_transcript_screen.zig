@@ -6,9 +6,7 @@ const io_mod = @import("../core/shared/io.zig");
 const json_depth = @import("../core/shared/json_depth.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
-const url_reader = @import("../core/shared/url_reader.zig");
 const execution_memory = @import("../core/agent/execution_memory.zig");
-const toolbox = @import("../core/tooling/toolbox.zig");
 const tool_result_display = @import("../core/tooling/tool_result_display.zig");
 const command_output_content = @import("../core/tooling/command_output_content.zig");
 const command_replay_store = @import("../core/session/command_replay_store.zig");
@@ -10198,35 +10196,15 @@ fn argumentVisibleInToolHeading(
     return containsIgnoringSgr(text[0..heading_end], value);
 }
 
-/// A fetch's arguments as ACP and `fx ask` show them
-/// (`execution_memory.redactToolArgumentsJson`): each `url`, at any depth,
-/// as `url_reader.writeDisplay` shows it, and none of one that is not a
-/// string or of arguments no reader can tell a URL in (RULES.md R4.8). Other
+/// A fetch's arguments, and a toolbox run's that can carry one, as ACP and
+/// `fx ask` show them (`execution_memory.redactFetchArgumentsJson`): each
+/// `url`, at any depth, as `url_reader.writeDisplay` shows it, and none of
+/// one that is not a string or of arguments no reader can tell a URL in
+/// (RULES.md R4.8), whether toolbox carries the run or refuses it. Other
 /// calls' arguments show as written. The record keeps the call's own
 /// arguments. The result is `arguments_json` or lives in `scratch`.
 fn shownArgumentsJson(scratch: Allocator, detail: *const ToolDetailRecord, arguments_json: []const u8) Allocator.Error![]const u8 {
-    if (!isFetchTool(detail.tool_name)) return arguments_json;
-    return execution_memory.redactToolArgumentsJson(scratch, detail.tool_name, arguments_json);
-}
-
-/// Puts the arguments a toolbox run of a fetch carries in `arguments`, as a
-/// direct fetch's show (`shownArgumentsJson`). `scratch` owns what it puts
-/// there.
-fn showCarriedFetchArguments(scratch: Allocator, detail: *const ToolDetailRecord, arguments: std.json.ObjectMap) Allocator.Error!void {
-    const run = (try toolbox.carriedCall(scratch, detail.tool_name, detail.arguments_json orelse return)) orelse return;
-    if (!isFetchTool(run.name)) return;
-    const carried = arguments.getPtr("arguments") orelse return;
-    const shown = try execution_memory.redactToolArgumentsJson(scratch, run.name, run.arguments_json);
-    carried.* = std.json.parseFromSliceLeaky(std.json.Value, scratch, shown, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        // The walk writes JSON (its fuzz target `tool_arguments_redaction`);
-        // were it ever not, none of the run's arguments shows.
-        else => .{ .string = url_reader.unreadable_text },
-    };
-}
-
-fn isFetchTool(tool_name: []const u8) bool {
-    return std.mem.eql(u8, tool_name, "web_fetch");
+    return (try execution_memory.redactFetchArgumentsJson(scratch, detail.tool_name, arguments_json)) orelse arguments_json;
 }
 
 /// One `arguments:` row that shows `arguments_json` as it was written.
@@ -10291,8 +10269,6 @@ fn appendFullSemanticArguments(
             return true;
         },
     };
-
-    try showCarriedFetchArguments(shown_state.allocator(), detail, object);
 
     const heading = try expandedToolHeading(alloc, entries, detail);
     defer if (heading) |text| alloc.free(text);
@@ -13283,6 +13259,36 @@ test "full projection shows a call's arguments nested exactly to the stringify l
     try std.testing.expect(std.mem.find(u8, array, "arguments:") != null);
     try std.testing.expect(std.mem.find(u8, array, "[[[[") != null);
     try std.testing.expect(std.mem.find(u8, array, "[ [") == null);
+}
+
+test "full projection hides the credentials of a toolbox run of web_fetch that toolbox refuses, pads, or nests, as ACP does" {
+    const alloc = std.testing.allocator;
+    const http_url = "http://alice:hunter2@example.com/a";
+    const https_url = "https://alice:hunter2@example.com/p?token=tok_secret_99";
+    const runs = [_][]const u8{
+        // `note` is a field toolbox refuses, so the run is not carried.
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"" ++ http_url ++ "\"},\"note\":1}",
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"" ++ https_url ++ "\"},\"note\":1}",
+        "{\"run\":\"web_fetch\",\"arguments\":\"{\\\"url\\\":\\\"" ++ http_url ++ "\\\"}\",\"note\":1}",
+        "{\"run\":\"web_fetch\",\"arguments\":[\"" ++ http_url ++ "\"]}",
+        "{\"run\":\"web_fetch\",\"url\":\"" ++ http_url ++ "\"}",
+        "{\"run\":\"web_fetch\",\"extra\":{\"url\":\"" ++ https_url ++ "\"}}",
+        // Carried, with the spaces toolbox keeps in the run's name.
+        "{\"run\":\" web_fetch \",\"arguments\":{\"url\":\"" ++ http_url ++ "\"}}",
+        "{\"run\":\"toolbox\",\"arguments\":{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"" ++ http_url ++ "\"}}}",
+        "{\"run\":\"toolbox\",\"arguments\":{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"" ++ https_url ++ "\"}},\"note\":1}",
+    };
+    var failed_cases: usize = 0;
+    for (runs) |arguments_json| {
+        const painted = try paintFailedCallArgumentsForTest(alloc, "toolbox", arguments_json);
+        defer alloc.free(painted);
+        const hidden = std.mem.find(u8, painted, "hunter2") == null and std.mem.find(u8, painted, "tok_secret_99") == null;
+        const shows_url = std.mem.find(u8, painted, "example.com") != null or std.mem.find(u8, painted, "[redacted URL]") != null;
+        if (hidden and shows_url) continue;
+        failed_cases += 1;
+        std.debug.print("toolbox {s} shows:\n{s}\n", .{ arguments_json, painted });
+    }
+    try std.testing.expectEqual(@as(usize, 0), failed_cases);
 }
 
 test "full projection shows a fetch's URL, its own or a toolbox run's, without a credential's value" {
