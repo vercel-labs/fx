@@ -176,8 +176,9 @@ while IFS= read -r -d '' path; do
       scripts/pgso/qualify.py | scripts/pgso/runner.py | scripts/pgso/toolchain.py)
       require "$path: the macOS signing tests run it" ;;
     # The build job runs the size report action's comparison script with macOS
-    # bash 3.2, through the test that reads it and the module that test imports.
-    .github/actions/binary-size-report/action.yml | scripts/tests/test_binary_size.py | scripts/binary_size.py)
+    # bash 3.2, through the test that reads it and the modules that test imports.
+    .github/actions/binary-size-report/action.yml | scripts/tests/test_binary_size.py | scripts/binary_size.py | \
+      scripts/binary_size_attribution.py)
       require "$path: the macOS build job runs it" ;;
     build.zig | build.zig.zon)
       require "$path: build configuration changed" ;;
