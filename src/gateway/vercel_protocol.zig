@@ -353,6 +353,12 @@ fn writeJoinedLeadingSystem(alloc: std.mem.Allocator, writer: *std.Io.Writer, me
     return end;
 }
 
+/// OpenAI refuses an on-demand compaction request whose output limit is set
+/// below this: "'compaction_trigger' requires 'max_output_tokens' to be at
+/// least 20000 when specified" (AI Gateway, December 2026). A refused
+/// request costs the session its provider block (FXC-1456).
+const openai_compaction_min_output_tokens: u32 = 20_000;
+
 fn buildGatewayRequestBodyValidated(
     alloc: std.mem.Allocator,
     tools_json: []const u8,
@@ -435,7 +441,8 @@ fn buildGatewayRequestBodyValidated(
     }
 
     if (max_output_tokens) |value| {
-        try fmt_rt.print(&out.writer, ",\"maxOutputTokens\":{d}", .{value});
+        const sent = if (options.compaction == .openai) @max(value, openai_compaction_min_output_tokens) else value;
+        try fmt_rt.print(&out.writer, ",\"maxOutputTokens\":{d}", .{sent});
     }
 
     if (options.reasoning) |*reasoning| {
@@ -614,6 +621,29 @@ test "a compaction request asks the provider for its own compaction block" {
     try std.testing.expectEqualStrings("explicit", options.get("promptCacheOptions").?.object.get("mode").?.string);
     try std.testing.expect(parsed.value.object.get("gateway") != null);
     try std.testing.expect(parsed.value.object.get("anthropic") == null);
+}
+
+test "an OpenAI compaction request asks for at least the output limit OpenAI takes, and every other request for its own" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const messages = [_]ChatMessage{.{ .role = .user, .content = "hi" }};
+    const Case = struct { compaction: ?model_capabilities.ProviderCompaction, limit: ?u32, sent: ?[]const u8 };
+    for ([_]Case{
+        .{ .compaction = .openai, .limit = 8192, .sent = "\"maxOutputTokens\":20000" },
+        .{ .compaction = .openai, .limit = 19_999, .sent = "\"maxOutputTokens\":20000" },
+        .{ .compaction = .openai, .limit = 128_000, .sent = "\"maxOutputTokens\":128000" },
+        .{ .compaction = .openai, .limit = null, .sent = null },
+        .{ .compaction = .anthropic, .limit = 8192, .sent = "\"maxOutputTokens\":8192" },
+        .{ .compaction = null, .limit = 8192, .sent = "\"maxOutputTokens\":8192" },
+    }) |case| {
+        const body = try buildGatewayRequestBodyWithOptionsAndOutputLimit(arena, "[]", &messages, .{ .compaction = case.compaction }, .auto, case.limit);
+        if (case.sent) |sent| {
+            try std.testing.expect(std.mem.find(u8, body, sent) != null);
+        } else {
+            try std.testing.expect(std.mem.find(u8, body, "maxOutputTokens") == null);
+        }
+    }
 }
 
 test "a request for progress updates asks Anthropic for them beside its other options" {
