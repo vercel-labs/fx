@@ -7,6 +7,7 @@ const image_attachments = @import("../images/image_attachments.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
+const session_usage = @import("../session_usage/session_usage.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
@@ -230,6 +231,10 @@ pub const AttemptEvidence = struct {
     /// told that the network is down. Borrowed until the attempt's failure is
     /// handled.
     unreachable_text: ?[]const u8 = null,
+    /// A request that a stop ended after its reply's finish, with the price
+    /// that reply confirmed, so fx can still record it. Only AI Gateway's
+    /// native transport sets it; the host transport returns such a reply.
+    stopped_receipt: ?session_usage.Receipt = null,
 };
 
 /// The words that name the connection, the bound, and the setting to raise,

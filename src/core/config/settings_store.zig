@@ -142,6 +142,8 @@ pub const UserSettingsPatch = struct {
     experimental_sandbox_execution: ?bool = null,
     /// `experimental.monitor`, the profile-only switch for the monitor tool.
     experimental_monitor: ?bool = null,
+    /// `experimental.intercom`, the profile-only switch for Intercom.
+    experimental_intercom: ?bool = null,
     /// `experimental.respond_style_short`, the profile-only switch that asks for shorter replies.
     experimental_respond_style_short: ?bool = null,
     /// `experimental.mods`, the secret switch in `experiments.zig`.
@@ -205,6 +207,7 @@ pub const UserSettingsPatch = struct {
             self.message_background == null and
             self.experimental_sandbox_execution == null and
             self.experimental_monitor == null and
+            self.experimental_intercom == null and
             self.experimental_respond_style_short == null and
             self.experimental_mods == null and
             self.experimental_inline_tool_images == null and
@@ -1529,6 +1532,7 @@ fn applyUserPatchToRoot(
     }
 
     for ([_]struct { name: []const u8, enabled: ?bool }{
+        .{ .name = "intercom", .enabled = patch.experimental_intercom },
         .{ .name = "respond_style_short", .enabled = patch.experimental_respond_style_short },
         .{ .name = "mods", .enabled = patch.experimental_mods },
         .{ .name = "inline_tool_images", .enabled = patch.experimental_inline_tool_images },
@@ -3279,6 +3283,34 @@ test "experimental.respond_style_short user patch writes the boolean and removes
     const after_experimental = after_parsed.value.object.get("experimental").?.object;
     try std.testing.expect(after_experimental.get("respond_style_short") == null);
     try std.testing.expectEqual(@as(i64, 1), after_experimental.get("future").?.integer);
+}
+
+test "experimental.intercom is saved as a JSON boolean and keeps every other setting" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", "{\"theme\":\"light\",\"experimental\":{\"monitor\":true}}\n");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    var store = try Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+
+    for ([_]bool{ true, false }) |enabled| {
+        var outcome = try store.applyUserPatch(alloc, .{ .experimental_intercom = enabled });
+        defer outcome.deinit(alloc);
+        try std.testing.expect(outcome == .committed);
+
+        const bytes = try store.readPrimaryForTest(alloc);
+        defer alloc.free(bytes);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("light", parsed.value.object.get("theme").?.string);
+        const experimental = parsed.value.object.get("experimental").?.object;
+        try std.testing.expectEqual(enabled, experimental.get("intercom").?.bool);
+        try std.testing.expectEqual(true, experimental.get("monitor").?.bool);
+    }
 }
 
 test "the secret experiment switches are written and unset in the experimental group" {

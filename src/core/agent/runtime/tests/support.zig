@@ -618,6 +618,8 @@ fn captureReviewAuthority(
 
 pub const FakeAgentRuntimeDeps = struct {
     alloc: Allocator,
+    /// `AgentRuntimeDeps.turn_failure_told`.
+    turn_failure_told: bool = false,
     agent_stream_provider: agent_stream_provider.Provider = agent_stream_provider.unavailable_provider,
     live_tool_authority: ?runtime_deps.LiveToolAuthorityProvider = null,
     tool_activity_recorder: ?runtime_deps.ToolActivityRecorder = null,
@@ -1199,6 +1201,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .push_tool_lifecycle = pushToolLifecycle,
             .push_diff_block = pushDiff,
             .push_system_notice = systemNotice,
+            .turn_failure_told = &self.turn_failure_told,
             .push_session_notice = sessionNotice,
             .push_interactive_notice = if (self.enable_interactive_notices) interactiveNotice else null,
             .push_context_notice = contextNotice,

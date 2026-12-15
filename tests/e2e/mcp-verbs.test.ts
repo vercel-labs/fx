@@ -651,8 +651,8 @@ describe("fx mcp", () => {
         await tui.sendText("/mcp");
         await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
         await tui.sendKeys("Enter");
-        const pane = await tui.waitForText(`its tools couldn't load: ${one.words}`, 20_000);
-        expect(pane).toContain(`ready · ${one.state}`);
+        // Opening /mcp starts the server; its row reads ready once the status after the refusal is in.
+        const pane = await tui.waitForPane((text) => text.includes(`its tools couldn't load: ${one.words}`) && text.includes(`ready · ${one.state}`), 20_000);
         expect(pane).not.toContain("its tools couldn't load: the server is unavailable");
       } finally {
         upstream.stop();
@@ -1075,7 +1075,7 @@ describe("/mcp in the shell", () => {
     const env = { FX_MCP_EXPECT_ELICITATION: "both", FX_MCP_IGNORE_EOF: "1", FX_MCP_IGNORE_TERM: "1", FX_MCP_PID_PATH: pidPath, FX_MCP_EOF_PATH: eofPath };
     writeFileSync(root.profilePath, JSON.stringify({ mcpServers: { s: fixtureServer({ env }) } }));
     writeFileSync(root.projectPath, JSON.stringify({ mcpServers: { proj: fixtureServer({ env: { FX_MCP_PID_PATH: projPid } }) } }));
-    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    gateway = startFakeGateway([fakeGatewayFinalText("hello done")], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
     tui = await TmuxSession.create({
       isolated: true,
       cwd: root.workspace,
@@ -1093,7 +1093,8 @@ describe("/mcp in the shell", () => {
     const pidIn = (path: string) => (existsSync(path) ? Number(readFileSync(path, "utf8").trim() || "0") : 0);
     try {
       await tui.waitForComposer(15_000);
-      // `s` starts on its own once the first frame is up and writes its pid.
+      // `s` starts with the first prompt, as fx keeps no tool names of it yet, and writes its pid.
+      await tui.sendText("Say hello.");
       const upBy = Date.now() + 10_000;
       while (pidIn(pidPath) === 0 && Date.now() < upBy) await Bun.sleep(5);
       const oldPid = pidIn(pidPath);
@@ -1130,12 +1131,14 @@ describe("/mcp in the shell", () => {
       expect(Date.now() - typedAt).toBeLessThan(1_000);
       expect(isRunning(oldPid)).toBe(true);
 
-      // The new copy starts only once the old one is gone.
+      // fx kept the tool names of this launch config, so the new copy waits until something needs it, such as
+      // `/mcp show`, and starts only once the old one is gone.
+      await tui.sendKeys("C-u");
+      await tui.sendText("/mcp show s");
       const startBy = Date.now() + 15_000;
       while (pidIn(pidPath) === oldPid && Date.now() < startBy) await Bun.sleep(5);
       expect(pidIn(pidPath)).not.toBe(oldPid);
       expect(isRunning(oldPid)).toBe(false);
-      await tui.sendKeys("C-u");
       await tui.sendText("/mcp list");
       await tui.waitForText(/s +~\/\.fx\/mcp\.json +stdio +ready · 1 tool/, 15_000);
     } finally {
@@ -1151,7 +1154,7 @@ describe("/mcp in the shell", () => {
     const root = createRoot();
     const pidPath = join(root.home, "s.pid");
     writeFileSync(root.profilePath, JSON.stringify({ mcpServers: { s: fixtureServer({ env: { FX_MCP_EXPECT_ELICITATION: "both", FX_MCP_DISCOVER_DELAY_MS: "3000", FX_MCP_PID_PATH: pidPath } }) } }));
-    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    gateway = startFakeGateway([fakeGatewayFinalText("hello done")], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
     tui = await TmuxSession.create({
       isolated: true,
       cwd: root.workspace,
@@ -1162,6 +1165,8 @@ describe("/mcp in the shell", () => {
     const pids = new Set<number>();
     try {
       await tui.waitForComposer(15_000);
+      // `s` starts with the first prompt, as fx keeps no tool names of it yet.
+      await tui.sendText("Say hello.");
       const startBy = Date.now() + 10_000;
       while (!existsSync(pidPath) && Date.now() < startBy) await Bun.sleep(5);
       const oldPid = Number(readFileSync(pidPath, "utf8"));
@@ -1187,7 +1192,7 @@ describe("/mcp in the shell", () => {
     }
   }, 90_000);
 
-  test.skipIf(!tmuxAvailable())("the status line says nothing while healthy MCP servers connect at launch, and no activity row says it", async () => {
+  test.skipIf(!tmuxAvailable())("the status line says nothing while healthy MCP servers connect after the first prompt, and no activity row says it", async () => {
     // `slow` takes 4 s to start and `quick` is ready at once, so only `slow` is still connecting.
     const wireDir = realpathSync(mkdtempSync(join("/tmp", "fx-mcp-slow-wire-")));
     cleanupRoots.push(wireDir);
@@ -1199,7 +1204,7 @@ describe("/mcp in the shell", () => {
         quick: fixtureServer(),
       },
     });
-    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    gateway = startFakeGateway([fakeGatewayFinalText("hello done")], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
     tui = await TmuxSession.create({
       isolated: true,
       cwd: root.workspace,
@@ -1209,6 +1214,8 @@ describe("/mcp in the shell", () => {
     });
     try {
       await tui.waitForComposer(15_000);
+      // A launch starts no server; the first prompt starts both.
+      await tui.sendText("Say hello.");
       // Until `slow` answers and fx asks for its tools, no screen says anything about MCP: a server that connects
       // needs nothing from the person.
       let said = "";
@@ -1234,7 +1241,7 @@ describe("/mcp in the shell", () => {
     writeFileSync(root.profilePath, JSON.stringify({
       mcpServers: { flaky: { command: "/bin/sh", args: [scriptPath, startsPath, process.execPath, MODERN_FIXTURE], ...extra(root.home) } },
     }));
-    gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+    gateway = startFakeGateway([fakeGatewayFinalText("hello done")], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
     tui = await TmuxSession.create({
       isolated: true,
       cwd: root.workspace,
@@ -1251,6 +1258,8 @@ describe("/mcp in the shell", () => {
     const { starts } = await startWithFlakyServer('echo start >> "$1"\nsleep 2\nexit 1\n');
     try {
       await tui!.waitForComposer(15_000);
+      // A launch starts no server; the first prompt starts it.
+      await tui!.sendText("Say hello.");
       // In its first attempt the server may still connect, so the status line says nothing.
       let early = "";
       await tui!.waitForPane((pane) => {
@@ -1289,6 +1298,8 @@ describe("/mcp in the shell", () => {
     const listed = () => existsSync(wireLog) && readFileSync(wireLog, "utf8").includes('"method":"tools/list"');
     try {
       await tui!.waitForComposer(15_000);
+      // A launch starts no server; the first prompt starts it.
+      await tui!.sendText("Say hello.");
       let shown = "";
       // From the second start until the server answers and fx asks for its tools.
       await tui!.waitForPane((pane) => {
@@ -1448,6 +1459,8 @@ describe("/mcp in the shell", () => {
       env: { ...root.env, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: "openai/gpt-5" },
     });
     await tui.waitForComposer(15_000);
+    // A launch starts no server: the first prompt starts it, and its turn holds.
+    await tui.sendText("first prompt");
     const pidPath = join(root.home, "slow.pid");
     for (let i = 0; i < 200 && !existsSync(pidPath); i++) await Bun.sleep(25);
     const pid = Number(readFileSync(pidPath, "utf8").trim());
@@ -1455,7 +1468,6 @@ describe("/mcp in the shell", () => {
     expect(Number.isSafeInteger(pid) && pid > 0).toBe(true);
     try {
       expect(isRunning(pid)).toBe(true);
-      await tui.sendText("first prompt");
       for (let i = 0; i < 600 && gateway.requests.length === 0; i++) await Bun.sleep(25);
       expect(gateway.requests).toHaveLength(1);
       // While the turn runs, another fx removes the server and a prompt is sent.

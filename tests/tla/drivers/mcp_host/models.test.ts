@@ -81,8 +81,9 @@ const controls: { name: string; module: string; constants: Record<string, never>
   },
   {
     name: "host lifecycle", module: "HostLifecycle",
-    constants: { ObsServers: ["a", "p"], ObsProject: ["p"], ObsReachable: ["a", "p"], ObsNeedsAuth: [], ObsMaxReloads: 1, ObsMaxLeases: 1 },
+    constants: { ObsServers: ["a", "p"], ObsProject: ["p"], ObsReachable: ["a", "p"], ObsNeedsAuth: [], ObsListed: [], ObsMaxReloads: 1, ObsMaxLeases: 1 },
     good: [
+      { event: "prompt" },
       { event: "spawn", data: { server: "a" } },
       { event: "ready", data: { server: "a" } },
       { event: "status", data: { k: "attn", who: "p", why: "waiting", r: 0, e: 0 } },
