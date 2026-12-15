@@ -32,6 +32,7 @@ import sys
 from dataclasses import dataclass
 
 from scripts.clean_git import clean_git_environment, command_name, git_command
+from scripts.zig_imports import display, show_error
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 LABEL = "architecture"
@@ -173,14 +174,14 @@ def main(argv: list[str]) -> int:
     try:
         found = problems(REPO_ROOT, args.base, args.head)
     except LaneError as error:
-        print(f"architecture lane: {error}", file=sys.stderr)
+        show_error("architecture lane", error)
         return 1
     if not found:
         print("architecture lane: no move or new folder of the fx-architect v2 work")
         return 0
-    print(f"architecture lane: {len(found)} problems; {HOW_TO_FIX}:", file=sys.stderr)
+    print(display(f"architecture lane: {len(found)} problems; {HOW_TO_FIX}:"), file=sys.stderr)
     for line in found:
-        print(f"  {line}", file=sys.stderr)
+        print(f"  {display(line)}", file=sys.stderr)
     return 1
 
 
