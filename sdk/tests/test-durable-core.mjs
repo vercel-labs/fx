@@ -7,10 +7,11 @@
 //
 // LIBFX_TEST_ONLY=<part of a name> runs only the tests whose names contain it.
 import { strict as assert } from "node:assert";
+import { spawn } from "node:child_process";
 import { mkdtemp, readdir, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createDurableAgentFactory, extendLogView, foldSessionLog, handoffEntries, memory, wakeHandler } from "../durable.js";
+import { checkpointEntry, createDurableAgentFactory, extendLogView, foldSessionLog, handoffEntries, memory, messageEntries, wakeHandler } from "../durable.js";
 import { world } from "../durable/world.mjs";
 import { burstHarness, burstWord, slowChunkWrites, watchStreamWrites } from "./ui-order-fixtures.mjs";
 
@@ -795,6 +796,114 @@ test("a retried message runs its turn once", async () => {
   assert.equal(ran.length - before, 3, "the retry ran nothing");
   await agent.close();
 });
+
+// A harness whose turns are one record each, with a checkpoint saved after
+// every turn, as fx's engine saves one once its records pass a size: the
+// session's checkpoints then go past every message id a checkpoint lists in
+// order. Each turn it starts is in `turns`, with its input.
+function checkpointingHarness(turns) {
+  return () => ({
+    async open({ store }) {
+      await store.load();
+      let key = 0;
+      const turn = (turnId, input) => {
+        turns.push({ turnId, input });
+        const result = (async () => {
+          const { cursor } = await store.append({ idempotencyKey: `${turnId}:${key++}`, data: encoder.encode(JSON.stringify(input)), marks: [{ start: turnId }, { end: true }] });
+          await store.saveCheckpoint({ through: cursor, data: encoder.encode("[]") });
+          return { stopReason: "end_turn", usage: {} };
+        })();
+        return { result, steer: async () => {}, cancel() {}, async *[Symbol.asyncIterator]() {} };
+      };
+      return {
+        prompt: (input, { turnId }) => turn(turnId, input),
+        resume() { throw new Error("no turn is left open"); },
+        get openTurn() { return null; },
+        settled: async () => {},
+        saveCheckpoint: async () => {},
+        exportCheckpoint: async () => encoder.encode("[]"),
+        close: async () => {},
+      };
+    },
+  });
+}
+
+if (durabilityKind === "memory") {
+  // A checkpoint listed only the newest 256 ids, so a retry of an older one
+  // ran its turn again, and a delivery that looked at the log again once its
+  // id was gone ran a turn with no prompt (`tests/tla/sdk/IdRetention.tla`).
+  test("a retried prompt runs nothing new after any number of turns, before and after a restart", async () => {
+    const turns = [];
+    const createCheckpointing = createDurableAgentFactory({ harness: checkpointingHarness(turns), defaultDurability: async () => memory(), name: "createCheckpointingAgent" });
+    const durability = memory();
+    let agent = createCheckpointing({ durability });
+    try {
+      let session = agent.session("many-turns");
+      const total = 300;
+      for (let index = 0; index < total; index += 1) await session.prompt(`turn ${index}`, { messageId: `m${index}` }).result;
+      const prompts = Array.from({ length: total }, (_, index) => `turn ${index}`);
+      assert.deepEqual(turns.map(({ input }) => input), prompts, "each prompt ran one turn, its own, and no delivery ran an empty one");
+      for (const messageId of ["m0", `m${total - 1}`]) {
+        const again = await session.prompt("changed", { messageId }).result;
+        assert.equal(again.stopReason, "end_turn");
+        assert.equal(again.repeated, true, `a retry of ${messageId} reports its turn's outcome`);
+      }
+      await agent.close();
+      agent = createCheckpointing({ durability });
+      session = agent.session("many-turns");
+      assert.equal((await session.prompt("changed", { messageId: "m0" }).result).repeated, true, "a retry after a restart reports its turn's outcome");
+      assert.deepEqual(turns.map(({ input }) => input), prompts, "no retry ran a turn");
+    } finally {
+      await agent.close();
+    }
+  });
+
+  test("a checkpoint keeps every id the session took, with its kind, and none a turn holds", () => {
+    const entries = [];
+    let head = null;
+    const append = (entry) => {
+      const cursor = String(entries.length + 1);
+      entries.push({ cursor, entry: { ...entry, ...(entry.k === "record" ? { a: head } : {}) } });
+      if (entry.k === "record") head = cursor;
+    };
+    const fold = () => {
+      const last = entries.findLastIndex(({ entry }) => entry.k === "checkpoint");
+      return foldSessionLog(last < 0 ? entries : entries.slice(Number(entries[last].entry.through)));
+    };
+    const input = (type, messageId) => ({ k: "input", key: `${type}:${messageId}`, type, messageId, input: messageId });
+    append(input("steer", "s-old"));
+    append({ k: "record", marks: [{ accepted: "s-old" }, { placed: "s-old" }] });
+    append(input("prompt", "p-old"));
+    append({ k: "record", marks: [{ start: "p-old" }, { end: true }] });
+    append(input("steer", "s-held"));
+    append({ k: "record", marks: [{ start: "open" }, { accepted: "s-held" }] });
+    for (let index = 0; index < 300; index += 1) append({ k: "record", marks: [{ start: `filler-${index}` }] });
+    append(checkpointEntry(fold(), { through: head, data: "", lease: null }));
+    const after = fold();
+    assert.equal(after.recent.includes("p-old"), false, "the old prompt is past the ordered list");
+    assert.equal(after.taken("p-old"), true);
+    assert.equal(after.consumedKind("p-old"), "prompt");
+    assert.equal(after.taken("s-old"), true);
+    assert.equal(after.consumedKind("s-old"), "steer");
+    assert.equal(after.taken("filler-0"), true);
+    assert.equal(after.taken("never-sent"), false);
+    assert.deepEqual(messageEntries(after, { type: "prompt", messageId: "p-old", input: "again" }), [], "a retry of an old prompt writes nothing");
+    assert.equal(after.consumedKind("s-old") === "steer" && after.taken("s-old"), true, "an old steer's id still names a steer");
+    // The held steer is past the ordered list too, yet only `held` keeps it,
+    // so its withdrawal hands it back.
+    assert.deepEqual(after.heldIds, ["s-held"]);
+    append({ k: "record", marks: [{ withdrawn: "s-held" }, { end: true }] });
+    append(checkpointEntry(fold(), { through: head, data: "", lease: null }));
+    const withdrawn = fold();
+    assert.equal(withdrawn.taken("s-held"), false);
+    assert.deepEqual(withdrawn.unconsumed.map(({ messageId }) => messageId), ["s-held"], "the withdrawn steer waits again");
+    // A checkpoint from before `older` was kept still folds, with its list.
+    const { older: _older, olderSteers: _olderSteers, ...plain } = checkpointEntry(after, { through: head, data: "", lease: null });
+    const legacy = foldSessionLog([{ cursor: "1", entry: plain }]);
+    assert.equal(legacy.taken("filler-299"), true);
+    assert.equal(legacy.taken("p-old"), false);
+  });
+}
 
 // A step a test holds until it lets it go.
 function holdStep(word) {
@@ -1642,6 +1751,80 @@ test("a prompt's signal or the agent closing while its image is stored keeps its
   assert.deepEqual(kinds(seen), ["after"]);
 });
 
+test("a closed agent's sessions take no new work, and the agent that replaced it runs its turn on", async () => {
+  const durability = await durabilityFor();
+  const closing = createAgent({ durability });
+  const old = closing.session();
+  await textOf(old.prompt("alpha", { messageId: "turn-before-close" }));
+  await closing.close();
+  const replacement = createAgent({ durability });
+  try {
+    const session = replacement.session(old.id);
+    const { holding, release } = holdStep("omicron-1");
+    const running = textOf(session.prompt("omicron", { messageId: "turn-replacement" }));
+    await holding;
+    try {
+      assert.throws(() => old.prompt("from the closed agent"), /agent is closed/);
+      assert.throws(() => old.resume(), /agent is closed/);
+      assert.throws(() => old.stream(0), /agent is closed/);
+      await assert.rejects(old.steer("from the closed agent"), /agent is closed/);
+      await assert.rejects(old.cancel(), /agent is closed/);
+      await assert.rejects(old.checkpoint(), /agent is closed/);
+    } finally {
+      release();
+    }
+    const { text, result } = await running;
+    assert.equal(result.stopReason, "end_turn", "the closed agent's cancel stopped no turn");
+    assert.equal(text, "omicron-0 omicron-1 omicron-2");
+    const entries = await (await replacement[Symbol.for("libfx.durableInternals")].openLog(old.id)).read();
+    assert.deepEqual(entries.filter(({ entry }) => entry.k === "input").map(({ entry }) => entry.messageId), ["turn-before-close", "turn-replacement"], "the closed agent stored nothing");
+  } finally {
+    await replacement.close();
+  }
+});
+
+test("a steer sent as its agent closes is still stored", async () => {
+  const durability = await durabilityFor();
+  const closing = createAgent({ durability });
+  const session = closing.session();
+  await textOf(session.prompt("alpha", { messageId: "turn-first" }));
+  const steering = session.steer("one more", { messageId: "steer-at-close" });
+  await closing.close();
+  assert.deepEqual(await steering, { messageId: "steer-at-close" });
+  const replacement = createAgent({ durability });
+  try {
+    const entries = await (await replacement[Symbol.for("libfx.durableInternals")].openLog(session.id)).read();
+    assert.ok(entries.some(({ entry }) => entry.k === "input" && entry.messageId === "steer-at-close"), "the steer was stored");
+  } finally {
+    await replacement.close();
+  }
+});
+
+if (durabilityKind === "memory") {
+  // The queue of a memory() durability that no agent listens to any more
+  // delivered a message sent after the close every 10 ms, forever: a closed
+  // agent's session cancel or steer, or a prompt's own cancel.
+  test("a closed agent leaves nothing queued that keeps its process alive", async () => {
+    const script = `
+      import { createDurableAgentFactory, memory } from ${JSON.stringify(new URL("../durable.js", import.meta.url).href)};
+      const harness = () => ({ open: async () => ({ prompt() { throw new Error("no turns"); }, resume() { throw new Error("no turns"); }, openTurn: null, settled: async () => {}, saveCheckpoint: async () => {}, exportCheckpoint: async () => new Uint8Array(), close: async () => {} }) });
+      const durability = memory();
+      const agent = createDurableAgentFactory({ harness: () => harness(), defaultDurability: async () => memory() })({ durability });
+      const session = agent.session("closed");
+      await agent.newSessionId();
+      await agent.close();
+      await session.cancel().catch(() => {});
+      await session.steer("late").catch(() => {});
+      await durability.create().queue.send({ type: "cancel", messageId: "late-cancel", sessionId: "closed", agent: "default" });
+    `;
+    // Node kills a child still running after `timeout`.
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: "ignore", timeout: 10_000, killSignal: "SIGKILL" });
+    const [code, signal] = await new Promise((resolve) => child.on("exit", (...exit) => resolve(exit)));
+    assert.equal(signal, null, "the process exited on its own once its work was done");
+    assert.equal(code, 0);
+  });
+}
+
 test("a prompt withdrawn while it waits keeps the prompts behind it waiting for the ones before it", async () => {
   const { agent, seen } = recordingAgent(faultyImages(await durabilityFor(), { writeMs: 300 }));
   const session = agent.session();
@@ -1668,6 +1851,33 @@ test("an image prompt its first worker could not start runs from the log with th
   assert.equal(again.repeated, true);
   assert.equal(seen.length, 2, "the retry ran nothing");
   await agent.close();
+});
+
+test("a prompt and a steer keep what their caller sent, however the caller changes it after the call", async () => {
+  const { agent, seen } = recordingAgent(await durabilityFor());
+  try {
+    const session = agent.session();
+    const block = { type: "text", text: "as sent" };
+    const turn = session.prompt([block], { messageId: "turn-sent" });
+    block.text = "changed";
+    await turn.result;
+    // A block whose text reads differently each time is read once.
+    let reads = 0;
+    const shifting = { type: "text", get text() { reads += 1; return reads === 1 ? "first read" : "later read"; } };
+    await session.prompt([shifting], { messageId: "turn-getter" }).result;
+    assert.deepEqual(seen, [[{ type: "text", text: "as sent" }], [{ type: "text", text: "first read" }]], "each turn ran what its caller sent");
+    const steerBlock = { type: "text", text: "steer as sent" };
+    const steering = session.steer([steerBlock], { messageId: "steer-sent" });
+    steerBlock.text = "changed";
+    await steering;
+    const entries = await (await agent[Symbol.for("libfx.durableInternals")].openLog(session.id)).read();
+    const inputOf = (id) => entries.find(({ entry }) => entry.k === "input" && entry.messageId === id)?.entry.input;
+    assert.deepEqual(inputOf("turn-sent"), [{ type: "text", text: "as sent" }]);
+    assert.deepEqual(inputOf("turn-getter"), [{ type: "text", text: "first read" }]);
+    assert.deepEqual(inputOf("steer-sent"), [{ type: "text", text: "steer as sent" }], "the log holds the steer as sent");
+  } finally {
+    await agent.close();
+  }
 });
 
 test("an image block is read once, so the log holds what was checked", async () => {
