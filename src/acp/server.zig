@@ -1289,6 +1289,8 @@ fn enableSubagentHostV2(state: *ServerState, active: *ActiveSessionState, childr
     };
     // A child whose profile lists a tool kept behind toolbox keeps toolbox.
     state.subagent_host.?.authority_resolver.toolbox_behind = &state.toolbox_behind;
+    // The client's person answers main's prompts, so a child's change that only a person may allow can reach them.
+    state.subagent_host.?.managed.person_at_root = true;
     state.subagent_host.?.report_sink = .{ .context = state, .post_fn = postAcpReport };
     state.subagent_host.?.quiet_wake = catalog_update.subagentsQuietWakeFd(state);
     state.subagent_v2_children = children;

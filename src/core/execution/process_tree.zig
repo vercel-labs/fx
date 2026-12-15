@@ -1877,24 +1877,33 @@ const wait_exited: c_int = 0x4; // WEXITED
 /// WNOWAIT: report the child and leave it uncollected.
 const wait_leave_waitable: c_int = if (builtin.target.os.tag == .linux) 0x1000000 else 0x20;
 const child_exited_code: i32 = 1; // CLD_EXITED
+const child_killed_code: i32 = 2; // CLD_KILLED
+const child_dumped_code: i32 = 3; // CLD_DUMPED
 
 /// Blocks until `pid`, a child of this process, has ended, and tells how. The
 /// child stays uncollected: it remains a process table entry, so its pid, its
 /// process group id and its session id stay reserved for it until the owner
 /// collects it with `std.process.Child.wait`. Only that call may collect it.
+/// A pid of 0 or less names no one child, so it fails. A child that only
+/// stopped has not ended, so the wait goes on.
 pub fn waitUntilExitedUncollected(pid: std.posix.pid_t) !ChildEnd {
     if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) {
         return error.ProcessTreeUnsupported;
     }
+    if (pid <= 0) return error.WaitForChildFailed;
     var info: std.c.siginfo_t = undefined;
-    @memset(std.mem.asBytes(&info), 0);
     while (true) {
+        @memset(std.mem.asBytes(&info), 0);
         const result = waitid(wait_for_pid, @intCast(pid), &info, wait_exited | wait_leave_waitable);
         switch (std.c.errno(result)) {
-            .SUCCESS => break,
+            .SUCCESS => if (reportsExit(info.code)) break,
             .INTR => continue,
             else => return error.WaitForChildFailed,
         }
+        // macOS reports a child that only stopped, though only exits were
+        // asked for, and reports it again at once to the next such wait, so
+        // the child is looked at in steps until it no longer runs.
+        waitWhileStopped(pid);
     }
     const status: u32 = @bitCast(switch (builtin.target.os.tag) {
         .linux => info.fields.common.second.sigchld.status,
@@ -1942,6 +1951,35 @@ pub fn exitedChildIsUncollected(pid: std.posix.pid_t) bool {
     return peekChild(pid) == .exited;
 }
 
+/// The first and the longest step of `waitWhileRunning`, in milliseconds.
+const running_check_first_step_ms: i64 = 1;
+const running_check_max_step_ms: i64 = 50;
+
+/// Waits until `pid`, a child of this process, no longer runs, and collects
+/// nothing: a child the kernel keeps for this process stays uncollected, so
+/// its pid, and the group it leads, stay its own until its owner collects
+/// it. It looks again in steps that grow to `running_check_max_step_ms`,
+/// because no wait for one child ends at a cancel, and an `io` cancel ends
+/// this wait with `error.Canceled`. It also ends for a pid that is no child
+/// of this process.
+pub fn waitWhileRunning(io: std.Io, pid: std.posix.pid_t) std.Io.Cancelable!void {
+    var step_ms = running_check_first_step_ms;
+    while (childIsRunning(pid)) {
+        try io.sleep(.fromMilliseconds(step_ms), .awake);
+        step_ms = @min(step_ms * 2, running_check_max_step_ms);
+    }
+}
+
+/// `waitWhileRunning` without a cancel, for `waitUntilExitedUncollected`,
+/// whose callers wait on threads of their own.
+fn waitWhileStopped(pid: std.posix.pid_t) void {
+    var step_ms = running_check_first_step_ms;
+    while (childIsRunning(pid)) {
+        io_mod.sleep(@intCast(step_ms * std.time.ns_per_ms));
+        step_ms = @min(step_ms * 2, running_check_max_step_ms);
+    }
+}
+
 /// Whether `pid` is a child of this process that has not exited. A running
 /// process keeps its pid, so while it runs `pid`, and the process group it
 /// leads, name it whatever fx does with SIGCHLD. The answer holds only until
@@ -1983,9 +2021,18 @@ fn peekChild(pid: std.posix.pid_t) ChildPeek {
         .linux => info.fields.common.first.piduid.pid,
         else => info.pid,
     };
-    if (reported == pid) return .exited;
     if (reported == 0) return .running;
-    return .none;
+    if (reported != pid) return .none;
+    // macOS also reports a child that only stopped, though only exits were
+    // asked for ("a stopped child still runs and is held, and is no exited one").
+    return if (reportsExit(info.code)) .exited else .running;
+}
+
+/// Whether a waitid report's code says the child ended: by exiting, or by
+/// a signal, with or without a core dump (CLD_EXITED, CLD_KILLED,
+/// CLD_DUMPED), and not that it stopped or went on.
+fn reportsExit(code: i32) bool {
+    return code == child_exited_code or code == child_killed_code or code == child_dumped_code;
 }
 
 test "Linux proc helpers treat missing process data as vanished" {
@@ -3517,6 +3564,64 @@ test "a child that ended stays uncollected until its owner collects it" {
     try std.testing.expectEqual(std.process.Child.Term{ .exited = 7 }, term);
     try std.testing.expect(!exitedChildIsUncollected(pid));
     try std.testing.expectError(error.WaitForChildFailed, waitUntilExitedUncollected(pid));
+}
+
+test "a stopped child still runs and is held, and is no exited one" {
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "sleep", "30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer if (child.id != null) {
+        // A stopped child ignores std's SIGTERM, which `kill` then waits on;
+        // a child that already ended needs no SIGKILL.
+        std.posix.kill(child.id.?, .KILL) catch {};
+        child.kill(io);
+    };
+    const pid = child.id.?;
+
+    try std.posix.kill(pid, .STOP);
+    // Blocks until the stop has landed, and leaves the stop to be reported again.
+    const wait_stopped: c_int = if (builtin.target.os.tag == .linux) 0x2 else 0x8;
+    var info: std.c.siginfo_t = undefined;
+    while (true) switch (std.c.errno(waitid(wait_for_pid, @intCast(pid), &info, wait_stopped | wait_leave_waitable))) {
+        .SUCCESS => break,
+        .INTR => continue,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(childIsRunning(pid));
+    try std.testing.expect(!exitedChildIsUncollected(pid));
+    try std.testing.expect(childHeldUntilCollected(pid));
+}
+
+test "a wait for a child's end goes on while the child is only stopped" {
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const io = std.testing.io;
+    // The child stops itself, and its own helper lets it go on, so the wait
+    // below begins while it is stopped or before it stops.
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", "(sleep 0.5; kill -CONT $$) & kill -STOP $$; exit 3" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer if (child.id != null) {
+        // A stopped child ignores std's SIGTERM, which `kill` then waits on;
+        // a child that already ended needs no SIGKILL.
+        std.posix.kill(child.id.?, .KILL) catch {};
+        child.kill(io);
+    };
+    try std.testing.expectEqual(ChildEnd{ .exited = 3 }, try waitUntilExitedUncollected(child.id.?));
+}
+
+test "a wait for a pid of 0 or less fails instead of waiting for another process" {
+    if (builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
+    try std.testing.expectError(error.WaitForChildFailed, waitUntilExitedUncollected(0));
+    try std.testing.expectError(error.WaitForChildFailed, waitUntilExitedUncollected(-1));
+    try std.testing.expectError(error.WaitForChildFailed, waitUntilExitedUncollected(std.math.minInt(std.posix.pid_t)));
 }
 
 test "a child killed by a signal is reported as signaled and stays uncollected" {

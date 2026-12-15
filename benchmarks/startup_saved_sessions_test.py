@@ -50,6 +50,18 @@ class StartupSavedSessionsTest(unittest.TestCase):
                 workspaces.append(entry["workspace"])
             self.assertEqual(workspaces, ["/Users/example/work", bench.OTHER_WORKSPACE, "/Users/example/work"])
 
+    def test_a_non_ascii_workspace_is_written_as_utf8_as_fx_writes_it(self):
+        workspace = "/Users/example/wörk"
+        field = f'"workspace":"{workspace}",'.encode()
+        with tempfile.TemporaryDirectory() as temp:
+            home = pathlib.Path(temp) / "home"
+            bench.generate(home, workspace, 1)
+            root = home / ".fx" / "sessions" / "v2"
+            index = (root / "index.jsonl").read_bytes()
+            self.assertIn(field, index)
+            log = (root / bench.session_id(0) / "log.jsonl").read_bytes()
+            self.assertIn(field, log)
+
 
 if __name__ == "__main__":
     unittest.main()

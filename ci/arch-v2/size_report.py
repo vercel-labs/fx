@@ -13,6 +13,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import pathlib
+import re
 import subprocess
 import time
 from typing import Callable
@@ -20,6 +21,12 @@ from typing import Callable
 WORKFLOW = "binary-size.yml"
 TARGETS = ("x86_64-linux", "aarch64-linux")
 POLL_SECONDS = 30
+# Each `gh` call stops at its own deadline. While the runner waits for the
+# run, a call also stops at the wait's deadline, but gets at least a second.
+GH_CALL_TIMEOUT_SECONDS = 2 * 60
+GH_MIN_CALL_SECONDS = 1
+GH_DOWNLOAD_TIMEOUT_SECONDS = 5 * 60
+COMMIT = re.compile(r"[0-9a-f]{40}")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -50,13 +57,17 @@ def read_report(target: str, path: pathlib.Path, first_parent_of: Callable[[str]
         return TargetSize(target, None, None, None, "no report.json, so no base to compare")
     try:
         report = json.loads(path.read_text(encoding="utf-8"))
-        base = int(report["base"]["size_bytes"])
-        head = int(report["head"]["size_bytes"])
-        delta = int(report["delta"]["size_bytes"])
+        raw_sizes = [report[side]["size_bytes"] for side in ("base", "head", "delta")]
         base_sha = str(report["base"]["source_sha"])
         head_sha = str(report["head"]["source_sha"])
+        # JSON true and false read as Python's True and False, which are ints.
+        if not all(isinstance(size, int) and not isinstance(size, bool) for size in raw_sizes):
+            return TargetSize(target, None, None, None, "report.json has a size that is not a number of bytes")
+        base, head, delta = raw_sizes
     except (ValueError, KeyError, TypeError) as error:
         return TargetSize(target, None, None, None, f"report.json cannot be read: {error!r}")
+    if COMMIT.fullmatch(base_sha) is None or COMMIT.fullmatch(head_sha) is None:
+        return TargetSize(target, None, None, None, "report.json names a source_sha that is not a commit")
     if report.get("target") != target or head - base != delta:
         return TargetSize(target, None, None, None, "report.json does not match its target or sizes")
     parent = first_parent_of(head_sha)
@@ -71,53 +82,70 @@ def read_report(target: str, path: pathlib.Path, first_parent_of: Callable[[str]
 
 def first_parent(repo: str, sha: str) -> str | None:
     try:
-        commit = gh_json("api", f"repos/{repo}/commits/{sha}")
+        commit = gh_json(GH_CALL_TIMEOUT_SECONDS, "api", f"repos/{repo}/commits/{sha}")
         return str(commit["parents"][0]["sha"])
-    except (subprocess.CalledProcessError, OSError, ValueError, KeyError, IndexError, TypeError):
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError, KeyError, IndexError, TypeError):
         return None
 
 
-def gh_json(*args: str) -> object:
-    done = subprocess.run(["gh", *args], check=True, capture_output=True, text=True)
+def gh_json(timeout_seconds: float, *args: str) -> object:
+    done = subprocess.run(
+        ["gh", *args], check=True, capture_output=True, text=True, errors="replace", timeout=timeout_seconds
+    )
     return json.loads(done.stdout)
 
 
 def find_run(repo: str, head_sha: str, wait_seconds: int) -> tuple[int | None, str]:
     """Waits for the newest finished Binary Size run of `head_sha`. Returns its
-    ID, or None and why there is none."""
+    ID, or None and why there is none. A failed or slow `gh` call is tried
+    again until the deadline, since GitHub's API fails now and then."""
     deadline = time.monotonic() + wait_seconds
     while True:
-        runs = gh_json(
-            "api", f"repos/{repo}/actions/workflows/{WORKFLOW}/runs?head_sha={head_sha}&event=pull_request&per_page=20"
-        )
-        if not isinstance(runs, dict):
-            raise ValueError(f"the runs reply is not an object: {type(runs).__name__}")
-        found = sorted(runs.get("workflow_runs", []), key=lambda run: run["run_number"], reverse=True)
-        if found and found[0]["status"] == "completed":
-            return int(found[0]["id"]), ""
-        if time.monotonic() >= deadline:
+        call_seconds = min(GH_CALL_TIMEOUT_SECONDS, max(GH_MIN_CALL_SECONDS, deadline - time.monotonic()))
+        try:
+            runs = gh_json(
+                call_seconds,
+                "api",
+                f"repos/{repo}/actions/workflows/{WORKFLOW}/runs?head_sha={head_sha}&event=pull_request&per_page=20",
+            )
+            if not isinstance(runs, dict):
+                raise ValueError(f"the runs reply is not an object: {type(runs).__name__}")
+            found = sorted(runs.get("workflow_runs", []), key=lambda run: run["run_number"], reverse=True)
+            if found and found[0]["status"] == "completed":
+                return int(found[0]["id"]), ""
             why = "the Binary Size run did not finish in time" if found else "no Binary Size run for this commit"
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError) as error:
+            why = f"the Binary Size run cannot be read: {error!r}"
+        left = deadline - time.monotonic()
+        if left <= 0:
             return None, why
-        time.sleep(POLL_SECONDS)
+        time.sleep(min(POLL_SECONDS, left))
 
 
 def fetch(repo: str, head_sha: str, pr_number: int, dest: pathlib.Path, wait_seconds: int) -> list[TargetSize]:
     try:
         run_id, why = find_run(repo, head_sha, wait_seconds)
-    except (subprocess.CalledProcessError, OSError, ValueError, KeyError, TypeError) as error:
+    except (OSError, KeyError, TypeError) as error:
         run_id, why = None, f"the Binary Size run cannot be read: {error!r}"
     if run_id is None:
         return [TargetSize(target, None, None, None, why) for target in TARGETS]
     sizes = []
     for target in TARGETS:
         folder = dest / target
-        downloaded = subprocess.run(
-            ["gh", "run", "download", str(run_id), "-R", repo, "-n", artifact_name(target, pr_number), "-D", str(folder)],
-            capture_output=True,
-            text=True,
-        )
+        name = artifact_name(target, pr_number)
+        try:
+            downloaded = subprocess.run(
+                ["gh", "run", "download", str(run_id), "-R", repo, "-n", name, "-D", str(folder)],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=GH_DOWNLOAD_TIMEOUT_SECONDS,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            sizes.append(TargetSize(target, None, None, None, f"{name} cannot be downloaded from run {run_id}: {error!r}"))
+            continue
         if downloaded.returncode != 0:
-            sizes.append(TargetSize(target, None, None, None, f"no {artifact_name(target, pr_number)} in run {run_id}"))
+            sizes.append(TargetSize(target, None, None, None, f"no {name} in run {run_id}: {downloaded.stderr.strip()}"))
         else:
             sizes.append(read_report(target, folder / "report.json", lambda sha: first_parent(repo, sha)))
     return sizes

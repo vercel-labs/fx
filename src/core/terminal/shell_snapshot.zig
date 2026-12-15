@@ -1202,8 +1202,16 @@ test "snapshot owner captures once for concurrent first commands" {
     };
     var ids: [4]?u64 = @splat(null);
     var threads: [4]std.Thread = undefined;
-    for (&threads, &ids) |*thread, *id| thread.* = try std.Thread.spawn(.{}, Worker.run, .{ &owner, id });
-    for (threads) |thread| thread.join();
+    {
+        // Joins every started thread, a failed spawn included, before the
+        // owner and the ids they point at go away.
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&threads, &ids) |*thread, *id| {
+            thread.* = try std.Thread.spawn(.{}, Worker.run, .{ &owner, id });
+            started += 1;
+        }
+    }
 
     try testing.expectEqual(@as(u32, 1), FakeCapture.calls.load(.seq_cst));
     for (ids) |id| try testing.expectEqual(@as(?u64, 1), id);

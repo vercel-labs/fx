@@ -126,22 +126,29 @@ def is_check_file(path: str) -> bool:
     return folder == CHECK_DIR and FILE_NAME.fullmatch(name) is not None
 
 
-def git_text(repo: pathlib.Path, *args: str) -> str:
+def git_bytes(repo: pathlib.Path, *args: str) -> bytes:
     return subprocess.run(
         ["git", "-c", "core.quotePath=false", *args],
         cwd=repo,
         check=True,
         capture_output=True,
-        text=True,
     ).stdout
+
+
+def decode(path: str, data: bytes) -> str:
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise CheckFileError(f"{path}: not UTF-8 text") from None
 
 
 def base_files(repo: pathlib.Path, base: str) -> dict[str, CheckFile]:
     """The check files at the base commit, keyed by path."""
     found = {}
-    for path in git_text(repo, "ls-tree", "--name-only", base, f"{CHECK_DIR}/").splitlines():
+    listed = git_bytes(repo, "ls-tree", "--name-only", base, f"{CHECK_DIR}/")
+    for path in listed.decode("utf-8", "surrogateescape").splitlines():
         if is_check_file(path):
-            found[path] = parse(path, git_text(repo, "show", f"{base}:{path}"))
+            found[path] = parse(path, decode(path, git_bytes(repo, "show", f"{base}:{path}")))
     return found
 
 
@@ -154,7 +161,11 @@ def tree_files(repo: pathlib.Path) -> dict[str, CheckFile]:
     for file in sorted(folder.iterdir()):
         path = f"{CHECK_DIR}/{file.name}"
         if is_check_file(path):
-            found[path] = parse(path, file.read_text(encoding="utf-8"))
+            try:
+                data = file.read_bytes()
+            except OSError as error:
+                raise CheckFileError(f"{path}: cannot be read: {error}") from None
+            found[path] = parse(path, decode(path, data))
     return found
 
 
@@ -165,6 +176,7 @@ def run_check(repo: pathlib.Path, file: CheckFile, check: Check) -> CheckResult:
             cwd=repo,
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=CHECK_TIMEOUT_SECONDS,
         )
         passed, output = done.returncode == 0, done.stdout + done.stderr

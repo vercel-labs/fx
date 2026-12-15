@@ -11,6 +11,9 @@ import sys
 import tempfile
 import unittest
 
+from scripts.tests.job_files import files_job_runs
+from scripts.tests.workflow_text import workflow_jobs
+
 
 MODULE_PATH = pathlib.Path(__file__).with_name("shell_command_overhead.py")
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -266,6 +269,16 @@ class ShellBenchmarkFilterTests(unittest.TestCase):
             "build.zig",
             "build.zig.zon",
         ):
+            with self.subTest(path):
+                self.assert_decision(self.write(path), run=True)
+
+    def test_every_file_the_job_runs_runs_the_benchmark(self) -> None:
+        job = workflow_jobs(BENCH_WORKFLOW.read_text(encoding="utf-8"))["shell-command-overhead"]
+        runs = files_job_runs(REPO_ROOT, job)
+        # ci-diff-base.sh sources clean-git.sh beside it.
+        self.assertIn("scripts/clean-git.sh", runs)
+        self.assertIn("benchmarks/shell_command_overhead.py", runs)
+        for path in sorted(runs):
             with self.subTest(path):
                 self.assert_decision(self.write(path), run=True)
 

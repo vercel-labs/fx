@@ -172,6 +172,11 @@ pub const Capability = struct {
         lookup: Lookup,
         cancel: *std.atomic.Value(bool),
     ) anyerror!CallOutcome,
+    /// Shows `text`, which the bridge cleaned, as the status line of the
+    /// command on the row of the shell call that follows it; empty clears
+    /// it. Null where the agent's surface shows no status. Never blocks on
+    /// the surface: it only queues the change.
+    status_fn: ?*const fn (context: *anyopaque, text: []const u8) void = null,
 
     pub fn authorize(self: Capability, arena: Allocator, request_id: []const u8, tool: []const u8, arguments_json: []const u8) anyerror!Authorization {
         return self.authorize_fn(self.context, arena, request_id, tool, arguments_json);
@@ -183,6 +188,13 @@ pub const Capability = struct {
 
     pub fn lookup(self: Capability, arena: Allocator, question: Lookup, cancel: *std.atomic.Value(bool)) anyerror!CallOutcome {
         return self.lookup_fn(self.context, arena, question, cancel);
+    }
+
+    /// Whether the agent's surface shows a status: false when it has none.
+    pub fn status(self: Capability, text: []const u8) bool {
+        const show = self.status_fn orelse return false;
+        show(self.context, text);
+        return true;
     }
 };
 

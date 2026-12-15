@@ -11,6 +11,7 @@ const google_oauth = @import("../auth/google_oauth.zig");
 const grok_oauth = @import("../auth/grok_oauth.zig");
 const acp_runner = @import("acp_runner.zig");
 const cli_ask = @import("cli_ask.zig");
+const decision_line = @import("decision_line.zig");
 const cli_replay = @import("cli_replay.zig");
 const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const cli_flags = @import("cli_flags.zig");
@@ -3132,13 +3133,20 @@ fn runNonInteractiveWithDeps(
             }
         },
         .session => |rest| {
-            // While the experiment is off, `info` is a session id, as `current` is.
+            // While the experiment is off, `info` and `status` are session ids, as `current` is.
             if (rest.len > 0 and std.mem.eql(u8, rest[0], "info") and experiments.on(.child_cooperation)) {
                 const json = parseSessionInfoArgs(rest[1..]) catch |err| {
                     try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .session, "session", err, rest[1..]);
                     return usage_failure;
                 };
                 return runSessionInfo(alloc, deps, json);
+            }
+            if (rest.len > 0 and std.mem.eql(u8, rest[0], "status") and experiments.on(.child_cooperation)) {
+                const text = parseSessionStatusArgs(rest[1..]) catch |err| {
+                    try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .session, "session", err, rest[1..]);
+                    return usage_failure;
+                };
+                return runSessionStatus(alloc, deps, text);
             }
             if (rest.len > 0 and std.mem.eql(u8, rest[0], "fork")) {
                 var fork = parseSessionForkArgs(alloc, rest[1..]) catch |err| {
@@ -3838,8 +3846,18 @@ fn runLoginCommand(alloc: Allocator, cfg: Config, deps: RunDeps, rest: []const [
     return .handled_success;
 }
 
-/// `fx login google`, which starts the command trace first.
+/// `fx login google`, which starts the command trace first. On a terminal it
+/// holds bracketed paste mode from the sign-in's start to the end, as
+/// `fx mod add` does, so a paste during the sign-in has markers and never
+/// answers the retry question; what the sign-in reads from stdin goes
+/// through the same paste tracker, and the end finishes a paste or line it
+/// read part of (vercel-labs/fx/206, FXC-4585).
 fn runGooglePlanLogin(alloc: Allocator, cfg: Config, deps: RunDeps) !RunResult {
+    var decision: decision_line.OneShot = .{};
+    decision.beginSpan();
+    defer decision.endSpan();
+    login_flow.stdin_watch = if (decision.span) .{ .ctx = &decision, .note = noteSignInRead } else null;
+    defer login_flow.stdin_watch = null;
     const email = runGoogleLoginAttempt(alloc, cfg, deps, false) catch |err| switch (err) {
         error.GoogleScopeMissing => blk: {
             try writeStderr(deps, "Google did not grant permission to run Gemini models on your Google AI Ultra plan.\n");
@@ -3847,7 +3865,7 @@ fn runGooglePlanLogin(alloc: Allocator, cfg: Config, deps: RunDeps) !RunResult {
                 try writeStderr(deps, "Run fx login google to try again.\n");
                 return .handled_failure;
             }
-            if (!try promptYesNoConsentRetry(deps)) {
+            if (!try promptYesNoConsentRetry(deps, &decision)) {
                 return .handled_failure;
             }
             break :blk runGoogleLoginAttempt(alloc, cfg, deps, true) catch |retry_err| {
@@ -3940,29 +3958,33 @@ fn handleGoogleLoginError(alloc: Allocator, deps: RunDeps, err: anyerror) !RunRe
     }
 }
 
-fn promptYesNoConsentRetry(deps: RunDeps) !bool {
-    return promptYesNoConsentRetryFromFd(deps, std.posix.STDIN_FILENO);
+/// `login_flow.stdin_watch` for `fx login google`'s span.
+fn noteSignInRead(ctx: *anyopaque, bytes: []const u8) void {
+    const decision: *decision_line.OneShot = @ptrCast(@alignCast(ctx));
+    decision.noteRead(bytes);
 }
 
-fn promptYesNoConsentRetryFromFd(deps: RunDeps, fd: std.posix.fd_t) !bool {
+fn promptYesNoConsentRetry(deps: RunDeps, decision: *decision_line.OneShot) !bool {
+    return promptYesNoConsentRetryFromFd(deps, std.posix.STDIN_FILENO, decision);
+}
+
+fn promptYesNoConsentRetryFromFd(deps: RunDeps, fd: std.posix.fd_t, decision: *decision_line.OneShot) !bool {
+    // Only a "y" or "yes" typed after the question shows, outside every
+    // paste, signs in again (`decision_line.zig`). Another fd is a test's.
+    if (fd == std.posix.STDIN_FILENO) decision.begin();
+    defer decision.end();
     // A closed stderr pipe ends the command as an output reader gone (exit 141). Only this prompt
     // needs BrokenPipe here, so isTerminalOrOutputGone stays as its other callers expect.
     writeStderr(deps, "Retry sign-in and ask for permission again? [y/N] ") catch |err| {
         if (isTerminalOrOutputGone(err) or err == error.BrokenPipe) return err;
         return false;
     };
-    var buf: [64]u8 = undefined;
-    const read_len = std.posix.read(fd, &buf) catch |err| {
-        if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
-        return false;
-    };
-    if (read_len == 0) {
-        if (terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
-        return false;
+    if (decision.notice()) |line| {
+        writeStderr(deps, "\n") catch |err| if (isTerminalOrOutputGone(err) or err == error.BrokenPipe) return err;
+        writeStderr(deps, line) catch |err| if (isTerminalOrOutputGone(err) or err == error.BrokenPipe) return err;
     }
-    const line_end = std.mem.findScalar(u8, buf[0..read_len], '\n') orelse read_len;
-    const trimmed = std.mem.trim(u8, buf[0..line_end], " \t\r\n");
-    return std.ascii.eqlIgnoreCase(trimmed, "y") or std.ascii.eqlIgnoreCase(trimmed, "yes");
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    return decision.readYes(file, &.{ "y", "yes" });
 }
 
 fn storeGeminiInteractiveDefault(_: ?*anyopaque) host.SecretStoreWriteError!bool {
@@ -6195,6 +6217,7 @@ fn commandFailureMessage(err: anyerror) ?[]const u8 {
         error.InvalidSessionRecoveryArgs,
         error.InvalidSessionForkArgs,
         error.InvalidSessionInfoArgs,
+        error.InvalidSessionStatusArgs,
         error.InvalidResumeArgs,
         error.InvalidUpgradeArgs,
         error.InvalidConfigArgs,
@@ -7768,6 +7791,28 @@ fn runSessionInfo(alloc: Allocator, deps: RunDeps, json: bool) !RunResult {
     return .{ .handled_exit = code };
 }
 
+/// `fx session status`'s one TEXT, which may be empty to clear the line. A
+/// TEXT that starts with `-` follows `--`, so a mistyped option is a usage
+/// error and never a status.
+fn parseSessionStatusArgs(args: []const [:0]const u8) error{InvalidSessionStatusArgs}![]const u8 {
+    const words = if (args.len > 0 and std.mem.eql(u8, args[0], "--")) args[1..] else args;
+    if (words.len != 1) return error.InvalidSessionStatusArgs;
+    if (words.len == args.len and std.mem.startsWith(u8, words[0], "-")) return error.InvalidSessionStatusArgs;
+    return words[0];
+}
+
+/// Runs `fx session status TEXT` through the client `fx mcp call` uses, and
+/// writes what it printed, with its exit code.
+fn runSessionStatus(alloc: Allocator, deps: RunDeps, text: []const u8) !RunResult {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var err: std.Io.Writer.Allocating = .init(arena);
+    const code = try mcp_call_client.runSessionStatus(arena, io_mod.getIo(), &err.writer, text);
+    if (err.written().len > 0) try writeStderr(deps, err.written());
+    return .{ .handled_exit = code };
+}
+
 fn parseSessionForkArgs(
     alloc: Allocator,
     args: []const [:0]const u8,
@@ -8711,6 +8756,7 @@ test "with experimental.child_cooperation off, current is a session id, and help
     defer alloc.free(on_help);
     try std.testing.expect(std.mem.find(u8, on_help, "FX_SESSION_ID") != null);
     try std.testing.expect(std.mem.find(u8, on_help, "info [--json]") != null);
+    try std.testing.expect(std.mem.find(u8, on_help, "status TEXT") != null);
 
     experiments.forceForTest(.child_cooperation, false);
     defer experiments.forceForTest(.child_cooperation, true);
@@ -8728,8 +8774,19 @@ test "with experimental.child_cooperation off, current is a session id, and help
     try std.testing.expect(std.mem.find(u8, help, "FX_SESSION_ID") == null);
     try std.testing.expect(std.mem.find(u8, help, "  current ") == null);
     try std.testing.expect(std.mem.find(u8, help, "info [--json]") == null);
+    try std.testing.expect(std.mem.find(u8, help, "status TEXT") == null);
     // Completion reads the same subcommand list (`completion.zig`'s test of
     // `withoutChildCooperation`).
+}
+
+test "fx session status takes one TEXT, an empty one too, and a TEXT that starts with a dash only after --" {
+    try std.testing.expectEqualStrings("linking 3/7", try parseSessionStatusArgs(&.{"linking 3/7"}));
+    try std.testing.expectEqualStrings("", try parseSessionStatusArgs(&.{""}));
+    try std.testing.expectEqualStrings("--json", try parseSessionStatusArgs(&.{ "--", "--json" }));
+    try std.testing.expectEqualStrings("-3 left", try parseSessionStatusArgs(&.{ "--", "-3 left" }));
+    for ([_][]const [:0]const u8{ &.{}, &.{"--"}, &.{ "a", "b" }, &.{"--json"}, &.{"-"}, &.{ "--", "a", "b" } }) |args| {
+        try std.testing.expectError(error.InvalidSessionStatusArgs, parseSessionStatusArgs(args));
+    }
 }
 
 test "session target flags keep the last --id and reject two targets" {
@@ -11743,30 +11800,31 @@ test "FXC-2271: handleGoogleLoginError propagates terminal gone errors and prese
 }
 
 test "FXC-2271: promptYesNoConsentRetry propagates OutputReaderGone on write and keeps non-gone failure false" {
+    var one_shot: decision_line.OneShot = .{};
     const alloc = std.testing.allocator;
     var cap = CaptureOutput.init(alloc);
     defer cap.deinit();
 
     var gone_deps = cap.deps();
     gone_deps.write_stderr = writeOutputReaderGone;
-    try std.testing.expectError(error.OutputReaderGone, promptYesNoConsentRetry(gone_deps));
+    try std.testing.expectError(error.OutputReaderGone, promptYesNoConsentRetry(gone_deps, &one_shot));
 
     var other_deps = cap.deps();
     other_deps.write_stderr = writeUnexpected;
-    try std.testing.expectEqual(false, try promptYesNoConsentRetry(other_deps));
+    try std.testing.expectEqual(false, try promptYesNoConsentRetry(other_deps, &one_shot));
 
     if (comptime builtin.target.os.tag != .windows and builtin.link_libc) {
         const closed_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
         _ = std.c.close(closed_pipe[1]);
         defer _ = std.c.close(closed_pipe[0]);
-        try std.testing.expectEqual(false, try promptYesNoConsentRetryFromFd(cap.deps(), closed_pipe[0]));
+        try std.testing.expectEqual(false, try promptYesNoConsentRetryFromFd(cap.deps(), closed_pipe[0], &one_shot));
 
         const yes_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
         defer _ = std.c.close(yes_pipe[0]);
         const write_file: std.Io.File = .{ .handle = yes_pipe[1], .flags = .{ .nonblocking = false } };
         try write_file.writeStreamingAll(io_mod.getIo(), "yes\n");
         _ = std.c.close(yes_pipe[1]);
-        try std.testing.expectEqual(true, try promptYesNoConsentRetryFromFd(cap.deps(), yes_pipe[0]));
+        try std.testing.expectEqual(true, try promptYesNoConsentRetryFromFd(cap.deps(), yes_pipe[0], &one_shot));
     }
 }
 
@@ -11775,20 +11833,22 @@ fn writeBrokenPipe(_: ?*anyopaque, _: []const u8) !void {
 }
 
 test "FXC-2465: promptYesNoConsentRetry propagates BrokenPipe and OutputReaderGone from the stderr write" {
+    var one_shot: decision_line.OneShot = .{};
     const alloc = std.testing.allocator;
     var cap = CaptureOutput.init(alloc);
     defer cap.deinit();
 
     var broken_deps = cap.deps();
     broken_deps.write_stderr = writeBrokenPipe;
-    try std.testing.expectError(error.BrokenPipe, promptYesNoConsentRetry(broken_deps));
+    try std.testing.expectError(error.BrokenPipe, promptYesNoConsentRetry(broken_deps, &one_shot));
 
     var gone_deps = cap.deps();
     gone_deps.write_stderr = writeOutputReaderGone;
-    try std.testing.expectError(error.OutputReaderGone, promptYesNoConsentRetry(gone_deps));
+    try std.testing.expectError(error.OutputReaderGone, promptYesNoConsentRetry(gone_deps, &one_shot));
 }
 
 test "FXC-2465: promptYesNoConsentRetryFromFd returns TerminalHungUp on a closed pty on every platform" {
+    var one_shot: decision_line.OneShot = .{};
     const test_pty = @import("../shared/test_pty.zig");
     if (comptime builtin.target.os.tag == .windows or !builtin.link_libc) return error.SkipZigTest;
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
@@ -11798,5 +11858,5 @@ test "FXC-2465: promptYesNoConsentRetryFromFd returns TerminalHungUp on a closed
     const pty = try test_pty.TestPty.open();
     defer _ = std.c.close(pty.slave);
     _ = std.c.close(pty.master);
-    try std.testing.expectError(error.TerminalHungUp, promptYesNoConsentRetryFromFd(cap.deps(), pty.slave));
+    try std.testing.expectError(error.TerminalHungUp, promptYesNoConsentRetryFromFd(cap.deps(), pty.slave, &one_shot));
 }

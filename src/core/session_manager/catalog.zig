@@ -1473,7 +1473,7 @@ fn fuzzRecord(_: void, smith: *testing.Smith) anyerror!void {
     const a = arena_state.allocator();
     const raw = buffer[0..len];
     try checkRecord(a, raw);
-    try checkLinesNaming(a, raw, false);
+    try checkLinesNaming(a, raw);
     // Every index line is framed, so the parser only ever sees a payload
     // behind a checksum: fuzz that shape too, or a mutation of the bytes never
     // reaches the parser at all (R3.2).
@@ -1490,14 +1490,17 @@ fn fuzzRecord(_: void, smith: *testing.Smith) anyerror!void {
         defer framed.deinit(a);
         try log_mod.appendFramed(a, &framed, body);
         try checkRecord(a, framed.items);
-        try checkLinesNaming(a, framed.items, true);
+        try checkLinesNaming(a, framed.items);
     }
 }
 
 /// The lines `linesNaming` keeps from any bytes are whole lines of them, in
-/// order. For `one_line` bytes, such as a framed line, a fold of them also
-/// picks the `-c` session a fold of the bytes picks.
-fn checkLinesNaming(a: std.mem.Allocator, bytes: []const u8, one_line: bool) !void {
+/// order. And for the record the bytes decode to, written as `encodeRecord`
+/// writes it, a fold of the kept line picks the `-c` session a fold of the
+/// line picks. `linesNaming` matches the workspace by the bytes fx writes, so
+/// a line that spells the same record another way, such as
+/// `"workspace": "/w"`, may be left out.
+fn checkLinesNaming(a: std.mem.Allocator, bytes: []const u8) !void {
     const lines = try linesNaming(a, bytes, "/w");
     var kept: usize = 0;
     var at: usize = 0;
@@ -1506,10 +1509,13 @@ fn checkLinesNaming(a: std.mem.Allocator, bytes: []const u8, one_line: bool) !vo
         if (std.mem.startsWith(u8, lines[kept..], line)) kept += line.len;
     }
     try testing.expectEqual(lines.len, kept);
-    if (!one_line) return;
-    var all = try Index.fold(a, bytes);
+    const record = (try decodeRecord(a, bytes)) orelse return;
+    var written: std.ArrayList(u8) = .empty;
+    try encodeRecord(a, &written, record);
+    var all = try Index.fold(a, written.items);
     defer all.deinit();
-    var naming = try Index.fold(a, lines);
+    const written_naming = try linesNaming(a, written.items, "/w");
+    var naming = try Index.fold(a, written_naming);
     defer naming.deinit();
     const target: Target = .{ .last_opened = .app };
     const want: ?[]const u8 = if (all.best("/w", target)) |s| s.id else null;

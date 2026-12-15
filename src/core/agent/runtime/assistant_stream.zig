@@ -338,10 +338,6 @@ pub const StreamChunkContext = struct {
         self.saw_visible_text_after_tool_start = false;
         self.first_model_output_at_ms = null;
         self.streamed_output_bytes = 0;
-        // The failed attempt's tool calls never run, so the next attempt,
-        // with its compaction and PreCompact hooks, starts out of the tools
-        // phase.
-        endToolsPhase(self);
         self.published_phase = null;
         try sendAssistantTail(self);
     }
@@ -1519,7 +1515,7 @@ test "a reasoning start says Thinking once and is the first output, with no thou
     };
     defer stream_ctx.deinit();
 
-    // The provider's admission says Working; a start with no text says Thinking.
+    // A step says Working as it begins; a start with no text says Thinking.
     publishTurnPhase(&stream_ctx, .working);
     onStreamReasoningStart(&stream_ctx);
     try std.testing.expect(stream_ctx.first_model_output_at_ms != null);

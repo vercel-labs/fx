@@ -2317,10 +2317,10 @@ pub fn formatWebSearchProgressPlain(alloc: Allocator, progress: types.WebSearchP
 /// The caller owns the returned allocation and must free it with `alloc`.
 pub fn formatWebFetchProgressPlain(alloc: Allocator, progress: types.WebFetchProgress) ![]u8 {
     var url_buf: [types.WebFetchCompletion.max_url_len]u8 = undefined;
-    return switch (progress) {
-        .fetching => |url| alloc.print("Fetching {s}", .{text_utils.clippedLabel(&url_buf, url, 96)}),
-        .converting => |url| alloc.print("Converting {s}", .{text_utils.clippedLabel(&url_buf, url, 96)}),
+    const url = switch (progress) {
+        .fetching, .converting => |value| value,
     };
+    return formatWebFetchProgressShown(alloc, progress, text_utils.clippedLabel(&url_buf, url, web_fetch_progress_url_width));
 }
 
 /// The columns of the query that a web search progress line shows.

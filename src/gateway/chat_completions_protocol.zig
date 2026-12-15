@@ -189,35 +189,38 @@ pub fn redact_error_detail(alloc: Allocator, raw: []const u8, secrets: []const [
         else => if (json_shaped) return alloc.dupe(u8, "Provider error details could not be decoded") else null,
     };
     defer if (parsed) |*value| value.deinit();
+    // Each secret's forms are built once for the whole detail, and each
+    // string's copies live in `scratch` only while it is masked, so what this
+    // holds grows with `raw` and `secrets`, not with their product.
+    const held = try HeldForms.init(alloc, secrets);
+    defer held.deinit(alloc);
+    var scratch: std.heap.ArenaAllocator = .init(wiped);
+    defer scratch.deinit();
     const detail = if (parsed) |*value| detail: {
-        try maskJsonSecrets(value.arena.allocator(), &value.value, secrets);
+        try maskJsonSecrets(value.arena.allocator(), &scratch, &value.value, held.forms);
         break :detail try std.json.Stringify.valueAlloc(wiped, value.value, .{});
-    } else detail: {
-        var masked_arena: std.heap.ArenaAllocator = .init(wiped);
-        defer masked_arena.deinit();
-        break :detail try alloc.dupe(u8, try maskSecretText(masked_arena.allocator(), raw, secrets));
-    };
+    } else try maskSecretText(alloc, &scratch, raw, held.forms);
     if (detail.len > max_error_detail_bytes) {
         secret_wipe.zeroAndFree(alloc, detail);
         return alloc.dupe(u8, "Provider error details exceeded the local limit");
     }
     errdefer secret_wipe.zeroAndFree(alloc, detail);
-    try maskHeldSecrets(alloc, detail, secrets);
+    try maskHeldForms(alloc, detail, held.forms);
     return detail;
 }
 
-/// Masks each of `secrets` and every other secret in every string of
-/// `value`, object keys included, in place. `arena` owns the masked strings
-/// and the rebuilt objects.
-fn maskJsonSecrets(arena: Allocator, value: *std.json.Value, secrets: []const []const u8) Allocator.Error!void {
+/// Masks each held secret, given by its `forms`, and every other secret in
+/// every string of `value`, object keys included, in place. `arena` owns the
+/// masked strings and the rebuilt objects.
+fn maskJsonSecrets(arena: Allocator, scratch: *std.heap.ArenaAllocator, value: *std.json.Value, forms: []const []const u8) Allocator.Error!void {
     switch (value.*) {
-        .string => |text| value.* = .{ .string = try maskSecretText(arena, text, secrets) },
-        .array => |*items| for (items.items) |*item| try maskJsonSecrets(arena, item, secrets),
+        .string => |text| value.* = .{ .string = try maskSecretText(arena, scratch, text, forms) },
+        .array => |*items| for (items.items) |*item| try maskJsonSecrets(arena, scratch, item, forms),
         .object => |*fields| {
             var masked: std.json.ObjectMap = .empty;
             for (fields.keys(), fields.values()) |key, *field| {
-                try maskJsonSecrets(arena, field, secrets);
-                try masked.put(arena, try maskSecretText(arena, key, secrets), field.*);
+                try maskJsonSecrets(arena, scratch, field, forms);
+                try masked.put(arena, try maskSecretText(arena, scratch, key, forms), field.*);
             }
             value.* = .{ .object = masked };
         },
@@ -225,41 +228,72 @@ fn maskJsonSecrets(arena: Allocator, value: *std.json.Value, secrets: []const []
     }
 }
 
-/// `text` with each of `secrets` masked first, as `maskHeldSecrets` masks
-/// them, with asterisks of their length, then every secret
-/// `text_utils.maskSecrets` knows. `arena` owns the result.
-fn maskSecretText(arena: Allocator, text: []const u8, secrets: []const []const u8) Allocator.Error![]const u8 {
-    const copy = try arena.dupe(u8, text);
-    try maskHeldSecrets(arena, copy, secrets);
-    return text_utils.maskSecrets(arena, copy);
+/// `text` with each held secret, given by its `forms`, masked first, with
+/// asterisks of its length, then every secret `text_utils.maskSecrets`
+/// knows. `alloc` owns the result. The work is done in `scratch`, which is
+/// reset before this returns.
+fn maskSecretText(alloc: Allocator, scratch: *std.heap.ArenaAllocator, text: []const u8, forms: []const []const u8) Allocator.Error![]u8 {
+    defer _ = scratch.reset(.retain_capacity);
+    const work = scratch.allocator();
+    const copy = try work.dupe(u8, text);
+    try maskHeldForms(work, copy, forms);
+    return alloc.dupe(u8, try text_utils.maskSecrets(work, copy));
 }
+
+/// Each held secret in both forms a server can quote one: as sent and
+/// JSON-escaped, built once for every text it masks.
+const HeldForms = struct {
+    /// Borrowed from the secrets and `quoted`: as sent, then escaped.
+    forms: []const []const u8,
+    /// Each secret JSON-quoted, owned and wiped on `deinit`.
+    quoted: [][]u8,
+
+    fn init(alloc: Allocator, secrets: []const []const u8) Allocator.Error!HeldForms {
+        // Built through Wiping: the growing writers give back blocks that hold a secret.
+        var wiping: secret_wipe.Wiping = .init(alloc);
+        const quoted = try alloc.alloc([]u8, secrets.len);
+        var quoted_count: usize = 0;
+        errdefer {
+            for (quoted[0..quoted_count]) |form| secret_wipe.zeroAndFree(alloc, form);
+            alloc.free(quoted);
+        }
+        for (secrets) |value| {
+            quoted[quoted_count] = try std.json.Stringify.valueAlloc(wiping.allocator(), value, .{});
+            quoted_count += 1;
+        }
+        const forms = try alloc.alloc([]const u8, 2 * secrets.len);
+        for (secrets, quoted, 0..) |value, form, index| {
+            forms[2 * index] = value;
+            forms[2 * index + 1] = form[1 .. form.len - 1];
+        }
+        return .{ .forms = forms, .quoted = quoted };
+    }
+
+    fn deinit(self: HeldForms, alloc: Allocator) void {
+        for (self.quoted) |form| secret_wipe.zeroAndFree(alloc, form);
+        alloc.free(self.quoted);
+        alloc.free(self.forms);
+    }
+};
 
 /// Masks each of `secrets`, the keys a request sent, in the whole of `text`,
 /// in place, in both forms a server can quote one: as sent and JSON-escaped.
 /// This is the one way error text is masked before it is bounded, trimmed,
 /// parsed, decoded or cut (RULES.md R4.8): a cut made first can split a key
 /// and leave its first bytes, which no mask finds after.
-///
-/// Every form is found in an unmasked copy of `text`, so a secret that holds
-/// a shorter one, or overlaps another, is masked whole in any order.
 fn maskHeldSecrets(alloc: Allocator, text: []u8, secrets: []const []const u8) Allocator.Error!void {
     if (text.len == 0 or secrets.len == 0) return;
-    // Built through Wiping: the growing writers give back blocks that hold a secret.
-    var wiping: secret_wipe.Wiping = .init(alloc);
-    const quoted = try alloc.alloc([]u8, secrets.len);
-    defer alloc.free(quoted);
-    var quoted_count: usize = 0;
-    defer for (quoted[0..quoted_count]) |form| secret_wipe.zeroAndFree(alloc, form);
-    for (secrets) |value| {
-        quoted[quoted_count] = try std.json.Stringify.valueAlloc(wiping.allocator(), value, .{});
-        quoted_count += 1;
-    }
-    const forms = try alloc.alloc([]const u8, 2 * secrets.len);
-    defer alloc.free(forms);
-    for (secrets, quoted, 0..) |value, form, index| {
-        forms[2 * index] = value;
-        forms[2 * index + 1] = form[1 .. form.len - 1];
-    }
+    const held = try HeldForms.init(alloc, secrets);
+    defer held.deinit(alloc);
+    try maskHeldForms(alloc, text, held.forms);
+}
+
+/// Masks every one of `forms` in the whole of `text`, in place, with
+/// asterisks. Every form is found in an unmasked copy of `text`, so a secret
+/// that holds a shorter one, or overlaps another, is masked whole in any
+/// order.
+fn maskHeldForms(alloc: Allocator, text: []u8, forms: []const []const u8) Allocator.Error!void {
+    if (text.len == 0 or forms.len == 0) return;
     const unmasked = try alloc.dupe(u8, text);
     defer secret_wipe.zeroAndFree(alloc, unmasked);
     for (forms) |form| {
@@ -386,6 +420,41 @@ test "redact_error_detail masks every known token shape, in JSON strings and key
     const plain = try redact_error_detail(alloc, "rejected AIzaSyD-fake0fake1fake2fake3fake4fake56 here", &.{"credential-not-quoted"});
     defer alloc.free(plain);
     try std.testing.expectEqualStrings("rejected [redacted] here", plain);
+}
+
+test "redact_error_detail holds a bounded amount of memory for many strings and large held secrets" {
+    // vercel-labs/fx/242: a small error body of many short strings, with
+    // several large headers, must not make fx hold a copy of every secret
+    // for each string.
+    const string_count = 2000;
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(std.testing.allocator);
+    try body.append(std.testing.allocator, '[');
+    for (0..string_count) |index| {
+        if (index != 0) try body.append(std.testing.allocator, ',');
+        try body.appendSlice(std.testing.allocator, "\"x\"");
+    }
+    try body.append(std.testing.allocator, ']');
+    var secrets: [4][]const u8 = undefined;
+    var storage: [secrets.len][max_masked_secret_bytes]u8 = undefined;
+    for (&storage, &secrets, 0..) |*bytes, *secret, index| {
+        @memset(bytes, @intCast('a' + index));
+        secret.* = bytes;
+    }
+    const without = try redactPeakBytes(body.items, &.{});
+    const with = try redactPeakBytes(body.items, &secrets);
+    // The secrets may add their escaped forms and a little more, once.
+    errdefer std.debug.print("peak live bytes: {d} without secrets, {d} with them\n", .{ without, with });
+    try std.testing.expect(with <= without + 4 * secrets.len * max_masked_secret_bytes);
+}
+
+/// The most bytes `redact_error_detail` held at once for `raw` and `secrets`.
+fn redactPeakBytes(raw: []const u8, secrets: []const []const u8) !usize {
+    var live: testing_allocator.LiveBytes = .{ .child = std.testing.allocator };
+    const detail = try redact_error_detail(live.allocator(), raw, secrets);
+    defer live.allocator().free(detail);
+    try std.testing.expectEqualStrings(raw, detail);
+    return live.peak;
 }
 
 test "redact_error_detail wipes its JSON-quoted credential copy before it is freed" {

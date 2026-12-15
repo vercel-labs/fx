@@ -1140,7 +1140,9 @@ pub fn Runtime(comptime App: type) type {
             const snapshot = agent.worker.snapshotState(app.alloc) catch return;
             defer snapshot.deinit(app.alloc);
 
-            const was_approval_active = agent.approval_prompt.isActive();
+            // Read before the sync: one its parent was to answer did not ask
+            // the person, so a replacement that waits on them signals.
+            const person_was_asked = agent.approval_prompt.isActive() and approvalWaitsOnPerson(app, agent);
             // Every agent's approval comes from its own worker, a subagent's
             // as main's. A subagent's is labeled with its name, on its
             // own screen and when main's screen shows it.
@@ -1215,7 +1217,7 @@ pub fn Runtime(comptime App: type) type {
             }
             // An approval its parent is to answer gets no attention signal
             // as it opens (`announceUnansweredApprovals`).
-            if (!was_approval_active and agent.approval_prompt.isActive() and approvalWaitsOnPerson(app, agent)) {
+            if (!person_was_asked and agent.approval_prompt.isActive() and approvalWaitsOnPerson(app, agent)) {
                 if (comptime @hasDecl(App, "dispatchAttentionRequired")) {
                     app.dispatchAttentionRequired(agent, snapshot.active_turn_id, .permission);
                 }
@@ -1276,8 +1278,11 @@ pub fn Runtime(comptime App: type) type {
             activity_status.syncWaitingClock(&agent.stream, turn_clock.waits(modal_active, compaction), now_ms);
 
             if (comptime @hasField(App, "program_status")) {
+                // The turn-end sound waits for the same events and paced
+                // text (`runWorkGoing`), so the terminal hears "done" once.
                 reportProgramStatus(app, agent, !cancellation_stops_turn and
-                    (agent.stream.active or snapshot.processing or snapshot.queued_count > 0), compaction, now_ms);
+                    (agent.stream.active or snapshot.processing or snapshot.queued_count > 0 or
+                        worker_events_pending or pacerPending(app)), compaction, now_ms);
             }
         }
 
@@ -1295,6 +1300,19 @@ pub fn Runtime(comptime App: type) type {
         fn runWorkBesidesScreen(app: *App) bool {
             if (comptime !@hasDecl(App, "runWorkBesidesScreen")) return false;
             return app.runWorkBesidesScreen();
+        }
+
+        /// Whether the screen agent's reply is still paced out.
+        fn pacerPending(app: *App) bool {
+            if (comptime !@hasField(App, "pacer")) return false;
+            return app.pacer.hasPending();
+        }
+
+        /// Whether how `agent`'s turns end decides the terminal's program
+        /// status: the agent on screen, or the instance at the top of its run.
+        fn reportsRunResult(app: *App, agent: *const AppAgent) bool {
+            if (comptime !@hasDecl(App, "reportsRunResult")) return !offScreen(app, agent);
+            return app.reportsRunResult(agent);
         }
 
         /// True when `agent` is a subagent's, on screen or not.
@@ -1362,7 +1380,7 @@ pub fn Runtime(comptime App: type) type {
         /// A turn began with `author`'s prompt.
         fn noteTurnStarted(app: *App, agent: *AppAgent, author: types.MessageAuthor) void {
             if (comptime @hasDecl(App, "noteChildTurnBegun")) App.noteChildTurnBegun(app, agent, author);
-            if (offScreen(app, agent)) return;
+            if (!reportsRunResult(app, agent)) return;
             if (comptime @hasField(App, "program_status")) app.program_status.noteTurnStarted();
         }
 
@@ -1402,11 +1420,7 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             switch (allowance) {
                 .budget_ns => |budget_ns| try tickWithDrainBudget(app, agent, event_handlers, budget_ns),
-                .none => {
-                    // The loop must come back for the events at once.
-                    agent.worker.noteDrainDeferred();
-                    try tickWithDrain(app, agent, event_handlers, .none);
-                },
+                .none => try tickWithDrain(app, agent, event_handlers, .none),
             }
         }
 
@@ -1434,7 +1448,8 @@ pub fn Runtime(comptime App: type) type {
             if (!try authorizeInteractiveAdmission(app, agent)) return;
             switch (drain) {
                 .events => |budget_ns| try drainEvents(app, agent, event_handlers, budget_ns),
-                .none => {},
+                // The loop must come back for the events at once.
+                .none => agent.worker.noteDrainDeferred(),
             }
             syncState(app, agent, event_handlers.tool_lifecycle);
             try finishCancelNotice(app, agent);
@@ -2188,7 +2203,7 @@ pub fn Runtime(comptime App: type) type {
                         }
                         resetStream(app, agent, false);
                         if (comptime @hasField(App, "program_status")) {
-                            if (notice.tone == .@"error" and !offScreen(app, agent)) app.program_status.noteFailure();
+                            if (notice.tone == .@"error" and reportsRunResult(app, agent)) app.program_status.noteFailure();
                         }
                         observeTokenPassDenial(app, notice.*);
                         app.shell.render_requests.request(.footer);
@@ -2349,7 +2364,7 @@ pub fn Runtime(comptime App: type) type {
                 lifecycle,
             );
             if (comptime @hasField(App, "program_status")) {
-                if (lifecycle == .turn_finished and !offScreen(app, agent)) app.program_status.noteTurnFinished(lifecycle.turn_finished.outcome);
+                if (lifecycle == .turn_finished and reportsRunResult(app, agent)) app.program_status.noteTurnFinished(lifecycle.turn_finished.outcome);
             }
             if (comptime agents.hasAgentField(App, "child_run")) {
                 if (lifecycle == .turn_finished) app_agents_runtime.Runtime(App).noteChildTurnFinished(app, agent, lifecycle.turn_finished);
@@ -3072,6 +3087,10 @@ const FakePacer = struct {
         return self.completed_assistant_presentation_tail;
     }
 
+    fn hasPending(self: *const FakePacer) bool {
+        return self.deferred_presentation != null;
+    }
+
     fn attachDeferredStreamMetrics(_: *FakePacer, _: ?i64, _: ?types.TurnTokenProgress) void {}
 
     fn takeDeferredSaveFailure(_: *FakePacer) ?anyerror {
@@ -3143,6 +3162,9 @@ const FakeApp = struct {
     terminal_title_label_len: usize = 0,
     /// Each sign-in a login another fx process saved closed on screen.
     stored_login_sign_in_closes: std.ArrayList(credentials.Source) = .empty,
+    /// The one approval request id the parent is to answer, as the app's
+    /// `approvalWaitsOnPerson` reads it from the shown prompt.
+    parent_routed_request: ?u64 = null,
 
     fn init(alloc: std.mem.Allocator) FakeApp {
         return .{ .alloc = alloc };
@@ -3233,6 +3255,12 @@ const FakeApp = struct {
         self.replace_silent_count += 1;
         try self.transcript.appendSlice(self.alloc, text);
         return false;
+    }
+
+    pub fn approvalWaitsOnPerson(self: *FakeApp, waiting: anytype) bool {
+        const routed = self.parent_routed_request orelse return true;
+        const request = waiting.approval_prompt.request orelse return true;
+        return request.id != routed;
     }
 
     pub fn dispatchAttentionRequired(
@@ -3695,6 +3723,18 @@ test "a tick with no drain allowance keeps the events, asks for the next pass at
     try std.testing.expect(app.agent().approval_prompt.isActive());
     try tickNoop(&app);
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.events.pending().len);
+}
+
+test "a tick with no drain allowance asks for no next pass when the agent no longer admits work" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = .generating } });
+    app.agent().worker.admission_snapshot = .stopped;
+
+    try Runtime(FakeApp).tickWithinAllowance(&app, app.agent(), NoopBridge.handlers(&app), .none);
+
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.events.pending().len);
+    try std.testing.expect(!app.agent().worker.drain_continuation_due);
 }
 
 fn tickNoop(app: *FakeApp) !void {
@@ -5112,6 +5152,23 @@ test "core.app_worker_runtime emits permission attention once when approval open
         .label = "replacement",
     };
     Runtime(FakeApp).syncState(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app));
+    Runtime(FakeApp).syncState(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app));
+    try std.testing.expectEqual(@as(usize, 1), app.attention_count);
+}
+
+test "core.app_worker_runtime signals an approval for the person that replaces one the parent was to answer" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    app.agent().worker.processing = true;
+    app.parent_routed_request = 1;
+
+    app.agent().worker.pending_permission_request = .{ .id = 1, .label = "parent answers" };
+    Runtime(FakeApp).syncState(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app));
+    try std.testing.expectEqual(@as(usize, 0), app.attention_count);
+
+    // The parent answers it on its own worker, and a command's `fx mcp call`
+    // asks the person before this thread sees the prompt empty.
+    app.agent().worker.pending_permission_request = .{ .id = 2, .label = "fx mcp call" };
     Runtime(FakeApp).syncState(&app, (&app).agent(), NoopBridge.lifecyclePresenter(&app));
     try std.testing.expectEqual(@as(usize, 1), app.attention_count);
 }

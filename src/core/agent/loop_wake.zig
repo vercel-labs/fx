@@ -4,8 +4,10 @@
 //!
 //! Before such a sleep the loop `arm`s the wake and then reads the workers'
 //! queues once more: an event queued before the arm is found by that read.
-//! The worker's event queue calls `notify` after each event it adds, and the
-//! first call after an arm takes the arm and writes one wake byte. A loop
+//! The worker's event queue calls `notify` after each event it adds, and a
+//! permission request, which queues no event, calls it after it sets the
+//! mark that read takes. The first call after an arm takes the arm and
+//! writes one wake byte. A loop
 //! that runs at its active rate never arms, so a running turn writes at most
 //! the one byte of an arm left from its last long sleep, which a key or the
 //! timeout ended (`tests/tla/loop_wake/LoopWake.tla` EveryEventDrawn,

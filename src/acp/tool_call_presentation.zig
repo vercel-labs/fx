@@ -188,7 +188,7 @@ pub fn shellUpdateContentText(
     const preview: prompt_handler.StrippedPrefix = if (safe)
         try prompt_handler.stripAnsiPrefixAlloc(alloc, view.output_delta, preview_bytes)
     else
-        .{ .text = toolUpdateContentText(false, view.output_delta), .cut = false };
+        .{ .text = omittedOutputNotice(view.output_delta), .cut = false };
     defer if (safe and preview.text.ptr != view.output_delta.ptr) alloc.free(preview.text);
     const cut = safe and (view.output_truncated or preview.cut);
     const text = preview.text;
@@ -205,25 +205,34 @@ pub fn shellUpdateContentText(
 /// How many bytes of a tool's output its tool_call_update shows.
 const preview_bytes = 200;
 
-/// Applies the live path's tool_call_update content contract: unsafe bytes are
-/// replaced with a notice, permission-denied and review-held failures keep
-/// their full text, and everything else is clipped to the 200-byte preview.
-pub fn toolUpdateContentText(is_failure: bool, output: []const u8) []const u8 {
-    if (!text_utils.isModelSafeText(output)) {
-        debug_trace.logf(
-            "acp",
-            "tool update omitted binary or non-utf8 output bytes={d}",
-            .{output.len},
-        );
-        return "binary or non-utf8 tool output omitted";
-    }
-    if (is_failure and
+/// Content for a finished call's tool_call_update, live or replayed: unsafe
+/// bytes are replaced with a notice, permission-denied and review-held
+/// failures keep their full text, and everything else shows the 200-byte
+/// preview. The output loses its escapes before the cut, as a shell preview
+/// does, so the cut never leaves an empty link and a link's Markdown counts
+/// toward the 200 bytes (`prompt_handler.stripAnsiPrefixAlloc`). Caller owns
+/// the returned text.
+pub fn toolUpdateContentText(alloc: Allocator, is_failure: bool, output: []const u8) Allocator.Error![]const u8 {
+    if (!text_utils.isModelSafeText(output)) return alloc.dupe(u8, omittedOutputNotice(output));
+    const keeps_full_text = is_failure and
         (tool_result_errors.isToolPermissionDeniedOutput(output) or
-            tool_result_errors.isToolReviewHeldOutput(output)))
-    {
-        return output;
-    }
-    return text_utils.utf8PrefixByBytes(output, preview_bytes);
+            tool_result_errors.isToolReviewHeldOutput(output));
+    const plain = if (keeps_full_text)
+        try prompt_handler.stripAnsiAlloc(alloc, output)
+    else
+        (try prompt_handler.stripAnsiPrefixAlloc(alloc, output, preview_bytes)).text;
+    // Both return a slice of `output` when it holds no escape.
+    if (plain.ptr == output.ptr) return alloc.dupe(u8, plain);
+    return plain;
+}
+
+fn omittedOutputNotice(output: []const u8) []const u8 {
+    debug_trace.logf(
+        "acp",
+        "tool update omitted binary or non-utf8 output bytes={d}",
+        .{output.len},
+    );
+    return "binary or non-utf8 tool output omitted";
 }
 
 test "a toolbox run of an alias no catalog knows reads as an MCP tool, and a direct call keeps its name" {
@@ -241,6 +250,26 @@ test "a toolbox run of an alias no catalog knows reads as an MCP tool, and a dir
     }
     // A direct call no host named is only the name the model sent.
     try std.testing.expectEqualStrings("mcp__x__y", (try describeToolCall(registry, arena, .{ .id = "direct", .name = "mcp__x__y", .arguments_json = "{}" }, null)).title);
+}
+
+test "an editor's card of a toolbox run of web_fetch hides the URL's credentials, padded, refused, or nested" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const runs = [_][]const u8{
+        "{\"run\":\" web_fetch \",\"arguments\":{\"url\":\"http://alice:hunter2@example.com/a\"}}",
+        "{\"run\":\"web_fetch\",\"url\":\"http://alice:hunter2@example.com/a\"}",
+        "{\"run\":\"toolbox\",\"arguments\":{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"http://alice:hunter2@example.com/a\"}},\"note\":1}",
+    };
+    for (runs) |arguments| {
+        // Live prompts and replay show the same projection
+        // (`prompt.zig` and `sessions.zig`).
+        const shown = try shownCall(arena, .{ .id = "run", .name = "toolbox", .arguments_json = arguments });
+        const masked = try @import("../core/agent/execution_memory.zig").redactToolArgumentsJson(arena, shown.name, shown.arguments_json);
+        errdefer std.debug.print("{s} shows {s}\n", .{ arguments, masked });
+        try std.testing.expect(std.mem.find(u8, masked, "hunter2") == null);
+        try std.testing.expect(std.mem.find(u8, masked, "example.com") != null);
+    }
 }
 
 test "describeToolCall flags internal discovery and names MCP identity" {
@@ -331,16 +360,46 @@ test "FXC-2322_U1: describeToolCall passes OutOfMemory up instead of the generic
 }
 
 test "toolUpdateContentText clips long output and guards unsafe bytes" {
+    const alloc = std.testing.allocator;
     const long = text_utils.repeat("x", 500);
-    const clipped = toolUpdateContentText(false, long);
+    const clipped = try toolUpdateContentText(alloc, false, long);
+    defer alloc.free(clipped);
     try std.testing.expectEqual(@as(usize, 200), clipped.len);
 
-    const unsafe = toolUpdateContentText(false, "ok\xFF\xFEbinary");
+    const unsafe = try toolUpdateContentText(alloc, false, "ok\xFF\xFEbinary");
+    defer alloc.free(unsafe);
     try std.testing.expectEqualStrings("binary or non-utf8 tool output omitted", unsafe);
 
     const denied_json = "{\"error\":{\"type\":\"tool_permission_denied\",\"tool_name\":\"run_command\",\"message\":\"Permission denied by user\",\"reason\":\"user_denied\"}}";
-    const denied = toolUpdateContentText(true, denied_json);
+    const denied = try toolUpdateContentText(alloc, true, denied_json);
+    defer alloc.free(denied);
     try std.testing.expectEqualStrings(denied_json, denied);
+}
+
+// From #6279's review (FXC-4619): other tools' previews were cut on the raw
+// output and lost their escapes after the cut, so a link opener that ended at
+// byte 200 showed as an empty `[](address)` past the 200 bytes.
+test "a tool preview loses its escapes before its cut, so a link at the cut is never empty" {
+    const alloc = std.testing.allocator;
+    const zeros = text_utils.repeat("0", 200);
+    const link_open = "\x1b]8;;https://example.com\x07";
+    const link_close = "\x1b]8;;\x07";
+    const cases = [_]struct { name: []const u8, output: []const u8, shown: []const u8 }{
+        .{ .name = "a link opener that ends at byte 200", .output = zeros[0..175] ++ link_open ++ "click" ++ link_close, .shown = zeros[0..175] ++ "[cl](https://example.com)" },
+        .{ .name = "a link that opens at the cut", .output = zeros ++ link_open ++ "link" ++ link_close, .shown = zeros },
+        .{ .name = "a color at byte 199", .output = zeros[0..199] ++ "\x1b[31m" ++ zeros[0..10], .shown = zeros },
+        .{ .name = "a link whose Markdown does not fit", .output = zeros[0..190] ++ link_open ++ "link" ++ link_close ++ zeros[0..10], .shown = zeros[0..190] ++ "link" ++ zeros[0..6] },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.name});
+        const text = try toolUpdateContentText(alloc, false, case.output);
+        defer alloc.free(text);
+        // What the live and the replayed final update send.
+        const shown = try prompt_handler.stripAnsiAlloc(alloc, text);
+        defer if (shown.ptr != text.ptr) alloc.free(shown);
+        try std.testing.expectEqualStrings(case.shown, shown);
+        try std.testing.expect(shown.len <= preview_bytes);
+    }
 }
 
 fn expectShellUpdateContent(expected: ?[]const u8, tool_name: []const u8, output: []const u8) !void {

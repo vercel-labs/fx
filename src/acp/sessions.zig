@@ -2271,7 +2271,7 @@ pub fn planToolCallFrame(
             const content = if (r.status == .failure) (r.display_output orelse r.output) else r.output;
             if (content.len == 0) break :blk null;
             const text = try tool_call_presentation.shellUpdateContentText(arena, call.name, content) orelse
-                tool_call_presentation.toolUpdateContentText(r.status == .failure, content);
+                try tool_call_presentation.toolUpdateContentText(arena, r.status == .failure, content);
             break :blk try prompt_handler.stripAnsiAlloc(arena, text);
         } else null,
         .read_miss = read_miss,

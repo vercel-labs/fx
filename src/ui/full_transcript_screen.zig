@@ -6,9 +6,7 @@ const io_mod = @import("../core/shared/io.zig");
 const json_depth = @import("../core/shared/json_depth.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
-const url_reader = @import("../core/shared/url_reader.zig");
 const execution_memory = @import("../core/agent/execution_memory.zig");
-const toolbox = @import("../core/tooling/toolbox.zig");
 const tool_result_display = @import("../core/tooling/tool_result_display.zig");
 const command_output_content = @import("../core/tooling/command_output_content.zig");
 const command_replay_store = @import("../core/session/command_replay_store.zig");
@@ -81,7 +79,7 @@ test "interruptible full projection checks inside one oversized assistant entry"
         .segments = .{},
     } }};
     defer entries[0].assistant_turn.segments.deinit(alloc);
-    try entries[0].assistant_turn.segments.text.appendNTimes(alloc, 'x', 16 * 1024);
+    try entries[0].assistant_turn.segments.text.appendNTimes(alloc, 'x', 4 * build_checkpoint.work_quota);
 
     var probe = PendingInputProbe{};
     var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
@@ -150,7 +148,7 @@ test "interruptible full projection measurement checks inside one static segment
     const alloc = std.testing.allocator;
     var projection = Projection{ .styles = .{} };
     defer projection.deinit(alloc);
-    const bytes = try alloc.alloc(u8, 16 * 1024);
+    const bytes = try alloc.alloc(u8, 4 * build_checkpoint.work_quota);
     @memset(bytes, 'x');
     try projection.segments.append(alloc, .{ .static = bytes });
 
@@ -181,7 +179,7 @@ test "interruptible stored result measurement preserves projection state" {
     );
     defer capability.deinit();
 
-    const content = try alloc.alloc(u8, 16 * 1024);
+    const content = try alloc.alloc(u8, 4 * build_checkpoint.work_quota);
     defer alloc.free(content);
     @memset(content, 'x');
     const handle = try result_store.storeLargeResultManaged(
@@ -247,7 +245,7 @@ test "interruptible full projection rendering retries after cancellation" {
     const alloc = std.testing.allocator;
     var projection = Projection{ .styles = .{} };
     defer projection.deinit(alloc);
-    const bytes = try alloc.alloc(u8, 16 * 1024);
+    const bytes = try alloc.alloc(u8, 4 * build_checkpoint.work_quota);
     @memset(bytes, 'x');
     try projection.segments.append(alloc, .{ .static = bytes });
     _ = try measureProjection(alloc, &projection, null, 80);
@@ -1852,10 +1850,11 @@ test "the Ctrl+O rows step over a run of tabs past the row's end at once" {
 test "a pending key stops the Ctrl+O rows in a long escape sequence or run of tabs" {
     const alloc = std.testing.allocator;
     // More bytes than the checkpoint's work between two polls.
-    const long = try alloc.alloc(u8, 6_000);
+    const run_len = build_checkpoint.work_quota * 3 / 2;
+    const long = try alloc.alloc(u8, run_len);
     defer alloc.free(long);
     @memset(long, 'a');
-    const params = try alloc.alloc(u8, 6_000);
+    const params = try alloc.alloc(u8, run_len);
     defer alloc.free(params);
     for (0..params.len / 2) |index| @memcpy(params[2 * index ..][0..2], "1;");
     const Case = struct { name: []const u8, parts: []const []const u8, tabs: usize = 0, cols: u16 = 80 };
@@ -1864,7 +1863,7 @@ test "a pending key stops the Ctrl+O rows in a long escape sequence or run of ta
         .{ .name = "link closed by BEL", .parts = &.{ "\x1b]8;;https://example.com/", long, "\x07link\x1b]8;;\x07" } },
         .{ .name = "style with many parameters", .parts = &.{ "\x1b[", params, "1mx" } },
         // At one column the `x` fills the row, so each tab moves nowhere.
-        .{ .name = "tabs past the row's end", .parts = &.{"x"}, .tabs = 6_000, .cols = 1 },
+        .{ .name = "tabs past the row's end", .parts = &.{"x"}, .tabs = run_len, .cols = 1 },
     };
     for (cases) |case| {
         errdefer std.debug.print("case {s}\n", .{case.name});
@@ -3326,9 +3325,10 @@ const MergedCommandResultFixture = struct {
         var content: std.ArrayList(u8) = .empty;
         defer content.deinit(alloc);
         try content.appendSlice(alloc, "exit_code=0\n");
+        const line_count = build_checkpoint.work_quota * 3 / 2 / "stdout line 0000\n".len;
         for ([_][]const u8{ "stdout", "stderr" }) |stream| {
             try content.print(alloc, "<{s}>\n", .{stream});
-            for (0..400) |line| try content.print(alloc, "{s} line {d:0>4}\n", .{ stream, line });
+            for (0..line_count) |line| try content.print(alloc, "{s} line {d:0>4}\n", .{ stream, line });
             try content.print(alloc, "</{s}>\n", .{stream});
         }
         const handle = try result_store.storeLargeResultManaged(
@@ -7016,14 +7016,97 @@ test "a pending key stops the Ctrl+O build while it reflows a diff or wraps a no
         }};
         var probe = PendingInputProbe{};
         var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
-        const result = buildProjectionWithDiffResolverInterruptible(alloc, &entries, &.{}, &.{}, plain, 80, null, null, &checkpoint);
-        if (result) |projection| {
+        // A build that does not stop frees its projection before the check,
+        // so the check reads no freed memory (FXC-4617).
+        const stopped: anyerror!void = if (buildProjectionWithDiffResolverInterruptible(alloc, &entries, &.{}, &.{}, plain, 80, null, null, &checkpoint)) |projection| blk: {
             var owned = projection;
             owned.deinit(alloc);
-        } else |_| {}
-        try std.testing.expectError(error.InputPending, result);
+            break :blk {};
+        } else |err| err;
+        try std.testing.expectError(error.InputPending, stopped);
         try std.testing.expectEqual(@as(usize, 1), probe.polls);
     }
+}
+
+// FXC-4617: a notice's passes that write its links as text and make it
+// terminal-safe, and the pass that takes the styles out of a turn's totals,
+// read their text with no checkpoint. Only the gray rows after them counted,
+// so text that draws no row, such as trailing line breaks or styles alone,
+// kept a pending key waiting (R2.1).
+test "a pending key stops the Ctrl+O build while it reads a notice's text or a turn's totals" {
+    const alloc = std.testing.allocator;
+    // More bytes than the checkpoint's work between two polls, none of
+    // which draws a row.
+    const breaks = try alloc.alloc(u8, 4 * build_checkpoint.work_quota);
+    defer alloc.free(breaks);
+    @memset(breaks, '\n');
+    var styles_only: std.ArrayList(u8) = .empty;
+    defer styles_only.deinit(alloc);
+    for (0..build_checkpoint.work_quota) |_| try styles_only.appendSlice(alloc, "\x1b[0m");
+    const Case = enum { notice_body, notice_detail, turn_totals };
+    for (std.enums.values(Case)) |case| {
+        errdefer std.debug.print("case {t}\n", .{case});
+        const entries = [_]transcript_blocks.TranscriptEntry{switch (case) {
+            .notice_body => .{ .semantic_notice = .{ .id = 1, .topic = "", .tone = .warning, .body = breaks, .visibility = .compact_and_full } },
+            .notice_detail => .{ .semantic_notice = .{ .id = 1, .topic = "", .tone = .warning, .body = "", .detail = breaks, .visibility = .compact_and_full } },
+            .turn_totals => .{ .raw_bytes = .{ .id = 1, .created_at_ms = 0, .bytes = styles_only.items, .class = .turn_summary } },
+        }};
+        var probe = PendingInputProbe{};
+        var checkpoint = BuildCheckpoint.init(&probe, PendingInputProbe.pending);
+        const stopped: anyerror!void = if (buildProjectionWithDiffResolverInterruptible(alloc, &entries, &.{}, &.{}, test_plain_styles, 80, null, null, &checkpoint)) |projection| blk: {
+            var owned = projection;
+            owned.deinit(alloc);
+            break :blk {};
+        } else |err| err;
+        try std.testing.expectError(error.InputPending, stopped);
+        try std.testing.expectEqual(@as(usize, 1), probe.polls);
+    }
+}
+
+// From #6570's deep review (FXC-4780): Ctrl+O made all of a tool's output
+// terminal-safe before its wrap counted any work, so a pending key waited for
+// that pass over a large output (R2.1).
+test "Ctrl+O polls for a pending key before it makes all of a large tool output terminal-safe" {
+    const test_alloc = std.testing.allocator;
+    // Letters, wide and four-byte characters, controls, tabs, and line
+    // breaks, so the pieces the pass reads split each kind of character.
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(test_alloc);
+    while (raw.items.len < 16 * build_checkpoint.work_quota) try raw.appendSlice(test_alloc, "ab日本\x1b[31m\t🚀\x07c\n");
+    const Probe = struct {
+        pending: bool,
+        counted: *testing_allocator.LiveBytes,
+        live_at_first_poll: ?usize = null,
+
+        fn inputPending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (self.live_at_first_poll == null) self.live_at_first_poll = self.counted.live;
+            return self.pending;
+        }
+    };
+    var counted: testing_allocator.LiveBytes = .{ .child = test_alloc };
+    const alloc = counted.allocator();
+    var stopped_out: std.Io.Writer.Allocating = .init(test_alloc);
+    defer stopped_out.deinit();
+    var pending = Probe{ .pending = true, .counted = &counted };
+    var stopping = BuildCheckpoint.init(&pending, Probe.inputPending);
+    try std.testing.expectError(
+        error.InputPending,
+        appendTerminalSafeToolOutputInterruptible(&stopped_out.writer, alloc, test_plain_styles, raw.items, 80, &stopping),
+    );
+    // The key stops it before it holds the output's terminal-safe copy.
+    try std.testing.expect(pending.live_at_first_poll.? < raw.items.len / 4);
+
+    // With no key pending it draws what it draws with no checkpoint.
+    var polled: std.Io.Writer.Allocating = .init(test_alloc);
+    defer polled.deinit();
+    var idle = Probe{ .pending = false, .counted = &counted };
+    var polling = BuildCheckpoint.init(&idle, Probe.inputPending);
+    try appendTerminalSafeToolOutputInterruptible(&polled.writer, alloc, test_plain_styles, raw.items, 80, &polling);
+    var unpolled: std.Io.Writer.Allocating = .init(test_alloc);
+    defer unpolled.deinit();
+    try appendTerminalSafeToolOutput(&unpolled.writer, alloc, test_plain_styles, raw.items, 80);
+    try std.testing.expectEqualStrings(unpolled.written(), polled.written());
 }
 
 // FXC-4139: a run of zero-width bytes in a row ends at 256 bytes, but each
@@ -7384,7 +7467,7 @@ test "a pending key stops a command fallback while it copies a block's entries o
 // or a line from the rest of it.
 test "a result written under the detail indent in pieces is the same as written whole" {
     const alloc = std.testing.allocator;
-    const piece = indented_result_piece_bytes;
+    const piece = terminal_safe_piece_bytes;
     const text = try std.mem.concat(alloc, u8, &.{
         text_utils.repeat("a", piece - 1), "\u{65e5}",
         text_utils.repeat("b", piece - 3), "\x1b[31mred\x1b[0m\tc\n",
@@ -7402,6 +7485,23 @@ test "a result written under the detail indent in pieces is the same as written 
     defer pieces.deinit();
     try appendTerminalSafeIndented(&pieces.writer, text, null);
     try std.testing.expectEqualStrings(whole.written(), pieces.written());
+}
+
+// From #6437's deep review (FXC-4682): a piece of the indented result was
+// 4096 bytes by its own number, not one checkpoint quota, so a smaller quota
+// would poll only once for each piece (R1.8, R2.1).
+test "a result written under the detail indent polls for input once for each checkpoint quota" {
+    const alloc = std.testing.allocator;
+    const quotas = 8;
+    const text = try alloc.alloc(u8, quotas * build_checkpoint.work_quota);
+    defer alloc.free(text);
+    @memset(text, 'x');
+    var probe = PendingAtPollProbe{ .at = std.math.maxInt(usize) };
+    var checkpoint = BuildCheckpoint.init(&probe, PendingAtPollProbe.pending);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try appendTerminalSafeIndented(&out.writer, text, &checkpoint);
+    try std.testing.expectEqual(@as(usize, quotas), probe.polls);
 }
 
 /// Bytes of one stream that a `CommandByteReader` holds, until it moves on.
@@ -7923,7 +8023,8 @@ test "the Ctrl+O command readers read a stored record in runs, not one byte at a
         _ = try appendMergedCommandSource(alloc, &walker, capability, .{}, stored, null);
         const steps = test_command_byte_reader_steps - before;
         errdefer std.debug.print("{d} reader steps for {d} bytes\n", .{ steps, text.items.len });
-        // Five readers, each a piece of up to 4 KiB at a time.
+        // Five readers, each a piece of up to `command_record_piece_bytes`
+        // at a time.
         try std.testing.expect(steps < text.items.len / 100);
     }
 }
@@ -7932,11 +8033,11 @@ test "the Ctrl+O command readers read a stored record in runs, not one byte at a
 // takes, and each take counts its bytes as work, so a long record still polls
 // for input once for each quota of work, as when the readers took one byte at
 // a time (R2.1).
-test "the Ctrl+O command readers poll for input once for each 4 KiB that they read" {
+test "the Ctrl+O command readers poll for input once for each checkpoint quota that they read" {
     const alloc = std.testing.allocator;
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
-    try text.appendNTimes(alloc, 'x', 256 * 1024);
+    try text.appendNTimes(alloc, 'x', 64 * build_checkpoint.work_quota);
     try text.append(alloc, '\n');
     const fixture = try CommandReaderFixture.initStdout(alloc, text.items);
     defer fixture.deinit(alloc);
@@ -7970,7 +8071,7 @@ test "a pending key stops a Ctrl+O command reader while it skips the other strea
     };
     // More of the other stream than the work between two polls, written in
     // chunks of 4 KiB, and a short record of the reader's own stream.
-    const long = try alloc.alloc(u8, 256 * 1024);
+    const long = try alloc.alloc(u8, 64 * build_checkpoint.work_quota);
     defer alloc.free(long);
     @memset(long, 'x');
     long[long.len - 1] = '\n';
@@ -8392,6 +8493,10 @@ const UnitCarry = struct {
     }
 };
 
+/// How much text `TerminalSafeIndentedWriter.appendCounted` writes between two
+/// counts of its work, in bytes: one checkpoint quota.
+const terminal_safe_piece_bytes: usize = build_checkpoint.work_quota;
+
 /// Writes terminal-safe tool detail while retaining LF as the line boundary.
 /// Other controls still go through the shared terminal-safe encoder.
 const TerminalSafeIndentedWriter = struct {
@@ -8426,6 +8531,25 @@ const TerminalSafeIndentedWriter = struct {
         if (start < raw.len) {
             try self.writePrefix(writer);
             try self.encoder.append(writer, raw[start..]);
+        }
+    }
+
+    /// `append` a piece of `terminal_safe_piece_bytes` at a time, each piece
+    /// counted as work for `checkpoint`, so a pending key stops a long text
+    /// (R2.1). The encoder carries a letter or an escape that a piece cuts
+    /// into the next.
+    fn appendCounted(
+        self: *TerminalSafeIndentedWriter,
+        writer: *std.Io.Writer,
+        raw: []const u8,
+        checkpoint: ?*BuildCheckpoint,
+    ) !void {
+        var start: usize = 0;
+        while (start < raw.len) {
+            const end = @min(raw.len, start + terminal_safe_piece_bytes);
+            try build_checkpoint.consume(checkpoint, end - start);
+            try self.append(writer, raw[start..end]);
+            start = end;
         }
     }
 
@@ -9248,23 +9372,23 @@ const ProjectionComposeContext = struct {
         // The topic is notice text too, so it goes through the same
         // conversion as the body and the detail.
         const shows_topic = notice.topic.len > 0 and !std.mem.eql(u8, notice.topic, full_transcript_metadata.model_call_topic);
-        const topic = try transcript_blocks.noticeLinksAsText(self.alloc, if (shows_topic) notice.topic else "");
+        const topic = try transcript_blocks.noticeLinksAsText(self.alloc, if (shows_topic) notice.topic else "", self.checkpoint);
         defer self.alloc.free(topic);
-        const body = try transcript_blocks.noticeLinksAsText(self.alloc, notice.body);
+        const body = try transcript_blocks.noticeLinksAsText(self.alloc, notice.body, self.checkpoint);
         defer self.alloc.free(body);
-        const detail = try transcript_blocks.noticeLinksAsText(self.alloc, notice.detail);
+        const detail = try transcript_blocks.noticeLinksAsText(self.alloc, notice.detail, self.checkpoint);
         defer self.alloc.free(detail);
         var safe: std.Io.Writer.Allocating = .init(self.alloc);
         defer safe.deinit();
         var encoder = TerminalSafeIndentedWriter{ .prefix = "" };
         if (shows_topic) {
-            try encoder.append(&safe.writer, topic);
+            try encoder.appendCounted(&safe.writer, topic, self.checkpoint);
             try encoder.append(&safe.writer, ": ");
         }
-        try encoder.append(&safe.writer, body);
+        try encoder.appendCounted(&safe.writer, body, self.checkpoint);
         if (detail.len > 0) {
             try encoder.append(&safe.writer, "\n");
-            try encoder.append(&safe.writer, detail);
+            try encoder.appendCounted(&safe.writer, detail, self.checkpoint);
         }
         try encoder.finish(&safe.writer);
         var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, safe.written(), "\n"), '\n');
@@ -9300,7 +9424,7 @@ const ProjectionComposeContext = struct {
         // The summary's own padding sits inside its styling.
         var summary: std.Io.Writer.Allocating = .init(self.alloc);
         defer summary.deinit();
-        try writeWithoutSgr(&summary.writer, raw.bytes);
+        try writeWithoutSgr(&summary.writer, raw.bytes, self.checkpoint);
         var line: std.Io.Writer.Allocating = .init(self.alloc);
         defer line.deinit();
         try line.writer.writeAll("  Turn · ");
@@ -9450,17 +9574,21 @@ const ProjectionComposeContext = struct {
 };
 
 /// `bytes` with its SGR escapes left out.
-fn writeWithoutSgr(writer: *std.Io.Writer, bytes: []const u8) !void {
+/// Counts the bytes each step reads as work for `checkpoint` (R2.1,
+/// FXC-4617).
+fn writeWithoutSgr(writer: *std.Io.Writer, bytes: []const u8, checkpoint: ?*BuildCheckpoint) !void {
     var index: usize = 0;
     while (index < bytes.len) {
+        const step_start = index;
         if (bytes[index] == 0x1b and index + 1 < bytes.len and bytes[index + 1] == '[') {
             var end = index + 2;
             while (end < bytes.len and !std.ascii.isAlphabetic(bytes[end])) end += 1;
             index = @min(end + 1, bytes.len);
-            continue;
+        } else {
+            try writer.writeByte(bytes[index]);
+            index += 1;
         }
-        try writer.writeByte(bytes[index]);
-        index += 1;
+        try build_checkpoint.consume(checkpoint, index - step_start);
     }
 }
 
@@ -10025,7 +10153,7 @@ fn appendTerminalSafeToolOutputInterruptible(
     var encoded: std.Io.Writer.Allocating = .init(alloc);
     defer encoded.deinit();
     var encoder = TerminalSafeIndentedWriter{ .prefix = "" };
-    try encoder.append(&encoded.writer, raw);
+    try encoder.appendCounted(&encoded.writer, raw, checkpoint);
     try encoder.finish(&encoded.writer);
 
     const bytes = encoded.written();
@@ -10121,35 +10249,15 @@ fn argumentVisibleInToolHeading(
     return containsIgnoringSgr(text[0..heading_end], value);
 }
 
-/// A fetch's arguments as ACP and `fx ask` show them
-/// (`execution_memory.redactToolArgumentsJson`): each `url`, at any depth,
-/// as `url_reader.writeDisplay` shows it, and none of one that is not a
-/// string or of arguments no reader can tell a URL in (RULES.md R4.8). Other
+/// A fetch's arguments, and a toolbox run's that can carry one, as ACP and
+/// `fx ask` show them (`execution_memory.redactFetchArgumentsJson`): each
+/// `url`, at any depth, as `url_reader.writeDisplay` shows it, and none of
+/// one that is not a string or of arguments no reader can tell a URL in
+/// (RULES.md R4.8), whether toolbox carries the run or refuses it. Other
 /// calls' arguments show as written. The record keeps the call's own
 /// arguments. The result is `arguments_json` or lives in `scratch`.
 fn shownArgumentsJson(scratch: Allocator, detail: *const ToolDetailRecord, arguments_json: []const u8) Allocator.Error![]const u8 {
-    if (!isFetchTool(detail.tool_name)) return arguments_json;
-    return execution_memory.redactToolArgumentsJson(scratch, detail.tool_name, arguments_json);
-}
-
-/// Puts the arguments a toolbox run of a fetch carries in `arguments`, as a
-/// direct fetch's show (`shownArgumentsJson`). `scratch` owns what it puts
-/// there.
-fn showCarriedFetchArguments(scratch: Allocator, detail: *const ToolDetailRecord, arguments: std.json.ObjectMap) Allocator.Error!void {
-    const run = (try toolbox.carriedCall(scratch, detail.tool_name, detail.arguments_json orelse return)) orelse return;
-    if (!isFetchTool(run.name)) return;
-    const carried = arguments.getPtr("arguments") orelse return;
-    const shown = try execution_memory.redactToolArgumentsJson(scratch, run.name, run.arguments_json);
-    carried.* = std.json.parseFromSliceLeaky(std.json.Value, scratch, shown, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        // The walk writes JSON (its fuzz target `tool_arguments_redaction`);
-        // were it ever not, none of the run's arguments shows.
-        else => .{ .string = url_reader.unreadable_text },
-    };
-}
-
-fn isFetchTool(tool_name: []const u8) bool {
-    return std.mem.eql(u8, tool_name, "web_fetch");
+    return (try execution_memory.redactFetchArgumentsJson(scratch, detail.tool_name, arguments_json)) orelse arguments_json;
 }
 
 /// One `arguments:` row that shows `arguments_json` as it was written.
@@ -10214,8 +10322,6 @@ fn appendFullSemanticArguments(
             return true;
         },
     };
-
-    try showCarriedFetchArguments(shown_state.allocator(), detail, object);
 
     const heading = try expandedToolHeading(alloc, entries, detail);
     defer if (heading) |text| alloc.free(text);
@@ -10700,22 +10806,11 @@ fn appendPermanentCommandUnavailableToWriter(
     try writeDetailLine(writer, styles, "… full output unavailable");
 }
 
-/// How much of a result `appendTerminalSafeIndented` writes between two
-/// counts of its work, in bytes: one checkpoint quota.
-const indented_result_piece_bytes: usize = 4096;
-
 /// Writes `raw` terminal-safe under the detail indent, a piece at a time, and
 /// counts each piece as work, so a pending key stops a long result (R2.1).
-/// The writer carries a letter or an escape that a piece cuts into the next.
 fn appendTerminalSafeIndented(writer: *std.Io.Writer, raw: []const u8, checkpoint: ?*BuildCheckpoint) !void {
     var stream = TerminalSafeIndentedWriter{};
-    var start: usize = 0;
-    while (start < raw.len) {
-        const end = @min(raw.len, start + indented_result_piece_bytes);
-        try build_checkpoint.consume(checkpoint, end - start);
-        try stream.append(writer, raw[start..end]);
-        start = end;
-    }
+    try stream.appendCounted(writer, raw, checkpoint);
     try stream.finish(writer);
     if (!stream.line_start) try writer.writeByte('\n');
 }
@@ -13206,6 +13301,36 @@ test "full projection shows a call's arguments nested exactly to the stringify l
     try std.testing.expect(std.mem.find(u8, array, "arguments:") != null);
     try std.testing.expect(std.mem.find(u8, array, "[[[[") != null);
     try std.testing.expect(std.mem.find(u8, array, "[ [") == null);
+}
+
+test "full projection hides the credentials of a toolbox run of web_fetch that toolbox refuses, pads, or nests, as ACP does" {
+    const alloc = std.testing.allocator;
+    const http_url = "http://alice:hunter2@example.com/a";
+    const https_url = "https://alice:hunter2@example.com/p?token=tok_secret_99";
+    const runs = [_][]const u8{
+        // `note` is a field toolbox refuses, so the run is not carried.
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"" ++ http_url ++ "\"},\"note\":1}",
+        "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"" ++ https_url ++ "\"},\"note\":1}",
+        "{\"run\":\"web_fetch\",\"arguments\":\"{\\\"url\\\":\\\"" ++ http_url ++ "\\\"}\",\"note\":1}",
+        "{\"run\":\"web_fetch\",\"arguments\":[\"" ++ http_url ++ "\"]}",
+        "{\"run\":\"web_fetch\",\"url\":\"" ++ http_url ++ "\"}",
+        "{\"run\":\"web_fetch\",\"extra\":{\"url\":\"" ++ https_url ++ "\"}}",
+        // Carried, with the spaces toolbox keeps in the run's name.
+        "{\"run\":\" web_fetch \",\"arguments\":{\"url\":\"" ++ http_url ++ "\"}}",
+        "{\"run\":\"toolbox\",\"arguments\":{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"" ++ http_url ++ "\"}}}",
+        "{\"run\":\"toolbox\",\"arguments\":{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"" ++ https_url ++ "\"}},\"note\":1}",
+    };
+    var failed_cases: usize = 0;
+    for (runs) |arguments_json| {
+        const painted = try paintFailedCallArgumentsForTest(alloc, "toolbox", arguments_json);
+        defer alloc.free(painted);
+        const hidden = std.mem.find(u8, painted, "hunter2") == null and std.mem.find(u8, painted, "tok_secret_99") == null;
+        const shows_url = std.mem.find(u8, painted, "example.com") != null or std.mem.find(u8, painted, "[redacted URL]") != null;
+        if (hidden and shows_url) continue;
+        failed_cases += 1;
+        std.debug.print("toolbox {s} shows:\n{s}\n", .{ arguments_json, painted });
+    }
+    try std.testing.expectEqual(@as(usize, 0), failed_cases);
 }
 
 test "full projection shows a fetch's URL, its own or a toolbox run's, without a credential's value" {

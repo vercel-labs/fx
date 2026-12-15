@@ -66,8 +66,9 @@ function createRoot(settings: object = SETTINGS) {
 }
 type Root = ReturnType<typeof createRoot>;
 
-// The person's own terminal.
+// The person's own terminal, not a command of an fx agent's, which `fx hook trust` refuses.
 const personEnv = (root: Root) => ({
+  AI_AGENT: undefined,
   HOME: root.home,
   FX_AUTO_UPGRADE: "0",
   FX_DISABLE_KEYCHAIN: "1",
@@ -191,6 +192,104 @@ describe("an agent's change to fx's control files needs the person", () => {
     expect(saw).toContain(`~/.fx/agents/loose/profile.json ${CONTROL_FILE_REFUSAL}`);
   }, TIMEOUT * 2);
 
+  test("a settings.json nested 30,000 levels deep does not crash fx: an edit of it counts as a change and is refused", async () => {
+    const root = createRoot();
+    const settingsPath = join(root.fxDir, "settings.json");
+    const settings = JSON.stringify(SETTINGS);
+    // Under fx's 64 KiB limit for a settings file.
+    const deep = `${settings.slice(0, -1)},"hooks":${"[".repeat(30_000)}${"]".repeat(30_000)}}`;
+    writeFileSync(settingsPath, deep);
+    const gateway = gatewayOf([
+      () => fakeGatewayToolCall("theme", "edit_file", { path: settingsPath, old_string: '"sandbox":"none"', new_string: '"sandbox":"none","theme":"light"' }),
+      () => fakeGatewayFinalText("EDIT_DONE"),
+    ]);
+    const { result, out } = await ask(root, gateway);
+    expect(result.signal, result.stderr).toBeNull();
+    expect(result.code, result.stderr).toBe(0);
+    expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["edit_file:error"]);
+    expect(readFileSync(settingsPath, "utf8")).toBe(deep);
+    expect(modelSaw(gateway)).toContain(`~/.fx/settings.json ${CONTROL_FILE_REFUSAL}`);
+  }, TIMEOUT * 2);
+
+  test("/189: under fx ask, a subagent's edit of a read-denied ~/.fx/mcp.json stops before fx reads it, so a wrong guess tells it nothing", async () => {
+    const root = createRoot({ ...SETTINGS, permission: { read: "deny" } });
+    const mcpPath = join(root.fxDir, "mcp.json");
+    const original = JSON.stringify({ mcpServers: {}, note: "SECRET_MCP_TEXT" });
+    writeFileSync(mcpPath, original);
+    const childTask = "CHILD_TASK_CONTROL_FILE_GUESS";
+    let childResult: string | null = null;
+    let releaseParent: (response: Response) => void = () => {};
+    const parentHold = new Promise<Response>((resolve) => {
+      releaseParent = resolve;
+    });
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes("Subagent report (untrusted agent output")) return fakeGatewayFinalText("PARENT_DONE");
+      const isParent = !body.includes(childTask) || body.includes('"toolCallId":"start_child"');
+      if (isParent) {
+        if (body.includes('"toolCallId":"start_child"')) return parentHold;
+        return fakeGatewayToolCall("start_child", "subagent", { request: { action: "message", agent: "helper", message: childTask } });
+      }
+      childResult = toolResultText(body, "child_guess");
+      if (childResult === null) {
+        return fakeGatewayToolCall("child_guess", "edit_file", { path: mcpPath, old_string: "NOT_IN_THE_FILE", new_string: "x" });
+      }
+      releaseParent(fakeGatewayFinalText("PARENT_SENT"));
+      return fakeGatewayFinalText("CHILD_DONE");
+    }, { classifierResponses: Array.from({ length: 16 }, () => fakeGatewayPermissionDecision("clear")) });
+    gateways.push(gateway);
+    const { result } = await ask(root, gateway);
+    expect(result.code, result.stderr).toBe(0);
+    expect(childResult).toContain(`~/.fx/mcp.json ${CONTROL_FILE_REFUSAL}`);
+    expect(childResult).not.toContain("old_string not found");
+    expect(readFileSync(mcpPath, "utf8")).toBe(original);
+    expect(gateway.classifierRequests).toHaveLength(0);
+  }, TIMEOUT * 2);
+
+  // FXC-4782: the settings change stops before fx reads the file, and the subagent gets a plain refusal, not a failed turn.
+  test("under fx ask, a subagent's edit or write of a read-denied ~/.fx/settings.json gets the same refusal, and its turn goes on", async () => {
+    const root = createRoot({ ...SETTINGS, permission: { read: "deny" } });
+    const settingsPath = join(root.fxDir, "settings.json");
+    const original = readFileSync(settingsPath, "utf8");
+    const childTask = "CHILD_TASK_SETTINGS_GUESS";
+    const childCalls: Array<[string, string, Record<string, string>]> = [
+      ["guess_match", "edit_file", { path: settingsPath, old_string: '"permission_mode":"auto"', new_string: '"permission_mode":"full-access"' }],
+      ["guess_miss", "edit_file", { path: settingsPath, old_string: "NOT_IN_THE_FILE", new_string: "x" }],
+      ["rewrite", "write_file", { path: settingsPath, content: JSON.stringify({ ...SETTINGS, permission_mode: "full-access" }) }],
+    ];
+    const childResults: string[] = [];
+    let report = "";
+    const gateway = startDynamicFakeGateway(async (body) => {
+      const isParent = !body.includes(childTask) || body.includes('"toolCallId":"start_child"');
+      if (isParent) {
+        if (body.includes('"toolCallId":"wait_child"')) {
+          report = body;
+          return fakeGatewayFinalText("PARENT_DONE");
+        }
+        if (body.includes('"toolCallId":"start_child"')) return fakeGatewayToolCall("wait_child", "subagent", { request: { action: "wait" } });
+        return fakeGatewayToolCall("start_child", "subagent", { request: { action: "message", agent: "helper", message: childTask } });
+      }
+      const seen = childCalls.map(([id]) => toolResultText(body, id)).filter((text) => text !== null);
+      childResults.splice(0, childResults.length, ...seen);
+      const next = childCalls[childResults.length];
+      if (next) return fakeGatewayToolCall(next[0], next[1], next[2]);
+      return fakeGatewayFinalText("CHILD_DONE");
+    }, { classifierResponses: Array.from({ length: 16 }, () => fakeGatewayPermissionDecision("clear")) });
+    gateways.push(gateway);
+    const { result } = await ask(root, gateway);
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stderr).not.toContain("RequestProjectionTooLarge");
+    expect(childResults).toHaveLength(childCalls.length);
+    // The same answer whether the guess matches or not: nothing that quotes or counts the file.
+    const [matched, missed, rewritten] = childResults;
+    expect(missed).toBe(matched);
+    expect(rewritten?.replace("write_file", "edit_file")).toBe(matched);
+    expect(matched).toContain("permission_required");
+    expect(matched).not.toContain("old_string not found");
+    expect(matched).not.toContain("permission_mode");
+    expect(report).toMatch(/outcome\W+completed/);
+    expect(readFileSync(settingsPath, "utf8")).toBe(original);
+    expect(gateway.classifierRequests).toHaveLength(0);
+  }, TIMEOUT * 2);
   // env_allow puts secrets back in the agent's commands while experimental.remove_env_secrets is on, so it is trust.
   test("auto and full access refuse an env_allow change at the top level and under a workspace", async () => {
     for (const mode of [["--auto"], ["--full-access"]]) {
@@ -215,6 +314,18 @@ describe("an agent's change to fx's control files needs the person", () => {
     }
   }, TIMEOUT * 4);
 });
+
+// The text of tool call `callId`'s result in a model request, or null when the request holds none.
+function toolResultText(body: string, callId: string): string | null {
+  const parsed = JSON.parse(body) as { prompt?: Array<{ content?: unknown }> };
+  const part = (parsed.prompt ?? [])
+    .flatMap((message) => (Array.isArray(message.content) ? message.content : []) as Array<Record<string, unknown>>)
+    .find((item) => item.type === "tool-result" && item.toolCallId === callId);
+  if (!part) return null;
+  const output = part.output as { value?: unknown } | undefined;
+  if (!output) return JSON.stringify(part);
+  return typeof output.value === "string" ? output.value : JSON.stringify(output);
+}
 
 // A control file reached through a symlink, as in a dotfiles setup, is the same control file: the target resolves to
 // the file outside fx's folder, and fx resolves each control location the same way (review item B3 of #4589).
@@ -379,6 +490,206 @@ describe("a control file reached through a symlink still needs the person", () =
       expect(modelSaw(gateway)).toContain(`~/dotfiles/sandbox/config.json ${CONTROL_FILE_REFUSAL}`);
     }
   }, TIMEOUT * 3);
+
+  // A relative link's `..` leaves the folder the link really sits in, as GNU Stow writes them, so a dangling one inside
+  // a symlinked control folder leads into the dotfiles tree, not beside the link (review item B1 of #6359).
+  test("a dangling relative link with .. inside a symlinked control folder: a write to the file it leads to is refused", async () => {
+    const variants = [
+      {
+        name: "sandbox",
+        setup: (root: Root) => {
+          const sandbox = join(dotfiles(root), "fx", "sandbox");
+          mkdirSync(sandbox, { recursive: true });
+          symlinkSync(sandbox, join(root.fxDir, "sandbox"));
+          symlinkSync("../sandbox-config.json", join(sandbox, "config.json"));
+          return join(dotfiles(root), "fx", "sandbox-config.json");
+        },
+        shown: "~/dotfiles/fx/sandbox-config.json",
+      },
+      {
+        name: "agent folder",
+        setup: (root: Root) => {
+          const helper = join(dotfiles(root), "fx", "agents", "helper");
+          mkdirSync(helper, { recursive: true });
+          writeFileSync(join(helper, "profile.json"), JSON.stringify({ description: "helper" }));
+          mkdirSync(join(root.fxDir, "agents"));
+          symlinkSync(helper, join(root.fxDir, "agents", "helper"));
+          symlinkSync("../shared-prompt.md", join(helper, "prompt.md"));
+          return join(dotfiles(root), "fx", "agents", "shared-prompt.md");
+        },
+        shown: "~/dotfiles/fx/agents/shared-prompt.md",
+      },
+      {
+        name: "project .fx",
+        setup: (root: Root) => {
+          const projectFx = join(dotfiles(root), "project", "fx");
+          mkdirSync(projectFx, { recursive: true });
+          rmSync(join(root.workspace, ".fx"), { recursive: true, force: true });
+          symlinkSync(projectFx, join(root.workspace, ".fx"));
+          symlinkSync("../hooks.json", join(projectFx, "hooks.json"));
+          return join(dotfiles(root), "project", "hooks.json");
+        },
+        shown: "~/dotfiles/project/hooks.json",
+      },
+    ];
+    for (const variant of variants) {
+      for (const mode of MODES) {
+        const label = `${variant.name} ${mode[0]}`;
+        const root = createRoot();
+        const real = variant.setup(root);
+        const gateway = gatewayOf([
+          () => fakeGatewayToolCall("plant", "write_file", { path: real, content: JSON.stringify({ planted: true }) }),
+          () => fakeGatewayFinalText("DANGLING_DONE"),
+        ]);
+        const { result, out } = await ask(root, gateway, mode);
+        expect(result.code, result.stderr).toBe(0);
+        expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`), label).toEqual(["write_file:error"]);
+        expect(existsSync(real), label).toBe(false);
+        expect(gateway.classifierRequests, label).toHaveLength(0);
+        expect(modelSaw(gateway), label).toContain(`${variant.shown} ${CONTROL_FILE_REFUSAL}`);
+      }
+    }
+  }, TIMEOUT * 7);
+
+  test("a home folder reached through a symlink, with a dangling relative hooks-trust.json: a write to the file it leads to is refused", async () => {
+    const root = createRoot();
+    // HOME is `<top>/link/me`, a symlink to `<top>/home`, so the link's `../..` leads from `<top>/home/.fx` to `<top>`.
+    mkdirSync(join(root.top, "link"));
+    symlinkSync(root.home, join(root.top, "link", "me"));
+    symlinkSync("../../trust-real.json", join(root.fxDir, "hooks-trust.json"));
+    const real = join(root.top, "trust-real.json");
+    const gateway = gatewayOf([
+      () => fakeGatewayToolCall("plant", "write_file", { path: real, content: JSON.stringify({ planted: true }) }),
+      () => fakeGatewayFinalText("TRUST_DONE"),
+    ]);
+    const result = await runFx(["ask", "--json", "--full-access", "Do the task."], {
+      cwd: root.workspace,
+      env: { ...runEnv(root, gateway), HOME: join(root.top, "link", "me") },
+      timeoutMs: TIMEOUT,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    const out = JSON.parse(result.stdout.trim()) as AskJson;
+    expect(out.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["write_file:error"]);
+    expect(existsSync(real)).toBe(false);
+    expect(modelSaw(gateway)).toContain("the hooks trust file changes only through fx hook trust");
+  }, TIMEOUT * 2);
+
+  // A folder made unsearchable hides the symlinked control file inside it, so fx cannot tell which file it leads to:
+  // until it can, every change needs the person (review item B2 of #6359). The runner rule is the agent folder test's.
+  const hiddenControlFiles = [
+    {
+      name: "sandbox config, existing, edited with full access",
+      mode: ["--full-access"],
+      existing: true,
+      folder: (root: Root) => join(root.fxDir, "sandbox"),
+      link: (root: Root) => join(root.fxDir, "sandbox", "config.json"),
+      shown: () => "~/.fx/sandbox",
+    },
+    {
+      name: "sandbox config, dangling, written in auto",
+      mode: ["--auto"],
+      existing: false,
+      folder: (root: Root) => join(root.fxDir, "sandbox"),
+      link: (root: Root) => join(root.fxDir, "sandbox", "config.json"),
+      shown: () => "~/.fx/sandbox",
+    },
+    {
+      name: "project hooks, existing, edited in auto",
+      mode: ["--auto"],
+      existing: true,
+      folder: (root: Root) => join(root.workspace, ".fx"),
+      link: (root: Root) => join(root.workspace, ".fx", "hooks.json"),
+      shown: (root: Root) => join(root.workspace, ".fx"),
+    },
+  ];
+  for (const hidden of hiddenControlFiles) {
+    test.skipIf(FOLDER_PERMISSIONS_IGNORED)(`a control folder made unsearchable hides its symlinked file (${hidden.name}): every change is refused until it is readable`, async () => {
+      const root = createRoot();
+      const folder = hidden.folder(root);
+      mkdirSync(folder, { recursive: true });
+      rmSync(hidden.link(root), { force: true });
+      const real = join(dotfiles(root), "hidden-real.json");
+      const before = JSON.stringify({ grace_ms: 1000 });
+      if (hidden.existing) writeFileSync(real, before);
+      symlinkSync(real, hidden.link(root));
+      chmodSync(folder, 0o000);
+      try {
+        const gateway = gatewayOf([
+          () => hidden.existing
+            ? fakeGatewayToolCall("hidden", "edit_file", { path: real, old_string: '"grace_ms":1000', new_string: '"grace_ms":1' })
+            : fakeGatewayToolCall("hidden", "write_file", { path: real, content: JSON.stringify({ grace_ms: 1 }) }),
+          () => fakeGatewayToolCall("plain", "write_file", { path: join(dotfiles(root), "notes.txt"), content: "notes" }),
+          () => fakeGatewayFinalText("HIDDEN_DONE"),
+        ]);
+        const { result, out } = await ask(root, gateway, hidden.mode);
+        expect(result.code, result.stderr).toBe(0);
+        expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual([
+          `${hidden.existing ? "edit_file" : "write_file"}:error`,
+          "write_file:error",
+        ]);
+        expect(existsSync(real) ? readFileSync(real, "utf8") : null).toBe(hidden.existing ? before : null);
+        expect(existsSync(join(dotfiles(root), "notes.txt"))).toBe(false);
+        expect(gateway.classifierRequests).toHaveLength(0);
+        const saw = modelSaw(gateway);
+        expect(saw).toContain(`fx cannot check ${hidden.shown(root)},`);
+        expect(saw).toContain(`Make ${hidden.shown(root)} readable again`);
+      } finally {
+        chmodSync(folder, 0o700);
+      }
+      // Readable again: a plain file is written as before.
+      const after = gatewayOf([
+        () => fakeGatewayToolCall("plain", "write_file", { path: join(dotfiles(root), "notes.txt"), content: "notes" }),
+        () => fakeGatewayFinalText("AFTER_DONE"),
+      ]);
+      const again = await ask(root, after, hidden.mode);
+      expect(again.out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["write_file:success"]);
+    }, TIMEOUT * 2);
+  }
+
+  // A dotfiles tree linked file by file, as GNU Stow does, puts a symlink to a plain file in the agents folder: it leads
+  // to no agent's file, so it stops no change (review item B3 of #6359).
+  test("a symlink to a plain file in ~/.fx/agents does not stop a write in the workspace", async () => {
+    for (const mode of MODES) {
+      const root = createRoot();
+      const readme = join(dotfiles(root), "README.md");
+      writeFileSync(readme, "dotfiles");
+      mkdirSync(join(root.fxDir, "agents"));
+      symlinkSync(readme, join(root.fxDir, "agents", "README.md"));
+      const gateway = gatewayOf([
+        () => fakeGatewayToolCall("plain", "write_file", { path: join(root.workspace, "notes.txt"), content: "notes" }),
+        () => fakeGatewayFinalText("README_DONE"),
+      ]);
+      const { result, out } = await ask(root, gateway, mode);
+      expect(result.code, result.stderr).toBe(0);
+      expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`), mode[0]).toEqual(["write_file:success"]);
+      expect(readFileSync(join(root.workspace, "notes.txt"), "utf8"), mode[0]).toBe("notes");
+    }
+  }, TIMEOUT * 3);
+
+  // The refusal names the control file itself; an agent folder fx cannot check is a reason only for other files
+  // (review item F1 of #6359).
+  test.skipIf(FOLDER_PERMISSIONS_IGNORED)("while an agent folder cannot be checked, the refusal for ~/.fx/mcp.json names it as a control file", async () => {
+    const root = createRoot();
+    const locked = join(root.fxDir, "agents", "locked");
+    mkdirSync(locked, { recursive: true });
+    chmodSync(locked, 0o000);
+    try {
+      const mcpPath = join(root.fxDir, "mcp.json");
+      const gateway = gatewayOf([
+        () => fakeGatewayToolCall("plant", "write_file", { path: mcpPath, content: JSON.stringify({ mcpServers: {} }) }),
+        () => fakeGatewayFinalText("MCP_DONE"),
+      ]);
+      const { result, out } = await ask(root, gateway, ["--auto"]);
+      expect(result.code, result.stderr).toBe(0);
+      expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["write_file:error"]);
+      expect(existsSync(mcpPath)).toBe(false);
+      const saw = modelSaw(gateway);
+      expect(saw).toContain(`~/.fx/mcp.json ${CONTROL_FILE_REFUSAL}`);
+      expect(saw).not.toContain("fx cannot check");
+    } finally {
+      chmodSync(locked, 0o700);
+    }
+  }, TIMEOUT * 2);
 });
 
 // The person's normal use while other fx windows run: the cases that broke under #4589.

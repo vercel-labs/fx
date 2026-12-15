@@ -142,6 +142,7 @@
     {"name": "cli_flags", "module": "fx", "test": "the flag parser keeps its laws on fuzzed command lines", "iterations": 1200000},
     {"name": "ask_questions_text", "module": "fx", "test": "ask_user_question questions sent as JSON text decode or refuse arbitrary bytes", "iterations": 250000},
     {"name": "question_answers_saved", "module": "fx", "test": "a question's saved result lists answers that are text, or none, on fuzzed bytes", "iterations": 400000},
+    {"name": "question_form_reply", "module": "fx", "test": "a form's reply reads as answers, a dismissal, or an error, on fuzzed bytes", "iterations": 300000},
     {"name": "read_tool_result_request_text", "module": "fx", "test": "read_tool_result requests sent as JSON text decode and label alike", "iterations": 250000},
     {"name": "mcp_tool_words", "module": "fx", "test": "an MCP tool reads in terminal-safe words that never hold its alias, on fuzzed bytes", "iterations": 200000},
     {"name": "stored_answer_reads", "module": "fx", "test": "stored answer reads stay inside their limits and their text on fuzzed reviewer calls", "iterations": 250000},
@@ -206,6 +207,7 @@
     {"name": "hook_log_line", "module": "fx", "test": "a run-log line is read as one run, or skipped, for fuzzed bytes", "iterations": 900000},
     {"name": "file_index_snapshot", "module": "fx", "test": "a saved file-index snapshot loads or is refused on fuzzed bytes", "iterations": 3000},
     {"name": "shortcut_map", "module": "fx", "test": "shortcut map parses or is refused on fuzzed bytes", "iterations": 400000},
+    {"name": "fast_talker", "module": "fx", "test": "the fast_talker map keeps its laws on fuzzed bytes", "iterations": 400000},
     {"name": "rex_rule_line", "module": "fx", "test": "rex_rule line edits round-trip", "iterations": 300000},
     {"name": "rex_rule_records", "module": "fx", "test": "rex_rule records decoder never fails", "iterations": 25000},
     {"name": "command_environment_evidence", "module": "fx", "test": "command environment evidence keeps its lines on fuzzed shells", "iterations": 30000},
@@ -220,6 +222,8 @@
     {"name": "whole_png", "module": "fx", "test": "a PNG check reads fuzzed bytes and calls whole only a PNG that starts with IHDR and has an IDAT and an IEND", "iterations": 300000},
     {"name": "terminal_image_reply", "module": "fx", "test": "the theme monitor takes an image answer only whole, and holds no byte past a pause, on fuzzed terminal input", "iterations": 300000},
     {"name": "launch_terminal_input", "module": "fx", "test": "the launch reads keep every byte that is not a reply, in order, and end the last delivery, on fuzzed terminal input", "iterations": 100000},
+    {"name": "paste_marks", "module": "fx", "test": "the paste tracker counts only whole markers, knows an open paste, and keeps every other byte in order, on fuzzed bytes", "iterations": 500000},
+    {"name": "decision_exits", "module": "fx", "test": "every byte a decision read is finished to a line end or a paste end before the terminal goes back, on fuzzed input", "iterations": 20000},
     {"name": "owed_replies", "module": "fx", "test": "the owed reply match counts each owed reply at most once and only whole, in one paste's suffix, and nothing after its end, on fuzzed bytes", "iterations": 200000},
     {"name": "response_language_expectation", "module": "fx", "test": "response language expectation stays conservative on fuzzed prompts", "iterations": 100000},
     {"name": "cert_der_check", "module": "fx", "test": "certificateFits accepts only DER that std parses without a panic, for fuzzed bytes", "iterations": 1000000},
@@ -239,6 +243,7 @@
     {"name": "tool_result_view_cap", "module": "fx", "test": "tool_result_view_cap decodes only bounded integer caps and round-trips on fuzzed bytes", "iterations": 500000},
     {"name": "prose_wrap", "module": "fx", "test": "the prose wrap keeps its rules on fuzzed texts of words, blanks, marks, styles, and links", "iterations": 50000},
     {"name": "jev_decision", "module": "fx", "test": "a jev answer parses to a clear or caution decision or is refused as malformed, on fuzzed bytes", "iterations": 400000},
-    {"name": "draft_file", "module": "fx", "test": "a draft file reads on fuzzed bytes without trusting them", "iterations": 200000}
+    {"name": "draft_file", "module": "fx", "test": "a draft file reads on fuzzed bytes without trusting them", "iterations": 200000},
+    {"name": "control_file_settings", "module": "fx", "test": "a settings change is judged on fuzzed text before and after it, and text fx cannot read needs the person", "iterations": 120000}
   ]
 }

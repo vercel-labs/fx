@@ -846,14 +846,17 @@ test "records from many threads keep both network rings bounded and in order" {
     const stats = lifetimeStats();
     try std.testing.expectEqual(@as(u64, thread_count * per_thread), stats.total_calls);
     try std.testing.expectEqual(@as(u64, thread_count * ((per_thread + 2) / 3)), stats.error_calls);
-    var window: [ring_capacity]NetworkCall = undefined;
-    try std.testing.expectEqual(ring_capacity, snapshot(&window));
-    try std.testing.expect(stepsAscendPerThread(&window));
-    for (&window) |*call| try std.testing.expect(isWholeStressCall(call));
-    var kept: [failure_ring_capacity]NetworkCall = undefined;
-    try std.testing.expectEqual(failure_ring_capacity, snapshotFailures(&kept));
-    try std.testing.expect(stepsAscendPerThread(&kept));
-    for (&kept) |*call| try std.testing.expect(call.isError() and isWholeStressCall(call));
+    // One slot past each ring, as the readers' buffer.
+    var window_buf: [ring_capacity + 1]NetworkCall = undefined;
+    try std.testing.expectEqual(ring_capacity, snapshot(&window_buf));
+    const window = window_buf[0..ring_capacity];
+    try std.testing.expect(stepsAscendPerThread(window));
+    for (window) |*call| try std.testing.expect(isWholeStressCall(call));
+    var kept_buf: [failure_ring_capacity + 1]NetworkCall = undefined;
+    try std.testing.expectEqual(failure_ring_capacity, snapshotFailures(&kept_buf));
+    const kept = kept_buf[0..failure_ring_capacity];
+    try std.testing.expect(stepsAscendPerThread(kept));
+    for (kept) |*call| try std.testing.expect(call.isError() and isWholeStressCall(call));
 }
 
 /// Whether each thread's calls appear in the order it made them.

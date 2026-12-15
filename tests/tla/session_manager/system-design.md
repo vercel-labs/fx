@@ -490,9 +490,10 @@ reused as ideas; no v1 code is shared.
     only the last two lines (`OpenTurnParts.tla` `OlderReads`).
   - A fork copies a line of `v` 2 as `v` 1, with a new checksum, so an older
     fx opens the fork. A fork, and a copy of a child, fails with
-    `UnsupportedVersion` at a source line of a version newer than the
-    manager reads, as a resume does, so it never writes such a line again
-    as a version it knows (`session.zig` `forkReads`).
+    `UnsupportedVersion` when a line of its source, before or after the
+    fork point or the child's cut, has a version newer than the manager
+    reads, as a resume does, so it never writes such a line again as a
+    version it knows (`session.zig` `forkReads`, `forkReadsRest`).
 - **Migration (D8, D16):** on every start with v2 as the default, during the
   one-release window, an fx background task converts every v1 session with
   at least one turn that isn't in v2 yet. It runs after startup and never on
@@ -1698,7 +1699,10 @@ only by quitting):
   - **Once per request:** a reply whose provider and id match an open
     entry is the same request again, such as a repeated confirmation: its
     newest evidence replaces the entry's, so a confirmed price replaces a
-    pending one, and the D92 totals do not count it again. A request keeps
+    pending one and newer counts replace older ones, while a count the
+    reply leaves out keeps the one the entry knows. The D92 totals do not
+    count it again: they move by the same change to its counts, so they
+    count it once at its newest counts. A request keeps
     the row it was first counted in. A reply with no id, and the oldest open
     entry once 16 are open, settle into their row for good; the same id
     after that counts as a new request. A retry the provider charged again
@@ -1712,7 +1716,8 @@ only by quitting):
     unattributed: the first request this fx records starts an empty record,
     and the totals go on counting past it. A record of another version, or
     one that breaks these rules, is a newer fx's or a damaged one: fx keeps
-    it as it read it and counts only the totals (R3.5). A release from
+    its bytes as it read them, at any depth, and counts only the totals
+    (R3.5). A release from
     before D121 reads the totals and passes over `providers`, and its next
     write drops the record, which leaves the rest unattributed again.
   - **Limits:** at most 44 rows: each built-in provider in every billing
@@ -1791,10 +1796,14 @@ rewriting a cached prompt prefix):
     path, also when the file is gone, so a rule that names only that file
     keeps its deletion quiet too, and the files that saved notes name get
     the same checks when a turn reads them back. A file it cannot stat keeps
-    its copy, and only a missing or empty file counts as deleted. A file the
-    total limit left out of the instructions or of a later selection holds
-    no copy and does not count as delivered, and updates that do not fit in
-    `project_instructions_total_bytes` wait for a later turn.
+    its copy, and only a missing or empty file counts as deleted; a file
+    under a path part that is no longer a folder is missing too. The newest
+    saved note on a file decides what a resumed turn counts: a note that said
+    the file is gone ends the delivery an older note gave, even when fx
+    cannot stat the file now. A file the total limit left out of the
+    instructions or of a later selection holds no copy, does not count as
+    delivered, and gets no notice that it was cut, and updates that do not
+    fit in `project_instructions_total_bytes` wait for a later turn.
   - **Older fx:** an fx from before D93 does not know the type and leaves
     the item out (D17), so it reads the turn without the note.
   - **libfx and ACP saved state:** the execution JSON in

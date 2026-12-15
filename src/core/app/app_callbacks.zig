@@ -27,6 +27,7 @@ const core_input_runtime = @import("../input/runtime.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
+const session_persistence = @import("../session/session_persistence.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const change_tracker_mod = @import("../workspace/change_tracker.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -4114,6 +4115,9 @@ test "eb03: buildWorkerDeps wires withdraw_accepted_input only when v2 session i
     app.agent().session_persistence.v2_store = store_ptr;
     defer {
         app_session_runtime.Runtime(CallbackSessionApp).deinitPersistence(&app, app.agent());
+        // What that end handed off, and the store it reads through, end with the test.
+        session_persistence.awaitHandedOffTasks(null);
+        session_persistence.expectNoHandedOffTasksForTest();
         app.agent().session.deinit(alloc);
         app.agent().worker.deinit(std.heap.c_allocator);
         app.agent().managed_executions.deinit();
@@ -4337,6 +4341,9 @@ const CommitSplitTestApp = struct {
 
     fn deinitAll(self: *CommitSplitTestApp) void {
         app_session_runtime.Runtime(CommitSplitTestApp).deinitPersistence(self, self.agent());
+        // What that end handed off, and the store it reads through, end with the test.
+        session_persistence.awaitHandedOffTasks(null);
+        session_persistence.expectNoHandedOffTasksForTest();
         self.agent().session.deinit(self.alloc);
         self.agent().worker.deinit(std.heap.c_allocator);
         self.agent().change_tracker.deinit(self.alloc);

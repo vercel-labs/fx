@@ -27,6 +27,8 @@ QUOTED_WORD = re.compile(r"""(["'])([^"'\s]*)\1""")
 BARE_WORD = re.compile(r"[\w.*/-]+")
 FILE_END = re.compile(r"\.[A-Za-z][A-Za-z0-9]*$")
 TOP_FOLDERS = ("src", "sdk", "tests", "scripts", "ci", "docs", "benchmarks", ".github")
+# One pattern of a shell case arm.
+CASE_WORD = re.compile(r"[^\s|()]+")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -89,7 +91,25 @@ def is_path(word: str, quoted: bool) -> bool:
 
 def without_paths(line: str) -> str:
     line = QUOTED_WORD.sub(lambda m: '"<path>"' if is_path(m.group(2), True) else m.group(0), line)
-    return BARE_WORD.sub(lambda m: "<path>" if is_path(m.group(0), False) else m.group(0), line).rstrip()
+    line = BARE_WORD.sub(lambda m: "<path>" if is_path(m.group(0), False) else m.group(0), line).rstrip()
+    return without_arm_paths(line)
+
+
+def without_arm_paths(line: str) -> str:
+    """A line that ends a shell case arm's patterns, without the paths at its
+    end: scripts/arch-move.py adds a moved file to the arm whose glob took
+    it, so CI starts the same jobs for it. Only a whole line of patterns
+    counts, so a pipe stage, as in `$(cat a/b.txt | scripts/f.sh)`, never
+    does."""
+    if not line.endswith(")"):
+        return line
+    words = [word.strip() for word in line[:-1].split("|")]
+    if not all(CASE_WORD.fullmatch(word) for word in words):
+        return line
+    while len(words) > 1 and words[-1] == "<path>":
+        words.pop()
+    indent = line[: len(line) - len(line.lstrip())]
+    return f"{indent}{' | '.join(words)})"
 
 
 def only_paths_changed(change: FileChange) -> bool:
@@ -119,7 +139,7 @@ def kind_problems(kind: str, changes: list[FileChange]) -> list[str]:
     elif kind == "new code":
         refuse(deleted, "deletes no file")
         refuse(renamed, "moves no file")
-        refuse([c for c in changes if c.status == "M" and c.removed], "only adds lines to existing files")
+        refuse([c for c in changes if c.status == "M" and (c.removed or c.opaque)], "only adds lines to existing files")
     elif kind in ("in-place change", "flag"):
         refuse(deleted, "deletes no file")
         refuse(renamed, "moves no file")
@@ -130,9 +150,12 @@ def kind_problems(kind: str, changes: list[FileChange]) -> list[str]:
     elif kind == "delete":
         refuse(added, "adds no file")
         refuse(renamed, "moves no file")
+        refuse([c for c in changes if c.status == "M" and c.opaque], "changes no binary content or file mode")
         added_lines = sum(len(c.added) for c in changes)
         removed_lines = sum(len(c.removed) for c in changes)
-        if added_lines >= removed_lines:
+        # A binary or empty file has no lines, so deleting only such files
+        # removes 0 lines: it passes while the PR adds none.
+        if added_lines >= removed_lines and not (deleted and added_lines == 0):
             problems.append(f"a delete PR removes more lines than it adds ({added_lines} added, {removed_lines} removed)")
     elif kind == "docs":
         refuse([c for c in changes if not (c.old_path.endswith(".md") and c.new_path.endswith(".md"))], "changes only Markdown files")
@@ -143,15 +166,27 @@ def diff_changes(repo: pathlib.Path, base: str, head: str) -> list[FileChange]:
     """The pull request's own changes: from the merge base of `base` and
     `head` to `head`, with renames found. The paths come from `--name-status
     -z`, which never quotes a name; the lines come from the patch, which lists
-    the files in the same order."""
+    the files in the same order. git lists a type change, such as a file that
+    became a symlink, once by name but writes it as two patches, the old file
+    deleted and the new one added, so it takes both."""
     common = ["--no-color", "--no-ext-diff", "-M", f"{base}...{head}"]
     names = git(repo, "diff", "--name-status", "-z", *common)
     patch = git(repo, "diff", "-U0", "--src-prefix=a/", "--dst-prefix=b/", *common)
     entries = parse_name_status(names)
-    lines = [changed_lines(block) for block in re.split(r"(?m)^(?=diff --git )", patch) if block.startswith("diff --git ")]
-    if len(entries) != len(lines):
-        raise RuntimeError(f"git listed {len(entries)} changed files but {len(lines)} patches")
-    return [FileChange(status, old, new, *patch_lines) for (status, old, new), patch_lines in zip(entries, lines)]
+    blocks = [block for block in re.split(r"(?m)^(?=diff --git )", patch) if block.startswith("diff --git ")]
+    wanted = sum(2 if status == "T" else 1 for status, _, _ in entries)
+    if wanted != len(blocks):
+        raise RuntimeError(f"git listed {len(entries)} changed files ({wanted} patches) but wrote {len(blocks)} patches")
+    patches = iter(blocks)
+    changes = []
+    for status, old, new in entries:
+        if status == "T":
+            first, second = changed_lines(next(patches)), changed_lines(next(patches))
+            added, removed = first[0] + second[0], first[1] + second[1]
+            changes.append(FileChange("M", old, new, added, removed, True, ((removed, added),)))
+        else:
+            changes.append(FileChange(status, old, new, *changed_lines(next(patches))))
+    return changes
 
 
 def git(repo: pathlib.Path, *args: str) -> str:
@@ -160,8 +195,9 @@ def git(repo: pathlib.Path, *args: str) -> str:
 
 
 def parse_name_status(text: str) -> list[tuple[str, str, str]]:
-    """(status, old path, new path) for each entry. A type change counts as an
-    edit, and a copy as a new file."""
+    """(status, old path, new path) for each entry. A type change keeps its
+    `T`, since it has two patches, and other edits are `M`; a copy counts as a
+    new file."""
     fields = text.split("\0")
     entries = []
     i = 0
@@ -173,7 +209,7 @@ def parse_name_status(text: str) -> list[tuple[str, str, str]]:
             i += 3
         else:
             path = fields[i + 1]
-            entries.append((letter if letter in "AD" else "M", path, path))
+            entries.append((letter if letter in "ADT" else "M", path, path))
             i += 2
     return entries
 

@@ -274,6 +274,10 @@ pub const Owner = struct {
         context: *anyopaque,
         note_fn: *const fn (*anyopaque, []const u8, []const u8, []const u8) bool,
     } = null,
+    /// A person answers the parent's prompts, as in the terminal or an ACP
+    /// client, so a child's change that only a person may allow can reach one.
+    /// The host sets it; `fx ask` leaves it false, and such a change does not run.
+    person_at_root: bool = false,
     max_history_turns: usize = 8,
     mutex: std.Io.Mutex = .init,
     /// Signaled under `mutex` when a slot gains or loses a waiter, or its
@@ -1989,6 +1993,7 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
             turn.approval_note_fn = hook.note_fn;
         }
     }
+    turn.person_at_root = owner.person_at_root;
     turn.live_metrics = &slot.metrics;
     turn.turn_marks = &slot.turn_marks;
     turn.host_turn = slot.work_turn;

@@ -23,7 +23,7 @@ import unittest
 from collections.abc import Callable
 from unittest import mock
 
-from scripts import check_boundaries, zig_facts, zig_imports, zig_text
+from scripts import check_architecture_lane, check_architecture_ratchet, check_boundaries, zig_facts, zig_imports, zig_text
 from scripts.tests.git_env import PlainGitModule, run_git
 from scripts.tests.sigterm import default_sigterm
 
@@ -45,7 +45,7 @@ def tearDownModule() -> None:
 
 
 def git(cwd: pathlib.Path, *args: str) -> None:
-    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+    run_git(cwd, *args)
 
 COMMAND_START = r"(?:^|[;&|({!`]|\b(?:then|do|else|if|elif|while|until)\b)\s*"
 ASSIGNMENTS = r"((?:\w+=(?:'[^']*'|\"[^\"]*\"|[^\s;&|`()]*)\s+)*)"
@@ -99,7 +99,7 @@ class ShellScriptTests(unittest.TestCase):
             # Every check that only runs a Python module.
             checks = sorted(path.name for path in (ROOT / "scripts").glob("check-*.sh") if "exec python3 -B -m scripts." in path.read_text(encoding="utf-8"))
             self.assertIn("check-agents-boundary.sh", checks)
-            for name in ("__init__.py", "child_process.py", "clean_git.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "tmux_commands.json", "check_unused_imports.py", "check_libfx_boundary.py", *checks):
+            for name in ("__init__.py", "child_process.py", "clean_git.py", "zig_imports.py", "zig_text.py", "zig_facts.py", "zig_facts.zig", "check_boundaries.py", "tmux_commands.json", "check_unused_imports.py", "check_libfx_boundary.py", "count_baseline.py", "check_architecture_ratchet.py", "check_architecture_lane.py", *checks):
                 shutil.copy(ROOT / "scripts" / name, repo / "scripts" / name)
             (repo / "src").mkdir()
             (repo / "src" / "wasm_core_main.zig").write_text('const std = @import("std");\npub const io = std.Io;\n')
@@ -141,7 +141,17 @@ class ShellScriptTests(unittest.TestCase):
                 for rule in rules:
                     if hasattr(rule, "constant"):
                         (repo / rule.module).write_text(f'pub const {rule.constant} = "{rule.value}";\n')
+            # Every folder the architecture ratchet counts in, and its baseline.
+            for rule in check_architecture_ratchet.RULES:
+                for folder in rule.sources + rule.targets:
+                    (repo / folder).mkdir(parents=True, exist_ok=True)
+            (repo / check_architecture_ratchet.BASELINE).write_text("{}\n")
+            # The lane check reads the change from origin/main to HEAD, and
+            # the move map from both.
+            (repo / check_architecture_lane.MOVE_MAP).write_text("src/old/\n")
             git(repo, "add", "-A")
+            git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "fixture")
+            git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
             env = {k: v for k, v in os.environ.items() if k != "PYTHONDONTWRITEBYTECODE"}
             for check in checks:
                 with self.subTest(check=check):
@@ -155,7 +165,7 @@ class ShellScriptTests(unittest.TestCase):
         # ./ or ../ goes to the first CDPATH folder that has it, and prints the
         # folder. So each cd runs with CDPATH cleared, captured or not, and
         # with -- so that a folder whose name starts with - is not an option.
-        names = subprocess.run(["git", "ls-files", "-z", "*.sh"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
+        names = run_git(ROOT, "ls-files", "-z", "*.sh")
         for name in filter(None, names.split("\0")):
             for number, line in enumerate((ROOT / name).read_text(encoding="utf-8", errors="replace").splitlines(), 1):
                 for problem in shell_path_problems(line):
@@ -885,6 +895,7 @@ RAW_STDERR = {
         "adds the script's own constant lists and line numbers to parts made with display()",
     ),
     ("scripts/check_alloc_literals.py", "main"): (("print(problem, file=sys.stderr)",), "prints the problems that check() made with display()"),
+    ("scripts/check_architecture_ratchet.py", "main"): (("print(problem, file=sys.stderr)",), "prints the problems that check() made with display()"),
     ("scripts/check_test_sleeps.py", "main"): (("print(problem, file=sys.stderr)",), "prints the problems that check() made with display()"),
     ("scripts/check_unused_imports.py", "main"): (
         ("print(f'  {display(item.path)}:{item.line}: {display(item.name)}', file=sys.stderr)",),

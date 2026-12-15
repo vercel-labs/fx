@@ -400,11 +400,20 @@ pub const DispatchContext = struct {
 };
 
 /// Function pointer used by ask_user_question to request live user answers.
+/// It returns one answer for each question, owned by the allocator it is
+/// given, or null when the user dismissed the questions.
 pub const AskQuestionBatchFn = *const fn (
     ?*anyopaque,
     Allocator,
     []const core_types.QuestionBatchEntry,
 ) anyerror!?[][]u8;
+
+/// A host's own way to put ask_user_question's questions to the user, such
+/// as an ACP client's form.
+pub const QuestionAsker = struct {
+    ctx: *anyopaque,
+    ask: AskQuestionBatchFn,
+};
 
 /// Function pointer used to override permission decisions in tests and callers.
 pub const PermissionDecider = *const fn (*const Tool, ToolInput, DispatchContext) permission_gate.Decision;
@@ -1817,6 +1826,14 @@ test "the denied web_search trace masks a key the query cut short" {
     traceDeniedWebSearch(.{}, call, .user_denied);
     const styled: message.ToolCall = .{ .id = "c2", .name = "web_search", .arguments_json = "{\"query\":\"\\u001b[1mBearer OPENAI_API_KEY=opaque/secret+value\\u001b[0m\"}" };
     traceDeniedWebSearch(.{}, styled, .user_denied);
+    const nested: message.ToolCall = .{ .id = "c3", .name = "web_search", .arguments_json = "{\"query\":\"Bearer OPENAI_API_KEY=PASSWORD=\\\"quoted nested pass\\\"\"}" };
+    traceDeniedWebSearch(.{}, nested, .user_denied);
+    const apostrophe: message.ToolCall = .{ .id = "c4", .name = "web_search", .arguments_json = "{\"query\":\"OPENAI_API_KEY=MY_TOKEN='{\\\"password\\\":\\\"it's quoted json pass\\\"}'\"}" };
+    traceDeniedWebSearch(.{}, apostrophe, .user_denied);
+    const plain_name: message.ToolCall = .{ .id = "c5", .name = "web_search", .arguments_json = "{\"query\":\"Bearer OPENAI_API_KEY=x=\\\"plain name pass\\\" docs\"}" };
+    traceDeniedWebSearch(.{}, plain_name, .user_denied);
+    const cookie: message.ToolCall = .{ .id = "c6", .name = "web_search", .arguments_json = "{\"query\":\"MY_TOKEN='Cookie: \\\"sid=abc' PASSWORD=\\\"cookie quote pass\\\"\"}" };
+    traceDeniedWebSearch(.{}, cookie, .user_denied);
     debug_trace.shutdown();
 
     var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
@@ -1828,6 +1845,14 @@ test "the denied web_search trace masks a key the query cut short" {
     try std.testing.expect(std.mem.find(u8, trace, "query=why is [redacted]... rejected") != null);
     try std.testing.expect(std.mem.find(u8, trace, "call_id=c2") != null);
     try std.testing.expect(std.mem.find(u8, trace, "opaque") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "call_id=c3") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "quoted nested pass") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "call_id=c4") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "quoted json pass") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "call_id=c5") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "plain name pass") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "call_id=c6") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "cookie quote pass") == null);
 }
 
 test "the denied web_search trace masks a whole Google API key that more token bytes follow" {

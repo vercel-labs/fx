@@ -8,11 +8,16 @@
 // record a reply into a copy, save it as one `set usage` value, keep it; a
 // crash drops the running state; a resume reads the saved value back. Seeded
 // random walks follow. After every step the saved and running views must
-// equal the model's: how often the providers record and the D92 totals count
-// each request, and the open requests with their evidence, in order.
+// equal the model's: how often the providers record counts each request,
+// the tokens it and the D92 totals hold of each, and the open requests with
+// their evidence, in order.
 //
 // The lab builds the module from a copy whose `max_open` is the model's
-// MaxOpen, 2, so the walk reaches the oldest open request settling.
+// MaxOpen, 2, so the walk reaches the oldest open request settling. The walk
+// takes the counts "none" and "one", which keeps the graph near 90,000
+// states; check.sh checks the model with "two" as well. A delivery that
+// leaves the known count as it was is sent with no count on each edge, and
+// with no count or the known count again on the random walks.
 //
 // --self-check builds the lab from copies of the module with one planted bug
 // each, and requires the walk to reject every one.
@@ -33,7 +38,7 @@ import { REPO_ROOT, TLA_ROOT, outDir, runTlc } from "../lib/tlc";
 type Model = Record<string, any>;
 type Edge = { to: string; label: string };
 type Graph = { states: Map<string, Model>; next: Map<string, Edge[]>; init: string };
-type View = { counted: number[]; totals: number[]; open: string[][] };
+type View = { counted: number[]; tokens: number[]; totals: number[]; open: string[][] };
 type Observed = { up: boolean; saved: View; running: View | null };
 type Step = { op: string; expect: Observed; at: string };
 
@@ -42,12 +47,16 @@ const Named = ["a", "b", "c"];
 const Unnamed = ["u"];
 const Requests = [...Named, ...Unnamed];
 const MaxOpen = 2;
+const Counts = ["none", "one"];
+const Tokens: Record<string, number> = { none: 0, one: 1, two: 2 };
 const ModuleDir = join(REPO_ROOT, "src", "core", "session_usage");
 
 // Planted bugs for --self-check: each replaces one piece of the real module.
 const Mutations: Array<{ name: string; from: string; to: string }> = [
   { name: "no-dedupe", from: "if (request_id) |id| if (self.findOpen(source.provider, id)) |open| {", to: "if (request_id) |id| if (if (id.len == 0) self.findOpen(source.provider, id) else null) |open| {" },
-  { name: "count-replaced", from: "if (outcome != .replaced) totals.add(reply.usage);", to: "totals.add(reply.usage);" },
+  { name: "count-replaced", from: "totals.move(recorded.before, recorded.after);", to: "totals.add(reply.usage);" },
+  { name: "totals-keep-first", from: "totals.move(recorded.before, recorded.after);", to: "if (recorded.outcome != .replaced) totals.add(reply.usage);" },
+  { name: "forget-count", from: "open.usage = before.updatedBy(usage);", to: "open.usage = usage;" },
   { name: "keep-first", from: "            open.price = source.price;\n", to: "" },
   { name: "evict-drops", from: "        self.row_buffer[oldest.row].settled.add(.ofRequest(oldest.usage, oldest.price));\n", to: "        _ = oldest;\n" },
   { name: "resume-drops-open", from: "    for (wire.open) |open| {", to: "    for (wire.open[0..0]) |open| {" },
@@ -119,7 +128,7 @@ async function loadGraph(out: string): Promise<Graph> {
   const dir = join(out, "graph");
   const set = (names: string[]) => `{${names.map((name) => `"${name}"`).join(", ")}}`;
   const cfg = ["INIT Init", "NEXT Next", "CONSTANTS", `    Named = ${set(Named)}`, `    Unnamed = ${set(Unnamed)}`,
-    `    MaxOpen = ${MaxOpen}`, "    MaxDeliveries = 2", "    MaxCrashes = 2", "    LateDuplicates = FALSE",
+    `    MaxOpen = ${MaxOpen}`, "    MaxDeliveries = 2", "    MaxCrashes = 2", `    Counts = ${set(Counts)}`, "    LateDuplicates = FALSE",
     `    Bug = "none"`, "CHECK_DEADLOCK FALSE", "INVARIANTS", "    TypeOK", "    CountedOnce", "    TotalsMatch",
     "    NewestEvidence", ""].join("\n");
   mkdirSync(dir, { recursive: true });
@@ -159,13 +168,16 @@ async function loadGraph(out: string): Promise<Graph> {
 const idOf = (request: string) => (Named.includes(request) ? `gen_${request}` : "-");
 
 function viewOf(model: Model, side: "s" | "m"): View {
-  const open = model[`${side}open`] as Array<{ req: string; price: string }>;
+  const open = model[`${side}open`] as Array<{ req: string; price: string; count: string }>;
   const settled = model[`${side}settled`] as Record<string, number>;
+  const settledTokens = model[`${side}stokens`] as Record<string, number>;
   const totals = model[`${side}totals`] as Record<string, number>;
+  const entriesOf = (request: string) => open.filter((entry) => entry.req === request);
   return {
-    counted: Requests.map((request) => settled[request]! + open.filter((entry) => entry.req === request).length),
+    counted: Requests.map((request) => settled[request]! + entriesOf(request).length),
+    tokens: Requests.map((request) => settledTokens[request]! + entriesOf(request).reduce((sum, entry) => sum + Tokens[entry.count]!, 0)),
     totals: Requests.map((request) => totals[request]!),
-    open: open.map((entry) => [idOf(entry.req), entry.price]),
+    open: open.map((entry) => [idOf(entry.req), entry.price, entry.count]),
   };
 }
 
@@ -173,13 +185,17 @@ function expected(model: Model): Observed {
   return { up: model.up, saved: viewOf(model, "s"), running: model.up ? viewOf(model, "m") : null };
 }
 
-/// The lab operation for the model's step from `from` to `to`.
-function opFor(label: string, from: Model, to: Model): string {
+/// The lab operation for the model's step from `from` to `to`. A delivery
+/// that leaves the known count as it was reported no count, or, with
+/// `repeat`, the known count again: both reach the same model state.
+function opFor(label: string, from: Model, to: Model, repeat: boolean): string {
   switch (label) {
     case "Deliver": {
       const request = Requests.find((name) => to.delivered[name] === from.delivered[name] + 1);
       if (!request) throw new Error("a Deliver step that delivered nothing");
-      return `deliver ${Requests.indexOf(request)} ${idOf(request)} ${to.newest[request]}`;
+      const changed = to.known[request] !== from.known[request];
+      const count = changed || repeat ? to.known[request] : "none";
+      return `deliver ${Requests.indexOf(request)} ${idOf(request)} ${to.newest[request]} ${count}`;
     }
     case "Crash": return "crash";
     case "Resume": return "resume";
@@ -205,9 +221,9 @@ function pathsFromInit(graph: Graph): Map<string, Array<{ from: string; to: stri
 /// random walks. Each walk starts with `reset`.
 function walksOf(graph: Graph): Step[][] {
   const paths = pathsFromInit(graph);
-  const stepOf = (from: string, to: string, label: string): Step => {
+  const stepOf = (from: string, to: string, label: string, repeat = false): Step => {
     const target = graph.states.get(to)!;
-    return { op: opFor(label, graph.states.get(from)!, target), expect: expected(target), at: to };
+    return { op: opFor(label, graph.states.get(from)!, target, repeat), expect: expected(target), at: to };
   };
   const start = (): Step => ({ op: "reset", expect: expected(graph.states.get(graph.init)!), at: graph.init });
   const walks: Step[][] = [];
@@ -229,7 +245,7 @@ function walksOf(graph: Graph): Step[][] {
       const edges = graph.next.get(at) ?? [];
       if (edges.length === 0) break;
       const edge = edges[Math.floor(random() * edges.length)]!;
-      steps.push(stepOf(at, edge.to, edge.label));
+      steps.push(stepOf(at, edge.to, edge.label, random() < 0.5));
       at = edge.to;
     }
     walks.push(steps);
@@ -237,7 +253,7 @@ function walksOf(graph: Graph): Step[][] {
   return walks;
 }
 
-const zero: View = { counted: Requests.map(() => 0), totals: Requests.map(() => 0), open: [] };
+const zero: View = { counted: Requests.map(() => 0), tokens: Requests.map(() => 0), totals: Requests.map(() => 0), open: [] };
 
 /// Runs every walk on the lab at `bin`; the first mismatch, or null.
 async function walkOn(bin: string, walks: Step[][]): Promise<string | null> {
