@@ -4,6 +4,7 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const build_options = @import("build_options");
 const agents = @import("../agents/agents.zig");
 const composer_menu = @import("composer_menu.zig");
+const composer_clipboard = @import("composer_clipboard.zig");
 const ComposerMenu = composer_menu.ComposerMenu;
 const activity_status = @import("../output/activity_status.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
@@ -1916,7 +1917,7 @@ pub fn Handlers(comptime App: type) type {
                 try status_note.showOn(app, .{
                     .topic = "clipboard",
                     .tone = .@"error",
-                    .body = "Failed to copy to clipboard.",
+                    .body = composer_clipboard.copy_failed_note,
                 });
                 return;
             }
