@@ -1340,7 +1340,7 @@ pub fn traceDeniedWebSearch(ctx: debug_trace.TraceContext, call: message.ToolCal
     const query_value = parsed.value.object.get("query") orelse return;
     if (query_value != .string) return;
 
-    const masked = text_utils.maskSecrets(arena, query_value.string) catch "<redaction-error>";
+    const masked = text_utils.maskSecretsCutShort(arena, query_value.string) catch "<redaction-error>";
     var preview_buf: [160]u8 = undefined;
     const query_preview = debug_trace.terminalPreview(&preview_buf, masked);
     debug_trace.eventf("permission", "web_search_denied", ctx, "call_id={s} tool_name={s} query={s} query_bytes={d} reason={s}", .{ call.id, call.name, query_preview, query_value.string.len, @tagName(reason) });
@@ -1801,6 +1801,80 @@ test "dispatchToolCall traces denied web_search query without secrets or executi
     try std.testing.expect(std.mem.find(u8, trace, "query=latest AI_GATEWAY_API_KEY=[redacted] news") != null);
     try std.testing.expect(std.mem.find(u8, trace, "secret-value") == null);
     try std.testing.expect(std.mem.find(u8, trace, "result body") == null);
+}
+
+test "the denied web_search trace masks a key the query cut short" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "web-search-denied-trace.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "permission");
+
+    const call: message.ToolCall = .{ .id = "c1", .name = "web_search", .arguments_json = "{\"query\":\"why is ghp_SplitSecret123456... rejected\"}" };
+    traceDeniedWebSearch(.{}, call, .user_denied);
+    const styled: message.ToolCall = .{ .id = "c2", .name = "web_search", .arguments_json = "{\"query\":\"\\u001b[1mBearer OPENAI_API_KEY=opaque/secret+value\\u001b[0m\"}" };
+    traceDeniedWebSearch(.{}, styled, .user_denied);
+    const nested: message.ToolCall = .{ .id = "c3", .name = "web_search", .arguments_json = "{\"query\":\"Bearer OPENAI_API_KEY=PASSWORD=\\\"quoted nested pass\\\"\"}" };
+    traceDeniedWebSearch(.{}, nested, .user_denied);
+    const apostrophe: message.ToolCall = .{ .id = "c4", .name = "web_search", .arguments_json = "{\"query\":\"OPENAI_API_KEY=MY_TOKEN='{\\\"password\\\":\\\"it's quoted json pass\\\"}'\"}" };
+    traceDeniedWebSearch(.{}, apostrophe, .user_denied);
+    const plain_name: message.ToolCall = .{ .id = "c5", .name = "web_search", .arguments_json = "{\"query\":\"Bearer OPENAI_API_KEY=x=\\\"plain name pass\\\" docs\"}" };
+    traceDeniedWebSearch(.{}, plain_name, .user_denied);
+    const cookie: message.ToolCall = .{ .id = "c6", .name = "web_search", .arguments_json = "{\"query\":\"MY_TOKEN='Cookie: \\\"sid=abc' PASSWORD=\\\"cookie quote pass\\\"\"}" };
+    traceDeniedWebSearch(.{}, cookie, .user_denied);
+    debug_trace.shutdown();
+
+    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
+    defer file.close(std.testing.io);
+    const trace = try io_mod.readFileToEnd(alloc, &file, 8192);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=web_search_denied") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "ghp_Sp") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "query=why is [redacted]... rejected") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "call_id=c2") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "opaque") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "call_id=c3") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "quoted nested pass") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "call_id=c4") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "quoted json pass") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "call_id=c5") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "plain name pass") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "call_id=c6") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "cookie quote pass") == null);
+}
+
+test "the denied web_search trace masks a whole Google API key that more token bytes follow" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "web-search-denied-trace.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "permission");
+
+    // A real key is `AIza` and 35 bytes; a key that runs into more token
+    // bytes is still a key (vercel-labs/fx/236).
+    const call: message.ToolCall = .{ .id = "c1", .name = "web_search", .arguments_json = "{\"query\":\"why AIzaSyD-fake0fake1fake2fake3fake4fake56Suffix7Tail rejected\"}" };
+    traceDeniedWebSearch(.{}, call, .user_denied);
+    debug_trace.shutdown();
+
+    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
+    defer file.close(std.testing.io);
+    const trace = try io_mod.readFileToEnd(alloc, &file, 8192);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=web_search_denied") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "fake0fake1") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "query=why [redacted] rejected") != null);
 }
 
 test "the denied web_search trace parses the query on the leak-checked scratch allocator" {

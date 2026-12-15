@@ -217,23 +217,39 @@ fn collectFinalityNominations(
 pub const RetentionIdentity = struct {
     pub const TextExtent = struct { entry_id: u32, bytes: usize };
     lines: []const transcript_blocks.LineProvenance = &.{},
+    /// When set, `lines` are this shared source's line provenance, which the
+    /// identity releases instead of freeing.
+    lines_shared: ?*SharedSource = null,
     text_extents: []TextExtent = &.{},
     publication_entries: []u32 = &.{},
     publication_release_floor: u32 = 0,
 
     pub fn deinit(self: *RetentionIdentity, alloc: Allocator) void {
-        alloc.free(self.lines);
+        self.freeLines(alloc);
         alloc.free(self.text_extents);
         alloc.free(self.publication_entries);
         self.* = .{};
     }
 
+    fn freeLines(self: *RetentionIdentity, alloc: Allocator) void {
+        if (self.lines_shared) |shared| shared.release() else alloc.free(self.lines);
+        self.lines = &.{};
+        self.lines_shared = null;
+    }
+
     pub fn clone(self: RetentionIdentity, alloc: Allocator) !RetentionIdentity {
-        const lines = try alloc.dupe(transcript_blocks.LineProvenance, self.lines);
-        errdefer alloc.free(lines);
+        const lines = if (self.lines_shared == null) try alloc.dupe(transcript_blocks.LineProvenance, self.lines) else self.lines;
+        errdefer if (self.lines_shared == null) alloc.free(lines);
         const text_extents = try alloc.dupe(TextExtent, self.text_extents);
         errdefer alloc.free(text_extents);
-        return .{ .lines = lines, .text_extents = text_extents, .publication_entries = try alloc.dupe(u32, self.publication_entries), .publication_release_floor = self.publication_release_floor };
+        const publication_entries = try alloc.dupe(u32, self.publication_entries);
+        return .{
+            .lines = lines,
+            .lines_shared = if (self.lines_shared) |shared| shared.retain() else null,
+            .text_extents = text_extents,
+            .publication_entries = publication_entries,
+            .publication_release_floor = self.publication_release_floor,
+        };
     }
 
     /// Restricts the receipt to the source prefix materialized by a held frame.
@@ -284,7 +300,7 @@ pub const RetentionIdentity = struct {
         const lines = try alloc.dupe(transcript_blocks.LineProvenance, identity.lines[0..line_count]);
         errdefer alloc.free(lines);
         const text_extents = try extents.toOwnedSlice(alloc);
-        alloc.free(identity.lines);
+        identity.freeLines(alloc);
         alloc.free(identity.text_extents);
         identity.lines = lines;
         identity.text_extents = text_extents;
@@ -307,12 +323,62 @@ pub const RetentionIdentity = struct {
             };
             try extents.append(alloc, .{ .entry_id = entry.id(), .bytes = bytes });
         }
-        const lines = try alloc.dupe(transcript_blocks.LineProvenance, source.line_provenance);
-        errdefer alloc.free(lines);
         const publication_entries = try alloc.dupe(u32, source.publication_entries);
         errdefer alloc.free(publication_entries);
         const release_floor = try publicationReleaseFloor(alloc, source);
-        return .{ .lines = lines, .text_extents = try extents.toOwnedSlice(alloc), .publication_entries = publication_entries, .publication_release_floor = release_floor };
+        // A shared source lends its line provenance, so a frame copies no
+        // array as long as the transcript.
+        const lines = if (source.shared == null) try alloc.dupe(transcript_blocks.LineProvenance, source.line_provenance) else source.line_provenance;
+        errdefer if (source.shared == null) alloc.free(lines);
+        const text_extents = try extents.toOwnedSlice(alloc);
+        return .{
+            .lines = lines,
+            .lines_shared = if (source.shared) |shared| shared.retain() else null,
+            .text_extents = text_extents,
+            .publication_entries = publication_entries,
+            .publication_release_floor = release_floor,
+        };
+    }
+};
+
+/// The text and line arrays of one prepared source, read at once by the
+/// frame cache, each frame's copy of the source, and the committed flow made
+/// from it. The last holder's `release` frees them, so a frame copies none of
+/// the transcript and its prefix checks against the committed flow compare
+/// the same memory (`src/ui/resize_tests.zig` "a frame that changes only the
+/// composer keeps the committed flow without copying it").
+pub const SharedSource = struct {
+    /// The allocator the arrays came from, which frees them.
+    alloc: Allocator,
+    /// Only the UI thread that owns the transcript holds one.
+    holders: usize,
+    bytes: []u8,
+    folded_summary_indices: []usize,
+    line_provenance: []const transcript_blocks.LineProvenance,
+    publication_entries: []u32,
+    hard_line_starts: []usize,
+    transcript_visible_lines: []viewport_selection.VisibleTranscriptLine,
+    transcript_line_visual_rows: []u16,
+    transcript_visual_row_offsets: []u32,
+
+    pub fn retain(self: *SharedSource) *SharedSource {
+        self.holders += 1;
+        return self;
+    }
+
+    pub fn release(self: *SharedSource) void {
+        self.holders -= 1;
+        if (self.holders > 0) return;
+        const alloc = self.alloc;
+        if (self.bytes.len > 0) alloc.free(self.bytes);
+        if (self.folded_summary_indices.len > 0) alloc.free(self.folded_summary_indices);
+        if (self.line_provenance.len > 0) alloc.free(self.line_provenance);
+        alloc.free(self.publication_entries);
+        if (self.hard_line_starts.len > 0) alloc.free(self.hard_line_starts);
+        if (self.transcript_visible_lines.len > 0) alloc.free(self.transcript_visible_lines);
+        if (self.transcript_line_visual_rows.len > 0) alloc.free(self.transcript_line_visual_rows);
+        if (self.transcript_visual_row_offsets.len > 0) alloc.free(self.transcript_visual_row_offsets);
+        alloc.destroy(self);
     }
 };
 
@@ -340,18 +406,48 @@ pub const TranscriptPreparationSource = struct {
     transcript_line_visual_rows: []u16 = &.{},
     transcript_visual_row_offsets: []u32 = &.{},
     finality: transcript_release.Candidates = .{},
+    /// When set, the text and line arrays above are this storage's: the
+    /// source releases it instead of freeing them, and no holder may take
+    /// them out of the source.
+    shared: ?*SharedSource = null,
 
     pub fn deinit(self: *TranscriptPreparationSource, alloc: Allocator) void {
-        if (self.bytes.len > 0) alloc.free(self.bytes);
-        if (self.folded_summary_indices.len > 0) alloc.free(self.folded_summary_indices);
-        if (self.line_provenance.len > 0) alloc.free(self.line_provenance);
-        alloc.free(self.publication_entries);
-        if (self.hard_line_starts.len > 0) alloc.free(self.hard_line_starts);
-        if (self.transcript_visible_lines.len > 0) alloc.free(self.transcript_visible_lines);
-        if (self.transcript_line_visual_rows.len > 0) alloc.free(self.transcript_line_visual_rows);
-        if (self.transcript_visual_row_offsets.len > 0) alloc.free(self.transcript_visual_row_offsets);
+        if (self.shared) |shared| {
+            shared.release();
+        } else {
+            if (self.bytes.len > 0) alloc.free(self.bytes);
+            if (self.folded_summary_indices.len > 0) alloc.free(self.folded_summary_indices);
+            if (self.line_provenance.len > 0) alloc.free(self.line_provenance);
+            alloc.free(self.publication_entries);
+            if (self.hard_line_starts.len > 0) alloc.free(self.hard_line_starts);
+            if (self.transcript_visible_lines.len > 0) alloc.free(self.transcript_visible_lines);
+            if (self.transcript_line_visual_rows.len > 0) alloc.free(self.transcript_line_visual_rows);
+            if (self.transcript_visual_row_offsets.len > 0) alloc.free(self.transcript_visual_row_offsets);
+        }
         self.finality.deinit(alloc);
         self.* = undefined;
+    }
+
+    /// Moves the text and line arrays into a `SharedSource`, so every later
+    /// `clone` lends them instead of copying them.
+    pub fn share(self: *TranscriptPreparationSource, alloc: Allocator) !void {
+        if (self.shared != null) return;
+        // The arrays never change once shared, so the line index is built now.
+        try self.ensureLineIndex(alloc);
+        const shared = try alloc.create(SharedSource);
+        shared.* = .{
+            .alloc = alloc,
+            .holders = 1,
+            .bytes = self.bytes,
+            .folded_summary_indices = self.folded_summary_indices,
+            .line_provenance = self.line_provenance,
+            .publication_entries = self.publication_entries,
+            .hard_line_starts = self.hard_line_starts,
+            .transcript_visible_lines = self.transcript_visible_lines,
+            .transcript_line_visual_rows = self.transcript_line_visual_rows,
+            .transcript_visual_row_offsets = self.transcript_visual_row_offsets,
+        };
+        self.shared = shared;
     }
 
     pub fn ensureLineIndex(self: *TranscriptPreparationSource, alloc: Allocator) !void {
@@ -405,6 +501,12 @@ pub const TranscriptPreparationSource = struct {
     }
 
     pub fn clone(self: *const TranscriptPreparationSource, alloc: Allocator) !TranscriptPreparationSource {
+        if (self.shared) |shared| {
+            var lent = self.*;
+            lent.finality = try self.finality.clone(alloc);
+            lent.shared = shared.retain();
+            return lent;
+        }
         const bytes = try alloc.dupe(u8, self.bytes);
         errdefer alloc.free(bytes);
         const folded_summary_indices = try alloc.dupe(usize, self.folded_summary_indices);
@@ -1498,6 +1600,10 @@ pub var projection_entries_built_for_test: usize = 0;
 /// In test builds, the command blocks the memo's preparations rendered for
 /// their overrides.
 pub var override_blocks_rendered_for_test: usize = 0;
+/// Preparations that kept every action and refreshed only the overrides.
+pub var override_refreshes_for_test: usize = 0;
+/// Override refreshes whose entries were out of order, so they mapped them.
+pub var override_index_maps_for_test: usize = 0;
 
 /// Whether every projection a preparation takes from the notebook's memo is
 /// also built in full and compared: in every test build, where a mismatch
@@ -1752,10 +1858,12 @@ const TakenProjection = struct {
 };
 
 /// Projects the entries from the start of the tool group a write reached,
-/// or from the running step, and reuses the memo's actions before it. The
-/// runtime keeps what it projected as its memo; a mutation shadow keeps its
-/// own copy and leaves its source's memo as it was. A shell with no memo,
-/// such as a test's fake, projects every entry.
+/// or from the running step, and reuses the memo's actions before it. After
+/// writes that changed only command output, it keeps every action and
+/// refreshes the overrides from the first row a write changed
+/// (`derived/floors.zig`). The runtime keeps what it projected as its memo; a
+/// mutation shadow keeps its own copy and leaves its source's memo as it
+/// was. A shell with no memo, such as a test's fake, projects every entry.
 fn takeProjection(
     self: anytype,
     alloc: Allocator,
@@ -1789,14 +1897,30 @@ fn takeProjectionFromMemo(
     const key = projectionKey(self);
     const covered = memo.covered(alloc, key, entries);
     const focus = entryIndex(entries, focused_entry_id);
-    const from = derived.rebuildFrom(.{
-        .floor = @min(source.floor(), self.notebook.derived.floor()),
+    var floors = source.currentFloors();
+    floors.merge(self.notebook.derived.currentFloors());
+    const plan = derived.plan(.{
+        .floors = floors,
         .covered = covered,
         .count = entries.len,
         .boundary = frozen_prefix.boundary(entries),
         .focus = focus,
         .kept_focus = if (covered > 0) memo.focus else null,
-    }) orelse return .{ .kept = memo };
+        // A shadow never writes its source's memo, so it projects instead.
+        .appended_output_only = !shadow and covered <= entries.len and onlyCommandOutput(entries[covered..]),
+    });
+    const from = switch (plan) {
+        .reuse => return .{ .kept = memo },
+        .overrides_from => |start| {
+            if (builtin.is_test) override_refreshes_for_test += 1;
+            var overrides = try commandOutputOverridesFrom(self, alloc, start, checkpoint);
+            defer derived.freeOverrides(alloc, &overrides);
+            try self.notebook.derived.memo.refreshOverridesFrom(alloc, start, entries, &overrides);
+            self.notebook.derived.settle();
+            return .{ .kept = &self.notebook.derived.memo };
+        },
+        .rebuild_from => |index| index,
+    };
     // A tool group projects as one, so the build starts at the group's first row.
     const start = try tool_group_projection.incrementalRebuildStart(alloc, entries, self.notebook.tool_details.items, from, checkpoint) orelse from;
 
@@ -1818,17 +1942,21 @@ fn takeProjectionFromMemo(
     defer suffix.deinit(alloc);
     // A command block's override reads only its own block and detail, so the
     // memo's overrides before the first entry a write changed still hold.
-    const overrides_start = reusableOverridesEnd(memo, entries, start, @min(@min(source.floor(), self.notebook.derived.floor()), covered));
-    applyOverrides(&suffix, start, memo.overrides.items, overrides_start);
+    const overrides_start = reusableOverridesEnd(memo, entries, start, @min(floors.lowest(), covered));
     var overrides = try commandOutputOverridesFrom(self, alloc, overrides_start, checkpoint);
     defer derived.freeOverrides(alloc, &overrides);
-    applyOverrides(&suffix, start, overrides.items, entries.len);
 
     if (shadow) {
+        applyOverrides(&suffix, start, memo.overrides.items, overrides_start);
+        applyOverrides(&suffix, start, overrides.items, entries.len);
         var taken: TakenProjection = .{ .own = try memo.borrowBefore(alloc, start, &suffix) };
         std.mem.swap(std.ArrayList(derived.Override), &taken.own_overrides, &overrides);
         return taken;
     }
+    // The memo's own overrides note which actions show them, for a later
+    // refresh (`derived.Memo.refreshOverridesFrom`).
+    noteAppliedOverrides(&suffix, start, self.notebook.derived.memo.overrides.items, overrides_start);
+    noteAppliedOverrides(&suffix, start, overrides.items, entries.len);
     try self.notebook.derived.memo.replaceFrom(alloc, key, start, overrides_start, entries, &suffix, &overrides, focus);
     self.notebook.derived.settle();
     return .{ .kept = &self.notebook.derived.memo };
@@ -1851,10 +1979,31 @@ fn reusableOverridesEnd(memo: *const derived.Memo, entries: []const transcript_b
 fn applyOverrides(suffix: *tool_group_projection.Projection, start: usize, overrides: []const derived.Override, end: usize) void {
     for (overrides) |override| {
         if (override.index < start or override.index >= end) continue;
-        const action = &suffix.entry_actions.items[override.index - start];
-        if (action.* != .keep) continue;
-        action.* = .{ .override = .{ .kind = override.kind, .bytes = override.bytes } };
+        _ = applyOverride(suffix, start, override);
     }
+}
+
+/// `applyOverrides`, and notes on each override whether it went on.
+fn noteAppliedOverrides(suffix: *tool_group_projection.Projection, start: usize, overrides: []derived.Override, end: usize) void {
+    for (overrides) |*override| {
+        if (override.index < start or override.index >= end) continue;
+        override.applied = applyOverride(suffix, start, override.*);
+    }
+}
+
+fn applyOverride(suffix: *tool_group_projection.Projection, start: usize, override: derived.Override) bool {
+    const action = &suffix.entry_actions.items[override.index - start];
+    if (action.* != .keep) return false;
+    action.* = .{ .override = .{ .kind = override.kind, .bytes = override.bytes } };
+    return true;
+}
+
+/// Whether every entry is a command output entry, which changes no action.
+fn onlyCommandOutput(entries: []const transcript_blocks.TranscriptEntry) bool {
+    for (entries) |entry| {
+        if (derived.rawClass(entry) != .command_output) return false;
+    }
+    return true;
 }
 
 fn entryIndex(entries: []const transcript_blocks.TranscriptEntry, entry_id: ?u32) ?usize {
@@ -1905,17 +2054,11 @@ fn commandOutputOverridesFrom(
     const entries = self.notebook.entries.items;
     const details = self.notebook.tool_details.items;
     const blocks = self.notebook.command_output_blocks.items;
-    if (details.len == 0 and blocks.len == 0) return overrides;
+    if (self.layout.cols == 0 or (details.len == 0 and blocks.len == 0)) return overrides;
 
-    var index_of: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+    var index_of = try EntryIndex.init(alloc, entries, start, checkpoint);
     defer index_of.deinit(alloc);
-    var lowest_id: u32 = std.math.maxInt(u32);
-    for (entries[start..], start..) |entry, index| {
-        try build_checkpoint.tick(checkpoint);
-        const result = try index_of.getOrPut(alloc, entry.id());
-        if (!result.found_existing) result.value_ptr.* = index;
-        lowest_id = @min(lowest_id, entry.id());
-    }
+    const lowest_id = index_of.lowest_id;
 
     // The details are sorted by entry id, so the ones before the lowest id
     // belong to no entry from `start` on.
@@ -1944,8 +2087,8 @@ fn commandOutputOverridesFrom(
     for (blocks) |block| {
         try build_checkpoint.tick(checkpoint);
         // Every entry from `start` on has an id at least `lowest_id`.
-        if (blockHighestEntryId(block) < lowest_id) continue;
-        if (!blockShowsAny(block, &index_of)) continue;
+        if (blockHighestEntryId(&block) < lowest_id) continue;
+        if (!index_of.blockShowsAny(&block)) continue;
         try build_checkpoint.poll(checkpoint);
         if (builtin.is_test) override_blocks_rendered_for_test += 1;
         var projection = try command_output_runtime.renderCompactCommandOutputWithProcessPresentation(
@@ -1968,21 +2111,86 @@ fn commandOutputOverridesFrom(
     return overrides;
 }
 
-fn blockHighestEntryId(block: command_output_runtime.CommandOutputBlock) u32 {
-    var highest: u32 = block.entry_id orelse 0;
-    for ([_][]const u32{ block.live_entry_ids.items, block.source_entry_ids.items }) |ids| {
-        for (ids) |id| highest = @max(highest, id);
+fn blockHighestEntryId(block: *const command_output_runtime.CommandOutputBlock) u32 {
+    const highest = command_output_runtime.ShownEntryIds.highest(block) orelse 0;
+    if (builtin.is_test) {
+        // Every test build checks the shortcut against the whole walk.
+        var ids: command_output_runtime.ShownEntryIds = .{ .block = block };
+        var walked: u32 = 0;
+        while (ids.next()) |id| walked = @max(walked, id);
+        std.debug.assert(walked == highest);
     }
     return highest;
 }
 
-/// Whether `block` shows a line on any entry of `index_of`.
-fn blockShowsAny(block: command_output_runtime.CommandOutputBlock, index_of: *const std.AutoHashMapUnmanaged(u32, usize)) bool {
-    if (block.entry_id) |id| if (index_of.contains(id)) return true;
-    for (block.live_entry_ids.items) |id| if (index_of.contains(id)) return true;
-    for (block.source_entry_ids.items) |id| if (index_of.contains(id)) return true;
-    return false;
-}
+/// Where each entry from `start` on is, by its id. Entries go in with rising
+/// ids, so the walk that finds the lowest id usually finds them in order, and
+/// a lookup is then a binary search; a running command's thousands of output
+/// rows then cost one comparison each, with no map. Entries out of order, as
+/// an insert leaves them, get a map, which keeps an id's first entry.
+const EntryIndex = struct {
+    entries: []const transcript_blocks.TranscriptEntry,
+    start: usize,
+    lowest_id: u32,
+    ascending: bool,
+    map: std.AutoHashMapUnmanaged(u32, usize) = .empty,
+
+    fn init(
+        alloc: Allocator,
+        entries: []const transcript_blocks.TranscriptEntry,
+        start: usize,
+        checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    ) !EntryIndex {
+        var self: EntryIndex = .{ .entries = entries, .start = start, .lowest_id = std.math.maxInt(u32), .ascending = true };
+        var previous: ?u32 = null;
+        for (entries[start..]) |entry| {
+            try build_checkpoint.tick(checkpoint);
+            const id = entry.id();
+            if (previous) |before| {
+                if (id <= before) self.ascending = false;
+            }
+            previous = id;
+            self.lowest_id = @min(self.lowest_id, id);
+        }
+        if (self.ascending) return self;
+        if (builtin.is_test) override_index_maps_for_test += 1;
+        errdefer self.map.deinit(alloc);
+        for (entries[start..], start..) |entry, index| {
+            try build_checkpoint.tick(checkpoint);
+            const result = try self.map.getOrPut(alloc, entry.id());
+            if (!result.found_existing) result.value_ptr.* = index;
+        }
+        return self;
+    }
+
+    fn deinit(self: *EntryIndex, alloc: Allocator) void {
+        self.map.deinit(alloc);
+    }
+
+    fn get(self: *const EntryIndex, id: u32) ?usize {
+        if (!self.ascending) return self.map.get(id);
+        var low = self.start;
+        var high = self.entries.len;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            const middle_id = self.entries[middle].id();
+            if (middle_id == id) return middle;
+            if (middle_id < id) low = middle + 1 else high = middle;
+        }
+        return null;
+    }
+
+    /// Whether `block` shows a line on an entry from `start` on. With the
+    /// entries in order, a block whose highest id reaches the lowest one may
+    /// show none of them only when entries before `start` are out of order;
+    /// its render then finds no entry and adds no override.
+    fn blockShowsAny(self: *const EntryIndex, block: *const command_output_runtime.CommandOutputBlock) bool {
+        if (self.ascending) return true;
+        var ids: command_output_runtime.ShownEntryIds = .{ .block = block };
+        while (ids.next()) |id| if (self.map.contains(id)) return true;
+        return false;
+    }
+};
 
 /// The oracle for a projection taken from the memo: builds it in full and
 /// compares. It leaves the test build counters as they were.
@@ -2314,6 +2522,62 @@ test "command output override preserves a hidden projection entry" {
     var actions = [_]transcript_blocks.EntryRenderAction{.hide};
     applyCommandOutputOverrides(&actions, &overrides);
     try std.testing.expect(actions[0] == .hide);
+}
+
+test "command output overrides from an entry match a full build's from there, at any width" {
+    const alloc = std.testing.allocator;
+    const TestSource = struct {
+        notebook: struct {
+            entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+            tool_details: std.ArrayList(transcript_blocks.ToolDetailRecord) = .empty,
+            command_output_blocks: std.ArrayList(command_output_runtime.CommandOutputBlock) = .empty,
+            command_output_display: transcript_blocks.CommandOutputDisplayState = .{},
+        } = .{},
+        layout: struct { cols: u16 = 80 } = .{},
+        command_output_render: command_output_runtime.CommandOutputRenderPolicy = .{},
+
+        fn deinit(self: *@This(), allocator: Allocator) void {
+            for (self.notebook.command_output_blocks.items) |*block| block.deinit(allocator);
+            self.notebook.command_output_blocks.deinit(allocator);
+            self.notebook.tool_details.deinit(allocator);
+            self.notebook.entries.deinit(allocator);
+        }
+    };
+
+    // Entries in the order of their ids, as appends leave them, and out of
+    // it, as an insert can.
+    const orders = [_][3]u32{ .{ 1, 2, 3 }, .{ 1, 3, 2 } };
+    for (orders) |order| for ([_]u16{ 80, 0 }) |cols| {
+        var source: TestSource = .{ .layout = .{ .cols = cols } };
+        defer source.deinit(alloc);
+        for (order) |id| {
+            try source.notebook.entries.append(alloc, .{ .raw_bytes = .{ .id = id, .bytes = @constCast(""), .class = .command_output } });
+        }
+        const maps = override_index_maps_for_test;
+        // The block shows entry 2 only on its line, and entry 3 only on a
+        // range of pruned lines.
+        try source.notebook.command_output_blocks.append(alloc, .{ .total_lines = 2 });
+        const block = &source.notebook.command_output_blocks.items[0];
+        try block.lines.append(alloc, .{ .stream = .stdout, .text = &.{}, .entry_id = 2, .terminated = true });
+        try block.pruned_ranges.append(alloc, .{ .anchor_entry_id = 3, .start_record = 1, .end_record = 2 });
+
+        var full = try buildCommandOutputOverrides(&source, alloc);
+        defer full.deinit(alloc);
+        var from = try commandOutputOverridesFrom(&source, alloc, 1, null);
+        defer derived.freeOverrides(alloc, &from);
+        // Only entries out of order need a map to find their rows.
+        const mapped: usize = if (cols != 0 and order[1] == 3) 1 else 0;
+        try std.testing.expectEqual(mapped, override_index_maps_for_test - maps);
+
+        // A full build draws no overrides at no width.
+        try std.testing.expectEqual(@as(usize, if (cols == 0) 0 else 2), full.items.items.len);
+        try std.testing.expectEqual(full.items.items.len, from.items.len);
+        for (full.items.items, from.items) |want, got| {
+            try std.testing.expectEqual(full.entry_indices.get(want.entry_id).?, got.index);
+            try std.testing.expectEqual(want.kind, got.kind);
+            try std.testing.expectEqualStrings(want.bytes, got.bytes);
+        }
+    };
 }
 
 test "minimal projection does not take ownership of command output overrides" {

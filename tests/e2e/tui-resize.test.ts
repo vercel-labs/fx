@@ -48,6 +48,7 @@ import {
 import { readTapeFrames, readWholeStdoutFrames, readWholeTape } from "./render-lab/tape";
 import { logLines, onlySessionId, parseCompleteJsonlLines, sessionDir } from "./saved-sessions";
 import { bunSpawnFxSync, execFxSync } from "./fx-spawn";
+import { waitForCondition } from "./fixtures/shared-helpers";
 
 const SKIP = !tmuxAvailable();
 const TIMEOUT = 30_000;
@@ -6628,6 +6629,101 @@ describe.skipIf(SKIP)("tui: rows above a short terminal's first view", () => {
       expect(count(settled, "/help")).toBe(2);
       expect(count(settled, "old-session-reply")).toBe(1);
       expect(count(joined, "/help")).toBe(2);
+    },
+    TIMEOUT * 3,
+  );
+});
+
+describe.skipIf(SKIP)("tui: a prompt sent while the pane is too small", () => {
+  const TOO_SMALL = /\[resize\] invalid_dimensions err=TerminalTooSmall/;
+  const SKIPPED_FRAME = /pending_prompt_frame_skipped turn_id=\d+ reason=size_refused/;
+
+  // The scrollback's rows, trimmed and joined with spaces, so text that a
+  // narrow pane wraps reads whole.
+  function joinedRows(scrollback: string): string {
+    return scrollback
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0)
+      .join(" ");
+  }
+
+  /** fx at 40x8 with a fake Gateway, shrunk to 25x4, which fx refuses. */
+  async function launchThenShrink(label: string, respond: () => Response | Promise<Response>) {
+    const root = pastCapRoot(label);
+    const gateway = startFakeGateway([respond]);
+    gateways.push(gateway);
+    session = await createResizeSession({
+      cmd: shellQuote(FX_BIN),
+      env: {
+        ...root.env,
+        AI_GATEWAY_API_KEY: "fake-small-pane-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_AUTO_UPGRADE: "0",
+        NO_COLOR: "1",
+        FX_TRACE_SCOPES: "input,resize,worker",
+      },
+      stderrPath: root.stderrPath,
+      width: 40,
+      height: 8,
+    });
+    const active = session;
+    await active.waitForComposer(TIMEOUT);
+    const at = traceLength(root.tracePath);
+    await active.resizeWindow(25, 4, 0);
+    await waitForTraceAfter(active, root.tracePath, at, TOO_SMALL, "the refused size");
+    return { root, gateway, active };
+  }
+
+  test(
+    "its turn starts at once, and the reply lands once after the pane grows",
+    async () => {
+      const reply = Array.from({ length: 4 }, (_, i) => `small-pane-reply-${i + 1}`);
+      let requested = false;
+      const { root, gateway, active } = await launchThenShrink("small-pane-prompt", () => {
+        requested = true;
+        return fakeGatewayFinalText(reply.join("\n\n"));
+      });
+      const sent = traceLength(root.tracePath);
+      await active.sendText("small pane prompt");
+      // No frame can commit at this size, so the prompt does not wait for one.
+      await waitForTraceAfter(active, root.tracePath, sent, SKIPPED_FRAME, "the skipped frame");
+      expect(await waitForCondition(() => requested, 2_000)).toBe(true);
+      await waitForTraceAfter(active, root.tracePath, sent, /assistant_chunk_applied/, "the reply in the transcript");
+
+      const grow = traceLength(root.tracePath);
+      await active.resizeWindow(40, 8, 0);
+      await waitForTraceAfter(active, root.tracePath, grow, /\[resize\] settled_reset_committed/, "the reset at the size that fits");
+      const joined = joinedRows(await waitForLiveScrollbackText(active, reply.at(-1)!, TIMEOUT));
+      for (const row of reply) expect(countOccurrences(joined, row)).toBe(1);
+      expect(countOccurrences(joined, "small pane prompt")).toBe(1);
+      expect(gateway.requestCount()).toBe(1);
+      expect(readFileSync(root.stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "Ctrl+C while the pane is too small stops its turn",
+    async () => {
+      const held = heldFakeGatewayFinalText();
+      let requested = false;
+      const { root, active } = await launchThenShrink("small-pane-cancel", () => {
+        requested = true;
+        return held.response;
+      });
+      await active.sendText("small pane prompt to stop");
+      expect(await waitForCondition(() => requested, 2_000)).toBe(true);
+      await active.sendKeys("C-c");
+      const grow = traceLength(root.tracePath);
+      await active.resizeWindow(40, 8, 0);
+      await waitForTraceAfter(active, root.tracePath, grow, /\[resize\] settled_reset_committed/, "the reset at the size that fits");
+      // The stop's notice shows once the pane fits.
+      await active.waitForText("Cancelled", TIMEOUT);
+      held.dispose();
     },
     TIMEOUT * 3,
   );

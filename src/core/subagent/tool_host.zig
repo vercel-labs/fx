@@ -4003,6 +4003,12 @@ pub const Runtime = struct {
         return self.approvals.withdrawChild(child_id);
     }
 
+    /// Whether `child_id`'s worker request `request_id` waits on this host's
+    /// owner, who was told of it and has not answered it.
+    pub fn approvalWaitsNoted(self: *Runtime, child_id: []const u8, request_id: u64) bool {
+        return self.approvals.waitsNoted(child_id, request_id);
+    }
+
     /// Tells the owner, as child `child_id`'s own message, that it waits on
     /// the owner's approval for `label`, so a parent that would otherwise
     /// wait hears of it. A note for a child that is closing or gone, or one
@@ -5302,12 +5308,14 @@ pub const HeldWorksForTest = struct {
 test "the host writes one byte to its quiet wake when its last work completes, fails, or is stopped" {
     const End = enum { completes, fails, stopped };
     for ([_]End{ .completes, .fails, .stopped }) |end| {
-        var held: HeldWorksForTest = undefined;
-        try held.init(end == .fails);
-        defer held.deinit();
+        // Opened first, so it closes only after `held.deinit` joined every
+        // work that could write it, also when a check below fails.
         const wake = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true });
         defer _ = std.c.close(wake[0]);
         defer _ = std.c.close(wake[1]);
+        var held: HeldWorksForTest = undefined;
+        try held.init(end == .fails);
+        defer held.deinit();
         held.runtime.quiet_wake = wake[1];
         try held.startWork("reviewer");
         // What the start wrote, before the work ran, is not the end's wake.
@@ -5325,8 +5333,6 @@ test "the host writes one byte to its quiet wake when its last work completes, f
             std.debug.print("no quiet wake when the work {t}\n", .{end});
             return err;
         };
-        // The host ends with no pipe it could write after its owner closes it.
-        held.runtime.quiet_wake = null;
     }
 }
 

@@ -1292,7 +1292,7 @@ export class TmuxSession {
         execFileSync(
           "tmux",
           [...tmuxPrefix, "kill-session", "-t", setupSessionName],
-          { stdio: "pipe", env: processEnv },
+          { ...TMUX_STOP_CALL_OPTIONS, env: processEnv },
         );
       } catch {}
     };
@@ -1398,7 +1398,7 @@ export class TmuxSession {
         } catch {}
         try {
           execFileSync("tmux", [...tmuxPrefix, "kill-session", "-t", name], {
-            stdio: "pipe",
+            ...TMUX_STOP_CALL_OPTIONS,
             env: processEnv,
           });
         } catch {}
@@ -2110,19 +2110,23 @@ export class TmuxSession {
   }
 
   async kill(): Promise<void> {
-    liveSessions.delete(this);
-    if (this.killed) return;
-    this.killed = true;
+    if (this.killed) {
+      liveSessions.delete(this);
+      return;
+    }
     try {
       this.run(["kill-session", "-t", this.name], TMUX_STOP_CALL_OPTIONS);
     } catch (err) {
-      // A kill-session that hung did not end the session, so the caller
-      // ends it by name (`killLiveTmuxSessions`). Any other failure is a
-      // session that already ended.
+      // A kill-session that hung did not end the session, so it stays live:
+      // a later kill() tries again, and the end-of-run hook ends it
+      // (`killLiveTmuxSessions`, FXC-4602). Any other failure is a session
+      // that already ended.
       if (tmuxCallTimedOut(err)) {
         throw new Error(`tmux kill-session for ${this.name} did not end within ${TMUX_STOP_CALL_LIMIT_MS} ms`, { cause: err });
       }
     }
+    liveSessions.delete(this);
+    this.killed = true;
 
     const deadline = Date.now() + 1_000;
     let missingServerChecks = 0;
@@ -2170,7 +2174,8 @@ export class TmuxSession {
     try {
       this.run(["kill-session", "-t", this.name], TMUX_STOP_CALL_OPTIONS);
     } catch {}
-    // Its launch script goes too, as kill() removes it (FXC-4446).
+    // Its files go too, as kill() removes them (FXC-4446, FXC-4602).
+    rmSync(this.exitStatusPath, { force: true });
     rmSync(this.launchScriptPath, { force: true });
   }
 
