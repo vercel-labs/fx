@@ -5012,11 +5012,15 @@ fn isTokenChar(c: u8) bool {
 }
 
 /// Whether a key or token can start at `start`: it starts the text, or the
-/// byte before it is not a token byte, or a terminal escape sequence ends
-/// there, as `\x1b[1m` does before a styled key, though its last byte is a
-/// letter.
+/// character before it is not a token byte, as a byte or spelled out
+/// (`spelledCharEndingAt`), or a terminal escape sequence ends there, as
+/// `\x1b[1m` does before a styled key, though its last byte is a letter.
 fn startsToken(text: []const u8, start: usize) bool {
-    return start == 0 or !isTokenChar(text[start - 1]) or escapeSequenceEndsAt(text, start);
+    if (start == 0 or !isTokenChar(text[start - 1])) return true;
+    if (spelledCharEndingAt(text, start)) |spelled| {
+        if (spelled.char > 0x7f or !isTokenChar(@intCast(spelled.char))) return true;
+    }
+    return escapeSequenceEndsAt(text, start);
 }
 
 /// Whether a terminal escape sequence ends right before `end`
@@ -5033,8 +5037,8 @@ inline fn escapeSequenceEndsAt(text: []const u8, end: usize) bool {
 /// `ESC` then a parameter byte is a whole sequence, so in `ESC 7 X` the `X`
 /// is text. Each walk back covers only the bytes its kind allows before a
 /// final byte, and a final byte is not one of them, so no two starts' walks
-/// cover the same byte: the checks of a text's starts stay linear. The
-/// `ESC` may also be written out as text (`escStart`).
+/// cover the same byte: the checks of a text's starts stay linear. `ESC`
+/// and C1 CSI may also be spelled out (`controlStart`).
 fn escapeSequenceStart(text: []const u8, end: usize) ?usize {
     if (end < 2) return null;
     const final = text[end - 1];
@@ -5042,54 +5046,102 @@ fn escapeSequenceStart(text: []const u8, end: usize) ?usize {
     if (!before_escape_final[text[end - 2]]) return null;
     var at = end - 1;
     while (at > 0 and text[at - 1] >= 0x20 and text[at - 1] <= 0x2f) at -= 1;
-    if (escStart(text, at)) |start| return start;
+    if (controlStart(text, at, esc)) |start| return start;
     if (final < 0x40) return null;
     at = end - 1;
     while (at > 0 and text[at - 1] >= 0x20 and text[at - 1] <= 0x3f) at -= 1;
     if (at == 0) return null;
-    if (c1CsiStart(text, at)) |start| return start;
-    if (text[at - 1] == '[') return escStart(text, at - 1);
+    if (controlStart(text, at, c1_csi)) |start| return start;
+    if (text[at - 1] == '[') return controlStart(text, at - 1, esc);
     return null;
 }
+
 /// The bytes that can stand right before an escape sequence's final byte:
 /// an intermediate or parameter byte (0x20 to 0x3f), `ESC`, C1 CSI, the `[`
-/// of `ESC [`, and the `b` or `B` that ends a spelled `ESC`. Masking asks
-/// `escapeSequenceStart` at most bytes inside a word, whose letters are none
-/// of these, so one lookup ends most asks.
+/// of `ESC [`, and the last byte of a spelled `ESC` or C1 CSI, a `b`, a `B`,
+/// or a `}` (`spelledCharEndingAt`). Masking asks `escapeSequenceStart` at
+/// most bytes inside a word, whose letters are almost none of these, so one
+/// lookup ends most asks.
 const before_escape_final: [256]bool = blk: {
     var table: [256]bool = @splat(false);
     for (0x20..0x40) |byte| table[byte] = true;
-    for ([_]u8{ 0x1b, 0x9b, '[', 'b', 'B' }) |byte| table[byte] = true;
+    for ([_]u8{ esc, c1_csi, '[', 'b', 'B', '}' }) |byte| table[byte] = true;
     break :blk table;
 };
 
-/// Where C1 CSI that ends right before `end` starts: the byte 0x9b at the
-/// start or after ASCII, or its UTF-8 form `C2 9B`. After any other byte,
-/// 0x9b ends a UTF-8 character, such as `ś` (`C5 9B`), not a control
-/// (RFC 3629).
-fn c1CsiStart(text: []const u8, end: usize) ?usize {
-    if (end == 0 or text[end - 1] != 0x9b) return null;
-    if (end == 1 or text[end - 2] < 0x80) return end - 1;
-    if (text[end - 2] == 0xc2) return end - 2;
+const esc: u8 = 0x1b;
+/// C1 CSI. Its byte is also the last byte of its UTF-8 form.
+const c1_csi: u8 = 0x9b;
+
+/// Where the control character `control` that ends right before `end`
+/// starts: its byte, or its spelling (`spelledCharEndingAt`). The byte of C1
+/// CSI counts only at the start, after ASCII, or as the last byte of its
+/// UTF-8 form `C2 9B`: after any other byte it ends a UTF-8 character, such
+/// as `ś` (`C5 9B`), not a control (RFC 3629).
+fn controlStart(text: []const u8, end: usize, control: u8) ?usize {
+    if (end == 0) return null;
+    if (text[end - 1] == control) {
+        if (control != c1_csi or end == 1 or text[end - 2] < 0x80) return end - 1;
+        return if (text[end - 2] == 0xc2) end - 2 else null;
+    }
+    // Each spelling of `ESC` (0x1b) or C1 CSI (0x9b) ends in the hex digit
+    // `b` or in `}`, so one byte rules out most ends.
+    if (std.ascii.toLower(text[end - 1]) != 'b' and text[end - 1] != '}') return null;
+    const spelled = spelledCharEndingAt(text, end) orelse return null;
+    return if (spelled.char == control) end - spelled.len else null;
+}
+
+/// A character spelled out in text: the character, and how many bytes spell it.
+const SpelledChar = struct { char: u21, len: usize };
+
+/// The character that a spelling which ends right before `end` stands for,
+/// and the spelling's length, or null. A JSON string, such as a provider's error body that a
+/// StopFailure hook gets, spells one as `\n`, `\t`, `\r`, `\f`, `\b`, or
+/// `\uXXXX` (RFC 8259 section 7), and fx's terminal-safe text as `\xHH` or
+/// `\u{H...}` (`encodeTerminalSafe`); `u` and `x` match in any case. An
+/// escaped backslash before the spelling is not ruled out: the reading errs
+/// toward masking, and terminal-safe text leaves a backslash unescaped, so
+/// counting them could not tell the two apart. It reads at most
+/// `max_braced_hex_digits` and 4 bytes back, so the checks of a text's
+/// starts stay linear.
+fn spelledCharEndingAt(text: []const u8, end: usize) ?SpelledChar {
+    if (end >= 2 and text[end - 2] == '\\') {
+        const char: ?u21 = switch (text[end - 1]) {
+            'n' => '\n',
+            't' => '\t',
+            'r' => '\r',
+            'f' => 0x0c,
+            'b' => 0x08,
+            else => null,
+        };
+        if (char) |found| return .{ .char = found, .len = 2 };
+    }
+    if (end >= 4 and text[end - 4] == '\\' and std.ascii.toLower(text[end - 3]) == 'x') {
+        if (parseHexChar(text[end - 2 .. end])) |char| return .{ .char = char, .len = 4 };
+    }
+    if (end >= 6 and text[end - 6] == '\\' and std.ascii.toLower(text[end - 5]) == 'u') {
+        if (parseHexChar(text[end - 4 .. end])) |char| return .{ .char = char, .len = 6 };
+    }
+    if (end >= 5 and text[end - 1] == '}') {
+        var digits_start = end - 1;
+        while (digits_start > 0 and end - 1 - digits_start < max_braced_hex_digits and std.ascii.isHex(text[digits_start - 1])) digits_start -= 1;
+        if (digits_start >= 3 and text[digits_start - 1] == '{' and std.ascii.toLower(text[digits_start - 2]) == 'u' and text[digits_start - 3] == '\\') {
+            const char = parseHexChar(text[digits_start .. end - 1]) orelse return null;
+            return .{ .char = char, .len = end - (digits_start - 3) };
+        }
+    }
     return null;
 }
 
-/// How `ESC` is written out as text: in a JSON string, such as a provider's
-/// error body that a StopFailure hook gets, and in text that fx made
-/// terminal-safe (`encodeTerminalSafe`).
-const spelled_escapes = [_][]const u8{ "\\u001b", "\\x1b" };
+/// The most hex digits a braced spelling holds, as `terminalSafeEncodedTokenLen` reads one.
+const max_braced_hex_digits = 8;
 
-/// Where the `ESC` that ends right before `end` starts: the byte, or one of
-/// `spelled_escapes`.
-fn escStart(text: []const u8, end: usize) ?usize {
-    if (end == 0) return null;
-    if (text[end - 1] == 0x1b) return end - 1;
-    // Each spelled form ends in `b`, so one byte rules out most ends.
-    if (std.ascii.toLower(text[end - 1]) != 'b') return null;
-    for (spelled_escapes) |spelled| {
-        if (std.ascii.endsWithIgnoreCase(text[0..end], spelled)) return end - spelled.len;
-    }
-    return null;
+/// The character that `digits` stand for, or null when one is not a hex
+/// digit or the number is no character.
+fn parseHexChar(digits: []const u8) ?u21 {
+    if (digits.len == 0) return null;
+    for (digits) |digit| if (!std.ascii.isHex(digit)) return null;
+    return std.fmt.parseInt(u21, digits, 16) catch null;
 }
 
 fn eqlIgnoreCase(a: []const u8, b: []const u8) bool {
@@ -5669,6 +5721,40 @@ test "a key right after a terminal escape sequence written out as text is masked
     // Text that only looks like the end of a sequence still joins the word.
     for ([_][]const u8{ "plain [31mvck_AnsiSecret12345678", "spelled \\u01b[31mvck_AnsiSecret12345678", "word \\u001x[31mvck_AnsiSecret12345678" }) |text| {
         try std.testing.expectEqualStrings(text, try maskSecrets(arena, text));
+    }
+}
+
+test "a key right after a character that a JSON string or terminal-safe text spells out is masked" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A provider's raw JSON error body, which a StopFailure hook gets, spells
+    // a line break or a tab as `\n` or `\t` (RFC 8259 section 7), and fx's
+    // terminal-safe text spells a control byte as `\x0a` or `\u{009b}`.
+    const cases = [_]struct { raw: []const u8, masked: []const u8 }{
+        .{ .raw = "{\"m\":\"key:\\nvck_LeakNewline123456\\ttab:\\tya29.LeakTabWhole123456\"}", .masked = "{\"m\":\"key:\\n[redacted]\\ttab:\\t[redacted]\"}" },
+        .{ .raw = "{\"m\":\"cut:\\nvca_LeakNlCut1...\\rxai-LeakCrCut\u{2026}\"}", .masked = "{\"m\":\"cut:\\n[redacted]...\\r[redacted]\u{2026}\"}" },
+        .{ .raw = "\\fvck_LeakFormFeed123456 \\bvck_LeakBackspace12345 \\tAKIA0123456789ABCDEF", .masked = "\\f[redacted] \\b[redacted] \\t[redacted]" },
+        .{ .raw = "\\u000avck_LeakJsonHex123456 \\x0avca_LeakShownHex12345 \\u{9}ya29.LeakBraced123456", .masked = "\\u000a[redacted] \\x0a[redacted] \\u{9}[redacted]" },
+        // C1 CSI spelled out, as JSON, as fx shows it, and in upper case.
+        .{ .raw = "plain \\u009b31mvck_LeakC1Json12345678 \\u{009b}31mvca_LeakC1Term12345678 \\x9b31mya29.LeakC1Hex12345678", .masked = "plain \\u009b31m[redacted] \\u{009b}31m[redacted] \\x9b31m[redacted]" },
+        .{ .raw = "\\U009B1mvck_LeakC1Upper12345678 \\X9B1mxai-AnsiCut1...", .masked = "\\U009B1m[redacted] \\X9B1m[redacted]..." },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqualStrings(case.masked, try maskSecretsCutShort(arena, case.raw));
+    }
+    // A spelled letter joins the word, as the letter does, and so does text
+    // that only looks like a spelled character or a C1 CSI.
+    for ([_][]const u8{
+        "\\u0041vck_AbCdEf1234567890abcdef",
+        "\\x41vca_AbCdEf1234567890abcdef",
+        "\\qvck_AbCdEf1234567890abcdef",
+        "\\u00avck_AbCdEf1234567890abcdef",
+        "\\u009c31mvck_AbCdEf1234567890abcdef",
+        "\\x9g31mvck_AbCdEf1234567890abcdef",
+        "\\nfoo_vca_AbCdEf1234567890abcdef",
+    }) |text| {
+        try std.testing.expectEqualStrings(text, try maskSecretsCutShort(arena, text));
     }
 }
 
