@@ -192,6 +192,20 @@ Do not scatter help text or argument parsing across multiple files.
 
 Use the `fx-cli-shape` skill (`.fx/skills/fx-cli-shape/SKILL.md`) when you add, rename, remove, or review a user-facing control: a command, argument, flag, setting, env var, slash command, JSON output field, or exit code. It covers which mechanism to use, the name on every surface, and the controls that need a maintainer's approval.
 
+## Architecture direction
+
+fx is moving to the layout in `docs/architecture.md`. Only pull requests with the `architecture` label do that work.
+
+In every other pull request:
+
+* Do not create the new folders `src/host/`, `src/libfx/`, `src/frontend/`, or `src/bindings/`, do not move files into or out of them, and do not move a file listed in `scripts/architecture_move_map.txt`. Normal edits to files that are already there are fine. The lane check, `scripts/check-architecture-lane.sh`, looks for this, and `ci/arch-v2/run.py` runs the same check (`scripts/check_architecture_lane.py`) in the `arch-v2` workflow. The check sees a move only when git detects it as a rename, but the rule also holds for a file that is deleted and added again somewhere else.
+
+* Do not add an import that `scripts/check-architecture-ratchet.sh` counts: from `src/ui/` into `src/core/agent/`, `src/core/session/`, `src/core/tooling/`, `src/core/permissions/`, or `src/core/app/`, or from an engine folder that the script lists, such as `src/core/agent/` or `src/core/compactor/`, into `src/ui/` or `src/core/app/`. The `arch-v2` workflow runs it. If the change needs such an import, stop and say so.
+
+* Keep engine logic and screen code in separate files.
+
+* If the task seems to need an architecture move, file it in the Linear project `fx-architect-v2` and finish the task without the move.
+
 ## Configuration and State
 
 Profile configuration and runtime state lives under `~/.fx/`. Project `.fx.json` contains committed project defaults only.
@@ -399,7 +413,7 @@ Those MCP jobs also run for `src/core/app/app_mcp_runtime.zig` and `src/builtins
 
 The `TLA+ transcript window model` job takes about 4 minutes, so a pull request runs it only when the same detector finds a change to `src/ui/transcript/transcript_window*`, the model in `tests/tla/transcript_window/`, its drivers in `tests/tla/drivers/transcript_window/`, the driver code they share (`tests/tla/drivers/lib/` and `tests/tla/drivers/graph.mjs`), the helpers those drivers load (`tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, `tests/e2e/saved-sessions.ts`, and `tests/evals/eval-helpers.ts`), `build.zig`, `build.zig.zon`, `.github/workflows/ci.yml`, `scripts/detect-ci-need.sh`, `scripts/ci-diff-base.sh`, `scripts/clean-git.sh`, `scripts/download-tla2tools.sh`, or `scripts/download-verified.sh`. It runs `tests/tla/transcript_window/check.sh --ci`, which leaves out the planted bugs and the run of a built fx along the model; run `tests/tla/transcript_window/check.sh` without `--ci` before you change the window.
 
-The `TLA+ subagent deep models`, `TLA+ subagent, turn cancel, and session models`, and `TLA+ subagent and session-write drivers` jobs run in parallel and take 10 to 14 minutes, so a pull request runs them only when the same detector finds a change to `src/core/subagent/`, `src/core/session/`, `src/core/agent/worker_runtime.zig`, `src/core/agent/runtime/parallel_execution.zig`, `src/core/app/app_session_runtime.zig`, `src/core/session_manager/log.zig`, `src/core/session_manager/storage.zig`, the models in `tests/tla/subagent/` and `tests/tla/turn_cancel/` and the session-write, live sessions, and accepted-input models in `tests/tla/session/`, their drivers in `tests/tla/drivers/subagent/`, `tests/tla/drivers/turn_cancel/`, `tests/tla/drivers/session/write.test.ts`, `tests/tla/drivers/session/live.test.ts`, and `tests/tla/drivers/session/accepted-input.test.ts`, the shared code in `tests/tla/lib/` and `tests/tla/drivers/lib/`, the helpers those drivers load (`tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, `tests/evals/eval-helpers.ts`, `tests/e2e/saved-sessions.ts`, `tests/e2e/fixtures/mcp-modern-http.ts`, and `tests/e2e/fixtures/shared-helpers.ts`), `build.zig`, `build.zig.zon`, `.github/workflows/ci.yml`, `scripts/detect-ci-need.sh`, `scripts/ci-diff-base.sh`, `scripts/clean-git.sh`, `scripts/download-tla2tools.sh`, or `scripts/download-verified.sh`. They check the models' design configs, the deep subagent ones (`steer-queue-deep`, `stop-message-deep`, `quiet-relay-deep`, and `question-route-deep`) in a job of their own, and drive a built fx along them, and leave out the planted bugs and fx's old defects; run `tests/tla/subagent/check.sh`, `tests/tla/turn_cancel/check.sh`, and `tests/tla/session/check.sh` with no arguments before you change that code.
+The `TLA+ subagent deep models`, `TLA+ subagent, turn cancel, and session models`, and `TLA+ subagent and session-write drivers` jobs run in parallel and take 10 to 14 minutes, so a pull request runs them only when the same detector finds a change to `src/core/subagent/`, `src/core/session/`, `src/core/agent/worker_runtime.zig`, `src/core/agent/runtime/parallel_execution.zig`, `src/core/app/app_session_runtime.zig`, `src/core/app/input_submit_runtime.zig`, `src/core/session_manager/log.zig`, `src/core/session_manager/storage.zig`, the models in `tests/tla/subagent/`, `tests/tla/turn_cancel/`, and `tests/tla/submit_gate/` and the session-write, live sessions, and accepted-input models in `tests/tla/session/`, their drivers in `tests/tla/drivers/subagent/`, `tests/tla/drivers/turn_cancel/`, `tests/tla/drivers/session/write.test.ts`, `tests/tla/drivers/session/live.test.ts`, and `tests/tla/drivers/session/accepted-input.test.ts`, the shared code in `tests/tla/lib/` and `tests/tla/drivers/lib/`, the helpers those drivers load (`tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, `tests/evals/eval-helpers.ts`, `tests/e2e/saved-sessions.ts`, `tests/e2e/fixtures/mcp-modern-http.ts`, and `tests/e2e/fixtures/shared-helpers.ts`), `build.zig`, `build.zig.zon`, `.github/workflows/ci.yml`, `scripts/detect-ci-need.sh`, `scripts/ci-diff-base.sh`, `scripts/clean-git.sh`, `scripts/download-tla2tools.sh`, or `scripts/download-verified.sh`. They check the models' design configs, the deep subagent ones (`steer-queue-deep`, `stop-message-deep`, `quiet-relay-deep`, and `question-route-deep`) in a job of their own, and drive a built fx along them, and leave out the planted bugs and fx's old defects; run `tests/tla/subagent/check.sh`, `tests/tla/turn_cancel/check.sh`, `tests/tla/session/check.sh`, and `tests/tla/submit_gate/check.sh` with no arguments before you change that code.
 
 The `TLA+ shell quiet notice model` job takes a few minutes, so a pull request runs it only when the same detector finds a change to `src/core/execution/quiet_notice.zig`, `src/core/execution/managed_execution.zig`, `src/tools/shell/`, the model in `tests/tla/managed_execution/`, its drivers in `tests/tla/drivers/managed_execution/`, the shared code in `tests/tla/lib/`, `tests/tla/drivers/lib/`, and `tests/tla/drivers/graph.mjs`, the helpers those drivers load (`tests/e2e/tmux-helpers.ts` and the `tests/e2e/fixtures/held-replies.ts` it imports, and `tests/evals/eval-helpers.ts`), `build.zig`, `build.zig.zon`, `.github/workflows/ci.yml`, `scripts/detect-ci-need.sh`, `scripts/ci-diff-base.sh`, `scripts/clean-git.sh`, `scripts/download-tla2tools.sh`, or `scripts/download-verified.sh`. It checks the model's design configs, runs `walk.ts` on `quiet_notice.zig` through `lab.zig`, and runs `binary.ts` against the built fx, and leaves out the planted bugs, `--self-check` mutants, and stress driver; run `tests/tla/managed_execution/check.sh` with no arguments, `bun tests/tla/drivers/managed_execution/walk.ts --self-check`, `bun tests/tla/drivers/managed_execution/binary.ts --self-check`, and `bun tests/tla/drivers/managed_execution/stress.ts` before you change that code.
 
@@ -456,7 +470,10 @@ FX_RECORD=/tmp/bug.fxtape ./zig-out/bin/fx
 ./zig-out/bin/fx replay /tmp/bug.fxtape --frames
 ./zig-out/bin/fx replay /tmp/bug.fxtape --json
 ./zig-out/bin/fx replay /tmp/bug.fxtape --golden out.txt
+./zig-out/bin/fx replay /tmp/bug.fxtape --cells
 ```
+
+`--cells` prints the final screen as JSON: each row's text, the runs of cells that carry a style or a link, the cursor, and the terminal modes.
 
 The tape is deterministic — any reviewer can replay it without a TTY, and a golden file can be checked in as a regression test.
 
@@ -483,7 +500,7 @@ The `Startup Latency` job builds a ReleaseSafe binary, measures five CLI paths w
 
 The `Shell command overhead` job runs on every push to `main`, but on a pull request only when the change touches the shell tool, the command runner, `src/core/tooling/`, the `fx mcp call` bridge, the benchmark, or the build.
 
-The long-turn memory and libfx runtime benchmarks run only on request. Start them with `gh workflow run bench.yml --ref <branch> -f long_turn_memory=true` or `-f libfx_runtime=true`.
+The long-turn memory, agent capacity, and libfx runtime benchmarks run only on request. Start them with `gh workflow run bench.yml --ref <branch> -f long_turn_memory=true`, `-f agent_capacity=true`, or `-f libfx_runtime=true`.
 
 The startup benchmark uses `FX_BENCH=1`, an environment variable that runs through arg parsing and CLI dispatch, then exits before TTY initialization. This lives in `src/core/app/app_entry_runtime.zig`.
 
@@ -514,13 +531,16 @@ as on a broken `main`, the check warns and reports no delta instead of failing.
 Each platform check compares the ReleaseSafe binary against its base commit and
 the checked-in ceilings in `scripts/binary-size-ceilings.json`. Per-PR growth
 warns at `+16 KiB` (`16,384` bytes) and records a budget failure at `+32 KiB`
-(`32,768` bytes) unless the pull request carries the `ci:size-growth` label;
-total size warns when remaining headroom drops below `64 KiB` (`0.062500 MiB`)
-and fails over the ceiling, and a ceiling edit must land in a pull request of
-its own. Enforcement starts in warn-only mode behind `ENFORCE_BUDGET = False`
-in `scripts/binary_size.py`. On a Linux growth warning or ceiling breach, the
-workflow retains both binaries and appends symbol-level attribution (top 10
-growing namespaces and top 15 growing functions) to the step summary. The full
+(`32,768` bytes) unless the pull request carries the `ci:size-growth` label,
+which the job reads when it runs, so a re-run sees a label added after a
+failure; total size warns when remaining headroom drops below `64 KiB`
+(`0.062500 MiB`) and fails over the ceiling, and a ceiling edit must land in a
+pull request of its own. Enforcement starts in warn-only mode behind
+`ENFORCE_BUDGET = False` in `scripts/binary_size.py`. On a Linux growth warning
+or ceiling breach, the workflow retains both binaries and appends symbol-level
+attribution (top 10 growing namespaces and top 15 growing functions) to the
+step summary: `scripts/binary_size_attribution.py` builds the base and the head
+once each with `-Dstrip=false`, each with the Zig its commit pins. The full
 macOS arm64, Linux arm64, and Linux x86_64 PGSO release qualifications remain
 authoritative for the production ceilings (8.750 MiB for macOS arm64, 9.000 MiB
 for Linux arm64, and 11.500 MiB for Linux x86_64) and performance gates.

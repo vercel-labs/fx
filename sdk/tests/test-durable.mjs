@@ -697,6 +697,19 @@ test("an early claim another worker took over before its check runs no tool and 
 });
 
 if (durabilityKind === "memory") {
+  // The drivers' --lease-lag counts on holdWrites' lag, held or not.
+  test("a lagged write lands only after its lag, also with landFirst", async () => {
+    for (const landFirst of [false, true]) {
+      const [lagged] = holdWrites(memory(), () => false, { landFirst, lag: () => 50 });
+      const log = await lagged.create().session("lagged");
+      const landing = log.append({ k: "lease", holder: "h", epoch: 1 });
+      await new Promise((next) => setImmediate(next));
+      assert.equal((await log.read()).length, 0, `landFirst ${landFirst}: the write has not landed during its lag`);
+      await landing;
+      assert.equal((await log.read()).length, 1, `landFirst ${landFirst}: the write lands after its lag`);
+    }
+  });
+
   test("an early claim whose log hid a competing claim runs no tool and writes nothing", async () => {
     const shared = await durabilityFor();
     const [held, writes] = holdWrites(shared, (entry) => entry.k === "lease", { unreported: true });
@@ -1254,23 +1267,53 @@ test("a checkpoint keeps a steer the open turn holds unplaced, and a withdrawal 
   assert.deepEqual(placed.heldIds, []);
 });
 
-test("cancel stops the running turn; dropping its view does not", async () => {
+// A session cancel stops only the running turn: a prompt queued behind it is
+// a turn of its own, which runs next, once.
+test("cancel stops the running turn and a prompt queued behind it runs once; dropping a view cancels nothing", async () => {
   const agent = createFxAgent(agentOptions(await durabilityFor()));
   const held = gate("lookup");
   const session = agent.session();
   const dropped = session.prompt("use lookup for dropping");
   for await (const _event of dropped) break;
   await held.started;
-  const turn = session.prompt("after the dropped one");
-  await new Promise((wait) => setTimeout(wait, 30));
+  const turn = session.prompt("after the dropped one", { messageId: "m-queued" });
+  await turn.accepted;
   assert.equal(gates.get("lookup"), held, "the dropped turn still runs");
+  const before = requests.length;
   await session.cancel();
   await new Promise((wait) => setTimeout(wait, durabilityKind === "memory" ? 50 : 600));
   held.open();
   gates.delete("lookup");
   assert.equal((await dropped.result).stopReason, "cancelled");
   assert.equal((await turn.result).stopReason, "end_turn");
+  const lines = await linesUntil(session, (line) => line.type === "turn_end" && line.messageId === "m-queued", "the queued prompt's turn");
+  assert.equal(lines.filter((line) => line.type === "turn_start" && line.messageId === "m-queued").length, 1, "the queued prompt ran once");
+  assert.equal(requests.slice(before).filter((prompt) => userTexts(prompt).includes("after the dropped one")).length, 1, "the queued prompt reached the model once");
   await agent.close();
+});
+
+// A steer is guidance for the model, whatever it says: only cancel() or a
+// prompt's signal cancels a turn.
+test("a steer that says to stop guides the running turn and does not cancel it", async () => {
+  const agent = createFxAgent(agentOptions(await durabilityFor()));
+  const held = gate("lookup");
+  const session = agent.session();
+  try {
+    const turn = session.prompt("use lookup and keep going", { messageId: "m-told-to-stop" });
+    await held.started;
+    await session.steer("stop it", { messageId: "s-stop-it" });
+    held.open();
+    gates.delete("lookup");
+    const { result } = await collect(turn);
+    assert.equal(result.stopReason, "end_turn", "the steer did not cancel the turn");
+    assert.ok(userTexts(requests.at(-1)).some((text) => text.includes("stop it")), "the turn's next model request carried the steer");
+    const lines = await linesUntil(session, (line) => line.type === "turn_end" && line.messageId === "m-told-to-stop", "the steered turn's end");
+    assert.equal(lines.filter((line) => line.type === "turn_start").length, 1, "the steer started no turn of its own");
+  } finally {
+    held.open();
+    gates.delete("lookup");
+    await agent.close();
+  }
 });
 
 test("a turn's end saves a checkpoint once the records since the last reach 64 KiB, and the next turn starts from it", async () => {

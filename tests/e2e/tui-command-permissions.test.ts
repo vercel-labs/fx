@@ -1728,7 +1728,7 @@ describe("effect-aware command permissions", () => {
       const afterSlashCommands = await activeSession.captureFullScrollback();
       expect(extractResponses(afterSlashCommands)).toEqual(responseRows);
       // The new value showed in the status line; the transcript holds no notice of it.
-      expect(afterSlashCommands).not.toContain("* sound: on");
+      expect(afterSlashCommands).not.toContain("» sound: on");
       expect(afterSlashCommands).toContain("Ran printf");
       for (const row of commandRows) {
         expect(afterSlashCommands).not.toContain(`│ ${row}`);
@@ -5365,7 +5365,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         toolCall("touch must-not-exist"),
         finalText("permission resume denial complete"),
       ]);
-      await resumed.session.waitForText("* session resumed", TIMEOUT);
+      await resumed.session.waitForText("» session resumed", TIMEOUT);
       await resumed.session.waitForText("ask · gpt-5", TIMEOUT);
       await resumed.session.sendText("Create the marker after resuming.");
 
@@ -5385,7 +5385,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
 
       const resumedScrollback = await resumed.session.captureFullScrollback();
       expect(resumedScrollback).toContain("permission resume seed complete");
-      expect(resumedScrollback).toContain("* session resumed");
+      expect(resumedScrollback).toContain("» session resumed");
     },
     90_000,
   );

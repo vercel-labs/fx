@@ -506,6 +506,10 @@ pub const AgentRuntimeDeps = struct {
     /// and this text is then the only reason the turn ended
     /// (`tests/tla/acp/AcpNotices.tla` NoTurnEndingNotice).
     push_turn_failure_notice: ?*const fn (ctx: *anyopaque, text: []const u8) anyerror!void = null,
+    /// Set to true when the turn shows the text that ends it on an error, so
+    /// the host adds no closing line of its own that only repeats it, such as
+    /// "Request failed: model error". The host clears it before each turn.
+    turn_failure_told: ?*bool = null,
     push_interactive_notice: ?*const fn (ctx: *anyopaque, notice: types.SemanticNotice) anyerror!void = null,
     /// Source-limit notices use a session-scoped deduplicating path when the
     /// host provides one; ordinary system notices remain unaffected.
@@ -612,14 +616,14 @@ pub const AgentRuntimeDeps = struct {
     }
 
     pub fn pushTurnFailureNotice(self: *const AgentRuntimeDeps, text: []const u8) !void {
-        if (self.push_turn_failure_notice) |push| return push(self.ctx, text);
-        return self.push_system_notice(self.ctx, text);
+        if (self.push_turn_failure_notice) |push| try push(self.ctx, text) else try self.push_system_notice(self.ctx, text);
+        if (self.turn_failure_told) |told| told.* = true;
     }
 
     /// A turn failure that a host without a turn-failure hook shows as a warning.
     pub fn pushTurnFailureWarning(self: *const AgentRuntimeDeps, text: []const u8) !void {
-        if (self.push_turn_failure_notice) |push| return push(self.ctx, text);
-        return self.pushWarningNotice(text);
+        if (self.push_turn_failure_notice) |push| try push(self.ctx, text) else try self.pushWarningNotice(text);
+        if (self.turn_failure_told) |told| told.* = true;
     }
 
     pub fn executeToolCall(self: *const AgentRuntimeDeps, request: ToolExecutionRequest) !ToolExecutionResult {
