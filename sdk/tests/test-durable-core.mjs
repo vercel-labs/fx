@@ -7,6 +7,7 @@
 //
 // LIBFX_TEST_ONLY=<part of a name> runs only the tests whose names contain it.
 import { strict as assert } from "node:assert";
+import { spawn } from "node:child_process";
 import { mkdtemp, readdir, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1743,6 +1744,80 @@ test("a prompt's signal or the agent closing while its image is stored keeps its
   await assert.rejects(closing.result, /agent is closed/);
   assert.deepEqual(kinds(seen), ["after"]);
 });
+
+test("a closed agent's sessions take no new work, and the agent that replaced it runs its turn on", async () => {
+  const durability = await durabilityFor();
+  const closing = createAgent({ durability });
+  const old = closing.session();
+  await textOf(old.prompt("alpha", { messageId: "turn-before-close" }));
+  await closing.close();
+  const replacement = createAgent({ durability });
+  try {
+    const session = replacement.session(old.id);
+    const { holding, release } = holdStep("omicron-1");
+    const running = textOf(session.prompt("omicron", { messageId: "turn-replacement" }));
+    await holding;
+    try {
+      assert.throws(() => old.prompt("from the closed agent"), /agent is closed/);
+      assert.throws(() => old.resume(), /agent is closed/);
+      assert.throws(() => old.stream(0), /agent is closed/);
+      await assert.rejects(old.steer("from the closed agent"), /agent is closed/);
+      await assert.rejects(old.cancel(), /agent is closed/);
+      await assert.rejects(old.checkpoint(), /agent is closed/);
+    } finally {
+      release();
+    }
+    const { text, result } = await running;
+    assert.equal(result.stopReason, "end_turn", "the closed agent's cancel stopped no turn");
+    assert.equal(text, "omicron-0 omicron-1 omicron-2");
+    const entries = await (await replacement[Symbol.for("libfx.durableInternals")].openLog(old.id)).read();
+    assert.deepEqual(entries.filter(({ entry }) => entry.k === "input").map(({ entry }) => entry.messageId), ["turn-before-close", "turn-replacement"], "the closed agent stored nothing");
+  } finally {
+    await replacement.close();
+  }
+});
+
+test("a steer sent as its agent closes is still stored", async () => {
+  const durability = await durabilityFor();
+  const closing = createAgent({ durability });
+  const session = closing.session();
+  await textOf(session.prompt("alpha", { messageId: "turn-first" }));
+  const steering = session.steer("one more", { messageId: "steer-at-close" });
+  await closing.close();
+  assert.deepEqual(await steering, { messageId: "steer-at-close" });
+  const replacement = createAgent({ durability });
+  try {
+    const entries = await (await replacement[Symbol.for("libfx.durableInternals")].openLog(session.id)).read();
+    assert.ok(entries.some(({ entry }) => entry.k === "input" && entry.messageId === "steer-at-close"), "the steer was stored");
+  } finally {
+    await replacement.close();
+  }
+});
+
+if (durabilityKind === "memory") {
+  // The queue of a memory() durability that no agent listens to any more
+  // delivered a message sent after the close every 10 ms, forever: a closed
+  // agent's session cancel or steer, or a prompt's own cancel.
+  test("a closed agent leaves nothing queued that keeps its process alive", async () => {
+    const script = `
+      import { createDurableAgentFactory, memory } from ${JSON.stringify(new URL("../durable.js", import.meta.url).href)};
+      const harness = () => ({ open: async () => ({ prompt() { throw new Error("no turns"); }, resume() { throw new Error("no turns"); }, openTurn: null, settled: async () => {}, saveCheckpoint: async () => {}, exportCheckpoint: async () => new Uint8Array(), close: async () => {} }) });
+      const durability = memory();
+      const agent = createDurableAgentFactory({ harness: () => harness(), defaultDurability: async () => memory() })({ durability });
+      const session = agent.session("closed");
+      await agent.newSessionId();
+      await agent.close();
+      await session.cancel().catch(() => {});
+      await session.steer("late").catch(() => {});
+      await durability.create().queue.send({ type: "cancel", messageId: "late-cancel", sessionId: "closed", agent: "default" });
+    `;
+    // Node kills a child still running after `timeout`.
+    const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: "ignore", timeout: 10_000, killSignal: "SIGKILL" });
+    const [code, signal] = await new Promise((resolve) => child.on("exit", (...exit) => resolve(exit)));
+    assert.equal(signal, null, "the process exited on its own once its work was done");
+    assert.equal(code, 0);
+  });
+}
 
 test("a prompt withdrawn while it waits keeps the prompts behind it waiting for the ones before it", async () => {
   const { agent, seen } = recordingAgent(faultyImages(await durabilityFor(), { writeMs: 300 }));
