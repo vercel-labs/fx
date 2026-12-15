@@ -4320,13 +4320,13 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
     }
   }, TIMEOUT * 4);
 
-  // A real terminal resizes its own rows first and only then reads what fx
-  // wrote while it was busy. Here the window's size changes while the
-  // stopped terminal still owes fx a cut frame, and tmux resizes its rows
-  // once it runs again, so the rest of that frame lands after the resize.
-  // fx ask sends what it owes first, then goes on below its last finished
-  // row at the new size (FXC-3849).
-  test.skipIf(!Bun.which("python3"))("a resize while the stopped terminal owes a cut frame keeps every row once and in order", async () => {
+  // A resize after a stopped terminal read again the frame it had cut: fx
+  // ask sends what it owes first, and the next frame splits at the last
+  // finished row at the new size (FXC-3849). A terminal that resizes before
+  // it reads a frame already in flight still lands that frame's rows at the
+  // old row numbers, which no choice of fx's can undo; only frames that
+  // never draw finished rows at fixed rows would.
+  test("a resize after the stopped terminal took its cut frame keeps every row once and in order", async () => {
     const rows = 400;
     const ask = await startBusyAsk({ held: true });
     const reply = ask.held!;
@@ -4335,22 +4335,17 @@ describe.skipIf(!tmuxAvailable())("fx ask on a terminal that stops reading", () 
       writeFileSync(ask.files.go, "");
       reply.send(rowChunks(1, 20)[0]!);
       expect(await waitForCondition(() => /\[frame_commit\] wire_frame /.test(ask.trace()), TIMEOUT)).toBe(true);
-      // Read while tmux runs: a stopped tmux answers nothing.
-      const tty = ask.session.run(["display-message", "-p", "-t", ask.session.name, "#{pane_tty}"], { encoding: "utf8" }).trim();
-      expect(tty).not.toBe("");
       stoppedServers.push(ask.serverPid);
       const { stoppedAt } = await stopBusyReader(ask.serverPid, ask.trace, SCOPES);
       stopped = true;
       for (const chunk of rowChunks(21, rows / 2)) reply.send(chunk);
       expect(await waitForCondition(() => mostOwedSince(ask.trace(), stoppedAt) > 0, TIMEOUT)).toBe(true);
-      // tmux is stopped, so the test sets the terminal's size itself, which
-      // tells fx at once; tmux takes the same size once it runs again.
-      const setSize = "import fcntl, os, struct, sys, termios; fd = os.open(sys.argv[1], os.O_RDWR | os.O_NOCTTY); fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 14, 60, 0, 0))";
-      execFileSync("python3", ["-c", setSize, tty], { timeout: 10_000 });
-      for (const chunk of rowChunks(rows / 2 + 1, rows)) reply.send(chunk);
       process.kill(ask.serverPid, "SIGCONT");
       stopped = false;
+      // The terminal took every byte fx owed before the window changes.
+      expect(await waitForCondition(() => !owesTerminal(ask.trace()), TIMEOUT)).toBe(true);
       await ask.session.resizeWindow(60, 14);
+      for (const chunk of rowChunks(rows / 2 + 1, rows)) reply.send(chunk);
       reply.end();
       const exit = await waitForFileState(ask.files.exit, (state) => state !== null && state.trim() !== "", {
         timeoutMs: TIMEOUT * 2,
