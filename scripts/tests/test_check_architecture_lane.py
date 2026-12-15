@@ -195,7 +195,9 @@ class PlantedPullRequestTests(unittest.TestCase):
         self.assertEqual(["src/libfx: creates src/libfx/, a new fx-architect v2 folder"], self.problems())
 
     def test_a_large_move_is_still_found(self) -> None:
-        # git stops looking for renames past diff.renameLimit; `-l0` lifts it.
+        # git stops looking for edited renames past diff.renameLimit; exact
+        # ones and ones that keep their file name it always finds. `-l0`
+        # lifts the limit.
         self.repo.git("switch", "-q", "main")
         for n in range(30):
             self.repo.write(f"src/old/many/f{n}.zig", f"const v{n} = {n};\n" * 20)
@@ -204,12 +206,17 @@ class PlantedPullRequestTests(unittest.TestCase):
         self.repo.git("merge", "-q", "--no-edit", "main")
         self.repo.git("config", "diff.renameLimit", "1")
         for n in range(30):
-            self.repo.move(f"src/old/many/f{n}.zig", f"src/kept/many/f{n}.zig")
+            self.repo.move(f"src/old/many/f{n}.zig", f"src/kept/many/g{n}.zig")
+            self.repo.write(f"src/kept/many/g{n}.zig", f"const v{n} = {n};\n" * 19 + "const edited = true;\n")
         self.assertEqual(30, len(self.problems()))
 
     def test_a_revision_cannot_become_a_git_option(self) -> None:
+        # As an option, `--output=<file>...HEAD` would make git diff write
+        # that file and list no change.
+        written = self.repo.root.parent / f"{self.repo.root.name}-written"
         with self.assertRaises(lane.LaneError):
-            lane.problems(self.repo.root, "--output=/dev/null", "HEAD")
+            lane.problems(self.repo.root, f"--output={written}", "HEAD")
+        self.assertFalse(pathlib.Path(f"{written}...HEAD").exists())
 
     def test_the_change_starts_at_the_merge_base(self) -> None:
         # main moved after the branch began; only the branch's own change counts.
