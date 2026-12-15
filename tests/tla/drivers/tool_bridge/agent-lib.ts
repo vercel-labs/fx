@@ -3,7 +3,7 @@
 // one harness event, and the build of the harness in a work folder. The work
 // folder holds a copy of src/ and of build.zig, where a planted bug is written
 // before the build; the product tree is never changed.
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { REPO_ROOT, TLA_ROOT } from "../lib/tlc.ts";
 import { parseValue } from "../graph.mjs";
@@ -153,6 +153,10 @@ export async function buildAgentHarness(work: string, plant?: { file: string; fi
   cpSync(join(REPO_ROOT, "tests", "fuzz"), join(work, "tests", "fuzz"), { recursive: true });
   copyFileSync(join(REPO_ROOT, "build.zig"), join(work, "build.zig"));
   copyFileSync(join(REPO_ROOT, "build.zig.zon"), join(work, "build.zig.zon"));
+  // build.zig imports build_test_env.zig and other root files, so the copy takes every root .zig file.
+  for (const name of readdirSync(REPO_ROOT)) {
+    if (name.endsWith(".zig") && name !== "build.zig") copyFileSync(join(REPO_ROOT, name), join(work, name));
+  }
   copyFileSync(HARNESS_SOURCE, join(work, "harness.zig"));
   const build = readFileSync(join(work, "build.zig"), "utf8");
   if (build.split(HARNESS_BUILD_ANCHOR).length !== 2) throw new Error("build.zig: the harness anchor must occur exactly once");
