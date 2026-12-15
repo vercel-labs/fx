@@ -2004,6 +2004,20 @@ const PreparationTestCatalog = struct {
     }
 };
 
+/// Frees a preparation that `leaveProviderPreparationForExit` left running,
+/// once it ends; the caller releases its catalog first. A preparation the
+/// runtime still holds, as when the exit kept it, is left for the runtime's
+/// deinit, so it is freed once.
+fn finishPreparationLeftForExit(runtime: *const Runtime, task: *ProviderPreparation) void {
+    if (runtime.provider_preparation == task) return;
+    for (runtime.cancelled_provider_preparations.items) |held| {
+        if (held == task) return;
+    }
+    // A failed yield only spins once more.
+    while (!task.done.load(.acquire)) std.Thread.yield() catch {};
+    task.deinit();
+}
+
 fn waitForPreparationTest(flag: *const std.atomic.Value(bool)) !void {
     const deadline = io_mod.milliTimestamp() + 5000;
     while (!flag.load(.acquire)) {
@@ -2067,6 +2081,8 @@ test "provider preparation at exit is cancelled and left running instead of wait
     var runtime: Runtime = .{};
     defer runtime.deinit(alloc);
     var catalog: PreparationTestCatalog = .{ .ignores_cancel = true };
+    // Released before a failed check waits for the task.
+    defer catalog.release.store(true, .release);
     const candidate: credentials.Credential = .{ .source = .ai_gateway_api_key, .token = @constCast("key") };
     try runtime.beginProviderPreparation(alloc, .{
         .intent = .{ .provider = .{ .target = .gateway, .allow_login = false, .origin = .manual } },
@@ -2078,14 +2094,15 @@ test "provider preparation at exit is cancelled and left running instead of wait
     const task = runtime.provider_preparation.?;
 
     runtime.leaveProviderPreparationForExit();
+    // The process would end here; the test lets the task finish and frees it,
+    // also when a check below fails.
+    defer {
+        catalog.release.store(true, .release);
+        finishPreparationLeftForExit(&runtime, task);
+    }
     try std.testing.expect(!runtime.providerPreparationPending());
     try std.testing.expect(task.cancel_requested.load(.seq_cst));
     try std.testing.expect(!task.done.load(.acquire));
-
-    // The process would end here; the test lets the task finish and frees it.
-    catalog.release.store(true, .release);
-    try waitForPreparationTest(&task.done);
-    task.deinit();
 }
 
 test "a cancelled provider switch ends at once while its sign-in refresh finishes and saves the new login" {
@@ -2171,13 +2188,14 @@ test "process exit leaves a cancelled provider preparation running instead of wa
     try std.testing.expect(runtime.takeCancelledProviderPreparation());
 
     runtime.leaveProviderPreparationForExit();
+    // The process would end here; the test lets the task finish and frees it,
+    // also when a check below fails.
+    defer {
+        catalog.release.store(true, .release);
+        finishPreparationLeftForExit(&runtime, task);
+    }
     try std.testing.expectEqual(@as(usize, 0), runtime.cancelled_provider_preparations.items.len);
     try std.testing.expect(!task.done.load(.acquire));
-
-    // The process would end here; the test lets the task finish and frees it.
-    catalog.release.store(true, .release);
-    try waitForPreparationTest(&task.done);
-    task.deinit();
 }
 
 test "provider preparation retains cancellation when a result wins the transport race" {

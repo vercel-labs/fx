@@ -370,17 +370,27 @@ pub const SharedSource = struct {
         self.holders -= 1;
         if (self.holders > 0) return;
         const alloc = self.alloc;
-        if (self.bytes.len > 0) alloc.free(self.bytes);
-        if (self.folded_summary_indices.len > 0) alloc.free(self.folded_summary_indices);
-        if (self.line_provenance.len > 0) alloc.free(self.line_provenance);
-        alloc.free(self.publication_entries);
-        if (self.hard_line_starts.len > 0) alloc.free(self.hard_line_starts);
-        if (self.transcript_visible_lines.len > 0) alloc.free(self.transcript_visible_lines);
-        if (self.transcript_line_visual_rows.len > 0) alloc.free(self.transcript_line_visual_rows);
-        if (self.transcript_visual_row_offsets.len > 0) alloc.free(self.transcript_visual_row_offsets);
+        freeSourceArrays(alloc, self);
         alloc.destroy(self);
     }
 };
+
+/// The arrays a prepared source owns: every slice field of `SharedSource`.
+const source_array_names = blk: {
+    const info = @typeInfo(SharedSource).@"struct";
+    var names: []const []const u8 = &.{};
+    for (info.field_names, info.field_types) |name, Field| {
+        if (@typeInfo(Field) == .pointer) names = names ++ .{name};
+    }
+    break :blk names;
+};
+
+/// Frees each array that `SharedSource` names, from a shared source or an
+/// unshared `TranscriptPreparationSource`, so both free the same list
+/// (`a prepared source frees each array it owns, shared or not`).
+fn freeSourceArrays(alloc: Allocator, arrays: anytype) void {
+    inline for (source_array_names) |array_name| alloc.free(@field(arrays, array_name));
+}
 
 pub const TranscriptPreparationSource = struct {
     bytes: []u8,
@@ -412,18 +422,7 @@ pub const TranscriptPreparationSource = struct {
     shared: ?*SharedSource = null,
 
     pub fn deinit(self: *TranscriptPreparationSource, alloc: Allocator) void {
-        if (self.shared) |shared| {
-            shared.release();
-        } else {
-            if (self.bytes.len > 0) alloc.free(self.bytes);
-            if (self.folded_summary_indices.len > 0) alloc.free(self.folded_summary_indices);
-            if (self.line_provenance.len > 0) alloc.free(self.line_provenance);
-            alloc.free(self.publication_entries);
-            if (self.hard_line_starts.len > 0) alloc.free(self.hard_line_starts);
-            if (self.transcript_visible_lines.len > 0) alloc.free(self.transcript_visible_lines);
-            if (self.transcript_line_visual_rows.len > 0) alloc.free(self.transcript_line_visual_rows);
-            if (self.transcript_visual_row_offsets.len > 0) alloc.free(self.transcript_visual_row_offsets);
-        }
+        if (self.shared) |shared| shared.release() else freeSourceArrays(alloc, self);
         self.finality.deinit(alloc);
         self.* = undefined;
     }
@@ -820,6 +819,42 @@ fn checkPublicationProjectionAllocation(alloc: Allocator) !void {
     try std.testing.expectEqual(@as(u16, 4), next.preview.cursor_col);
     try std.testing.expectEqual(@as(?usize, 5), next.finality.assistant_tail_start);
     try std.testing.expectEqual(@as(?usize, 2), next.tracked_entry_start_line);
+}
+
+fn testSourceHoldingOnly(alloc: Allocator, comptime array_name: []const u8) !TranscriptPreparationSource {
+    var source = TranscriptPreparationSource{
+        .bytes = &.{},
+        .folded_summary_indices = &.{},
+        .preview = .{ .natural_visual_rows = 0 },
+        .tail_kind = null,
+        .tracked_entry_id = null,
+        .tracked_entry_start_line = null,
+        .replaceable_last_line = false,
+        .replaceable_start = 0,
+        .replaceable_row = 1,
+        .welcome_cut_line = null,
+        .welcome_boundary = null,
+        .cols = 80,
+    };
+    const Element = @typeInfo(@TypeOf(@field(source, array_name))).pointer.child;
+    const array = try alloc.alloc(Element, 1);
+    if (Element == u8) array[0] = 'x';
+    @field(source, array_name) = array;
+    return source;
+}
+
+test "a prepared source frees each array it owns, shared or not" {
+    const alloc = std.testing.allocator;
+    inline for (source_array_names) |array_name| {
+        var unshared = try testSourceHoldingOnly(alloc, array_name);
+        unshared.deinit(alloc);
+
+        var shared = try testSourceHoldingOnly(alloc, array_name);
+        try shared.share(alloc);
+        var lent = try shared.clone(alloc);
+        shared.deinit(alloc);
+        lent.deinit(alloc);
+    }
 }
 
 test "rewrite publication preserves preceding gaps without committing a new separator" {

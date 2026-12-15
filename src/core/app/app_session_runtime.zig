@@ -2102,6 +2102,12 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
+        fn clearDiffEntries(agent: *AppAgent) void {
+            if (comptime !agents.hasAgentField(App, "diff_entries")) return;
+            for (agent.diff_entries.items) |*entry| entry.deinit(std.heap.c_allocator);
+            agent.diff_entries.clearAndFree(std.heap.c_allocator);
+        }
+
         fn applyIdleLiveSessionTransition(
             app: *App,
             agent: *AppAgent,
@@ -2168,6 +2174,7 @@ pub fn Runtime(comptime App: type) type {
             closeSessionForSwitch(app, agent);
             app.stopStream(agent);
             app.shell.clearTranscript(app.alloc);
+            clearDiffEntries(agent);
             agent.session.reset(app.alloc);
             app.input_runtime.inputResetState().resetForSession(app.alloc);
             // A draft a menu set aside, such as the session picker's, goes
@@ -2601,6 +2608,7 @@ pub fn Runtime(comptime App: type) type {
         fn continueWithFreshJsHostSession(app: *App, agent: *AppAgent) !void {
             agent.session.reset(app.alloc);
             app.shell.clearTranscript(app.alloc);
+            clearDiffEntries(agent);
             clearCachedSessionTitle(app, agent);
             forgetRoutedModel(agent);
             try beginFreshJsHostSession(app, agent, null);

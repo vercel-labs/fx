@@ -982,6 +982,10 @@ test "a running command reset after the window dropped its first output row clea
     const dropped = command_output_runtime.ShownEntryIds.lowest(&runtime.notebook.command_output_blocks.items[0]).?;
     try std.testing.expect(try transcript_store.dropEntriesAtomic(&runtime, alloc, &.{dropped}));
     try std.testing.expectEqual(dropped, command_output_runtime.ShownEntryIds.lowest(&runtime.notebook.command_output_blocks.items[0]).?);
+    // The compact view hides command output, so the memo keeps an override
+    // only for a row of another class.
+    const shown = runtime.notebook.command_output_blocks.items[0].lines.items[1].entry_id.?;
+    try std.testing.expect(transcript_store.setRawEntryClass(&runtime, shown, .tool_status));
     try prepare(alloc, &runtime);
     try std.testing.expect(runtime.notebook.derived.memo.overrides.items.len > 0);
 
