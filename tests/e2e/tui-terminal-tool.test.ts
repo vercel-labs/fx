@@ -1674,8 +1674,8 @@ test.skipIf(!tmuxAvailable())(
   60_000,
 );
 
-test(
-  "TUI bash result shows its header line in the bash call",
+test.skipIf(!tmuxAvailable())(
+  "TUI bash result keeps its header line for the model and out of the bash call",
   async () => {
     const fixture = createFixture("fx-tui-bash-header-", { experimental: { bash_tool: true } });
     const tmp = join(fixture.root, "tmp");
