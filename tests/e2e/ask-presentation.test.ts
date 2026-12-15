@@ -4973,6 +4973,18 @@ describe("fx ask's late probe answers and pasted text", () => {
   }, TIMEOUT * 3);
 });
 
+/** The text of a bash result from the first request that carries it, whatever the request's order. */
+function firstBashResultText(requests: ReadonlyArray<{ body: string }>, callId: string): string {
+  for (const request of requests) {
+    try {
+      return bashResultText(request.body, callId);
+    } catch {
+      // This request does not carry the call's result.
+    }
+  }
+  throw new Error(`no request carries the bash result of ${callId}`);
+}
+
 /** The text of a bash result: the `value` of the tool output fx sends the model. */
 function bashResultText(body: string, callId: string): string {
   return (JSON.parse(toolResultText(body, callId)) as { value: string }).value;
@@ -6650,6 +6662,132 @@ describe("slice 6: fx tool skill and agent bridge", () => {
       markChildSeen();
     }
   }, TIMEOUT);
+
+  test("a bridged agent wait in flight at the bash yield keeps running, and wait_more returns its report", async () => {
+    const root = createRoot();
+    let releaseChild!: (response: Response) => void;
+    const childReply = new Promise<Response>((resolve) => {
+      releaseChild = resolve;
+    });
+    let markChildSeen!: () => void;
+    const childSeen = new Promise<void>((resolve) => {
+      markChildSeen = resolve;
+    });
+    let parentStep = 0;
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (!body.includes('"name":"subagent"')) {
+        markChildSeen();
+        return await childReply;
+      }
+      parentStep += 1;
+      if (parentStep === 1) {
+        return fakeGatewayToolCall("spawn_child", "subagent", {
+          action: "message",
+          agent: "helper",
+          message: "HOLD_CHILD_WORK",
+        });
+      }
+      if (parentStep === 2) {
+        await childSeen;
+        return fakeGatewayToolCall("bash_wait", "bash", {
+          command: `${JSON.stringify(FX_BIN)} tool agent wait; echo "wait-exit=$?"`,
+        });
+      }
+      if (parentStep === 3) {
+        releaseChild(fakeGatewayFinalText("Child work finished.\n"));
+        return fakeGatewayToolCall("wait_more", "bash", { command: "wait_more" });
+      }
+      return fakeGatewayFinalText("Wait done.\n");
+    });
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--yolo", ...BASH_SETTING, "Start a helper, then wait for it in bash."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: 120_000,
+    });
+
+    expect(result.code).toBe(0);
+    expect(firstBashResultText(gateway.requests, "bash_wait")).toContain("still running after 30 s");
+    const waited = firstBashResultText(gateway.requests, "wait_more");
+    expect(waited).toContain("wait-exit=0");
+    expect(waited).toContain("A report or message arrived");
+  }, 120_000);
+
+  test("a bridged agent wait sent after the bash call yielded still reaches the bridge and waits for the child", async () => {
+    const root = createRoot();
+    let releaseChild!: (response: Response) => void;
+    const childReply = new Promise<Response>((resolve) => {
+      releaseChild = resolve;
+    });
+    let markChildSeen!: () => void;
+    const childSeen = new Promise<void>((resolve) => {
+      markChildSeen = resolve;
+    });
+    let parentStep = 0;
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (!body.includes('"name":"subagent"')) {
+        markChildSeen();
+        return await childReply;
+      }
+      parentStep += 1;
+      if (parentStep === 1) {
+        return fakeGatewayToolCall("spawn_child", "subagent", {
+          action: "message",
+          agent: "helper",
+          message: "HOLD_CHILD_WORK",
+        });
+      }
+      if (parentStep === 2) {
+        await childSeen;
+        return fakeGatewayToolCall("bash_late", "bash", {
+          command: `sleep 31; ${JSON.stringify(FX_BIN)} tool agent wait; echo "late-exit=$?"`,
+        });
+      }
+      if (parentStep === 3) {
+        releaseChild(fakeGatewayFinalText("Child work finished.\n"));
+        return fakeGatewayToolCall("wait_late", "bash", { command: "wait_more" });
+      }
+      return fakeGatewayFinalText("Late wait done.\n");
+    });
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--yolo", ...BASH_SETTING, "Start a helper, then wait for it after a long sleep."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: 120_000,
+    });
+
+    expect(result.code).toBe(0);
+    expect(firstBashResultText(gateway.requests, "bash_late")).toContain("still running after 30 s");
+    const waited = firstBashResultText(gateway.requests, "wait_late");
+    expect(waited).toContain("late-exit=0");
+    expect(waited).toContain("A report or message arrived");
+  }, 120_000);
+
+  test("a second fx tool call in a script after the bash call yielded still reaches the bridge", async () => {
+    const root = createRoot();
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("gap_run", "bash", {
+        command: `${JSON.stringify(FX_BIN)} tool skill list; echo "first-exit=$?"; sleep 31; ${JSON.stringify(FX_BIN)} tool skill list; echo "second-exit=$?"`,
+      }),
+      fakeGatewayToolCall("gap_wait", "bash", { command: "wait_more" }),
+      fakeGatewayFinalText("Gap done.\n"),
+    ]);
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--yolo", ...BASH_SETTING, "Run two fx tool calls with a pause."], {
+      cwd: root.workspace,
+      env: gatewayEnv(root.home, gateway),
+      timeoutMs: 120_000,
+    });
+
+    expect(result.code).toBe(0);
+    expect(bashResultText(gateway.requests[1]!.body, "gap_run")).toContain("still running after 30 s");
+    const finished = bashResultText(gateway.requests[2]!.body, "gap_wait");
+    expect(finished).toContain("first-exit=0");
+    expect(finished).toContain("second-exit=0");
+  }, 120_000);
 });
 
 function walkAllFiles(dir: string): string[] {

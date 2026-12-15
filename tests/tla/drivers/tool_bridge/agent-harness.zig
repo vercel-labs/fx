@@ -47,7 +47,7 @@ const max_programs = 2;
 const max_waits = 2;
 /// How long a late answer may take before the state is read: a wait that the
 /// model enables returns within this window, and a yield the model enables
-/// lands within the bridge grace plus this window.
+/// lands within this window.
 const answer_window_ms = 1500;
 /// How long a wait that should still be waiting is watched before the state is
 /// read. A wait that returns on its own in this time is reported as returned.
@@ -149,7 +149,6 @@ fn moreMain(self: *Harness, run: *Run, id: []const u8) void {
 fn waitMain(self: *Harness, call: *WaitCall) void {
     call.told = self.waitOnce(call);
     _ = self.hold.fetchSub(1, .acq_rel);
-    self.hold_dropped_ms = io_mod.milliTimestamp();
     call.done.store(true, .seq_cst);
 }
 
@@ -241,9 +240,6 @@ const Harness = struct {
     hold: std.atomic.Value(u32) = .init(0),
     steer: std.atomic.Value(bool) = .init(false),
     child_release: std.atomic.Value(bool) = .init(false),
-    /// When the last wait dropped its hold, read by the next yield's note. Zero
-    /// once that yield has been noted.
-    hold_dropped_ms: i64 = 0,
     first: ?*Run = null,
     more: ?*Run = null,
     call: ?*WaitCall = null,
@@ -396,10 +392,7 @@ const Harness = struct {
     }
 
     /// The model's Yield: the running call returns, as a steering yield does.
-    /// While a bridge call holds it, the call must not return, so the window is
-    /// short; without a bridge call the window covers the bridge grace. The
-    /// note gives the time from the last hold drop to the yield, for the timed
-    /// scenario in agent-timing.ts.
+    /// The bridge stays up across it, so a wait in flight goes on.
     fn doYield(self: *Harness) !void {
         const bash_now = self.bash();
         const in_bash = std.mem.eql(u8, bash_now, "first") or std.mem.eql(u8, bash_now, "more");
@@ -409,10 +402,6 @@ const Harness = struct {
         self.steer.store(true, .seq_cst);
         _ = waitDone(&active.done, window);
         self.steer.store(false, .seq_cst);
-        if (self.hold_dropped_ms != 0) {
-            try self.note(try self.alloc.print("yield {d} ms after the hold dropped", .{io_mod.milliTimestamp() - self.hold_dropped_ms}));
-            self.hold_dropped_ms = 0;
-        }
         if (active.done.load(.seq_cst)) {
             if (active.prepared) |prepared| {
                 if (prepared.snapshot.state == .running) {
@@ -460,15 +449,11 @@ const Harness = struct {
         self.prog = .gone;
     }
 
-    /// The model's StartWait: a bridge request starts the subagent wait. Once a
-    /// call has yielded the bridge is gone, and the request is refused.
+    /// The model's StartWait: a bridge request starts the subagent wait. The
+    /// bridge serves it while the program runs, yielded or not (main's design).
     fn doStartWait(self: *Harness) !void {
         if (self.prog != .running or self.call != null or self.waits >= max_waits) return self.refuse("start_wait");
         self.waits += 1;
-        if (!std.mem.eql(u8, self.bash(), "first")) {
-            self.told = .unavailable;
-            return;
-        }
         const call = try self.alloc.create(WaitCall);
         call.* = .{ .id = try self.invocation("agent-wait") };
         self.call = call;

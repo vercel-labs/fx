@@ -119,8 +119,7 @@ export function loadAgentGraph(path: string): AgentGraph {
 }
 
 /// The environment of every harness process: no sound, and a steering yield
-/// that needs no grace, so a yield the walk asks for lands at once. The bridge
-/// grace is not touched: it is the 1,000 ms the code defines.
+/// that needs no grace, so a yield the walk asks for lands at once.
 export function harnessEnv(): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) if (value !== undefined) env[key] = value;
