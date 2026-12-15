@@ -167,6 +167,9 @@ pub const Opening = struct {
     /// stops its automatic review and its prompt, so the agent's end, which
     /// waits for the request, does not wait for them.
     cancel: ?*std.atomic.Value(bool) = null,
+    /// Whether the request's command is a bash tool program, which may change
+    /// files through `fx tool` (`Facts.file_ops`).
+    file_ops: bool = false,
 };
 
 /// The permission check and call of one request, as `AgentCapability.open`

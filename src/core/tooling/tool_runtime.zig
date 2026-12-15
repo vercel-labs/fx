@@ -1162,7 +1162,7 @@ pub const BridgeContext = struct {
 /// surface's `AgentCapability.open` returns it.
 pub fn openBridgeRequest(arena: Allocator, built: BridgeContext, opening: mcp_call_capability.Opening) Allocator.Error!mcp_call_capability.Capability {
     const state = try arena.create(McpCallBridgeState);
-    state.* = .{ .runtime = built.ctx, .prompt_later = built.prompt_later };
+    state.* = .{ .runtime = built.ctx, .prompt_later = built.prompt_later, .file_ops = opening.file_ops };
     state.runtime.output_chunk_lifecycle_id = if (opening.row) |target| target.shell_call else null;
     state.runtime.output_chunk_presentation_group_id = if (opening.row) |target| target.group else null;
     state.runtime.root_user_intent_context = opening.root_user_intent_context;

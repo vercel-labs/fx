@@ -120,6 +120,9 @@ pub const Facts = struct {
     /// Whether the session has MCP tools, so `call`, `list`, `search`, and
     /// `help` can find one.
     mcp_tools: bool = false,
+    /// Whether the command is a bash tool program, which may change files through
+    /// `fx tool`. Only such a program's requests get the file handler.
+    file_ops: bool = false,
 };
 
 /// One running command, registered as an owner. It ends when the command
@@ -1536,6 +1539,7 @@ const Check = struct {
             .row = row,
             .root_user_intent_context = registration.root_user_intent_context,
             .cancel = cancel,
+            .file_ops = registration.facts.file_ops,
         }) catch |err| return .{
             .capability = null,
             .authorization = .{ .deny = if (err == error.AgentEnded)
