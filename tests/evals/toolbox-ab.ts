@@ -33,7 +33,7 @@ import { startManyMcpHttpServers } from "../e2e/fixtures/mcp-many";
 import { TmuxSession } from "../e2e/tmux-helpers";
 import { requireAbsoluteExecutableBinary } from "./agent-quality-ab";
 import { CREDENTIAL_ENV_KEYS, fxChildEnv, plainEnv, runTeardown } from "./eval-helpers";
-import { DEFAULT_UPSTREAM, startRecordingProxy, type RecordedRequest } from "./prompt-cache-ab";
+import { DEFAULT_UPSTREAM, inputTotalOf, startRecordingProxy, sumOrUnknown, type RecordedRequest } from "./prompt-cache-ab";
 
 const MCP_FIXTURE = resolve(import.meta.dirname, "../e2e/fixtures/mcp-modern-stdio.mjs");
 
@@ -115,9 +115,13 @@ export interface ConversationSummary {
   toolLists: number;
   /** Bytes of the first request's tools, as JSON. */
   toolBytes: number;
-  /** Input of every request after the first, and the part read from the cache. */
-  laterInput: number;
-  laterCacheRead: number;
+  /**
+   * Input of every request after the first, and the part read from the
+   * cache; null when one of those requests did not report it.
+   */
+  laterInput: number | null;
+  laterCacheRead: number | null;
+  /** Requests whose stream reported no usage. */
   usageMissing: number;
 }
 
@@ -138,8 +142,8 @@ export function summarizeConversation(
     requests: agent.length,
     toolLists: new Set(toolLists).size,
     toolBytes: toolLists[0]?.length ?? 0,
-    laterInput: later.reduce((sum, r) => sum + (r.usage ? r.usage.noCache + r.usage.cacheRead + r.usage.cacheWrite : 0), 0),
-    laterCacheRead: later.reduce((sum, r) => sum + (r.usage?.cacheRead ?? 0), 0),
+    laterInput: sumOrUnknown(later.map((r) => (r.usage ? inputTotalOf(r.usage) : null))),
+    laterCacheRead: sumOrUnknown(later.map((r) => r.usage?.cacheRead ?? null)),
     usageMissing: agent.filter((r) => r.usage === null).length,
   };
 }
@@ -147,14 +151,16 @@ export function summarizeConversation(
 /**
  * Why a conversation is no evidence for the comparison: the proxy saw no
  * request of the main agent, so the task never ran there, or a request's
- * stream reported no usage, so its cache numbers are unknown. Empty when it
- * is evidence.
+ * stream reported no usage, or a later request left out its input or cache
+ * reads, so its cache numbers are unknown. Empty when it is evidence.
  */
 export function missingEvidence(summary: ConversationSummary): string[] {
   const missing: string[] = [];
   if (summary.requests === 0) missing.push("no main-agent request reached the proxy");
   if (summary.usageMissing > 0) {
     missing.push(`${summary.usageMissing} main-agent request${summary.usageMissing === 1 ? "" : "s"} reported no usage`);
+  } else if (summary.laterInput === null || summary.laterCacheRead === null) {
+    missing.push("a later main-agent request did not report its input or cache reads");
   }
   return missing;
 }
@@ -178,10 +184,11 @@ export interface SideTotals {
   answersRight: number;
   /** Conversations whose main agent sent more than one tool list. */
   toolsChanged: number;
-  laterInput: number;
-  laterCacheRead: number;
+  /** Null when a conversation's later input or cache reads are unknown. */
+  laterInput: number | null;
+  laterCacheRead: number | null;
   /** The part of later input not read from the cache. */
-  laterUncached: number;
+  laterUncached: number | null;
   requests: number;
   manyRequests: number;
   /**
@@ -193,8 +200,8 @@ export interface SideTotals {
 
 export function sideTotals(summaries: ConversationSummary[], side: string): SideTotals {
   const rows = summaries.filter((s) => s.side === side);
-  const laterInput = rows.reduce((sum, s) => sum + s.laterInput, 0);
-  const laterCacheRead = rows.reduce((sum, s) => sum + s.laterCacheRead, 0);
+  const laterInput = sumOrUnknown(rows.map((s) => s.laterInput));
+  const laterCacheRead = sumOrUnknown(rows.map((s) => s.laterCacheRead));
   const askBytes = rows.filter((s) => s.task !== "added").map((s) => s.toolBytes);
   return {
     side,
@@ -203,7 +210,7 @@ export function sideTotals(summaries: ConversationSummary[], side: string): Side
     toolsChanged: rows.filter((s) => s.toolLists > 1).length,
     laterInput,
     laterCacheRead,
-    laterUncached: laterInput - laterCacheRead,
+    laterUncached: laterInput === null || laterCacheRead === null ? null : laterInput - laterCacheRead,
     requests: rows.reduce((sum, s) => sum + s.requests, 0),
     manyRequests: rows.filter((s) => s.task === "many").reduce((sum, s) => sum + s.requests, 0),
     toolBytes: { min: askBytes.length ? Math.min(...askBytes) : 0, max: askBytes.length ? Math.max(...askBytes) : 0 },
