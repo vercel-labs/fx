@@ -595,6 +595,7 @@ pub fn Bindings(comptime App: type) type {
                 .format_tool_execution_error = agentFormatToolExecutionError,
                 .record_tool_call_rejected = agentRecordToolCallRejected,
                 .record_tool_call_failed = agentRecordToolCallFailed,
+                .note_steering_replaced_request = agentNoteSteeringReplacedRequest,
                 .report_usage = agentReportUsage,
                 .report_inner_tool_usage = agentReportInnerToolUsage,
                 .diff_marker_styles = .{
@@ -1323,6 +1324,10 @@ pub fn Bindings(comptime App: type) type {
                 .chat = traceChatOfContext(ctx),
                 .call_id = call.id,
             });
+        }
+
+        fn agentNoteSteeringReplacedRequest(_: *anyopaque, turn_id: u64, step_id: u64, subagent_id: u64) void {
+            diagnostics.markNetworkCallReplacedBySteering(turn_id, step_id, subagent_id);
         }
 
         fn agentRecordToolCallFailed(

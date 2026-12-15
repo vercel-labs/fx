@@ -1086,7 +1086,7 @@ const StepCancel = struct {
         self.resend.drop();
         // The cancel that ended this step's request was the steering's, and the turn goes on with it, so the trace
         // reads the request as replaced, not failed.
-        diagnostics.markNetworkCallReplacedBySteering(self.step_ctx.turn_id, self.step_ctx.step_id, self.step_ctx.subagent_id);
+        if (self.deps.note_steering_replaced_request) |note| note(self.deps.ctx, self.step_ctx.turn_id, self.step_ctx.step_id, self.step_ctx.subagent_id);
         return true;
     }
 

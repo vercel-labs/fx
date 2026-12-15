@@ -372,27 +372,22 @@ pub fn markReplacedBySteering(turn_id: u64, step_id: u64, subagent_id: u64) void
     dropKeptFailure(slot);
 }
 
-/// Removes `call`'s copy from the kept failures, keeping the others in order.
+/// Removes `call`'s copy from the kept failures, keeping the others in order. It shifts the newer ones back in
+/// place: a copy of the ring would hold 32 calls, more than the WebAssembly core's memory limit leaves room for.
 fn dropKeptFailure(call: *const NetworkCall) void {
-    var kept: [failure_ring_capacity]NetworkCall = undefined;
-    var count: usize = 0;
-    var dropped = false;
+    const oldest = (failures_head + failure_ring_capacity - failures_stored) % failure_ring_capacity;
     var offset: usize = 0;
-    while (offset < failures_stored) : (offset += 1) {
-        const entry = failures[(failures_head + failure_ring_capacity - failures_stored + offset) % failure_ring_capacity];
-        if (!dropped and entry.started_at_ms == call.started_at_ms and entry.turn_id == call.turn_id and
-            entry.step_id == call.step_id and entry.subagent_id == call.subagent_id)
-        {
-            dropped = true;
-            continue;
-        }
-        kept[count] = entry;
-        count += 1;
+    const found = while (offset < failures_stored) : (offset += 1) {
+        const entry = &failures[(oldest + offset) % failure_ring_capacity];
+        if (entry.started_at_ms == call.started_at_ms and entry.turn_id == call.turn_id and
+            entry.step_id == call.step_id and entry.subagent_id == call.subagent_id) break offset;
+    } else return;
+    var index = found;
+    while (index + 1 < failures_stored) : (index += 1) {
+        failures[(oldest + index) % failure_ring_capacity] = failures[(oldest + index + 1) % failure_ring_capacity];
     }
-    if (!dropped) return;
-    @memcpy(failures[0..count], kept[0..count]);
-    failures_stored = count;
-    failures_head = count % failure_ring_capacity;
+    failures_stored -= 1;
+    failures_head = (failures_head + failure_ring_capacity - 1) % failure_ring_capacity;
 }
 
 fn addEvictedTurn(stats: *LifetimeStats, _: void) void {
