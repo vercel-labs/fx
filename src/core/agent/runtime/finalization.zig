@@ -9,6 +9,8 @@ const lifecycle_runtime = @import("lifecycle.zig");
 const telemetry = @import("telemetry.zig");
 const worker_runtime = @import("../worker_runtime.zig");
 const agent_frame = @import("../../shared/agent_frame.zig");
+const recovery_prompt = @import("../../shared/recovery_prompt.zig");
+const continuation = @import("../../continuation/continuation.zig");
 
 const Allocator = std.mem.Allocator;
 const AgentRuntimeDeps = deps_mod.AgentRuntimeDeps;
@@ -105,9 +107,14 @@ pub const TurnFinalizationGuard = struct {
     }
 
     /// Notes whether a monitor's event opened the turn, from the prompt
-    /// that begins it.
+    /// that begins it, and, for a resumed turn, whether every message that
+    /// joined it before the stop was a monitor's event too.
     pub fn noteOpeningPrompt(self: *TurnFinalizationGuard, job: QueuedPrompt) void {
         self.monitor_events_only = isMonitorEvent(job.author, job.prompt);
+        const checkpoint = job.resumed.checkpoint orelse return;
+        for (checkpoint.execution.steering) |saved| {
+            if (joinedFromSomeoneElse(saved.text)) self.monitor_events_only = false;
+        }
     }
 
     /// Notes the messages that joined the turn at a boundary.
@@ -349,6 +356,17 @@ pub const TurnFinalizationGuard = struct {
 /// monitor's frame, which fx writes itself.
 fn isMonitorEvent(author: types.MessageAuthor, prompt: []const u8) bool {
     return author == .child and agent_frame.monitorHeaderLen(prompt) != null;
+}
+
+/// Whether saved steering `text` is a message from the person or another
+/// agent. A saved turn keeps no author, so a monitor's event is known by its
+/// frame alone, as the restored turn shows it to the model. An empty boundary
+/// mark, fx's prompt to a stalled turn, and its resume notice are fx's own.
+fn joinedFromSomeoneElse(text: []const u8) bool {
+    if (text.len == 0) return false;
+    if (recovery_prompt.fromSaved(text) != null) return false;
+    if (std.mem.eql(u8, text, continuation.resume_notice)) return false;
+    return agent_frame.monitorHeaderLen(text) == null;
 }
 
 test "only a message in a monitor's frame from fx counts as a monitor's event" {
