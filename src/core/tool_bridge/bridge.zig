@@ -157,6 +157,9 @@ pub const Registration = struct {
     variables: [2]command_runner.EnvironmentVariable = undefined,
     /// What `hello` and `info` answer, with owned copies of the strings.
     facts: Facts = .{},
+    /// The usage of this command's bridged searches. The bash call reads it
+    /// when its program ends, and a search finishing later counts for no call.
+    usage: capability_mod.UsageTotal = .{},
 
     /// The variables a command needs to reach the bridge as this owner.
     /// Valid while the command runs or a shell call follows it.
@@ -1543,6 +1546,7 @@ const Check = struct {
             .root_user_intent_context = registration.root_user_intent_context,
             .cancel = cancel,
             .file_ops = registration.facts.file_ops,
+            .usage = &registration.usage,
         }) catch |err| return .{
             .capability = null,
             .authorization = .{ .deny = if (err == error.AgentEnded)

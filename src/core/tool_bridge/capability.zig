@@ -235,7 +235,52 @@ pub const Opening = struct {
     /// Whether the request's command is a bash tool program, which may change
     /// files through `fx tool` (`Facts.file_ops`).
     file_ops: bool = false,
+    /// The total of the command's bridged searches, which the bash call reads
+    /// when its program ends. Null when no bash call takes the usage.
+    usage: ?*UsageTotal = null,
 };
+
+/// The usage a bash program's bridged searches spent, summed as each one
+/// finishes. The bridge serves each request on its own thread, so each add
+/// takes the lock.
+pub const UsageTotal = struct {
+    lock: std.Io.Mutex = .init,
+    total: ?types.ToolUsage = null,
+
+    pub fn add(self: *UsageTotal, spent: types.ToolUsage) void {
+        const io = io_mod.getIo();
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        self.total = sumUsage(self.total, spent);
+    }
+
+    pub fn read(self: *UsageTotal) ?types.ToolUsage {
+        const io = io_mod.getIo();
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        return self.total;
+    }
+};
+
+/// The sum of two usage totals, where a null one counts as nothing.
+pub fn sumUsage(total: ?types.ToolUsage, spent: types.ToolUsage) types.ToolUsage {
+    var sum = total orelse types.ToolUsage{};
+    sum.input_tokens += spent.input_tokens;
+    sum.output_tokens += spent.output_tokens;
+    sum.web_search_requests += spent.web_search_requests;
+    return sum;
+}
+
+test "a usage total sums its adds, and reads nothing until one" {
+    var total: UsageTotal = .{};
+    try std.testing.expect(total.read() == null);
+    total.add(.{ .input_tokens = 5, .output_tokens = 7, .web_search_requests = 1 });
+    total.add(.{ .input_tokens = 2, .output_tokens = 3 });
+    const sum = total.read().?;
+    try std.testing.expectEqual(@as(u64, 7), sum.input_tokens);
+    try std.testing.expectEqual(@as(u64, 10), sum.output_tokens);
+    try std.testing.expectEqual(@as(u32, 1), sum.web_search_requests);
+}
 
 /// The permission check and call of one request, as `AgentCapability.open`
 /// built them.

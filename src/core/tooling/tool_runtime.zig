@@ -1046,7 +1046,7 @@ fn executeRegisteredTool(
     var mcp_progress_bridge = McpProgressBridge{ .ctx = ctx };
     var mcp_execution_error: ?anyerror = null;
     var dispatch_metadata: DispatchMetadata = .{};
-    var bridge_usage = BridgeUsage{ .total = &dispatch_metadata.inner_usage };
+    var bridge_usage: BridgeUsage = .{};
     var subagent_provider = SubagentProviderState{
         .runtime = ctx,
         .call = call,
@@ -1144,6 +1144,7 @@ fn executeRegisteredTool(
         completion
     else
         toolExecutionResultFromDispatch(dispatched, dispatch_metadata);
+    if (bridge_usage.read()) |bridged| execution.inner_usage = mcp_call_capability.sumUsage(execution.inner_usage, bridged);
     execution.model_output = dispatched.body;
     if (execution.display_output == null) {
         execution.display_output = dispatched.display_output orelse dispatch_metadata.display_output;
@@ -1193,21 +1194,7 @@ const McpCallBridgeState = struct {
 /// The usage a bash call's bridged searches add to. The bridge serves each request
 /// on its own thread while the bash call waits, so each add takes the lock. The
 /// bash call reads the total only after its bridge calls have finished.
-const BridgeUsage = struct {
-    lock: std.Io.Mutex = .init,
-    total: *?types.ToolUsage,
-
-    fn add(self: *BridgeUsage, spent: types.ToolUsage) void {
-        const io = io_mod.getIo();
-        self.lock.lockUncancelable(io);
-        defer self.lock.unlock(io);
-        var sum = self.total.* orelse types.ToolUsage{};
-        sum.input_tokens += spent.input_tokens;
-        sum.output_tokens += spent.output_tokens;
-        sum.web_search_requests += spent.web_search_requests;
-        self.total.* = sum;
-    }
-};
+const BridgeUsage = mcp_call_capability.UsageTotal;
 
 fn authorizeBridgeBashTool(
     raw: *anyopaque,
@@ -1321,7 +1308,7 @@ pub const BridgeContext = struct {
 /// surface's `AgentCapability.open` returns it.
 pub fn openBridgeRequest(arena: Allocator, built: BridgeContext, opening: mcp_call_capability.Opening) Allocator.Error!mcp_call_capability.Capability {
     const state = try arena.create(McpCallBridgeState);
-    state.* = .{ .runtime = built.ctx, .prompt_later = built.prompt_later, .file_ops = opening.file_ops };
+    state.* = .{ .runtime = built.ctx, .prompt_later = built.prompt_later, .file_ops = opening.file_ops, .usage = opening.usage };
     state.runtime.output_chunk_lifecycle_id = if (opening.row) |target| target.shell_call else null;
     state.runtime.output_chunk_presentation_group_id = if (opening.row) |target| target.group else null;
     state.runtime.root_user_intent_context = opening.root_user_intent_context;
