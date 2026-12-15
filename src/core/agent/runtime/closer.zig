@@ -183,6 +183,7 @@ var host_finish: std.atomic.Value(?Finish) = .init(null);
 
 /// Set by `start` on the host's main thread, and read only there.
 var started = false;
+var thread_for_test: ?std.Thread = null;
 
 const hold_poll_ms: u64 = 50;
 var held_claims_for_test: std.atomic.Value(u32) = .init(0);
@@ -490,7 +491,7 @@ pub fn start(finish: Finish) bool {
         _ = std.c.close(wake[1]);
         return false;
     };
-    thread.detach();
+    if (builtin.is_test) thread_for_test = thread else thread.detach();
     host_finish.store(finish, .release);
     wake_write.store(wake[1], .release);
     started = true;
@@ -654,6 +655,11 @@ pub fn resetForTest() void {
     if (comptime !builtin.is_test) @compileError("resetForTest is test-only");
     const write_end = wake_write.swap(-1, .seq_cst);
     if (write_end >= 0) _ = std.c.close(write_end);
+    // A wake already in the pipe can still reach the previous test's callbacks and counters.
+    if (thread_for_test) |thread| {
+        thread.join();
+        thread_for_test = null;
+    }
     host_finish.store(null, .seq_cst);
     exit_finish.store(null, .seq_cst);
     exit_began.store(false, .seq_cst);
@@ -923,6 +929,17 @@ test "a host's exit that finishes in time saves and stops itself and is never cu
     waitForCount(&exit_watches_left_for_test, 1);
     try std.testing.expectEqual(@as(u32, 0), TestExitFinish.calls.load(.seq_cst));
     handler(.INT);
+    try std.testing.expectEqual(@as(u32, 1), TestFinish.calls.load(.seq_cst));
+}
+
+test "resetForTest waits for a pending close before clearing the host's finish" {
+    resetAll();
+    defer resetAll();
+    try std.testing.expect(start(TestFinish.finish));
+    beginExit(TestExitFinish.finish, null);
+    handler(.INT);
+    resetForTest();
+    try std.testing.expectEqual(@as(u32, 1), TestExitFinish.calls.load(.seq_cst));
     try std.testing.expectEqual(@as(u32, 1), TestFinish.calls.load(.seq_cst));
 }
 
