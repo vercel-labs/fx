@@ -2054,7 +2054,12 @@ pub fn Runtime(comptime App: type) type {
                         // its own. The status line returns to normal activity.
                         const was_waiting_for_sign_in = app.shell.worker_status_state().waitsForSignIn();
                         const was_waiting = app.shell.worker_status_state().waitsForUser();
-                        if (comptime @hasDecl(@TypeOf(agent.worker), "noteRecoveryStatusShown")) agent.worker.noteRecoveryStatusShown();
+                        // A stale `.need_user` tick queued before the person's
+                        // answer must not mark the answer read; the worker's
+                        // next non-waiting status (such as `.retrying`) does.
+                        if (status.kind != .need_user) {
+                            if (comptime @hasDecl(@TypeOf(agent.worker), "noteRecoveryStatusShown")) agent.worker.noteRecoveryStatusShown();
+                        }
                         if (status.kind == .recovered or status.kind == .failed) {
                             _ = app.shell.worker_status_state().clear_route_recovery();
                         } else {
@@ -2416,8 +2421,11 @@ pub fn Runtime(comptime App: type) type {
 
         fn resetStream(app: *App, agent: *AppAgent, clear_route_recovery: bool) void {
             agent.stream = .{};
-            if (clear_route_recovery and app.shell.worker_status_state().clear()) {
-                app.shell.render_requests.request(.footer);
+            if (clear_route_recovery) {
+                if (comptime @hasDecl(@TypeOf(agent.worker), "noteRecoveryStatusShown")) agent.worker.noteRecoveryStatusShown();
+                if (app.shell.worker_status_state().clear()) {
+                    app.shell.render_requests.request(.footer);
+                }
             }
             app.shell.resetCommandOutputDisplay(app.alloc, "worker inactive");
         }

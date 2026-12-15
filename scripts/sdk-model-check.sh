@@ -32,6 +32,7 @@ parts=(
   "3|bun tests/tla/drivers/drive.mjs handoff --walks 25 --seed 7"
   "3|bun tests/tla/drivers/drive.mjs leased --walks 40 --seed 12"
   "3|bun tests/tla/drivers/drive.mjs leased --walks 20 --seed 12 --lease-lag 150"
+  "3|bun tests/tla/drivers/drive.mjs leased --walks 5 --seed 12 --lease-lag 230"
   "3|bun tests/tla/drivers/drive.mjs queue --walks 40 --seed 4"
   # Part 4: PromptIntake, ImageStore, AgentRouting, TenantIsolation, and IdRetention.
   "4|bun tests/tla/drivers/drive-intake.mjs --walks 60 --seed 1"

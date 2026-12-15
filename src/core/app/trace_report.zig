@@ -167,9 +167,9 @@
 //!   `web_search` or `web_fetch_target`), `provider` (model calls only: the
 //!   provider the call went to, `gateway`, `google`, `codex`, `grok`, or a
 //!   custom connection's id), `source`, `error`, `status`, `duration_ms`,
-//!   `response_bytes`, `input_tokens`, `output_tokens`, `web_search_requests`
-//!   (web search calls
-//!   only), `stop_reason`, `provider_stop_reason`, `turn_id`, `step_id`, and
+//!   `response_bytes`, `input_tokens` and `output_tokens` (each left out when
+//!   the reply reported no usage, so 0 is a reported zero),
+//!   `web_search_requests` (web search calls only), `stop_reason`, `provider_stop_reason`, `turn_id`, `step_id`, and
 //!   the masked `gateway_error`, `gateway_schema`, and `request_shape`. A
 //!   gateway call that got a provider result also has `generation_id` (the
 //!   gateway's ID for the generation), `served_by` (the provider that served
@@ -2335,8 +2335,8 @@ noinline fn writeNetworkCallFields(r: *Records, call: *const diagnostics.Network
         .status = nzU64(call.status),
         .duration_ms = call.duration_ms,
         .response_bytes = call.response_bytes,
-        .input_tokens = call.input_tokens,
-        .output_tokens = call.output_tokens,
+        .input_tokens = optU64(if (call.input_tokens) |t| @as(u64, t) else null),
+        .output_tokens = optU64(if (call.output_tokens) |t| @as(u64, t) else null),
         .cache_read_tokens = optU64(if (call.cache_read_tokens) |t| @as(u64, t) else null),
         .cache_write_tokens = optU64(if (call.cache_write_tokens) |t| @as(u64, t) else null),
         .first_output_ms = optU64(if (call.first_output_ms) |ms| @as(u64, ms) else null),
@@ -7433,7 +7433,16 @@ test "trace network calls keep web search counts, stop reasons, and schema diagn
     search.setModel("gateway/native-search-worker");
     search.setTerminalStopReason("max_tokens");
     diagnostics.recordNetworkCall(search);
-    var stopped: diagnostics.NetworkCall = .{ .started_at_ms = 3500, .duration_ms = 9, .status = 200, .cache_read_tokens = 7_000, .cache_write_tokens = 0, .first_output_ms = 6 };
+    var stopped: diagnostics.NetworkCall = .{
+        .started_at_ms = 3500,
+        .duration_ms = 9,
+        .status = 200,
+        .input_tokens = 0,
+        .output_tokens = 0,
+        .cache_read_tokens = 7_000,
+        .cache_write_tokens = 0,
+        .first_output_ms = 6,
+    };
     stopped.setModel("google/gemini-4-argon");
     stopped.setTerminalStopReason("other");
     stopped.setProviderStopReason("UNEXPECTED_TOOL_CALL");
@@ -7485,6 +7494,10 @@ test "trace network calls keep web search counts, stop reasons, and schema diagn
     try std.testing.expectEqual(@as(i64, 7_000), try testInt(second, "cache_read_tokens"));
     try std.testing.expectEqual(@as(i64, 0), try testInt(second, "cache_write_tokens"));
     try std.testing.expectEqual(@as(i64, 6), try testInt(second, "first_output_ms"));
+    // A reported zero stays zero, and a reply that reported no usage leaves
+    // the token counts out.
+    try std.testing.expectEqual(@as(i64, 0), try testInt(second, "input_tokens"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(second, "output_tokens"));
     // A call whose reply reported no cache use and streamed nothing leaves
     // the three fields out.
     try expectAbsent(first, "cache_read_tokens");
@@ -7496,6 +7509,8 @@ test "trace network calls keep web search counts, stop reasons, and schema diagn
     try std.testing.expectEqual(@as(i64, 12), try testInt(third, "turn_id"));
     try std.testing.expectEqual(@as(i64, 34), try testInt(third, "step_id"));
     try std.testing.expectEqual(@as(i64, 91), try testInt(third, "response_bytes"));
+    try expectAbsent(third, "input_tokens");
+    try expectAbsent(third, "output_tokens");
     try std.testing.expectEqualStrings("Invalid input", try testString(third, "gateway_error"));
     try std.testing.expectEqualStrings("path=prompt.0.content expected=string received=array", try testString(third, "gateway_schema"));
     try expectStartsWith(try testString(third, "request_shape"), "bytes=123 prompt_count=1 prompt.0 role=system content=array");
@@ -9955,7 +9970,7 @@ test "golden byte-exact JSONL for trace_report record emitters" {
             "{{\"type\":\"compaction_event\",\"at\":\"2023-11-14T22:13:20.500Z\",\"at_ms\":1700000000500,\"sequence\":7,\"event\":\"summary_transport_failed\",\"turn_id\":3,\"step_id\":2,\"subagent_id\":5,\"failed\":true,\"detail\":\"timeout on web\",\"truncated\":false}}\n" ++
             "{{\"type\":\"interrupted_turn\",\"in_flight_tool\":\"shell\",\"in_flight_args\":\"{{\\\"cmd\\\":\\\"echo ok\\\"}}\",\"in_flight_args_bytes\":17,\"completed_tools\":[\"read_file\",\"shell\"]}}\n" ++
             "{{\"type\":\"network_call\",\"at\":\"2023-11-14T22:13:21.000Z\",\"at_ms\":1700000001000,\"model\":\"openai/gpt-5\",\"kind\":\"gateway\",\"provider\":\"gateway\",\"source\":\"subagent\",\"subagent_id\":9,\"error\":\"HttpError\",\"status\":502,\"duration_ms\":420,\"response_bytes\":2048,\"input_tokens\":1200,\"output_tokens\":300,\"cache_read_tokens\":500,\"cache_write_tokens\":100,\"first_output_ms\":85,\"web_search_requests\":2,\"stop_reason\":\"error\",\"provider_stop_reason\":\"server_error\",\"turn_id\":4,\"step_id\":1,\"generation_id\":\"gen_abc\",\"served_by\":\"edge-1\",\"effort\":\"high\",\"gateway_error\":\"bad gateway\",\"gateway_schema\":\"missing field\",\"request_shape\":\"messages=2\"}}\n" ++
-            "{{\"type\":\"network_call\",\"model\":\"openai/gpt-5\",\"kind\":\"gateway\",\"source\":\"parent\",\"duration_ms\":0,\"response_bytes\":0,\"input_tokens\":0,\"output_tokens\":0}}\n" ++
+            "{{\"type\":\"network_call\",\"model\":\"openai/gpt-5\",\"kind\":\"gateway\",\"source\":\"parent\",\"duration_ms\":0,\"response_bytes\":0}}\n" ++
             "{{\"type\":\"sign_in_event\",\"at\":\"2023-11-14T22:13:22.000Z\",\"at_ms\":1700000002000,\"sequence\":11,\"event\":\"refresh\",\"failed\":false,\"truncated\":false}}\n" ++
             "{{\"type\":\"model_catalog_event\",\"at\":\"2023-11-14T22:13:22.500Z\",\"at_ms\":1700000002500,\"sequence\":12,\"event\":\"load\",\"failed\":true,\"detail\":\"offline\",\"truncated\":true}}\n" ++
             "{{\"type\":\"tool_call\",\"at\":\"2023-11-14T22:13:23.000Z\",\"at_ms\":1700000003000,\"name\":\"read_file\",\"outcome\":\"succeeded\",\"duration_ms\":15,\"source\":\"parent\",\"call_id\":\"call_1\",\"args\":\"{{\\\"path\\\":\\\"a.txt\\\"}}\",\"args_bytes\":16,\"result_preview\":\"hello world\",\"result_bytes\":23,\"outcomes\":{{\"succeeded\":4,\"rejected\":1,\"command_failed\":0,\"tool_failed\":0,\"runtime_failed\":0}}}}\n" ++
