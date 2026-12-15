@@ -1,0 +1,83 @@
+# bash completion for fx. Load it with:
+#   eval "$(fx completion bash)"
+# bash 3.2, the macOS default, loads nothing through source <(...).
+
+_fx_words() {
+    case "$1" in
+@@WORDS@@    esac
+}
+
+_fx_flags() {
+    case "$1" in
+@@FLAGS@@    esac
+}
+
+_fx_values() {
+    case "$1" in
+@@VALUES@@    esac
+}
+
+_fx_takes_value() {
+    case "$1" in
+        @@TAKES_VALUE@@) return 0 ;;
+    esac
+    return 1
+}
+
+_fx_takes_key() {
+    case "$1" in
+        @@TAKES_KEY@@) return 0 ;;
+    esac
+    return 1
+}
+
+_fx_keys='@@KEYS@@'
+
+_fx_takes_settable_key() {
+    case "$1" in
+        @@TAKES_SETTABLE_KEY@@) return 0 ;;
+    esac
+    return 1
+}
+
+_fx_settable_keys='@@SETTABLE_KEYS@@'
+
+_fx() {
+    local cur="${COMP_WORDS[COMP_CWORD]}" prev='' path='' word words i extra=0 skip=0
+    (( COMP_CWORD > 0 )) && prev="${COMP_WORDS[COMP_CWORD-1]}"
+    for (( i = 1; i < COMP_CWORD; i++ )); do
+        word="${COMP_WORDS[i]}"
+        if (( skip )); then skip=0; continue; fi
+        case "$word" in
+            --*=*) continue ;;
+            -*) _fx_takes_value "$word" && skip=1; continue ;;
+        esac
+        words=" $(_fx_words "$path") "
+        if (( extra == 0 )) && [[ "$words" == *" $word "* ]]; then
+            path="${path:+$path }$word"
+        else
+            extra=$((extra + 1))
+        fi
+    done
+    COMPREPLY=()
+    if (( skip )); then
+        words="$(_fx_values "$prev")"
+        [[ -n "$words" ]] && COMPREPLY=($(compgen -W "$words" -- "$cur"))
+        return 0
+    fi
+    if [[ "$cur" == -* ]]; then
+        COMPREPLY=($(compgen -W "$(_fx_flags "$path")" -- "$cur"))
+        return 0
+    fi
+    (( extra > 0 )) && return 0
+    if _fx_takes_settable_key "$path"; then
+        COMPREPLY=($(compgen -W "$_fx_settable_keys" -- "$cur"))
+    elif _fx_takes_key "$path"; then
+        COMPREPLY=($(compgen -W "$_fx_keys" -- "$cur"))
+    else
+        COMPREPLY=($(compgen -W "$(_fx_words "$path")" -- "$cur"))
+    fi
+    return 0
+}
+
+complete -o default -F _fx fx

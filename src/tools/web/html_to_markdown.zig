@@ -1,4 +1,5 @@
 const std = @import("std");
+const packed_words = @import("../../core/shared/packed_words.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -485,46 +486,41 @@ fn decodeNumericEntity(entity: []const u8) ?u21 {
     return value;
 }
 
+const named_entities = packed_words.packPairs(.{
+    .{ "amp", "&" },
+    .{ "lt", "<" },
+    .{ "gt", ">" },
+    .{ "quot", "\"" },
+    .{ "apos", "'" },
+    .{ "nbsp", " " },
+    .{ "copy", "©" },
+    .{ "reg", "®" },
+    .{ "trade", "™" },
+    .{ "mdash", "—" },
+    .{ "ndash", "–" },
+    .{ "hellip", "…" },
+    .{ "lsquo", "‘" },
+    .{ "rsquo", "’" },
+    .{ "ldquo", "“" },
+    .{ "rdquo", "”" },
+    .{ "laquo", "«" },
+    .{ "raquo", "»" },
+    .{ "times", "×" },
+    .{ "divide", "÷" },
+    .{ "bull", "•" },
+    .{ "middot", "·" },
+    .{ "sect", "§" },
+    .{ "para", "¶" },
+    .{ "deg", "°" },
+    .{ "plusmn", "±" },
+    .{ "euro", "€" },
+    .{ "pound", "£" },
+    .{ "yen", "¥" },
+    .{ "cent", "¢" },
+});
+
 fn namedEntity(entity: []const u8) ?[]const u8 {
-    const entries = [_]struct {
-        name: []const u8,
-        value: []const u8,
-    }{
-        .{ .name = "amp", .value = "&" },
-        .{ .name = "lt", .value = "<" },
-        .{ .name = "gt", .value = ">" },
-        .{ .name = "quot", .value = "\"" },
-        .{ .name = "apos", .value = "'" },
-        .{ .name = "nbsp", .value = " " },
-        .{ .name = "copy", .value = "©" },
-        .{ .name = "reg", .value = "®" },
-        .{ .name = "trade", .value = "™" },
-        .{ .name = "mdash", .value = "—" },
-        .{ .name = "ndash", .value = "–" },
-        .{ .name = "hellip", .value = "…" },
-        .{ .name = "lsquo", .value = "‘" },
-        .{ .name = "rsquo", .value = "’" },
-        .{ .name = "ldquo", .value = "“" },
-        .{ .name = "rdquo", .value = "”" },
-        .{ .name = "laquo", .value = "«" },
-        .{ .name = "raquo", .value = "»" },
-        .{ .name = "times", .value = "×" },
-        .{ .name = "divide", .value = "÷" },
-        .{ .name = "bull", .value = "•" },
-        .{ .name = "middot", .value = "·" },
-        .{ .name = "sect", .value = "§" },
-        .{ .name = "para", .value = "¶" },
-        .{ .name = "deg", .value = "°" },
-        .{ .name = "plusmn", .value = "±" },
-        .{ .name = "euro", .value = "€" },
-        .{ .name = "pound", .value = "£" },
-        .{ .name = "yen", .value = "¥" },
-        .{ .name = "cent", .value = "¢" },
-    };
-    for (entries) |entry| {
-        if (std.mem.eql(u8, entity, entry.name)) return entry.value;
-    }
-    return null;
+    return packed_words.lookup(&named_entities, entity);
 }
 
 test "web_fetch converts representative html to bounded markdown" {

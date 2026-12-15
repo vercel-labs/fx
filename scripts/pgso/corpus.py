@@ -8,22 +8,43 @@ import os
 import pathlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 
-from scripts.pgso.model import PgsoError, sha256_file
+from scripts import child_process
+from scripts.pgso.model import (
+    PgsoError,
+    checked_is_dir,
+    checked_is_file,
+    copy_executable,
+    copy_notes,
+    is_scenario_name,
+    make_folder,
+    matching_names,
+    missing_or_empty,
+    path_error,
+    present,
+    raw_profiles,
+    read_sha256,
+    remove_file,
+    resolved,
+    sha256_file,
+)
 from scripts.pgso.pipeline import keep_startup_profile, merge_profile_batch
-from scripts.pgso.runner import CommandResult, hermetic_environment, run_checked
+from scripts.zig_imports import display
+from scripts.pgso.runner import CommandFailed, CommandResult, PipelineCancelled, display_line, emit_progress, entry_text, error_with_notes, hermetic_environment, run_checked, show, show_result
 
 
 REQUIRED_DIRECT_COMMANDS = (
     ("help",),
     ("--version",),
     ("status", "--json"),
-    ("doctor", "--json"),
+    ("doctor", "--all", "--json"),
     ("sessions", "--json"),
 )
 MAX_PROFILE_RUNS = 100
@@ -115,10 +136,30 @@ class CorpusResult:
     results: tuple[ScenarioResult, ...]
 
 
+CONTROL_PASSED = "passes on control: possible PGSO fault"
+CONTROL_FAILED = "fails on control too: not a PGSO fault"
+
+
+@dataclasses.dataclass(frozen=True)
+class ControlCheck:
+    """One more run, on the ReleaseSafe control binary, of the scenario that
+    failed on the candidate, to tell a PGSO fault from a plain failure. It
+    only explains the failure: the scenario has failed either way."""
+
+    scenario: str
+    # "passed" or "failed" on the control; "not_run" when the run could not
+    # start, such as a missing control binary; "cancelled" by a signal.
+    status: str
+    verdict: str
+    elapsed_seconds: float
+    error: str | None = None
+
+
 class CorpusRunError(PgsoError):
     def __init__(self, message: str, result: CorpusResult) -> None:
         super().__init__(message)
         self.result = result
+        self.control_check: ControlCheck | None = None
 
 
 def _mapping(value: object, label: str) -> Mapping[str, object]:
@@ -154,15 +195,21 @@ def _string_sequence(
 
 
 def _resolve_cwd(repo_root: pathlib.Path, cwd: str) -> pathlib.Path:
-    repo_root = repo_root.resolve()
-    resolved = (repo_root / cwd).resolve()
+    repo_root = resolved(repo_root, "repository root")
+    # A symlink loop is RuntimeError on Python 3.12 (`resolved`).
+    resolved_cwd = resolved(repo_root / cwd, "scenario cwd")
     try:
-        resolved.relative_to(repo_root)
+        resolved_cwd.relative_to(repo_root)
     except ValueError as error:
         raise PgsoError(f"scenario cwd escapes repository: {cwd}") from error
-    if not resolved.is_dir():
+    try:
+        found = checked_is_dir(resolved_cwd)
+    except OSError as error:
+        # A folder that is there and cannot be checked is not a missing one.
+        raise PgsoError(f"could not read scenario cwd: {path_error(resolved_cwd, error)}") from error
+    if not found:
         raise PgsoError(f"scenario cwd does not exist: {cwd}")
-    return resolved
+    return resolved_cwd
 
 
 def _is_live_test(test_file: str) -> bool:
@@ -179,7 +226,7 @@ def _parse_scenario(
     values.update(_mapping(raw, "scenario"))
 
     name = values.get("name")
-    if not isinstance(name, str) or re.fullmatch(r"[a-z0-9][a-z0-9-]*", name) is None:
+    if not is_scenario_name(name):
         raise PgsoError(f"invalid scenario name: {name!r}")
     argv = _string_sequence(values.get("argv"), f"scenario {name} argv")
 
@@ -217,12 +264,11 @@ def _parse_scenario(
         )
 
     timeout_seconds = values.get("timeout_seconds")
-    if (
-        isinstance(timeout_seconds, bool)
-        or not isinstance(timeout_seconds, (int, float))
-        or timeout_seconds <= 0
-    ):
-        raise PgsoError(f"scenario {name} timeout must be positive")
+    try:
+        # JSON can give NaN and Infinity too.
+        child_process.check_time_limit(timeout_seconds)
+    except ValueError as error:
+        raise PgsoError(f"scenario {name} timeout_seconds: {error}") from None
     requires_tmux = values.get("requires_tmux")
     if not isinstance(requires_tmux, bool):
         raise PgsoError(f"scenario {name} requires_tmux must be a boolean")
@@ -266,7 +312,11 @@ def _parse_scenario(
         if argv != expected_argv:
             raise PgsoError(f"scenario {name} test command mismatch")
         expected_test = repo_root / "tests" / "e2e" / test_file
-        if not expected_test.is_file():
+        try:
+            found = checked_is_file(expected_test)
+        except OSError as error:
+            raise PgsoError(f"could not read E2E test file: {path_error(expected_test, error)}") from error
+        if not found:
             raise PgsoError(f"test file does not exist: {test_file}")
     if profile_runs != 1 and (
         argv[0] != "{binary}"
@@ -303,19 +353,27 @@ def _parse_scenario(
     )
 
 
+def _e2e_test_files(folder: pathlib.Path) -> set[str]:
+    """The names of the `*.test.ts` entries in `folder` (`matching_names`):
+    a locked tests/e2e is an error, not one with no test files."""
+    return matching_names(folder, "*.test.ts")
+
+
 def load_corpus(
     path: pathlib.Path,
     *,
     repo_root: pathlib.Path | None = None,
 ) -> Corpus:
-    path = path.resolve()
-    if not path.is_file():
-        raise PgsoError(f"corpus manifest does not exist: {path}")
+    path = resolved(path, "corpus manifest")
     try:
+        # A manifest in a folder without search permission is an error that
+        # names it, not a missing one (`checked_is_file`).
+        if not checked_is_file(path):
+            raise PgsoError(f"corpus manifest does not exist: {path}")
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
         raise PgsoError(f"could not read corpus manifest: {error}") from error
-    root = path.parents[2] if repo_root is None else repo_root.resolve()
+    root = path.parents[2] if repo_root is None else resolved(repo_root, "repository root")
     document = _mapping(payload, "corpus manifest")
     if document.get("version") != 1:
         raise PgsoError("unsupported corpus manifest version")
@@ -362,10 +420,11 @@ def load_corpus(
             + ", ".join(sorted(duplicated_exclusions))
         )
 
-    discovered_test_files = {
-        test_file.name
-        for test_file in (root / "tests" / "e2e").glob("*.test.ts")
-    }
+    e2e = root / "tests" / "e2e"
+    try:
+        discovered_test_files = _e2e_test_files(e2e)
+    except OSError as error:
+        raise PgsoError(f"could not read E2E test folder: {path_error(e2e, error)}") from error
     classified_test_files = set(test_files) | set(exclusions)
     unclassified = sorted(discovered_test_files - classified_test_files)
     if unclassified:
@@ -396,7 +455,7 @@ def load_corpus(
     return Corpus(
         repo_root=root,
         manifest_path=path,
-        manifest_sha256=sha256_file(path),
+        manifest_sha256=read_sha256(path, "corpus manifest"),
         scenarios=scenarios,
         intentional_exclusions=tuple(sorted(exclusions.items())),
         verification_scenarios=verification_scenarios,
@@ -408,27 +467,67 @@ def _installed_training_binary(
     corpus: Corpus,
     binary: pathlib.Path,
 ) -> Iterator[pathlib.Path]:
-    if not binary.is_file() or binary.stat().st_size == 0:
+    try:
+        missing = not checked_is_file(binary) or binary.stat().st_size == 0
+    except OSError as error:
+        raise PgsoError(f"could not read training binary: {path_error(binary, error)}") from error
+    if missing:
         raise PgsoError(f"training binary is missing or empty: {binary}")
     canonical = corpus.repo_root / "zig-out" / "bin" / "fx"
-    canonical.parent.mkdir(parents=True, exist_ok=True)
-    if canonical.is_symlink():
+    try:
+        canonical.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise PgsoError(f"could not prepare canonical training binary folder: {path_error(canonical.parent, error)}") from error
+    try:
+        linked = canonical.is_symlink()
+    except OSError as error:
+        raise PgsoError(f"could not read canonical training binary: {path_error(canonical, error)}") from error
+    if linked:
         raise PgsoError(f"canonical training binary cannot be a symlink: {canonical}")
-    if binary.resolve() == canonical.resolve():
+    if resolved(binary, "training binary") == resolved(canonical, "canonical training binary"):
         yield canonical
         return
 
     backup: pathlib.Path | None = None
     original_hash: str | None = None
-    if canonical.exists():
-        if not canonical.is_file():
+    try:
+        installed = present(canonical)
+        if installed and not checked_is_file(canonical):
             raise PgsoError(f"canonical training binary is not a file: {canonical}")
-        original_hash = sha256_file(canonical)
+        if installed:
+            original_hash = sha256_file(canonical)
+    except OSError as error:
+        raise PgsoError(f"could not read canonical training binary: {path_error(canonical, error)}") from error
+    if installed:
         backup = canonical.with_name(
             f".{canonical.name}.pgso-backup-{uuid.uuid4().hex}"
         )
-        os.replace(canonical, backup)
+        try:
+            os.replace(canonical, backup)
+        except OSError as error:
+            raise PgsoError(f"could not install training binary: {path_error(canonical, error)}") from error
 
+    try:
+        _install_training_binary(binary, canonical)
+        yield canonical
+    except BaseException as error:
+        # The first error stays the one raised; a failed restore is noted on
+        # it. Only a GeneratorExit, from close() or garbage collection,
+        # gives way: close() drops it, and its note with it.
+        try:
+            _restore_canonical_binary(canonical, backup, original_hash)
+        except PgsoError as restore_error:
+            if isinstance(error, GeneratorExit):
+                raise
+            error.add_note(str(restore_error))
+            copy_notes(restore_error, error)
+        raise
+    _restore_canonical_binary(canonical, backup, original_hash)
+
+
+def _install_training_binary(binary: pathlib.Path, canonical: pathlib.Path) -> None:
+    """Copies `binary` to `canonical` through a temporary file beside it, and
+    checks that the two hashes match."""
     try:
         with tempfile.NamedTemporaryFile(
             dir=canonical.parent,
@@ -437,21 +536,157 @@ def _installed_training_binary(
             delete=False,
         ) as temporary_file:
             temporary = pathlib.Path(temporary_file.name)
+    except OSError as error:
+        raise PgsoError(f"could not install training binary: {path_error(canonical, error)}") from error
+    try:
+        copy_executable(binary, temporary, "training binary", "canonical training binary")
         try:
-            shutil.copy2(binary, temporary)
             os.replace(temporary, canonical)
-        finally:
+        except OSError as error:
+            raise PgsoError(f"could not install training binary: {path_error(canonical, error)}") from error
+    except BaseException as error:
+        # The first error stays the one raised; a copy left behind is noted on it.
+        try:
             temporary.unlink(missing_ok=True)
-        if sha256_file(canonical) != sha256_file(binary):
-            raise PgsoError("canonical training binary hash mismatch after installation")
-        yield canonical
-    finally:
-        if canonical.is_file() or canonical.is_symlink():
-            canonical.unlink(missing_ok=True)
-        if backup is not None:
-            os.replace(backup, canonical)
-            if original_hash is None or sha256_file(canonical) != original_hash:
-                raise PgsoError("canonical training binary hash mismatch after restoration")
+        except OSError:
+            error.add_note(f"the temporary copy {display(str(temporary))} could not be removed")
+        raise
+    try:
+        # The move took the temporary file; this checks that nothing is left.
+        temporary.unlink(missing_ok=True)
+    except OSError as error:
+        raise PgsoError(f"could not install training binary: {path_error(canonical, error)}") from error
+    try:
+        installed_hash = sha256_file(canonical)
+    except OSError as error:
+        raise PgsoError(f"could not read canonical training binary: {path_error(canonical, error)}") from error
+    try:
+        binary_hash = sha256_file(binary)
+    except OSError as error:
+        raise PgsoError(f"could not read training binary: {path_error(binary, error)}") from error
+    if installed_hash != binary_hash:
+        raise PgsoError("canonical training binary hash mismatch after installation")
+
+
+def _restore_canonical_binary(
+    canonical: pathlib.Path,
+    backup: pathlib.Path | None,
+    original_hash: str | None,
+) -> None:
+    """Takes the training binary out of `canonical`. When a binary was there
+    before, `backup` holds it and it goes back, which also replaces the
+    training binary."""
+    if backup is None:
+        try:
+            # A link goes first: checked_is_file follows it to its target,
+            # which this step need not read.
+            if canonical.is_symlink() or checked_is_file(canonical):
+                canonical.unlink(missing_ok=True)
+        except OSError as error:
+            raise PgsoError(f"could not remove training binary: {path_error(canonical, error)}") from error
+        return
+    try:
+        os.replace(backup, canonical)
+    except OSError as error:
+        raise PgsoError(
+            f"could not restore canonical training binary: {path_error(canonical, error)}; "
+            f"the old binary is at {display(str(backup))}"
+        ) from error
+    try:
+        restored_hash = sha256_file(canonical)
+    except OSError as error:
+        raise PgsoError(f"could not read canonical training binary: {path_error(canonical, error)}") from error
+    if restored_hash != original_hash:
+        raise PgsoError("canonical training binary hash mismatch after restoration")
+
+
+def _tmux_sockets(tmux_dir: pathlib.Path) -> list[pathlib.Path]:
+    """The tmux sockets under `tmux_dir`, one for each server started there:
+    each real socket in `tmux_dir` and in each real folder directly in it,
+    tmux-<uid> for the default server and any other folder a test gave to
+    `tmux -S`. rmtree would remove the socket of a server left out, and the
+    server would outlive the run. A link, to a folder or to a socket, could
+    lead to a server outside it, so only a real socket in a real folder
+    counts, as in tests/e2e/ci-run-files.sh reset_tmux. Each entry is
+    checked by itself (`_entry_mode`), so a link is skipped and a link to a
+    target that cannot be read is skipped too. A folder that cannot be
+    listed or searched is an error that names it. A folder that is not
+    there, or is gone before it is listed, has no servers."""
+    sockets, failure = _found_tmux_sockets(tmux_dir)
+    if failure is not None:
+        raise failure
+    return sockets
+
+
+def _found_tmux_sockets(tmux_dir: pathlib.Path) -> tuple[list[pathlib.Path], PgsoError | None]:
+    """The sockets `_tmux_sockets` gives, and its error for the first entry
+    that cannot be listed or searched, or None. Every other entry is still
+    listed, so the servers there can be stopped before the error is raised."""
+    sockets: list[pathlib.Path] = []
+    first: OSError | None = None
+    try:
+        entries = _entries(tmux_dir)
+    except OSError as error:
+        entries, first = [], error
+    for entry in entries:
+        try:
+            mode = _entry_mode(entry)
+            if mode is not None and stat.S_ISSOCK(mode):
+                sockets.append(entry)
+            elif mode is not None and stat.S_ISDIR(mode):
+                sockets += [path for path in _entries(entry) if _is_socket(path)]
+        except OSError as error:
+            first = first or error
+    if first is None:
+        return sorted(sockets), None
+    failure = PgsoError(f"could not read tmux directory: {path_error(tmux_dir, first)}")
+    failure.__cause__ = first
+    return sorted(sockets), failure
+
+
+def _entry_mode(path: pathlib.Path) -> int | None:
+    """The mode of `path` itself, never of what a link leads to. An entry
+    removed since it was listed has none. Any other error is raised:
+    Path.is_dir(), is_socket() and is_symlink() say False on Python 3.14
+    for an entry in a folder without search permission."""
+    try:
+        return path.lstat().st_mode
+    except FileNotFoundError:
+        return None
+
+
+def _is_socket(path: pathlib.Path) -> bool:
+    mode = _entry_mode(path)
+    return mode is not None and stat.S_ISSOCK(mode)
+
+
+def _restore_owner_access(tmux_dir: pathlib.Path) -> None:
+    """Gives u+rwx back to `tmux_dir` and to each real folder under it, so a
+    server under a folder that a test locked (mode 0400, 0000 or 0100) is
+    found and stopped, and the folder can be removed. Each folder is checked
+    with lstat first, since chmod follows a link. `tmux_dir` is the run's own
+    (`_cleanup_tmux` checks it first). A folder that cannot be checked or
+    changed is left as it is: the socket listing then names it."""
+    folders = [tmux_dir]
+    while folders:
+        folder = folders.pop()
+        try:
+            mode = folder.lstat().st_mode
+            if not stat.S_ISDIR(mode):
+                continue
+            if mode & stat.S_IRWXU != stat.S_IRWXU:
+                os.chmod(folder, stat.S_IMODE(mode) | stat.S_IRWXU)
+            folders += _entries(folder)
+        except OSError:
+            continue
+
+
+def _entries(folder: pathlib.Path) -> list[pathlib.Path]:
+    """What is in `folder`. A folder that is not there has nothing in it."""
+    try:
+        return list(folder.iterdir())
+    except FileNotFoundError:
+        return []
 
 
 def _cleanup_tmux(
@@ -465,20 +700,34 @@ def _cleanup_tmux(
     ):
         raise PgsoError(f"refusing to remove unowned tmux directory: {tmux_dir}")
 
+    # Each server started under tmux_dir, the default one included, has its
+    # socket there, so each is stopped by its path, as
+    # tests/e2e/ci-run-files.sh reset_tmux does. A bare `tmux kill-server`
+    # would follow a linked tmux-<uid>/default to a server outside it.
     cleanup_failure: tuple[str, BaseException] | None = None
-    try:
-        subprocess.run(
-            ("tmux", "kill-server"),
-            env=dict(environment),
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-    except FileNotFoundError as error:
-        cleanup_failure = ("tmux is required by the corpus scenario", error)
-    except subprocess.TimeoutExpired as error:
-        cleanup_failure = ("tmux cleanup timed out", error)
+    _restore_owner_access(tmux_dir)
+    # A folder that cannot be listed hides its own servers only: the servers
+    # found in every other folder are still stopped, and the folder is still
+    # removed below. Its error is raised then.
+    sockets, listing_failure = _found_tmux_sockets(tmux_dir)
+    commands = [("tmux", "-S", str(socket), "kill-server") for socket in sockets]
+    for command in commands:
+        try:
+            child_process.run(
+                command,
+                timeout_s=15,
+                env=dict(environment),
+                text=True,
+            )
+        except FileNotFoundError as error:
+            cleanup_failure = ("tmux is required by the corpus scenario", error)
+            break
+        except OSError as error:
+            # Any other tmux that cannot start: the folder is still removed below.
+            cleanup_failure = (f"cannot run tmux: {error.strerror or error}", error)
+            break
+        except subprocess.TimeoutExpired as error:
+            cleanup_failure = cleanup_failure or ("tmux cleanup timed out", error)
 
     removal_failure: OSError | None = None
     try:
@@ -488,9 +737,19 @@ def _cleanup_tmux(
     except OSError as error:
         removal_failure = error
 
+    failure = listing_failure
     if cleanup_failure is not None:
         message, error = cleanup_failure
-        raise PgsoError(message) from error
+        if failure is None:
+            failure = PgsoError(message)
+            failure.__cause__ = error
+        else:
+            failure.add_note(f"the tmux cleanup also failed: {message}")
+    if failure is not None:
+        if removal_failure is not None:
+            # The first error stays the one raised; the folder left is noted.
+            failure.add_note(f"the tmux directory {display(str(tmux_dir))} could not be removed")
+        raise failure
     if removal_failure is not None:
         raise PgsoError(
             f"could not remove tmux directory: {tmux_dir}"
@@ -514,23 +773,41 @@ def _prepare_runtime_home(
     *,
     allow_keychain: bool,
 ) -> None:
-    runtime_home.mkdir(parents=True, exist_ok=True)
+    def unprepared(error: OSError) -> PgsoError:
+        return PgsoError(f"could not prepare runtime home: {path_error(runtime_home, error)}")
+
     tmux_config = runtime_home / ".tmux.conf"
-    if tmux_config.is_symlink():
+    try:
+        runtime_home.mkdir(parents=True, exist_ok=True)
+        linked = tmux_config.is_symlink()
+    except OSError as error:
+        raise unprepared(error) from error
+    if linked:
         raise PgsoError(f"isolated tmux config cannot be a symlink: {tmux_config}")
-    tmux_config.write_text(
-        "set-option -g history-limit 100000\n",
-        encoding="utf-8",
-    )
+    try:
+        tmux_config.write_text(
+            "set-option -g history-limit 100000\n",
+            encoding="utf-8",
+        )
+    except OSError as error:
+        raise unprepared(error) from error
     # Only macOS has a Keychain; on Linux fx keeps keys in its profile file.
     if allow_keychain and sys.platform == "darwin":
         source = pathlib.Path.home() / "Library" / "Keychains"
-        if not source.is_dir():
+        try:
+            found = checked_is_dir(source)
+        except OSError as error:
+            raise PgsoError(f"could not read host Keychains directory: {path_error(source, error)}") from error
+        if not found:
             raise PgsoError(f"host Keychains directory does not exist: {source}")
+        # Each run prepares a scenario's home once, and a retry removes it
+        # first, so a Library that is already there is an error too.
         library = runtime_home / "Library"
-        library.mkdir()
-        destination = library / "Keychains"
-        destination.symlink_to(source, target_is_directory=True)
+        try:
+            library.mkdir()
+            (library / "Keychains").symlink_to(source, target_is_directory=True)
+        except OSError as error:
+            raise unprepared(error) from error
 
 
 def _result(
@@ -612,9 +889,14 @@ def _execute_scenario(
         if tmux_dir is not None:
             try:
                 _cleanup_tmux(environment, tmux_dir)
-            except Exception:
+            except Exception as cleanup_error:
                 if primary_error is None:
                     raise
+                # The scenario's own error stays the one raised; a cleanup
+                # that failed too, such as a tmux server it could not stop,
+                # is noted on it instead of being dropped.
+                primary_error.add_note(f"the tmux cleanup also failed: {cleanup_error}")
+                copy_notes(cleanup_error, primary_error)
 
 
 def _reset_failed_tmux_e2e_attempt(
@@ -623,24 +905,52 @@ def _reset_failed_tmux_e2e_attempt(
     environment: Mapping[str, str],
     state: object,
 ) -> None:
+    # A name that is not a scenario name, such as `..`, a path or one with a
+    # NUL, is refused before anything is read: `..` is a child of
+    # runtime_home by its parts, but it names the folder above it.
+    if not is_scenario_name(scenario.name):
+        raise PgsoError(f"refusing to reset an unsafe scenario name: {scenario.name!r}")
     scenario_home = runtime_home / scenario.name
-    if scenario_home.parent != runtime_home or scenario_home.is_symlink():
+    if scenario_home.parent != runtime_home:
         raise PgsoError(f"refusing to reset unsafe scenario home: {scenario_home}")
-    shutil.rmtree(scenario_home, ignore_errors=False)
+    # One lstat: is_symlink() raises a raw PermissionError on 3.12 and 3.13
+    # in a folder that cannot be searched.
+    try:
+        linked = stat.S_ISLNK(scenario_home.lstat().st_mode)
+    except FileNotFoundError:
+        linked = False
+    except OSError as error:
+        raise PgsoError(f"could not read scenario home: {path_error(scenario_home, error)}") from error
+    if linked:
+        raise PgsoError(f"refusing to reset unsafe scenario home: {scenario_home}")
+    try:
+        shutil.rmtree(scenario_home, ignore_errors=False)
+    except OSError as error:
+        raise PgsoError(f"could not remove scenario home: {path_error(scenario_home, error)}") from error
 
     profile_pattern = environment.get("LLVM_PROFILE_FILE")
     if profile_pattern is not None:
         if not isinstance(state, set):
             raise PgsoError("invalid training profile snapshot")
         profile_dir = pathlib.Path(profile_pattern).parent
-        for profile in set(profile_dir.glob("*.profraw")) - state:
+        for profile in raw_profiles(profile_dir) - state:
             if profile.parent != profile_dir or profile.suffix != ".profraw":
                 raise PgsoError(f"refusing to remove unsafe profile path: {profile}")
-            profile.unlink()
+            try:
+                profile.unlink()
+            except OSError as error:
+                raise PgsoError(f"could not remove raw profile: {path_error(profile, error)}") from error
 
     trace_path = environment.get("FX_TRACE_LOG")
     if trace_path is not None:
-        pathlib.Path(trace_path).unlink(missing_ok=True)
+        remove_file(pathlib.Path(trace_path), "scenario trace", missing_ok=True)
+
+
+def _note_first_attempt(error: BaseException, first_failure: BaseException) -> None:
+    """Notes on `error`, the retry's, that the first attempt failed too, with
+    that attempt's own notes."""
+    error.add_note(f"the first attempt also failed: {first_failure}")
+    copy_notes(first_failure, error)
 
 
 def _run_scenarios(
@@ -656,6 +966,7 @@ def _run_scenarios(
     failure_label: str,
     command_runner: Callable[..., CommandResult],
     repeat_profile_runs: bool = False,
+    retry_failed_tmux: bool = True,
 ) -> CorpusResult:
     results: list[ScenarioResult] = []
     merged_raw_profiles = 0
@@ -669,10 +980,12 @@ def _run_scenarios(
                 run_count = scenario.profile_runs if repeat_profile_runs else 1
                 for run_index in range(run_count):
                     attempts = 2 if (
+                        retry_failed_tmux and
                         scenario.test_file is not None and
                         scenario.requires_tmux and
                         run_count == 1
                     ) else 1
+                    first_failure: Exception | None = None
                     for attempt_index in range(attempts):
                         try:
                             command_result = _execute_scenario(
@@ -689,20 +1002,36 @@ def _run_scenarios(
                                 attempt_index,
                             )
                             break
-                        except Exception:
+                        except Exception as error:
+                            # An interrupt is not an Exception: it is never
+                            # retried. The first attempt's error, with its
+                            # notes such as a tmux cleanup that failed, is
+                            # shown when the retry starts, and kept on the
+                            # error of a retry or a reset that fails. A
+                            # failed reset runs no retry, so it prints no
+                            # retry line.
+                            if first_failure is not None:
+                                _note_first_attempt(error, first_failure)
                             if attempt_index + 1 >= attempts:
                                 raise
-                            _reset_failed_tmux_e2e_attempt(
-                                runtime_home,
-                                scenario,
-                                environment,
-                                state,
-                            )
-                            print(
-                                f"[pgso] retrying failed tmux E2E scenario "
-                                f"after isolated state reset: {scenario.name}",
-                                file=sys.stderr,
-                            )
+                            first_failure = error
+                            # A retry line that cannot be written, such as
+                            # to a closed stderr, keeps the first attempt's
+                            # error as a failed reset does.
+                            try:
+                                _reset_failed_tmux_e2e_attempt(
+                                    runtime_home,
+                                    scenario,
+                                    environment,
+                                    state,
+                                )
+                                emit_progress(
+                                    f"retrying failed tmux E2E scenario after isolated state reset: {scenario.name}: {error_with_notes(error)}",
+                                    sink=sys.stderr,
+                                )
+                            except Exception as retry_error:
+                                _note_first_attempt(retry_error, error)
+                                raise
                     elapsed_seconds += command_result.elapsed_seconds
                 assert command_result is not None
                 raw_profiles = finish(scenario, command_result, state)
@@ -716,14 +1045,18 @@ def _run_scenarios(
                             elapsed_seconds
                         ),
                         raw_profiles=0,
-                        error=str(error),
+                        error=error_with_notes(error),
                     )
                 )
                 result = _result(results, merged_raw_profiles)
-                raise CorpusRunError(
+                corpus_error = CorpusRunError(
                     f"{failure_label} scenario failed: {scenario.name}: {error}",
                     result,
-                ) from error
+                )
+                # The scenario error's notes, such as a tmux folder that could
+                # not be removed, go with it: error_with_notes reads only this
+                # error's own notes.
+                raise copy_notes(error, corpus_error) from error
 
             results.append(
                 ScenarioResult(
@@ -760,16 +1093,16 @@ def run_corpus(
         raise PgsoError(f"startup scenarios are missing from the corpus: {sorted(missing)}")
     if startup_scenarios and startup_profile_dir is None:
         raise PgsoError("startup scenarios need a startup profile directory")
-    profile_dir.mkdir(parents=True, exist_ok=True)
+    make_folder(profile_dir, "raw profile folder")
     log_dir = profile_dir.parent.parent / "logs" / "corpus"
-    log_dir.mkdir(parents=True, exist_ok=True)
+    make_folder(log_dir, "corpus log folder")
     runtime_home = profile_dir.parent / "home"
-    runtime_home.mkdir(parents=True, exist_ok=True)
+    make_folder(runtime_home, "corpus runtime home")
     def prepare(scenario: Scenario, environment: dict[str, str]) -> object:
         environment["LLVM_PROFILE_FILE"] = str(
             profile_dir / f"{scenario.name}-%m-%p-%c.profraw"
         )
-        return set(profile_dir.glob("*.profraw"))
+        return raw_profiles(profile_dir)
 
     def finish(
         scenario: Scenario,
@@ -779,11 +1112,8 @@ def run_corpus(
         before = state
         if not isinstance(before, set):
             raise PgsoError("invalid training profile snapshot")
-        generated = tuple(sorted(set(profile_dir.glob("*.profraw")) - before))
-        if not generated or any(
-            not profile.is_file() or profile.stat().st_size == 0
-            for profile in generated
-        ):
+        generated = tuple(sorted(raw_profiles(profile_dir) - before))
+        if not generated or any(missing_or_empty(profile, "raw profile") for profile in generated):
             raise PgsoError("produced no raw profile")
         if scenario.name in startup_scenarios:
             assert startup_profile_dir is not None
@@ -801,7 +1131,7 @@ def run_corpus(
                 log_dir / f"{scenario.name}-merge.json",
             )
         except Exception as error:
-            raise PgsoError(f"profile merge failed: {error}") from error
+            raise copy_notes(error, PgsoError(f"profile merge failed: {error}")) from error
 
     return _run_scenarios(
         corpus,
@@ -818,23 +1148,25 @@ def run_corpus(
     )
 
 
-def run_behavior_corpus(
+def _run_behavior_scenarios(
     corpus: Corpus,
     binary: pathlib.Path,
+    scenarios: Sequence[Scenario],
     output_dir: pathlib.Path,
     *,
-    bun: pathlib.Path | str = "bun",
-    command_runner: Callable[..., CommandResult] = run_checked,
+    bun: pathlib.Path | str,
+    command_runner: Callable[..., CommandResult],
+    retry_failed_tmux: bool,
 ) -> CorpusResult:
     log_dir = output_dir / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
+    make_folder(log_dir, "behavior corpus log folder")
     trace_dir = output_dir / "traces"
-    trace_dir.mkdir(parents=True, exist_ok=True)
+    make_folder(trace_dir, "behavior trace folder")
     runtime_home = output_dir / "home"
-    runtime_home.mkdir(parents=True, exist_ok=True)
+    make_folder(runtime_home, "behavior corpus runtime home")
     def prepare(scenario: Scenario, environment: dict[str, str]) -> object:
         trace_path = trace_dir / f"{scenario.name}.log"
-        trace_path.unlink(missing_ok=True)
+        remove_file(trace_path, "scenario trace", missing_ok=True)
         environment["FX_TRACE_LOG"] = str(trace_path)
         return None
 
@@ -848,7 +1180,7 @@ def run_behavior_corpus(
     return _run_scenarios(
         corpus,
         binary,
-        corpus.candidate_scenarios,
+        scenarios,
         bun=bun,
         runtime_home=runtime_home,
         log_dir=log_dir,
@@ -856,7 +1188,152 @@ def run_behavior_corpus(
         finish=finish,
         failure_label="behavior corpus",
         command_runner=command_runner,
+        retry_failed_tmux=retry_failed_tmux,
     )
+
+
+def _caused_by(error: BaseException, kind: type[BaseException]) -> bool:
+    """Whether `error`, or an error it was raised from or while handling, is
+    a `kind`. A corpus error wraps the scenario's error, which can wrap the
+    OSError or the cancel under it."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        if isinstance(current, kind):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _cancelled(scenario: Scenario, error: BaseException, started: float) -> ControlCheck:
+    return ControlCheck(scenario.name, "cancelled", "control check cancelled", time.monotonic() - started, str(error))
+
+
+def _not_run(scenario: Scenario, reason: BaseException | str, started: float) -> ControlCheck:
+    error = reason if isinstance(reason, str) else error_with_notes(reason)
+    return ControlCheck(
+        scenario.name,
+        "not_run",
+        f"control check could not run: {reason if isinstance(reason, str) else reason}",
+        time.monotonic() - started,
+        error,
+    )
+
+
+def _check_on_control(
+    corpus: Corpus,
+    scenario: Scenario,
+    control_binary: pathlib.Path,
+    output_dir: pathlib.Path,
+    *,
+    bun: pathlib.Path | str,
+    command_runner: Callable[..., CommandResult],
+) -> ControlCheck:
+    """Runs `scenario` once on `control_binary`, with the scenario's own time
+    limit and no retry, its logs and trace in `output_dir`. Only a run of the
+    scenario that ends in its own failure, a CommandFailed, counts as a
+    failure on the control; any other error, such as a control that cannot
+    start or a fault in the runner, is `not_run`, and a cancel is
+    `cancelled`."""
+    started = time.monotonic()
+    try:
+        runnable = checked_is_file(control_binary) and os.access(control_binary, os.X_OK)
+    except OSError as error:
+        return _not_run(scenario, error, started)
+    if not runnable:
+        return _not_run(scenario, f"{display(str(control_binary))} is not an executable file", started)
+    try:
+        _run_behavior_scenarios(
+            corpus,
+            control_binary,
+            (scenario,),
+            output_dir,
+            bun=bun,
+            command_runner=command_runner,
+            retry_failed_tmux=False,
+        )
+    except (PgsoError, OSError) as control_error:
+        # _run_scenarios wraps each scenario's error, whatever its type, a
+        # cancel's too, in a CorpusRunError raised from it.
+        if _caused_by(control_error, PipelineCancelled):
+            return _cancelled(scenario, control_error, started)
+        scenario_error = control_error.__cause__ if isinstance(control_error, CorpusRunError) else control_error
+        if isinstance(scenario_error, CommandFailed):
+            return ControlCheck(scenario.name, "failed", CONTROL_FAILED, time.monotonic() - started, error_with_notes(control_error))
+        return _not_run(scenario, control_error, started)
+    return ControlCheck(scenario.name, "passed", CONTROL_PASSED, time.monotonic() - started)
+
+
+def run_behavior_corpus(
+    corpus: Corpus,
+    binary: pathlib.Path,
+    output_dir: pathlib.Path,
+    *,
+    bun: pathlib.Path | str = "bun",
+    command_runner: Callable[..., CommandResult] = run_checked,
+    control_binary: pathlib.Path | None = None,
+) -> CorpusResult:
+    """Runs the candidate scenarios on `binary`. With a `control_binary`, a
+    scenario that fails, after its retry, runs once more on the control
+    (`_check_on_control`), and the error that fails the run carries what
+    that run found as `control_check` and a note. The candidate's error is
+    raised either way: the control run never turns a failure into a pass,
+    and never replaces the error. A cancelled run starts no control run."""
+    try:
+        return _run_behavior_scenarios(
+            corpus,
+            binary,
+            corpus.candidate_scenarios,
+            output_dir,
+            bun=bun,
+            command_runner=command_runner,
+            retry_failed_tmux=True,
+        )
+    except CorpusRunError as error:
+        failed = next((item.name for item in error.result.results if item.status == "failed"), None)
+        scenario = next((item for item in corpus.candidate_scenarios if item.name == failed), None)
+        if control_binary is None or scenario is None or _caused_by(error, PipelineCancelled):
+            raise
+        started = time.monotonic()
+        try:
+            check = _check_on_control(
+                corpus,
+                scenario,
+                control_binary,
+                output_dir / "control-check",
+                bun=bun,
+                command_runner=command_runner,
+            )
+        except Exception as unexpected:
+            # The control run only explains the failure, so an error of its
+            # own, such as a bug in its setup or a cancel before its run,
+            # must not replace the candidate's error and the shard's failure
+            # records with it.
+            if _caused_by(unexpected, PipelineCancelled):
+                check = _cancelled(scenario, unexpected, started)
+            else:
+                check = _not_run(scenario, unexpected, started)
+        error.control_check = check
+        error.add_note(f"{check.scenario} on the ReleaseSafe control: {check.verdict}")
+        raise
+
+
+def _list_line(*fields: str) -> str:
+    """One line of `--list`: the fields joined by tabs, each made safe with
+    `display_line`. CI prints this list in its log, and a manifest field,
+    such as an exclusion's reason, is text that any change can set: a line
+    break or a "##[" in it must not start a workflow command, and a tab in it
+    must not start a column of its own. GitHub Actions also reads a line that
+    starts with "::", after leading white space, as a command, and a field
+    such as an E2E file name can start the line with it: its first ":" is
+    written as \\x3a, as display() writes a byte it escapes."""
+    line = "\t".join(display_line(field) for field in fields)
+    command = line.lstrip()
+    if command.startswith("::"):
+        start = len(line) - len(command)
+        line = f"{line[:start]}\\x3a{line[start + 1:]}"
+    return line
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -868,18 +1345,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--list", action="store_true")
     arguments = parser.parse_args(argv)
-    corpus = load_corpus(arguments.manifest)
     if not arguments.list:
         parser.error("only --list is supported by this module")
-    for scenario in corpus.scenarios:
-        source = scenario.test_file or "direct"
-        print(f"training\t{scenario.name}\t{source}")
-    for scenario in corpus.verification_scenarios:
-        source = scenario.test_file or "direct"
-        print(f"verification\t{scenario.name}\t{source}")
-    print("intentional exclusions:")
-    for test_file, reason in corpus.intentional_exclusions:
-        print(f"{test_file}\t{reason}")
+    try:
+        # A manifest that is missing or wrong is an error that names
+        # outside text, such as its path, not a traceback (the gate of #4639).
+        corpus = load_corpus(arguments.manifest)
+        lines = [_list_line("training", scenario.name, scenario.test_file or "direct") for scenario in corpus.scenarios]
+        lines += [_list_line("verification", scenario.name, scenario.test_file or "direct") for scenario in corpus.verification_scenarios]
+        lines.append("intentional exclusions:")
+        lines += [_list_line(test_file, reason) for test_file, reason in corpus.intentional_exclusions]
+        show_result("".join(f"{line}\n" for line in lines))
+    except (PgsoError, OSError) as error:
+        # An OSError that no step turned into a PgsoError, such as a path a
+        # caller gave in a folder fx cannot search, ends the run the same
+        # way: one escaped entry, not a traceback.
+        show(sys.stderr, f"PGSO corpus failed: {entry_text(error_with_notes(error))}\n")
+        return 1
     return 0
 
 

@@ -284,7 +284,7 @@ function mismatchesFrom(output: string, observations: Observation[]): Mismatch[]
 }
 
 export async function binaryToSpec(options: { bin: string; dir: string; seed: number; randomSessions: number; maxTurns: number; all?: boolean }): Promise<BinaryToSpecResult> {
-  if (!existsSync(options.bin)) throw new Error(`no fx binary at ${options.bin}; run zig build, or point FX_BIN at one`);
+  if (!existsSync(options.bin)) throw new Error(`no fx binary at ${options.bin}; run zig build, or point FX_TLA_BIN at one`);
   const sessions = [...matrixSessions(), ...randomSessions(options.seed, options.randomSessions, options.maxTurns)];
   mkdirSync(options.dir, { recursive: true });
   const refused = await refusedBase();

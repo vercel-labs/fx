@@ -1,0 +1,58 @@
+{
+  "covers": [
+    "AC-4"
+  ],
+  "title": "An isolated folder floor wins over two local requests, one with a cwd outside the folder.",
+  "setup": {
+    "calls": {
+      "c1": {
+        "req": "local",
+        "rule": "none",
+        "floor": "isolated",
+        "sub": false,
+        "repo": "A"
+      },
+      "c2": {
+        "req": "local",
+        "rule": "none",
+        "floor": "isolated",
+        "sub": false,
+        "repo": "A"
+      }
+    },
+    "surface": "interactive",
+    "login": "valid",
+    "configured": true,
+    "configValid": true,
+    "destOk": true,
+    "sandbox": true,
+    "records": {
+      "A": "dest"
+    },
+    "answers": [],
+    "cancels": {},
+    "retries": {},
+    "newTurns": 0,
+    "loginChange": null,
+    "outcomes": {
+      "c1": [
+        "isolated"
+      ],
+      "c2": [
+        "isolated"
+      ]
+    },
+    "prompts": 0,
+    "writes": 0,
+    "sandboxAfter": true,
+    "recordsAfter": {
+      "A": "dest"
+    }
+  },
+  "tamper": {
+    "setup": "outcome-as-local"
+  },
+  "drive": {
+    "command": "ls"
+  }
+}

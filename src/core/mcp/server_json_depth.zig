@@ -15,7 +15,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 
 /// The deepest value fx accepts from a server: 128 levels of arrays and objects, where `{}` is one level.
 /// `std.json.Stringify` holds 256 levels, and a writer wraps the value it writes in at most 4 more
-/// (headroom: none adds more than 2, `bridgeResultData`'s envelope), so 128 leaves room.
+/// (headroom: none adds more than 2, the model's envelope), so 128 leaves room.
 /// `tests/tla/mcp/WireDepth.tla` `NoWriterOverflow`: whatever an entry point accepts, every writer behind
 /// it can write. Change this limit only with that model's `Limit` and `Capacity`.
 pub const max_server_json_depth: usize = 128;
