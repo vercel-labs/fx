@@ -150,6 +150,10 @@ pub const RenderRequestState = struct {
     animation_candidate_in_flight: bool = false,
     next_animation_generation: u64 = 1,
     consecutive_input_pending_aborts: u8 = 0,
+    /// fx read terminal input that no committed frame shows yet. The frame
+    /// that shows it does no catch-up work, so it never waits behind a
+    /// history slice (`tests/tla/flow_ledger/FlowLedger.tla` KeyBeforeSlices).
+    input_awaits_frame: bool = false,
     observed_compaction_revision: u64 = 0,
     /// The oldest wait the wait row last asked a frame for, and when that
     /// row next looks different (`requestWaitRowDue`).
@@ -252,6 +256,10 @@ pub const RenderRequestState = struct {
 
     pub fn resetInputPendingAbortStreak(self: *RenderRequestState) void {
         self.consecutive_input_pending_aborts = 0;
+    }
+
+    pub fn noteInputRead(self: *RenderRequestState) void {
+        self.input_awaits_frame = true;
     }
 
     pub fn settledForApproval(self: RenderRequestState) bool {
@@ -451,6 +459,7 @@ pub const RenderRequestState = struct {
         self.attempt_shadow_stale_from = std.math.maxInt(u16);
         self.attempt_affects_approval = false;
         self.attempt_active = false;
+        self.input_awaits_frame = false;
         self.resetInputPendingAbortStreak();
     }
 
@@ -895,8 +904,8 @@ test "the wait row asks for a frame only when its wait changes or its look next 
 
     // Another wait takes over at once.
     state.clearReason(.footer);
-    const models: wait.Wait = .{ .name = .loading_models, .started_ms = 10_520 };
-    try std.testing.expect(state.requestWaitRowDue(&.{ null, models }, 10_520));
+    const starting: wait.Wait = .{ .name = .starting_turn, .started_ms = 10_520 };
+    try std.testing.expect(state.requestWaitRowDue(&.{ null, starting }, 10_520));
     try std.testing.expect(state.hasReason(.footer));
 
     // The waits end: one frame, so the row changes at once, then none.

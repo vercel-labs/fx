@@ -670,18 +670,63 @@ test "retained standalone cut rebuilds exactly the selected execution suffix" {
 /// in its envelope and fx's own `resume_notice` stay as they are. Returns
 /// `messages` itself when nothing changes; the copy and its text live in
 /// `arena`.
-pub fn rewrapRestoredSteering(arena: Allocator, messages: []const ChatMessage) Allocator.Error![]const ChatMessage {
+fn rewrapRestoredSteering(arena: Allocator, messages: []const ChatMessage) Allocator.Error![]const ChatMessage {
+    return projectUserMessages(arena, messages, false);
+}
+
+test "short response style keeps live and restored steering identical and leaves saved words alone" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const live = try steeringMessage(arena, "show me");
+    const parent = try parentSteeringMessage(arena, "report");
+    const original = [_]ChatMessage{
+        .{ .role = .user, .content = "Résumé", .human_prompt = true },
+        .{ .role = .user, .content = live },
+        .{ .role = .user, .content = "show me", .restored_steering = true },
+        .{ .role = .user, .content = parent },
+        .{ .role = .user, .content = "continue", .recovery_prompt = true },
+        .{ .role = .user, .content = "", .human_prompt = true },
+        .{ .role = .user, .content = "agent report", .context_origin = .user_turn },
+        .{ .role = .assistant, .content = "done" },
+        .{ .role = .user, .content = "summary", .context_origin = .handoff },
+    };
+    const off = try projectUserMessages(arena, &original, false);
+    try std.testing.expectEqualStrings("Résumé", off[0].content.?);
+    try std.testing.expectEqualStrings(live, off[2].content.?);
+    const on = try projectUserMessages(arena, &original, true);
+    try std.testing.expectEqualStrings("Résumé\n\nrespond simply", on[0].content.?);
+    try std.testing.expectEqualStrings(try steeringMessage(arena, "show me\n\nrespond simply"), on[1].content.?);
+    try std.testing.expectEqualStrings(on[1].content.?, on[2].content.?);
+    try std.testing.expectEqualDeep(@as([]const ChatMessage, original[3..]), on[3..]);
+    try std.testing.expectEqualStrings("Résumé", original[0].content.?);
+    try std.testing.expectEqualStrings(live, original[1].content.?);
+    try std.testing.expectEqualStrings("show me", original[2].content.?);
+}
+
+/// Apply the same preference to this turn and its history so later requests
+/// keep the same cache prefix. Only the request arena owns the added text.
+pub fn projectUserMessages(arena: Allocator, messages: []const ChatMessage, short: bool) Allocator.Error![]const ChatMessage {
     var result: ?[]ChatMessage = null;
+    const suffix = "\n\nrespond simply";
     for (messages, 0..) |message, index| {
-        if (!message.restored_steering) continue;
+        if (message.role != .user) continue;
         const text = message.content orelse continue;
-        if (!isBareSteering(text)) continue;
+        if (text.len == 0) continue;
+        const content = if (short and message.human_prompt)
+            try std.mem.concat(arena, u8, &.{ text, suffix })
+        else if (short and isUserSteering(message))
+            try std.mem.concat(arena, u8, &.{ steering_open, envelopeBody(text, steering_open, steering_close) orelse text, suffix, steering_close })
+        else if (message.restored_steering and isBareSteering(text))
+            if (std.mem.startsWith(u8, text, parent_steering_label))
+                try std.mem.concat(arena, u8, &.{ parent_steering_open, text, parent_steering_close })
+            else
+                try steeringMessage(arena, text)
+        else
+            continue;
         const projected = result orelse try arena.dupe(ChatMessage, messages);
         result = projected;
-        projected[index].content = if (std.mem.startsWith(u8, text, parent_steering_label))
-            try std.mem.concat(arena, u8, &.{ parent_steering_open, text, parent_steering_close })
-        else
-            try steeringMessage(arena, text);
+        projected[index].content = content;
     }
     return result orelse messages;
 }
@@ -1181,7 +1226,11 @@ fn prepareCapturedOutputIn(
         candidate.policy() == .required
     else
         false;
-    if (!required_command_replay) {
+    const saved = storage.session_child_capability != null or storage.tool_result_dir != null;
+    if (!required_command_replay and (saved or types.isMcpToolName(tool_call.name))) {
+        // The store copies the model view and writes the full result before returning.
+        const sanitized = try text_utils.sanitizeModelText(arena, raw_output);
+        defer if (sanitized.ptr != raw_output.ptr) arena.free(sanitized);
         if (storage.session_child_capability) |capability| {
             return result_store.prepareManaged(
                 arena,
@@ -1189,7 +1238,7 @@ fn prepareCapturedOutputIn(
                 tool_call.id,
                 tool_call.name,
                 raw_output.len,
-                try tool_result_limits.prepareSanitizedOutput(arena, raw_output),
+                sanitized,
                 effective_cap,
             );
         }
@@ -1200,14 +1249,10 @@ fn prepareCapturedOutputIn(
                 tool_call.id,
                 tool_call.name,
                 raw_output.len,
-                try tool_result_limits.prepareSanitizedOutput(arena, raw_output),
+                sanitized,
                 effective_cap,
             );
         }
-    }
-    if (!required_command_replay and types.isMcpToolName(tool_call.name)) {
-        const sanitized = try tool_result_limits.prepareSanitizedOutput(arena, raw_output);
-        defer arena.free(sanitized);
         return result_store.prepareUnsavedPreview(
             arena,
             raw_output.len,
@@ -2477,6 +2522,52 @@ test "saved preparation externalizes complete output verbatim without cap loss" 
     try std.testing.expectEqualStrings(raw, prepared.memory.preview.?);
     try std.testing.expect(!prepared.memory.truncated);
     try std.testing.expectEqualStrings(raw, prepared.model_output);
+}
+
+test "stored tool views own the replacement for non-text output" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const expected = "binary or non-utf8 tool output omitted (3 bytes)";
+    const result = try prepareCapturedOutputIn(arena.allocator(), .{ .tool_result_dir = dir }, 1024, toolCall("unsafe-output", "read_file", "{}"), "a\x00b", null);
+    try std.testing.expectEqualStrings(expected, result.model_output);
+    const stored = try result_store.readWhole(alloc, dir, result.memory.output_handle.?);
+    defer alloc.free(stored);
+    try std.testing.expectEqualStrings(expected, stored);
+}
+
+test "saved reads do not allocate a second full result while preparing the model view" {
+    const TurnArena = @import("../../shared/testing_allocator.zig").TurnArena;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const call = toolCall("owned-view", "read_file", "{}");
+    const body = try alloc.alloc(u8, tool_result_limits.default_max_tool_result_bytes);
+    defer alloc.free(body);
+    for ([_]usize{ body.len, tool_result_limits.min_configured_tool_result_bytes }) |cap| {
+        @memset(body, 'x');
+        var turn = TurnArena.init();
+        defer turn.deinit();
+        const result = try prepareCapturedOutputIn(turn.allocator(), .{ .tool_result_dir = dir }, cap, call, body, null);
+        const handle = result.memory.output_handle orelse return error.TestExpectedStoredResult;
+        try std.testing.expectEqual(cap < body.len, result.memory.truncated);
+        try std.testing.expect(result.model_output.len <= cap);
+        if (turn.requested_bytes >= result.model_output.len + body.len) {
+            std.debug.print("{d} bytes allocated to prepare a {d}-byte view of {d} bytes\n", .{ turn.requested_bytes, result.model_output.len, body.len });
+            return error.RedundantResultCopy;
+        }
+        @memset(body, 'y');
+        const stored = try result_store.readWhole(alloc, dir, handle);
+        defer alloc.free(stored);
+        try std.testing.expectEqualStrings(text_utils.repeat("x", tool_result_limits.default_max_tool_result_bytes), stored);
+        try std.testing.expect(std.mem.find(u8, result.model_output, "xxxxxxxx") != null);
+    }
 }
 
 test "saved inline read retains full file evidence with its external copy" {
