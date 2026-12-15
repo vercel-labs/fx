@@ -108,16 +108,21 @@ pub fn rank(
             tool.input_schema_json,
             mcp_tool_schema_search_bytes,
         )];
+        // In a search of one server, its name is in every tool's server field,
+        // alias, and tags (`tool_names.tagsFor`), so those say nothing about
+        // which tool fits and stay out; the alias still names its tool
+        // exactly as an identity, and the tags add only the tool's own name.
+        const scoped = request.server != null;
         document.* = .{
             .identities = .{ tool.original_name, tool.prefixed_name },
             .stable_key = tool.prefixed_name,
             .primary = .{
-                candidate.server_name,
+                if (scoped) "" else candidate.server_name,
                 tool.original_name,
-                tool.prefixed_name,
+                if (scoped) "" else tool.prefixed_name,
                 tool.title orelse "",
             },
-            .primary_extra = tool.tags,
+            .primary_extra = if (scoped) &.{} else tool.tags,
             .secondary = .{
                 searchable_description,
                 searchable_schema,
@@ -1019,6 +1024,60 @@ test "MCP search pages agree with the schemas they load under fuzzed tools and l
 fn searchWithArguments(f: *const SearchFixture, alloc: Allocator, limits: context_limits.Values) !tool_mcp_runtime.SearchResult {
     const query = try lexical_relevance.prepare("");
     return rank(alloc, &f.candidates, .{ .query = &query, .kind = .mcp, .server = "srv", .load_schemas = false, .schemas_in_result = true }, limits, null);
+}
+
+test "a search of one server finds its tools by their own words, and a search of every server by the server's name" {
+    const alloc = std.testing.allocator;
+    const alias_texts = [_][]const u8{ "mcp_shop_get_receipt", "mcp_shop_list_orders", "mcp_shop_echo" };
+    const description_texts = [_][]const u8{ "Return a printable invoice for one order.", "List the orders of one customer.", "Echo shop text back." };
+    var aliases: [3][24]u8 = undefined;
+    var descriptions: [3][48]u8 = undefined;
+    var schema = "{\"type\":\"object\"}".*;
+    var tools: [3]McpTool = undefined;
+    var candidates: [3]Candidate = undefined;
+    // Tagged as the catalog tags a listed tool: "mcp", then the server's and
+    // the tool's names.
+    var tags_made: usize = 0;
+    defer for (tools[0..tags_made]) |tool| {
+        for (tool.tags) |tag| alloc.free(tag);
+        alloc.free(tool.tags);
+    };
+    for (&tools, &candidates, &aliases, alias_texts, &descriptions, description_texts) |*tool, *candidate, *alias, alias_text, *description, text| {
+        @memcpy(alias[0..alias_text.len], alias_text);
+        @memcpy(description[0..text.len], text);
+        const name = alias["mcp_shop_".len..alias_text.len];
+        tool.* = .{ .original_name = name, .prefixed_name = alias[0..alias_text.len], .description = description[0..text.len], .input_schema_json = &schema, .tags = try tool_names.tagsFor(alloc, "shop", name) };
+        tags_made += 1;
+        candidate.* = .{
+            .server_name = "shop",
+            .instructions = null,
+            .tool = tool,
+            .binding = .{ .runtime_generation = 1, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 },
+        };
+    }
+    const Case = struct { server: ?[]const u8, query: []const u8, found: []const []const u8 };
+    const cases = [_]Case{
+        .{ .server = "shop", .query = "shop whalebone zzz", .found = &.{} },
+        .{ .server = "shop", .query = "shop invoice", .found = &.{"mcp_shop_get_receipt"} },
+        .{ .server = "shop", .query = "shop invoice extra", .found = &.{} },
+        // Its own description holds the server's name, which counts there.
+        .{ .server = "shop", .query = "shop text", .found = &.{"mcp_shop_echo"} },
+        .{ .server = "shop", .query = "shop", .found = &.{ "mcp_shop_echo", "mcp_shop_get_receipt", "mcp_shop_list_orders" } },
+        .{ .server = null, .query = "shop invoice", .found = &.{ "mcp_shop_get_receipt", "mcp_shop_echo", "mcp_shop_list_orders" } },
+    };
+    for (cases) |case| {
+        const query = try lexical_relevance.prepare(case.query);
+        var result = try rank(alloc, &candidates, .{ .query = &query, .kind = .mcp, .server = case.server, .limit = capability_retrieval.max_limit, .relevance_policy = .intent, .load_schemas = false, .schemas_in_result = true }, .{}, null);
+        defer result.deinit(alloc);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, result.model_output, .{});
+        defer parsed.deinit();
+        const rows = parsed.value.object.get("tools").?.array.items;
+        std.testing.expectEqual(case.found.len, rows.len) catch |err| {
+            std.debug.print("server={?s} query=\"{s}\": {s}\n", .{ case.server, case.query, result.model_output });
+            return err;
+        };
+        for (case.found, rows) |name, row| try std.testing.expectEqualStrings(name, row.object.get("name").?.string);
+    }
 }
 
 test "a search with arguments in its result gives each row its tool's input schema and loads none" {

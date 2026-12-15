@@ -1365,7 +1365,7 @@ describe("ultrafast fake Gateway", () => {
           await session.sendText("/ultrafast off");
           await session.waitForText("ultrafast: requested off", TIMEOUT);
           await session.sendText("/ultrafast");
-          await session.waitForText("* ultrafast: This model does not come with an Ultrafast mode.", TIMEOUT);
+          await session.waitForText("» ultrafast: This model does not come with an Ultrafast mode.", TIMEOUT);
           expect(gateway.requests).toEqual([]);
           await session.sendText("/quit");
           await session.waitForSessionEnd(TIMEOUT);
@@ -1401,7 +1401,7 @@ describe("ultrafast fake Gateway", () => {
           await waitForGatewayModelCatalog(gateway);
 
           await session.sendText("/ultrafast on");
-          await session.waitForText("* ultrafast: This model does not come with an Ultrafast mode.", TIMEOUT);
+          await session.waitForText("» ultrafast: This model does not come with an Ultrafast mode.", TIMEOUT);
           await session.sendText("/ultrafast status");
           await session.waitForPane(
             (pane) => (pane.match(/does not come with an Ultrafast mode/g) ?? []).length === 2,
