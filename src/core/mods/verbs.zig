@@ -10,6 +10,7 @@ const output_contracts = @import("../output/output_contracts.zig");
 const profiles = @import("../profiles/profiles.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const decision_line = @import("../cli/decision_line.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
@@ -70,7 +71,7 @@ pub const PromptVerb = enum { add, update };
 pub const PromptOps = struct {
     ctx: ?*anyopaque = null,
     is_tty: *const fn (?*anyopaque) error{TerminalHungUp}!bool = defaultIsTty,
-    confirm: *const fn (?*anyopaque, *Writer, PromptVerb, []const u8) anyerror!bool = defaultConfirm,
+    confirm: *const fn (?*anyopaque, *Writer, PromptVerb, []const u8, *decision_line.OneShot) anyerror!bool = defaultConfirm,
 };
 
 /// Asks whether the terminal that stdout or stderr writes to hung up: a write that
@@ -121,27 +122,24 @@ fn defaultIsTty(_: ?*anyopaque) error{TerminalHungUp}!bool {
     return stdinTtyOrHungUp(std.posix.STDIN_FILENO);
 }
 
-fn defaultConfirm(_: ?*anyopaque, err_writer: *Writer, verb: PromptVerb, mod_name: []const u8) anyerror!bool {
+fn defaultConfirm(_: ?*anyopaque, err_writer: *Writer, verb: PromptVerb, mod_name: []const u8, decision: *decision_line.OneShot) anyerror!bool {
     const label = switch (verb) {
         .add => "Install ",
         .update => "Update ",
     };
+    // Only a "y" typed after the question shows, outside every paste,
+    // installs (`decision_line.zig`).
+    decision.begin();
+    defer decision.end();
     try err_writer.print("\n{s}{f}? [y/N] ", .{ label, text_utils.terminalSafe(mod_name) });
+    if (decision.notice()) |line| try err_writer.print("\n{s}", .{line});
     try err_writer.flush();
 
-    return readConfirmAnswer(std.Io.File.stdin());
+    return readConfirmAnswer(decision, std.Io.File.stdin());
 }
 
-fn readConfirmAnswer(file: std.Io.File) anyerror!bool {
-    var read_buf: [256]u8 = undefined;
-    var reader = file.reader(io_mod.getIo(), &read_buf);
-    const line = reader.interface.takeDelimiter('\n') catch |err| {
-        if (terminal_hangup.lineReadGone(file.handle, err, reader.err)) return error.TerminalHungUp;
-        return false;
-    };
-    if (line == null and terminal_hangup.terminalInputGone(file.handle)) return error.TerminalHungUp;
-    const answer = std.mem.trim(u8, line orelse "", " \t\r\n");
-    return answer.len == 1 and (answer[0] == 'y' or answer[0] == 'Y');
+fn readConfirmAnswer(decision: *decision_line.OneShot, file: std.Io.File) anyerror!bool {
+    return decision.readYes(file, &.{"y"});
 }
 
 fn confirmFromPipeText(text: []const u8) anyerror!bool {
@@ -151,7 +149,8 @@ fn confirmFromPipeText(text: []const u8) anyerror!bool {
     const writer_end: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
     try writer_end.writeStreamingAll(io_mod.getIo(), text);
     writer_end.close(io_mod.getIo());
-    return readConfirmAnswer(reader_end);
+    var decision: decision_line.OneShot = .{};
+    return readConfirmAnswer(&decision, reader_end);
 }
 
 test "a [y/N] answer from a pipe: y confirms, any other line declines, and end of input declines" {
@@ -173,7 +172,8 @@ test "a [y/N] read from a revoked terminal is a hang-up, not a decline" {
     master.?.close(io_mod.getIo());
     master = null;
 
-    try std.testing.expectError(error.TerminalHungUp, readConfirmAnswer(slave));
+    var decision: decision_line.OneShot = .{};
+    try std.testing.expectError(error.TerminalHungUp, readConfirmAnswer(&decision, slave));
 }
 
 test "a terminal that hung up before the install question ends the verb with 129 and asks nothing" {
@@ -364,6 +364,58 @@ test "a batch update writes a mod's stderr line before the next mod's result lin
     const alpha_line = std.mem.find(u8, sink.bytes.items, "alpha: update adds") orelse return error.TestUnexpectedResult;
     const beta_line = std.mem.find(u8, sink.bytes.items, "beta: updated") orelse return error.TestUnexpectedResult;
     try std.testing.expect(alpha_line < beta_line);
+}
+
+test "every way out of fx mod add and update ends the span it began, so its settle runs (vercel-labs/fx/214)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    try tmp.dir.createDirPath(io_mod.getIo(), "plain");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "plain/mod.json", .data = "{\"name\":\"plain\",\"version\":\"1.0.0\",\"description\":\"Plain\"}" });
+    try tmp.dir.createDirPath(io_mod.getIo(), "empty");
+    try tmp.dir.createDirPath(io_mod.getIo(), "bad");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "bad/mod.json", .data = "{" });
+    const plain = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "plain");
+    defer alloc.free(plain);
+    const empty = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "empty");
+    defer alloc.free(empty);
+    const bad = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "bad");
+    defer alloc.free(bad);
+    const missing = try alloc.print("{s}/missing", .{home});
+    defer alloc.free(missing);
+
+    const Case = struct { args: []const []const u8, prompt: TestPrompt, spans: usize };
+    const cases = [_]Case{
+        // Each preparation failure.
+        .{ .args = &.{ "add", missing }, .prompt = .{}, .spans = 1 },
+        .{ .args = &.{ "add", empty }, .prompt = .{}, .spans = 1 },
+        .{ .args = &.{ "add", bad }, .prompt = .{}, .spans = 1 },
+        // No terminal, a hang-up, a no, and a yes.
+        .{ .args = &.{ "add", plain }, .prompt = .{ .tty = false }, .spans = 1 },
+        .{ .args = &.{ "add", plain }, .prompt = .{ .hung_up = true }, .spans = 1 },
+        .{ .args = &.{ "add", plain }, .prompt = .{ .tty = true, .answer = false }, .spans = 1 },
+        .{ .args = &.{ "add", plain }, .prompt = .{ .tty = true, .answer = true }, .spans = 1 },
+        // `--yes` asks nothing and begins no span.
+        .{ .args = &.{ "add", "--yes", plain }, .prompt = .{}, .spans = 0 },
+        .{ .args = &.{ "update", "no-such-mod" }, .prompt = .{}, .spans = 1 },
+        .{ .args = &.{ "update", "Not A Name" }, .prompt = .{}, .spans = 1 },
+        .{ .args = &.{"update"}, .prompt = .{ .tty = true }, .spans = 1 },
+    };
+    for (cases) |case| {
+        var prompt = case.prompt;
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        var err: std.ArrayList(u8) = .empty;
+        defer err.deinit(alloc);
+        const open_before = decision_line.test_open_spans;
+        const begun_before = decision_line.test_spans_begun;
+        _ = try runTestVerbs(alloc, .cli, home, case.args, &prompt, &out, &err);
+        try std.testing.expectEqual(open_before, decision_line.test_open_spans);
+        try std.testing.expectEqual(begun_before + case.spans, decision_line.test_spans_begun);
+    }
 }
 
 /// A probe whose answer the test changes between two commands, as a terminal hangs up between them.
@@ -829,6 +881,9 @@ noinline fn writeShowMissing(c: Context, arena: Allocator, name: []const u8, jso
 }
 
 noinline fn runAdd(c: Context, arena: Allocator, root: []const u8, arg: []const u8, yes: bool) !u8 {
+    var decision: decision_line.OneShot = .{};
+    beginQuestionSpan(c, yes, &decision);
+    defer decision.endSpan();
     var prep = switch (try mods.prepareInstall(arena, root, arg, c.cancel)) {
         .prepared => |p| p,
         .not_a_folder => |path| {
@@ -896,7 +951,7 @@ noinline fn runAdd(c: Context, arena: Allocator, root: []const u8, arg: []const 
             return 1;
         }
         try c.err.writeAll(preview_text);
-        const confirmed = try c.prompt.confirm(c.prompt.ctx, c.err, .add, prep.manifest.name);
+        const confirmed = try c.prompt.confirm(c.prompt.ctx, c.err, .add, prep.manifest.name, &decision);
         if (!confirmed) {
             try c.err.writeAll("Cancelled.\n");
             return 1;
@@ -942,12 +997,15 @@ noinline fn writeBadMcp(c: Context, verb_name: []const u8, server: []const u8, r
 }
 
 noinline fn runUpdate(c: Context, arena: Allocator, root: []const u8, maybe_name: ?[]const u8, yes: bool) !u8 {
+    var decision: decision_line.OneShot = .{};
+    beginQuestionSpan(c, yes, &decision);
+    defer decision.endSpan();
     if (maybe_name) |name| {
         if (!mods.manifest.validName(name)) {
             try writeErrSafeLine(c, "update", "invalid mod name '", name, "'.");
             return 1;
         }
-        return switch (try runSingleUpdate(c, arena, root, name, yes, false)) {
+        return switch (try runSingleUpdate(c, arena, root, name, yes, false, &decision)) {
             .ok, .changed => 0,
             .shell_pending => 0,
             .failed => 1,
@@ -967,7 +1025,7 @@ noinline fn runUpdate(c: Context, arena: Allocator, root: []const u8, maybe_name
         // Checked before each mod is prepared, so a hang-up after one mod's result line stops the batch before the
         // next mod fetches or changes anything (`tests/tla/cli_hangup/CliHangupEffects.tla` `NoEffectAfterGone`).
         try failIfStdioHungUp(c);
-        const outcome = try runSingleUpdate(c, arena, root, item.name, yes, true);
+        const outcome = try runSingleUpdate(c, arena, root, item.name, yes, true, &decision);
         // A mod's stderr lines (a refusal, a cancel, a failure) go out before the next mod's result line, so a shared terminal shows them in order.
         // A closed stderr loses only those lines, and a hang-up is caught by the next check.
         c.err.flush() catch {};
@@ -984,6 +1042,14 @@ noinline fn runUpdate(c: Context, arena: Allocator, root: []const u8, maybe_name
     return if (any_failed) 1 else 0;
 }
 
+/// A command that may ask on the terminal turns paste mode on before it
+/// fetches, so a paste while it fetches has markers and never answers the
+/// question (vercel-labs/fx/206). `--yes` and fx's shell ask nothing.
+fn beginQuestionSpan(c: Context, yes: bool, decision: *decision_line.OneShot) void {
+    if (yes or c.surface == .shell) return;
+    decision.beginSpan();
+}
+
 const SingleUpdateOutcome = enum { ok, changed, shell_pending, failed };
 
 noinline fn runSingleUpdate(
@@ -993,6 +1059,7 @@ noinline fn runSingleUpdate(
     name: []const u8,
     yes: bool,
     batch: bool,
+    decision: *decision_line.OneShot,
 ) !SingleUpdateOutcome {
     const prep_res = try mods.prepareUpdate(arena, root, name, c.cancel);
     switch (prep_res) {
@@ -1037,7 +1104,7 @@ noinline fn runSingleUpdate(
                     return .failed;
                 } else {
                     try writeUpdatePreview(c.err, preview_text, diff);
-                    const confirmed = try c.prompt.confirm(c.prompt.ctx, c.err, .update, name);
+                    const confirmed = try c.prompt.confirm(c.prompt.ctx, c.err, .update, name, decision);
                     if (!confirmed) {
                         if (batch) {
                             try c.err.print("{f}: cancelled\n", .{text_utils.terminalSafe(name)});
@@ -1724,7 +1791,7 @@ const TestPrompt = struct {
         return self.tty;
     }
 
-    fn confirm(ctx: ?*anyopaque, w: *Writer, verb: PromptVerb, mod_name: []const u8) anyerror!bool {
+    fn confirm(ctx: ?*anyopaque, w: *Writer, verb: PromptVerb, mod_name: []const u8, _: *decision_line.OneShot) anyerror!bool {
         const self: *TestPrompt = @ptrCast(@alignCast(ctx.?));
         self.asked = true;
         const label = switch (verb) {

@@ -15592,3 +15592,33 @@ test "compacting trimmed command output past a page keeps the Ctrl+O anchor and 
     try std.testing.expect(holdsEntry(&runtime, pinned_id.?));
     try std.testing.expectEqual(anchor_id, runtime.fullTranscriptAnchorEntryId());
 }
+
+test "the first frame after a commit lends the source prepared before it" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(24, 10, 6),
+        .owned_top_row = 1,
+        .notebook = .{ .max_transcript_bytes = 1024 },
+    };
+    defer runtime.deinit(alloc);
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "fx welcome banner line one\nfx welcome banner line two\n", .welcome);
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "row-0\nrow-1\nrow-2\n", .unknown_raw);
+
+    var before = try runtime.cachedTranscriptSource(alloc);
+    defer before.deinit(alloc);
+    try std.testing.expect(before.welcome_cut_line != null);
+
+    runtime.has_committed_frame = true;
+    var after = try runtime.cachedTranscriptSource(alloc);
+    defer after.deinit(alloc);
+    var prepared = try runtime.prepareTranscriptSource(alloc, null);
+    defer prepared.deinit(alloc);
+    try prepared.ensureLineIndex(alloc);
+
+    try std.testing.expectEqual(before.bytes.ptr, after.bytes.ptr);
+    try std.testing.expectEqualStrings(prepared.bytes, after.bytes);
+    try std.testing.expectEqual(@as(?usize, null), prepared.welcome_cut_line);
+    try std.testing.expectEqual(prepared.welcome_cut_line, after.welcome_cut_line);
+    try std.testing.expectEqual(prepared.welcome_boundary, after.welcome_boundary);
+    try std.testing.expectEqualSlices(usize, prepared.hard_line_starts, after.hard_line_starts);
+}

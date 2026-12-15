@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 import os
 import pathlib
-import subprocess
 import sys
 import tempfile
 import time
@@ -14,7 +13,7 @@ from contextlib import redirect_stderr
 from unittest import mock
 
 from scripts import check_unused_imports
-from scripts.tests.git_env import plain_git
+from scripts.tests.git_env import plain_git, run_git
 
 
 def unused(source: str) -> list[str]:
@@ -357,11 +356,11 @@ class MainTests(unittest.TestCase):
         # repository (the review of #4560).
         with tempfile.TemporaryDirectory() as tmp, plain_git():
             root = pathlib.Path(tmp)
-            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            run_git(root, "init", "-q")
             for path, data in files.items():
                 (root / path).parent.mkdir(parents=True, exist_ok=True)
                 (root / path).write_bytes(data)
-            subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+            run_git(root, "add", "-A")
             for path in delete:
                 (root / path).unlink()
             stderr = io.StringIO()
