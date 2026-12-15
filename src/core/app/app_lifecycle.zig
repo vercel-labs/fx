@@ -645,14 +645,7 @@ fn writeExitPromptSentences(w: *std.Io.Writer, prompts: ExitPrompts) std.Io.Writ
             try w.print("{d} queued prompts were not sent. They were not saved, so they cannot come back.", .{prompts.unsaved});
         }
     }
-    if (prompts.unconfirmed > 0) {
-        if (w.end > 0) try w.writeAll(" ");
-        if (prompts.unconfirmed == 1) {
-            try w.writeAll("1 prompt may not have reached the model. It was not saved, so it cannot come back.");
-        } else {
-            try w.print("{d} prompts may not have reached the model. They were not saved, so they cannot come back.", .{prompts.unconfirmed});
-        }
-    }
+    try writeUnconfirmedSentence(w, prompts.unconfirmed);
     if (prompts.subagent > 0) {
         if (w.end > 0) try w.writeAll(" ");
         if (prompts.subagent == 1) {
@@ -661,13 +654,30 @@ fn writeExitPromptSentences(w: *std.Io.Writer, prompts: ExitPrompts) std.Io.Writ
             try w.print("{d} queued subagent prompts were not sent.", .{prompts.subagent});
         }
     }
-    if (prompts.subagent_unconfirmed > 0) {
-        if (w.end > 0) try w.writeAll(" ");
-        if (prompts.subagent_unconfirmed == 1) {
-            try w.writeAll("1 subagent prompt may not have reached the model.");
-        } else {
-            try w.print("{d} subagent prompts may not have reached the model.", .{prompts.subagent_unconfirmed});
-        }
+    try writeSubagentUnconfirmedSentence(w, prompts.subagent_unconfirmed);
+}
+
+/// Writes the sentence for `count` prompts of an instance that a model request carried with no response byte back,
+/// which its session log does not keep, after a space when `w` holds a sentence already; nothing for none. The exit
+/// line and a close's or a switch's notice share it.
+pub fn writeUnconfirmedSentence(w: *std.Io.Writer, count: usize) std.Io.Writer.Error!void {
+    if (count == 0) return;
+    if (w.end > 0) try w.writeAll(" ");
+    if (count == 1) {
+        try w.writeAll("1 prompt may not have reached the model. It was not saved, so it cannot come back.");
+    } else {
+        try w.print("{d} prompts may not have reached the model. They were not saved, so they cannot come back.", .{count});
+    }
+}
+
+/// As `writeUnconfirmedSentence`, for a subagent's prompts.
+pub fn writeSubagentUnconfirmedSentence(w: *std.Io.Writer, count: usize) std.Io.Writer.Error!void {
+    if (count == 0) return;
+    if (w.end > 0) try w.writeAll(" ");
+    if (count == 1) {
+        try w.writeAll("1 subagent prompt may not have reached the model.");
+    } else {
+        try w.print("{d} subagent prompts may not have reached the model.", .{count});
     }
 }
 
@@ -3314,6 +3324,29 @@ test "past the entry limit, each screen's left-out notices are counted on their 
     owed.painted(5);
     owed.painted(0);
     try std.testing.expectEqualStrings("2 more notices were not shown.\n", owed.take());
+}
+
+test "past the screen limit, left-out notices are counted until the exit, and a closed screen frees its count's slot" {
+    const filler = 1000;
+    var owed: OwedNotices = .{};
+    for (0..OwedNotices.max_entries) |_| owed.note(filler, "tracked");
+    // One screen more than the slots for left-out counts: no paint can clear the last screen's notice.
+    for (1..OwedNotices.max_entries + 2) |screen| owed.note(screen, "left out");
+    owed.painted(filler);
+    for (1..OwedNotices.max_entries + 2) |screen| owed.painted(screen);
+    try std.testing.expectEqualStrings("1 more notice was not shown.\n", owed.take());
+
+    // Every slot taken, then a screen closes: its count goes to the exit, and its slot takes the next screen's
+    // count, which that screen's paint clears.
+    for (0..OwedNotices.max_entries) |_| owed.note(filler, "tracked");
+    for (1..OwedNotices.max_entries + 1) |screen| owed.note(screen, "left out");
+    owed.closed(3);
+    const next_screen = OwedNotices.max_entries + 1;
+    owed.note(next_screen, "left out after the close");
+    owed.note(next_screen, "more left out after the close");
+    owed.painted(filler);
+    for (1..OwedNotices.max_entries + 2) |screen| owed.painted(screen);
+    try std.testing.expectEqualStrings("1 more notice was not shown.\n", owed.take());
 }
 
 test "a notice after a left-out one is counted, never written ahead of it, also once another screen painted" {

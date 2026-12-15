@@ -336,6 +336,51 @@ test "a memo whose partial replace runs out of memory is empty and leaves the ca
     try std.testing.checkAllAllocationFailures(failing, Run.run, .{ 1, 3 });
 }
 
+test "a memo whose refresh runs out of memory is empty and leaves the caller its overrides" {
+    const Run = struct {
+        fn run(alloc: Allocator) !void {
+            var memo: Memo = .{};
+            defer memo.deinit();
+            const key: Key = .{ .cols = 80 };
+            const entries = rawEntries(&.{ 1, 2, 3, 4 });
+            try fillMemo(alloc, &memo, key, &entries);
+            // Entry 3 shows the override the refresh replaces.
+            memo.overrides.items[1].applied = true;
+            memo.projection.entry_actions.items[3] = borrowOverride(&memo, 1);
+
+            // Enough appended entries and overrides that every list of the
+            // memo must grow, so each of its allocations can fail.
+            const grown_ids = comptime ids: {
+                var ids: [64]u32 = undefined;
+                for (&ids, 1..) |*id, value| id.* = value;
+                break :ids ids;
+            };
+            const grown = rawEntries(&grown_ids);
+            const fresh_count = 32;
+            var overrides: std.ArrayList(Override) = .empty;
+            defer freeOverrides(alloc, &overrides);
+            for (0..fresh_count) |offset| {
+                const bytes = try alloc.dupe(u8, if (offset == 0) "new" else "appended");
+                overrides.append(alloc, .{ .index = 3 + offset, .kind = .command_output, .bytes = bytes }) catch |err| {
+                    alloc.free(bytes);
+                    return err;
+                };
+            }
+            memo.refreshOverridesFrom(alloc, 2, &grown, &overrides) catch |err| {
+                try std.testing.expectEqual(@as(?Allocator, null), memo.alloc);
+                try std.testing.expectEqual(@as(usize, fresh_count), overrides.items.len);
+                return err;
+            };
+            try std.testing.expectEqualStrings("kept", memo.overrides.items[0].bytes);
+            try std.testing.expectEqualStrings("new", memo.actions()[3].override.bytes);
+            try std.testing.expect(memo.actions()[5] == .hide);
+            try std.testing.expectEqual(@as(usize, 1 + fresh_count), memo.overrides.items.len);
+            try std.testing.expectEqual(@as(usize, 0), overrides.items.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(@import("../../../core/shared/testing_allocator.zig").no_resize, Run.run, .{});
+}
+
 /// Keeps a projection of `entries` with the override "kept" at 1 and "old" at 3.
 fn fillMemo(alloc: Allocator, memo: *Memo, key: Key, entries: []const TranscriptEntry) !void {
     var projection = try keepProjection(alloc, entries.len);

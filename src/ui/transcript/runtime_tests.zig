@@ -8939,6 +8939,75 @@ test "a trailing replace that fails an allocation keeps the transcript and its l
     }
 }
 
+/// Replaces the trailing line of a transcript that already holds its whole
+/// cap's room with `new_line`. The capped write keeps no more than the cap,
+/// so the replace writes into the room the transcript has: it keeps its
+/// buffer, and its room stays at the cap.
+fn expectReplaceAtCapStaysWithinCap(new_line: []const u8) !void {
+    const alloc = testing_allocator.no_resize;
+    const cap_bytes: usize = 32;
+    var metrics = Metrics{};
+    var runtime: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
+    defer runtime.deinit(alloc);
+    runtime.notebook.max_transcript_bytes = cap_bytes;
+    _ = try transcript_store.appendRawTranscriptEntryClassified(&runtime, alloc, "EARLIER_LINE\n", .question_resolution);
+    _ = try runtime.appendReplaceableTranscriptLine(alloc, &metrics, "STATUS_ONE\n");
+    runtime.notebook.transcript.shrinkAndFree(alloc, runtime.notebook.transcript.items.len);
+    try runtime.notebook.transcript.ensureTotalCapacityPrecise(alloc, cap_bytes);
+    try std.testing.expect(runtime.notebook.replaceable_start + new_line.len > cap_bytes);
+    const buffer_before = runtime.notebook.transcript.items.ptr;
+
+    try std.testing.expect(try transcript_store.replaceTrailingTranscriptLineSilent(&runtime, alloc, new_line));
+    try std.testing.expectEqual(cap_bytes, runtime.notebook.transcript.capacity);
+    try std.testing.expectEqual(buffer_before, runtime.notebook.transcript.items.ptr);
+    try std.testing.expect(runtime.notebook.transcript.items.len > 0);
+    try std.testing.expect(std.mem.endsWith(u8, new_line, runtime.notebook.transcript.items));
+    const entries = runtime.notebook.entries.items;
+    try std.testing.expectEqualStrings(new_line, entries[entries.len - 1].raw_bytes.bytes);
+}
+
+test "a trailing replace at the transcript's cap takes no room past the cap" {
+    // #6413's deep review: the replace reserved its line's start plus the
+    // line, past the cap the capped write keeps, so it grew the transcript
+    // past the cap or failed when it already held the cap's room.
+    // The line fits the cap, and the write trims the lines before it.
+    try expectReplaceAtCapStaysWithinCap("STATUS_TWO_LONGER_LINE\n");
+    // The line alone is over the cap, and the write keeps its tail.
+    try expectReplaceAtCapStaysWithinCap("OVERSIZED_STATUS_LINE_LONGER_THAN_THE_CAP");
+}
+
+test "a recorded write that fails an allocation keeps the shimmer and the untrimmed cache origin" {
+    // #6413's deep review: the write forgot the shimmer before the append
+    // that can fail, and no test held the cache origin on a failed append.
+    const alloc = testing_allocator.no_resize;
+    var metrics = Metrics{};
+    var runtime: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 }, .owned_top_row = 1 };
+    defer runtime.deinit(alloc);
+    _ = try transcript_store.appendRawTranscriptEntryClassified(&runtime, alloc, "EARLIER_LINE\n", .question_resolution);
+    runtime.notebook.transcript.shrinkAndFree(alloc, runtime.notebook.transcript.items.len);
+    runtime.notebook.transcript_cache_origin_untrimmed = true;
+    runtime.shimmer_active = true;
+    runtime.shimmer_is_overlay = true;
+
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, runtime.writeTranscriptBytes(failing.allocator(), &metrics, "MORE\n", true));
+    try std.testing.expectEqualStrings("EARLIER_LINE\n", runtime.notebook.transcript.items);
+    try std.testing.expect(runtime.notebook.transcript_cache_origin_untrimmed);
+    try std.testing.expect(runtime.shimmer_active);
+    try std.testing.expect(runtime.shimmer_is_overlay);
+}
+
+test "a streamed reply chunk that fails an allocation changes nothing" {
+    // #6413's deep review: the chunk dropped the shown assistant tail before
+    // the reservations that can fail.
+    try expectFailedWriteChangesNothing(struct {
+        fn write(runtime: *TranscriptRuntime, alloc: std.mem.Allocator) !void {
+            var metrics = Metrics{};
+            _ = try transcript_store.streamAssistantChunk(runtime, alloc, &metrics, "REPLY_TEXT");
+        }
+    }.write);
+}
+
 /// Runs `write` with each allocation refused in turn, on a runtime whose tail
 /// is a replaceable line and whose entries list has no spare room. A write
 /// that fails and leaves that line at the tail leaves it replaceable, as it
@@ -9949,6 +10018,38 @@ test "visible recorded command output survives consolidation" {
         runtime.layout.cols,
         null,
     )).anchor_row != null);
+}
+
+test "a window drop retargets a finished command to the first entry it still shows a line on" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(48, 12, 8),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+
+    const dropped = try runtime.appendRawTranscriptEntryClassified(alloc, "│ dropped\n", .command_output);
+    const kept = try runtime.appendRawTranscriptEntryClassified(alloc, "│ kept\n", .command_output);
+    const later = try runtime.appendRawTranscriptEntryClassified(alloc, "│ later\n", .command_output);
+    try runtime.notebook.command_output_blocks.append(alloc, .{ .entry_id = dropped, .total_lines = 3 });
+    const block = &runtime.notebook.command_output_blocks.items[0];
+    // Only the lines name the kept entries.
+    try block.source_entry_ids.append(alloc, dropped);
+    try block.pruned_ranges.append(alloc, .{ .anchor_entry_id = later, .start_record = 2, .end_record = 3 });
+    for ([_]u32{ dropped, kept }, 0..) |id, record| {
+        try block.lines.append(alloc, .{
+            .stream = .stdout,
+            .text = try alloc.dupe(u8, "line"),
+            .record_ordinal = record,
+            .entry_id = id,
+        });
+    }
+    block.retained_text_bytes = 2 * "line".len;
+    runtime.notebook.derived.settle();
+
+    try std.testing.expect(try transcript_store.dropEntriesAtomic(&runtime, alloc, &.{dropped}));
+    try std.testing.expectEqual(@as(usize, 1), runtime.notebook.command_output_blocks.items.len);
+    try std.testing.expectEqual(kept, runtime.notebook.command_output_blocks.items[0].entry_id.?);
 }
 
 test "retention capped command output retargets a missing source anchor" {
@@ -15490,4 +15591,34 @@ test "compacting trimmed command output past a page keeps the Ctrl+O anchor and 
     try std.testing.expect(holdsEntry(&runtime, anchor_id.?));
     try std.testing.expect(holdsEntry(&runtime, pinned_id.?));
     try std.testing.expectEqual(anchor_id, runtime.fullTranscriptAnchorEntryId());
+}
+
+test "the first frame after a commit lends the source prepared before it" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(24, 10, 6),
+        .owned_top_row = 1,
+        .notebook = .{ .max_transcript_bytes = 1024 },
+    };
+    defer runtime.deinit(alloc);
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "fx welcome banner line one\nfx welcome banner line two\n", .welcome);
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "row-0\nrow-1\nrow-2\n", .unknown_raw);
+
+    var before = try runtime.cachedTranscriptSource(alloc);
+    defer before.deinit(alloc);
+    try std.testing.expect(before.welcome_cut_line != null);
+
+    runtime.has_committed_frame = true;
+    var after = try runtime.cachedTranscriptSource(alloc);
+    defer after.deinit(alloc);
+    var prepared = try runtime.prepareTranscriptSource(alloc, null);
+    defer prepared.deinit(alloc);
+    try prepared.ensureLineIndex(alloc);
+
+    try std.testing.expectEqual(before.bytes.ptr, after.bytes.ptr);
+    try std.testing.expectEqualStrings(prepared.bytes, after.bytes);
+    try std.testing.expectEqual(@as(?usize, null), prepared.welcome_cut_line);
+    try std.testing.expectEqual(prepared.welcome_cut_line, after.welcome_cut_line);
+    try std.testing.expectEqual(prepared.welcome_boundary, after.welcome_boundary);
+    try std.testing.expectEqualSlices(usize, prepared.hard_line_starts, after.hard_line_starts);
 }

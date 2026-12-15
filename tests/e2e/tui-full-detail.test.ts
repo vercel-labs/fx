@@ -1017,4 +1017,44 @@ describe("Ctrl+O full detail", () => {
       env.cleanup();
     }
   }, 120_000);
+
+  test.skipIf(!tmuxAvailable())("a toolbox run of web_fetch shows no credential of its URL in Ctrl+O, carried or refused, live and after a resume", async () => {
+    // A field toolbox does not take, a URL outside `arguments`, spaces around
+    // the run's name, which toolbox keeps, and a run of toolbox that carries
+    // the fetch (FXC-4706). None of them runs, so nothing reaches the network.
+    const httpUrl = "http://alice:hunter2@example.com/a";
+    const httpsUrl = "https://alice:hunter2@example.com/p?token=tok_secret_99";
+    const runs = [
+      { id: "run_refused", input: { run: "web_fetch", arguments: { url: httpUrl }, note: 1 } },
+      { id: "run_refused_https", input: { run: "web_fetch", arguments: { url: httpsUrl }, note: 1 } },
+      { id: "run_top_url", input: { run: "web_fetch", url: httpUrl } },
+      { id: "run_padded", input: { run: " web_fetch ", arguments: { url: httpUrl } } },
+      { id: "run_nested_run", input: { run: "toolbox", arguments: { run: "web_fetch", arguments: { url: httpUrl } } } },
+    ];
+    const runStep = fakeGatewaySse([
+      { type: "text-delta", id: "answer_1", delta: "Fetching through toolbox." },
+      ...runs.map((call) => ({ type: "tool-call", toolCallId: call.id, toolName: "toolbox", input: call.input })),
+      finish("tool-calls", 40, 8, genId(60)),
+    ]);
+    const env = setup([runStep, textReply("TOOLBOX_FETCH_DONE", 60, 4, genId(61))]);
+    const expectHidden = (rows: string[]) => {
+      const text = rows.join("\n");
+      expect(text).toContain(HINT);
+      expect(text).not.toContain("hunter2");
+      expect(text).not.toContain("tok_secret_99");
+      expect(text).toContain("[redacted]@example.com");
+    };
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(FX_BIN), env.workspace, env.env);
+      await ask(session, "Fetch through toolbox", "TOOLBOX_FETCH_DONE");
+      expectHidden(await fullDetail(session));
+      await session.kill();
+      session = await start(`${shellQuote(FX_BIN)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
+      expectHidden(await fullDetail(session));
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
 });

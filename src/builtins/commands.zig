@@ -167,9 +167,10 @@ const config_options = [_]command_specs.OptionDoc{
     json_option,
 };
 
-/// `current` and `info` stay last, and only their rows name them: while the
-/// `child_cooperation` experiment is off, the registry leaves them out
-/// (`TopLevelRegistry.withoutChildCooperation`), so help shows no trace of them.
+/// `current`, `info`, and `status` stay last, and only their rows name them:
+/// while the `child_cooperation` experiment is off, the registry leaves them
+/// out (`TopLevelRegistry.withoutChildCooperation`), so help shows no trace
+/// of them.
 const session_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "last", .description = "Inspect the current workspace session" },
     .{ .usage = "resume [last|<id>|<folder>]", .description = "Resume the latest workspace session or a session by id" },
@@ -177,6 +178,7 @@ const session_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "recover <id>", .description = "Copy a recoverable corrupt session into a new session" },
     .{ .usage = "current", .description = "Inspect the session of the fx agent that runs this command, from FX_SESSION_ID and FX_AGENT" },
     .{ .usage = "info [--json]", .description = "Ask the live fx session what this command runs in and what it may ask", .options = &session_info_option_docs },
+    .{ .usage = "status TEXT", .description = "Show TEXT as this command's status line in the live fx session; an empty TEXT clears it" },
 };
 
 /// The most turns `fx session --tail` shows. Its help, its parser, and the
@@ -215,6 +217,7 @@ const replay_option_docs = [_]command_specs.OptionDoc{
     .{ .flag = "--frames", .description = "Render each captured frame" },
     .{ .flag = "--golden <path>", .description = "Write the final rendered grid to a file" },
     .{ .flag = "--frames-dir <path>", .description = "Write rendered frames to a directory" },
+    .{ .flag = "--cells", .description = "Print the final screen's text, styles, cursor, and modes as JSON" },
     json_option,
 };
 
@@ -623,7 +626,7 @@ const top_level_specs_src = [_]TopLevelSpec{
     .{
         .kind = .replay,
         .token = "replay",
-        .usage = "replay <tape> [--frames] [--json] [--golden <path>] [--frames-dir <path>]",
+        .usage = "replay <tape> [--frames] [--json] [--cells] [--golden <path>] [--frames-dir <path>]",
         .summary = "Replay a recorded terminal session",
         .hidden_from_top_level_help = true,
         .options = &replay_option_docs,

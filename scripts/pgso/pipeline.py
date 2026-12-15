@@ -53,6 +53,7 @@ from scripts.pgso.model import (
     size_gate,
     text_lines,
     write_text,
+    write_text_replacing,
 )
 from scripts.pgso.runner import PipelineCancelled, emit_progress, hermetic_environment, run_checked
 from scripts.pgso.toolchain import (
@@ -3203,6 +3204,120 @@ def verify_release_safe_ir(ir_path: pathlib.Path) -> None:
     raise PgsoError(f"ReleaseSafe evidence missing: {missing}")
 
 
+ZEROEXT_I16_TIMEOUT_S = 300
+
+
+def _stage_zeroext_i16(toolchain: Toolchain, paths: PipelinePaths, staged: pathlib.Path) -> dict:
+    result = run_checked(
+        ir_size_argv(toolchain, "zeroext-i16", paths.profile_use_bitcode, staged),
+        cwd=paths.root,
+        env=os.environ.copy(),
+        timeout_s=ZEROEXT_I16_TIMEOUT_S,
+        log_path=paths.logs / "zeroext-i16-run.json",
+        require_empty_stderr=True,
+    )
+    _require_bitcode_header(staged)
+    summary = json.loads(result.stdout)
+    if not isinstance(summary, dict) or summary.get("pass") != "zeroext-i16":
+        raise PgsoError("missing zeroext-i16 pass summary")
+    functions, calls = summary.get("functions"), summary.get("calls")
+    if type(functions) is not int or type(calls) is not int or not 0 <= functions <= calls:
+        raise PgsoError("invalid zeroext-i16 pass counts")
+    run_checked(
+        (str(toolchain.opt), "-passes=verify", "-disable-output", str(staged)),
+        cwd=paths.root,
+        env=os.environ.copy(),
+        timeout_s=ZEROEXT_I16_TIMEOUT_S,
+        log_path=paths.logs / "zeroext-i16-verify.json",
+        require_empty_stderr=True,
+    )
+    return summary
+
+
+ZEROEXT_FALLBACK_LOG = "zeroext-i16-fallback.json"
+
+
+def _write_zeroext_record(log: pathlib.Path, record: dict) -> None:
+    alternate = log.with_name(ZEROEXT_FALLBACK_LOG)
+    text = json.dumps(record, sort_keys=True) + "\n"
+    try:
+        write_text(log, text, "zeroext-i16 summary")
+    except PipelineCancelled:
+        raise
+    except PgsoError:
+        if not record["fallback"]:
+            raise
+        # The failed write may have left a previous success at the usual path.
+        write_text_replacing(alternate, text, "zeroext-i16 fallback summary")
+    else:
+        remove_file(alternate, "stale zeroext-i16 fallback summary", missing_ok=True)
+
+
+def run_with_zeroext_i16(
+    toolchain: Toolchain, paths: PipelinePaths, build: Callable[[PipelinePaths], T]
+) -> T:
+    """Use a separate module until both verification and code generation succeed."""
+    if toolchain.target not in ("aarch64-linux", "aarch64-macos"):
+        return build(paths)
+    staged = paths.candidate / f"{paths.binary_name}.zeroext-{uuid.uuid4().hex}.bc"
+    log = paths.logs / "zeroext-i16.json"
+    try:
+        summary = _stage_zeroext_i16(toolchain, paths, staged)
+        result = build(dataclasses.replace(paths, profile_use_bitcode=staged))
+        summary.update(applied=True, fallback=False, fallback_reason=None)
+        _write_zeroext_record(log, summary)
+        move_file(staged, paths.profile_use_bitcode, "zeroext-i16 bitcode")
+        return result
+    except PipelineCancelled:
+        raise
+    except Exception as error:
+        reason = str(error) or type(error).__name__
+        emit_progress(f"warning: zeroext-i16 fallback ({paths.selector}): {' '.join(reason.split())}")
+        record = {"applied": False, "fallback": True, "fallback_reason": reason}
+        try:
+            _write_zeroext_record(log, record)
+        except PipelineCancelled:
+            raise
+        except PgsoError as log_error:
+            emit_progress(f"warning: could not log zeroext-i16 fallback: {log_error}")
+    finally:
+        if not _removed(staged):
+            emit_progress(f"warning: could not remove staged zeroext-i16 bitcode: {staged}")
+    return build(paths)
+
+
+def _zeroext_record(logs: pathlib.Path) -> dict | None:
+    log = logs / ZEROEXT_FALLBACK_LOG
+    try:
+        if not checked_is_file(log):
+            log = logs / "zeroext-i16.json"
+        if not present(log):
+            return None
+        record = json.loads(read_text(log, "zeroext-i16 summary"))
+        if not isinstance(record, dict) or not isinstance(record.get("fallback"), bool):
+            raise PgsoError("invalid zeroext-i16 summary")
+        return record
+    except PipelineCancelled:
+        raise
+    except (OSError, PgsoError, ValueError) as error:
+        return {"applied": False, "fallback": True, "fallback_reason": str(error)}
+
+
+def zeroext_i16_evidence(paths: PipelinePaths) -> dict:
+    fx = _zeroext_record(paths.logs)
+    benchmarks = {}
+    fallbacks = ["fx"] if fx and fx["fallback"] else []
+    for selector in ARTIFACT_LAYOUTS:
+        if selector in ("fx", "unit_tests"):
+            continue
+        record = _zeroext_record(paths.root / "heavy" / selector / "logs")
+        if record is not None:
+            benchmarks[selector] = record
+            if record["fallback"]:
+                fallbacks.append(selector)
+    return {"fx": fx, "benchmarks": benchmarks, "fallbacks": fallbacks, "any_fallback": bool(fallbacks)}
+
+
 def link_candidate(
     toolchain: Toolchain,
     paths: PipelinePaths,
@@ -3212,6 +3327,18 @@ def link_candidate(
 ) -> pathlib.Path:
     _require_nonempty_file(paths.profile_use_bitcode, "profile-use bitcode")
     toolchain.platform.prepare_candidate_bitcode(toolchain, paths)
+
+    def build(candidate: PipelinePaths) -> pathlib.Path:
+        return _link_prepared_candidate(toolchain, candidate, require_release_safe_evidence, production_flags)
+
+    if paths.selector == "fx" or production_flags:
+        return run_with_zeroext_i16(toolchain, paths, build)
+    return build(paths)
+
+
+def _link_prepared_candidate(
+    toolchain: Toolchain, paths: PipelinePaths, require_release_safe_evidence: bool, production_flags: bool
+) -> pathlib.Path:
     run_checked(
         (
             str(toolchain.opt),

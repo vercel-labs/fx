@@ -525,12 +525,12 @@ pub const TopLevelRegistry = struct {
 
     pub fn specSubcommands(self: TopLevelRegistry, spec: PackedTopLevelSpec) []const PackedSubcommand {
         var subcommands = self.subcommands[spec.subcommands_start..][0..spec.subcommands_len];
-        // `current` and `info` are the session command's last subcommands, so
-        // leaving them out takes no copy.
+        // `current`, `info`, and `status` are the session command's last
+        // subcommands, so leaving them out takes no copy.
         if (self.exclude_child_cooperation and spec.kind == .session) {
             while (subcommands.len > 0) {
                 const last = subcommands[subcommands.len - 1].name(self.blob);
-                if (!std.mem.eql(u8, last, "current") and !std.mem.eql(u8, last, "info")) break;
+                if (!std.mem.eql(u8, last, "current") and !std.mem.eql(u8, last, "info") and !std.mem.eql(u8, last, "status")) break;
                 subcommands = subcommands[0 .. subcommands.len - 1];
             }
         }

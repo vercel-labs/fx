@@ -20,6 +20,7 @@ DETECTOR_OUTPUT = re.compile(r"needs\.detect\.outputs\.(\w+) == 'true'")
 # Every workflow that a pull request `labeled` event starts, with the label that
 # starts its check. A new label-triggered workflow is added here on purpose.
 LABEL_WORKFLOW_LABELS = {
+    "arch-v2.yml": "architecture",
     "macos-label.yml": "ci:macos",
     "tla-configured-provider.yml": "ci:tla-configured-provider",
     "tla-mcp-call.yml": "ci:tla-mcp-call",
@@ -389,6 +390,7 @@ class DetectMacosNeedTests(unittest.TestCase):
             "scripts/clean_git.py",
             "scripts/clean-git.sh",
             "scripts/zig_facts.py",
+            "scripts/zig_facts.zig",
             "scripts/__init__.py",
             "scripts/ci-diff-base.sh",
             "scripts/smoke-binary.sh",
@@ -404,6 +406,21 @@ class DetectMacosNeedTests(unittest.TestCase):
             "tests/e2e/ci-shards.ts",
             "tests/e2e/e2e-part.ts",
             "tests/e2e/macos-shard-weights.json",
+        ):
+            with self.subTest(path=path):
+                self.write(path, f"# {path}\n")
+                self.commit(path)
+                self.assertIn(path, self.assert_needed())
+                self.base = self.git("rev-parse", "HEAD")
+
+    def test_size_report_files_the_build_job_tests_need_macos(self) -> None:
+        # The build job runs CompareStepShellTests with macOS bash 3.2. They
+        # run the action's script, which job_files.py does not find, since the
+        # test reads it as data rather than importing it.
+        for path in (
+            ".github/actions/binary-size-report/action.yml",
+            "scripts/tests/test_binary_size.py",
+            "scripts/binary_size.py",
         ):
             with self.subTest(path=path):
                 self.write(path, f"# {path}\n")

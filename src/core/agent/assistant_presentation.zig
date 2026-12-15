@@ -5332,22 +5332,17 @@ fn stripEscapes(alloc: Allocator, bytes: []const u8) ![]u8 {
             i += 1;
             continue;
         }
+        if (i + 1 < bytes.len and bytes[i + 1] == ']') {
+            // The OSC ends where the terminal ends it (R1.8).
+            i = display_width.ansiSequenceEnd(bytes, i);
+            continue;
+        }
         i += 1;
         if (i >= bytes.len) break;
         if (bytes[i] == '[') {
             i += 1;
             while (i < bytes.len and (bytes[i] < 0x40 or bytes[i] > 0x7e)) i += 1;
             i += 1;
-            continue;
-        }
-        if (bytes[i] == ']') {
-            i += 1;
-            while (i < bytes.len and bytes[i] != 0x07 and bytes[i] != 0x1b) i += 1;
-            if (i < bytes.len and bytes[i] == 0x1b) {
-                i += 2;
-            } else {
-                i += 1;
-            }
             continue;
         }
         i += 1;
@@ -5515,7 +5510,9 @@ fn styledBytes(alloc: Allocator, display: []const u8) ![]StyledByte {
             if (end < display.len and display[end] == 'm') {
                 var hash = std.hash.Wyhash.init(style);
                 hash.update(display[i + 2 .. end]);
-                style = if (end == i + 2 or std.mem.eql(u8, display[i + 2 .. end], "0")) 0 else (hash.final() & ~@as(u64, 1 << 63)) | (style & (1 << 63));
+                // A reset ends the SGR state, not the link.
+                const reset = end == i + 2 or std.mem.eql(u8, display[i + 2 .. end], "0");
+                style = (if (reset) 0 else hash.final() & ~@as(u64, 1 << 63)) | (style & (1 << 63));
             }
             i = end + 1;
             continue;
@@ -5546,6 +5543,41 @@ test "the shown cells of a reply link only where the terminal reads an OSC 8 lin
             try std.testing.expectEqual(byte, cell.byte);
             try std.testing.expectEqual(linked, cell.style & link != 0);
         }
+    }
+}
+
+// From #6186's deep review (FXC-4608): an SGR reset cleared the link of the
+// cells after it, where the terminal keeps the link open to its close.
+test "the shown cells of a reply keep their link across an SGR reset" {
+    const link: u64 = 1 << 63;
+    for ([_][]const u8{ "\x1b[0m", "\x1b[m" }) |reset| {
+        const display = try std.mem.concat(std.testing.allocator, u8, &.{ "\x1b]8;;https://a.example\x1b\\\x1b[31mx", reset, "y\x1b]8;;\x1b\\z" });
+        defer std.testing.allocator.free(display);
+        errdefer std.debug.print("{f}\n", .{std.zig.fmtString(display)});
+        const cells = try styledBytes(std.testing.allocator, display);
+        defer std.testing.allocator.free(cells);
+        try std.testing.expectEqual(3, cells.len);
+        try std.testing.expectEqual(link, cells[1].style);
+        try std.testing.expect(cells[0].style & link != 0);
+        try std.testing.expectEqual(0, cells[2].style);
+    }
+}
+
+// From #6186's deep review (FXC-4608): the helper ended an OSC at its first
+// ESC, where the terminal reads on to its BEL or ST.
+test "the plain text of a preview drops an OSC up to where the terminal ends it" {
+    const cases = [_]struct { display: []const u8, plain: []const u8 }{
+        // No BEL or ST ends it, so the terminal reads the rest as the OSC.
+        .{ .display = "x\x1b]8;;https://a.example\x1b[31mred", .plain = "x" },
+        // An ESC inside it is part of it, up to its BEL or ST.
+        .{ .display = "\x1b]8;;https://a.example\x1b[31m\x07a\x1b]8;;\x07b", .plain = "ab" },
+        .{ .display = "\x1b]8;;https://a.example\x1b\x1b\\a\x1b]8;;\x1b\\b", .plain = "ab" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{f}\n", .{std.zig.fmtString(case.display)});
+        const plain = try stripEscapes(std.testing.allocator, case.display);
+        defer std.testing.allocator.free(plain);
+        try std.testing.expectEqualStrings(case.plain, plain);
     }
 }
 

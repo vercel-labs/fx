@@ -352,6 +352,7 @@ fn hostFor(self: *Policy, home: []const u8) Allocator.Error!setup_host.Host {
     const owned = self.arena.allocator();
     const home_copy = try owned.dupe(u8, home);
     const base = vercel.resolveBaseUrl(io_mod.getenv(vercel.override_env));
+    // check_alloc_literals: `owned` is `self.arena.allocator()`, the policy's `std.heap.ArenaAllocator`.
     return .{
         .alloc = self.gpa,
         .slot = self.remote,

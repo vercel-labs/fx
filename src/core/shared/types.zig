@@ -7,6 +7,7 @@ const agent_steps = @import("../config/agent_steps.zig");
 const auto_compact_percent = @import("../config/auto_compact_percent.zig");
 const recovery = @import("../recovery/recovery.zig");
 const quiet_notice = @import("../execution/quiet_notice.zig");
+const session_usage = @import("../session_usage/session_usage.zig");
 const json_decode = @import("json_decode.zig");
 const json_depth = @import("json_depth.zig");
 const tls_roots = @import("tls_roots.zig");
@@ -150,6 +151,37 @@ pub const CredentialSource = enum {
     host_managed,
     configured,
 };
+
+/// The billing mode a request's credential implies, or null when fx cannot
+/// tell, as for a custom connection or a host's own credential.
+pub fn billingOf(source: ?CredentialSource) ?session_usage.Billing {
+    const known = source orelse return null;
+    return switch (known) {
+        .chatgpt_subscription, .grok_subscription, .google_subscription => .subscription,
+        .vercel_oidc_token, .ai_gateway_api_key, .fx_login, .stored_key, .gemini_api_key => .metered,
+        .host_managed, .configured => null,
+    };
+}
+
+test "a credential names its billing mode only when fx can tell" {
+    try std.testing.expectEqual(@as(?session_usage.Billing, .subscription), billingOf(.chatgpt_subscription));
+    try std.testing.expectEqual(@as(?session_usage.Billing, .subscription), billingOf(.google_subscription));
+    try std.testing.expectEqual(@as(?session_usage.Billing, .metered), billingOf(.gemini_api_key));
+    try std.testing.expectEqual(@as(?session_usage.Billing, .metered), billingOf(.fx_login));
+    try std.testing.expectEqual(@as(?session_usage.Billing, null), billingOf(.configured));
+    try std.testing.expectEqual(@as(?session_usage.Billing, null), billingOf(.host_managed));
+    try std.testing.expectEqual(@as(?session_usage.Billing, null), billingOf(null));
+}
+
+test "the session usage record's limits follow the providers and the call record" {
+    const model_provider = @import("../config/model_provider.zig");
+    const configured_provider = @import("../config/configured_provider.zig");
+    const built_in = @typeInfo(model_provider.ProviderId).@"union".field_names.len - 1;
+    const billing_modes = @typeInfo(session_usage.Billing).@"enum".field_names.len;
+    try std.testing.expectEqual(built_in * (billing_modes + 1) + configured_provider.max_providers, session_usage.max_rows);
+    try std.testing.expectEqual(configured_provider.max_id_bytes, session_usage.max_provider_bytes);
+    try std.testing.expectEqual(model_call_text_max_bytes, session_usage.max_request_id_bytes);
+}
 
 pub const DirectCredentialLease = struct {
     secret_bytes: []const u8 = "",
@@ -427,7 +459,9 @@ pub const ToolLifecycleEvent = union(enum) {
 
 pub const TurnPhase = enum {
     /// The turn runs, and its model has not reasoned, written, or called a
-    /// tool in the current request yet.
+    /// tool in the current request yet, or no tool call it made runs here,
+    /// as after a failed attempt or a provider-run tool. It ends the step's
+    /// tools phase, so a steer cuts the turn short again.
     working,
     thinking,
     generating,
@@ -2677,6 +2711,9 @@ pub const ChatMessage = struct {
     /// rebuilt (`tests/tla/session/TurnStream.tla` StampIsBirth).
     tool_result_created_at_ms: ?i64 = null,
     permission_feedback: bool = false,
+    /// A person's opening prompt, not a report or a resume note. Only for
+    /// request presentation, never permission authority or saved data.
+    human_prompt: bool = false,
     /// Checkpoint steering text has already had its envelope removed.
     restored_steering: bool = false,
     /// A message fx sent the model on its own, as plain user text: a prompt
@@ -2957,25 +2994,8 @@ test "provider replay projection preserves matching origin and excludes other ro
     }.check, .{});
 }
 
-pub const Usage = struct {
-    input_tokens: ?u64 = null,
-    /// Every token the reply produced, reasoning included, so
-    /// `reasoning_tokens` is a part of it.
-    output_tokens: ?u64 = null,
-    cache_read_tokens: ?u64 = null,
-    cache_write_tokens: ?u64 = null,
-    reasoning_tokens: ?u64 = null,
-
-    /// Adds each count `other` reports, saturating at the maximum. A count
-    /// neither side reports stays null.
-    pub fn add(self: *Usage, other: Usage) void {
-        inline for (@typeInfo(Usage).@"struct".field_names) |name| {
-            if (@field(other, name)) |amount| {
-                @field(self, name) = std.math.add(u64, @field(self, name) orelse 0, amount) catch std.math.maxInt(u64);
-            }
-        }
-    }
-};
+/// A reply's provider token counts, owned by the session's usage record.
+pub const Usage = session_usage.Usage;
 
 /// Absolute per-turn token totals. Input covers only user-submitted prompt text
 /// and stays estimated; output may become exact from provider usage.

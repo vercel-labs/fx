@@ -34,6 +34,8 @@ from scripts.pgso.pipeline import (
     cleanup_outlined_ir_argv,
     emit_bitcode,
     rewrite_sparse_constants,
+    run_with_zeroext_i16,
+    zeroext_i16_evidence,
 )
 from scripts.pgso.runner import display_line, error_with_notes, run_checked, show
 from scripts.pgso.toolchain import Toolchain
@@ -264,6 +266,14 @@ def build_transformed(toolchain: Toolchain, paths: PipelinePaths) -> dict[str, o
     _require_nonempty_file(paths.profile_use_bitcode, "outlined unit test bitcode")
     rewrite_sparse_constants(toolchain, paths)
     passes = {name: require_pass_applied(paths, name) for name in REQUIRED_PASSES}
+    run_with_zeroext_i16(toolchain, paths, lambda staged: _link_transformed(toolchain, staged))
+    zeroext = zeroext_i16_evidence(paths)["fx"]
+    if zeroext is not None:
+        passes["zeroext-i16"] = zeroext
+    return passes
+
+
+def _link_transformed(toolchain: Toolchain, paths: PipelinePaths) -> None:
     run_checked(
         object_argv(toolchain, paths),
         cwd=paths.root,
@@ -285,7 +295,6 @@ def build_transformed(toolchain: Toolchain, paths: PipelinePaths) -> dict[str, o
         raise PgsoError("unit test linker stderr exceeded the capture limit")
     check_link_stderr(link_result.stderr)
     _require_nonempty_file(paths.candidate_binary, "transformed unit test executable")
-    return passes
 
 
 def _run_once(binary: pathlib.Path, repo_root: pathlib.Path, log_path: pathlib.Path) -> dict[str, int]:

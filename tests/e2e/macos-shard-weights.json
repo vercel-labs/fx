@@ -102,6 +102,7 @@
   { "file": "tui-tool-story.test.ts", "weight": 96 },
   { "file": "tui-transcript-window.test.ts", "weight": 91 },
   { "file": "tui-usage.test.ts", "weight": 53 },
+  { "file": "tui-wait-wakeups.test.ts", "weight": 2 },
   { "file": "ultrafast-fake-gateway.test.ts", "weight": 42 },
   { "file": "vision-route-fake-gateway.test.ts", "weight": 53 },
   { "file": "web-fetch-fake-network.test.ts", "weight": 1 },

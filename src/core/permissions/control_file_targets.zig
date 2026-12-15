@@ -5,17 +5,21 @@
 
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
+const json_depth = @import("../shared/json_depth.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const pathing = @import("../workspace/pathing.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
+const trust_file_name = @import("../hooks_host/hooks_host.zig").trust.trust_file_name;
 
 /// What a file tool's target is. For `settings`, a change needs the person only when it changes a key in
 /// `authority_keys`.
-pub const Control = file_mutation_contract.ControlFile;
+const Control = file_mutation_contract.ControlFile;
 
 /// The keys of `settings.json` that hold trust or limits, read at the top level and under every
-/// `workspaces["<root>"]`. A change to any other key is a preference of the person's and is admitted as before.
+/// `workspaces["<root>"]`: what the agent may do, which hooks and MCP servers run, where prompts, credentials, and
+/// secrets go, where the remote runner copies the repository, and which fx build installs itself. A change to any
+/// other key is a preference of the person's and is admitted as before.
 pub const authority_keys = [_][]const u8{
     "permission_mode",
     "permission",
@@ -32,6 +36,11 @@ pub const authority_keys = [_][]const u8{
     "env_allow",
     "yolo_acknowledged",
     "gateway_endpoint",
+    "credential_source",
+    "sandbox_team",
+    "sandbox_project",
+    "auto_upgrade",
+    "update_channel",
 };
 
 /// The files in fx's folder (`~/.fx`, or `$FX_HOME`) that every change to needs the person.
@@ -60,38 +69,67 @@ const profile_files = [_][]const u8{ "profile.json", "prompt.md" };
 /// the file `workspace_root`'s hooks file resolves to. A process with no home folder has no fx folder; only the
 /// project hooks files are then control files. Each call resolves a few paths and lists the `agents` folder once,
 /// one file-tool call at a time.
+///
+/// When fx cannot resolve a control location, such as one inside a folder it may not search, a link there can lead
+/// anywhere, so the target is `unchecked` and every change needs the person until fx can check it (`RULES.md` R4.2).
 pub fn classify(alloc: std.mem.Allocator, workspace_root: []const u8, written: ?[]const u8, target: []const u8) !Control {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const arena = arena_state.allocator();
+    return (try check(arena_state.allocator(), workspace_root, written, target)).control;
+}
+
+/// What `check` found: the target's kind and, for `unchecked`, the first folder or file fx could not check.
+const Checked = struct { control: Control, unchecked: ?[]const u8 = null };
+
+fn check(arena: std.mem.Allocator, workspace_root: []const u8, written: ?[]const u8, target: []const u8) !Checked {
     var settings = false;
+    var unchecked: ?[]const u8 = null;
     if (try fxFolder(arena)) |folder| {
         if (written) |path| switch (placeUnder(folder.raw, path) orelse .none) {
             .none => {},
             .settings => settings = true,
-            else => |control| return control,
+            else => |control| return .{ .control = control },
         };
         switch (placeUnder(folder.resolved, target) orelse .none) {
             .none => {},
             .settings => settings = true,
-            else => |control| return control,
+            else => |control| return .{ .control = control },
         }
-        for (person_only_files) |parts| {
-            if (try resolvesTo(arena, folder.resolved, parts, target)) return .person_only;
+        for (person_only_files) |parts| switch (try resolveUnder(arena, folder.resolved, parts)) {
+            .resolved => |path| if (std.ascii.eqlIgnoreCase(path, target)) return .{ .control = .person_only },
+            .nothing => {},
+            .unchecked => |place| unchecked = unchecked orelse place,
+        };
+        switch (try resolveUnder(arena, folder.resolved, &.{"settings.json"})) {
+            .resolved => |path| if (std.ascii.eqlIgnoreCase(path, target)) {
+                settings = true;
+            },
+            .nothing => {},
+            .unchecked => |place| unchecked = unchecked orelse place,
         }
-        if (try resolvesTo(arena, folder.resolved, &.{"settings.json"}, target)) settings = true;
+        // The trust file itself is refused before this check (`permissions.zig` `namesHooksTrustFile`); a trust
+        // file fx cannot resolve could be any file, so it needs the person here.
+        switch (try resolveUnder(arena, folder.resolved, &.{trust_file_name})) {
+            .resolved, .nothing => {},
+            .unchecked => |place| unchecked = unchecked orelse place,
+        }
         switch (try checkAgents(arena, folder.resolved, target)) {
-            .profile => return .person_only,
-            .unchecked => return .agents_unchecked,
+            .profile => return .{ .control = .person_only },
+            .unchecked => |place| unchecked = unchecked orelse place,
             .none => {},
         }
     }
     if (written) |path| {
-        if (isProjectHooksFile(path)) return .person_only;
+        if (isProjectHooksFile(path)) return .{ .control = .person_only };
     }
-    if (isProjectHooksFile(target)) return .person_only;
-    if (workspace_root.len > 0 and try resolvesTo(arena, workspace_root, &.{ ".fx", "hooks.json" }, target)) return .person_only;
-    return if (settings) .settings else .none;
+    if (isProjectHooksFile(target)) return .{ .control = .person_only };
+    if (workspace_root.len > 0) switch (try resolveUnder(arena, workspace_root, &.{ ".fx", "hooks.json" })) {
+        .resolved => |path| if (std.ascii.eqlIgnoreCase(path, target)) return .{ .control = .person_only },
+        .nothing => {},
+        .unchecked => |place| unchecked = unchecked orelse place,
+    };
+    if (unchecked) |place| return .{ .control = .unchecked, .unchecked = place };
+    return .{ .control = if (settings) .settings else .none };
 }
 
 /// What `path` is by its place under fx's folder `root`, or null when it is not a control file's place.
@@ -106,29 +144,46 @@ fn placeUnder(root: []const u8, path: []const u8) ?Control {
     return null;
 }
 
-/// Whether `base` joined with `parts`, resolved as a target is, names `target`.
-fn resolvesTo(arena: std.mem.Allocator, base: []const u8, parts: []const []const u8, target: []const u8) !bool {
+/// A control location resolved as the file tools resolve a target.
+const Resolution = union(enum) {
+    /// Through every symlink in it, and through a dangling symlink to the place it names.
+    resolved: []const u8,
+    /// No file can be there: a file stands where a folder must be, or its links loop, which the system refuses too.
+    nothing,
+    /// fx could not resolve it, such as behind a folder it may not search: the folder it could not look into.
+    unchecked: []const u8,
+};
+
+/// `base` joined with `parts`, resolved as `resolve` does.
+fn resolveUnder(arena: std.mem.Allocator, base: []const u8, parts: []const []const u8) !Resolution {
     var all: [4][]const u8 = undefined;
     all[0] = base;
     for (parts, 1..) |part, index| all[index] = part;
-    const path = try std.Io.Dir.path.join(arena, all[0 .. parts.len + 1]);
-    return std.ascii.eqlIgnoreCase(try resolvedPath(arena, path), target);
+    return resolve(arena, try std.Io.Dir.path.join(arena, all[0 .. parts.len + 1]));
 }
 
-/// `path` resolved through every symlink in it, as the file tools resolve a target, or as written when it does not
-/// resolve, such as a link loop the resolver refuses too. Out of memory is returned: the unresolved path would not
-/// name a target that resolves through a symlink, so the change would pass.
-fn resolvedPath(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
-    return (try resolvedOrNull(arena, path)) orelse path;
-}
-
-/// `path` resolved as `resolvedPath` does, or null when it does not resolve.
-fn resolvedOrNull(arena: std.mem.Allocator, path: []const u8) !?[]const u8 {
+/// `path` resolved as the file tools resolve a target. Out of memory is returned: an unresolved path would not name
+/// a target that resolves through a symlink, so the change would pass.
+fn resolve(arena: std.mem.Allocator, path: []const u8) !Resolution {
     const value = pathing.resolveAbsoluteCreateTargetPath(arena, path, 0) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
+        error.FileNotFound, error.NotDir, error.SymLinkLoop => return .nothing,
+        else => return .{ .unchecked = try blockedFolder(arena, path) },
     };
-    return std.mem.trimEnd(u8, value, "/");
+    return .{ .resolved = std.mem.trimEnd(u8, value, "/") };
+}
+
+/// The folder on `path` fx could not look into, for the refusal's words: its deepest folder that still resolves.
+fn blockedFolder(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+    var folder = std.Io.Dir.path.dirname(path) orelse return path;
+    while (true) {
+        if (io_mod.realpathAlloc(arena, folder)) |_| {
+            return folder;
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => folder = std.Io.Dir.path.dirname(folder) orelse return folder,
+        }
+    }
 }
 
 /// What the `agents` folder says about a target: a profile file, nothing, or that fx could not check all of it.
@@ -150,8 +205,13 @@ const AgentsCheck = union(enum) {
 /// behind a later entry is still found. Out of memory is returned, so the file tool fails.
 fn checkAgents(arena: std.mem.Allocator, root: []const u8, target: []const u8) !AgentsCheck {
     const agents_path = try std.Io.Dir.path.join(arena, &.{ root, "agents" });
-    const agents = try resolvedPath(arena, agents_path);
-    if (target.len > 0 and isInside(agents, target) and isProfileRest(target[agents.len + 1 ..])) return .profile;
+    const agents = switch (try resolve(arena, agents_path)) {
+        .resolved => |path| path,
+        // No agents folder can be there, so no agent's file can be behind a link.
+        .nothing => return .none,
+        .unchecked => return .{ .unchecked = agents_path },
+    };
+    if (isInside(agents, target) and isProfileRest(target[agents.len + 1 ..])) return .profile;
     const io = io_mod.getIo();
     var dir = std.Io.Dir.openDirAbsolute(io, agents, .{ .iterate = true }) catch |err| switch (err) {
         // No agents folder: no agent's file can be behind a link.
@@ -191,26 +251,20 @@ fn checkAgents(arena: std.mem.Allocator, root: []const u8, target: []const u8) !
                 };
                 if (stat.kind != .sym_link) continue;
             }
-            // A symlinked entry is resolved whole, also when its link dangles, so a file it would lead to counts.
+            // A symlinked entry is resolved whole, also when its link dangles, so a file it would lead to counts. A
+            // link to a plain file, such as a dotfiles README, leads to no agent's file.
             const file_path = try std.Io.Dir.path.join(arena, &.{ agents, entry.name, file });
-            const resolved = (try resolvedOrNull(arena, file_path)) orelse {
-                if (unchecked == null) unchecked = try std.Io.Dir.path.join(arena, &.{ agents, entry.name });
-                continue;
-            };
-            if (target.len > 0 and std.ascii.eqlIgnoreCase(resolved, target)) return .profile;
+            switch (try resolve(arena, file_path)) {
+                .resolved => |resolved| if (std.ascii.eqlIgnoreCase(resolved, target)) return .profile,
+                .nothing => {},
+                .unchecked => if (unchecked == null) {
+                    unchecked = try std.Io.Dir.path.join(arena, &.{ agents, entry.name });
+                },
+            }
         }
     }
     if (unchecked) |path| return .{ .unchecked = path };
     return .none;
-}
-
-/// The first agent folder or file fx cannot check, for the refusal's words, or null when it can check them all.
-fn uncheckedAgentFolder(arena: std.mem.Allocator) !?[]const u8 {
-    const folder = (try fxFolder(arena)) orelse return null;
-    return switch (try checkAgents(arena, folder.resolved, "")) {
-        .unchecked => |path| path,
-        else => null,
-    };
 }
 
 /// fx's folder, as written (`~/.fx`, or `$FX_HOME`) and resolved through its nearest folder that exists.
@@ -274,8 +328,14 @@ fn isInside(folder: []const u8, target: []const u8) bool {
 /// Whether changing `settings.json` from `before` (null when it does not exist) to `after` changes a key in
 /// `authority_keys`, at the top level or under any `workspaces` entry. Text that does not parse as one JSON object
 /// counts as a change on the side that has it: fx cannot tell what such a file would grant, so the person decides.
-/// An unreadable `before` reads as empty, so a new file that sets any of the keys counts as a change.
+/// An unreadable `before` reads as empty, so a new file that sets any of the keys counts as a change. Text on either
+/// side that nests deeper than `json_depth.max_depth` counts as a change: the comparison recurses, so fx does not
+/// compare it, and fx's loader may still read it.
 pub fn settingsChangeNeedsPerson(alloc: std.mem.Allocator, before: ?[]const u8, after: []const u8) !bool {
+    if (json_depth.exceeds(after)) return true;
+    if (before) |text| {
+        if (json_depth.exceeds(text)) return true;
+    }
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -370,18 +430,24 @@ fn valueEqual(a: std.json.Value, b: std.json.Value) bool {
     };
 }
 
-/// The tool error for a file tool on control file `target` where no person can answer, as in `fx ask`. The caller
-/// owns the result.
-pub fn noPersonRefusal(alloc: std.mem.Allocator, target: []const u8) ![]u8 {
+/// The tool error for a file tool on `target`, which `classify` found to be `control`, where no person can answer, as
+/// in `fx ask`. Only an `unchecked` target checks the control locations again, to name the place fx could not check.
+/// The caller owns the result.
+pub fn noPersonRefusal(alloc: std.mem.Allocator, workspace_root: []const u8, control: Control, target: []const u8) ![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const shown = try displayTarget(arena, target);
-    if (try uncheckedAgentFolder(arena)) |folder| {
-        const shown_folder = try displayTarget(arena, folder);
+    if (control == .unchecked) {
+        // The place can be readable again by now; the change was refused all the same.
+        const place = (try check(arena, workspace_root, null, target)).unchecked orelse return alloc.print(
+            "fx could not check which file one of its control files leads to, so only you can allow a change to any file until it can. No one can answer a permission prompt here, so fx did not change {f}. Make this change yourself.",
+            .{text_utils.terminalSafe(shown)},
+        );
+        const shown_place = try displayTarget(arena, place);
         return alloc.print(
-            "fx cannot check {f}, so it cannot tell which file an agent profile leads to, and until it can, only you can allow a change to any file. No one can answer a permission prompt here, so fx did not change {f}. Make {f} readable again, for example with chmod u+rwx, or make this change yourself.",
-            .{ text_utils.terminalSafe(shown_folder), text_utils.terminalSafe(shown), text_utils.terminalSafe(shown_folder) },
+            "fx cannot check {f}, so it cannot tell which file one of its control files leads to, and until it can, only you can allow a change to any file. No one can answer a permission prompt here, so fx did not change {f}. Make {f} readable again, for example with chmod u+rwx, or make this change yourself.",
+            .{ text_utils.terminalSafe(shown_place), text_utils.terminalSafe(shown), text_utils.terminalSafe(shown_place) },
         );
     }
     return alloc.print(
@@ -440,6 +506,27 @@ test "a settings change needs the person only when it changes an authority key" 
     ));
 }
 
+test "a settings change to where fx copies the repository, which credential it sends, or which build it installs needs the person" {
+    const alloc = std.testing.allocator;
+    const base =
+        \\{"theme":"dark","workspaces":{"/w":{"effort":"low"}}}
+    ;
+    for ([_][]const u8{ "sandbox_team", "sandbox_project", "credential_source", "auto_upgrade", "update_channel" }) |key| {
+        var top_buffer: [256]u8 = undefined;
+        var top: std.Io.Writer = .fixed(&top_buffer);
+        try top.print("{{\"theme\":\"dark\",\"{s}\":\"x\",\"workspaces\":{{\"/w\":{{\"effort\":\"low\"}}}}}}", .{key});
+        var space_buffer: [256]u8 = undefined;
+        var space: std.Io.Writer = .fixed(&space_buffer);
+        try space.print("{{\"theme\":\"dark\",\"workspaces\":{{\"/w\":{{\"effort\":\"low\",\"{s}\":\"x\"}}}}}}", .{key});
+        for ([_][]const u8{ top.buffered(), space.buffered() }) |after| {
+            std.testing.expect(try settingsChangeNeedsPerson(alloc, base, after)) catch |err| {
+                std.debug.print("after {s}\n", .{after});
+                return err;
+            };
+        }
+    }
+}
+
 test "a change to env_allow needs the person, at the top level and under a workspace" {
     const alloc = std.testing.allocator;
     const base =
@@ -492,6 +579,70 @@ test "a new or unreadable settings file needs the person when fx cannot tell wha
     try std.testing.expect(!try settingsChangeNeedsPerson(alloc, "broken",
         \\{"theme":"dark"}
     ));
+}
+
+test "settings text nested deeper than fx compares counts as a change, on either side, and never crashes fx" {
+    const alloc = std.testing.allocator;
+    const at_limit = "{\"hooks\":" ++ text_utils.repeat("[", json_depth.max_depth - 1) ++ text_utils.repeat("]", json_depth.max_depth - 1) ++ "}";
+    const past_limit = "{\"hooks\":" ++ text_utils.repeat("[", json_depth.max_depth) ++ text_utils.repeat("]", json_depth.max_depth) ++ "}";
+    try std.testing.expect(!try settingsChangeNeedsPerson(alloc, at_limit, at_limit));
+    try std.testing.expect(try settingsChangeNeedsPerson(alloc, past_limit, past_limit));
+    // fx's loader may still read a deep file, so a change that drops its rules is a change too.
+    try std.testing.expect(try settingsChangeNeedsPerson(alloc, past_limit,
+        \\{"theme":"dark"}
+    ));
+
+    // Deep enough to overflow a recursive comparison's stack: a settings.json of under 64 KiB once crashed fx here.
+    const levels = 1_000_000;
+    const deep = try alloc.alloc(u8, "{\"hooks\":".len + 2 * levels + 1);
+    defer alloc.free(deep);
+    @memcpy(deep[0.."{\"hooks\":".len], "{\"hooks\":");
+    @memset(deep["{\"hooks\":".len..][0..levels], '[');
+    @memset(deep["{\"hooks\":".len + levels ..][0..levels], ']');
+    deep[deep.len - 1] = '}';
+    try std.testing.expect(try settingsChangeNeedsPerson(alloc, deep, deep));
+}
+
+/// The most bytes of each settings text that `fuzzSettingsChange` reads: fx's limit for a settings file.
+const control_file_settings_buffer_bytes = 64 * 1024;
+
+/// Reads a settings file's text before a change, then after it. Text that fx cannot read as one object always needs
+/// the person, and the same readable text on both sides never does.
+fn fuzzSettingsChange(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    const before_buffer = try alloc.alloc(u8, control_file_settings_buffer_bytes);
+    defer alloc.free(before_buffer);
+    const after_buffer = try alloc.alloc(u8, control_file_settings_buffer_bytes);
+    defer alloc.free(after_buffer);
+    const before = before_buffer[0..smith.slice(before_buffer)];
+    const after = after_buffer[0..smith.slice(after_buffer)];
+    const needs_person = try settingsChangeNeedsPerson(alloc, before, after);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const readable = !json_depth.exceeds(after) and try parseObject(arena_state.allocator(), after) != null;
+    if (!readable) try std.testing.expect(needs_person);
+    if (readable) try std.testing.expect(!try settingsChangeNeedsPerson(alloc, after, after));
+}
+
+test "a settings change is judged on fuzzed text before and after it, and text fx cannot read needs the person" {
+    const seed = @import("fuzz_seed");
+    const deep = "{\"hooks\":" ++ text_utils.repeat("[", 300) ++ text_utils.repeat("]", 300) ++ "}";
+    try std.testing.fuzz({}, fuzzSettingsChange, .{
+        .corpus = &([_][]const u8{
+            seed.encode(&.{ .{ .bytes = "" }, .{ .bytes = "" } }),
+            seed.encode(&.{ .{ .bytes = "{\"theme\":\"dark\"}" }, .{ .bytes = "{\"theme\":\"light\"}" } }),
+            seed.encode(&.{ .{ .bytes = "{\"permission_mode\":\"ask\"}" }, .{ .bytes = "{\"permission_mode\":\"full-access\"}" } }),
+            seed.encode(&.{ .{ .bytes = "{\"workspaces\":{\"/w\":{\"hooks\":{\"a\":1}}}}" }, .{ .bytes = "{\"workspaces\":{\"/w\":{\"hooks\":{\"a\":2}}}}" } }),
+            seed.encode(&.{ .{ .bytes = "{\"workspaces\":[1]}" }, .{ .bytes = "{\"workspaces\":{\"/w\":7}}" } }),
+            seed.encode(&.{ .{ .bytes = "{\"a\":1,\"a\":2}" }, .{ .bytes = "[1]" } }),
+            seed.encode(&.{ .{ .bytes = "{\"experimental\":{\"hooks\":1.5e300}}" }, .{ .bytes = "{\"experimental\":{\"hooks\":123456789012345678901234567890}}" } }),
+            seed.encode(&.{ .{ .bytes = deep }, .{ .bytes = deep } }),
+        } ++ @import("fuzz_corpus").control_file_settings.*),
+    });
+}
+
+test "every saved input of the control_file_settings fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").control_file_settings, control_file_settings_buffer_bytes);
 }
 
 test "profile files and project hooks files are named by their place" {
@@ -692,8 +843,8 @@ test "an agent folder fx may not search makes every target count, and a profile 
     try fx.write("home/dotfiles/writer-voice.md");
     try fx.link(alloc, "home/dotfiles/writer-voice.md", "home/.fx/agents/writer/prompt.md", false);
     try std.testing.expectEqual(Control.person_only, try fx.classifyAt(alloc, "home/dotfiles/writer-voice.md"));
-    try std.testing.expectEqual(Control.agents_unchecked, try fx.classifyAt(alloc, "home/dotfiles/notes.md"));
-    try std.testing.expectEqual(Control.agents_unchecked, try fx.classifyAt(alloc, "workspace/notes.md"));
+    try std.testing.expectEqual(Control.unchecked, try fx.classifyAt(alloc, "home/dotfiles/notes.md"));
+    try std.testing.expectEqual(Control.unchecked, try fx.classifyAt(alloc, "workspace/notes.md"));
 }
 
 test "an agents folder that cannot be listed makes every target count, and the refusal names it" {
@@ -711,13 +862,13 @@ test "an agents folder that cannot be listed makes every target count, and the r
         dir.close(io);
         return error.SkipZigTest;
     } else |_| {}
-    try std.testing.expectEqual(Control.agents_unchecked, try fx.classifyAt(alloc, "home/dotfiles/anything/prompt.md"));
-    try std.testing.expectEqual(Control.agents_unchecked, try fx.classifyAt(alloc, "home/dotfiles/anything/notes.md"));
+    try std.testing.expectEqual(Control.unchecked, try fx.classifyAt(alloc, "home/dotfiles/anything/prompt.md"));
+    try std.testing.expectEqual(Control.unchecked, try fx.classifyAt(alloc, "home/dotfiles/anything/notes.md"));
     // The places of the control files still count as themselves.
     try std.testing.expectEqual(Control.person_only, try fx.classifyAt(alloc, "home/.fx/mcp.json"));
     const target = try std.Io.Dir.path.join(alloc, &.{ fx.top, "workspace/notes.md" });
     defer alloc.free(target);
-    const refusal = try noPersonRefusal(alloc, target);
+    const refusal = try noPersonRefusal(alloc, "", .unchecked, target);
     defer alloc.free(refusal);
     try std.testing.expect(std.mem.find(u8, refusal, "fx cannot check ~/.fx/agents,") != null);
     try std.testing.expect(std.mem.find(u8, refusal, "Make ~/.fx/agents readable again") != null);
@@ -740,12 +891,136 @@ test "a plain agent folder fx may not search, whose profile links to a file outs
         return error.SkipZigTest;
     } else |_| {}
     // The link's file, missing or not, and any other file: fx cannot tell which one the profile leads to.
-    try std.testing.expectEqual(Control.agents_unchecked, try fx.classifyAt(alloc, "home/dotfiles/real-prompt.txt"));
-    try std.testing.expectEqual(Control.agents_unchecked, try fx.classifyAt(alloc, "home/dotfiles/other.txt"));
+    try std.testing.expectEqual(Control.unchecked, try fx.classifyAt(alloc, "home/dotfiles/real-prompt.txt"));
+    try std.testing.expectEqual(Control.unchecked, try fx.classifyAt(alloc, "home/dotfiles/other.txt"));
     const target = try std.Io.Dir.path.join(alloc, &.{ fx.top, "home/dotfiles/real-prompt.txt" });
     defer alloc.free(target);
-    const refusal = try noPersonRefusal(alloc, target);
+    const refusal = try noPersonRefusal(alloc, "", .unchecked, target);
     defer alloc.free(refusal);
     try std.testing.expect(std.mem.find(u8, refusal, "fx cannot check ~/.fx/agents/helper,") != null);
     try std.testing.expect(std.mem.find(u8, refusal, "fx did not change ~/dotfiles/real-prompt.txt") != null);
+}
+
+/// Makes folder `path`, relative to the fixture's top folder, unsearchable; the caller gives it back its mode. Returns
+/// false when this process lists the folder anyway, as root does; the caller then skips.
+fn lockFolder(dir: std.Io.Dir, path: []const u8) !bool {
+    const io = io_mod.getIo();
+    try dir.setFilePermissions(io, path, .fromMode(0o000), .{});
+    var opened = dir.openDir(io, path, .{ .iterate = true }) catch return true;
+    opened.close(io);
+    return false;
+}
+
+test "a dangling relative link with .. inside a symlinked control folder is the file the system would make" {
+    const alloc = std.testing.allocator;
+    var fx: SymlinkFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    const io = io_mod.getIo();
+    // Each link names `..`, which the system reads from the folder the link really sits in, under dotfiles.
+    try fx.tmp.dir.createDirPath(io, "home/dotfiles/fx/sandbox");
+    try fx.link(alloc, "home/dotfiles/fx/sandbox", "home/.fx/sandbox", true);
+    try fx.tmp.dir.symLink(io, "../sandbox-config.json", "home/dotfiles/fx/sandbox/config.json", .{});
+    try fx.tmp.dir.createDirPath(io, "home/dotfiles/fx/agents/helper");
+    try fx.tmp.dir.createDirPath(io, "home/.fx/agents");
+    try fx.link(alloc, "home/dotfiles/fx/agents/helper", "home/.fx/agents/helper", true);
+    try fx.tmp.dir.symLink(io, "../shared-prompt.md", "home/dotfiles/fx/agents/helper/prompt.md", .{});
+    try fx.tmp.dir.createDirPath(io, "home/dotfiles/project/fx");
+    try fx.link(alloc, "home/dotfiles/project/fx", "workspace/.fx", true);
+    try fx.tmp.dir.symLink(io, "../hooks.json", "home/dotfiles/project/fx/hooks.json", .{});
+
+    for ([_][]const u8{
+        "home/dotfiles/fx/sandbox-config.json",
+        "home/dotfiles/fx/agents/shared-prompt.md",
+        "home/dotfiles/project/hooks.json",
+    }) |path| {
+        std.testing.expectEqual(Control.person_only, try fx.classifyAt(alloc, path)) catch |err| {
+            std.debug.print("path {s}\n", .{path});
+            return err;
+        };
+    }
+}
+
+test "a control folder fx may not search makes every target count, and the refusal names it" {
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        /// The folder made unsearchable, and the symlinked control file inside it.
+        folder: []const u8,
+        link: []const u8,
+        /// The file the link points to, and how the refusal shows the folder.
+        real: []const u8,
+        shown: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .folder = "home/.fx/sandbox", .link = "home/.fx/sandbox/config.json", .real = "home/dotfiles/sandbox-config.json", .shown = "~/.fx/sandbox" },
+        .{ .folder = "workspace/.fx", .link = "workspace/.fx/hooks.json", .real = "home/dotfiles/project-hooks.json", .shown = "/workspace/.fx" },
+        .{ .folder = "home/.fx", .link = "home/.fx/hooks-trust.json", .real = "home/dotfiles/trust-real.json", .shown = "~/.fx" },
+        .{ .folder = "home/.fx", .link = "home/.fx/mcp.json", .real = "home/dotfiles/mcp-real.json", .shown = "~/.fx" },
+    };
+    const io = io_mod.getIo();
+    for (cases) |case| {
+        errdefer std.debug.print("folder {s}\n", .{case.folder});
+        var fx: SymlinkFixture = undefined;
+        try fx.init(alloc);
+        defer fx.deinit(alloc);
+        try fx.tmp.dir.createDirPath(io, case.folder);
+        try fx.write(case.real);
+        try fx.link(alloc, case.real, case.link, false);
+        const locked = try lockFolder(fx.tmp.dir, case.folder);
+        // A folder left locked fails only the temporary folder's cleanup, which reports it.
+        defer fx.tmp.dir.setFilePermissions(io, case.folder, .fromMode(0o700), .{}) catch {};
+        if (!locked) return error.SkipZigTest;
+        // The file the hidden link points to, and any other file: fx cannot tell which one the link leads to.
+        try std.testing.expectEqual(Control.unchecked, try fx.classifyAt(alloc, case.real));
+        try std.testing.expectEqual(Control.unchecked, try fx.classifyAt(alloc, "home/dotfiles/notes.md"));
+        const target = try std.Io.Dir.path.join(alloc, &.{ fx.top, case.real });
+        defer alloc.free(target);
+        const workspace = try std.Io.Dir.path.join(alloc, &.{ fx.top, "workspace" });
+        defer alloc.free(workspace);
+        const refusal = try noPersonRefusal(alloc, workspace, .unchecked, target);
+        defer alloc.free(refusal);
+        const cannot = try alloc.print("fx cannot check {s}{s},", .{ if (case.shown[0] == '/') fx.top else "", case.shown });
+        defer alloc.free(cannot);
+        std.testing.expect(std.mem.find(u8, refusal, cannot) != null) catch |err| {
+            std.debug.print("refusal {s}\n", .{refusal});
+            return err;
+        };
+    }
+}
+
+test "a symlink to a plain file in the agents folder is no agent, and a dangling one to a folder still counts" {
+    const alloc = std.testing.allocator;
+    var fx: SymlinkFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    const io = io_mod.getIo();
+    try fx.tmp.dir.createDirPath(io, "home/.fx/agents");
+    try fx.write("home/dotfiles/README.md");
+    try fx.link(alloc, "home/dotfiles/README.md", "home/.fx/agents/README.md", false);
+    try fx.link(alloc, "home/dotfiles/future-agent", "home/.fx/agents/future", true);
+    try std.testing.expectEqual(Control.none, try fx.classifyAt(alloc, "workspace/notes.md"));
+    try std.testing.expectEqual(Control.none, try fx.classifyAt(alloc, "home/dotfiles/README.md"));
+    try std.testing.expectEqual(Control.person_only, try fx.classifyAt(alloc, "home/dotfiles/future-agent/prompt.md"));
+}
+
+test "the refusal for a control file names it, also while an agent folder cannot be checked" {
+    const alloc = std.testing.allocator;
+    var fx: SymlinkFixture = undefined;
+    try fx.init(alloc);
+    defer fx.deinit(alloc);
+    const io = io_mod.getIo();
+    try fx.tmp.dir.createDirPath(io, "home/.fx/agents/locked");
+    const locked = try lockFolder(fx.tmp.dir, "home/.fx/agents/locked");
+    // A folder left locked fails only the temporary folder's cleanup, which reports it.
+    defer fx.tmp.dir.setFilePermissions(io, "home/.fx/agents/locked", .fromMode(0o700), .{}) catch {};
+    if (!locked) return error.SkipZigTest;
+    try std.testing.expectEqual(Control.person_only, try fx.classifyAt(alloc, "home/.fx/mcp.json"));
+    const target = try std.Io.Dir.path.join(alloc, &.{ fx.top, "home/.fx/mcp.json" });
+    defer alloc.free(target);
+    const refusal = try noPersonRefusal(alloc, "", .person_only, target);
+    defer alloc.free(refusal);
+    std.testing.expect(std.mem.find(u8, refusal, "~/.fx/mcp.json is one of fx's control files") != null) catch |err| {
+        std.debug.print("refusal {s}\n", .{refusal});
+        return err;
+    };
 }

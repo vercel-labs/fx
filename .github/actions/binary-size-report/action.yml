@@ -109,6 +109,8 @@ runs:
           extra_args+=(--changed-files "$CHANGED_FILES")
         fi
         set +e
+        # macOS runners have bash 3.2, which calls an empty array unbound
+        # under set -u, so its expansion below is guarded.
         python3 -m scripts.binary_size \
           --base-binary "$evidence_dir/base-fx" \
           --head-binary "$evidence_dir/head-fx" \
@@ -121,7 +123,7 @@ runs:
           --fail-bytes 32768 \
           --ceilings "$CEILINGS_PATH" \
           --event "$EVENT_NAME" \
-          "${extra_args[@]}" \
+          ${extra_args[@]+"${extra_args[@]}"} \
           --output-json "$evidence_dir/report.json" \
           --output-markdown "$evidence_dir/report.md" \
           --github-output "$GITHUB_OUTPUT"
@@ -137,9 +139,20 @@ runs:
       shell: bash
       env:
         DELTA_BYTES: ${{ steps.size.outputs.delta_bytes }}
+      # A ceiling breach alerts with no growth, and the symbol attribution
+      # runs only for the Linux (ELF) targets.
       run: |
+        set -euo pipefail
+        title="Binary size budget"
+        if [ "$DELTA_BYTES" -gt 0 ]; then
+          title="Binary size increase"
+        fi
+        evidence="the retained section report"
+        if [ "$SECTION_FORMAT" = "elf" ]; then
+          evidence="the retained section report and the symbol attribution report"
+        fi
         printf '%s\n' \
-          "::warning title=Binary size increase::${TARGET} ReleaseSafe triggered a size budget alert (delta ${DELTA_BYTES} bytes); inspect the retained section and symbol attribution report."
+          "::warning title=${title}::${TARGET} ReleaseSafe triggered a size budget alert (delta ${DELTA_BYTES} bytes); inspect ${evidence}."
 
     - name: Upload size evidence
       if: always()

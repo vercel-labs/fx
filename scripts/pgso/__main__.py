@@ -28,6 +28,7 @@ from scripts.pgso.pipeline import (
     merge_profile_batch,
     run_with_cold_pre_minsize_fallback,
     verify_candidate,
+    zeroext_i16_evidence,
 )
 from scripts.pgso.profile_supplement import verify_supplement_functions
 from scripts.pgso.qualify import (
@@ -544,6 +545,7 @@ def run_command(arguments: argparse.Namespace) -> pathlib.Path:
             "linker": json.loads(
                 read_text(paths.logs / "candidate-layout.json", "candidate layout")
             ),
+            "zeroext_i16": zeroext_i16_evidence(paths),
             "cold_pre_minsize": summarize_cold_pre_minsize_evidence(
                 paths.logs, heavy_root=paths.root / "heavy"
             ),

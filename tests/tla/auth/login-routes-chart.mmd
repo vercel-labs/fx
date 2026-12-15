@@ -19,7 +19,6 @@ stateDiagram-v2
     Acquire --> Sending : the process holds a copy the provider has not refused
     Acquire --> Await : another turn already refreshes this login
     Acquire --> Lock : no usable copy, this turn becomes the refresh owner
-    Acquire --> Failed : this turn already refreshed twice
     Await --> Acquire : the other turn ends its refresh
     Lock --> Decide : the lock is free
     Decide --> Sending : the saved login is live and not the refused one, use it
@@ -49,11 +48,15 @@ stateDiagram-v2
 %% mutant-clear-on-offline breaks ClearOnlyWithCause. Shortest path (6 steps):
 %%   the token passes its refresh deadline, the issuer can't be reached, and
 %%   the turn deletes the saved login.
+%% mutant-signout-stops-at-deleted breaks SignOutSticks. Shortest path (7
+%%   steps): a turn in one process reads the saved login and keeps a copy, the
+%%   person signs out in the other process, then in this one, which finds the
+%%   saved login deleted and keeps its copy, and the turn sends it.
 %%
 %% Events this chart leaves out:
 %%   the person points an idle agent at another login (SwitchRoute),
 %%   sign-out under the lock, which deletes the saved login and drops the
-%%     process's copies,
+%%     process's copies, also after another process deleted the login,
 %%   a process killed at any step (its locks and copies go; only a kill while
 %%     saving leaves a redeemed refresh token unsaved),
 %%   token expiry, a revoked grant, and the issuer going offline or back,

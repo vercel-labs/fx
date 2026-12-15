@@ -142,6 +142,8 @@ pub const UserSettingsPatch = struct {
     experimental_sandbox_execution: ?bool = null,
     /// `experimental.monitor`, the profile-only switch for the monitor tool.
     experimental_monitor: ?bool = null,
+    /// `experimental.respond_style_short`, the profile-only switch that asks for shorter replies.
+    experimental_respond_style_short: ?bool = null,
     /// `experimental.mods`, the secret switch in `experiments.zig`.
     experimental_mods: ?bool = null,
     /// `experimental.inline_tool_images`, the secret switch in `experiments.zig`.
@@ -150,6 +152,10 @@ pub const UserSettingsPatch = struct {
     experimental_child_cooperation: ?bool = null,
     /// `experimental.remove_env_secrets`, the secret switch in `experiments.zig`.
     experimental_remove_env_secrets: ?bool = null,
+    /// `experimental.provider_usage`, the secret switch in `experiments.zig`.
+    experimental_provider_usage: ?bool = null,
+    /// `experimental.live_steering`, the secret switch in `experiments.zig`.
+    experimental_live_steering: ?bool = null,
     /// One `tool_placement.<tool>` entry.
     tool_placement: ?ToolPlacementPatch = null,
     /// One `shortcuts.<key>` entry: added, or removed when `action_json` is null.
@@ -199,10 +205,13 @@ pub const UserSettingsPatch = struct {
             self.message_background == null and
             self.experimental_sandbox_execution == null and
             self.experimental_monitor == null and
+            self.experimental_respond_style_short == null and
             self.experimental_mods == null and
             self.experimental_inline_tool_images == null and
             self.experimental_child_cooperation == null and
             self.experimental_remove_env_secrets == null and
+            self.experimental_provider_usage == null and
+            self.experimental_live_steering == null and
             self.tool_placement == null and
             self.shortcut == null and
             self.remove == null;
@@ -1520,12 +1529,15 @@ fn applyUserPatchToRoot(
     }
 
     for ([_]struct { name: []const u8, enabled: ?bool }{
+        .{ .name = "respond_style_short", .enabled = patch.experimental_respond_style_short },
         .{ .name = "mods", .enabled = patch.experimental_mods },
         .{ .name = "inline_tool_images", .enabled = patch.experimental_inline_tool_images },
         .{ .name = "child_cooperation", .enabled = patch.experimental_child_cooperation },
         .{ .name = "remove_env_secrets", .enabled = patch.experimental_remove_env_secrets },
-    }) |secret| {
-        const enabled = secret.enabled orelse continue;
+        .{ .name = "provider_usage", .enabled = patch.experimental_provider_usage },
+        .{ .name = "live_steering", .enabled = patch.experimental_live_steering },
+    }) |experiment| {
+        const enabled = experiment.enabled orelse continue;
         var experimental = if (root.object.getPtr("experimental")) |value| blk: {
             if (value.* != .object) return error.InvalidSettingsFormat;
             break :blk value;
@@ -1533,7 +1545,7 @@ fn applyUserPatchToRoot(
             try root.object.put(arena, "experimental", .{ .object = .empty });
             break :blk root.object.getPtr("experimental").?;
         };
-        application.changed = try putBool(arena, &experimental.object, secret.name, enabled) or application.changed;
+        application.changed = try putBool(arena, &experimental.object, experiment.name, enabled) or application.changed;
     }
 
     // The browser build has no monitor tool, so it writes no such setting.
@@ -3229,6 +3241,43 @@ test "experimental user patch writes the switch and removes it on unset" {
     defer after_parsed.deinit();
     const after_experimental = after_parsed.value.object.get("experimental").?.object;
     try std.testing.expect(after_experimental.get("hooks") == null);
+    try std.testing.expectEqual(@as(i64, 1), after_experimental.get("future").?.integer);
+}
+
+test "experimental.respond_style_short user patch writes the boolean and removes it on unset" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", "{\"experimental\":{\"future\":1}}\n");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    var store = try Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+
+    var outcome = try store.applyUserPatch(alloc, .{ .experimental_respond_style_short = true });
+    defer outcome.deinit(alloc);
+    try std.testing.expect(outcome == .committed);
+
+    const bytes = try store.readPrimaryForTest(alloc);
+    defer alloc.free(bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    defer parsed.deinit();
+    const experimental = parsed.value.object.get("experimental").?.object;
+    try std.testing.expectEqual(true, experimental.get("respond_style_short").?.bool);
+    try std.testing.expectEqual(@as(i64, 1), experimental.get("future").?.integer);
+
+    var removed = try store.applyUserPatch(alloc, .{ .remove = "experimental.respond_style_short" });
+    defer removed.deinit(alloc);
+    try std.testing.expect(removed == .committed);
+
+    const after = try store.readPrimaryForTest(alloc);
+    defer alloc.free(after);
+    const after_parsed = try std.json.parseFromSlice(std.json.Value, alloc, after, .{});
+    defer after_parsed.deinit();
+    const after_experimental = after_parsed.value.object.get("experimental").?.object;
+    try std.testing.expect(after_experimental.get("respond_style_short") == null);
     try std.testing.expectEqual(@as(i64, 1), after_experimental.get("future").?.integer);
 }
 

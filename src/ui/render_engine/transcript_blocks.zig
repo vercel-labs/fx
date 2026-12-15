@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const build_checkpoint = @import("build_checkpoint.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
@@ -80,6 +81,8 @@ pub const ToolDetailRecord = struct {
     /// Whether the call's arguments still stream in, before the call
     /// itself starts.
     streaming: bool = false,
+    /// The first call of a child row already painted in the compact transcript.
+    compact_row_shown: bool = false,
     fallback_disposition: ?ToolFallbackDisposition = null,
     lifecycle_id: ?types.ToolLifecycleId = null,
     presentation_group_id: ?types.ToolPresentationGroupId = null,
@@ -952,13 +955,14 @@ pub fn sgrEndsStyles(sequence: []const u8) bool {
             22, 23, 24, 25, 27, 28, 29, 39, 49, 59 => {},
             38, 48, 58 => {
                 // The colon form holds its own operands. `38;5;N` and
-                // `38;2;R;G;B` take theirs when that many follow; any other
-                // form is the introducer alone, which sets no color, and the
-                // parameters after it count on their own.
+                // `38;2;R;G;B` take theirs when that many follow with no
+                // colon in them; any other form is the introducer alone,
+                // which sets no color, and the parameters after it count on
+                // their own.
                 if (std.mem.findScalar(u8, group, ':') != null) {
                     ends = false;
                 } else {
-                    const operands = semicolonColorOperands(groups.rest());
+                    const operands = shared_theme.semicolonColorOperands(groups.rest());
                     if (operands > 0) {
                         ends = false;
                         color_operands = operands;
@@ -969,25 +973,6 @@ pub fn sgrEndsStyles(sequence: []const u8) bool {
         }
     }
     return ends;
-}
-
-/// How many of the parameters in `rest`, the ones after a 38, 48, or 58 with
-/// no colon, belong to its color: 2 for `5;N` and 4 for `2;R;G;B` when that
-/// many are there, and none otherwise. A mode with a colon, such as the `5:1`
-/// of `38;5:1;0`, is no semicolon mode, so the 0 after it resets, as tmux
-/// reads it. It reads at most 4 parameters, however long `rest` is.
-fn semicolonColorOperands(rest: []const u8) usize {
-    var groups = std.mem.splitScalar(u8, rest, ';');
-    const mode = groups.next() orelse return 0;
-    if (std.mem.findScalar(u8, mode, ':') != null) return 0;
-    const operands: usize = switch (sgrParameterValue(mode)) {
-        5 => 2,
-        2 => 4,
-        else => return 0,
-    };
-    var present: usize = 1;
-    while (present < operands and groups.next() != null) present += 1;
-    return if (present == operands) operands else 0;
 }
 
 /// The value of an SGR parameter, before any colon: an empty one is 0, and one
@@ -1064,13 +1049,17 @@ fn appendSgrTransitions(
     }
 }
 
+/// Counts the bytes of `line` that each step reads as work for
+/// `checkpoint`, so a pending key stops one long line (R2.1, FXC-4617).
 fn reflowDiffRow(
     alloc: Allocator,
     out: *std.ArrayList(u8),
     line: []const u8,
     prefix: DiffPrefix,
     cols: u16,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !void {
+    try build_checkpoint.consume(checkpoint, prefix.text_start);
     // The link the terminal holds on the row being written. The prefix ends
     // with the text's leading sequences (`diffPrefix`), so a close there
     // with no link open closes nothing and is left out (FXC-3739). A row
@@ -1109,6 +1098,7 @@ fn reflowDiffRow(
     while (index < line.len) {
         if (line[index] == 0x1b) {
             const end = display_width.ansiSequenceEnd(line, index);
+            try build_checkpoint.consume(checkpoint, end -| index);
             if (end <= index) {
                 try out.appendSlice(alloc, line[sequences_start orelse index ..]);
                 return;
@@ -1130,6 +1120,7 @@ fn reflowDiffRow(
         }
 
         const unit = display_width.displayUnitAt(line, index);
+        try build_checkpoint.consume(checkpoint, unit.byte_len);
         const width = unit.cell_width;
         if (width > 0) {
             const cell_width: u32 = @intCast(width);
@@ -1227,7 +1218,7 @@ pub fn markUnfitCharacters(alloc: Allocator, text: []const u8, cols: u16) Alloca
 /// `markUnfitCharacters`, with the bytes that each step reads counted as work
 /// for `checkpoint`, the marks that a `?` drops with its character too, so a
 /// long text still polls for input (R2.1, FXC-4023).
-fn markUnfitCharactersInterruptible(
+pub fn markUnfitCharactersInterruptible(
     alloc: Allocator,
     text: []const u8,
     cols: u16,
@@ -1304,7 +1295,7 @@ test "a row draws a character wider than it as ? and keeps every character at 0 
 
 /// Reflows logical diff rows for the current terminal width. The caller owns
 /// the returned bytes.
-pub fn reflowDiffBlock(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
+fn reflowDiffBlock(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
     return reflowDiffBlockInterruptible(alloc, text, cols, null) catch |err| switch (err) {
         // With no checkpoint it polls for no input.
         error.InputPending => unreachable,
@@ -1312,9 +1303,10 @@ pub fn reflowDiffBlock(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
     };
 }
 
-/// `reflowDiffBlock` that counts its work for `checkpoint`: each line it
-/// reflows, and the bytes that its pass for the characters no row holds reads
-/// (FXC-4023), so a pending key stops a large diff (R2.1).
+/// `reflowDiffBlock` that counts its work for `checkpoint`: each line break,
+/// the bytes of each line as it reflows them, and the bytes that its pass for
+/// the characters no row holds reads (FXC-4023), so a pending key stops a
+/// large diff or one long line (R2.1).
 pub fn reflowDiffBlockInterruptible(alloc: Allocator, text: []const u8, cols: u16, checkpoint: ?*build_checkpoint.BuildCheckpoint) ![]u8 {
     if (cols == 0 or text.len == 0) return alloc.dupe(u8, text);
 
@@ -1324,18 +1316,19 @@ pub fn reflowDiffBlockInterruptible(alloc: Allocator, text: []const u8, cols: u1
     while (start < text.len) {
         const newline = std.mem.findScalarPos(u8, text, start, '\n');
         const end = newline orelse text.len;
-        // A line's bytes and its break count as work, so an empty line
-        // counts too (FXC-4328).
-        try build_checkpoint.consume(checkpoint, end - start + 1);
+        // A line's break counts as work, so an empty line counts too
+        // (FXC-4328).
+        try build_checkpoint.tick(checkpoint);
         const line = text[start..end];
         const prefix = diffPrefix(line);
         if (prefix != null and prefix.?.width < cols) {
-            try reflowDiffRow(alloc, &out, line, prefix.?, cols);
+            try reflowDiffRow(alloc, &out, line, prefix.?, cols, checkpoint);
         } else {
             // A line the writer cannot fit goes out as it came, with no link
             // open at its start, as `reflowDiffRow` starts a line, but
             // without a close that closes nothing or an opener after its
             // last cell.
+            try build_checkpoint.consume(checkpoint, line.len);
             var held: ?[]const u8 = null;
             try link_rows.appendRowText(alloc, &out, line, &held);
         }
@@ -1512,6 +1505,23 @@ test "a compact command status row reads a long line only up to the columns it h
 }
 
 fn formatFullToolStatus(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
+    return formatFullToolStatusInterruptible(alloc, text, cols, null) catch |err| switch (err) {
+        // With no checkpoint it polls for no input.
+        error.InputPending => unreachable,
+        else => |other| other,
+    };
+}
+
+/// `formatFullToolStatus` that counts its work for `checkpoint`: the call
+/// itself and the bytes of each row it writes, so a pending key stops a long
+/// row in Ctrl+O (R2.1, FXC-4617).
+fn formatFullToolStatusInterruptible(
+    alloc: Allocator,
+    text: []const u8,
+    cols: u16,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) ![]u8 {
+    try build_checkpoint.tick(checkpoint);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     if (cols == 0 or text.len == 0) return out.toOwnedSlice(alloc);
@@ -1538,6 +1548,7 @@ fn formatFullToolStatus(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
             }
         }
         const row = try appendToolStatusRowText(alloc, &out, text, start, line, &held);
+        try build_checkpoint.consume(checkpoint, row.next - start);
         row_end = row.state_end;
         start = row.next;
         continuation = true;
@@ -1616,7 +1627,7 @@ fn appendLeftOutEnds(alloc: Allocator, out: *std.ArrayList(u8), taken: []const u
 /// does not track, such as backgrounds, are not reopened. A prefix that
 /// leaves no room for content is omitted, and a wide character that cannot
 /// fit leaves a `?` marker. The caller owns the result.
-pub fn wrapFullToolStatus(
+fn wrapFullToolStatus(
     alloc: Allocator,
     text: []const u8,
     cols: u16,
@@ -1710,34 +1721,51 @@ pub fn renderTableForTranscript(
     table: assistant_presentation.TablePayload,
     cols: u16,
 ) ![]u8 {
+    return renderTableForTranscriptInterruptible(alloc, table, cols, null) catch |err| switch (err) {
+        // With no checkpoint it polls for no input.
+        error.InputPending => unreachable,
+        else => |other| other,
+    };
+}
+
+/// `renderTableForTranscript` that counts its work for `checkpoint`: the
+/// bytes of each row, in each pass over the rows, so a pending key stops a
+/// large table (R2.1, FXC-4617).
+fn renderTableForTranscriptInterruptible(
+    alloc: Allocator,
+    table: assistant_presentation.TablePayload,
+    cols: u16,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) ![]u8 {
     var rendered: std.ArrayList(u8) = .empty;
     errdefer rendered.deinit(alloc);
     if (table.column_count == 0 or table.rows.len == 0) return rendered.toOwnedSlice(alloc);
     var drawn_cells: std.heap.ArenaAllocator = .init(alloc);
     defer drawn_cells.deinit();
-    const drawn = try drawnTable(drawn_cells.allocator(), table);
+    const drawn = try drawnTable(drawn_cells.allocator(), table, checkpoint);
     if (cols <= 2) {
-        try renderUnboxedTable(alloc, drawn, cols, &rendered);
+        try renderUnboxedTable(alloc, drawn, cols, &rendered, checkpoint);
         return rendered.toOwnedSlice(alloc);
     }
     const columns = try alloc.alloc(table_layout.Column, drawn.column_count);
     defer alloc.free(columns);
     const widths = try alloc.alloc(usize, drawn.column_count);
     defer alloc.free(widths);
-    measureTableColumns(drawn, columns);
+    try measureTableColumns(drawn, columns, checkpoint);
     switch (table_layout.choose(columns, cols, widths)) {
-        .boxed => try renderBoxedGrid(alloc, drawn, widths, &rendered),
-        .borderless => try renderBorderlessGrid(alloc, drawn, widths, &rendered),
-        .cards => try renderCards(alloc, drawn, cols, &rendered),
+        .boxed => try renderBoxedGrid(alloc, drawn, widths, &rendered, checkpoint),
+        .borderless => try renderBorderlessGrid(alloc, drawn, widths, &rendered, checkpoint),
+        .cards => try renderCards(alloc, drawn, cols, &rendered, checkpoint),
     }
     return rendered.toOwnedSlice(alloc);
 }
 
 /// `table` with each cell as the table draws it (`appendDrawnCell`), so
 /// every layout measures the cells it draws. The copy lives in `arena`.
-fn drawnTable(arena: Allocator, table: assistant_presentation.TablePayload) !assistant_presentation.TablePayload {
+fn drawnTable(arena: Allocator, table: assistant_presentation.TablePayload, checkpoint: ?*build_checkpoint.BuildCheckpoint) !assistant_presentation.TablePayload {
     const rows = try arena.alloc(assistant_presentation.TableRow, table.rows.len);
     for (rows, table.rows) |*row, source| {
+        try countTableRow(checkpoint, source);
         const cells = try arena.alloc([]u8, source.cells.len);
         for (cells, source.cells) |*cell, text| {
             var drawn: std.ArrayList(u8) = .empty;
@@ -1758,10 +1786,11 @@ fn drawnTable(arena: Allocator, table: assistant_presentation.TablePayload) !ass
 /// layouts start a new line of the cell there. So a cell draws the same
 /// whatever built it.
 fn appendDrawnCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8) !void {
+    var escape_ends: EscapeEnds = .{};
     var start: usize = 0;
     var index: usize = 0;
     while (index < cell.len) {
-        const kept_escape_end = if (cell[index] == 0x1b) styleEscapeEnd(cell, index) else null;
+        const kept_escape_end = if (cell[index] == 0x1b) styleEscapeEnd(cell, index, escape_ends.at(cell, index)) else null;
         if (cell[index] != '\t' and cell[index] != line_break and kept_escape_end == null) {
             index += 1;
             continue;
@@ -1779,7 +1808,25 @@ fn appendDrawnCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8) 
     try out.print(alloc, "{f}", .{text_utils.terminalSafeTextLine(cell[start..])});
 }
 
-/// Where the style or link that starts at `index` ends. A style is an SGR
+/// Where each escape in one text ends (`display_width.ansiSequenceEnd`),
+/// with no byte read twice to find an OSC's end. An OSC ends at the first BEL
+/// or ST after its `ESC ]`, or at the end of the text, so every OSC that
+/// starts before the end of the last one read ends there too (R2.1).
+const EscapeEnds = struct {
+    osc_end: usize = 0,
+
+    fn at(self: *EscapeEnds, text: []const u8, index: usize) usize {
+        const osc = index + 1 < text.len and text[index + 1] == ']';
+        if (osc and index < self.osc_end) return self.osc_end;
+        const end = display_width.ansiSequenceEnd(text, index);
+        if (builtin.is_test) test_escape_read_bytes += end - index;
+        if (osc) self.osc_end = end;
+        return end;
+    }
+};
+
+/// Where the style or link that starts at `index` and ends at `end`
+/// (`display_width.ansiSequenceEnd`) ends. A style is an SGR
 /// whose bytes between `ESC [` and `m` are parameter or intermediate bytes.
 /// A link is an OSC 8 that ends at its first BEL or `ESC \`, with text before
 /// it that the markdown parser takes for a link's address
@@ -1788,8 +1835,7 @@ fn appendDrawnCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8) 
 /// only ever a link's own terminator, no control inside an escape reaches the
 /// terminal, and a table keeps only a link that prose would make. Null for
 /// any other escape, which then draws as text.
-fn styleEscapeEnd(text: []const u8, index: usize) ?usize {
-    const end = display_width.ansiSequenceEnd(text, index);
+fn styleEscapeEnd(text: []const u8, index: usize, end: usize) ?usize {
     const sequence = text[index..end];
     if (isCompleteSgr(sequence)) {
         for (sequence[2 .. sequence.len - 1]) |byte| if (byte < 0x20 or byte > 0x3f) return null;
@@ -1804,23 +1850,68 @@ fn styleEscapeEnd(text: []const u8, index: usize) ?usize {
 // From #5970's review (FXC-4269): it kept an OSC 8 with no second `;`, which
 // the terminal reads as no link.
 test "a table cell keeps an OSC 8 only when it opens or closes a link" {
-    try std.testing.expectEqual(@as(?usize, null), styleEscapeEnd("\x1b]8;https://example.com\x1b\\", 0));
+    const no_link = "\x1b]8;https://example.com\x1b\\";
+    try std.testing.expectEqual(@as(?usize, null), styleEscapeEnd(no_link, 0, no_link.len));
     for ([_][]const u8{ "\x1b]8;id=1;https://example.com\x07", "\x1b]8;;\x1b\\" }) |sequence| {
-        try std.testing.expectEqual(@as(?usize, sequence.len), styleEscapeEnd(sequence, 0));
+        try std.testing.expectEqual(@as(?usize, sequence.len), styleEscapeEnd(sequence, 0, sequence.len));
     }
 }
+
+// From #6516's deep review (FXC-4757): each OSC that no BEL or ST ends read
+// on to the end of the cell, and each OSC inside a longer one read on to that
+// one's end, so many of them took quadratic time. Twice the escapes read at
+// most twice the bytes.
+test "a table cell reads its escapes in linear time" {
+    const patterns = [_]struct { name: []const u8, opener: []const u8, tail: []const u8 }{
+        .{ .name = "unended OSC 8", .opener = link_rows.osc8_prefix ++ ";x", .tail = "" },
+        .{ .name = "OSCs inside one", .opener = "\x1b]x", .tail = "\x07" },
+        .{ .name = "OSCs inside one with ST", .opener = "\x1b]8;x", .tail = "\x1b\\" },
+        .{ .name = "unended CSI", .opener = "\x1b[1", .tail = "" },
+    };
+    for (patterns) |pattern| {
+        var read: [2]usize = undefined;
+        for ([_]usize{ 2048, 4096 }, 0..) |openers, index| {
+            var cell: std.ArrayList(u8) = .empty;
+            defer cell.deinit(std.testing.allocator);
+            for (0..openers) |_| try cell.appendSlice(std.testing.allocator, pattern.opener);
+            try cell.appendSlice(std.testing.allocator, pattern.tail);
+            var drawn: std.ArrayList(u8) = .empty;
+            defer drawn.deinit(std.testing.allocator);
+            const before = test_escape_read_bytes;
+            try appendDrawnCell(std.testing.allocator, &drawn, cell.items);
+            read[index] = test_escape_read_bytes - before;
+            try std.testing.expect(std.mem.findScalar(u8, drawn.items, 0x1b) == null);
+        }
+        errdefer std.debug.print("{s}: {d} bytes read for 2048 escapes, {d} for 4096\n", .{ pattern.name, read[0], read[1] });
+        try std.testing.expect(read[1] <= 2 * read[0] + 64);
+    }
+}
+
+/// How many bytes `appendDrawnCell` read to find where each escape ends.
+threadlocal var test_escape_read_bytes: usize = 0;
 
 const line_break = assistant_presentation.table_cell_line_break;
 
 /// `text_utils.min_secret_cell_piece_bytes` is checked against it.
 pub const table_min_column_width = table_layout.min_column_cells;
 
-fn measureTableColumns(table: assistant_presentation.TablePayload, columns: []table_layout.Column) void {
+fn measureTableColumns(table: assistant_presentation.TablePayload, columns: []table_layout.Column, checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
     @memset(columns, .{});
-    for (table.rows, 0..) |row, row_index| for (row.cells, 0..) |cell, col| {
-        if (col >= columns.len) break;
-        columns[col].addCell(cell, row_index > 0);
-    };
+    for (table.rows, 0..) |row, row_index| {
+        try countTableRow(checkpoint, row);
+        for (row.cells, 0..) |cell, col| {
+            if (col >= columns.len) break;
+            columns[col].addCell(cell, row_index > 0);
+        }
+    }
+}
+
+/// Counts a pass over `row` as work for `checkpoint`: its cells' bytes and
+/// one more, so a row of empty cells counts too.
+fn countTableRow(checkpoint: ?*build_checkpoint.BuildCheckpoint, row: assistant_presentation.TableRow) !void {
+    var bytes: usize = 1;
+    for (row.cells) |cell| bytes += cell.len;
+    try build_checkpoint.consume(checkpoint, bytes);
 }
 
 pub fn renderCodeBlockForTranscript(
@@ -2152,12 +2243,13 @@ fn appendTableBorder(alloc: Allocator, out: *std.ArrayList(u8), left: []const u8
     try out.append(alloc, '\n');
 }
 
-fn renderBoxedGrid(alloc: Allocator, table: assistant_presentation.TablePayload, widths: []const usize, out: *std.ArrayList(u8)) !void {
+fn renderBoxedGrid(alloc: Allocator, table: assistant_presentation.TablePayload, widths: []const usize, out: *std.ArrayList(u8), checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
     const cell_lines = try allocCellLines(alloc, widths.len);
     defer freeCellLines(alloc, cell_lines);
 
     try appendTableBorder(alloc, out, "┌", "┬", "┐", widths);
     for (table.rows, 0..) |row, row_index| {
+        try countTableRow(checkpoint, row);
         const row_height = try wrapTableRow(alloc, row, widths, cell_lines);
         for (0..row_height) |line_index| {
             try ansi.writeMarked(alloc, out, shared_theme.current().rule_open, "│", .plain);
@@ -2183,11 +2275,11 @@ const borderless_gap = text_utils.repeat(" ", table_layout.borderless_gap_cells)
 /// so the lines of one row stay together. Whether one wraps is known only
 /// after the last row, so the body is drawn first, each row wrapped once, and
 /// the blank lines go in as it is copied out.
-fn renderBorderlessGrid(alloc: Allocator, table: assistant_presentation.TablePayload, widths: []const usize, out: *std.ArrayList(u8)) !void {
+fn renderBorderlessGrid(alloc: Allocator, table: assistant_presentation.TablePayload, widths: []const usize, out: *std.ArrayList(u8), checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
     const cell_lines = try allocCellLines(alloc, widths.len);
     defer freeCellLines(alloc, cell_lines);
 
-    _ = try appendBorderlessRow(alloc, out, table, 0, widths, cell_lines);
+    _ = try appendBorderlessRow(alloc, out, table, 0, widths, cell_lines, checkpoint);
     try appendBorderlessRule(alloc, out, widths);
 
     var body: std.ArrayList(u8) = .empty;
@@ -2197,7 +2289,7 @@ fn renderBorderlessGrid(alloc: Allocator, table: assistant_presentation.TablePay
     defer alloc.free(row_ends);
     var body_wraps = false;
     for (row_ends, 1..) |*row_end, row_index| {
-        if (try appendBorderlessRow(alloc, &body, table, row_index, widths, cell_lines) > 1) body_wraps = true;
+        if (try appendBorderlessRow(alloc, &body, table, row_index, widths, cell_lines, checkpoint) > 1) body_wraps = true;
         row_end.* = body.items.len;
     }
     if (!body_wraps) return out.appendSlice(alloc, body.items);
@@ -2217,7 +2309,9 @@ fn appendBorderlessRow(
     row_index: usize,
     widths: []const usize,
     cell_lines: []std.ArrayList(TableCellLine),
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !usize {
+    try countTableRow(checkpoint, table.rows[row_index]);
     const row_height = try wrapTableRow(alloc, table.rows[row_index], widths, cell_lines);
     for (0..row_height) |line_index| {
         for (widths, cell_lines, 0..) |width, lines, col| {
@@ -2557,17 +2651,21 @@ const card_value_indent = 2;
 /// Each body row as fields, rows apart by a dim rule. A field is
 /// `Label: value` when that fits on one line; otherwise the label takes its
 /// own lines and the value wraps under it, indented.
-fn renderCards(alloc: Allocator, table: assistant_presentation.TablePayload, cols: u16, out: *std.ArrayList(u8)) !void {
+fn renderCards(alloc: Allocator, table: assistant_presentation.TablePayload, cols: u16, out: *std.ArrayList(u8), checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
     const width: usize = cols;
     var lines: std.ArrayList(TableCellLine) = .empty;
     defer lines.deinit(alloc);
     const header = table.rows[0];
     if (table.rows.len == 1) {
+        try countTableRow(checkpoint, header);
         // A table with no body rows still shows its labels.
         for (0..table.column_count) |col| try appendWrappedLines(alloc, out, cellAt(header, col), width, 0, true, &lines);
         return;
     }
     for (table.rows[1..], 0..) |row, row_index| {
+        // Each field draws its label again.
+        try countTableRow(checkpoint, header);
+        try countTableRow(checkpoint, row);
         if (row_index > 0) try appendCardRule(alloc, out, width);
         for (0..table.column_count) |col| {
             try appendCardField(alloc, out, cellAt(header, col), cellAt(row, col), width, &lines);
@@ -2636,26 +2734,32 @@ fn appendCardRule(alloc: Allocator, out: *std.ArrayList(u8), width: usize) !void
 
 /// A screen of one or two columns: each field as `Label: value` cut to the
 /// width, one line each. Like cards, a table with no body rows shows its labels.
-fn renderUnboxedTable(alloc: Allocator, table: assistant_presentation.TablePayload, cols: u16, out: *std.ArrayList(u8)) !void {
+fn renderUnboxedTable(alloc: Allocator, table: assistant_presentation.TablePayload, cols: u16, out: *std.ArrayList(u8), checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
     const width: usize = cols;
     const header = table.rows[0];
     if (table.rows.len == 1) {
+        try countTableRow(checkpoint, header);
         for (0..table.column_count) |col| try appendCutLine(alloc, out, cellAt(header, col), width);
         return;
     }
     var field: std.ArrayList(u8) = .empty;
     defer field.deinit(alloc);
-    for (table.rows[1..]) |row| for (0..table.column_count) |col| {
-        field.clearRetainingCapacity();
-        // The label keeps the link-row rule and closes its link before the
-        // `:`, as the cards' inline field does (`appendCardField`).
-        var held: ?[]const u8 = null;
-        try link_rows.appendRowText(alloc, &field, cellAt(header, col), &held);
-        if (held != null) try field.appendSlice(alloc, notice_osc8_close);
-        try field.appendSlice(alloc, ": ");
-        try field.appendSlice(alloc, cellAt(row, col));
-        try appendCutLine(alloc, out, field.items, width);
-    };
+    for (table.rows[1..]) |row| {
+        // Each field draws its label again.
+        try countTableRow(checkpoint, header);
+        try countTableRow(checkpoint, row);
+        for (0..table.column_count) |col| {
+            field.clearRetainingCapacity();
+            // The label keeps the link-row rule and closes its link before the
+            // `:`, as the cards' inline field does (`appendCardField`).
+            var held: ?[]const u8 = null;
+            try link_rows.appendRowText(alloc, &field, cellAt(header, col), &held);
+            if (held != null) try field.appendSlice(alloc, notice_osc8_close);
+            try field.appendSlice(alloc, ": ");
+            try field.appendSlice(alloc, cellAt(row, col));
+            try appendCutLine(alloc, out, field.items, width);
+        }
+    }
 }
 
 /// Writes the part of `text` that fits in `width` as one line. The cut can
@@ -2863,8 +2967,11 @@ fn appendLinkedNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []con
     try out.appendSlice(alloc, text[copied..]);
 }
 
-/// Notice text with each fx OSC 8 link written as "label (url)", for plain-text views. The caller owns the result.
-pub fn noticeLinksAsText(alloc: Allocator, text: []const u8) ![]u8 {
+/// Notice text with each fx OSC 8 link written as "label (url)", for
+/// plain-text views. The bytes each step reads count as work for
+/// `checkpoint`, so a pending key stops a long notice (R2.1, FXC-4617). The
+/// caller owns the result.
+pub fn noticeLinksAsText(alloc: Allocator, text: []const u8, checkpoint: ?*build_checkpoint.BuildCheckpoint) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var link: ?[]const u8 = null;
@@ -2873,14 +2980,18 @@ pub fn noticeLinksAsText(alloc: Allocator, text: []const u8) ![]u8 {
     var index: usize = 0;
     while (index < text.len) {
         if (text[index] != 0x1b) {
-            index += 1;
+            const escape = std.mem.findScalarPos(u8, text, index, 0x1b) orelse text.len;
+            try build_checkpoint.consume(checkpoint, escape - index);
+            index = escape;
             continue;
         }
         const sequence_end = display_width.ansiSequenceEnd(text, index);
         if (sequence_end <= index or sequence_end > text.len) {
+            try build_checkpoint.tick(checkpoint);
             index += 1;
             continue;
         }
+        try build_checkpoint.consume(checkpoint, sequence_end - index);
         if (!std.mem.startsWith(u8, text[index..sequence_end], notice_osc8_prefix)) {
             index = sequence_end;
             continue;
@@ -3341,7 +3452,7 @@ fn renderEntryToBlockForPresentationInterruptible(
     }
     return switch (entry) {
         .raw_bytes => |e| if (e.class == .tool_status and presentation == .full) blk: {
-            const full = try formatFullToolStatus(alloc, e.bytes, cols);
+            const full = try formatFullToolStatusInterruptible(alloc, e.bytes, cols, checkpoint);
             break :blk try normalizeOwnedRenderedBlock(alloc, kind, full);
         } else if (e.class == .tool_status and toolStatusNeedsPreview(e.bytes, cols)) blk: {
             const preview = try formatToolStatusPreview(alloc, e.bytes, cols);
@@ -3384,9 +3495,9 @@ fn renderEntryToBlockForPresentationInterruptible(
         .assistant_turn => |e| try renderAssistantTurnBlock(alloc, e.segments.text.items, cols, checkpoint, .closed),
         .assistant_table => |e| blk: {
             const gutter = assistant_wrap.gutterWidth(cols);
-            const rendered = try renderTableForTranscript(alloc, e.table, cols -| gutter);
+            const rendered = try renderTableForTranscriptInterruptible(alloc, e.table, cols -| gutter, checkpoint);
             defer alloc.free(rendered);
-            const prefixed = try assistant_wrap.prefixStructuralRows(alloc, rendered, gutter);
+            const prefixed = try assistant_wrap.prefixStructuralRows(alloc, rendered, gutter, checkpoint);
             break :blk try normalizeOwnedRenderedBlock(alloc, kind, prefixed);
         },
         .assistant_code_block => |e| blk: {
@@ -3399,7 +3510,7 @@ fn renderEntryToBlockForPresentationInterruptible(
                 checkpoint,
             );
             defer alloc.free(rendered);
-            const prefixed = try assistant_wrap.prefixStructuralRows(alloc, rendered, gutter);
+            const prefixed = try assistant_wrap.prefixStructuralRows(alloc, rendered, gutter, checkpoint);
             break :blk try normalizeOwnedRenderedBlock(alloc, kind, prefixed);
         },
         .assistant_thematic_rule => blk: {
@@ -3413,7 +3524,7 @@ fn renderEntryToBlockForPresentationInterruptible(
             };
         },
         .question_answers => |e| blk: {
-            const rendered = try question_resolution.compose(alloc, e.answers, cols);
+            const rendered = try question_resolution.composeInterruptible(alloc, e.answers, cols, checkpoint);
             break :blk try normalizeOwnedRenderedBlock(alloc, kind, rendered);
         },
     };
@@ -4194,6 +4305,17 @@ pub fn renderEntriesToBytes(
     return (try renderEntries(alloc, entries, cols, styles, .{})).bytes;
 }
 
+/// `renderEntriesToBytes` that counts its work for `checkpoint` (R2.1).
+pub fn renderEntriesToBytesInterruptible(
+    alloc: Allocator,
+    entries: []const TranscriptEntry,
+    cols: u16,
+    styles: Styles,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) ![]u8 {
+    return (try renderEntriesInterruptible(alloc, entries, cols, styles, .{}, checkpoint)).bytes;
+}
+
 pub fn renderEntriesWithOverridesToBytes(
     alloc: Allocator,
     entries: []const TranscriptEntry,
@@ -4451,7 +4573,7 @@ test "interruptible compact preparation checks inside one oversized assistant en
     const alloc = std.testing.allocator;
     var entries = [_]TranscriptEntry{.{ .assistant_turn = .{ .id = 1, .segments = .{} } }};
     defer entries[0].assistant_turn.segments.deinit(alloc);
-    try entries[0].assistant_turn.segments.text.appendNTimes(alloc, 'x', 16 * 1024);
+    try entries[0].assistant_turn.segments.text.appendNTimes(alloc, 'x', 4 * build_checkpoint.work_quota);
 
     const Probe = struct {
         fn pending(_: *anyopaque) bool {
@@ -4485,7 +4607,7 @@ test "a pending key stops the raw rows, a diff, and a code block while they drop
     // More marks than the checkpoint's work between two polls.
     var marks: std.ArrayList(u8) = .empty;
     defer marks.deinit(alloc);
-    for (0..2 * 4096) |_| try marks.appendSlice(alloc, "\t\u{301}");
+    for (0..2 * build_checkpoint.work_quota) |_| try marks.appendSlice(alloc, "\t\u{301}");
     const text = try std.mem.concat(alloc, u8, &.{ "\u{65e5}", marks.items, "x" });
     defer alloc.free(text);
     const diff = try std.mem.concat(alloc, u8, &.{ "  │ 1 + \u{65e5}", marks.items, "x" });
@@ -4529,7 +4651,7 @@ test "a pending key stops a code block whose line holds only escapes" {
     var escapes: std.ArrayList(u8) = .empty;
     defer escapes.deinit(alloc);
     // More bytes than the checkpoint's work between two polls.
-    for (0..2 * 4096) |_| try escapes.appendSlice(alloc, "\x1b[0m");
+    for (0..2 * build_checkpoint.work_quota) |_| try escapes.appendSlice(alloc, "\x1b[0m");
     const Case = struct { name: []const u8, cols: u16 };
     for ([_]Case{ .{ .name = "code rows", .cols = 3 }, .{ .name = "code panel", .cols = 40 } }) |case| {
         errdefer std.debug.print("{s}\n", .{case.name});
@@ -4573,7 +4695,7 @@ test "a pending key stops a code block of blank lines" {
         }
     };
     // More lines than the checkpoint's work between two polls.
-    const blank = try alloc.alloc(u8, 2 * 4096);
+    const blank = try alloc.alloc(u8, 2 * build_checkpoint.work_quota);
     defer alloc.free(blank);
     @memset(blank, '\n');
     const Case = struct { name: []const u8, cols: u16 };
@@ -5922,6 +6044,20 @@ test "an SGR ends styles when it resets them or only turns them off" {
         errdefer std.debug.print("{s}\n", .{sequence[1..]});
         try std.testing.expect(sgrEndsStyles(sequence));
     }
+    // From #6539's review: an operand with a colon is no semicolon operand
+    // either, so the 38 or 48 before it takes none, and the 0 after the
+    // colon group resets, as tmux 3.6 and `theme.semicolonColorOperands`
+    // read it.
+    for ([_][]const u8{ "\x1b[38;2;1:2;0;0m", "\x1b[48;2;0;0:1;0m", "\x1b[38;5;1:0;0m" }) |sequence| {
+        errdefer std.debug.print("{s}\n", .{sequence[1..]});
+        try std.testing.expect(sgrEndsStyles(sequence));
+    }
+    // There the 5 of a 38 that takes no operands turns on blink, and the 1
+    // of `1:0` bold.
+    for ([_][]const u8{ "\x1b[38;5;1:0m", "\x1b[58;2;1;2;3:4m" }) |sequence| {
+        errdefer std.debug.print("{s}\n", .{sequence[1..]});
+        try std.testing.expect(!sgrEndsStyles(sequence));
+    }
     // A private marker makes it no SGR. A 38 that too few parameters follow
     // sets no color, but the parameters after it count on their own, so the
     // 5 of `38;5` turns on blink. A color in the colon form, or a parameter
@@ -6128,15 +6264,15 @@ test "a notice link stops before escaped outside bytes" {
 
 test "noticeLinksAsText writes a link as its label and URL" {
     const alloc = std.testing.allocator;
-    const labeled = try noticeLinksAsText(alloc, "Pay \x1b]8;;https://a.example/pay\x1b\\here\x1b]8;;\x1b\\ now");
+    const labeled = try noticeLinksAsText(alloc, "Pay \x1b]8;;https://a.example/pay\x1b\\here\x1b]8;;\x1b\\ now", null);
     defer alloc.free(labeled);
     try std.testing.expectEqualStrings("Pay here (https://a.example/pay) now", labeled);
 
-    const same = try noticeLinksAsText(alloc, "\x1b]8;;https://a.example/x\x1b\\https://a.example/x\x1b]8;;\x1b\\");
+    const same = try noticeLinksAsText(alloc, "\x1b]8;;https://a.example/x\x1b\\https://a.example/x\x1b]8;;\x1b\\", null);
     defer alloc.free(same);
     try std.testing.expectEqualStrings("https://a.example/x", same);
 
-    const plain = try noticeLinksAsText(alloc, "No link here.");
+    const plain = try noticeLinksAsText(alloc, "No link here.", null);
     defer alloc.free(plain);
     try std.testing.expectEqualStrings("No link here.", plain);
 }
@@ -10452,7 +10588,7 @@ test "renderTableForTranscript breaks a long token instead of widening its colum
     defer table.deinit(alloc);
 
     var columns: [3]table_layout.Column = undefined;
-    measureTableColumns(table, &columns);
+    try measureTableColumns(table, &columns, null);
     var widths: [3]usize = undefined;
     try std.testing.expectEqual(table_layout.Layout.boxed, table_layout.choose(&columns, 160, &widths));
     // Check and Notes share the open width in proportion to their natural widths, and the long token breaks.
@@ -10637,7 +10773,7 @@ test "a streaming table never changes back to a wider layout" {
             defer alloc.free(columns);
             const widths = try alloc.alloc(usize, shown.column_count);
             defer alloc.free(widths);
-            measureTableColumns(shown, columns);
+            try measureTableColumns(shown, columns, null);
             const layout: u8 = @backingInt(table_layout.choose(columns, cols, widths));
             try std.testing.expect(layout >= widest);
             widest = layout;
@@ -11310,11 +11446,11 @@ test "a pending key stops a diff's reflow and a full tool status wrap, which dra
     // checkpoint's work between two polls.
     var diff: std.ArrayList(u8) = .empty;
     defer diff.deinit(alloc);
-    for (0..4096) |index| try diff.print(alloc, "  │ {d} + line {d} of the change\n", .{ index + 1, index });
-    const empty_lines: [2 * 4096]u8 = @splat('\n');
+    for (0..build_checkpoint.work_quota) |index| try diff.print(alloc, "  │ {d} + line {d} of the change\n", .{ index + 1, index });
+    const empty_lines: [2 * build_checkpoint.work_quota]u8 = @splat('\n');
     var status: std.ArrayList(u8) = .empty;
     defer status.deinit(alloc);
-    for (0..4096) |index| try status.print(alloc, "\x1b[1mword\x1b[0m {d} ", .{index});
+    for (0..build_checkpoint.work_quota) |index| try status.print(alloc, "\x1b[1mword\x1b[0m {d} ", .{index});
     const Case = enum { diff, empty_lines, status };
     const Run = struct {
         fn run(case: Case, text: []const u8, cols: u16, checkpoint: ?*build_checkpoint.BuildCheckpoint) ![]u8 {
@@ -11334,8 +11470,9 @@ test "a pending key stops a diff's reflow and a full tool status wrap, which dra
         // A pending key stops it at its first poll.
         var pending = Probe{ .pending = true };
         var stopping = build_checkpoint.BuildCheckpoint.init(&pending, Probe.inputPending);
-        const stopped = Run.run(case, text, cols, &stopping);
-        if (stopped) |bytes| alloc.free(bytes) else |_| {}
+        // A run that does not stop frees its bytes before the check, so the
+        // check reads no freed memory (FXC-4617).
+        const stopped: anyerror!void = if (Run.run(case, text, cols, &stopping)) |bytes| alloc.free(bytes) else |err| err;
         try std.testing.expectError(error.InputPending, stopped);
         try std.testing.expectEqual(@as(usize, 1), pending.polls);
         // With no key pending it polls and draws what it draws with no
@@ -11348,5 +11485,124 @@ test "a pending key stops a diff's reflow and a full tool status wrap, which dra
         defer alloc.free(unpolled);
         try std.testing.expectEqualStrings(unpolled, polled);
         try std.testing.expect(idle.polls > 0);
+    };
+}
+
+// FXC-4617: Ctrl+O drew a tool status, a table, and an answered question with
+// no checkpoint, and a diff's reflow counted a line before it drew it, so a
+// pending key waited for a long row, a large table, many answers, or one long
+// diff line (R2.1).
+test "Ctrl+O's renders poll for input within a bounded number of reads, and draw the same rows with no key pending" {
+    const alloc = std.testing.allocator;
+    const quota = build_checkpoint.work_quota;
+    // Polls for input, and keeps the most display units read before a poll,
+    // between two polls, or after the last.
+    const Probe = struct {
+        pending: bool,
+        polls: usize = 0,
+        last_reads: usize,
+        widest_gap: usize = 0,
+
+        fn init(pending: bool) @This() {
+            return .{ .pending = pending, .last_reads = display_width.unitReadsForTest() };
+        }
+
+        fn inputPending(context: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.polls += 1;
+            self.noteReads();
+            return self.pending;
+        }
+
+        fn noteReads(self: *@This()) void {
+            const reads = display_width.unitReadsForTest();
+            self.widest_gap = @max(self.widest_gap, reads - self.last_reads);
+            self.last_reads = reads;
+        }
+    };
+    var arena_state: std.heap.ArenaAllocator = .init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Each input is many times the work the bound allows between two polls.
+    const input_bytes = 16 * quota;
+    var status: std.ArrayList(u8) = .empty;
+    var index: usize = 0;
+    while (status.items.len < input_bytes) : (index += 1) try status.print(arena, "word{d} ", .{index});
+    var diff: std.ArrayList(u8) = .empty;
+    try diff.appendSlice(arena, "  │ 1 + ");
+    index = 0;
+    while (diff.items.len < input_bytes) : (index += 1) try diff.print(arena, "word{d} ", .{index});
+    var rows: std.ArrayList(assistant_presentation.TableRow) = .empty;
+    var table_bytes: usize = 0;
+    index = 0;
+    while (table_bytes < input_bytes) : (index += 1) {
+        const cells = try arena.alloc([]u8, 2);
+        cells[0] = try arena.print("row{d}", .{index});
+        cells[1] = try arena.dupe(u8, "x");
+        table_bytes += cells[0].len + cells[1].len;
+        try rows.append(arena, .{ .cells = cells });
+    }
+    const alignments = try arena.alloc(assistant_presentation.TableColumnAlign, 2);
+    @memset(alignments, .left);
+    var answers: std.ArrayList(types.QuestionAnswer) = .empty;
+    var answer_bytes: usize = 0;
+    index = 0;
+    while (answer_bytes < input_bytes) : (index += 1) {
+        const answer: types.QuestionAnswer = .{
+            .question = try arena.print("question {d}?", .{index}),
+            .answer = try arena.print("answer {d}", .{index}),
+        };
+        answer_bytes += answer.question.len + answer.answer.len;
+        try answers.append(arena, answer);
+    }
+
+    const Case = enum { status, diff, table, answers };
+    const Inputs = struct {
+        status: []const u8,
+        diff: []const u8,
+        table: assistant_presentation.TablePayload,
+        answers: []const types.QuestionAnswer,
+
+        /// The rows `case` draws. The caller owns them.
+        fn run(self: @This(), case: Case, cols: u16, checkpoint: ?*build_checkpoint.BuildCheckpoint) ![]u8 {
+            const test_alloc = std.testing.allocator;
+            if (case == .diff) return reflowDiffBlockInterruptible(test_alloc, self.diff, cols, checkpoint);
+            const entry: TranscriptEntry = switch (case) {
+                .status => .{ .raw_bytes = .{ .id = 1, .bytes = self.status, .class = .tool_status } },
+                .table => .{ .assistant_table = .{ .id = 1, .table = self.table } },
+                .answers => .{ .question_answers = .{ .id = 1, .answers = self.answers } },
+                .diff => unreachable,
+            };
+            const block = try renderEntryToBlockForPresentationInterruptible(test_alloc, entry, cols, .{}, .full, checkpoint);
+            defer block.deinit(test_alloc);
+            return test_alloc.dupe(u8, block.bytes);
+        }
+    };
+    const inputs: Inputs = .{
+        .status = status.items,
+        .diff = diff.items,
+        .table = .{ .rows = rows.items, .alignments = alignments, .column_count = 2 },
+        .answers = answers.items,
+    };
+    for (std.enums.values(Case)) |case| for ([_]u16{ 1, 24, 80 }) |cols| {
+        errdefer std.debug.print("case {t}, {d} columns\n", .{ case, cols });
+        // A pending key stops it at its first poll.
+        var pending = Probe.init(true);
+        var stopping = build_checkpoint.BuildCheckpoint.init(&pending, Probe.inputPending);
+        const stopped: anyerror!void = if (inputs.run(case, cols, &stopping)) |bytes| alloc.free(bytes) else |err| err;
+        try std.testing.expectError(error.InputPending, stopped);
+        try std.testing.expectEqual(@as(usize, 1), pending.polls);
+        // With no key pending it polls within a bounded number of reads,
+        // whatever the input's size, and draws what it draws with no
+        // checkpoint.
+        var idle = Probe.init(false);
+        var polling = build_checkpoint.BuildCheckpoint.init(&idle, Probe.inputPending);
+        const polled = try inputs.run(case, cols, &polling);
+        defer alloc.free(polled);
+        idle.noteReads();
+        try std.testing.expect(idle.widest_gap <= 4 * quota);
+        const unpolled = try inputs.run(case, cols, null);
+        defer alloc.free(unpolled);
+        try std.testing.expectEqualStrings(unpolled, polled);
     };
 }

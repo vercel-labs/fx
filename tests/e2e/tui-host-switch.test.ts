@@ -6717,11 +6717,12 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
           () => {
             const seen = traceText().slice(mark);
             return (
-              seen.includes("fork question ignored byte=0x4 reason=not_an_answer") &&
-              seen.includes("fork question ignored byte=0x9 reason=not_an_answer") &&
-              seen.includes("fork question ignored byte=0xb reason=not_an_answer") &&
-              seen.includes("fork question ignored byte=0xa reason=not_an_answer") &&
-              seen.includes("fork question ignored byte=0x7a reason=not_an_answer") &&
+              seen.includes("fork question ignored key=ctrl_d reason=not_an_answer") &&
+              seen.includes("fork question ignored key=tab reason=not_an_answer") &&
+              seen.includes("fork question ignored key=ctrl_k reason=not_an_answer") &&
+              seen.includes("fork question ignored key=ctrl_j reason=not_an_answer") &&
+              seen.includes("fork question ignored key=text reason=not_an_answer") &&
+              !seen.includes("ignored byte=") &&
               seen.includes("fork question ignored shortcut reason=not_an_answer")
             );
           },
@@ -6733,6 +6734,50 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await session.sendKeys("Escape");
         await session.waitForPane((pane) => pane.includes("session forked"), 30_000);
         await session.waitForPane((pane) => /^┃ SWITCH_USER fork before this\s*$/m.test(pane), 30_000);
+      });
+    },
+    TIMEOUT,
+  );
+
+  // A paste that stalled over /fork's question can end with an Esc byte in
+  // its end marker's delivery. The paste's hold covers that Esc after the
+  // escape timeout too, so it closes the question and forks nothing
+  // (vercel-labs/fx/181).
+  test(
+    "an Esc right after the late end marker of a paste that stalled over a /fork subagent question closes the question and forks nothing",
+    async () => {
+      await withEndedSubagents(async (session) => {
+        const toHex = (seq: string) => Array.from(Buffer.from(seq), (b) => b.toString(16).padStart(2, "0"));
+        await stopCut(session);
+        await showAgent(session, "main");
+        await session.waitForComposer(15_000);
+        await session.sendText("SWITCH_USER fork before this");
+        await session.waitForPane((pane) => pane.includes("ENDED_MAIN_FORK_POINT") && turnSettled(pane), 30_000);
+        await session.waitForComposer(15_000);
+        await session.sendText("/fork");
+        await session.waitForPane((pane) => pane.includes("enter fork"), 15_000);
+        // Up from the row below the newest prompt to that prompt (D119).
+        await session.sendKeys("Up");
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => pane.includes("Bring 3 subagents into the fork?"), 15_000);
+
+        const mark = traceText().length;
+        await session.sendHexBytes(toHex("\x1b[200~part1"));
+        await until("the paste stalls", () => traceText().slice(mark).includes("paste dropped bytes=5 reason=stalled"), 10_000);
+        await session.sendHexBytes(toHex("tail1\x1b[201~\x1b"));
+        await until(
+          "the question closes under the paste's hold",
+          () => traceText().slice(mark).includes("fork question closed reason=decision_paste_open"),
+          10_000,
+        );
+        await until(
+          "the drop ends with its end marker's delivery",
+          () => traceText().slice(mark).includes("paste late input dropped bytes=5 reason=late_end_marker"),
+          10_000,
+        );
+        const pane = await session.waitForPane((pane) => !pane.includes("Bring 3 subagents into the fork?"), 5_000);
+        expect(pane).not.toContain("session forked");
+        expect(session.isAlive()).toBe(true);
       });
     },
     TIMEOUT,

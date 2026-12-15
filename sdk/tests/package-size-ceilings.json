@@ -13,7 +13,7 @@
     "gzip": 35300
   },
   "wasm-runtime.js": {
-    "gzip": 11400
+    "gzip": 12000
   },
   "fx-sdk.js": {
     "gzip": 500
@@ -27,11 +27,11 @@
     "unpacked": 6515000
   },
   "@libfx/libfx-linux-arm64-gnu": {
-    "packed": 2030000,
-    "unpacked": 3523000
+    "packed": 2047000,
+    "unpacked": 3550000
   },
   "@libfx/libfx-linux-x64-gnu": {
-    "packed": 2141000,
+    "packed": 2171000,
     "unpacked": 4284000
   }
 }

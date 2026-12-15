@@ -8,6 +8,7 @@ const frame_scroll_plan = @import("frame_scroll_plan.zig");
 const frame_surface = @import("frame_surface.zig");
 const paint_plan = @import("paint_plan.zig");
 const terminal_diff = @import("terminal_diff.zig");
+const build_checkpoint = @import("build_checkpoint.zig");
 const transcript_blocks = @import("transcript_blocks.zig");
 const ui_observer = @import("ui_observer.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
@@ -70,6 +71,8 @@ pub const BuildFrameOptions = struct {
     keep_terminal_background: bool = false,
     trace_counters: ?*TraceCounters = null,
     observation: ?FrameObservation = null,
+    /// `terminal_diff.FrameCommitInput.checkpoint`.
+    checkpoint: ?*build_checkpoint.BuildCheckpoint = null,
 };
 
 pub const FrameObservation = struct {
@@ -138,6 +141,7 @@ pub fn buildAndFlushFrame(
     try surface.validate();
     const result = try terminal_diff.flushFrame(.{
         .previous = shadow,
+        .checkpoint = options.checkpoint,
         .surface = &surface,
         .repaint_window = repaint_window,
         .synchronized_update = plan.synchronized_update,
@@ -410,17 +414,13 @@ fn appendFrameInvalidation(plan: *paint_plan.PaintPlan, range: paint_plan.FrameI
     }
 }
 
-/// The rows a frame's bytes scroll the screen, fed to a copy of the shadow
-/// from before the frame, resized to the frame's layout first as
-/// `terminal_diff` does (`cloneAuthoritativeShadow`). In a frame with no
-/// document append every one of them is an alignment row: a complete
+/// The rows a frame's bytes scroll the screen, fed to the copy of the shadow
+/// from before the frame that `terminal_diff` feeds them to. In a frame with
+/// no document append every one of them is an alignment row: a complete
 /// frame's neutral rows are none (`terminal_diff.validateCompleteWrite`).
 fn scrolledRowsForTest(before: *const vt_emulator.Grid, layout: types.Layout, bytes: []const u8) !u16 {
-    var screen = try before.clone(std.testing.allocator);
+    var screen = try terminal_diff.cloneAuthoritativeShadow(std.testing.allocator, before, layout.cols, layout.rows);
     defer screen.deinit();
-    try screen.resize(layout.cols, layout.rows);
-    screen.cursor_row = @min(@max(before.cursor_row, 1), layout.rows);
-    screen.cursor_col = @min(@max(before.cursor_col, 1), layout.cols);
     var stats: vt_emulator.FeedStats = .{};
     try screen.feedWithStats(bytes, &stats);
     return stats.scroll_rows;
@@ -444,6 +444,26 @@ test "a shrink frame's scrolled rows start from the shadow's own cursor" {
     // The cursor on row 6 clamps to the 4-row screen's last row, so a bare
     // line feed scrolls it one row.
     try std.testing.expectEqual(@as(u16, 1), try scrolledRowsForTest(&before, shrunk, "\n"));
+}
+
+test "a frame's scrolled rows read the shadow's wrap modes" {
+    const layout = testPlan().layout;
+    const Case = struct { seed: []const u8, bytes: []const u8, scroll_rows: u16 };
+    const cases = [_]Case{
+        // A full last row leaves a wrap pending, so the next character wraps
+        // onto a new row.
+        .{ .seed = "\x1b[4;1Habcdefgh", .bytes = "x", .scroll_rows = 1 },
+        // With autowrap off, text past the right margin stays on its row.
+        .{ .seed = "\x1b[?7l\x1b[4;1H", .bytes = "abcdefghij", .scroll_rows = 0 },
+    };
+    for (cases) |case| {
+        var shadow = try vt_emulator.Grid.init(std.testing.allocator, layout.cols, layout.rows);
+        defer shadow.deinit();
+        try shadow.feed(case.seed);
+        var before = try shadowBeforeFrameForTest(&shadow);
+        defer before.deinit();
+        try std.testing.expectEqual(case.scroll_rows, try scrolledRowsForTest(&before, layout, case.bytes));
+    }
 }
 
 const TestShell = struct {

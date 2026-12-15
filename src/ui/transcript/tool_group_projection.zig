@@ -3179,7 +3179,9 @@ const StoryIdentity = struct {
 
 const StoryRow = struct {
     entry: TranscriptEntry,
+    /// The first call owns the row even as later calls replace its text.
     entry_id: u32,
+    shown: bool = false,
     detail: ?*const ToolDetailRecord,
     identity: StoryIdentity,
     /// How many calls share the row.
@@ -3526,6 +3528,22 @@ test "a started call that still reads as its tool's name has no row and leaves i
         try std.testing.expect(std.mem.find(u8, joined, "shell") == null);
         try std.testing.expectEqualStrings("● Sent input to fx-cloud run zig build ✓", std.mem.trim(u8, joined, "\n"));
     }
+}
+
+fn waitsForTarget(rows: []const StoryRow, record: *const ToolDetailRecord, identity: StoryIdentity) bool {
+    if (!record.streaming or record.outcome != null or storyHasArgs(record)) return false;
+    const name = record.tool_name;
+    if (identity.kind == .mcp) {
+        // A named alias already has its row, even before the rest of the arguments arrive.
+        if (!toolbox.isCall(name) or !std.mem.eql(u8, identity.key, name)) return false;
+        for (rows) |row| if (row.identity.kind == .mcp) return true;
+    } else if (identity.kind == .single and (toolbox.isCall(name) or std.mem.eql(u8, name, "read_tool_result") or tooling_presentation.isWebSearchName(name))) {
+        for (rows) |row| {
+            const earlier = row.detail orelse continue;
+            if (earlier.activity_kind == record.activity_kind and std.mem.eql(u8, earlier.tool_name, name)) return true;
+        }
+    }
+    return false;
 }
 
 /// The row a running call that does not have the arguments its row depends
@@ -6748,8 +6766,7 @@ fn storyIdentity(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord) !
 /// The failed calls of a group that the model fixed at once, and the call
 /// that fixed each run of them.
 const StoryRetries = struct {
-    /// Failed calls that the next call repeated and completed. They get no
-    /// row and no count; Ctrl+O still shows them.
+    /// Failures replaced in place by a retry. Ctrl+O still shows every attempt.
     fixed: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// The call that completed after such failures, by entry id, and which
     /// try it was.
@@ -6783,8 +6800,13 @@ fn collectStoryRetries(
             failed_run.clearRetainingCapacity();
             continue;
         };
-        // A call held for project instructions has no row.
+        // A hold for project instructions is not a retry.
         if (record.outcome == .deferred) continue;
+        // A retry must not remove a failure that already has its own child row.
+        if (record.compact_row_shown and storyCallFailed(record)) {
+            failed_run.clearRetainingCapacity();
+            continue;
+        }
         // The next edit of a file can make another change than the one that
         // failed, so a failed change is not fixed by it, only counted on the
         // file's row once any later change of the file lands.
@@ -6816,6 +6838,13 @@ fn collectStoryRetries(
             continue;
         };
         if (failed_run.items.len > 0 and !std.mem.eql(u8, key, run_key)) failed_run.clearRetainingCapacity();
+        // A refused shell request never ran. Show the next attempt in its
+        // place as soon as it has a label, even if it too is refused.
+        if (shell and failed_run.items.len > 0 and (shellCallNeverRan(scratch, record) or
+            (record.outcome == null and !try awaitsStatus(scratch, entry, record))))
+        {
+            try retries.fixed.put(scratch, failed_run.items[failed_run.items.len - 1], {});
+        }
         const outcome = record.outcome orelse {
             failed_run.clearRetainingCapacity();
             continue;
@@ -6893,10 +6922,8 @@ fn collectStoryRows(
         // and a failed change of a file that a later change changed counts
         // on that file's row.
         if (retries.fixed.contains(entry_id) or retries.folded_changes.contains(entry_id)) continue;
-        // A call held for project instructions has not run. The call that
-        // runs once they load shows instead, so the hold gets no row; Ctrl+O
-        // still shows it.
-        if (detail) |record| if (record.outcome == .deferred) continue;
+        const shown = if (detail) |record| record.compact_row_shown else false;
+        if (!shown) if (detail) |record| if (record.outcome == .deferred) continue;
         // A call that has not said what it does yet has no row, and the row
         // it joins keeps its latest status until it does.
         if (detail) |record| if (try awaitsStatus(scratch, entry, record)) {
@@ -6904,9 +6931,13 @@ fn collectStoryRows(
             continue :calls;
         };
         const identity = try reopenedRecordIdentity(scratch, detail, try savedOutputIdentity(scratch, entry, detail, details, output_sources, try streamingSubagentIdentity(scratch, entry, detail, try streamingToolboxIdentity(scratch, entry, detail, details, try statusFileIdentity(scratch, entry, detail, try fetchIdentity(scratch, entry, detail, try storyIdentity(scratch, detail)))))));
+        if (!shown) if (detail) |record| if (waitsForTarget(rows.items, record, identity)) {
+            try unshown.put(scratch, entry_id, {});
+            continue;
+        };
         // A call whose arguments have not arrived yet waits in the row it
         // will most likely join, and shows once they arrive.
-        if (identity.kind == .single) if (detail) |record| if (record.outcome == null and (!storyHasArgs(record) or joinsByArgument(record))) {
+        if (!shown and identity.kind == .single) if (detail) |record| if (record.outcome == null and (!storyHasArgs(record) or joinsByArgument(record))) {
             if (try pendingCallRow(scratch, rows.items, entry, record) != null) continue :calls;
             // With no row to wait in, a call that names nothing yet, a bare
             // verb such as "Reading", has nothing to show: its row shows once
@@ -6920,12 +6951,13 @@ fn collectStoryRows(
         // A repeated command and a reopened record join only the row right
         // before them; the other kinds join the first row they share,
         // wherever it is.
-        const candidates: []StoryRow = switch (identity.kind) {
+        const candidates: []StoryRow = if (shown) &.{} else switch (identity.kind) {
             .single, .commands => rows.items[0..0],
             .command, .reopened => rows.items[rows.items.len -| 1..],
             else => rows.items,
         };
         const target = for (candidates) |*row| {
+            if (row.shown and subagentStatusContinuation(row.entry, row.detail) != null) continue;
             if (sharesStoryRow(row.identity, identity)) break row;
             // A change still running has only the path it named, so it
             // joins the row of a call that named the file the same way.
@@ -6935,7 +6967,7 @@ fn collectStoryRows(
             // A run's record keeps its output but not the session it started,
             // so a session's first input or stop joins the run in the group
             // that still goes on, which is the one that started it.
-            if (identity.kind == .session) if (sessionRunRow(rows.items, detail.?)) |run_row| {
+            if (!shown and identity.kind == .session) if (sessionRunRow(rows.items, detail.?)) |run_row| {
                 // A row of several commands keeps naming their steps.
                 if (run_row.identity.kind == .commands) {
                     run_row.session = identity.key;
@@ -6946,7 +6978,7 @@ fn collectStoryRows(
             };
             // A different command right after one with the same label joins
             // its row as one more step.
-            if (identity.kind == .command and rows.items.len > 0) {
+            if (!shown and identity.kind == .command and rows.items.len > 0) {
                 const last = &rows.items[rows.items.len - 1];
                 if (try joinsCommandRow(scratch, last, entry, detail)) {
                     if (last.identity.kind == .command) {
@@ -6957,14 +6989,13 @@ fn collectStoryRows(
                     last.count += 1;
                     try addCallNotices(scratch, last, detail);
                     last.entry = entry;
-                    last.entry_id = entry_id;
                     last.detail = detail;
                     last.status_index = status_index;
                     if (try commandStillRunning(scratch, entry)) last.background = detail;
                     continue :calls;
                 }
             }
-            try rows.append(scratch, .{ .entry = entry, .entry_id = entry_id, .detail = detail, .identity = identity, .count = 0, .status_index = status_index });
+            try rows.append(scratch, .{ .entry = entry, .entry_id = entry_id, .detail = detail, .identity = identity, .shown = shown, .count = 0, .status_index = status_index });
             break :new &rows.items[rows.items.len - 1];
         };
         target.count += 1;
@@ -6972,7 +7003,6 @@ fn collectStoryRows(
         if (storyRowCallFailed(scratch, detail)) target.failures += 1;
         if (rechecksEndedCommand(scratch, target.detail, detail)) continue :calls;
         target.entry = entry;
-        target.entry_id = entry_id;
         target.detail = detail;
         target.starts = try messageStarts(scratch, details, entry, detail);
         target.status_index = status_index;
@@ -7017,8 +7047,8 @@ fn collectStoryRows(
     return rows;
 }
 
-/// A repeat keeps the first row's place and counts every call. A command
-/// shows its running status there instead of adding a row until it finishes.
+/// A repeat updates its row in place. Two rows already on screen stay
+/// separate even if later calls make their labels identical.
 fn joinRepeatedRows(scratch: std.mem.Allocator, rows: *std.ArrayList(StoryRow)) !void {
     // Where the first row with each key went among the kept rows.
     var firsts: std.StringHashMapUnmanaged(usize) = .empty;
@@ -7029,15 +7059,17 @@ fn joinRepeatedRows(scratch: std.mem.Allocator, rows: *std.ArrayList(StoryRow)) 
     for (rows.items) |row| {
         if (try repeatKey(scratch, &row)) |key| {
             const first = try firsts.getOrPut(scratch, key);
-            if (first.found_existing) {
+            if (first.found_existing and !row.shown) {
                 const kept_row = &rows.items[first.value_ptr.*];
                 try kept_row.notices.appendSlice(scratch, row.notices.items);
                 if (row.detail.?.outcome == null) {
                     const entry_id = kept_row.entry_id;
+                    const shown = kept_row.shown;
                     const notices = kept_row.notices;
                     const calls = rowCalls(kept_row);
                     kept_row.* = row;
                     kept_row.entry_id = entry_id;
+                    kept_row.shown = shown;
                     kept_row.notices = notices;
                     kept_row.joined_calls = calls;
                 } else kept_row.joined_calls += row.count;
@@ -7058,7 +7090,7 @@ const repeat_key_cols = std.math.maxInt(u16);
 /// keeps its own, including failures, retries and background sessions.
 fn repeatKey(scratch: std.mem.Allocator, row: *const StoryRow) !?[]const u8 {
     const record = row.detail orelse return null;
-    if (record.activity_kind == .subagent and !isSubagentMessage(scratch, record)) return null;
+    if (record.activity_kind == .subagent and (!isSubagentMessage(scratch, record) or subagentStatusContinuation(row.entry, record) != null)) return null;
     switch (row.identity.kind) {
         // Reopened records share a row only when one comes right after the
         // other.
@@ -7071,11 +7103,18 @@ fn repeatKey(scratch: std.mem.Allocator, row: *const StoryRow) !?[]const u8 {
     }
     if (row.failures > 0 or row.tries > 1 or storyCallFailed(row.detail)) return null;
     if (record.outcome == null) {
-        if (row.identity.kind != .command and row.identity.kind != .commands) return null;
+        if (row.identity.kind != .command and row.identity.kind != .commands and row.identity.kind != .single) return null;
         const body = (try storyRowText(scratch, row, .{}, repeat_key_cols)).body;
-        const running = "Running ";
-        if (!std.mem.startsWith(u8, body, running)) return null;
-        return try std.mem.concat(scratch, u8, &.{ "Ran ", body[running.len..] });
+        if (row.identity.kind == .command or row.identity.kind == .commands) {
+            return completedPhrase(scratch, body, "Running ", "Ran ");
+        }
+        if (toolbox.isCall(record.tool_name) and std.mem.startsWith(u8, body, "Opening ")) {
+            return completedPhrase(scratch, body, "Opening ", "Opened ");
+        }
+        if (row.web_search != null or toolbox.isCall(record.tool_name) or std.mem.eql(u8, record.tool_name, "read_tool_result")) {
+            return completedPhrase(scratch, body, "Searching ", "Searched ");
+        }
+        return null;
     }
     if (record.outcome != .completed or record.streaming) return null;
     // A web search's row says only its words (`webSearchRowText`), so its
@@ -7085,6 +7124,11 @@ fn repeatKey(scratch: std.mem.Allocator, row: *const StoryRow) !?[]const u8 {
     // A row whose command has not ended, such as a check's "Waiting for",
     // has not finished either.
     return if (phraseShowsProgress(body)) null else body;
+}
+
+fn completedPhrase(scratch: std.mem.Allocator, body: []const u8, running: []const u8, done: []const u8) !?[]const u8 {
+    const target = withoutPrefix(body, running) orelse return null;
+    return try std.mem.concat(scratch, u8, &.{ done, target });
 }
 
 /// How many calls a row stands for, with those of the later rows
@@ -8311,7 +8355,7 @@ fn writeGroupBlock(
 /// whose row keeps core's name.
 fn cancelledCallName(scratch: std.mem.Allocator, rows: []const StoryRow, entry_id: u32) !?[]const u8 {
     const row = for (rows) |*candidate| {
-        if (candidate.entry_id == entry_id) break candidate;
+        if (candidate.entry.id() == entry_id) break candidate;
     } else return null;
     const phrase = try savedReadRowPhrase(scratch, row) orelse named: {
         const status = try entryStatus(scratch, row.entry) orelse return null;
@@ -11264,7 +11308,7 @@ test "collapsed tool groups render only the summary header" {
 
 test "tool relationship grouping retries cleanly after cancellation" {
     const alloc = std.testing.allocator;
-    const entries = try alloc.alloc(TranscriptEntry, 5_000);
+    const entries = try alloc.alloc(TranscriptEntry, 2 * build_checkpoint.work_quota);
     defer alloc.free(entries);
     for (entries, 0..) |*entry, index| {
         entry.* = .{ .raw_bytes = .{
@@ -14766,6 +14810,30 @@ test "input to a running session and its stop are not new commands" {
     const follow_bytes = follow_ups.entry_actions.items[0].override.bytes;
     try std.testing.expect(std.mem.startsWith(u8, follow_bytes, "● Stopped "));
     try std.testing.expect(std.mem.endsWith(u8, follow_bytes, " · 2 calls ✓") or std.mem.endsWith(u8, follow_bytes, " · 2 calls"));
+}
+
+test "compact tool rows wait for a repeat's target before drawing a separate row" {
+    const alloc = std.testing.allocator;
+    const Case = struct { tool: []const u8, kind: types.ToolActivityKind, args: []const u8, done: []const u8, pending: []const u8 };
+    for ([_]Case{
+        .{ .tool = "toolbox", .kind = .mcp, .args = "{\"run\":\"mcp_fixture_echo\"}", .done = "● Used Fixture to echo", .pending = "● Using an MCP tool" },
+        .{ .tool = "read_tool_result", .kind = .read, .args = "{\"handle\":\"T1\"}", .done = "● Reopened an earlier tool call", .pending = "● Reopening an earlier tool call" },
+        .{ .tool = "toolbox", .kind = .open, .args = "{\"open\":\"monitor\"}", .done = "● Opened monitor", .pending = "● Opening monitor" },
+    }) |case| {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .class = .tool_status, .bytes = case.done } },
+            .{ .raw_bytes = .{ .id = 2, .class = .tool_status, .bytes = case.pending } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast(case.tool), .activity_kind = case.kind, .arguments_json = @constCast(case.args), .outcome = .completed },
+            .{ .entry_id = 2, .tool_name = @constCast(case.tool), .activity_kind = case.kind, .streaming = true },
+        };
+        const before = try groupTextForTest(alloc, entries[0..1], details[0..1]);
+        defer alloc.free(before);
+        const pending = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(pending);
+        try std.testing.expectEqualStrings(before, pending);
+    }
 }
 
 test "a running toolbox run of an MCP tool joins that tool's row before its arguments arrive" {
@@ -18759,10 +18827,10 @@ test "a pending key stops the expanded overrides while they wrap a long row or m
     };
     // More bytes in one row, and more empty lines, than the checkpoint's
     // work between two polls.
-    const long_row = try alloc.alloc(u8, 4 * 4096);
+    const long_row = try alloc.alloc(u8, 4 * build_checkpoint.work_quota);
     defer alloc.free(long_row);
     for (long_row, 0..) |*byte, index| byte.* = if (index % 6 == 5) ' ' else 'x';
-    const empty_lines: [2 * 4096]u8 = @splat('\n');
+    const empty_lines: [2 * build_checkpoint.work_quota]u8 = @splat('\n');
     for ([_][]const u8{ long_row, &empty_lines }, 0..) |bytes, case| {
         errdefer std.debug.print("case {d}\n", .{case});
         var relationships: Projection = .{};
@@ -18770,12 +18838,14 @@ test "a pending key stops the expanded overrides while they wrap a long row or m
         try relationships.appendOwnedOverride(alloc, .tool_status, try alloc.dupe(u8, bytes));
         var probe = Probe{};
         var checkpoint = build_checkpoint.BuildCheckpoint.init(&probe, Probe.inputPending);
-        const result = materializeExpandedRelationshipsRangeInterruptible(alloc, &relationships, 0, 80, &checkpoint);
-        if (result) |projection| {
+        // A build that does not stop frees its projection before the check,
+        // so the check reads no freed memory (FXC-4617).
+        const stopped: anyerror!void = if (materializeExpandedRelationshipsRangeInterruptible(alloc, &relationships, 0, 80, &checkpoint)) |projection| blk: {
             var owned = projection;
             owned.deinit(alloc);
-        } else |_| {}
-        try std.testing.expectError(error.InputPending, result);
+            break :blk {};
+        } else |err| err;
+        try std.testing.expectError(error.InputPending, stopped);
         try std.testing.expectEqual(@as(usize, 1), probe.polls);
     }
 }

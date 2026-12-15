@@ -1782,7 +1782,17 @@ pub fn Commands(comptime App: type) type {
             personChose(app, agent, .pair);
             if (model_changed) app_agent_runtime.announceModelSwitch(app, agent, previous, change.to);
             settleStartModel(app, agent);
-            if (change.picker) |choice| return finishPickerChoiceFrom(app, agent, change.to, choice, picked orelse model_capabilities.resolveForApp(App, app, change.to));
+            if (change.picker) |choice| {
+                try finishPickerChoiceFrom(app, agent, change.to, choice, picked orelse model_capabilities.resolveForApp(App, app, change.to));
+            } else {
+                try finishTypedChange(app, agent, change, model_changed);
+            }
+            continueWaitingRequest(app, agent, change.to);
+        }
+
+        /// A typed change's steps once its model applies: the speed a new model drops, the announcement, and the saved
+        /// choice.
+        fn finishTypedChange(app: *App, agent: *AppAgent, change: app_hook_gate_runtime.ModelChange, model_changed: bool) !void {
             if (model_changed and fastModeOf(app, agent)) {
                 try applyFastMode(app, agent, false, false, false);
             }
@@ -1832,21 +1842,18 @@ pub fn Commands(comptime App: type) type {
             patch.ultrafast_mode = agent.worker.ultrafastMode();
             try announceModelSelectionFrom(app, agent, model, capabilities, choice.effort_stands);
             try persistPreferenceTargets(app, agent, patch, "model picker", false);
-            // A view that changed a waiting subagent's model continues that
-            // subagent's request with it, as its picker would on its own
-            // screen (`tests/tla/subagent/ViewWaits.tla` ActionReachesOwner).
-            // The file's own way of probing a worker member a test fake may
-            // lack (`:402` does it for the session): the real worker has it.
-            if (comptime @hasDecl(@TypeOf(agent.worker), "setContinueSelection")) {
-                // The person chose this subagent's model: its waiting request
-                // reads the copy from its own worker, under that worker's lock
-                // (`tests/tla/subagent/ViewWaits.tla` ModelChosen).
-                const waits_for_user = if (comptime @hasDecl(App, "requestWaitsForUser")) app.requestWaitsForUser(agent) else false;
-                if (waits_for_user) {
-                    agent.worker.setContinueSelection(provider_runtime.providerOf(app, agent), model);
-                    if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoveryModelPick")) agent.worker.requestRecoveryModelPick();
-                }
-            }
+        }
+
+        /// A model change for a waiting subagent, picked or typed, continues that subagent's request with it, from any
+        /// view (`tests/tla/subagent/ViewWaits.tla` ActionReachesOwner). The waiting request reads the copy from its own
+        /// worker, under that worker's lock (`tests/tla/subagent/ViewWaits.tla` ModelChosen). A test fake's worker may
+        /// lack these members; the real worker has them.
+        fn continueWaitingRequest(app: *App, agent: *AppAgent, model: []const u8) void {
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "setContinueSelection")) return;
+            if (comptime !@hasDecl(App, "requestWaitsForUser")) return;
+            if (!app.requestWaitsForUser(agent)) return;
+            agent.worker.setContinueSelection(provider_runtime.providerOf(app, agent), model);
+            agent.worker.requestRecoveryModelPick();
         }
 
         /// Applies or shows a finished PreModelSwitch check (R2.1). The model changes only when the change still reaches
@@ -2439,6 +2446,9 @@ const FakeWorker = struct {
     ultrafast_sync_count: usize = 0,
     synced_effort: ?types.ReasoningEffort = null,
     effort_sync_count: usize = 0,
+    continue_model: [64]u8 = undefined,
+    continue_model_len: usize = 0,
+    model_picks: usize = 0,
 
     fn deinit(self: *FakeWorker) void {
         if (self.synced_model) |model| self.synced_model_alloc.?.free(model);
@@ -2483,6 +2493,19 @@ const FakeWorker = struct {
     fn syncQueuedPromptEffort(self: *FakeWorker, effort: types.ReasoningEffort) void {
         self.synced_effort = effort;
         self.effort_sync_count += 1;
+    }
+
+    pub fn setContinueSelection(self: *FakeWorker, _: model_provider.ProviderId, model: []const u8) void {
+        self.continue_model_len = model.len;
+        @memcpy(self.continue_model[0..model.len], model);
+    }
+
+    pub fn requestRecoveryModelPick(self: *FakeWorker) void {
+        self.model_picks += 1;
+    }
+
+    fn continueModel(self: *const FakeWorker) []const u8 {
+        return self.continue_model[0..self.continue_model_len];
     }
 };
 
@@ -2570,6 +2593,7 @@ const FakeApp = struct {
     semantic_write_count: usize = 0,
     terminal_title_label: [128]u8 = undefined,
     terminal_title_label_len: usize = 0,
+    request_waits_for_user: bool = false,
 
     fn init(alloc: std.mem.Allocator, workspace_root: []const u8, model: []const u8) !FakeApp {
         var app = FakeApp{
@@ -2610,6 +2634,10 @@ const FakeApp = struct {
 
     fn text(self: *const FakeApp) []const u8 {
         return self.transcript.items;
+    }
+
+    pub fn requestWaitsForUser(self: *const FakeApp, _: anytype) bool {
+        return self.request_waits_for_user;
     }
 
     fn clearTranscript(self: *FakeApp) void {
@@ -3077,6 +3105,35 @@ test "session_commands handleModel picks the model the Models menu lists first" 
     app.fail_fetch = true;
     try Commands(FakeApp).handleModel(&app, (&app).agent(), "openai/test-unknown-model");
     try std.testing.expectEqualStrings("openai/test-unknown-model", app.selected_model.items);
+}
+
+test "a typed /model for a waiting subagent continues its request on that model, as a picker pick does" {
+    const alloc = std.testing.allocator;
+    const ids = [_][]const u8{ "openai/gpt-4o", "openai/gpt-4o-mini" };
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-4o");
+    defer app.deinit();
+    app.cached_ids = &ids;
+    app.request_waits_for_user = true;
+    const worker = &app.agent().worker;
+
+    try Commands(FakeApp).handleModel(&app, app.agent(), "openai/gpt-4o-mini");
+    try std.testing.expectEqual(@as(usize, 1), worker.model_picks);
+    try std.testing.expectEqualStrings("openai/gpt-4o-mini", worker.continueModel());
+
+    // A `/model <name>` that waited for the model list goes on the same way.
+    try Commands(FakeApp).applyHeldModelQuery(&app, app.agent(), "custom/provider-model");
+    try std.testing.expectEqual(@as(usize, 2), worker.model_picks);
+    try std.testing.expectEqualStrings("custom/provider-model", worker.continueModel());
+
+    // The picker continues it once.
+    try Commands(FakeApp).selectModelFromPicker(&app, app.agent(), "openai/gpt-4o", .auto, false, false);
+    try std.testing.expectEqual(@as(usize, 3), worker.model_picks);
+    try std.testing.expectEqualStrings("openai/gpt-4o", worker.continueModel());
+
+    // A request that does not wait is left alone.
+    app.request_waits_for_user = false;
+    try Commands(FakeApp).handleModel(&app, app.agent(), "openai/gpt-4o-mini");
+    try std.testing.expectEqual(@as(usize, 3), worker.model_picks);
 }
 
 test "session_commands handleModel falls back to raw query when model fetch fails" {

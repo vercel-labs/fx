@@ -5,7 +5,6 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const file_picker_path = @import("../input/file_picker_path.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
-const child_wait = @import("../shared/child_wait.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const display_width = @import("../shared/display_width.zig");
 const entity_spans = @import("../shared/entity_spans.zig");
@@ -2632,22 +2631,10 @@ fn runBoundedChild(argv: []const []const u8, budget: CaptureBudget) !bool {
     }, .{});
     var child = spawned.child;
     // SIGKILLs and reaps the child on every exit that has not reaped it yet.
-    defer child_wait.killAndReap(&child, "clipboard image read");
-    defer process_group.release(spawned.slot);
-    const pid = child.id orelse return error.ProcessNotFound;
+    defer process_group.killAndReap(&child, spawned.slot, "clipboard image read");
     while (true) {
-        var status: c_int = 0;
-        const reaped = std.c.waitpid(pid, &status, std.c.W.NOHANG);
-        if (reaped == pid) {
-            // Reaped here, so the pid may be reused: kill must not touch it.
-            child.id = null;
-            const code: u32 = @bitCast(status);
-            return std.c.W.IFEXITED(code) and std.c.W.EXITSTATUS(code) == 0;
-        }
-        if (reaped == -1 and std.posix.errno(-1) != .INTR) {
-            child.id = null;
-            return error.ProcessNotFound;
-        }
+        const reaped = process_group.reapIfExited(&child, spawned.slot) catch return error.ProcessNotFound;
+        if (reaped) |term| return term == .exited and term.exited == 0;
         budget.check() catch |err| {
             debug_trace.logf("images", "event=clipboard_export_stopped reason={s}", .{@errorName(err)});
             return err;
@@ -5906,6 +5893,46 @@ test "a bounded child that ignores SIGTERM is still killed at its deadline" {
     try std.testing.expect(elapsed.raw.toMilliseconds() < 5_000);
     try std.testing.expectEqual(@as(?bool, true), clock.alive_before_stop);
     try std.testing.expect(!processAlive(childPid(pid_path).?));
+}
+
+/// What `process_group.test_before_kill` saw: whether it ran, and whether the
+/// process door still listed the child it was about to kill.
+var bounded_kill_seen: std.atomic.Value(bool) = .init(false);
+var bounded_listed_at_kill: std.atomic.Value(bool) = .init(false);
+
+fn recordBoundedListedAtKill(pid: std.posix.pid_t) void {
+    bounded_listed_at_kill.store(process_group.stopOfListedForTest(pid) != null, .seq_cst);
+    bounded_kill_seen.store(true, .seq_cst);
+}
+
+test "a bounded child stopped early is still listed at the process door when it is killed" {
+    bounded_kill_seen.store(false, .seq_cst);
+    process_group.test_before_kill = recordBoundedListedAtKill;
+    defer process_group.test_before_kill = null;
+    var cancel = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Cancelled, runBoundedChild(&.{ "/bin/sh", "-c", "exec sleep 30" }, .{ .cancel_flag = &cancel }));
+    try std.testing.expect(bounded_kill_seen.load(.seq_cst));
+    try std.testing.expect(bounded_listed_at_kill.load(.seq_cst));
+}
+
+/// What `process_group.test_before_reap` saw: whether it ran, and whether the
+/// process door still listed the child it was about to reap.
+var bounded_reap_seen: std.atomic.Value(bool) = .init(false);
+var bounded_listed_at_reap: std.atomic.Value(bool) = .init(false);
+
+fn recordBoundedListedAtReap(pid: std.posix.pid_t) void {
+    bounded_listed_at_reap.store(process_group.stopOfListedForTest(pid) != null, .seq_cst);
+    bounded_reap_seen.store(true, .seq_cst);
+}
+
+test "a bounded child that exits loses its listing at the process door before it is reaped" {
+    bounded_reap_seen.store(false, .seq_cst);
+    bounded_listed_at_reap.store(true, .seq_cst);
+    process_group.test_before_reap = recordBoundedListedAtReap;
+    defer process_group.test_before_reap = null;
+    try std.testing.expect(try runBoundedChild(&.{ "/bin/sh", "-c", "exit 0" }, .{}));
+    try std.testing.expect(bounded_reap_seen.load(.seq_cst));
+    try std.testing.expect(!bounded_listed_at_reap.load(.seq_cst));
 }
 
 test "200 bounded children stopped early leave no process behind" {

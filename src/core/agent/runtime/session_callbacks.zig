@@ -10,6 +10,7 @@
 
 const std = @import("std");
 const types = @import("../../shared/types.zig");
+const session_usage = @import("../../session_usage/session_usage.zig");
 const deps = @import("deps.zig");
 const session_sink = @import("../../session/session_sink.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
@@ -181,12 +182,12 @@ pub fn SessionCallbacks(comptime Host: type, comptime Access: type) type {
 
         /// `record_usage`: each reply's usage reaches the log as it arrives,
         /// so a killed run keeps it (D92).
-        pub fn replyUsage(raw: *anyopaque, usage: types.Usage) !void {
+        pub fn replyUsage(raw: *anyopaque, reply: session_usage.Reply) !void {
             const host = hostOf(raw);
             const mutex = Access.writeMutex(host) orelse return;
             mutex.lockUncancelable(io_mod.getIo());
             defer mutex.unlock(io_mod.getIo());
-            try Access.sink(host).replyUsage(usage);
+            try Access.sink(host).replyUsage(reply);
         }
 
         /// `save_route_recovery_status`: a recovery status reaches the log
@@ -245,7 +246,7 @@ test "a host with no session, or with one no store keeps, saves nothing and runs
         var host: TestHost = .{ .has_session = has_session };
         try TestHost.Callbacks.turnProgress(&host, .{ .user = .{ .text = @constCast("work") }, .execution = .{} });
         try std.testing.expect(!try TestHost.Callbacks.requestRecord(&host, .clear));
-        try TestHost.Callbacks.replyUsage(&host, .{ .input_tokens = 3 });
+        try TestHost.Callbacks.replyUsage(&host, .{ .usage = .{ .input_tokens = 3 } });
         try TestHost.Callbacks.routeRecoveryStatus(&host, .{ .kind = .waiting, .attempt = 1, .failure = .rate_limited });
         var images = [_]types.ImageAttachment{};
         try TestHost.Callbacks.promptImages(&host, std.testing.allocator, &images);
@@ -285,7 +286,7 @@ test "a saved session keeps the turn's piece and its record, and the hook runs a
         try std.testing.expectEqual(@as(usize, 1), host.pieces_saved);
         try std.testing.expect(try TestHost.Callbacks.requestRecord(&host, .clear));
         try std.testing.expect(try TestHost.Callbacks.requestRecord(&host, .{ .save = .{ .record = second } }));
-        try TestHost.Callbacks.replyUsage(&host, .{ .input_tokens = 3 });
+        try TestHost.Callbacks.replyUsage(&host, .{ .usage = .{ .input_tokens = 3 } });
         try TestHost.Callbacks.routeRecoveryStatus(&host, .{ .kind = .waiting, .attempt = 1, .failure = .rate_limited });
         try std.testing.expectEqual(@as(usize, 1), host.pieces_saved);
     }

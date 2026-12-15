@@ -43,10 +43,14 @@
 #                           the refresh token xAI had spent              RotatedTokenKept
 #   today-failed-save-spent a Grok refresh whose replacement's save failed kept
 #                           the spent refresh token, not the rotated one RotatedTokenKept
-#   mutation-keep-login     a Codex refresh that fails keeps the saved login  BadReplySignsOut
+#   today-codex-clears      a Codex refresh that failed for any reason, an
+#                           unusable lifetime after a rotation too, deleted
+#                           the saved login                                   ClearOnlyWithCause
+#   mutation-keep-refused   the plan keeps a login whose refresh brought
+#                           another account's token                           ClearOnlyWithCause
 #   mutation-old-token      a refresh that rotated the token saves the old one RotatedTokenSaved
-#   mutation-drop-rotated   a kept Grok login leaves out the rotated refresh
-#                           token, which xAI then refuses                     RotatedTokenKept
+#   mutation-drop-rotated   a kept login leaves out the rotated refresh
+#                           token, which the issuer then refuses              RotatedTokenKept
 #   mutation-wrap-skew      the sum wraps instead of stopping at the limit, so
 #                           the largest skew reads a live login as not due    SendReadsExpiry
 #
@@ -87,6 +91,8 @@
 #   decide-outside-lock     reads the saved login before the lock     SignOutSticks
 #   signout-keeps-memory    keeps the process's copy after a sign-out SignOutSticks
 #   clear-on-offline        deletes the login when the issuer is down ClearOnlyWithCause
+#   signout-stops-at-deleted  finds the saved login already deleted by
+#                           another process and keeps its own copy    SignOutSticks
 #
 # The two simulate configs run random behaviors of design A, up to 40 steps
 # each, with and without environment events. No driver walks it yet.
@@ -105,7 +111,46 @@ CDPATH='' cd -- "$(dirname -- "$0")/."
 # shellcheck source=../lib/tlc.sh
 . ../lib/tlc.sh
 
-tlc_verdicts "$@" <<'VERDICTS'
+# Design A's run also counts how often TLC evaluates each part of
+# LoginRoutes.tla (-coverage). A part it never evaluates is a branch that no
+# behavior reaches, and fails the check unless a "\* coverage:" comment on its
+# line, or right above the definition that holds it, says why. A log whose last
+# coverage block has no count for LoginRoutes.tla fails too, since then no
+# line was checked.
+login_routes_unreached() {
+    log="$tlc_work/LoginRoutes-design-a.log"
+    [ -f "$log" ] || return 0
+    # TLC prints its counts again at the end of a run; the last block is final.
+    # Each count becomes "<line> <count>".
+    counts="$(
+        awk '/^The coverage statistics/ { seen = 1; block = "" } seen { block = block $0 "\n" } END { printf "%s", block }' "$log" |
+            sed -n 's/^ *line \([0-9][0-9]*\), col [0-9]* to line [0-9]*, col [0-9]* of module LoginRoutes: \([0-9][0-9]*\)$/\1 \2/p'
+    )"
+    if [ -z "$counts" ]; then
+        echo "FAIL  LoginRoutes-design-a: TLC printed no coverage statistics for LoginRoutes.tla (see $log)"
+        return 1
+    fi
+    printf '%s\n' "$counts" |
+        awk '$2 == 0 { print $1 }' |
+        sort -un |
+        awk '
+            FNR == NR { spec[FNR] = $0; next }
+            {
+                if (spec[$1] ~ /\\\* coverage:/) next
+                head = $1
+                while (head > 1 && spec[head] !~ /^[A-Za-z][A-Za-z0-9_]*(\(.*\))? ==/) head--
+                for (i = head - 1; i > 0 && spec[i] ~ /^\\\*/; i--)
+                    if (spec[i] ~ /^\\\* coverage:/) next
+                sub(/^ +/, "", spec[$1])
+                printf "FAIL  LoginRoutes-design-a: no behavior reaches LoginRoutes.tla line %d: %s\n", $1, spec[$1]
+                failed = 1
+            }
+            END { exit failed }
+        ' LoginRoutes.tla -
+}
+
+status=0
+tlc_verdicts "$@" <<'VERDICTS' || status=1
 SharedLoginRefresh SharedLoginRefresh -
 SharedLoginRefresh SharedLoginRefresh.stress -
 SharedLoginRefresh SharedLoginRefresh-mutant-always-rotate NoRedundantRotation
@@ -120,7 +165,8 @@ SubscriptionRefresh refresh-today-plain-skew NoAbort
 SubscriptionRefresh refresh-today-grok-clears ClearOnlyWithCause
 SubscriptionRefresh refresh-today-lifetime-after-take RotatedTokenKept
 SubscriptionRefresh refresh-today-failed-save-spent RotatedTokenKept
-SubscriptionRefresh refresh-mutation-keep-login BadReplySignsOut
+SubscriptionRefresh refresh-today-codex-clears ClearOnlyWithCause
+SubscriptionRefresh refresh-mutation-keep-refused ClearOnlyWithCause
 SubscriptionRefresh refresh-mutation-old-token RotatedTokenSaved
 SubscriptionRefresh refresh-mutation-drop-rotated RotatedTokenKept
 SubscriptionRefresh refresh-mutation-wrap-skew SendReadsExpiry
@@ -132,7 +178,7 @@ KeptDropped KeptDropped-mutant-clear-all NeverLost
 KeptDropped KeptDropped-mutant-any-hold NeverLost
 KeptDropped KeptDropped-witness-retaken NoRetake
 LoginRoutes LoginRoutes-current ExactBinding
-LoginRoutes LoginRoutes-design-a -
+LoginRoutes LoginRoutes-design-a - -coverage 600
 LoginRoutes LoginRoutes-design-b -
 LoginRoutes LoginRoutes-design-a-shared-login -
 LoginRoutes LoginRoutes-design-b-shared-login -
@@ -140,6 +186,9 @@ LoginRoutes LoginRoutes-design-b-reads NoRedundantRead
 LoginRoutes LoginRoutes-mutant-decide-outside-lock SignOutSticks
 LoginRoutes LoginRoutes-mutant-signout-keeps-memory SignOutSticks
 LoginRoutes LoginRoutes-mutant-clear-on-offline ClearOnlyWithCause
+LoginRoutes LoginRoutes-mutant-signout-stops-at-deleted SignOutSticks
 LoginRoutes LoginRoutes-simulate-ideal simulate -simulate num=20000 -depth 40 -seed 1
 LoginRoutes LoginRoutes-simulate-nonideal simulate -simulate num=20000 -depth 40 -seed 1
 VERDICTS
+login_routes_unreached || status=1
+exit "$status"

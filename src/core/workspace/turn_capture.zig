@@ -687,6 +687,8 @@ fn freeLeftCopiesDone() void {
 /// Tests only: holds every fork copy's task until `release`, and lets it go at
 /// the first wait the input loop guard reports, or after `bound_ms`, so a
 /// teardown that waits for a held copy fails its test instead of hanging.
+/// Its watcher points at the hold, so a test defers `release` right after
+/// `begin`; a later `begin` fails while an earlier hold was never released.
 pub const TestHold = struct {
     const bound_ms: i64 = 10_000;
 
@@ -696,8 +698,10 @@ pub const TestHold = struct {
     watcher: ?std.Io.Future(void) = null,
 
     pub fn begin(self: *TestHold) !void {
+        if (ForkCopy.test_hold.load(.acquire) != null) return error.TestHoldStillHeld;
         self.reports = input_loop_guard.reportCountForTest();
         ForkCopy.test_hold.store(&self.event, .release);
+        errdefer ForkCopy.test_hold.store(null, .release);
         self.watcher = try io_mod.getIo().concurrent(watch, .{self});
     }
 
@@ -707,12 +711,13 @@ pub const TestHold = struct {
         self.event.set(io_mod.getIo());
     }
 
-    /// Lets every held copy go. Call it off the input loop.
+    /// Lets every held copy go. Call it off the input loop; a second call,
+    /// or a call on a hold whose `begin` failed, does nothing.
     pub fn release(self: *TestHold) void {
         self.stop.store(true, .release);
         if (self.watcher) |*watcher| watcher.await(io_mod.getIo());
         self.watcher = null;
-        ForkCopy.test_hold.store(null, .release);
+        _ = ForkCopy.test_hold.cmpxchgStrong(&self.event, null, .release, .monotonic);
     }
 };
 
@@ -2052,6 +2057,11 @@ test "an owner's teardown on the input loop leaves a fork copy still running, an
     defer fork.close();
     var hold: TestHold = .{};
     try hold.begin();
+    // The hold goes before the left copies are awaited, on every path.
+    defer {
+        hold.release();
+        finishLeftForkCopies();
+    }
     const task = ForkCopy.start(t.home, t.session.id(), fork, &.{}) orelse return error.TestUnexpectedResult;
 
     // An agent's close, on the input loop, while the copy still runs.
@@ -2072,10 +2082,53 @@ test "an owner's teardown on the input loop leaves a fork copy still running, an
     next.finish();
 }
 
+test "a test hold begun while another still holds fails, so a test that left its hold is caught" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var first: TestHold = .{};
+    try first.begin();
+    defer first.release();
+    var second: TestHold = .{};
+    try std.testing.expectError(error.TestHoldStillHeld, second.begin());
+}
+
+test "releasing a test hold whose begin failed keeps the hold that still holds" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var first: TestHold = .{};
+    try first.begin();
+    defer first.release();
+    var second: TestHold = .{};
+    try std.testing.expectError(error.TestHoldStillHeld, second.begin());
+    second.release();
+    try std.testing.expect(ForkCopy.test_hold.load(.acquire) == &first.event);
+}
+
+test "a test hold whose watcher cannot start leaves no hold behind" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const NoConcurrency = struct {
+        var vtable: std.Io.VTable = undefined;
+    };
+    const base = io_mod.getIo();
+    NoConcurrency.vtable = base.vtable.*;
+    NoConcurrency.vtable.concurrent = std.Io.failingConcurrent;
+    const previous = io_mod.replaceIoForTest(.{ .userdata = base.userdata, .vtable = &NoConcurrency.vtable });
+    var hold: TestHold = .{};
+    const began = hold.begin();
+    io_mod.restoreIoForTest(previous);
+    // A hold left behind would hold every later test's fork copies.
+    defer ForkCopy.test_hold.store(null, .release);
+    try std.testing.expectError(error.ConcurrencyUnavailable, began);
+    try std.testing.expect(ForkCopy.test_hold.load(.acquire) == null);
+}
+
 test "the process's end awaits every fork copy an owner left" {
     if (builtin.single_threaded) return error.SkipZigTest;
     var hold: TestHold = .{};
     try hold.begin();
+    // The hold goes before the left copies are awaited, on every path.
+    defer {
+        hold.release();
+        finishLeftForkCopies();
+    }
     const first = try ForkCopy.startEmptyForTest();
     const second = try ForkCopy.startEmptyForTest();
     // Owners' teardowns on the input loop leave both copies while they run.

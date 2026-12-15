@@ -369,7 +369,8 @@ manager:
   fx has since dropped its local usage ledger and these markers with it,
   so this item describes the design before that change, and `Wiring.tla`
   no longer models it (D85). `set usage` now holds the session's token
-  totals, written after each reply (D92).
+  totals, written after each reply (D92), and who billed each request
+  (D121).
 - **Checks the adapter keeps:** tool call and result pairing, and v1's
   per-piece size rules, before anything reaches `append`.
 
@@ -489,9 +490,10 @@ reused as ideas; no v1 code is shared.
     only the last two lines (`OpenTurnParts.tla` `OlderReads`).
   - A fork copies a line of `v` 2 as `v` 1, with a new checksum, so an older
     fx opens the fork. A fork, and a copy of a child, fails with
-    `UnsupportedVersion` at a source line of a version newer than the
-    manager reads, as a resume does, so it never writes such a line again
-    as a version it knows (`session.zig` `forkReads`).
+    `UnsupportedVersion` when a line of its source, before or after the
+    fork point or the child's cut, has a version newer than the manager
+    reads, as a resume does, so it never writes such a line again as a
+    version it knows (`session.zig` `forkReads`, `forkReadsRest`).
 - **Migration (D8, D16):** on every start with v2 as the default, during the
   one-release window, an fx background task converts every v1 session with
   at least one turn that isn't in v2 yet. It runs after startup and never on
@@ -1682,6 +1684,57 @@ only by quitting):
   harness can read afterwards. **Alternative:** put each reply's counts on
   its `assistant` item, which a reply with no text and no provider replay
   does not write.
+- **D121 Decision (amends D92):** while `experimental.provider_usage` is on,
+  the same `set usage` value also keeps who billed each request, after the
+  D92 totals: `providers`, as `{"v":1,"rows":[...],"open":[...]}`
+  (`src/core/session_usage/session_usage.zig`). A row is one provider label
+  and billing mode (`metered`, `subscription`, or null when fx cannot tell)
+  with the settled sum of its requests: their count, their five token
+  counts, null while no request reported one, their known amounts in `usd`
+  and `credits` as decimal strings, never added to each other, and how many
+  requests had each price status (`reported`, `estimated`, `partial`,
+  `pending`, `unavailable`). An open entry is one request the provider
+  named, by provider and id, with its own counts and price; a row's total
+  is its settled sum plus its open entries.
+  - **Once per request:** a reply whose provider and id match an open
+    entry is the same request again, such as a repeated confirmation: its
+    newest evidence replaces the entry's, so a confirmed price replaces a
+    pending one and newer counts replace older ones, while a count the
+    reply leaves out keeps the one the entry knows. The D92 totals do not
+    count it again: they move by the same change to its counts, so they
+    count it once at its newest counts. A request keeps
+    the row it was first counted in. A reply with no id, and the oldest open
+    entry once 16 are open, settle into their row for good; the same id
+    after that counts as a new request. A retry the provider charged again
+    has its own id and counts on its own.
+  - **Stop and resume:** the request and the totals land in the one line
+    D92 writes after each reply, so a stop or a kill at any point keeps
+    every request saved before it. A resume or a fork reads the newest
+    value; nothing replays a saved request into it, so a replay adds
+    nothing, and each request the resumed turn sends again counts.
+  - **Older sessions:** a value with no `providers` keeps its totals
+    unattributed: the first request this fx records starts an empty record,
+    and the totals go on counting past it. A record of another version, or
+    one that breaks these rules, is a newer fx's or a damaged one: fx keeps
+    its bytes as it read them, at any depth, and counts only the totals
+    (R3.5). A release from
+    before D121 reads the totals and passes over `providers`, and its next
+    write drops the record, which leaves the rest unattributed again.
+  - **Limits:** at most 44 rows: each built-in provider in every billing
+    mode, and each of the 32 custom connections, whose billing fx cannot
+    tell. Usage of a pair past that counts only in the totals. Provider labels and ids follow the call
+    record's text rule (`types.validModelCallText`); an id that breaks it
+    counts as none. While the experiment is off, fx writes the D92 value
+    alone, as before.
+
+  **Why:** one account pays for many sessions and one session uses several
+  providers, so a session's charges come from its own requests, never from
+  an account's balance. Keeping them in the value D92 already writes adds
+  no line, no set key, and no item kind that a released fx would refuse.
+  **Alternative:** a `set` key of its own, which the released session
+  manager refuses as a bad line; or each request on its `model_call` item,
+  which a turn saves only at a step boundary, so a kill loses it, and which
+  a reader must fold over the whole log.
 
 Settled for context notes (2026-10-22, to add context mid-session without
 rewriting a cached prompt prefix):
@@ -1739,10 +1792,18 @@ rewriting a cached prompt prefix):
     instructions (`tests/tla/prompt_context/PromptCache.tla` "edit",
     p6-mutant-edit-in-instructions.cfg). fx checks a folder's path and the
     outside-read policy before it stats a file, so nothing about a file it
-    may not read reaches the model; a file it cannot stat keeps its copy, and
-    only a missing or empty file counts as deleted. A file the total limit
-    left out of the instructions holds no copy, and updates that do not fit
-    in `project_instructions_total_bytes` wait for a later turn.
+    may not read reaches the model. The policy judges the file by its own
+    path, also when the file is gone, so a rule that names only that file
+    keeps its deletion quiet too, and the files that saved notes name get
+    the same checks when a turn reads them back. A file it cannot stat keeps
+    its copy, and only a missing or empty file counts as deleted; a file
+    under a path part that is no longer a folder is missing too. The newest
+    saved note on a file decides what a resumed turn counts: a note that said
+    the file is gone ends the delivery an older note gave, even when fx
+    cannot stat the file now. A file the total limit left out of the
+    instructions or of a later selection holds no copy, does not count as
+    delivered, and gets no notice that it was cut, and updates that do not
+    fit in `project_instructions_total_bytes` wait for a later turn.
   - **Older fx:** an fx from before D93 does not know the type and leaves
     the item out (D17), so it reads the turn without the note.
   - **libfx and ACP saved state:** the execution JSON in
@@ -3166,6 +3227,39 @@ prompt back in the input box):
   two commands; open the session read-only, which fx has no mode for;
   or let `f` edit the search while the row shows, which forks when the
   person meant to search for a word that starts with f.
+
+Settled for the check plain fx runs at every start (2026-12-14, after it
+read the whole index and checked every session's log on the input path,
+about 280 ms of CPU at 60,000 sessions and 1 s at 200,000):
+- **D122 Decision (amends D107):** plain fx's check for an interrupted
+  turn (`session_adapter.hasInterruptedTurn`) finds the session `-c`
+  opens from only the index's last 256 KiB (`Manager.lastOpenedRecently`,
+  `Catalog.resolveRecent`), by `resolve`'s own rule for `.last_opened`. It
+  decodes only the lines there that can name the workspace, so it takes
+  about 3 ms at most, when every entry names it. It
+  takes each entry there as it is, reads no other session's log, lists no
+  folder, and writes nothing; a session whose folder is gone is passed
+  over without its tombstone. A session the app worked in long ago, or
+  one the index never listed, as a crash between its publish and its
+  first index write leaves it (D107), gets no hint until a listing or a
+  turn writes its entry again. Every fx, an older one too, appends a
+  session's entry at each turn's start and end (D104, D107), so a session
+  the app worked in or that stopped lately is in that tail. A rewrite of
+  the index, by compaction or `rebuild`, writes its entries oldest
+  message first, `list`'s order reversed, and a host's open time is the
+  message time it worked at (D110), so the tail holds the sessions worked
+  in last after a rewrite too. It sorts with `list`'s own sort, since a
+  second one grew libfx's addon by 22 KB. The fold does not depend on the
+  order, and `Catalog.tla` lets a
+  rebuild write any order. `fx -c`, `--resume last`, `fx sessions`, and
+  the picker still read the whole index as D107 says. **Why:** the check
+  runs at every launch, and R2.2 does not let its cost grow with saved
+  sessions. **Alternative:** run the whole `resolve` off the UI thread,
+  which keeps the input free but still costs every launch that CPU; a
+  separate file of recent sessions that each index write keeps, which a
+  stable fx that writes the index without it leaves stale; or a tail of
+  1 MiB read by a second, lighter reader of the index format, which
+  reaches further back for a second rule of how a line reads.
 
 ## Design Risks And Failure Behavior
 

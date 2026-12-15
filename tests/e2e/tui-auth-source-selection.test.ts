@@ -34,7 +34,7 @@ import {
   fakeGatewaySse,
   fakeGatewayToolCall,
   heldFakeGatewayFinalText,
-  isComposerLine,
+  lastComposerLine,
   startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
@@ -54,8 +54,6 @@ if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
 
 const tmuxTest = test.skipIf(!HAS_TMUX);
 const profileStoredKeyTmuxTest = test.skipIf(!HAS_TMUX || process.platform === "darwin");
-/** The composer's row: the last row that starts like one, below sent prompts in the transcript. */
-const activeComposerRow = (pane: string) => pane.split("\n").filter(isComposerLine).at(-1)?.trim() ?? "";
 const TIMEOUT = 30_000;
 // How long a wait lasts before the activity row names it (`wait_grace_ms` in src/core/wait/wait.zig).
 const WAIT_GRACE_MS = 300;
@@ -2570,7 +2568,7 @@ async function switchToCodexAndSendAgain(prompt: string, gatewayRequests = 1): P
   await session!.waitForText("/provider codex", TIMEOUT);
   await session!.sendKeys("Enter");
   await session!.waitForText("Switched to Codex subscription", TIMEOUT);
-  await session!.waitForPane((pane) => activeComposerRow(pane).includes(prompt), TIMEOUT);
+  await session!.waitForPane((pane) => lastComposerLine(pane) === `┃ ${prompt}`, TIMEOUT);
   await session!.sendKeys("Enter");
   await session!.waitForText("CHATGPT_DIRECT_RESPONSE", TIMEOUT);
   const scrollback = await session!.captureFullScrollback();
@@ -2689,9 +2687,12 @@ tmuxTest("a sign-in opened while a refused request waits takes the pasted code, 
     await session!.pasteText("grok-code");
     await session!.waitForPane((pane) => pane.includes("•••••••••") && pane.includes("enter submits"), TIMEOUT);
     expect(await session!.capturePane()).not.toContain("grok-code");
+    // The code field below the composer has a bar too, but it is not the
+    // composer, which stays empty until the switch puts the prompt back.
+    expect(lastComposerLine(await session!.capturePane())).toBe("┃");
     await session!.sendKeys("Enter");
     await session!.waitForText("Switched to Grok subscription", TIMEOUT);
-    await session!.waitForPane((pane) => activeComposerRow(pane).includes(prompt), TIMEOUT);
+    await session!.waitForPane((pane) => lastComposerLine(pane) === `┃ ${prompt}`, TIMEOUT);
     const scrollback = await session!.captureFullScrollback();
     expect(scrollback).not.toContain("grok-code");
     expect(grok.tokenCalls()).toBe(1);
@@ -2760,11 +2761,172 @@ tmuxTest("out of credits after a /fork made inside a second instance offers a sw
   await session!.sendKeys("Up");
   await session!.sendKeys("Enter");
   const prompt = "Fork prompt two.";
-  await session!.waitForPane((pane) => activeComposerRow(pane).includes(prompt) && !pane.includes("enter fork"), TIMEOUT);
+  await session!.waitForPane((pane) => lastComposerLine(pane) === `┃ ${prompt}` && !pane.includes("enter fork"), TIMEOUT);
   await session!.sendKeys("Enter");
   await chooseSwitchProviderForCredits();
   await switchToCodexAndSendAgain(prompt, 4);
 }, TIMEOUT * 3);
+
+// A team pick that still prepares when the person leaves its instance ends
+// there, with its notice on the screen that asked and nothing on the one shown
+// next. On Codex the pick also switches to AI Gateway, so it is a provider
+// switch; on AI Gateway it is a team change, which closing the team list for
+// the screen change cancels.
+for (const { what, provider, notice } of [
+  { what: "a provider switch through a team pick", provider: "codex", notice: "Provider not changed: you left this chat before the switch finished." },
+  { what: "a team change", provider: "gateway", notice: "Team not changed: you left this chat before the change finished." },
+] as const) {
+  tmuxTest(`leaving an instance while ${what} still prepares ends it on that instance's screen only`, async () => {
+    let armed = false;
+    let listAsked!: () => void;
+    const asked = new Promise<void>((resolve) => (listAsked = resolve));
+    let releaseList!: () => void;
+    const released = new Promise<void>((resolve) => (releaseList = resolve));
+    home = mkdtempSync(join(tmpdir(), "fx-team-pick-left-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    // AI Gateway's model list, held once armed: the team pick prepares until
+    // the test lets it go.
+    gateway = startFakeGateway([], {
+      models: async () => {
+        if (armed) {
+          armed = false;
+          listAsked();
+          await released;
+        }
+        return [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }];
+      },
+    });
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
+      teams: [
+        { id: "team_alpha", slug: "alpha-team", name: "Alpha Team" },
+        { id: "team_beta", slug: "beta-team", name: "Beta Team" },
+      ],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_alpha");
+    chatgptOauth = startFakeChatGptOAuth();
+    writeSeededChatGptLogin(home);
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({
+      provider,
+      models: { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" },
+    }), { mode: 0o600 });
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, { ...chatgptOauth.env, FX_MODEL: undefined, FX_TEST_INSTANCES: "2" });
+    const enter = async (row: "Up" | "Down", label: string) => {
+      await session!.sendKeys("C-x");
+      await session!.waitForPane((pane) => pane.includes("fx 2"), TIMEOUT);
+      await session!.sendKeys(row);
+      await session!.sendKeys("Enter");
+      await session!.waitForText(label, TIMEOUT);
+      await session!.waitForComposer(TIMEOUT);
+    };
+    try {
+      await session.waitForText("fx 1/2", TIMEOUT);
+      await enter("Down", "fx 2/2");
+      // Enter on oauth lists the teams.
+      await session.sendLiteral("/provider vercel oauth");
+      await session.waitForPane((pane) => pane.includes("┃ /provider vercel oauth") && /^\s+oauth/m.test(pane), TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForPane((pane) => pane.includes("alpha-team") && pane.includes("beta-team"), TIMEOUT);
+      await session.sendLiteral("beta");
+      await session.waitForPane((pane) => pane.includes("beta-team") && !pane.includes("alpha-team"), TIMEOUT);
+      armed = true;
+      await session.sendKeys("Enter");
+      await asked;
+      await enter("Up", "fx 1/2");
+      releaseList();
+      const first = await session.captureFullScrollback();
+      expect(first).not.toContain("not changed: you left this chat");
+      expect(first).not.toContain("Provider preparation cancelled");
+      await enter("Down", "fx 2/2");
+      const second = await session.waitForText(notice, TIMEOUT);
+      expect(second).not.toContain("Provider preparation cancelled");
+      expect(second).not.toContain("Switched to");
+      // The pick ended, so the first instance still shows nothing of it.
+      await enter("Up", "fx 1/2");
+      const firstAgain = await session.captureFullScrollback();
+      expect(firstAgain).not.toContain("not changed: you left this chat");
+      expect(firstAgain).not.toContain("Provider preparation cancelled");
+      expect(JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")).team_id).toBe("team_alpha");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } catch (err) {
+      console.error(await session.captureFullScrollback());
+      throw err;
+    } finally {
+      releaseList();
+    }
+  }, TIMEOUT * 3);
+}
+
+// Esc while a team pick still prepares cancels it, and the notice names what
+// the person started: on Codex the pick switches to AI Gateway, so it is a
+// provider switch; on AI Gateway it is a team change.
+for (const { what, provider, notice, other } of [
+  { what: "a provider switch through a team pick", provider: "codex", notice: "Provider preparation cancelled. The current provider is unchanged.", other: "Team change cancelled" },
+  { what: "a team change", provider: "gateway", notice: "Team change cancelled. The current team is unchanged.", other: "Provider preparation cancelled" },
+] as const) {
+  tmuxTest(`Esc while ${what} still prepares says what stayed unchanged`, async () => {
+    let armed = false;
+    let listAsked!: () => void;
+    const asked = new Promise<void>((resolve) => (listAsked = resolve));
+    let releaseList!: () => void;
+    const released = new Promise<void>((resolve) => (releaseList = resolve));
+    home = mkdtempSync(join(tmpdir(), "fx-team-pick-esc-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    // AI Gateway's model list, held once armed: the team pick prepares until
+    // the test lets it go.
+    gateway = startFakeGateway([], {
+      models: async () => {
+        if (armed) {
+          armed = false;
+          listAsked();
+          await released;
+        }
+        return [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }];
+      },
+    });
+    oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Number.POSITIVE_INFINITY, {
+      teams: [
+        { id: "team_alpha", slug: "alpha-team", name: "Alpha Team" },
+        { id: "team_beta", slug: "beta-team", name: "Beta Team" },
+      ],
+    });
+    writeSeededFxLogin(home, Date.now() + 60 * 60 * 1000, oauth.issuerUrl, "team_alpha");
+    chatgptOauth = startFakeChatGptOAuth();
+    writeSeededChatGptLogin(home);
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({
+      provider,
+      models: { gateway: FAKE_GATEWAY_MODEL, codex: "gpt-5.6-sol" },
+    }), { mode: 0o600 });
+    session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, undefined, { ...chatgptOauth.env, FX_MODEL: undefined });
+    try {
+      await session.waitForComposer(TIMEOUT);
+      await session.sendLiteral("/provider vercel oauth");
+      await session.waitForPane((pane) => pane.includes("┃ /provider vercel oauth") && /^\s+oauth/m.test(pane), TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForPane((pane) => pane.includes("alpha-team") && pane.includes("beta-team"), TIMEOUT);
+      await session.sendLiteral("beta");
+      await session.waitForPane((pane) => pane.includes("beta-team") && !pane.includes("alpha-team"), TIMEOUT);
+      armed = true;
+      await session.sendKeys("Enter");
+      await asked;
+      // The first Esc arms the cancel, and the second one cancels.
+      await session.sendKeys("Escape");
+      await session.sendKeys("Escape");
+      const screen = await session.waitForText(notice, TIMEOUT);
+      expect(screen).not.toContain(other);
+      releaseList();
+      expect(JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")).team_id).toBe("team_alpha");
+      expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).provider).toBe(provider);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    } catch (err) {
+      console.error(await session.captureFullScrollback());
+      throw err;
+    } finally {
+      releaseList();
+    }
+  }, TIMEOUT * 3);
+}
 
 tmuxTest("Enter on an empty composer still resends a content-filter wait", async () => {
   const blocked = () => fakeGatewaySse([{ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } }]);
@@ -7775,7 +7937,7 @@ tmuxTest(
   60_000,
 );
 
-test("Codex refresh save failure retires the consumed session", async () => {
+test("Codex refresh save failure keeps the saved login and says it could not be saved", async () => {
   home = mkdtempSync(join(tmpdir(), "fx-chatgpt-refresh-save-failure-"));
   gateway = startFakeGateway([]);
   const authPath = join(home, ".fx", "chatgpt-auth.json");
@@ -7808,7 +7970,12 @@ test("Codex refresh save failure retires the consumed session", async () => {
     result.code,
     `signal: ${result.signal}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
   ).toBe(1);
-  expect(existsSync(authPath)).toBe(false);
+  expect(JSON.parse(result.stdout).error).toBe("CredentialRefreshPersistenceUncertain");
+  // The read-only file refused the refreshed login and the kept one with the
+  // rotated token, so the saved login is as it was.
+  const saved = JSON.parse(readFileSync(authPath, "utf8"));
+  expect(saved.refresh_token).toBe("chatgpt-refresh");
+  expect(saved.access_token).toBe(chatgptOauth.accessToken);
   expect(gateway.requests).toHaveLength(0);
 });
 
@@ -16641,6 +16808,72 @@ tmuxTest("choosing a SAML team opens its SSO sign-in, waits, and selects it with
     expect(readFileSync(stderrPath!, "utf8")).toBe("");
   } finally {
     rmSync(tempHome, { recursive: true, force: true });
+  }
+}, 60_000);
+
+// A request's expired login opens the Vercel sign-in, which ends on the team
+// list; then a subagent's report queues behind the request. A SAML team's
+// sign-in would change the login under that queued work, so its pick waits, as
+// a pick of any other team does.
+tmuxTest("choosing a SAML team after a sign-in waits while queued work waits", async () => {
+  home = mkdtempSync(join(tmpdir(), "fx-team-sso-queued-"));
+  stderrPath = join(home, "stderr.log");
+  writeFileSync(stderrPath, "");
+  const childReplies = Promise.withResolvers<void>();
+  let mainRequests = 0;
+  gateway = startDynamicFakeGateway(async (body) => {
+    if (!body.includes("TEAM_QUEUED_USER")) {
+      await childReplies.promise;
+      return fakeGatewayFinalText("CHILD_DONE");
+    }
+    mainRequests += 1;
+    if (mainRequests === 1) {
+      return fakeGatewayToolCall("main_child", "subagent", { request: { action: "message", agent: "child", message: "CHILD_TASK answer at once" } });
+    }
+    return new Response(JSON.stringify({ error: { message: "token expired" } }), { status: 401, headers: { "content-type": "application/json" } });
+  }, {
+    models: (req) => {
+      const team = new URL(req.url).searchParams.get("teamId");
+      if (team === PLAYGROUND.id) return new Response(JSON.stringify({ error: { message: "refused" } }), { status: 401 });
+      return [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }];
+    },
+  });
+  // The refresh token is refused, so the 401 opens a sign-in.
+  oauth = startFakeOAuth(ACQUIRED_LOGIN_TOKEN, undefined, 3600, Infinity, {
+    rejectRefreshGrant: true,
+    teams: [{ ...PLAYGROUND, limited: true, limitedBy: ["scope"], saml: { enforced: true } }, LABS],
+  });
+  writeSeededFxLogin(home, Date.now() + 3_600_000, oauth.issuerUrl, LABS.id);
+  const tracePath = join(home, "trace.log");
+  session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
+    AI_GATEWAY_API_KEY: undefined,
+    FX_TRACE_SCOPES: "host,ui",
+    FX_PERMISSION_MODE: "full-access",
+    FX_TEST_GATEWAY_MODELS_URL: undefined,
+  });
+  try {
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("TEAM_QUEUED_USER start the child");
+    await session.waitForText("Choose a team to finish setup", TIMEOUT);
+    await session.waitForPane((pane) => /Internal Playground.*needs SSO sign-in/.test(pane), TIMEOUT);
+    // fx queues the report on main before it traces the delivery.
+    childReplies.resolve();
+    await session.waitForPane(() => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("child_delivery_posted"), TIMEOUT);
+
+    await session.sendKeys("Up");
+    await session.sendKeys("Enter");
+    // The sign-in wait's row covers the status note, so read it from the trace.
+    await session.waitForPane(() => readFileSync(tracePath, "utf8").includes(
+      "status note topic=provider tone=neutral body=Provider switching is unavailable until active and queued work finishes.",
+    ), TIMEOUT);
+    const pane = await session.capturePane();
+    expect(pane).toMatch(/› Internal Playground.*needs SSO sign-in/);
+    expect(collapsedText(await session.captureFullScrollback())).not.toContain("uses SAML single sign-on");
+    // The one device sign-in is the one the expired login opened.
+    expect(oauth.requests.filter((request) => request.path === "/oauth/device")).toHaveLength(1);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  } finally {
+    childReplies.resolve();
   }
 }, 60_000);
 

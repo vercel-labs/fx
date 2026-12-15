@@ -2929,6 +2929,46 @@ test "model cache access owns Grok account identity with its credential" {
     try std.testing.expectEqualStrings("acct_grok", owned.access.accountId().?);
 }
 
+/// Fails each allocation a warmup makes from the runtime's allocator, up to
+/// and including its fetch record, and checks that no fetch runs and that
+/// every copy is freed.
+fn expectWarmupCleansEachAllocationFailure(
+    access: credentials.CatalogAccess,
+    shared_sign_in: ?auth_runtime.SharedSignIn,
+) !void {
+    const max_allocations_before_fetch = 8;
+    for (0..max_allocations_before_fetch) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(
+            testing_allocator.no_resize,
+            .{ .fail_index = fail_index },
+        );
+        var catalog = GatedCatalog{};
+        const failure = blk: {
+            var runtime = Runtime.init(failing.allocator(), "/v1/models");
+            defer runtime.deinit();
+            runtime.startWarmupWithSharedSignIn(catalog.provider(), access, .activity, shared_sign_in);
+            break :blk runtime.downFailure();
+        };
+
+        try std.testing.expectEqual(@as(usize, 0), catalog.calls.load(.seq_cst));
+        try std.testing.expect(failing.has_induced_failure);
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        const category = failure orelse return error.TestWarmupDidNotFail;
+        // The fetch record is the last allocation before the task starts.
+        if (category == .runtime) return;
+        try std.testing.expectEqual(model_catalog.FailureCategory.resource_exhausted, category);
+    }
+    return error.TestFetchRecordNeverFailed;
+}
+
+test "model cache warmup that cannot allocate its fetch never fetches and frees its copies" {
+    try expectWarmupCleansEachAllocationFailure(.{ .public_only = .no_credential }, null);
+    try expectWarmupCleansEachAllocationFailure(
+        credentials.catalogAccessForCredentialAndAccount(.grok_subscription, "copied-secret", "team_grok", "acct_grok"),
+        .{ .source = .grok_subscription, .account_id = "acct_grok", .team = "team_grok" },
+    );
+}
+
 fn runRepeatedAuthChangeCycle(iteration: usize) !void {
     var runtime = Runtime.init(std.testing.allocator, "/v1/models");
     defer runtime.deinit();

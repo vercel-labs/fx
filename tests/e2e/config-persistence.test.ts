@@ -1732,6 +1732,183 @@ describe.skipIf(!tmuxAvailable())("config persistence", () => {
   );
 
   test(
+    "live steering v2 reads its switch and fast_talker from the personal profile only and keeps them on save",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-live-steering-")));
+      try {
+        const home = join(root, "home");
+        const cwd = join(root, "workspace");
+        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+        mkdirSync(cwd);
+        const settingsPath = join(home, ".fx", "settings.json");
+        const talker = {
+          gateway: { effort: "minimal" },
+          codex: { model: "gpt-5.4-mini", effort: "low" },
+          grok: { model: "grok-mini" },
+        };
+        // The project and the profile's workspace entry try to turn v2 on and
+        // pick another Talker; neither may.
+        const intruder = {
+          experimental: { live_steering: true },
+          fast_talker: { gateway: { model: "intruder/model", effort: "high" } },
+        };
+        writeFileSync(join(cwd, ".fx.json"), JSON.stringify(intruder) + "\n");
+        writeFileSync(
+          settingsPath,
+          JSON.stringify({ effort: "high", fast_talker: talker, workspaces: { [cwd]: intruder } }) + "\n",
+          { mode: 0o600 },
+        );
+        const env = { ...NO_AUTH, HOME: home, FX_DISABLE_KEYCHAIN: "1" };
+        const settings = () => JSON.parse(readFileSync(settingsPath, "utf8"));
+        const writeSettings = (value: unknown) => writeFileSync(settingsPath, JSON.stringify(value) + "\n", { mode: 0o600 });
+        const talkerCheck = async () => {
+          const doctor = await runFx(["doctor", "config", "--json"], { cwd, env });
+          return JSON.parse(doctor.stdout).checks.find((check: { name: string }) => check.name === "fast_talker");
+        };
+
+        // Off by default, even with Talker settings in every layer.
+        expect(await talkerCheck()).toBeUndefined();
+
+        const on = await runFx(["config", "set", "experimental.live_steering", "true"], { cwd, env });
+        expect([on.code, on.stdout, on.stderr]).toEqual([0, "experimental.live_steering set to true in ~/.fx/settings.json.\n", ""]);
+        expect(settings()).toMatchObject({ effort: "high", fast_talker: talker, experimental: { live_steering: true } });
+
+        // AI Gateway: the main model at the Talker's own effort, while the
+        // main effort stays high.
+        const gateway = await talkerCheck();
+        expect(gateway.status).toBe("ok");
+        expect(gateway.detail).toMatch(
+          /^live steering on gateway answers with the main model, \S+, at effort minimal when the model lists it, from fast_talker\.gateway\.effort$/,
+        );
+        expect(gateway.detail).not.toContain("intruder");
+        const effort = await runFx(["config", "get", "effort"], { cwd, env });
+        expect([effort.code, effort.stdout]).toEqual([0, "high\n"]);
+
+        // After a provider switch, the next launch reads that provider's entry:
+        // both fields on Codex, the model alone on Grok.
+        writeSettings({ ...settings(), provider: "codex", models: { codex: "gpt-5.5", grok: "grok-4" } });
+        expect((await talkerCheck()).detail).toBe(
+          "live steering on codex answers with gpt-5.4-mini, from fast_talker.codex.model, at effort low when the model lists it, from fast_talker.codex.effort",
+        );
+        writeSettings({ ...settings(), provider: "grok" });
+        expect((await talkerCheck()).detail).toBe(
+          "live steering on grok answers with grok-mini, from fast_talker.grok.model, at the lowest effort it lists",
+        );
+
+        // Saving another setting keeps the switch and every entry.
+        const save = await runFx(["config", "set", "fast_mode", "true"], { cwd, env });
+        expect(save.code).toBe(0);
+        expect(settings()).toMatchObject({
+          effort: "high",
+          fast_mode: true,
+          fast_talker: talker,
+          experimental: { live_steering: true },
+        });
+
+        // A model that is no model id warns, and each steer goes to the main agent.
+        writeSettings({ ...settings(), fast_talker: { ...talker, grok: { model: "" } } });
+        const bad = await talkerCheck();
+        expect(bad.status).toBe("warn");
+        expect(bad.detail).toBe(
+          "live steering on grok sends each steer to the main agent: fast_talker.grok names no model id; fast_talker.grok.model is not a model id",
+        );
+        expect(bad.fix).toBe("fix fast_talker in ~/.fx/settings.json, then restart fx");
+
+        // fx config changes the switch, not the entries.
+        const refused = await runFx(["config", "set", "fast_talker.codex.effort", "low"], { cwd, env });
+        expect(refused.code).toBe(2);
+        expect(refused.stderr).toContain("can't change fast_talker.codex.effort with fx config");
+
+        const off = await runFx(["config", "set", "experimental.live_steering", "false"], { cwd, env });
+        expect(off.code).toBe(0);
+        expect(await talkerCheck()).toBeUndefined();
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "live steering v2 sends no Talker request and keeps the main effort, with the switch off and on",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-live-steering-requests-"));
+      const gateway = startFakeGateway(
+        [fakeGatewayFinalText("first answer"), fakeGatewayFinalText("second answer")],
+        {
+          models: [{
+            id: "provider/talker-model",
+            type: "language",
+            released: 99,
+            tags: ["reasoning", "tool-use"],
+            reasoning_options: [{ type: "effort", values: ["high", "low", "minimal"] }],
+          }],
+        },
+      );
+      try {
+        const home = join(root, "home");
+        const workspace = join(root, "workspace");
+        const stderrPath = join(root, "stderr.log");
+        const settingsPath = join(home, ".fx", "settings.json");
+        mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+        mkdirSync(workspace);
+        writeFileSync(
+          settingsPath,
+          JSON.stringify({
+            models: { gateway: "provider/talker-model" },
+            effort: "high",
+            fast_talker: { gateway: { effort: "minimal" } },
+          }) + "\n",
+          { mode: 0o600 },
+        );
+        const ask = async (prompt: string, reply: string) => {
+          session = await TmuxSession.create({
+            cwd: realpathSync(workspace),
+            env: {
+              ...NO_AUTH,
+              AI_GATEWAY_API_KEY: "fake-live-steering-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              HOME: home,
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            },
+            stderrPath,
+          });
+          await session.waitForText("Run /help", TIMEOUT);
+          await session.sendText(prompt);
+          await session.waitForReplyAndTurnEnd(reply, TIMEOUT);
+          await session.sendText("/quit");
+          await session.waitForSessionEnd(TIMEOUT);
+          session = null;
+        };
+
+        await ask("First question.", "first answer");
+        expect(gateway.requests).toHaveLength(1);
+        expect(JSON.parse(gateway.requests[0]!.body)).toMatchObject({ reasoning: "high" });
+
+        // The switch takes effect at the next launch; this ticket starts no
+        // Talker, so the main request is still the only one, at high.
+        const stored = JSON.parse(readFileSync(settingsPath, "utf8"));
+        writeFileSync(settingsPath, JSON.stringify({ ...stored, experimental: { live_steering: true } }) + "\n", { mode: 0o600 });
+        await ask("Second question.", "second answer");
+        expect(gateway.requests).toHaveLength(2);
+        expect(JSON.parse(gateway.requests[1]!.body)).toMatchObject({ reasoning: "high" });
+        expect(JSON.parse(readFileSync(settingsPath, "utf8"))).toMatchObject({
+          effort: "high",
+          fast_talker: { gateway: { effort: "minimal" } },
+          experimental: { live_steering: true },
+        });
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    60_000,
+  );
+
+  test(
     "fx config sets, reads, lists, and unsets sandbox_team and refuses a value that is not a Vercel name",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-sandbox-config-")));

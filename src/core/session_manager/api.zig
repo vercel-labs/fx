@@ -491,6 +491,21 @@ pub const Manager = struct {
         return try gpa.dupe(u8, id);
     }
 
+    /// `lastOpened`, from only the newest entries of the index, for a check
+    /// that runs at every start: its cost does not grow with saved sessions
+    /// (R2.2). A session `host` last worked in long ago is not found, and no
+    /// log is read to check an entry (`Catalog.resolveRecent`). The caller
+    /// frees the id.
+    pub fn lastOpenedRecently(m: *Manager, gpa: std.mem.Allocator, workspace: []const u8, host: Host) OpenError!?[]u8 {
+        try checkText(workspace);
+        if (!try readyToRead(m)) return null;
+        return m.catalog().resolveRecent(gpa, workspace, host) catch |err| switch (err) {
+            error.Busy => error.Busy,
+            error.OutOfMemory => error.OutOfMemory,
+            else => |io_err| storage.ioFault(io_err),
+        };
+    }
+
     /// Whether another process has session `id` open for writing. When none
     /// has, this holds its lock for an instant (`session.zig` `isBusy`).
     pub fn isBusy(m: *Manager, id: []const u8) OpenError!bool {
@@ -2323,8 +2338,16 @@ const api_tests = struct {
             }
         };
         var threads: [2]std.Thread = undefined;
-        for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, Run.turns, .{s});
-        for (threads) |thread| thread.join();
+        {
+            // Joins every started thread, a failed spawn included, before
+            // the session they append to is released.
+            var started: usize = 0;
+            defer for (threads[0..started]) |thread| thread.join();
+            for (&threads) |*thread| {
+                thread.* = try std.Thread.spawn(.{}, Run.turns, .{s});
+                started += 1;
+            }
+        }
 
         // The entry is built from one read of the session, so its count and
         // the stamp of the log it names cannot come from two moments and
@@ -3271,25 +3294,29 @@ const api_tests = struct {
         defer f.deinit();
         const m = f.manager;
         const s = try m.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
         _ = try s.append(&.{ .turn_started, piece, .turn_committed });
         const Writer = struct {
             fn run(session: api.Session) void {
                 for (0..200) |_| _ = session.append(&.{ .turn_started, piece, .turn_committed }) catch return;
             }
         };
-        const writer = try std.Thread.spawn(.{}, Writer.run, .{s});
-        for (0..200) |_| {
-            var page = try s.read(gpa, .end, .backward, 20);
-            defer page.deinit();
-            // Newest first, one line after another, never a torn line.
-            for (page.entries[1..], page.entries[0 .. page.entries.len - 1]) |older, newer| {
-                try testing.expectEqual(newer.seq - 1, older.seq);
+        {
+            // Joins the writer before the session it appends to is released,
+            // also when a read or a check below fails.
+            const writer = try std.Thread.spawn(.{}, Writer.run, .{s});
+            defer writer.join();
+            for (0..200) |_| {
+                var page = try s.read(gpa, .end, .backward, 20);
+                defer page.deinit();
+                // Newest first, one line after another, never a torn line.
+                for (page.entries[1..], page.entries[0 .. page.entries.len - 1]) |older, newer| {
+                    try testing.expectEqual(newer.seq - 1, older.seq);
+                }
             }
         }
-        writer.join();
         try s.close();
         try testing.expectError(error.SessionClosed, s.read(gpa, .end, .backward, 10));
-        s.release();
     }
 
     test "the index entry reads the workspace from its own state copy while another thread moves it" {
