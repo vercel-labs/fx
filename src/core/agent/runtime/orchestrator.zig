@@ -14135,8 +14135,13 @@ fn processQueuedPromptLoop(
                             stream_result_set = false;
                             http_failure_notice_shown = false;
                             google_sign_in_required = false;
-                            // The resend uses the credential the sign-in stored.
-                            if (kind == .sign_in) credential_reload_pending = true;
+                            // The resend reads the saved login again: the
+                            // sign-in's, or one another chat or fx renewed
+                            // while the request waited for the person, which
+                            // the 30 s skip of an `.if_needed` load would miss.
+                            // The host still refuses another account or team
+                            // (`auth_transition.decideWorkerRefresh`).
+                            credential_reload_pending = true;
                             // A subagent's request continues on the model the
                             // person chose for it while it waited
                             // (`ViewWaits.tla` ModelChosen).
