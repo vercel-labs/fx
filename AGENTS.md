@@ -486,7 +486,7 @@ The `Startup Latency` job builds a ReleaseSafe binary, measures five CLI paths w
 
 The `Shell command overhead` job runs on every push to `main`, but on a pull request only when the change touches the shell tool, the command runner, `src/core/tooling/`, the `fx mcp call` bridge, the benchmark, or the build.
 
-The long-turn memory and libfx runtime benchmarks run only on request. Start them with `gh workflow run bench.yml --ref <branch> -f long_turn_memory=true` or `-f libfx_runtime=true`.
+The long-turn memory, agent capacity, and libfx runtime benchmarks run only on request. Start them with `gh workflow run bench.yml --ref <branch> -f long_turn_memory=true`, `-f agent_capacity=true`, or `-f libfx_runtime=true`.
 
 The startup benchmark uses `FX_BENCH=1`, an environment variable that runs through arg parsing and CLI dispatch, then exits before TTY initialization. This lives in `src/core/app/app_entry_runtime.zig`.
 

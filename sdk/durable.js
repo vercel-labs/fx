@@ -297,6 +297,62 @@ async function readRunningSteers(store, sessionId) {
   if (readers) await Promise.all([...readers].map((read) => read()));
 }
 
+// The prompts in this process that wait to hear their turn ended, by store,
+// session and turn: a worker here calls each once the turn's end is on the
+// stream, so a prompt nobody reads lets its signal go. A World's store is its
+// name, which every agent on that store shares; a store with no name, such as
+// a memory(), is its backend itself, so two of them never meet. It holds the
+// prompts weakly, so each lives only while its signal does.
+const turnEndWatchers = (globalThis[Symbol.for("libfx.turnEndWatchers")] ??= { named: new Map(), unnamed: new WeakMap() });
+const collectedWatchers = new FinalizationRegistry(({ watchers, key, ref }) => dropTurnEndWatcher(watchers, key, ref));
+
+// The watchers of `backend`'s store, by session and turn; null when it has
+// none and `create` is false.
+function storeWatchers(backend, create) {
+  const named = typeof backend.store === "string";
+  const stores = named ? turnEndWatchers.named : turnEndWatchers.unnamed;
+  const id = named ? backend.store : backend;
+  let watchers = stores.get(id);
+  if (!watchers && create) {
+    watchers = new Map();
+    stores.set(id, watchers);
+  }
+  return watchers ?? null;
+}
+
+function dropTurnEndWatcher(watchers, key, ref) {
+  const refs = watchers.get(key);
+  if (!refs) return;
+  refs.delete(ref);
+  if (refs.size === 0) watchers.delete(key);
+}
+
+function watchTurnEnd(backend, sessionId, messageId, ended) {
+  const watchers = storeWatchers(backend, true);
+  const key = JSON.stringify([sessionId, messageId]);
+  const ref = new WeakRef(ended);
+  const refs = watchers.get(key) ?? new Set();
+  refs.add(ref);
+  watchers.set(key, refs);
+  collectedWatchers.register(ended, { watchers, key, ref }, ref);
+  return () => {
+    collectedWatchers.unregister(ref);
+    dropTurnEndWatcher(watchers, key, ref);
+  };
+}
+
+function turnEnded(backend, sessionId, messageId) {
+  const watchers = storeWatchers(backend, false);
+  const key = JSON.stringify([sessionId, messageId]);
+  const refs = watchers?.get(key);
+  if (!refs) return;
+  watchers.delete(key);
+  for (const ref of refs) {
+    collectedWatchers.unregister(ref);
+    ref.deref()?.();
+  }
+}
+
 // Times a turn's engine may stop under it before the turn is cancelled, or
 // ends with an error when it never started; and further times it may stop
 // while that cancel runs before the session can run no more turns.
@@ -1668,13 +1724,17 @@ function createWorldBackend(world, durability) {
 // out at once when no write is in flight; lines pushed during one go
 // together in the next. Each carries the worker's lease epoch, so a reader
 // can tell a replaced worker's late lines from its successor's.
-function uiWriter(log, onError, epoch) {
+// `onEnd(messageId)` hears each turn whose end line was written.
+function uiWriter(log, onError, epoch, onEnd = () => {}) {
   let queued = [];
+  let ends = [];
   let writing = null;
   const send = () => {
     const lines = queued;
+    const ended = ends;
     queued = [];
-    writing = log.ui.write(lines).catch(onError).then(() => {
+    ends = [];
+    writing = log.ui.write(lines).then(() => { for (const messageId of ended) onEnd(messageId); }, onError).then(() => {
       writing = null;
       if (queued.length > 0) send();
     });
@@ -1682,6 +1742,7 @@ function uiWriter(log, onError, epoch) {
   return {
     push(event) {
       queued.push(JSON.stringify(epoch === undefined ? event : { ...event, epoch }));
+      if (event.type === "turn_end") ends.push(event.messageId);
       if (!writing) send();
     },
     // Waits until every line pushed so far is written.
@@ -2210,7 +2271,7 @@ class SessionWorker {
       if (state.lastLease?.holder !== this.holder) return "fenced";
       cut = state.cut;
     }
-    const ui = uiWriter(log, (error) => agent.emit("ui.error", { sessionId: this.sessionId, error: error?.name ?? "Error" }), lease.epoch);
+    const ui = uiWriter(log, (error) => agent.emit("ui.error", { sessionId: this.sessionId, error: error?.name ?? "Error" }), lease.epoch, (messageId) => turnEnded(this.backend, this.sessionId, messageId));
     // When the lease runs out, as this worker last renewed it.
     let leaseExpiresAt = lease.expiresAt;
     // An image read that threw while the engine opened.
@@ -2716,8 +2777,9 @@ async function uiRankerAt(log, count) {
 // running (`follow`), no trace of it (`fresh`), a turn it already ran,
 // settled from that turn's end on the stream before `from` or from the
 // log's record of its failure, or `unsure` when the log says it ran but
-// neither shows how. Once this call has `sent` the message, a recorded
-// failure may be this send's own run, so it is not called a repeat.
+// neither shows how. When this call `sent` the message before any turn took
+// its id, a recorded failure may be its own run, so it is not called a
+// repeat.
 async function retryOutcome(log, state, messageId, from, { sent }) {
   const waiting = state.inputKeys.has(`prompt:${messageId}`) && !state.taken(messageId);
   if ((state.openTurn?.id === messageId && !state.failed.has(messageId)) || waiting) return { follow: true };
@@ -2769,6 +2831,9 @@ const retryEndWaitMs = 30_000;
 // the stream; a resume learns its turn from the first one the stream shows.
 // The stream is read only once something reads the view, its events,
 // `readable` or `result`, so a prompt nobody follows holds no read open.
+// `turnEnds` gives each view's outcome without reading it: it settles once a
+// reader of the view saw the turn end, and never while nobody reads.
+const turnEnds = new WeakMap();
 function turnView({ messageId, resumeRequest = null, start }) {
   // A retried turn reports the outcome of the turn its id already ran.
   let repeated = false;
@@ -2800,10 +2865,11 @@ function turnView({ messageId, resumeRequest = null, start }) {
   };
   const read = async () => {
     try {
-      const { log, from, settled, attaching, endWithinMs, unsure } = await started;
+      const { log, from, settled, attaching, endWithinMs, unsure, repeated: earlierSend } = await started;
       // A turn whose end this view finds after its own start may be the
-      // message's first run, so only an end found before it is a repeat.
-      repeated = settled?.repeated === true || (endWithinMs !== undefined && !unsure);
+      // message's first run, so only an end found before it is a repeat,
+      // unless the start knew an earlier send of its id began the turn.
+      repeated = settled?.repeated === true || earlierSend === true || (endWithinMs !== undefined && !unsure);
       if (settled) {
         // A turn that already ended still tells a viewer how, so a route
         // returning `readable` sends its outcome.
@@ -2880,7 +2946,7 @@ function turnView({ messageId, resumeRequest = null, start }) {
       }
     }
   }
-  return {
+  const view = {
     get messageId() { return id; },
     get result() {
       follow();
@@ -2909,6 +2975,8 @@ function turnView({ messageId, resumeRequest = null, start }) {
       });
     },
   };
+  turnEnds.set(view, result);
+  return view;
 }
 
 /**
@@ -3139,19 +3207,23 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
       };
       let id = requestedId ?? null;
       let seeded = seed === undefined || requestedId !== undefined;
-      const resolved = backend().then((created) => {
+      // The session's store, and a new session's id, found when the session
+      // is first used: opening it does no I/O and takes no id.
+      let resolving = null;
+      const resolved = () => (resolving ??= backend().then((created) => {
         id ??= mint(created.newSessionId());
         if (!created.validSessionId(id)) throw new TypeError(`${created.name} durability cannot hold session id ${JSON.stringify(id)}`);
         return { created, id };
-      });
-      void resolved.catch(() => {});
+      }));
       // With `inRequest`, a prompt runs here, in the request that took it,
       // where the durability allows (see `runInRequest`).
       // `fresh` is the log whose own write just created the session's run, so
       // the log is empty without reading it. That object, not a new one, goes
       // on: it holds what the creation showed of the log.
+      // Resolves `{ started }`: whether a turn had already taken the message's
+      // id when this call read the log, before it wrote anything.
       const send = async (message, { inRequest = false, fresh = null } = {}) => {
-        const { created, id: sessionId } = await resolved;
+        const { created, id: sessionId } = await resolved();
         const extra = {
           ...(seeded ? {} : { seed }),
           ...(context === undefined ? {} : { context }),
@@ -3177,7 +3249,9 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
           // Fresh: the caller's own write just created the run, so its log
           // held no entry, as a read before that write would have shown.
           const read = fresh ? [] : await log.read();
-          const appended = await recordMessage(log, foldSessionLog(read), full);
+          const before = foldSessionLog(read);
+          const started = before.taken(message.messageId);
+          const appended = await recordMessage(log, before, full);
           // Taken after the writes, which pass it over a run they created.
           const newestSeen = log.newest?.();
           const queued = queuedMessage(full, created.store);
@@ -3214,12 +3288,13 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
                 throw error;
               }
               seeded = true;
-              return;
+              return { started };
             }
           }
           await created.queue.send(queued, { idempotencyKey });
           if (message.type === "steer") await readRunningSteers(created.store, sessionId);
           seeded = true;
+          return { started };
         } finally {
           if (worker) letGo(worker, sessionId);
         }
@@ -3244,7 +3319,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
             try {
               const read = input === undefined || ready === null || aborted() ? input : await ready();
               const message = { type, messageId, ...(input === undefined ? {} : { input: read }) };
-              const { created, id: sessionId } = await resolved;
+              const { created, id: sessionId } = await resolved();
               const log = await created.session(sessionId);
               // The first prompt to a session id this process minted creates
               // its run before anything reads it. When that write made the
@@ -3253,7 +3328,10 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
               // the write would have returned it.
               const fresh = type === "prompt" && !aborted() && minted.delete(sessionId) && typeof log.fresh === "function" && await log.fresh();
               const queue = () => {
-                if (progress) progress.sent = true;
+                if (progress) {
+                  progress.watch?.(created, sessionId);
+                  progress.sent = true;
+                }
                 return send(message, { inRequest: type === "prompt", fresh: fresh ? log : null });
               };
               let attaching = type === "resume";
@@ -3266,26 +3344,40 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
               if (retried && !fresh && !aborted()) {
                 // The log, for that answer, is read alongside the one queue
                 // send.
-                const [state] = await Promise.all([
+                const [state, { started }] = await Promise.all([
                   log.read().then(foldSessionLog),
-                  queue().then(() => accept.resolve({ messageId, sessionId })),
+                  queue().then((sent) => {
+                    accept.resolve({ messageId, sessionId });
+                    return sent;
+                  }),
                 ]);
-                // One the log does not know yet is this send's own. When the
-                // log says it ran and nothing shows how, either this send's
-                // own turn already ended, its end after `from`, or a turn
-                // this id ran before never wrote its end.
-                const outcome = await retryOutcome(log, state, messageId, from, { sent: true });
+                // A turn that had taken this id before this call wrote anything
+                // is one an earlier send started, so its outcome is a repeat,
+                // also while it still runs. Otherwise the turn may be this
+                // call's own: an earlier send that stored the input without
+                // queueing it was never accepted. Then, when the log says it
+                // ran and nothing shows how, either this call's own turn already
+                // ended, its end after `from`, or a turn this id ran before
+                // never wrote its end.
+                const repeated = started;
+                const outcome = await retryOutcome(log, state, messageId, from, { sent: !started });
                 if (outcome.settled) return { settled: outcome.settled };
-                if (outcome.unsure) return { log, from, attaching: true, endWithinMs: retryEndWaitMs, unsure: true };
-                return { log, from, attaching: outcome.follow === true };
+                if (outcome.unsure) return { log, from, attaching: true, endWithinMs: retryEndWaitMs, unsure: true, repeated };
+                return { log, from, attaching: outcome.follow === true, repeated };
               }
+              let repeated = false;
               if (retried && !fresh) {
                 // A turn this id already ran answers from the log, without
                 // queueing it again. The viewer's start was read first, so a
                 // turn that ends after it has its end in view.
-                const outcome = await retryOutcome(log, foldSessionLog(await log.read()), messageId, from, { sent: false });
-                if (outcome.follow) attaching = true;
-                else if (!outcome.fresh) {
+                const state = foldSessionLog(await log.read());
+                const outcome = await retryOutcome(log, state, messageId, from, { sent: false });
+                if (outcome.follow) {
+                  attaching = true;
+                  // A turn that already took this id is one an earlier send
+                  // started.
+                  repeated = state.taken(messageId);
+                } else if (!outcome.fresh) {
                   accept.resolve({ messageId, sessionId });
                   if (outcome.settled) return { settled: outcome.settled };
                   return { log, from, attaching: true, endWithinMs: retryEndWaitMs };
@@ -3299,7 +3391,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
                 // stored; a retry of one the log holds only follows its turn.
                 accept.resolve({ messageId, sessionId });
                 if (!attaching) return { settled: { messageId, stopReason: "cancelled", usage: {} } };
-                return { log, from, attaching };
+                return { log, from, attaching, repeated };
               }
               await queue();
               accept.resolve({ messageId, sessionId });
@@ -3363,7 +3455,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
               if (signal?.aborted) return null;
               let read = stored.input;
               if (stored.images) {
-                const { created, id: sessionId } = await resolved;
+                const { created, id: sessionId } = await resolved();
                 const log = await created.session(sessionId);
                 // A retry of a prompt the log already holds is answered from
                 // the log: its images are named, not written again.
@@ -3391,12 +3483,28 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
           if (signal !== undefined && !signal.aborted) {
             // The prompt's own cancel: it stops this turn whether it runs or
             // still waits, and never a later one. A prompt whose send had not
-            // begun is never stored, so it needs none.
+            // begun is never stored, so it needs none. Listening reads
+            // nothing: the listener goes once a worker in this process ended
+            // the turn, or a reader of the view saw it end. A turn that runs
+            // elsewhere and that nobody reads keeps it until the signal
+            // aborts, and a cancel of a turn that ended is spent at once.
+            let forgotten = false;
+            let unwatch = null;
+            const forget = () => {
+              forgotten = true;
+              signal.removeEventListener("abort", stop);
+              unwatch?.();
+            };
             const stop = () => {
+              forget();
               if (progress.sent) void send({ type: "cancel", messageId: newId("cnl"), target: messageId }).catch(() => {});
             };
+            // Set before the send begins, so a turn that ends at once is heard.
+            progress.watch = (backend, sessionId) => {
+              if (!forgotten) unwatch = watchTurnEnd(backend, sessionId, messageId, forget);
+            };
             signal.addEventListener("abort", stop, { once: true });
-            void turn.result.finally(() => signal.removeEventListener("abort", stop)).catch(() => {});
+            void turnEnds.get(turn).finally(forget).catch(() => {});
           }
           return turn;
         },
@@ -3463,7 +3571,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
           return new ReadableStream({
             async pull(controller) {
               if (!reader) {
-                const { created, id: sessionId } = await resolved;
+                const { created, id: sessionId } = await resolved();
                 reader = await open((await created.session(sessionId)).ui);
                 if (!reader) return;
                 // A cancel that came as open() returned found neither reader.
@@ -3528,14 +3636,18 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
           // name is harmless, so a retry needs no check.
           let named = sent.input;
           if (sent.images) {
-            const { created, id: sessionId } = await resolved;
+            const { created, id: sessionId } = await resolved();
             named = await storePromptImages((await created.session(sessionId)).images, sent.input);
             if (closed) throw new Error(`${label} is closed`);
           }
           await send({ type: "steer", messageId, input: named });
           return { messageId };
         },
-        /** Cancels the running turn; dropping a turn's view does not. */
+        /**
+         * Cancels the turn running when the cancel is stored, and only it: a
+         * prompt waiting behind it still runs. Dropping a turn's view cancels
+         * nothing, and a steer that says to stop is guidance, not a cancel.
+         */
         async cancel() {
           if (closed) throw new Error(`${label} is closed`);
           await send({ type: "cancel", messageId: newId("cnl") });
@@ -3543,7 +3655,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
         /** The session's state as opaque bytes, read without changing it. */
         async checkpoint() {
           if (closed) throw new Error(`${label} is closed`);
-          const { created, id: sessionId } = await resolved;
+          const { created, id: sessionId } = await resolved();
           const log = await created.session(sessionId);
           const state = foldSessionLog(await log.read());
           const readOnly = {

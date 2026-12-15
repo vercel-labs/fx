@@ -167,6 +167,15 @@ def wait_step_sets_npm_config(workflow: str) -> bool:
     return any("npm_config_" in part.lower() for part in parts)
 
 
+def keeps_every_waiting_publish(workflow: str) -> bool:
+    """Whether the workflow's top-level `concurrency:` block keeps every
+    waiting run: `cancel-in-progress: false` and `queue: max`, each a whole
+    line at two spaces, so a deeper copy does not count. The block is read
+    with top_level_block, so a header with a comment after it is read as one."""
+    block = top_level_block(workflow, "concurrency")
+    return has_line(block, "cancel-in-progress: false", indent="  ") and has_line(block, "queue: max", indent="  ")
+
+
 def add_package(path: pathlib.Path, name: str) -> None:
     manifest = json.dumps({"name": name, "version": VERSION}).encode()
     with tarfile.open(path, "w:gz") as archive:
@@ -181,18 +190,23 @@ class PublishQueueTests(unittest.TestCase):
         # newer commit's dev publish could be replaced by an older one's, and
         # the forward-only check would then hold the dev tag until the next
         # run.
-        workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
-        block = re.search(r"^concurrency:\n((?:  .*\n)+)", workflow, re.MULTILINE)
-        self.assertIsNotNone(block)
-        self.assertTrue(has_line(block.group(1), "cancel-in-progress: false", indent="  "))
-        self.assertTrue(has_line(block.group(1), "queue: max", indent="  "))
+        self.assertTrue(keeps_every_waiting_publish(WORKFLOW_PATH.read_text(encoding="utf-8")))
 
     def test_a_deeper_queue_line_does_not_count(self) -> None:
         workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
-        block = re.search(r"^concurrency:\n((?:  .*\n)+)", workflow, re.MULTILINE).group(1)
-        deeper = block.replace("  queue: max", "    queue: max", 1)
-        self.assertNotEqual(deeper, block)
-        self.assertFalse(has_line(deeper, "queue: max", indent="  "))
+        deeper = workflow.replace("\n  queue: max", "\n    queue: max", 1)
+        self.assertNotEqual(deeper, workflow)
+        self.assertFalse(keeps_every_waiting_publish(deeper))
+
+    def test_the_concurrency_reader_reads_only_the_whole_top_level_header(self) -> None:
+        # The deep review of #6384: `^concurrency:\n` missed a header with a
+        # comment after it, so a workflow GitHub reads well failed. A `#`
+        # glued to the colon is no such key, as YAML reads it.
+        workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.assertIn("\nconcurrency:\n", workflow)
+        self.assertTrue(keeps_every_waiting_publish(workflow.replace("\nconcurrency:\n", "\nconcurrency: # one queue\n", 1)))
+        with self.assertRaisesRegex(AssertionError, "no top-level 'concurrency'"):
+            keeps_every_waiting_publish(workflow.replace("\nconcurrency:\n", "\nconcurrency:#one queue\n", 1))
 
 
 class WaitForPublishedPackagesTests(unittest.TestCase):
