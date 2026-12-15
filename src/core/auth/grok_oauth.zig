@@ -345,12 +345,12 @@ fn completeSignIn(
     return completion;
 }
 
-fn saveSignIn(_: ?*anyopaque, alloc: Allocator, completion: login_flow.SignInCompletion) !void {
+fn saveSignIn(_: ?*anyopaque, alloc: Allocator, completion: login_flow.SignInCompletion, gate: login_flow.SaveGate) !void {
     const session = switch (completion) {
         .grok => |session| session,
         .vercel, .chatgpt, .google => return error.InvalidSignInCompletion,
     };
-    try grok_session.saveNewSession(alloc, session);
+    try grok_session.saveNewSessionGated(alloc, session, gate);
 }
 
 fn finishSignIn(raw: ?*anyopaque, alloc: Allocator, saved: bool) void {
@@ -450,6 +450,9 @@ const StdinManualCodeReader = struct {
             self.closed = true;
             return if (self.len == 0) null else self.buffer[0..self.len];
         }
+        // The command's paste tracker sees every byte read, also those after
+        // the line's end that this read drops.
+        login_flow.noteStdinBytes(chunk[0..read_len]);
         const line_end = std.mem.findScalar(u8, chunk[0..read_len], '\n') orelse read_len;
         if (line_end > self.buffer.len - self.len) return error.GrokAuthorizationCodeTooLong;
         @memcpy(self.buffer[self.len..][0..line_end], chunk[0..line_end]);
