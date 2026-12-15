@@ -1971,6 +1971,76 @@ fn askReplyOnTerminal(alloc: Allocator, dir: std.Io.Dir, name: []const u8, count
     return readTmpFile(alloc, dir, name);
 }
 
+/// Streams one reply of `count` numbered rows through fx ask's presentation
+/// on `output` and returns what the terminal got. The frames of the first
+/// `zero_pushes` pushes meet a terminal that takes no byte, so each is
+/// retried; then the terminal takes every byte and `finish` draws the rest.
+fn askReplyAfterZeroByteFrames(alloc: Allocator, dir: std.Io.Dir, name: []const u8, count: usize, zero_pushes: usize) ![]u8 {
+    var output = try dir.createFile(std.testing.io, name, .{ .read = true });
+    defer output.close(io_mod.getIo());
+    const layout = zeroFooterLayout(.{
+        .rows = 12,
+        .cols = 48,
+        .content_bottom = 12,
+        .divider_top_row = 12,
+        .input_row = 12,
+        .divider_bottom_row = 12,
+        .hint_row = 12,
+    });
+    var runtime = try Runtime.initConfigured(alloc, .{ .model = "openai/gpt-5" }, false, output, layout, .{ .row = 1, .col = 1 }, true);
+    defer runtime.deinit();
+    var tty = transcript_io.TestTty{ .file = output };
+    if (zero_pushes > 0) {
+        runtime.shell.test_tty = &tty;
+        tty.budget = 0;
+        // The test lets the terminal take bytes again itself.
+        runtime.takers += 1;
+    }
+    for (1..count + 1) |n| {
+        if (n == zero_pushes + 1) tty.budget = std.math.maxInt(usize);
+        var buf: [64]u8 = undefined;
+        try runtime.pushText(try std.mem.print(&buf, "reply row {d:0>3}\n", .{n}));
+    }
+    tty.budget = std.math.maxInt(usize);
+    try runtime.finish();
+    try std.testing.expect(!runtime.shell.hasOwedBytes());
+    return readTmpFile(alloc, dir, name);
+}
+
+/// The readable rows of `zero_pushes` frames that took no byte, then the
+/// rest, equal those of a terminal that takes every byte.
+fn expectZeroByteFramesReadAsFree(count: usize, zero_pushes: usize) !void {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const free = try askReplyAfterZeroByteFrames(alloc, tmp.dir, "ask-free.log", count, 0);
+    defer alloc.free(free);
+    const zero = try askReplyAfterZeroByteFrames(alloc, tmp.dir, "ask-zero.log", count, zero_pushes);
+    defer alloc.free(zero);
+    var want = try askReadableRows(alloc, 48, 12, free);
+    defer {
+        for (want.items) |row| alloc.free(row);
+        want.deinit(alloc);
+    }
+    var got = try askReadableRows(alloc, 48, 12, zero);
+    defer {
+        for (got.items) |row| alloc.free(row);
+        got.deinit(alloc);
+    }
+    try std.testing.expectEqual(want.items.len, got.items.len);
+    for (want.items, got.items) |w, g| try std.testing.expectEqualStrings(w, g);
+}
+
+test "a row after a frame the terminal took no byte of lands in a free row and scrolls nothing" {
+    // One frame took no byte, so the next one recovers it; its new row fits
+    // under the others and pushes no row off the top (FXC-3851).
+    try expectZeroByteFramesReadAsFree(2, 1);
+}
+
+test "a reply whose every push met a terminal that took no byte reads as on a free terminal" {
+    try expectZeroByteFramesReadAsFree(40, 40);
+}
+
 test "a reply a busy terminal holds back waits with no error, and finish sends all of it once the terminal takes bytes" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
