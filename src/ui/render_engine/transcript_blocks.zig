@@ -3620,6 +3620,15 @@ fn renderEntryToBlockForPresentationInterruptible(
         } else if (e.class == .diff_block and presentation == .compact) blk: {
             const compact = try reflowDiffBlockInterruptible(alloc, e.bytes, cols, checkpoint);
             break :blk try normalizeOwnedRenderedBlock(alloc, kind, compact);
+        } else if (wrapsAtSpaces(e.class) and hasRowWiderThan(e.bytes, cols)) blk: {
+            // The banner and a turn's time line are one row each on a usual
+            // screen. On a narrower one they wrap at their spaces, as an
+            // expanded tool row does, so the terminal never wraps a row of
+            // them itself (FXC-4435). The time line's rows keep its indent
+            // where it leaves room, as an expanded tool row's do.
+            const prefix: []const u8 = if (e.class == .turn_summary and cols >= 6) "  " else "";
+            const wrapped = try wrapFullToolStatus(alloc, e.bytes, cols, prefix);
+            break :blk try normalizeOwnedRenderedBlock(alloc, kind, wrapped);
         } else if (try markUnfitCharactersInterruptible(alloc, e.bytes, cols, checkpoint)) |marked|
             try normalizeOwnedRenderedBlock(alloc, kind, marked)
         else
@@ -3689,6 +3698,23 @@ fn renderEntryToBlockForPresentationInterruptible(
             break :blk try normalizeOwnedRenderedBlock(alloc, kind, rendered);
         },
     };
+}
+
+/// Whether rows of `class` that are wider than the screen wrap at their
+/// spaces: the banner and a turn's time line, which fx writes as one row
+/// each.
+fn wrapsAtSpaces(class: RawEntryClass) bool {
+    return class == .welcome or class == .turn_summary;
+}
+
+/// Whether a row of `text`, without its escapes, is wider than `cols`.
+fn hasRowWiderThan(text: []const u8, cols: u16) bool {
+    if (cols == 0) return false;
+    var rows = std.mem.splitScalar(u8, text, '\n');
+    while (rows.next()) |row| {
+        if (!display_width.fitsWidthIgnoringAnsi(row, cols)) return true;
+    }
+    return false;
 }
 
 fn renderAssistantTurnBlock(
@@ -8929,6 +8955,55 @@ test "the expanded tool row marks a wide character that cannot fit as the full t
             if (want_cell.codepoint != ' ') drawn += 1;
         }
         try std.testing.expect(drawn >= 2);
+    }
+}
+
+/// The characters that `text` shows, without its escapes, spaces, and row
+/// breaks.
+fn shownCharactersForTest(alloc: Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] == 0x1b) {
+            index = display_width.ansiSequenceEnd(text, index);
+            continue;
+        }
+        if (text[index] != ' ' and text[index] != '\n') try out.append(alloc, text[index]);
+        index += 1;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+// FXC-4435: the banner and a turn's time line were written as one row each,
+// wider than a narrow screen, so the terminal wrapped them.
+test "the banner and a turn's time line wrap to fit a narrow screen and keep every character" {
+    const alloc = std.testing.allocator;
+    const Sample = struct { class: RawEntryClass, bytes: []const u8 };
+    for ([_]Sample{
+        .{ .class = .welcome, .bytes = "\x1b[1m\u{1d487}x\x1b[0m\x1b[2m v0.0.20 \u{b7} Run /help for commands\x1b[0m\n\n" },
+        .{ .class = .turn_summary, .bytes = "\x1b[38;5;245m  2m 10s (\u{2191}12k \u{2193}5k)\x1b[0m\n" },
+    }) |sample| {
+        const entry: TranscriptEntry = .{ .raw_bytes = .{ .id = 1, .bytes = sample.bytes, .class = sample.class } };
+        const source_shown = try shownCharactersForTest(alloc, sample.bytes);
+        defer alloc.free(source_shown);
+        for ([_]u16{ 3, 4, 5, 6, 10, 20 }) |cols| {
+            errdefer std.debug.print("{t} at {d} columns\n", .{ sample.class, cols });
+            const block = try renderEntryToBlock(alloc, entry, cols, .{});
+            defer block.deinit(alloc);
+            var rows = std.mem.splitScalar(u8, block.bytes, '\n');
+            while (rows.next()) |row| {
+                errdefer std.debug.print("row: {f}\n", .{std.zig.fmtString(row)});
+                try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row) <= cols);
+            }
+            const shown = try shownCharactersForTest(alloc, block.bytes);
+            defer alloc.free(shown);
+            try std.testing.expectEqualStrings(source_shown, shown);
+        }
+        // A screen wide enough shows the rows as fx wrote them.
+        const wide = try renderEntryToBlock(alloc, entry, 80, .{});
+        defer wide.deinit(alloc);
+        try std.testing.expectEqualStrings(std.mem.trimEnd(u8, sample.bytes, "\n"), wide.bytes);
     }
 }
 

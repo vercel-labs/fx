@@ -17765,3 +17765,133 @@ test "short-screen chains whose cut step landed on a pending reset frame keep ev
     // reset is pending.
     for ([_]u64{ 30128, 30187, 30236 }) |seed| _ = try expectShortStartChainKeepsEveryRowOnce(seed, false);
 }
+
+/// A character written past the right edge: where it starts in the bytes,
+/// and the text of its row up to and with it.
+const PastEdge = struct { offset: usize, row: []const u8 };
+
+/// The first character that `bytes` writes past the right edge of a screen
+/// `cols` wide: one written where the cursor already stands past the last
+/// column, so the terminal wraps the row with autowrap on, or overwrites the
+/// last cell with it off, or a wide one with too few columns left. It follows
+/// the cursor's column through the moves fx writes: CUP, CHA, VPA, CUF, CUB,
+/// CUU, CUD, CNL, CPL, CR, LF, BS, TAB, DECSC, and DECRC. Other sequences
+/// draw nothing.
+fn firstWrittenPastEdge(bytes: []const u8, cols: u16) ?PastEdge {
+    const width: usize = cols;
+    // The column the next character takes, from 0. `width` stands past the
+    // last column, where a character written right fills it.
+    var col: usize = 0;
+    var saved: usize = 0;
+    var row_start: usize = 0;
+    var index: usize = 0;
+    while (index < bytes.len) {
+        const byte = bytes[index];
+        if (byte == 0x1b) {
+            const end = display_width.ansiSequenceEnd(bytes, index);
+            const sequence = bytes[index..end];
+            index = end;
+            if (sequence.len == 2 and sequence[1] == '7') {
+                saved = col;
+            } else if (sequence.len == 2 and sequence[1] == '8') {
+                col = saved;
+                row_start = index;
+            } else if (sequence.len >= 3 and sequence[1] == '[') {
+                const final = sequence[sequence.len - 1];
+                const params = sequence[2 .. sequence.len - 1];
+                const first = csiParam(params, 0);
+                switch (final) {
+                    'H', 'f' => col = @min(csiParam(params, 1), width) - 1,
+                    'G' => col = @min(first, width) - 1,
+                    'C' => col = @min(@min(col, width - 1) + first, width - 1),
+                    'D' => col = @min(col, width - 1) -| first,
+                    'A', 'B', 'd' => col = @min(col, width - 1),
+                    'E', 'F' => col = 0,
+                    else => continue,
+                }
+                row_start = index;
+            }
+            continue;
+        }
+        switch (byte) {
+            '\r' => col = 0,
+            '\n' => col = @min(col, width - 1),
+            0x08 => col = @min(col, width - 1) -| 1,
+            '\t' => col = @min((@min(col, width - 1) / 8 + 1) * 8, width - 1),
+            else => {
+                if (byte < 0x20 or byte == 0x7f) {
+                    index += 1;
+                    continue;
+                }
+                const unit = display_width.displayUnitAt(bytes, index);
+                if (col + unit.cell_width > width) return .{ .offset = index, .row = bytes[row_start .. index + unit.byte_len] };
+                col += unit.cell_width;
+                index += unit.byte_len;
+                continue;
+            },
+        }
+        index += 1;
+        row_start = index;
+    }
+    return null;
+}
+
+/// The `at`th number of a CSI sequence's parameters, 1 when it is missing
+/// or 0, as the moves read them.
+fn csiParam(params: []const u8, at: usize) usize {
+    var parts = std.mem.splitScalar(u8, std.mem.trimStart(u8, params, "?"), ';');
+    var index: usize = 0;
+    while (parts.next()) |part| : (index += 1) {
+        if (index != at) continue;
+        const value = std.fmt.parseInt(usize, part, 10) catch return 1;
+        return @max(value, 1);
+    }
+    return 1;
+}
+
+test "the past-edge check finds a row written wider than the screen and follows the cursor" {
+    try std.testing.expectEqual(@as(?PastEdge, null), firstWrittenPastEdge("abc\r\ndef\x1b[1;1Hxyz", 3));
+    const wrapped = firstWrittenPastEdge("ab\x1b[31mcd", 3).?;
+    try std.testing.expectEqual(@as(usize, 8), wrapped.offset);
+    try std.testing.expectEqualStrings("ab\x1b[31mcd", wrapped.row);
+    // A wide character with one column left does not fit.
+    try std.testing.expect(firstWrittenPastEdge("ab\u{754c}", 3) != null);
+    // CHA back to the start of the row leaves room again.
+    try std.testing.expectEqual(@as(?PastEdge, null), firstWrittenPastEdge("abc\x1b[1Gxyz", 3));
+}
+
+// FXC-4435: after a resize to 3 to 6 columns, or any screen narrower than
+// them, the rewrite wrote the banner and a turn's time line as one row each,
+// wider than the screen, so the terminal wrapped them.
+test "after a resize to a screen narrower than the banner no row fx writes is wider than the screen" {
+    const alloc = std.testing.allocator;
+    for ([_]u16{ 3, 4, 5, 6, 10, 20 }) |cols| {
+        errdefer std.debug.print("columns: {d}\n", .{cols});
+        var h = try Harness.init(alloc, 80, 24, 4);
+        defer h.deinit();
+        try h.shell.initViewportWithReservedRows(&h.metrics, 6, ui_render.welcome_message_reserved_rows);
+        const welcome = try ui_render.welcomeMessage(alloc);
+        defer alloc.free(welcome);
+        try h.shell.writeTranscriptClassified(alloc, &h.metrics, welcome, true, .welcome);
+        const prompt = try alloc.dupe(u8, "hi");
+        _ = try h.shell.appendUserTurnOwned(alloc, .{ .text = prompt, .images = &.{} });
+        _ = try h.shell.streamAssistantChunk(alloc, &h.metrics, "TURN_DONE");
+        _ = try h.shell.appendTurnSummaryEntry(alloc, .{
+            .turn_duration_ms = 400,
+            .token_progress = .{ .input_tokens = 12, .output_tokens = 5 },
+        });
+        try h.renderTranscriptFrame();
+        try h.flush();
+        try expectGridContains(&h, "Run /help for commands");
+        try expectGridContains(&h, "  0s (↑12 ↓5)");
+
+        const before = try h.file.length(io_mod.getIo());
+        try h.driveResize(cols, 24, 4, true);
+        const written = try readEmittedSince(&h, before);
+        defer alloc.free(written);
+        if (firstWrittenPastEdge(written, cols)) |past| {
+            std.debug.print("a row past the edge at byte {d}: {f}\n", .{ past.offset, std.zig.fmtString(past.row) });
+            return error.TestRowPastEdge;
+        }
+    }
+}

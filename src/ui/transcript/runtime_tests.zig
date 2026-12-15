@@ -4964,6 +4964,8 @@ test "attempt source projections leave transcript runtime and commit state uncha
 }
 
 fn checkPrepareTranscriptSourceAllocationFailures(alloc: Allocator) !void {
+    // Each banner row is wider than the 24 columns, so it wraps at its
+    // spaces into two rows (FXC-4435).
     const welcome =
         "fx welcome banner line one\n" ++
         "fx welcome banner line two\n";
@@ -4988,17 +4990,17 @@ fn checkPrepareTranscriptSourceAllocationFailures(alloc: Allocator) !void {
 
     var uncapped = try runtime.prepareTranscriptSource(alloc, summary_entry_id);
     defer uncapped.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 4), uncapped.folded_summary_indices[0]);
-    try std.testing.expectEqual(@as(?usize, 3), uncapped.tracked_entry_start_line);
+    try std.testing.expectEqual(@as(usize, 6), uncapped.folded_summary_indices[0]);
+    try std.testing.expectEqual(@as(?usize, 5), uncapped.tracked_entry_start_line);
     try std.testing.expectEqual(@as(u16, 6), uncapped.preview.natural_visual_rows);
     try std.testing.expectEqual(
         transcript_blocks.LeadingWelcomeBoundary{
-            .full_cut_line = 3,
-            .tail_replay_line = 1,
+            .full_cut_line = 5,
+            .tail_replay_line = 3,
         },
         uncapped.welcome_boundary.?,
     );
-    try std.testing.expectEqual(@as(?usize, 3), uncapped.welcome_cut_line);
+    try std.testing.expectEqual(@as(?usize, 5), uncapped.welcome_cut_line);
 
     runtime.notebook.max_transcript_bytes = summary.len;
     var source = try runtime.prepareTranscriptSource(alloc, summary_entry_id);
@@ -5008,17 +5010,17 @@ fn checkPrepareTranscriptSourceAllocationFailures(alloc: Allocator) !void {
     try std.testing.expectEqualStrings(uncapped.bytes, source.bytes);
     try std.testing.expect(source.bytes.len > runtime.notebook.max_transcript_bytes);
     try std.testing.expectEqual(@as(usize, 1), source.folded_summary_indices.len);
-    try std.testing.expectEqual(@as(usize, 4), source.folded_summary_indices[0]);
-    try std.testing.expectEqual(@as(?usize, 3), source.tracked_entry_start_line);
+    try std.testing.expectEqual(@as(usize, 6), source.folded_summary_indices[0]);
+    try std.testing.expectEqual(@as(?usize, 5), source.tracked_entry_start_line);
     try std.testing.expectEqual(@as(u16, 6), source.preview.natural_visual_rows);
     try std.testing.expectEqual(
         transcript_blocks.LeadingWelcomeBoundary{
-            .full_cut_line = 3,
-            .tail_replay_line = 1,
+            .full_cut_line = 5,
+            .tail_replay_line = 3,
         },
         source.welcome_boundary.?,
     );
-    try std.testing.expectEqual(@as(?usize, 3), source.welcome_cut_line);
+    try std.testing.expectEqual(@as(?usize, 5), source.welcome_cut_line);
 }
 
 test "structured transcript source frees every partial allocation" {
