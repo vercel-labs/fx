@@ -19,6 +19,7 @@ import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { waitForFileState, waitForPath, withoutEscapes } from "./fixtures/shared-helpers";
+import { CYBER_POLICY_LINK, CYBER_POLICY_REFUSAL } from "./fixtures/provider-refusals";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { paddedPng, solidGif, solidPng } from "./fixtures/image-encoding";
 import { bearer, rotateFxLogin, signInFxLoginToTeam, startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
@@ -2730,6 +2731,88 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
   }, TIMEOUT * 2);
 
+  test("a model the person picks for a subagent past the content filter's resends answers on that model", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-filter-switch-")));
+    const home = join(root, "home");
+    const workspacePath = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspacePath, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const workspace = realpathSync(workspacePath);
+
+    const picked = "openai/gpt-5-mini";
+    // The first model's every reply to the child is blocked, so after three
+    // resends the child waits for the person; the model they pick answers.
+    let filterGateway: ReturnType<typeof startDynamicFakeGateway>;
+    const childModels: Array<string | null> = [];
+    filterGateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes('"main_call_1"')) return fakeGatewayFinalText("FILTER_MAIN_DONE");
+      if (!body.includes("FILTER_CHILD_TASK")) {
+        return fakeGatewaySse([
+          {
+            type: "tool-call",
+            toolCallId: "main_call_1",
+            toolName: "subagent",
+            input: { request: { action: "message", agent: "filtered", message: "FILTER_CHILD_TASK: say hello" } },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+      const model = filterGateway.requests.at(-1)!.headers.get("ai-language-model-id");
+      childModels.push(model);
+      if (model !== picked) return fakeGatewaySse([{ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } }]);
+      return fakeGatewayFinalText("FILTER_CHILD_DONE");
+    }, {
+      models: [
+        { id: MODEL, type: "language", tags: ["tool-use"] },
+        { id: picked, type: "language", tags: ["tool-use"] },
+      ],
+    });
+    gateway = filterGateway;
+
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      width: 120,
+      height: 40,
+      env: {
+        HOME: home,
+        TMPDIR: root,
+        AI_GATEWAY_API_KEY: "fake-filter-switch-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "yolo",
+        FX_GATEWAY_BASE_URL: filterGateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: filterGateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: filterGateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${filterGateway.baseUrl}/coding-agent/v1/models`,
+        FX_MODEL: MODEL,
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Ask a subagent to say hello.");
+    const card = await session.waitForPane(
+      (pane) => childModels.length === 4 && pane.includes("filtered: Blocked by the content filter") && pane.includes("Open filtered's screen"),
+      TIMEOUT,
+    );
+    // The card offers no model change for a block, so the person opens the
+    // subagent's screen and types the model there.
+    const option = card.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+      .find((match) => match?.[2].includes("Open filtered's screen"));
+    if (!option) throw new Error(`no Open screen option in:\n${card}`);
+    await session.sendKeys(option[1]);
+    await session.waitForPane((pane) => pane.includes("Blocked by the content filter") && !pane.includes("Open filtered's screen"), TIMEOUT);
+    await session.sendText(`/model ${picked}`);
+    await session.waitForPane(() => childModels.length >= 5, TIMEOUT);
+    // The request the filter blocked went out again on the picked model.
+    expect(childModels).toEqual([MODEL, MODEL, MODEL, MODEL, picked]);
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    await session.sendText("/quit");
+    expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+  }, TIMEOUT * 2);
+
   test("a waiting subagent switched back to a model that had its resend without a refused image gets no second one", async () => {
     root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-refused-switch-back-")));
     const home = join(root, "home");
@@ -4445,7 +4528,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session!.sendText("Trigger restricted provider.");
       // The reason goes to the transcript; the status line says what to do.
-      await session!.waitForText("⚠ Your team has restricted access to this provider.", TIMEOUT);
+      await session!.waitForText("! Your team has restricted access to this provider.", TIMEOUT);
       await session!.waitForText("The provider rejected this request · press Esc", TIMEOUT);
       await session!.sendKeys("Escape");
       await session!.waitForPane(
@@ -4455,7 +4538,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const scrollback = await session!.captureFullScrollback();
 
       expect(queuedGateway.requests.length).toBe(1);
-      const restrictedNotice = "⚠ Your team has restricted access to this provider. Contact the owner of the account for more details. Providers considered: wafer";
+      const restrictedNotice = "! Your team has restricted access to this provider. Contact the owner of the account for more details. Providers considered: wafer";
       const flatScrollback = scrollback.replace(/\s+/g, " ");
       expect(countOccurrences(flatScrollback, restrictedNotice)).toBe(1);
       expect(scrollback).not.toContain("API access denied");
@@ -4730,6 +4813,38 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(queuedGateway.requests.length).toBe(4);
       expect(scrollback).not.toContain("Try again later");
       expect(scrollback).not.toContain("Request failed");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a provider's refusal ends the turn on its whole message and a working link, naming the model",
+    async () => {
+      const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+        "fx-tui-provider-refusal-",
+        [() => fakeGatewaySse([
+          { type: "error", error: { code: "cyber_policy", message: CYBER_POLICY_REFUSAL, statusCode: 400 } },
+          { type: "finish", finishReason: { unified: "error", raw: "error" } },
+        ])],
+      );
+
+      await session!.sendText("Review this code.");
+      // The prompt comes back to the composer, so the screen is not empty.
+      await session!.waitForPane((pane) => pane.includes("retrying.") && turnSettled(pane), TIMEOUT);
+      const scrollback = await session!.captureFullScrollback();
+      const escapes = await session!.captureFullScrollbackEscapes();
+
+      expect(queuedGateway.requests).toHaveLength(1);
+      // The refusal is the turn's last line: it names the model, and no
+      // "Request failed" line of fx's own repeats it.
+      expect(scrollback).toContain(`✗ The provider refused the request to ${MODEL}.`);
+      expect(scrollback.replace(/\s+/g, " ")).toContain("└ cyber_policy: This content was flagged for possible cybersecurity risk.");
+      expect(scrollback).toContain("retrying.");
+      expect(scrollback).not.toContain("Request failed");
+      expect(scrollback).not.toContain("...");
+      // The link opens the provider's whole address.
+      expect(escapes).toContain(`\x1b]8;;${CYBER_POLICY_LINK}\x1b\\`);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT,

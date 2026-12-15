@@ -323,6 +323,18 @@ pub const Logout = struct {
     };
 };
 
+/// What fx already holds of a server's tool list (`Runtime.knownTools`).
+pub const KnownTools = union(enum) {
+    /// fx holds no list for the server.
+    none,
+    /// The server needs a login, so the list fx holds may be one a login it
+    /// no longer has could see.
+    needs_login,
+    /// The names in the list fx holds, but none fx leaves out of the catalog
+    /// (`dropped_tools.read`).
+    names: []const []const u8,
+};
+
 pub const ToolsResult = union(enum) {
     tools: []Tool,
     needs_login,
@@ -597,6 +609,7 @@ const Request = struct {
         ok,
         failed: Error,
         tools: ToolsResult,
+        known: KnownTools,
         call: CallResult,
         reloaded: Reloaded,
     };
@@ -1352,19 +1365,14 @@ pub const Runtime = struct {
         };
     }
 
-    /// Server `name`'s tools from the list fx already holds, owned by `alloc`;
-    /// null while fx holds none. It never starts the server or asks it for
-    /// its list, so the toolbox menu can name a ready server's tools without
-    /// waiting on it.
-    pub fn knownTools(r: *Runtime, alloc: Allocator, name: []const u8) Error!?[]Tool {
+    /// The names in server `name`'s tool list that fx already holds, owned by
+    /// `alloc`. It never starts the server or asks it for its list, so the
+    /// toolbox menu can name a ready server's tools without waiting on it.
+    pub fn knownTools(r: *Runtime, alloc: Allocator, name: []const u8) Error!KnownTools {
         var req: Request = .{ .kind = .{ .known_tools = name }, .alloc = alloc };
         try r.submit(&req, null);
         return switch (req.result) {
-            .tools => |t| switch (t) {
-                .tools => |list| list,
-                .needs_login, .failed, .unknown_server => null,
-            },
-            .ok => null,
+            .known => |known| known,
             .failed => |err| err,
             else => unreachable,
         };
@@ -1513,19 +1521,19 @@ pub const Runtime = struct {
     /// After a hang-up nothing asks the terminal again, so the call ends
     /// without waiting on the server or on the dead terminal.
     fn submit(r: *Runtime, req: *Request, cancel: ?*const std.atomic.Value(bool)) Error!void {
-        // A call or a tools wait cancelled before it is queued is never
-        // queued: the owner would send the call, or start the server for its
-        // list, before it reads the cancel. Each ends as one that a cancel
-        // takes from the queue does. A logout keeps its cancel's own meaning:
-        // it still signs out and stops waiting for its revocation. A tools
-        // wait cancelled once queued still starts the list; only its wait
-        // ends.
+        // A call, a tools wait, or a login cancelled before it is queued is
+        // never queued: the owner would send the call, start the server for
+        // its list, or open the login's listener and browser, before it reads
+        // the cancel. Each ends as one that a cancel takes from the queue
+        // does. A logout keeps its cancel's own meaning: it still signs out
+        // and stops waiting for its revocation. A tools wait cancelled once
+        // queued still starts the list; only its wait ends.
         if (cancel) |flag| if (flag.load(.acquire)) switch (req.kind) {
             .call => {
                 req.result = .{ .call = .{ .ended = .{ .outcome = .cancelled, .maybe_ran = false, .timed_out = false } } };
                 return;
             },
-            .tools => {
+            .tools, .login => {
                 req.result = .{ .failed = error.Cancelled };
                 return;
             },
@@ -1878,11 +1886,14 @@ pub const Runtime = struct {
                 r.finish(req, .ok);
             },
             .known_tools => |name| {
-                const i = r.serverIndex(name) orelse return r.finish(req, .ok);
-                if (r.resolved.servers[i].held != null) return r.finish(req, .ok);
-                const status = r.statusOf(i) orelse return r.finish(req, .ok);
-                if (!status.tools_known) return r.finish(req, .ok);
-                r.finish(req, .{ .tools = .{ .tools = try r.copyTools(req.alloc, name) } });
+                const i = r.serverIndex(name) orelse return r.finish(req, .{ .known = .none });
+                if (r.resolved.servers[i].held != null) return r.finish(req, .{ .known = .none });
+                // A sign-out or a lost login keeps the list it read, as the
+                // status keeps its count but says `needs login` instead.
+                if (r.flags[i].needs_login) return r.finish(req, .{ .known = .needs_login });
+                const status = r.statusOf(i) orelse return r.finish(req, .{ .known = .none });
+                if (!status.tools_known) return r.finish(req, .{ .known = .none });
+                r.finish(req, .{ .known = .{ .names = try r.copyToolNames(req.alloc, name) } });
             },
             .need => |name| {
                 if (r.engineServer(name) != null) r.needToolsOf(name) catch |err| {
@@ -3716,6 +3727,22 @@ pub const Runtime = struct {
         };
     }
 
+    /// The names of the tools `copyTools` would copy, without their
+    /// definitions, into `alloc`. `copyTools` traces the ones left out.
+    fn copyToolNames(r: *Runtime, alloc: Allocator, name: []const u8) Allocator.Error![]const []const u8 {
+        const list = r.toolListOf(name) catch return &.{};
+        var out: std.ArrayList([]const u8) = .empty;
+        var scratch: std.heap.ArenaAllocator = .init(r.gpa);
+        defer scratch.deinit();
+        for (0..list.len()) |k| {
+            const tool = list.get(k);
+            _ = scratch.reset(.retain_capacity);
+            if (try dropped_tools.read(scratch.allocator(), tool.raw) == .left_out) continue;
+            try out.append(alloc, try alloc.dupe(u8, tool.name));
+        }
+        return out.items;
+    }
+
     /// The tools of server `name`'s list that the host keeps (`dropped_tools.read`), each copied into `alloc`. One it
     /// leaves out is traced here and is in no list.
     fn copyTools(r: *Runtime, alloc: Allocator, name: []const u8) Allocator.Error![]Tool {
@@ -5332,6 +5359,24 @@ test "a tools wait cancelled before it is queued starts no server and ends cance
     try testing.expectEqual(@as(usize, 1), seen);
 }
 
+// From the review of #6294: the sign-in job passes its cancel so a login
+// cancelled at exit never opens a listener or a browser.
+test "a login cancelled before it is queued never reaches the owner and ends cancelled" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    // The owner's first step for a login refuses a stdio server with
+    // `error.NotHttp`, so `error.Cancelled` shows the owner never took it.
+    var cancel: std.atomic.Value(bool) = .init(true);
+    try testing.expectError(error.Cancelled, r.login("fake", false, &cancel));
+    try testing.expectError(error.NotHttp, r.login("fake", false, null));
+}
+
 test "retiredGoneWithin is true when no runtime is counted, and false at its limit while one still is" {
     // An earlier test's host may still be ending: wait for it, within a limit.
     try testing.expect(retiredGoneWithin(30_000));
@@ -5587,15 +5632,36 @@ test "knownTools names only a list fx already holds, and never starts the server
     defer arena.deinit();
     const a = arena.allocator();
 
-    try testing.expect(try r.knownTools(a, "fake") == null);
-    try testing.expect(try r.knownTools(a, "nobody") == null);
+    try testing.expect(try r.knownTools(a, "fake") == .none);
+    try testing.expect(try r.knownTools(a, "nobody") == .none);
     // Asking for the known list started nothing.
     try testing.expect((try r.statuses(a))[0].state != .ready);
 
     const listed = (try r.tools(a, "fake", null)).tools;
-    const known = (try r.knownTools(a, "fake")) orelse return error.TestUnexpectedResult;
+    const known = (try r.knownTools(a, "fake")).names;
     try testing.expectEqual(listed.len, known.len);
-    try testing.expectEqualStrings(listed[0].name, known[0].name);
+    try testing.expectEqualStrings(listed[0].name, known[0]);
+}
+
+test "knownTools names no tools of a server that needs a login, whatever list an earlier login left" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    _ = (try r.tools(a, "fake", null)).tools;
+    try testing.expect((try r.statuses(a))[0].tools_known);
+    // A sign-out or a lost login sets the flag and keeps the list it read before
+    // (`Runtime.signOutAfterLoginGone`); the owner reads it at the next request.
+    r.flags[0].needs_login = true;
+    try testing.expect((try r.statuses(a))[0].tools_known);
+    try testing.expect(try r.knownTools(a, "fake") == .needs_login);
 }
 
 test "an idle server stops, keeps saying its tool count, a tool list comes from the kept list, and the next call starts it again" {
@@ -6298,18 +6364,6 @@ fn awaitDroppedCallback(fail_index: usize, stopping: bool) ![]u8 {
     defer testing.allocator.free(trace_path);
     defer debug_trace.resetForTest();
 
-    var listener = try loopback.Listener.open(testing.io, null);
-    defer listener.close(testing.io);
-    listener.expect(testing.io, "https://as.example/authorize?response_type=code&client_id=c&state=s1");
-    // The browser's return waits in the listener's backlog until `awaitBrowser` accepts it.
-    const address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", listener.port);
-    const stream = try address.connect(testing.io, .{ .mode = .stream });
-    defer stream.close(testing.io);
-    var out: [256]u8 = undefined;
-    var writer = stream.writer(testing.io, &out);
-    try writer.interface.print("GET /callback?code={s}&state=s1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", .{callback_code});
-    try writer.interface.flush();
-
     var failing: testing.FailingAllocator = .init(testing_allocator.no_resize, .{ .fail_index = fail_index });
     var r: Runtime = undefined;
     r.gpa = failing.allocator();
@@ -6318,11 +6372,23 @@ fn awaitDroppedCallback(fail_index: usize, stopping: bool) ![]u8 {
     r.stopping = stopping;
     r.queue = .empty;
     defer r.queue.deinit(r.gpa);
-    var login: Login = .{ .runtime = &r, .server = 0, .name = "fake", .listener = listener, .deadline_ms = 0, .open_browser = false };
+    // The login owns the listener, which `awaitBrowser` closes once it takes the return.
+    var login: Login = .{ .runtime = &r, .server = 0, .name = "fake", .listener = try loopback.Listener.open(testing.io, null), .deadline_ms = 0, .open_browser = false };
+    defer login.listener.close(testing.io);
+    login.listener.expect(testing.io, "https://as.example/authorize?response_type=code&client_id=c&state=s1");
+    // The browser's return waits in the listener's backlog until `awaitBrowser` accepts it.
+    const address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", login.listener.port);
+    const stream = try address.connect(testing.io, .{ .mode = .stream });
+    defer stream.close(testing.io);
+    var out: [256]u8 = undefined;
+    var writer = stream.writer(testing.io, &out);
+    try writer.interface.print("GET /callback?code={s}&state=s1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", .{callback_code});
+    try writer.interface.flush();
+
     try Runtime.awaitBrowser(&login);
     try testing.expectEqual(@as(usize, 0), r.queue.items.len);
 
-    const url = try testing.allocator.print("http://127.0.0.1:{d}/callback?code={s}&state=s1", .{ listener.port, callback_code });
+    const url = try testing.allocator.print("http://127.0.0.1:{d}/callback?code={s}&state=s1", .{ login.listener.port, callback_code });
     defer testing.allocator.free(url);
     const trace = try readTrace(trace_path);
     errdefer testing.allocator.free(trace);

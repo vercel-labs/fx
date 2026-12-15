@@ -3339,6 +3339,9 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
         await until("main's first status", () => statuses.length === 1);
         await session.sendKeys("1");
         await until("the write", () => existsSync(join(workspace, "switch-wait.txt")));
+        // Wait for writer's turn to settle before main reads its second status;
+        // the file appears on disk while writer is still finishing its reply.
+        await session.waitForReplyAndTurnEnd("SWITCH_WRITER_DONE", 30_000);
         writeDone.release();
         await until("main's second status", () => statuses.length === 2, 60_000);
       }, writeSpikeWriter);
@@ -6739,6 +6742,50 @@ describe.skipIf(!tmuxAvailable())("TUI agent switching", () => {
     TIMEOUT,
   );
 
+  // A paste that stalled over /fork's question can end with an Esc byte in
+  // its end marker's delivery. The paste's hold covers that Esc after the
+  // escape timeout too, so it closes the question and forks nothing
+  // (vercel-labs/fx/181).
+  test(
+    "an Esc right after the late end marker of a paste that stalled over a /fork subagent question closes the question and forks nothing",
+    async () => {
+      await withEndedSubagents(async (session) => {
+        const toHex = (seq: string) => Array.from(Buffer.from(seq), (b) => b.toString(16).padStart(2, "0"));
+        await stopCut(session);
+        await showAgent(session, "main");
+        await session.waitForComposer(15_000);
+        await session.sendText("SWITCH_USER fork before this");
+        await session.waitForPane((pane) => pane.includes("ENDED_MAIN_FORK_POINT") && turnSettled(pane), 30_000);
+        await session.waitForComposer(15_000);
+        await session.sendText("/fork");
+        await session.waitForPane((pane) => pane.includes("enter fork"), 15_000);
+        // Up from the row below the newest prompt to that prompt (D119).
+        await session.sendKeys("Up");
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => pane.includes("Bring 3 subagents into the fork?"), 15_000);
+
+        const mark = traceText().length;
+        await session.sendHexBytes(toHex("\x1b[200~part1"));
+        await until("the paste stalls", () => traceText().slice(mark).includes("paste dropped bytes=5 reason=stalled"), 10_000);
+        await session.sendHexBytes(toHex("tail1\x1b[201~\x1b"));
+        await until(
+          "the question closes under the paste's hold",
+          () => traceText().slice(mark).includes("fork question closed reason=decision_paste_open"),
+          10_000,
+        );
+        await until(
+          "the drop ends with its end marker's delivery",
+          () => traceText().slice(mark).includes("paste late input dropped bytes=5 reason=late_end_marker"),
+          10_000,
+        );
+        const pane = await session.waitForPane((pane) => !pane.includes("Bring 3 subagents into the fork?"), 5_000);
+        expect(pane).not.toContain("session forked");
+        expect(session.isAlive()).toBe(true);
+      });
+    },
+    TIMEOUT,
+  );
+
   test(
     "main can still steer a working subagent after it has read 64 earlier messages",
     async () => {
@@ -7522,15 +7569,17 @@ describe.skipIf(!tmuxAvailable())("TUI subagent approvals go to main", () => {
           await session.waitForPane((pane) => pane.includes("SPIKE_E6_READY"), 20_000);
           await showAgent(session, "main");
           arrival.release();
-          await session.waitForText("The approval screen could not open", 30_000);
-          // The hook fails one screen, and the notice appears once.
-          const scrollback = await session.captureFullScrollback();
-          expect(scrollback.split("The approval screen could not open").length - 1).toBe(1);
-          // The subagent reads the reason and asks again. The person answers
-          // that second request with the key, and it is answered normally.
+          // The first approval screen fails, so the subagent reads the reason
+          // and asks again. Answer that second request first so the alternate
+          // screen closes back to main's normal screen before counting notices
+          // in scrollback.
           await session.waitForPane((pane) => pane.includes("spike-e6b.txt"), 30_000);
           await session.sendKeys("1");
           await until("the second write", () => existsSync(join(workspace, "spike-e6b.txt")));
+          // The hook fails one screen, and the notice appears once.
+          await session.waitForText("The approval screen could not open", 30_000);
+          const scrollback = await session.captureFullScrollback();
+          expect(scrollback.split("The approval screen could not open").length - 1).toBe(1);
           expect(readFileSync(join(workspace, "spike-e6b.txt"), "utf8")).toBe("SPIKE_WROTE\n");
           expect(childSawReason).toBe(true);
           expect(existsSync(join(workspace, "spike-e6.txt"))).toBe(false);

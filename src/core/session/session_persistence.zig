@@ -931,6 +931,10 @@ pub const SessionPickerOpen = struct {
         /// The cycle is the one before the newest compaction, which has no
         /// turn yet.
         holds_previous_cycle: bool = false,
+        /// The cycle failed to compact, so `cycle` holds only its newest
+        /// turns, the install says so before them, and Ctrl+O reads nothing
+        /// older.
+        cycle_cut: bool = false,
         /// The session never ran in another workspace, so a saved call's
         /// relative path names a file here.
         ran_only_here: bool = false,
@@ -1055,7 +1059,9 @@ pub const SessionPickerOpen = struct {
                 }
             };
             var visitor = Visitor{ .task = self };
-            self.holds_previous_cycle = try session.visitHistorySinceCompaction(alloc, &visitor);
+            const visit = try session.visitHistorySinceCompaction(alloc, &visitor);
+            self.holds_previous_cycle = visit.holds_previous_cycle;
+            self.cycle_cut = visit.cut;
         }
 
         /// Reads the folder the session works in before the open, which
@@ -1961,15 +1967,19 @@ pub const TranscriptArchiveRead = struct {
         back: u32,
         /// The compaction line the cycle opens at, or null at the log's start.
         start: ?session_adapter.LogCursor,
+        /// The compaction line that ends the cycle, or null when it runs to
+        /// the log's end; it bounds the read of a cycle that failed to
+        /// compact.
+        end: ?session_adapter.LogCursor = null,
         /// The transcript's archive generation when the read started: a
         /// compaction, resume, or drop since then makes the read stale.
         generation: u64,
     };
 
-    /// Once the read runs, its thread owns `turns`, `damaged`, `failure`,
-    /// and `read_ns` until `done`: the input loop reads them only after the
-    /// task's await (`completed`, `reapRetired`, `deinit`). The loop owns the
-    /// rest, and `request` never changes after `start`; `done` and
+    /// Once the read runs, its thread owns `turns`, `damaged`, `cut`,
+    /// `failure`, and `read_ns` until `done`: the input loop reads them only
+    /// after the task's await (`completed`, `reapRetired`, `deinit`). The loop
+    /// owns the rest, and `request` never changes after `start`; `done` and
     /// `cancel_requested` are the two sides' sync points. A cancel that
     /// retires a running read touches only what the loop owns.
     pub const Task = struct {
@@ -1986,6 +1996,9 @@ pub const TranscriptArchiveRead = struct {
         turns: std.ArrayList(types.HistoryTurn) = .empty,
         /// Reading stopped at a damaged line, so turns are missing.
         damaged: bool = false,
+        /// The cycle failed to compact, so `turns` holds only its newest
+        /// turns, and the page says so before them.
+        cut: bool = false,
         failure: ?anyerror = null,
         /// The main thread's replay of the turns read, which runs a few
         /// turns per loop turn so no frame waits for the whole cycle. The
@@ -2020,9 +2033,13 @@ pub const TranscriptArchiveRead = struct {
                     if (comptime builtin.is_test) ArchiveReadHold.pauseInAppend();
                     visitor.task.turns.appendAssumeCapacity(try types.dupeHistoryTurn(alloc, turn));
                 }
+
+                pub fn cycleCut(visitor: *@This()) !void {
+                    visitor.task.cut = true;
+                }
             };
             var visitor = Visitor{ .task = self };
-            self.damaged = self.reader.visitHistoryCycle(alloc, self.request.start, &visitor) catch |err| blk: {
+            self.damaged = self.reader.visitHistoryCycle(alloc, .{ .start = self.request.start, .end = self.request.end }, &visitor) catch |err| blk: {
                 self.failure = err;
                 break :blk false;
             };
@@ -4369,10 +4386,19 @@ test "a closed agent's finalize that still runs holds the theme from the handed-
     try std.testing.expectEqual(@as(usize, 1), handedOffTasksForTest());
     try std.testing.expect(handedOffHoldsTheme());
 
+    var seen = hand_off.tasksEnded();
+    // Another task's end, or a spurious wake, can end a wait before this
+    // task's end, so the test waits again until the task is done.
+    hand_off.noteTaskEnded();
     held.release();
-    const seen = hand_off.tasksEnded();
-    if (!task.done.load(.acquire)) hand_off.waitForTaskEnd(seen, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
-    try std.testing.expect(task.done.load(.acquire));
+    const task_end_timeout_ms: i64 = 10_000;
+    const deadline_ms = io_mod.awakeMilliTimestamp() + task_end_timeout_ms;
+    while (!task.done.load(.acquire)) {
+        const left_ms = deadline_ms - io_mod.awakeMilliTimestamp();
+        if (left_ms <= 0) return error.TestHandedOffTaskDidNotEnd;
+        hand_off.waitForTaskEnd(seen, .{ .duration = .{ .raw = .fromMilliseconds(left_ms), .clock = .awake } });
+        seen = hand_off.tasksEnded();
+    }
     // Its worker ended: the theme is free before the loop frees the task.
     try std.testing.expect(!handedOffHoldsTheme());
     awaitHandedOffTasks(null);
@@ -4722,14 +4748,48 @@ fn startHeldTitleRequest() !*session_title_generation.Task {
     return task;
 }
 
+/// A title load for a test whose title requests hold until it lets them go.
+/// A test defers `end` right after `begin`.
+const HeldTitles = struct {
+    load: TitleGenerationLoad = .{},
+
+    fn begin() HeldTitles {
+        CloseTestHold.arm();
+        return .{};
+    }
+
+    /// Lets the held requests go and ends the load, then awaits what it
+    /// handed off, so no request outlives its test on any path.
+    fn end(self: *HeldTitles) void {
+        CloseTestHold.letGo();
+        self.load.deinit();
+        awaitHandedOffTasks(null);
+    }
+};
+
+test "a title test that fails while its request holds still awaits the request it handed off" {
+    if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
+    const FailsWhileHeld = struct {
+        fn run() !void {
+            var held: HeldTitles = .begin();
+            defer held.end();
+            held.load.start(try startHeldTitleRequest());
+            CloseTestHold.waitInside();
+            return error.TestFailedWhileHeld;
+        }
+    };
+    // So a failure here leaves no task for the tests after this one.
+    defer awaitHandedOffTasks(null);
+    try std.testing.expectError(error.TestFailedWhileHeld, FailsWhileHeld.run());
+    try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
+}
+
 test "closing an agent while its title request runs returns at once, and the request goes once it ended" {
     if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
-    var titles: TitleGenerationLoad = .{};
-    defer titles.deinit();
-    defer awaitHandedOffTasks(null);
-    defer CloseTestHold.letGo();
+    var held: HeldTitles = .begin();
+    defer held.end();
+    const titles = &held.load;
 
-    CloseTestHold.arm();
     titles.start(try startHeldTitleRequest());
     CloseTestHold.waitInside();
 
@@ -4749,12 +4809,10 @@ test "closing an agent while its title request runs returns at once, and the req
 
 test "the person's own title drops a running bare /rename at once, and the request goes once it ended" {
     if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
-    var titles: TitleGenerationLoad = .{};
-    defer titles.deinit();
-    defer awaitHandedOffTasks(null);
-    defer CloseTestHold.letGo();
+    var held: HeldTitles = .begin();
+    defer held.end();
+    const titles = &held.load;
 
-    CloseTestHold.arm();
     titles.startRename(try startHeldTitleRequest());
     CloseTestHold.waitInside();
 
@@ -4774,12 +4832,10 @@ test "the person's own title drops a running bare /rename at once, and the reque
 
 test "a new title request drops the running one at once, and that request goes once it ended" {
     if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
-    var titles: TitleGenerationLoad = .{};
-    defer titles.deinit();
-    defer awaitHandedOffTasks(null);
-    defer CloseTestHold.letGo();
+    var held: HeldTitles = .begin();
+    defer held.end();
+    const titles = &held.load;
 
-    CloseTestHold.arm();
     titles.start(try startHeldTitleRequest());
     CloseTestHold.waitInside();
     const unstarted = try session_title_generation.Task.create(.{

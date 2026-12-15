@@ -9,11 +9,12 @@
 // every reply the model knows: a rotated refresh token or none, a usable,
 // missing, overflowing, zero, or negative lifetime, the same account or
 // another, and a save that works or fails because the auth file was made
-// read-only. For Grok the fake user-info endpoint also answers 503, with a
-// rotation or without and with a save that works or fails. Two more ask runs
-// start from the smallest i64. A save that fails once and then works is the
-// model's too, but a run cannot make one: the unit tests in
-// src/core/auth/grok_oauth.zig cover it.
+// read-only, and a missing or zero-or-less lifetime with a save that fails.
+// For Grok the fake user-info endpoint also answers 503, with a rotation or
+// without and with a save that works or fails. Two more ask runs start from
+// the smallest i64. A save that fails once and then works is the model's too,
+// but a run cannot make one: the unit tests in src/core/auth/grok_oauth.zig
+// and chatgpt_oauth.zig cover it.
 //
 // Each MCP run is one `fx mcp show fixture --json` on a fresh profile whose
 // saved MCP login has a chosen expires_at_ms and skew_ms, both at the edges of
@@ -31,9 +32,10 @@
 // also replays them through the model of fx before the subscription fix
 // (ClearAtTake and Saturating FALSE, SendAdd "plain"), the model of fx before
 // the MCP fix (SendAdd "plain"), the model of fx before Grok asked
-// src/core/auth/plan.zig (GrokPlan FALSE), and the model of fx before Grok
+// src/core/auth/plan.zig (GrokPlan FALSE), the model of fx before Grok
 // checked the lifetime first (LifetimeFirst and KeepRotatedOnFailedSave
-// FALSE), which must each reject them.
+// FALSE), and the model of fx before Codex asked plan.zig (CodexPlan FALSE),
+// which must each reject them.
 //
 // fx runs only through `env -i` with every variable written out: a temporary
 // HOME and FX_HOME, FX_DISABLE_KEYCHAIN=1, FX_SOUND=0, the fake endpoints, and
@@ -148,11 +150,11 @@ function cases(): Case[] {
       replies.push({ rotated, lifetime: "overflow", account: "same", save: "ok", userinfo: "ok" });
       replies.push({ rotated, lifetime: "nonpositive", account: "same", save: "ok", userinfo: "ok" });
       replies.push({ rotated, lifetime: "ok", account: "changed", save: "ok", userinfo: "ok" });
+      replies.push({ rotated, lifetime: "missing", account: "same", save: "fail", userinfo: "ok" });
+      replies.push({ rotated, lifetime: "nonpositive", account: "same", save: "fail", userinfo: "ok" });
       if (provider === "grok") {
         replies.push({ rotated, lifetime: "ok", account: "same", save: "ok", userinfo: "temporary" });
         replies.push({ rotated, lifetime: "ok", account: "same", save: "fail", userinfo: "temporary" });
-        replies.push({ rotated, lifetime: "missing", account: "same", save: "fail", userinfo: "ok" });
-        replies.push({ rotated, lifetime: "nonpositive", account: "same", save: "fail", userinfo: "ok" });
       }
     }
     for (const reply of replies) {
@@ -625,24 +627,28 @@ function observedModule(observations: Observation[]): string {
 }
 
 // The model the runs are replayed through: the design, or fx as it was.
-type Model = "design" | "before-pr" | "before-mcp-fix" | "before-plan" | "before-lifetime-first";
+type Model = "design" | "before-pr" | "before-mcp-fix" | "before-plan" | "before-lifetime-first" | "before-codex-plan";
 type Flag = "TRUE" | "FALSE";
-const MODELS: Record<Model, { fixed: Flag; sendAdd: string; grokPlan: Flag; lifetimeFirst: Flag }> = {
-  design: { fixed: "TRUE", sendAdd: "saturate", grokPlan: "TRUE", lifetimeFirst: "TRUE" },
-  "before-pr": { fixed: "FALSE", sendAdd: "plain", grokPlan: "TRUE", lifetimeFirst: "TRUE" },
+type ModelFlags = { fixed: Flag; sendAdd: string; grokPlan: Flag; lifetimeFirst: Flag; codexPlan: Flag };
+const DESIGN: ModelFlags = { fixed: "TRUE", sendAdd: "saturate", grokPlan: "TRUE", lifetimeFirst: "TRUE", codexPlan: "TRUE" };
+const MODELS: Record<Model, ModelFlags> = {
+  design: DESIGN,
+  "before-pr": { ...DESIGN, fixed: "FALSE", sendAdd: "plain" },
   // fx before the MCP fix: the subscription logins were fixed.
-  "before-mcp-fix": { fixed: "TRUE", sendAdd: "plain", grokPlan: "TRUE", lifetimeFirst: "TRUE" },
+  "before-mcp-fix": { ...DESIGN, sendAdd: "plain" },
   // fx before a Grok refresh asked src/core/auth/plan.zig whether to keep the login.
-  "before-plan": { fixed: "TRUE", sendAdd: "saturate", grokPlan: "FALSE", lifetimeFirst: "TRUE" },
+  "before-plan": { ...DESIGN, grokPlan: "FALSE" },
   // fx before a Grok refresh checked the lifetime before it took the rotated
   // token, and before a failed save kept the rotated token.
-  "before-lifetime-first": { fixed: "TRUE", sendAdd: "saturate", grokPlan: "TRUE", lifetimeFirst: "FALSE" },
+  "before-lifetime-first": { ...DESIGN, lifetimeFirst: "FALSE" },
+  // fx before a Codex refresh asked plan.zig whether to keep the login.
+  "before-codex-plan": { ...DESIGN, codexPlan: "FALSE" },
 };
 
 async function runTrace(observations: Observation[], model: Model, parent: string): Promise<{ verdict: Verdict; dir: string }> {
   const dir = mkdtempSync(join(parent, `trace-${model}-`));
   writeFileSync(join(dir, "SubscriptionRefreshObserved.tla"), observedModule(observations));
-  const { fixed, sendAdd, grokPlan, lifetimeFirst } = MODELS[model];
+  const { fixed, sendAdd, grokPlan, lifetimeFirst, codexPlan } = MODELS[model];
   writeFileSync(join(dir, "trace.cfg"), [
     "SPECIFICATION TraceSpec",
     "CONSTANTS",
@@ -654,9 +660,10 @@ async function runTrace(observations: Observation[], model: Model, parent: strin
     "    Now = 60",
     `    ClearAtTake = ${fixed}`,
     `    Saturating = ${fixed}`,
-    "    SignOutBadReply = TRUE",
+    "    ClearOnRefusal = TRUE",
     "    SaveRotated = TRUE",
     `    GrokPlan = ${grokPlan}`,
+    `    CodexPlan = ${codexPlan}`,
     "    KeepRotated = TRUE",
     `    LifetimeFirst = ${lifetimeFirst}`,
     `    KeepRotatedOnFailedSave = ${lifetimeFirst}`,
@@ -736,6 +743,7 @@ async function main(): Promise<number> {
       ["before-mcp-fix", "fx before the MCP fix"],
       ["before-plan", "fx before Grok asked plan.zig"],
       ["before-lifetime-first", "fx before Grok checked the lifetime before the take"],
+      ["before-codex-plan", "fx before Codex asked plan.zig"],
     ] as const;
     for (const [model, name] of older) {
       const old = await runTrace(observations, model, out);

@@ -19,6 +19,7 @@ const trace = @import("trace.zig");
 const records = @import("records.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const json_decode = @import("../shared/json_decode.zig");
+const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -295,6 +296,28 @@ fn isPayload(summary: []const u8) bool {
 /// raw turns and older checkpoints are no longer part of the context.
 pub fn replacesPriorContext(summary: []const u8) bool {
     return isPayload(summary) or std.mem.startsWith(u8, summary, legacy_handoff_open);
+}
+
+/// The index of the summary where the context of `history` starts: the
+/// newest one that stands in for everything before it, or, when none does,
+/// the oldest one, which a session saved before such checkpoints starts
+/// with. Null without a summary. A later summary that does not stand in for
+/// the turns before it, such as the note an open adds for the turns it left
+/// out of a cycle that failed to compact, is read beside this one and never
+/// takes its place.
+pub fn contextStart(history: []const types.HistoryTurn) ?usize {
+    var oldest: ?usize = null;
+    var index = history.len;
+    while (index > 0) {
+        index -= 1;
+        const entry = switch (history[index]) {
+            .compacted_summary => |entry| entry,
+            .assistant, .interrupted => continue,
+        };
+        if (replacesPriorContext(entry.summary)) return index;
+        oldest = index;
+    }
+    return oldest;
 }
 
 /// Checkpoints written by the previous compactor name a state file in the

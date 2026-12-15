@@ -670,7 +670,7 @@ fn loadPreferredSource(
         },
         .google_subscription => switch (mode) {
             .stored => loadStoredGoogleCredential(alloc),
-            .refresh_if_needed => loadGoogleCredential(alloc, transport, .if_needed),
+            .refresh_if_needed => loadGoogleCredential(alloc, transport, .if_needed, null),
         },
         .vercel_oidc_token,
         .ai_gateway_api_key,
@@ -697,7 +697,7 @@ pub fn loadSource(
         .chatgpt_subscription => loadChatGptCredential(alloc, transport, .if_needed),
         .grok_subscription => loadGrokCredential(alloc, transport, .if_needed),
         .gemini_api_key => loadGeminiApiKeyCredential(alloc),
-        .google_subscription => loadGoogleCredential(alloc, transport, .if_needed),
+        .google_subscription => loadGoogleCredential(alloc, transport, .if_needed, null),
         .host_managed, .configured => null,
     };
 }
@@ -997,9 +997,10 @@ fn loadGoogleCredential(
     alloc: std.mem.Allocator,
     transport: oauth_transport.Provider,
     mode: google_oauth.RefreshMode,
+    expected_account: ?[]const u8,
 ) !?Credential {
     try requireSourceStorage(.google_subscription);
-    var access = (try google_oauth.loadAccess(alloc, transport, mode)) orelse return null;
+    var access = (try google_oauth.loadAccess(alloc, transport, mode, expected_account)) orelse return null;
     defer access.deinit(alloc);
     const token = access.access_token;
     access.access_token = &.{};
@@ -1014,7 +1015,7 @@ fn loadGoogleCredential(
 }
 
 fn loadStoredGoogleCredential(alloc: std.mem.Allocator) !?Credential {
-    return loadGoogleCredential(alloc, oauth_transport.unavailable_provider, .stored);
+    return loadGoogleCredential(alloc, oauth_transport.unavailable_provider, .stored, null);
 }
 
 fn nonEmptyEnvValue(name: []const u8) ?[]const u8 {
@@ -1102,13 +1103,26 @@ pub fn refreshGrokCredential(
 
 /// Refreshes the saved Google plan login after Gemini rejected `rejected_token`.
 /// Null forces a refresh of the active account regardless of its current token.
+/// With `expected_account`, the active account read inside `google-auth.lock`
+/// must be that one, or it fails with `error.GoogleAccountChanged`.
 pub fn refreshGoogleCredential(
     alloc: std.mem.Allocator,
     transport: oauth_transport.Provider,
     rejected_token: ?[]const u8,
+    expected_account: ?[]const u8,
 ) !?Credential {
     const mode: google_oauth.RefreshMode = if (rejected_token) |token| .{ .replace_rejected = token } else .force;
-    return loadGoogleCredential(alloc, transport, mode);
+    return loadGoogleCredential(alloc, transport, mode, expected_account);
+}
+
+/// Loads the saved Google plan login, refreshing it when due, for a caller
+/// that holds `expected_account`'s login (`refreshGoogleCredential`).
+pub fn loadGoogleCredentialForAccount(
+    alloc: std.mem.Allocator,
+    transport: oauth_transport.Provider,
+    expected_account: ?[]const u8,
+) !?Credential {
+    return loadGoogleCredential(alloc, transport, .if_needed, expected_account);
 }
 
 fn refreshFxLoginCredentialLocked(
@@ -2599,21 +2613,32 @@ test "a successful fx login refresh reply without its token fields keeps the ses
 
 test "an fx login refresh that rotates the token but gives an unusable lifetime keeps the session with the rotated token" {
     const alloc = std.testing.allocator;
-    var fixture = try ExpiredFxLoginFixture.install(alloc);
-    defer fixture.deinit();
-    var refresh = FxLoginRefreshProbe{
-        .token_body = "{\"access_token\":\"fxsentinel-l1g7-6-new-access\",\"refresh_token\":\"fxsentinel-l1g7-7-rotated-refresh\",\"expires_in\":-1,\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"}",
+    const rotated = "{\"access_token\":\"fxsentinel-l1g7-6-new-access\",\"refresh_token\":\"fxsentinel-l1g7-7-rotated-refresh\",\"scope\":\"openid offline_access\",\"token_type\":\"Bearer\"";
+    // No lifetime, zero, below zero, one whose milliseconds overflow, null,
+    // and one that is no integer.
+    const replies = [_][]const u8{
+        rotated ++ "}",
+        rotated ++ ",\"expires_in\":0}",
+        rotated ++ ",\"expires_in\":-1}",
+        rotated ++ ",\"expires_in\":9223372036854775807}",
+        rotated ++ ",\"expires_in\":null}",
+        rotated ++ ",\"expires_in\":\"3600\"}",
     };
+    for (replies) |reply| {
+        var fixture = try ExpiredFxLoginFixture.install(alloc);
+        defer fixture.deinit();
+        var refresh = FxLoginRefreshProbe{ .token_body = reply };
 
-    try std.testing.expectError(
-        error.InvalidOAuthResponse,
-        refreshFxLoginCredential(alloc, refresh.provider(), null),
-    );
-    var persisted = (try oauth_session.load(alloc)) orelse return error.TestExpectedSavedLogin;
-    defer persisted.deinit(alloc);
-    try std.testing.expectEqualStrings("fxsentinel-l1g7-7-rotated-refresh", persisted.refresh_token);
-    try std.testing.expectEqualStrings("access", persisted.access_token);
-    try std.testing.expectEqualStrings("team-id", persisted.team_id.?);
+        try std.testing.expectError(
+            error.InvalidOAuthResponse,
+            refreshFxLoginCredential(alloc, refresh.provider(), null),
+        );
+        var persisted = (try oauth_session.load(alloc)) orelse return error.TestExpectedSavedLogin;
+        defer persisted.deinit(alloc);
+        try std.testing.expectEqualStrings("fxsentinel-l1g7-7-rotated-refresh", persisted.refresh_token);
+        try std.testing.expectEqualStrings("access", persisted.access_token);
+        try std.testing.expectEqualStrings("team-id", persisted.team_id.?);
+    }
 }
 
 test "an fx login refresh keeps the saved login when durable replacement fails" {
@@ -2667,7 +2692,7 @@ test "an fx login refresh whose first save fails keeps the login with the rotate
     try expectIssuerFailure("step=save err=CredentialRefreshNotSaved", "login_deleted=false");
 }
 
-test "an fx login refresh whose save and delete both fail says the login was not deleted" {
+test "an fx login refresh whose every save fails says the login was not deleted" {
     const alloc = std.testing.allocator;
     var fixture = try ExpiredFxLoginFixture.install(alloc);
     defer fixture.deinit();
@@ -3049,7 +3074,7 @@ test "google provider prefers plan login over GEMINI_API_KEY and never falls bac
     };
     var probe = RefreshProbe{};
     {
-        var refreshed = (try refreshGoogleCredential(alloc, .{ .context = &probe, .execute_fn = RefreshProbe.execute }, "ya29.live-plan-token")).?;
+        var refreshed = (try refreshGoogleCredential(alloc, .{ .context = &probe, .execute_fn = RefreshProbe.execute }, "ya29.live-plan-token", null)).?;
         defer refreshed.deinit(alloc);
         try std.testing.expectEqual(@as(usize, 1), probe.calls);
         try std.testing.expectEqual(Source.google_subscription, refreshed.source);

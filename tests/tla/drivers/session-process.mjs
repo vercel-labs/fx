@@ -13,7 +13,7 @@
 import { parentPort, workerData } from "node:worker_threads";
 import { sharedSet } from "./shared-set.mjs";
 
-const { w, liveBuffer, announcedBuffer, tool, toolFlags, runsAhead, durabilityKind, leaseMs, streamQuietMs, backend, addon, wasm, hooks } = workerData;
+const { w, liveBuffer, announcedBuffer, tool, toolFlags, runsAhead, durabilityKind, leaseMs, leaseLagMs, streamQuietMs, backend, addon, wasm, hooks } = workerData;
 // Set before libfx loads, which keeps a set it finds.
 globalThis[Symbol.for("libfx.liveHolders")] = sharedSet(liveBuffer);
 const announced = sharedSet(announcedBuffer);
@@ -128,7 +128,7 @@ const methods = {
       if (!state.frozen) return false;
       renewals.add(entry);
       return true;
-    });
+    }, { lag: (entry) => (entry.k === "lease" ? leaseLagMs : 0) });
     state.writes = writes;
     state.broker = queueWorld?.broker ?? null;
     state.postHeld = postHeld;
@@ -203,6 +203,15 @@ const methods = {
   },
   liveWorkers: () => walk.agent[durableInternals].liveWorkers(),
   leaseStands: ({ sessionId }) => walk.agent[durableInternals].leaseStands(sessionId),
+  // How long the lease that stands on the session has left, or 0 when none
+  // stands. The newest lease is read first, so a renewal that lands between
+  // the two reads only makes the answer shorter.
+  async leaseLeftMs({ sessionId }) {
+    const internals = walk.agent[durableInternals];
+    const lease = await internals.lastLease(sessionId);
+    if (!lease || !(await internals.leaseStands(sessionId))) return 0;
+    return lease.expiresAt - Date.now();
+  },
   stopAtDeadline({ sessionId }) {
     walk.agent[durableInternals].stopAtDeadline(sessionId);
   },
