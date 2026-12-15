@@ -3417,10 +3417,10 @@ test "a bash result is neither stored nor cut a second time: the model reads the
             .gateway_retry_count = 0,
             .gateway_chat_url = "",
             .agent_step_limit = 1,
-            .max_tool_result_bytes = 1024,
             .cancel_flag = &cancel,
             .tool_result_dir = result_dir,
         },
+        1024,
         toolCall("bash_long", "bash", "{}"),
         raw,
     );

@@ -28407,7 +28407,7 @@ test "Session.fork copies results/ only (skipping links) and leaves terminal/ an
         }
     }
 
-    const forked = try source.fork(testing.allocator, .{ .before_turn = 2, .workspace = "/w", .host = .app });
+    const forked = try source.fork(testing.allocator, .{ .at = .{ .before_turn = 2 }, .workspace = "/w", .host = .app });
     defer forked.close();
     try testing.expect(pathExists(&t, &.{ ".fx", results_dir_name, forked.id(), "1.txt" }));
     try testing.expect(pathExists(&t, &.{ ".fx", results_dir_name, forked.id(), "2.txt" }));
