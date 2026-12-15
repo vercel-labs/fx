@@ -1368,6 +1368,20 @@ fn lifecycleLine(alloc: Allocator, text: []const u8) ![]u8 {
     return alloc.print("{s}\n", .{text});
 }
 
+/// Ensures a progress line carries a canonical status marker (`●`) so
+/// compact projection (`entryStatus`) reads plain progress text before
+/// paint, including `fx ask`'s `Running ...` lines.
+fn lifecycleProgressLine(alloc: Allocator, text: []const u8) ![]u8 {
+    const prefix_end = leadingSgrPrefixEnd(text);
+    for ([_][]const u8{ "●", "▪", "■", "⊘", "↻" }) |marker| {
+        if (std.mem.startsWith(u8, text[prefix_end..], marker)) return lifecycleLine(alloc, text);
+    }
+    const body = std.mem.trimStart(u8, text[prefix_end..], " ");
+    const line = try alloc.print("{s}● {s}", .{ text[0..prefix_end], body });
+    defer alloc.free(line);
+    return lifecycleLine(alloc, line);
+}
+
 const LifecycleMarker = struct {
     style: []const u8,
     glyph: []const u8,
@@ -7524,6 +7538,20 @@ pub const TranscriptRuntime = struct {
         return transcript_store.resetVisualEpoch(self, alloc, welcome);
     }
 
+    /// Keep the streamed label until the first execution update replaces it.
+    fn nextLifecycleStartLine(
+        self: *const TranscriptRuntime,
+        alloc: Allocator,
+        record: activity_runtime.ToolPresentationRecord,
+        name: []const u8,
+        mcp_tool: ?types.McpToolName,
+    ) ![]u8 {
+        if (record.phase == .provisional and std.mem.eql(u8, record.tool_name orelse "", name) and !types.isMcpToolName(name)) {
+            return self.shownToolLine(alloc, record.entry_id);
+        }
+        return lifecycleStartLine(alloc, name, mcp_tool);
+    }
+
     fn replacePinnedLifecycleStatus(
         self: *TranscriptRuntime,
         alloc: Allocator,
@@ -7576,7 +7604,7 @@ pub const TranscriptRuntime = struct {
             detail_start.streaming = true;
             const owned_name = try alloc.dupe(u8, name);
             errdefer alloc.free(owned_name);
-            const line = try lifecycleStartLine(alloc, name, mcp_tool);
+            const line = try self.nextLifecycleStartLine(alloc, record.*, name, mcp_tool);
             defer alloc.free(line);
             if (!try self.replacePinnedLifecycleStatus(
                 alloc,
@@ -7680,7 +7708,7 @@ pub const TranscriptRuntime = struct {
                 if (keeps_row) {
                     traceLateLifecycleEvent(alias, "authoritative_started");
                 } else {
-                    const line = try lifecycleStartLine(alloc, tool_name, mcp_tool);
+                    const line = try self.nextLifecycleStartLine(alloc, alias_record, tool_name, mcp_tool);
                     defer alloc.free(line);
                     if (!try self.replacePinnedLifecycleStatus(
                         alloc,
@@ -7725,7 +7753,7 @@ pub const TranscriptRuntime = struct {
             detail_start.command_placement = command_placement;
             const owned_tool_name = try alloc.dupe(u8, tool_name);
             errdefer alloc.free(owned_tool_name);
-            const line = try lifecycleStartLine(alloc, tool_name, mcp_tool);
+            const line = try self.nextLifecycleStartLine(alloc, record.*, tool_name, mcp_tool);
             defer alloc.free(line);
             if (!try self.replacePinnedLifecycleStatus(
                 alloc,
@@ -7797,7 +7825,7 @@ pub const TranscriptRuntime = struct {
             traceLateLifecycleEvent(id, "progress");
             return null;
         }
-        const line = try lifecycleLine(alloc, text);
+        const line = try lifecycleProgressLine(alloc, text);
         defer alloc.free(line);
         if (!try self.replacePinnedLifecycleStatus(
             alloc,
@@ -8088,8 +8116,7 @@ pub const TranscriptRuntime = struct {
                 (detail.command_artifact_handle != null or has_stored_replay))
             {
                 for (self.notebook.command_output_blocks.items, 0..) |block, block_index| {
-                    const same_entry = detail.command_output_entry_id != null and
-                        block.entry_id == detail.command_output_entry_id;
+                    const same_entry = command_output_runtime.commandBlockOwnsDetailOutput(block, detail.*);
                     const same_lifecycle = command_output_runtime.sameLifecycleId(block.lifecycle_id, id);
                     if (same_entry or same_lifecycle) {
                         _ = command_output_runtime.trimFinishedCommandOutputBlock(self, alloc, block_index) catch |err| {
@@ -9154,7 +9181,7 @@ pub const TranscriptRuntime = struct {
         var index = self.notebook.command_output_blocks.items.len;
         while (index > 0) {
             index -= 1;
-            if (self.notebook.command_output_blocks.items[index].entry_id) |entry_id| return entry_id;
+            if (command_output_runtime.commandBlockEntryId(self.notebook.command_output_blocks.items[index])) |entry_id| return entry_id;
         }
         return null;
     }
@@ -10527,12 +10554,15 @@ pub const TranscriptRuntime = struct {
         if (!self.footerCloseResetDecision(input.footer, plan.layout.footer_area, footer_surface_opening, selection, source_rows)) return plan;
         debug_trace.logf("scroll", "footer_close_reset footer_bottom={d} terminal_rows={d} source_visual_rows={d} committed_footer_rows={d} footer_picker_rows={d} footer_banner_rows={d} footer_surface_opening={any}", .{ plan.layout.footer_area.bottom, self.layout.rows, source_rows, self.committed_frame_layout.footer_area.height(), input.footer.picker_rows, input.footer.banner_rows, footer_surface_opening });
         // Pinned by resize_tests.zig "a footer surface closed after transcript growth leaves the composer on the bottom row".
+        const reasons_before_reset = self.render_requests.pendingReasons();
         try self.requestTerminalReset(metrics);
         // This frame paints the reset from the viewport it just anchored, so
-        // that anchor's invalidation belongs to this frame. Left pending, it
-        // would refuse the next frame's append and force a full repaint
-        // (FXC-4207). Every other pending invalidation stays.
-        self.render_requests.dropPendingInvalidation(.{ .reason = .viewport_reanchor, .top = self.owned_top_row, .bottom = self.layout.rows });
+        // the work that anchor asked for is this frame's. Left pending, its
+        // invalidation would refuse the next frame's append (FXC-4207), and
+        // its reasons would draw one more frame that changes nothing
+        // (resize_tests.zig "a frame that paints a footer-close reset leaves
+        // no work for the next frame").
+        self.render_requests.consumeResetWork(reasons_before_reset);
         var reset_input = input;
         reset_input.owned_top = self.owned_top_row;
         return render_engine.frame_fixed_point.solve(Context, ctx, reset_input, prepare_candidate, resolve_candidate);
@@ -11484,10 +11514,25 @@ pub const TranscriptRuntime = struct {
                     receipt.projection_rebase_pending or !recovery_progress_compatible;
                 const recovery_tracks_semantic_progress =
                     receipt.tracks_semantic_progress and source_compatible;
+                const retained_semantic_progress_rows =
+                    if (recovery_progress_compatible and
+                    recovery_tracks_semantic_progress)
+                        receipt.remaining_semantic_progress_rows
+                    else
+                        0;
+                // New rows push rows off the top only past the view the
+                // recovery scrolls from once it pays what it owes, as a
+                // stable frame counts from its view; a row that lands in a
+                // free row scrolls nothing (FXC-3851). That view comes from
+                // the progress, not from the attempt's offset, which can be a
+                // history floor or a view painted at another area height.
                 const growth_rows: u32 = if (recovery_progress_compatible and
                     recovery_tracks_semantic_progress and
                     source_prefix_growth)
-                    target_total_visual_rows - receipt.attempt_total_visual_rows
+                    @min(
+                        target_total_visual_rows - receipt.attempt_total_visual_rows,
+                        target_offset -| (receipt.accepted_visual_offset +| retained_semantic_progress_rows),
+                    )
                 else
                     0;
                 const measured_resize_rebase =
@@ -11501,12 +11546,6 @@ pub const TranscriptRuntime = struct {
                     receipt.remaining_semantic_rows
                 else
                     0;
-                const retained_semantic_progress_rows =
-                    if (recovery_progress_compatible and
-                    recovery_tracks_semantic_progress)
-                        receipt.remaining_semantic_progress_rows
-                    else
-                        0;
                 const candidate_semantic_rows = retained_semantic_rows + growth_rows;
                 const candidate_semantic_progress_rows =
                     retained_semantic_progress_rows + growth_rows;
@@ -14259,6 +14298,16 @@ pub const TranscriptRuntime = struct {
         );
     }
 
+    fn commitCompactToolRows(self: *TranscriptRuntime, rows: []const transcript_blocks.RowProvenance) void {
+        for (rows) |row| {
+            if (row.source != .entry or row.source.entry.projection_part != .group_child) continue;
+            const detail = self.toolDetailPtr(row.source.entry.entry_id) orelse continue;
+            if (detail.origin != .live or detail.compact_row_shown) continue;
+            detail.compact_row_shown = true;
+            derived.noteEntryId(&self.notebook, detail.entry_id);
+        }
+    }
+
     fn recordRenderCommit(
         self: *const TranscriptRuntime,
         before: TranscriptCommitDiagnostic,
@@ -14328,6 +14377,9 @@ pub const TranscriptRuntime = struct {
         self.publication_projection_invalid = !result.is_committed() and transition.retention_identity.publication_entries.len > 0;
         std.debug.assert(transition.target_flow_owner != .borrowed);
         if (commit.stable) {
+            if (transition.body_disposition == .paint and !self.fullTranscriptActive()) {
+                self.commitCompactToolRows(transition.row_provenance);
+            }
             var previous_cache: std.ArrayList(u8) = .empty;
             if (!transition.target_cache_unchanged) {
                 previous_cache = self.notebook.transcript;
@@ -15962,7 +16014,10 @@ pub const TranscriptRuntime = struct {
             }
         }
         const page_id_bounds = snapshotEntryIdBounds(source.entries.items);
-        for (self.notebook.command_output_blocks.items) |block| {
+        const page_block_indices = try alloc.alloc(?usize, self.notebook.command_output_blocks.items.len);
+        defer alloc.free(page_block_indices);
+        @memset(page_block_indices, null);
+        for (self.notebook.command_output_blocks.items, page_block_indices) |block, *page_block_index| {
             if (!snapshotCommandBlockIntersects(
                 source.entries.items,
                 page_id_bounds,
@@ -15972,6 +16027,7 @@ pub const TranscriptRuntime = struct {
                 alloc,
                 &source,
                 block,
+                page_block_index,
             );
             const snapshot_block = &source.command_blocks.items[block_index];
             if (page_id_bounds) |bounds| {
@@ -16003,9 +16059,8 @@ pub const TranscriptRuntime = struct {
         var detail_index: usize = 0;
         while (detail_index < source.details.items.len) : (detail_index += 1) {
             const detail = source.details.items[detail_index];
-            for (self.notebook.command_output_blocks.items) |block| {
-                const same_output_entry = detail.command_output_entry_id != null and
-                    block.entry_id == detail.command_output_entry_id;
+            for (self.notebook.command_output_blocks.items, page_block_indices) |block, *page_block_index| {
+                const same_output_entry = command_output_runtime.commandBlockOwnsDetailOutput(block, detail);
                 const same_lifecycle = if (detail.lifecycle_id) |lifecycle_id|
                     command_output_runtime.sameLifecycleId(
                         block.lifecycle_id,
@@ -16014,7 +16069,7 @@ pub const TranscriptRuntime = struct {
                 else
                     false;
                 if (!same_output_entry and !same_lifecycle) continue;
-                _ = try appendSnapshotCommandBlock(alloc, &source, block);
+                _ = try appendSnapshotCommandBlock(alloc, &source, block, page_block_index);
                 break;
             }
         }
@@ -16268,22 +16323,21 @@ pub const TranscriptRuntime = struct {
         } });
     }
 
+    /// The index of the page's copy of `block`, copied the first time.
+    /// `page_block_index` keeps it by the block's place in the notebook,
+    /// since two blocks can have neither an entry nor a lifecycle.
     fn appendSnapshotCommandBlock(
         alloc: Allocator,
         source: *full_transcript_worker.Source,
         block: CommandOutputBlock,
+        page_block_index: *?usize,
     ) !usize {
-        for (source.command_blocks.items, 0..) |existing, index| {
-            if (existing.entry_id == block.entry_id and
-                command_output_runtime.sameLifecycleId(
-                    existing.lifecycle_id,
-                    block.lifecycle_id,
-                )) return index;
-        }
+        if (page_block_index.*) |index| return index;
         try source.command_blocks.append(
             alloc,
             try full_transcript_worker.cloneCommandBlockForPageSnapshot(alloc, block),
         );
+        page_block_index.* = source.command_blocks.items.len - 1;
         return source.command_blocks.items.len - 1;
     }
 
@@ -18643,6 +18697,25 @@ test "an external clear that overflows the pending ranges still marks the shadow
     try std.testing.expectEqual(@as(u16, 12), runtime.render_requests.shadowStaleFrom());
 }
 
+test "a resize that overflows the pending ranges still asks for a resize frame" {
+    var runtime = TranscriptRuntime{ .layout = invalidationTestLayout(), .owned_top_row = 7 };
+    defer runtime.deinit(std.testing.allocator);
+
+    var i: u8 = 0;
+    while (i < render_engine.paint_plan.max_frame_invalidation_ranges) : (i += 1) {
+        const row: u16 = 7 + i;
+        try runtime.recordFrameInvalidation(.{ .reason = .partial_write, .top = row, .bottom = row });
+    }
+    try std.testing.expect(!runtime.render_requests.hasReason(.resize));
+
+    try runtime.recordFrameInvalidation(.{ .reason = .resize, .top = 9, .bottom = 9 });
+    const pending = runtime.render_requests.pendingInvalidations();
+    try std.testing.expectEqual(@as(u8, 1), pending.len);
+    try std.testing.expectEqual(render_engine.paint_plan.FrameInvalidationReason.partial_write, pending.ranges()[0].reason);
+    try std.testing.expect(runtime.render_requests.hasReason(.resize));
+    try std.testing.expectEqual(@as(u16, 9), runtime.render_requests.shadowStaleFrom());
+}
+
 test "preserved row acknowledgment lowers ownership and viewport boundaries" {
     var runtime = TranscriptRuntime{
         .layout = invalidationTestLayout(),
@@ -20842,4 +20915,135 @@ test "a Ctrl+O page that holds only a pruned range's anchor takes the command's 
         TranscriptRuntime.snapshotEntryIdBounds(page),
         runtime.notebook.command_output_blocks.items[0],
     ));
+}
+
+fn testStartCommand(runtime: *TranscriptRuntime, alloc: Allocator, id: types.ToolLifecycleId) !void {
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "run_command",
+        .activity_kind = .command,
+        .arguments_json = "{\"command\":\"printf demo\"}",
+    } });
+}
+
+test "a command whose lines were all pruned before it ended keeps its pruned range's anchor as its entry" {
+    // #6466's deep review: the seal took the block's entry only from its
+    // source entries, so the block and its detail kept none.
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const id = types.ToolLifecycleId{ .turn_id = 4, .call_id = "command-sealed" };
+    try testStartCommand(&runtime, alloc, id);
+    const anchor_index = try testPruneEveryCommandOutputLine(&runtime, alloc, id);
+    const anchor = runtime.notebook.entries.items[anchor_index].id();
+
+    var metrics: Metrics = .{};
+    try runtime.flushCommandOutputSummaryForLifecycle(alloc, &metrics, test_command_output_styles, id, true);
+    try std.testing.expectEqual(@as(?u32, anchor), runtime.notebook.command_output_blocks.items[0].entry_id);
+    const status_entry_id = runtime.toolActivityRecord(id).?.entry_id;
+    try std.testing.expectEqual(@as(?u32, anchor), runtime.toolDetailForEntry(status_entry_id).?.command_output_entry_id);
+}
+
+test "the latest command output entry of a command whose lines are all pruned is its pruned range's anchor" {
+    // #6466's deep review: the lookup read only the block's own entry.
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const anchor_index = try testPruneEveryCommandOutputLine(&runtime, alloc, null);
+    try std.testing.expectEqual(@as(?u32, runtime.notebook.entries.items[anchor_index].id()), runtime.latestCommandOutputEntryId());
+}
+
+test "a Ctrl+O page keeps two commands that no lifecycle owns and whose lines are all pruned" {
+    // #6466's deep review: the page took two blocks with no entry and no
+    // lifecycle as one block.
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    for (0..2) |_| {
+        const anchor = try runtime.appendRawBytesEntryClassified(alloc, try alloc.dupe(u8, "│ … 1 line more"), .command_output);
+        var block = CommandOutputBlock{ .total_lines = 1 };
+        errdefer block.deinit(alloc);
+        try block.pruned_ranges.append(alloc, .{ .anchor_entry_id = anchor, .start_record = 0, .end_record = 1 });
+        try runtime.notebook.command_output_blocks.append(alloc, block);
+    }
+
+    var source = try runtime.snapshotFullTranscriptPage(.{
+        .content_revision = runtime.notebook.full_transcript_content_revision,
+        .cols = 80,
+        .anchor = .tail,
+    }, null, null);
+    defer source.deinit(std.heap.c_allocator);
+    try std.testing.expectEqual(@as(usize, 2), runtime.notebook.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 2), source.command_blocks.items.len);
+}
+
+test "a command detail that names a pruned range's anchor as its output gives the block its process row" {
+    // #6466's deep review: the match read only the block's own entry.
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const id = types.ToolLifecycleId{ .turn_id = 5, .call_id = "command-exit" };
+    try testStartCommand(&runtime, alloc, id);
+    const anchor_index = try testPruneEveryCommandOutputLine(&runtime, alloc, null);
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = id,
+        .outcome = .{ .kind = .completed, .summary = "Ran printf demo" },
+        .result_memory = .{ .command_process_presentation = .{ .exit_code = 7 } },
+    } });
+    runtime.attachCommandOutputEntryForLifecycle(id, runtime.notebook.entries.items[anchor_index].id());
+
+    const block = runtime.notebook.command_output_blocks.items[0];
+    try std.testing.expectEqual(@as(?types.ToolLifecycleId, null), block.lifecycle_id);
+    try std.testing.expectEqual(
+        @as(?types.CommandProcessPresentation, .{ .exit_code = 7 }),
+        command_output_runtime.processPresentationForBlock(&runtime, block),
+    );
+}
+
+test "a Ctrl+O page with a command detail takes the block whose pruned range's anchor the detail names" {
+    // #6466's deep review: the match read only the block's own entry.
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const id = types.ToolLifecycleId{ .turn_id = 6, .call_id = "command-page" };
+    try testStartCommand(&runtime, alloc, id);
+    const anchor_index = try testPruneEveryCommandOutputLine(&runtime, alloc, null);
+    runtime.attachCommandOutputEntryForLifecycle(id, runtime.notebook.entries.items[anchor_index].id());
+    const status_entry_id = runtime.toolActivityRecord(id).?.entry_id;
+    var status_index: usize = 0;
+    while (runtime.notebook.entries.items[status_index].id() != status_entry_id) status_index += 1;
+
+    var source = try runtime.snapshotEntryRange(.{
+        .content_revision = runtime.notebook.full_transcript_content_revision,
+        .cols = 80,
+        .anchor = .tail,
+    }, .{ .start = status_index, .end = status_index + 1 }, null, null);
+    defer source.deinit(std.heap.c_allocator);
+    try std.testing.expectEqual(@as(usize, 1), source.details.items.len);
+    try std.testing.expectEqual(@as(usize, 1), source.command_blocks.items.len);
+}
+
+test "a finished command with a stored copy trims the block whose live entry its detail names" {
+    // #6466's deep review: the match read only the block's own entry.
+    const alloc = std.testing.allocator;
+    var runtime = testCommandOutputRuntime();
+    defer runtime.deinit(alloc);
+    const id = types.ToolLifecycleId{ .turn_id = 7, .call_id = "command-trim" };
+    try testStartCommand(&runtime, alloc, id);
+    var metrics: Metrics = .{};
+    try runtime.writeCommandOutputChunk(alloc, &metrics, test_command_output_styles, .stdout, "1\n2\n3\n4\n5\n6\n7\n8\n", true);
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = id,
+        .outcome = .{ .kind = .completed, .summary = "Ran printf demo" },
+        .command_artifact_handle = "fx-command-trim.log",
+    } });
+    const block = &runtime.notebook.command_output_blocks.items[0];
+    try std.testing.expectEqual(@as(?types.ToolLifecycleId, null), block.lifecycle_id);
+    try std.testing.expect(!block.tail_trimmed);
+    runtime.attachCommandOutputEntryForLifecycle(id, command_output_runtime.commandBlockEntryId(block.*).?);
+
+    var resolved: ?[]u8 = null;
+    runtime.settleToolDetailAfterTerminal(alloc, runtime.toolActivityRecord(id).?.entry_id, id, .command, null, &resolved);
+    try std.testing.expect(runtime.notebook.command_output_blocks.items[0].tail_trimmed);
 }

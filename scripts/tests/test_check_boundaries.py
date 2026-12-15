@@ -38,14 +38,16 @@ FRONT_DOORS = {
     "indexer": ("src/core/indexer", "indexer.zig"),
     "live-steering": ("src/core/live_steering", "live_steering.zig"),
     "recovery": ("src/core/recovery", "recovery.zig"),
+    "session-usage": ("src/core/session_usage", "session_usage.zig"),
+    "task-snapshot": ("src/core/task_snapshot", "task_snapshot.zig"),
     "team-readiness": ("src/core/team_readiness", "team_readiness.zig"),
     "tool-bridge": ("src/core/tool_bridge", "tool_bridge.zig"),
     "transcript-derived": ("src/ui/transcript/derived", "derived.zig"),
 }
 # The boundaries whose files import only std and their own files, and the
 # boundaries that scan their files for I/O.
-OWN_ONLY = ("child-env", "continuation", "hooks", "indexer", "live-steering", "recovery", "team-readiness")
-ACTING = ("continuation", "hooks", "live-steering", "recovery", "team-readiness")
+OWN_ONLY = ("child-env", "continuation", "hooks", "indexer", "live-steering", "recovery", "session-usage", "task-snapshot", "team-readiness")
+ACTING = ("continuation", "hooks", "live-steering", "recovery", "session-usage", "task-snapshot", "team-readiness")
 # The files that the rules name one by one, which every case's tree holds.
 NAMED_FILES = (
     "src/core/workspace/file_index.zig",
@@ -848,6 +850,26 @@ class ScanTests(unittest.TestCase):
                 repo.write({f"{folder}/plain.zig": text})
                 result = repo.check(name)
                 self.assertEqual(0, result.returncode, result.stderr)
+
+    def test_the_session_usage_module_takes_an_allocator_but_makes_no_heap_and_does_no_io(self) -> None:
+        repo = Repo(self)
+        taken = 'const std = @import("std");\npub fn decode(arena: std.mem.Allocator) void {\n    _ = arena;\n}\n'
+        formats = 'const std = @import("std");\npub fn format(buffer: []u8) void {\n    var writer: std.Io.Writer = .fixed(buffer);\n    _ = &writer;\n}\n'
+        repo.write({"src/core/session_usage/session_usage.zig": taken, "src/core/session_usage/decimal.zig": formats})
+        result = repo.check("session-usage")
+        self.assertEqual(0, result.returncode, result.stderr)
+        for path, text, line, shown in (
+            ("src/core/session_usage/session_usage.zig", 'const std = @import("std");\nconst heap = std.heap.page_allocator;\n', 2, "const heap = std.heap.page_allocator;"),
+            ("src/core/session_usage/decimal.zig", formats + "fn now() i64 {\n    return std.time.timestamp();\n}\n", 7, "    return std.time.timestamp();"),
+            ("src/core/session_usage/session_usage.zig", 'const std = @import("std");\nfn read(io: std.Io) void {\n    _ = io;\n}\n', 2, "fn read(io: std.Io) void {"),
+            ("src/core/session_usage/decimal.zig", 'const std = @import("std");\nfn open(file: std.Io.File) void {\n    _ = file;\n}\n', 2, "fn open(file: std.Io.File) void {"),
+            ("src/core/session_usage/decimal.zig", 'const std = @import("std");\nconst W = std.Io.Writers;\n', 2, "const W = std.Io.Writers;"),
+        ):
+            with self.subTest(path=path, shown=shown):
+                repo.write({"src/core/session_usage/session_usage.zig": taken, "src/core/session_usage/decimal.zig": formats, path: text})
+                result = repo.check("session-usage")
+                self.assertEqual(1, result.returncode, result.stderr)
+                self.assertIn(f"\n{path}:{line}: {shown}\n".encode(), result.stderr)
 
     def test_the_scan_stops_at_the_first_test_and_skips_comments(self) -> None:
         for name in ACTING:
