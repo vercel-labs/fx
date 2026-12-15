@@ -104,8 +104,8 @@ async function main(): Promise<number> {
     // A case of a bug still open fails until its fix lands: CI leaves it out.
     const open = selected.filter((entry) => entry.openBug);
     selected = selected.filter((entry) => !entry.openBug);
-    console.log(`${changed.length} changed files select ${selected.length + open.length} of ${cases.length} cases`);
-    for (const entry of open) console.log(`skip ${entry.id}: open bug ${entry.openBug}`);
+    console.error(`${changed.length} changed files select ${selected.length + open.length} of ${cases.length} cases`);
+    for (const entry of open) console.error(`skip ${entry.id}: open bug ${entry.openBug}`);
   }
   if (process.argv.includes("--select")) {
     console.log(`cases=${selected.map((entry) => entry.id).join(",")}`);

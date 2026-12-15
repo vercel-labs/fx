@@ -49,12 +49,15 @@ jobs:
           RUN_ALL: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'true' || '' }}
         run: |
           set -euo pipefail
+          # run.ts prints `cases=<ids>` on stdout and why on stderr.
           if [ -n "$RUN_ALL" ]; then
-            bun tests/e2e/real-path-corpus/run.ts --select | tee -a "$GITHUB_OUTPUT"
+            selection="$(bun tests/e2e/real-path-corpus/run.ts --select)"
           else
             base="$(scripts/ci-diff-base.sh)"
-            bun tests/e2e/real-path-corpus/run.ts --select --changed-from "$base" | tee -a "$GITHUB_OUTPUT"
+            selection="$(bun tests/e2e/real-path-corpus/run.ts --select --changed-from "$base")"
           fi
+          echo "$selection"
+          echo "$selection" >> "$GITHUB_OUTPUT"
 
   corpus:
     name: Real-path corpus cases
