@@ -22,6 +22,7 @@ from scripts import check_architecture_lane as lane
 HERE = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
 GOOD_BODY = "Moves one file.\n\nTicket: FXC-1\nKind: move\nSize: 0 bytes, a pure move\n"
+UNIT_TEST_WEIGHTS = '{\n  "run_seconds": {\n    "acp/history_pages": 8.4,\n    "core/flight_recorder": 5.1,\n    "main": 12.0\n  }\n}\n'
 
 
 class GitRepo:
@@ -159,6 +160,30 @@ class KindTests(RepoTestCase):
             text.replace("src/acp/*)", "src/acp/* | src/host/x.zig)").replace("build.zig)", "build.zig | src/journal/s.zig)"),
         )
         self.assertEqual([], pr_rules.kind_problems("move", self.changes(base)))
+
+    def test_a_unit_test_group_renamed_in_its_weights_passes_in_a_move(self) -> None:
+        # scripts/arch-move.py renames a group whose tested files all move to
+        # one new group. A group is a path from src/ with no file extension.
+        self.repo.write("scripts/unit_test_weights.json", UNIT_TEST_WEIGHTS)
+        base = self.repo.commit()
+        renamed = UNIT_TEST_WEIGHTS.replace('"acp/history_pages"', '"protocol/acp"').replace('"main"', '"host/main"')
+        self.repo.write("scripts/unit_test_weights.json", renamed)
+        self.assertEqual([], pr_rules.kind_problems("move", self.changes(base)))
+
+    def test_planted_move_that_changes_a_group_seconds_or_another_key_fails(self) -> None:
+        self.repo.write("scripts/unit_test_weights.json", UNIT_TEST_WEIGHTS)
+        self.repo.write("scripts/other.json", UNIT_TEST_WEIGHTS)
+        base = self.repo.commit()
+        for path, old, new in (
+            ("scripts/unit_test_weights.json", '"core/flight_recorder": 5.1', '"core/recorder": 5.2'),
+            ("scripts/unit_test_weights.json", '"core/flight_recorder"', '"core/flight recorder"'),
+            ("scripts/unit_test_weights.json", '"run_seconds"', '"run_time"'),
+            ("scripts/other.json", '"acp/history_pages"', '"protocol/acp"'),
+        ):
+            with self.subTest(new):
+                self.repo.write(path, UNIT_TEST_WEIGHTS.replace(old, new))
+                self.assertEqual([f"{path}: a move PR changes only path lines"], pr_rules.kind_problems("move", self.changes(base)))
+                self.repo.write(path, UNIT_TEST_WEIGHTS)
 
     def test_planted_move_that_adds_a_word_or_a_pipe_stage_fails(self) -> None:
         text = '  src/acp/*)\n    acp=true ;;\nout=$(cat src/a.txt)\n'
