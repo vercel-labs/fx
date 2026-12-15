@@ -66,8 +66,22 @@ pub fn streamModelCompletion(
         return agent_stream_provider.failResult(error.Cancelled);
     }
     const started_at_ms = io_mod.milliTimestamp();
+    // The trace lists the request while it runs; its network record comes
+    // when it settles.
+    const in_flight = diagnostics.beginInFlight(.{
+        .kind = .model_request,
+        .chat = request_value.trace_ctx.chat,
+        .subagent_id = request_value.trace_ctx.subagent_id,
+        .turn_id = request_value.trace_ctx.turn_id,
+        .step_id = request_value.trace_ctx.step_id,
+        .try_number = request_value.trace_ctx.try_number,
+        .name = request_value.model,
+        .started_at_ms = started_at_ms,
+        .deadline_at_ms = deadlineAtMs(request_value.deadline, started_at_ms),
+    });
+    defer diagnostics.endInFlight(in_flight);
     var observed = if (request_value.observer) |observer| observer.beginModelForTool(request_value.data(), request_value.purpose, request_value.parent_call_id) else null;
-    var observed_events = ObservedEvents{ .upstream = request_value.events, .observed = if (observed) |*call| call else null };
+    var observed_events = ObservedEvents{ .upstream = request_value.events, .observed = if (observed) |*call| call else null, .in_flight = in_flight };
     var admission = InvocationAdmission{
         .attempt_evidence = request_value.attempt_evidence,
         .trace_ctx = request_value.trace_ctx,
@@ -115,14 +129,18 @@ pub fn streamModelCompletion(
 const ObservedEvents = struct {
     upstream: agent_stream_provider.EventSink,
     observed: ?*observation.ModelCall,
+    in_flight: ?diagnostics.InFlightTicket = null,
     /// When the call's first reasoning, text, or tool call arrived.
     first_output_at_ms: ?i64 = null,
     fn emit(raw: *anyopaque, event: agent_stream_provider.Event) void {
         const self: *@This() = @ptrCast(@alignCast(raw));
-        if (isOutput(event)) {
-            if (self.first_output_at_ms == null) self.first_output_at_ms = io_mod.milliTimestamp();
+        const now_ms = io_mod.milliTimestamp();
+        const output = isOutput(event);
+        if (output) {
+            if (self.first_output_at_ms == null) self.first_output_at_ms = now_ms;
             if (self.observed) |call| call.output();
         }
+        diagnostics.inFlightProgress(self.in_flight, now_ms, output);
         self.upstream.emit(event);
     }
 
@@ -217,6 +235,15 @@ fn recordProviderResultMetric(
             break :facts facts;
         },
     );
+}
+
+/// The wall-clock time a request with `deadline` gives up, from the time it
+/// started; 0 for a request with no deadline of its own.
+fn deadlineAtMs(deadline: ?std.Io.Clock.Timestamp, started_at_ms: i64) i64 {
+    const at = deadline orelse return 0;
+    const io = io_mod.getIo();
+    const left_ms = at.raw.toMilliseconds() - std.Io.Clock.now(at.clock, io).toMilliseconds();
+    return started_at_ms + @max(left_ms, 0);
 }
 
 /// Milliseconds from a call's start to its first output, or null when none
