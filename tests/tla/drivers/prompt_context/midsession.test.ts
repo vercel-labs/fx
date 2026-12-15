@@ -32,8 +32,8 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { artifacts, binary, targetHelpers } from "../lib/context";
 import { MID_PROPERTIES, checkRuntime, observe, simulate, timelineMarkdown, type Design, type Family, type RuntimeResult } from "./bridge";
-import { FORGED_RULES, activityLogger, collectMidSession, type CapturedRequest, type MidSessionEvent } from "./scenarios";
-import { RUNTIME_UPDATE, STALE_SHELL_NOTE } from "./bridge";
+import { CLOSED_EDIT_LINE, FORGED_RULES, activityLogger, collectMidSession, type CapturedRequest, type MidSessionEvent } from "./scenarios";
+import { RULES_UPDATE, RUNTIME_UPDATE, STALE_SHELL_NOTE } from "./bridge";
 import { createHash } from "node:crypto";
 
 const helpers = await targetHelpers();
@@ -100,6 +100,10 @@ function carriedRules(requests: CapturedRequest[]) {
 `)),
       updates: conversation.flatMap((m, i) => (messageText(m).includes(RUNTIME_UPDATE)
         ? [{ index: i, role: m.role, count: messageText(m).split(RUNTIME_UPDATE).length - 1, endsWithUpdate: messageText(m).trimEnd().endsWith("</fx-context-update>") }]
+        : [])),
+      editInInstructions: instructions.some((m) => messageText(m).includes(CLOSED_EDIT_LINE)),
+      rulesUpdates: conversation.flatMap((m, i) => (m.role === "user" && messageText(m).includes(RULES_UPDATE)
+        ? [{ index: i, count: messageText(m).split(RULES_UPDATE).length - 1, hasEdit: messageText(m).includes(`+${CLOSED_EDIT_LINE}`) }]
         : [])),
       skillInInstructions: instructions.some((m) => messageText(m).includes(SKILL_TEXT)),
       skills: conversation.flatMap((m, i) => (messageText(m).includes(SKILL_TEXT) ? [{ index: i, role: m.role, count: messageText(m).split(SKILL_TEXT).length - 1 }] : [])),
@@ -211,6 +215,21 @@ async function expectCarriedDesign(model: string, design: Design, events?: reado
     const after = outside[3]!;
     assert.deepEqual(after.updates.map((u) => [u.index, u.role, u.count]), [[changed.lastUserIndex, "user", 1]], `${model}: the next turn moved or repeated the update`);
   }
+  if (events === undefined || events.includes("closed_edit")) {
+    // The person edited AGENTS.md while fx was closed. The resumed process
+    // sends the instructions the session sent first (checked above for every
+    // session), the resumed turn's own message carries the changed line once,
+    // and the next turn keeps it there and adds none (PromptCache.tla
+    // closed_edit, EditReachesModel).
+    const edited = rules.filter((r) => r.session === 8);
+    assert.equal(edited.length, 4, `${model}: expected the readme turn's two requests and two resumed turns`);
+    for (const r of edited) assert.equal(r.editInInstructions, false, `${model}: request ${r.seq} has the edit in its instructions`);
+    for (const r of edited.slice(0, 2)) assert.deepEqual(r.rulesUpdates, [], `${model}: request ${r.seq} has a rule update before the edit`);
+    const changed = edited[2]!;
+    assert.deepEqual(changed.rulesUpdates.map((u) => [u.index, u.count, u.hasEdit]), [[changed.lastUserIndex, 1, true]], `${model}: the resumed turn's message does not carry the edit once`);
+    const after = edited[3]!;
+    assert.deepEqual(after.rulesUpdates.map((u) => [u.index, u.count]), [[changed.lastUserIndex, 1]], `${model}: the next turn moved or repeated the rule update`);
+  }
   for (const r of rules) assert.equal(r.skillInInstructions, false, `${model}: request ${r.seq} has a named skill's text in its instructions`);
   if (events === undefined || events.includes("skill")) {
     // The naming turn's own message carries the skill's text, once, and the
@@ -271,6 +290,18 @@ test("with GPT-5.6 or later, a resumed turn carries the stale-shell note on its 
 
 test("with fx's default model, a resumed turn carries the stale-shell note on its own message", async () => {
   await expectCarriedDesign("google/gemini-4-neon", "current", ["resume"]);
+}, TIMEOUT);
+
+test("with an Anthropic model, a rule file edited while fx was closed rides on the resumed turn's message and keeps the cached conversation", async () => {
+  await expectCarriedDesign("anthropic/claude-sonnet-5.5", "proposed", ["closed_edit"]);
+}, TIMEOUT);
+
+test("with GPT-5.6 or later, a rule file edited while fx was closed rides on the resumed turn's message and keeps the cached conversation", async () => {
+  await expectCarriedDesign("openai/gpt-6.1-sol", "proposed", ["closed_edit"]);
+}, TIMEOUT);
+
+test("with fx's default model, a rule file edited while fx was closed rides on the resumed turn's message", async () => {
+  await expectCarriedDesign("google/gemini-4-neon", "current", ["closed_edit"]);
 }, TIMEOUT);
 
 test("with an Anthropic model, an agent branch switch rides on the step's tool result and keeps the cached conversation", async () => {
