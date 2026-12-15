@@ -2325,11 +2325,12 @@ fn checkNestedCallWithHookPermission(
     check.permission_review_turn = review_turn;
     const outcome = try tool_admission.requestPermissionOutcome(check.admissionInput(), arena, call, ctx.permission_mode, ctx.session_grants);
     if (!outcome.decision.isDenied() and outcome.tool_failure == null) {
-        check.tool_registry = ctx.tool_registry;
-
+        // A session approval's grants name the call by its permission contract,
+        // which may be only in the fallback registry, so they are kept first.
         if (outcome.decision == .always) {
             try retainNestedAlwaysGrants(check, arena, call, outcome);
         }
+        check.tool_registry = ctx.tool_registry;
         return .{ .allow = check };
     }
     if (outcome.tool_failure orelse outcome.feedback) |message| return .{ .deny = message };
@@ -4872,6 +4873,83 @@ test "bridged web_fetch under a domain deny rule is refused when the bash sessio
         .deny => {},
         .needs_turn => return error.TestExpectedDeny,
     }
+}
+
+test "a session approval of a bridged web_fetch keeps its grant when the bash session's registry lacks web_fetch" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Prompter = struct {
+        alloc: Allocator,
+        grants: std.ArrayList(PermissionGrant) = .empty,
+        requests: usize = 0,
+
+        fn request(
+            raw: *anyopaque,
+            resp_alloc: Allocator,
+            _: permission_request.PermissionRequest,
+            _: ToolCall,
+            _: ?*const @import("../output/diff.zig").FileReview,
+            _: ?[]const PermissionGrant,
+        ) anyerror!permission_request.OwnedPermissionResponse {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.requests += 1;
+            return permission_request.OwnedPermissionResponse.init(resp_alloc, .always, null);
+        }
+
+        fn retain(raw: *anyopaque, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try types.appendPermissionGrantCopy(self.alloc, &self.grants, .{
+                .tool_name = @constCast(tool_name),
+                .target_path = @constCast(target_path),
+                .shell_epoch = shell_epoch,
+            });
+        }
+
+        fn deinit(self: *@This()) void {
+            for (self.grants.items) |grant| types.freePermissionGrant(self.alloc, grant);
+            self.grants.deinit(self.alloc);
+        }
+    };
+    var prompter = Prompter{ .alloc = alloc };
+    defer prompter.deinit();
+    // The registry a TUI or ACP bash session runs in: the advertised tools, without web_fetch.
+    const bash_registry = test_bash_tools.select(true, test_builtin_tools.advertisement_set).registry;
+    var ask_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("web_fetch"),
+        .pattern = @constCast("*"),
+        .action = .ask,
+    }};
+    var rt = TestRuntime{
+        .workspace_root = "/unused",
+        .permission_mode = .ask,
+        .interactive = true,
+        .permission_rules = .{ .rules = &ask_rules },
+        .tool_registry = bash_registry,
+        .nested_tool_registry = test_builtin_tools.registry,
+    };
+    defer rt.deinit(alloc);
+    var ctx = rt.context();
+    ctx.permission_prompter = .{ .context = &prompter, .request_fn = Prompter.request, .retain_grant_fn = Prompter.retain };
+    var state = McpCallBridgeState{ .runtime = ctx, .file_ops = true };
+
+    // "Allow for this session" keeps a grant the call's permission contract names.
+    switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-73", .{ .web_fetch = .{ .url = "https://example.com/page" } })) {
+        .allow => {},
+        .deny, .needs_turn => return error.TestExpectedAllow,
+    }
+    try std.testing.expectEqual(@as(usize, 1), prompter.requests);
+    try std.testing.expectEqual(@as(usize, 1), prompter.grants.items.len);
+    try std.testing.expectEqualStrings("web_fetch", prompter.grants.items[0].tool_name);
+
+    // The kept grant covers the next fetch from the same site, with no new prompt.
+    state.runtime.session_grants = prompter.grants.items;
+    switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-74", .{ .web_fetch = .{ .url = "https://example.com/other" } })) {
+        .allow => {},
+        .deny, .needs_turn => return error.TestExpectedAllow,
+    }
+    try std.testing.expectEqual(@as(usize, 1), prompter.requests);
 }
 
 test "bridged web_search under a deny rule is refused when the bash session's registry lacks web_search" {
