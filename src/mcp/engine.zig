@@ -737,12 +737,15 @@ pub const Engine = struct {
         slot.* = .{ .engine = e, .arena = .init(e.wiping.allocator()), .config = undefined, .gate = .init(gateConfig(e.options.gate, c.transport)) };
         errdefer slot.arena.deinit();
         const a = slot.arena.allocator();
+        // check_alloc_literals: `a` is `slot.arena.allocator()`, the slot's `std.heap.ArenaAllocator`.
         slot.config = .{
             .name = try a.dupe(u8, c.name),
             .transport = switch (c.transport) {
+                // check_alloc_literals: `a` is `slot.arena.allocator()`, the slot's `std.heap.ArenaAllocator`.
                 .stdio => |p| .{ .stdio = .{ .argv = try dupeAll(a, p.argv), .environ_map = if (p.environ_map) |m| try cloneEnv(a, m) else null, .cwd = if (p.cwd) |dir| try a.dupe(u8, dir) else null } },
                 .http => |h| blk: {
                     const headers = try a.alloc(std.http.Header, h.headers.len);
+                    // check_alloc_literals: `a` is `slot.arena.allocator()`, the slot's `std.heap.ArenaAllocator`.
                     for (h.headers, headers) |from, *to| to.* = .{ .name = try a.dupe(u8, from.name), .value = try a.dupe(u8, from.value) };
                     break :blk .{ .http = .{ .url = try a.dupe(u8, h.url), .headers = headers } };
                 },

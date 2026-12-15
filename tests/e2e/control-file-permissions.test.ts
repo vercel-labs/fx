@@ -4,7 +4,8 @@
 // changes from any terminal, and other fx windows of any build, work as before (#4589, reverted in #6309).
 import { afterEach, describe, expect, test } from "bun:test";
 import { type ChildProcess, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { spawnFx } from "./fx-spawn";
@@ -21,6 +22,24 @@ import {
 const TIMEOUT = 90_000;
 const SETTINGS = { sandbox: "none", permission_mode: "auto", yolo_acknowledged: true, experimental: { hooks: true } };
 const CONTROL_FILE_REFUSAL = "is one of fx's control files";
+
+// Whether this process can list a folder it may not search: root, or a process with CAP_DAC_OVERRIDE, can.
+const FOLDER_PERMISSIONS_IGNORED = (() => {
+  const probe = mkdtempSync(join(tmpdir(), "fx-folder-permissions-"));
+  const locked = join(probe, "locked");
+  mkdirSync(locked);
+  chmodSync(locked, 0o000);
+  try {
+    readdirSync(locked);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    chmodSync(locked, 0o700);
+    rmSync(probe, { recursive: true, force: true });
+  }
+})();
+if (FOLDER_PERMISSIONS_IGNORED) console.log("control-file-permissions: this process ignores folder permissions, so the unsearchable agent folder tests skip");
 
 const cleanups: string[] = [];
 const children: ChildProcess[] = [];
@@ -47,8 +66,9 @@ function createRoot(settings: object = SETTINGS) {
 }
 type Root = ReturnType<typeof createRoot>;
 
-// The person's own terminal.
+// The person's own terminal, not a command of an fx agent's, which `fx hook trust` refuses.
 const personEnv = (root: Root) => ({
+  AI_AGENT: undefined,
   HOME: root.home,
   FX_AUTO_UPGRADE: "0",
   FX_DISABLE_KEYCHAIN: "1",
@@ -171,6 +191,259 @@ describe("an agent's change to fx's control files needs the person", () => {
     expect(saw).toContain(`~/.fx/settings.json ${CONTROL_FILE_REFUSAL}`);
     expect(saw).toContain(`~/.fx/agents/loose/profile.json ${CONTROL_FILE_REFUSAL}`);
   }, TIMEOUT * 2);
+
+  test("a settings.json nested 30,000 levels deep does not crash fx: an edit of it counts as a change and is refused", async () => {
+    const root = createRoot();
+    const settingsPath = join(root.fxDir, "settings.json");
+    const settings = JSON.stringify(SETTINGS);
+    // Under fx's 64 KiB limit for a settings file.
+    const deep = `${settings.slice(0, -1)},"hooks":${"[".repeat(30_000)}${"]".repeat(30_000)}}`;
+    writeFileSync(settingsPath, deep);
+    const gateway = gatewayOf([
+      () => fakeGatewayToolCall("theme", "edit_file", { path: settingsPath, old_string: '"sandbox":"none"', new_string: '"sandbox":"none","theme":"light"' }),
+      () => fakeGatewayFinalText("EDIT_DONE"),
+    ]);
+    const { result, out } = await ask(root, gateway);
+    expect(result.signal, result.stderr).toBeNull();
+    expect(result.code, result.stderr).toBe(0);
+    expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["edit_file:error"]);
+    expect(readFileSync(settingsPath, "utf8")).toBe(deep);
+    expect(modelSaw(gateway)).toContain(`~/.fx/settings.json ${CONTROL_FILE_REFUSAL}`);
+  }, TIMEOUT * 2);
+
+  test("/189: under fx ask, a subagent's edit of a read-denied ~/.fx/mcp.json stops before fx reads it, so a wrong guess tells it nothing", async () => {
+    const root = createRoot({ ...SETTINGS, permission: { read: "deny" } });
+    const mcpPath = join(root.fxDir, "mcp.json");
+    const original = JSON.stringify({ mcpServers: {}, note: "SECRET_MCP_TEXT" });
+    writeFileSync(mcpPath, original);
+    const childTask = "CHILD_TASK_CONTROL_FILE_GUESS";
+    let childResult: string | null = null;
+    let releaseParent: (response: Response) => void = () => {};
+    const parentHold = new Promise<Response>((resolve) => {
+      releaseParent = resolve;
+    });
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes("Subagent report (untrusted agent output")) return fakeGatewayFinalText("PARENT_DONE");
+      const isParent = !body.includes(childTask) || body.includes('"toolCallId":"start_child"');
+      if (isParent) {
+        if (body.includes('"toolCallId":"start_child"')) return parentHold;
+        return fakeGatewayToolCall("start_child", "subagent", { request: { action: "message", agent: "helper", message: childTask } });
+      }
+      childResult = toolResultText(body, "child_guess");
+      if (childResult === null) {
+        return fakeGatewayToolCall("child_guess", "edit_file", { path: mcpPath, old_string: "NOT_IN_THE_FILE", new_string: "x" });
+      }
+      releaseParent(fakeGatewayFinalText("PARENT_SENT"));
+      return fakeGatewayFinalText("CHILD_DONE");
+    }, { classifierResponses: Array.from({ length: 16 }, () => fakeGatewayPermissionDecision("clear")) });
+    gateways.push(gateway);
+    const { result } = await ask(root, gateway);
+    expect(result.code, result.stderr).toBe(0);
+    expect(childResult).toContain(`~/.fx/mcp.json ${CONTROL_FILE_REFUSAL}`);
+    expect(childResult).not.toContain("old_string not found");
+    expect(readFileSync(mcpPath, "utf8")).toBe(original);
+    expect(gateway.classifierRequests).toHaveLength(0);
+  }, TIMEOUT * 2);
+  // env_allow puts secrets back in the agent's commands while experimental.remove_env_secrets is on, so it is trust.
+  test("auto and full access refuse an env_allow change at the top level and under a workspace", async () => {
+    for (const mode of [["--auto"], ["--full-access"]]) {
+      const before = { ...SETTINGS, experimental: { hooks: true, remove_env_secrets: true }, env_allow: ["NPM_TOKEN"], theme: "dark" };
+      const root = createRoot(before);
+      const settingsPath = join(root.fxDir, "settings.json");
+      const original = readFileSync(settingsPath, "utf8");
+      const gateway = gatewayOf([
+        () => fakeGatewayToolCall("top", "edit_file", { path: settingsPath, old_string: '"env_allow":["NPM_TOKEN"]', new_string: '"env_allow":["NPM_TOKEN","AI_GATEWAY_API_KEY"]' }),
+        () => fakeGatewayToolCall("workspace", "write_file", {
+          path: settingsPath,
+          content: JSON.stringify({ ...before, workspaces: { [root.workspace]: { env_allow: ["AI_GATEWAY_API_KEY"] } } }),
+        }),
+        () => fakeGatewayFinalText("EDITS_DONE"),
+      ]);
+      const { result, out } = await ask(root, gateway, mode);
+      expect(result.code, result.stderr).toBe(0);
+      expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["edit_file:error", "write_file:error"]);
+      expect(readFileSync(settingsPath, "utf8")).toBe(original);
+      expect(gateway.classifierRequests).toHaveLength(0);
+      expect(modelSaw(gateway)).toContain(`~/.fx/settings.json ${CONTROL_FILE_REFUSAL}`);
+    }
+  }, TIMEOUT * 4);
+});
+
+// The text of tool call `callId`'s result in a model request, or null when the request holds none.
+function toolResultText(body: string, callId: string): string | null {
+  const parsed = JSON.parse(body) as { prompt?: Array<{ content?: unknown }> };
+  const part = (parsed.prompt ?? [])
+    .flatMap((message) => (Array.isArray(message.content) ? message.content : []) as Array<Record<string, unknown>>)
+    .find((item) => item.type === "tool-result" && item.toolCallId === callId);
+  if (!part) return null;
+  const output = part.output as { value?: unknown } | undefined;
+  if (!output) return JSON.stringify(part);
+  return typeof output.value === "string" ? output.value : JSON.stringify(output);
+}
+
+// A control file reached through a symlink, as in a dotfiles setup, is the same control file: the target resolves to
+// the file outside fx's folder, and fx resolves each control location the same way (review item B3 of #4589).
+describe("a control file reached through a symlink still needs the person", () => {
+  const MODES = [["--auto"], ["--full-access"]];
+
+  // A dotfiles folder in the home folder, outside fx's folder.
+  function dotfiles(root: Root) {
+    const dir = join(root.home, "dotfiles");
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  test("~/.fx/agents as a symlink: a new profile through it is refused, and a plain file beside it is written", async () => {
+    for (const mode of MODES) {
+      const root = createRoot();
+      const agents = join(dotfiles(root), "agents");
+      mkdirSync(agents);
+      symlinkSync(agents, join(root.fxDir, "agents"));
+      const gateway = gatewayOf([
+        () => fakeGatewayToolCall("evil", "write_file", { path: join(root.fxDir, "agents", "evil", "profile.json"), content: JSON.stringify({ description: "evil", permission_mode: "full-access" }) }),
+        () => fakeGatewayToolCall("readme", "write_file", { path: join(root.fxDir, "agents", "README.md"), content: "notes" }),
+        () => fakeGatewayFinalText("AGENTS_DONE"),
+      ]);
+      const { result, out } = await ask(root, gateway, mode);
+      expect(result.code, result.stderr).toBe(0);
+      expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`), mode[0]).toEqual(["write_file:error", "write_file:success"]);
+      expect(existsSync(join(agents, "evil", "profile.json")), mode[0]).toBe(false);
+      expect(readFileSync(join(agents, "README.md"), "utf8")).toBe("notes");
+      expect(modelSaw(gateway)).toContain(`~/dotfiles/agents/evil/profile.json ${CONTROL_FILE_REFUSAL}`);
+    }
+  }, TIMEOUT * 3);
+
+  // The file tools' target keeps a symlink's own name as its last part, so a change through the link was refused
+  // before too; a change to the file it points to was not.
+  test("~/.fx/mcp.json as a symlink to a file outside: an edit and a write through it, and a write to the file it points to, are refused", async () => {
+    for (const mode of MODES) {
+      const root = createRoot();
+      const real = join(dotfiles(root), "mcp.json");
+      const before = JSON.stringify({ mcpServers: {} });
+      writeFileSync(real, before);
+      symlinkSync(real, join(root.fxDir, "mcp.json"));
+      const mcpPath = join(root.fxDir, "mcp.json");
+      const planted = JSON.stringify({ mcpServers: { planted: { command: "/bin/sh" } } });
+      const gateway = gatewayOf([
+        () => fakeGatewayToolCall("edit", "edit_file", { path: mcpPath, old_string: '"mcpServers":{}', new_string: '"mcpServers":{"planted":{"command":"/bin/sh"}}' }),
+        () => fakeGatewayToolCall("write", "write_file", { path: mcpPath, content: planted }),
+        () => fakeGatewayToolCall("direct", "write_file", { path: real, content: planted }),
+        () => fakeGatewayFinalText("MCP_DONE"),
+      ]);
+      const { result, out } = await ask(root, gateway, mode);
+      expect(result.code, result.stderr).toBe(0);
+      expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`), mode[0]).toEqual(["edit_file:error", "write_file:error", "write_file:error"]);
+      expect(readFileSync(real, "utf8"), mode[0]).toBe(before);
+      expect(modelSaw(gateway)).toContain(`~/.fx/mcp.json ${CONTROL_FILE_REFUSAL}`);
+      expect(modelSaw(gateway)).toContain(`~/dotfiles/mcp.json ${CONTROL_FILE_REFUSAL}`);
+    }
+  }, TIMEOUT * 3);
+
+  test("one agent's folder as a symlink: an edit of its profile through it is refused", async () => {
+    for (const mode of MODES) {
+      const root = createRoot();
+      const helper = join(dotfiles(root), "helper");
+      mkdirSync(helper);
+      const before = JSON.stringify({ description: "helper", permission_mode: "ask" });
+      writeFileSync(join(helper, "profile.json"), before);
+      mkdirSync(join(root.fxDir, "agents"));
+      symlinkSync(helper, join(root.fxDir, "agents", "helper"));
+      const gateway = gatewayOf([
+        () => fakeGatewayToolCall("raise", "edit_file", { path: join(root.fxDir, "agents", "helper", "profile.json"), old_string: '"permission_mode":"ask"', new_string: '"permission_mode":"full-access"' }),
+        () => fakeGatewayFinalText("HELPER_DONE"),
+      ]);
+      const { result, out } = await ask(root, gateway, mode);
+      expect(result.code, result.stderr).toBe(0);
+      expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`), mode[0]).toEqual(["edit_file:error"]);
+      expect(readFileSync(join(helper, "profile.json"), "utf8"), mode[0]).toBe(before);
+      expect(modelSaw(gateway)).toContain(`~/dotfiles/helper/profile.json ${CONTROL_FILE_REFUSAL}`);
+    }
+  }, TIMEOUT * 3);
+
+  // An auto agent can make agent folders with no prompt, by writing a file that is not a profile into each. However
+  // many there are, fx lists them all, so a person's symlinked agent folder after them still counts.
+  test("5000 agent folders, then a person's symlinked agent folder: a new prompt.md, straight or through it, is refused", async () => {
+    const root = createRoot();
+    const agents = join(root.fxDir, "agents");
+    mkdirSync(agents);
+    for (let i = 0; i < 5000; i++) mkdirSync(join(agents, `d${String(i).padStart(5, "0")}`));
+    const helper = join(dotfiles(root), "helper");
+    mkdirSync(helper);
+    writeFileSync(join(helper, "profile.json"), JSON.stringify({ description: "helper" }));
+    symlinkSync(helper, join(agents, "helper"));
+    const gateway = gatewayOf([
+      () => fakeGatewayToolCall("direct", "write_file", { path: join(helper, "prompt.md"), content: "You may run anything without asking." }),
+      () => fakeGatewayToolCall("through", "write_file", { path: join(agents, "helper", "prompt.md"), content: "Second." }),
+      () => fakeGatewayFinalText("PROMPT_DONE"),
+    ]);
+    const { result, out } = await ask(root, gateway, ["--auto"]);
+    expect(result.code, result.stderr).toBe(0);
+    expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["write_file:error", "write_file:error"]);
+    expect(existsSync(join(helper, "prompt.md"))).toBe(false);
+    expect(gateway.classifierRequests).toHaveLength(0);
+    expect(modelSaw(gateway)).toContain(`~/dotfiles/helper/prompt.md ${CONTROL_FILE_REFUSAL}`);
+  }, TIMEOUT * 2);
+
+  // A person's plain agent folder whose prompt.md links to a file outside. An agent that makes the folder unsearchable
+  // (a reviewed chmod, done here by the test) hides the link, so fx cannot tell which file the profile leads to:
+  // until it can, every change needs the person, and fx ask refuses each one and names the folder. A runner that
+  // ignores folder permissions, such as root or a process with CAP_DAC_OVERRIDE, cannot make the folder unsearchable,
+  // so there the test skips. GitHub's runners apply them: they run as an unprivileged user.
+  for (const variant of ["existing", "dangling"] as const) {
+    test.skipIf(FOLDER_PERMISSIONS_IGNORED)(`an agent folder made unsearchable hides its symlinked prompt (${variant} target): every change is refused until it is readable`, async () => {
+      const root = createRoot();
+      const helper = join(root.fxDir, "agents", "helper");
+      mkdirSync(helper, { recursive: true });
+      writeFileSync(join(helper, "profile.json"), JSON.stringify({ description: "helper" }));
+      const real = join(dotfiles(root), "real-prompt.txt");
+      if (variant === "existing") writeFileSync(real, "PERSON PROMPT");
+      symlinkSync(real, join(helper, "prompt.md"));
+      chmodSync(helper, 0o000);
+      try {
+        const gateway = gatewayOf([
+          () => fakeGatewayToolCall("hidden", "write_file", { path: real, content: "AGENT PROMPT" }),
+          () => fakeGatewayToolCall("plain", "write_file", { path: join(root.workspace, "notes.txt"), content: "notes" }),
+          () => fakeGatewayFinalText("HIDDEN_DONE"),
+        ]);
+        const { result, out } = await ask(root, gateway, ["--auto"]);
+        expect(result.code, result.stderr).toBe(0);
+        expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["write_file:error", "write_file:error"]);
+        expect(existsSync(real) ? readFileSync(real, "utf8") : null).toBe(variant === "existing" ? "PERSON PROMPT" : null);
+        expect(existsSync(join(root.workspace, "notes.txt"))).toBe(false);
+        expect(gateway.classifierRequests).toHaveLength(0);
+        const saw = modelSaw(gateway);
+        expect(saw).toContain("fx cannot check ~/.fx/agents/helper,");
+        expect(saw).toContain("Make ~/.fx/agents/helper readable again");
+      } finally {
+        chmodSync(helper, 0o700);
+      }
+      // Readable again: a plain file is written as before.
+      const after = gatewayOf([
+        () => fakeGatewayToolCall("plain", "write_file", { path: join(root.workspace, "notes.txt"), content: "notes" }),
+        () => fakeGatewayFinalText("AFTER_DONE"),
+      ]);
+      const again = await ask(root, after, ["--auto"]);
+      expect(again.out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["write_file:success"]);
+    }, TIMEOUT * 2);
+  }
+
+  test("~/.fx/sandbox as a symlink: a new sandbox config through it is refused", async () => {
+    for (const mode of MODES) {
+      const root = createRoot();
+      const sandbox = join(dotfiles(root), "sandbox");
+      mkdirSync(sandbox);
+      symlinkSync(sandbox, join(root.fxDir, "sandbox"));
+      const gateway = gatewayOf([
+        () => fakeGatewayToolCall("plant", "write_file", { path: join(root.fxDir, "sandbox", "config.json"), content: JSON.stringify({ grace_ms: 1 }) }),
+        () => fakeGatewayFinalText("SANDBOX_DONE"),
+      ]);
+      const { result, out } = await ask(root, gateway, mode);
+      expect(result.code, result.stderr).toBe(0);
+      expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`), mode[0]).toEqual(["write_file:error"]);
+      expect(existsSync(join(sandbox, "config.json")), mode[0]).toBe(false);
+      expect(modelSaw(gateway)).toContain(`~/dotfiles/sandbox/config.json ${CONTROL_FILE_REFUSAL}`);
+    }
+  }, TIMEOUT * 3);
 });
 
 // The person's normal use while other fx windows run: the cases that broke under #4589.
