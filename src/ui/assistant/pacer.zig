@@ -2137,6 +2137,17 @@ fn drainPacerWithFrameTicks(
     return now_ns;
 }
 
+// From #6238's review (FXC-4531): an ESC before a character's first byte read
+// as an unfinished escape, so the pacer held it and every word after it until
+// the reply ended.
+test "the pacer streams the text after an ESC that a character follows" {
+    const text = "a\x1b\xc3\xa9 and more words";
+    try std.testing.expectEqual(text.len, AssistantPacer.emittablePrefixLenInSlice(text));
+    try std.testing.expectEqual(@as(usize, 1), AssistantPacer.firstCompleteUnitLen(text[1..]));
+    // An ESC that ends the text still waits for the byte after it.
+    try std.testing.expectEqual(@as(usize, 1), AssistantPacer.emittablePrefixLenInSlice("a\x1b"));
+}
+
 fn expectNoSplitEscapeInEmits(cap: *const TestCapture) !void {
     try std.testing.expect(cap.emit_chunks.items.len > 0);
     for (cap.emit_chunks.items) |chunk| {
