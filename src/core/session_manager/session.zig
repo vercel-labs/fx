@@ -4029,6 +4029,24 @@ const session_tests = struct {
         }
     }
 
+    test "a torn prompt's batch whose cut back fails too fails the session, and the next open cuts only the torn line, as before (D123)" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRootWithAcceptedPrompt(&t);
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        // The turn's start lands whole, the item only in part.
+        t.fault.fail_error = error.TooBig;
+        t.fault.next_write = .{ .keep = 100, .then = .fail };
+        t.fault.fail_next_set_length = true;
+        try testing.expectError(error.FileTooBig, s.append(&.{ .turn_started, item, .{ .input_delivered = .{ .id = 2 } } }));
+        try testing.expectError(error.FileTooBig, s.append(&.{item}));
+        crash(&t, s);
+        try expectKinds(&t, id, &.{ .session_created, .turn_started, .item, .turn_committed, .input_accepted, .turn_started });
+    }
+
     test "close ends a turn the person cancelled as a cancel, not as closed (D108)" {
         var t: TestEnv = undefined;
         t.init(.{});
