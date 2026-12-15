@@ -1043,7 +1043,7 @@ pub const Runtime = struct {
         const fingerprint = model_contract.requestFingerprint(request.*);
         if (self.managed.feedbackReplay(operation_id, fingerprint)) |replay| {
             return switch (replay) {
-                .receipt => |delivery| self.encodeManaged(alloc, model_contract.feedbackResult(delivery)),
+                .receipt => |delivery| self.encodeManaged(alloc, model_contract.feedbackResult(delivery, self.reportRuleOf(request.message.agent))),
                 else => self.refuse(alloc, .operation_conflict),
             };
         }
@@ -1173,7 +1173,7 @@ pub const Runtime = struct {
                         keep_call = true;
                         if (options.observer) |observer| observer.emit(.{ .delegation = .{ .call_id = options.invocation_id, .child_id = target.child_id, .work_id = operation_id, .phase = .dispatched } });
                         var buf: [sent_result_bytes]u8 = undefined;
-                        return self.encodeManaged(alloc, .{ .ok = true, .result = queuedResult(&buf, agent) });
+                        return self.encodeManaged(alloc, .{ .ok = true, .result = queuedResult(&buf, agent, self.reportRuleOf(agent)) });
                     };
                     debug_trace.eventf("mailbox", "message", .{}, "child={s} work_id={s} delivery=joined receipt={s} operation={s}", .{ target.child_id, target.work_id, @tagName(delivery), operation_id });
                     if (options.observer) |observer| observer.emit(.{ .delegation = .{
@@ -1187,14 +1187,14 @@ pub const Runtime = struct {
                             .not_applied => .feedback_not_applied,
                         },
                     } });
-                    return self.encodeManaged(alloc, model_contract.feedbackResult(delivery));
+                    return self.encodeManaged(alloc, model_contract.feedbackResult(delivery, self.reportRuleOf(agent)));
                 },
                 .rejected => |failure| return self.refuse(alloc, failure.refusal),
                 .ready => |ready| {
                     keep_call = true;
                     if (options.observer) |observer| observer.emit(.{ .delegation = .{ .call_id = options.invocation_id, .child_id = ready.child_id, .work_id = operation_id, .phase = .dispatched } });
                     var buf: [sent_result_bytes]u8 = undefined;
-                    const sent = sentResult(&buf, agent, self.owner_has_parent);
+                    const sent = sentResult(&buf, agent, self.owner_has_parent, self.reportRuleOf(agent));
                     if (!ready.created) return self.encodeManaged(alloc, .{ .ok = true, .result = sent });
                     var scratch = std.heap.ArenaAllocator.init(alloc);
                     defer scratch.deinit();
@@ -4308,6 +4308,19 @@ pub const Runtime = struct {
         return admitted;
     }
 
+    /// The report rule of the subagent named `agent`, which a message's answer
+    /// names, so it never promises a report the rule does not send. The
+    /// default when the registry can't be read or no such subagent is open.
+    fn reportRuleOf(self: *Runtime, agent: []const u8) reports.Rule {
+        var lock = self.managed.state_store.acquireLock();
+        defer lock.release();
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer scratch.deinit();
+        var registry = self.managed.state_store.load(scratch.allocator()) catch return .final;
+        const child = registry.findPersistent(agent) orelse return .final;
+        return child.report_rule;
+    }
+
     /// Whether fx waits to restart for an upgrade. A wasm host never restarts
     /// itself.
     fn restartWaits(self: *const Runtime) bool {
@@ -6628,6 +6641,72 @@ fn checkJoinedRuleSurvivesRestart(start: ?[]const u8, joined: []const u8, rule: 
 test "FXC-4564: a report rule that a working subagent's message changed is still its rule after a restart" {
     try checkJoinedRuleSurvivesRestart(null, "never", .never, 0);
     try checkJoinedRuleSurvivesRestart("never", "final", .final, 1);
+}
+
+/// Checks that `answer`, main's answer to a message to a subagent whose
+/// report rule is never, says only a failure reports back and promises no
+/// report on success.
+fn expectNoReportPromised(answer: []const u8) !void {
+    for ([_][]const u8{ "Its report starts your next turn", "Its report arrives on its own" }) |promise| {
+        if (std.mem.find(u8, answer, promise) != null) {
+            return std.testing.expectEqualStrings("an answer that promises no report under never", answer);
+        }
+    }
+    try expectBodyHas(answer, "only a failure reports back");
+}
+
+test "FXC-4563: under report never, main's answers promise no report that a success will not send" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{ .hold = true, .steerable = true };
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    // A new subagent, and a message into its running turn that names no rule.
+    try expectNoReportPromised(try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "first", .report = "never" } }, "call-1", null));
+    try waitForRuns(&fixture, 1);
+    const joined = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "also this" } }, "call-2", null);
+    try expectBodyHas(joined, "Sent into the subagent's running turn");
+    try expectNoReportPromised(joined);
+    // The same call again gets the same answer.
+    try expectNoReportPromised(try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "also this" } }, "call-2", null));
+
+    // A subagent that reports gets a message that turns its reports off.
+    try expectBodyHas(try callTool(runtime, arena, .{ .message = .{ .agent = "tester", .message = "first" } }, "call-3", null), "Its report starts your next turn");
+    try waitForRuns(&fixture, 2);
+    try expectNoReportPromised(try callTool(runtime, arena, .{ .message = .{ .agent = "tester", .message = "stay quiet", .report = "never" } }, "call-4", null));
+
+    fixture.release.set(io_mod.getIo());
+    try waitUntilQuiet(runtime);
+}
+
+test "FXC-4563: under report never, a message that waits for the next turn promises no report" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{ .hold = true };
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "first", .report = "never" } }, "call-1", null);
+    try waitForRuns(&fixture, 1);
+    const queued = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "next" } }, "call-2", null);
+    try expectBodyHas(queued, "is busy, so the message waits and starts its next turn");
+    try expectNoReportPromised(queued);
+
+    fixture.release.set(io_mod.getIo());
+    try waitUntilQuiet(runtime);
 }
 
 test "a user's stop drops the parent's messages waiting for a subagent, and its report says how many" {
@@ -12371,24 +12450,50 @@ const sent_result_bytes = 256 + domain.max_agent_name_bytes;
 /// `message`'s answer when the child takes it now. Main is told not to wait,
 /// since each report starts its next turn and a wait keeps the user out. A
 /// subagent's turn end sends its own report, so it may still wait for its
-/// children.
-fn sentResult(buf: []u8, agent: []const u8, owner_has_parent: bool) []const u8 {
+/// children. Under the report rule `never`, only a failure reports back, so
+/// the answer promises no report.
+fn sentResult(buf: []u8, agent: []const u8, owner_has_parent: bool, rule: reports.Rule) []const u8 {
+    if (rule == .never) {
+        if (owner_has_parent) return std.mem.print(buf, "Sent to {s}, which works on it now. " ++ never_reports ++ "; keep working or end your turn.", .{agent}) catch "Sent.";
+        return std.mem.print(buf, "Sent to {s}, which works on it now. Do not call wait. Do any other work you have, then end your turn with a short status. " ++ never_reports ++ "; call status when you need to know where it stands.", .{agent}) catch "Sent.";
+    }
     if (owner_has_parent) return std.mem.print(buf, "Sent to {s}, which works on it now. Its report arrives on its own when the work ends; keep working or end your turn.", .{agent}) catch "Sent.";
     return std.mem.print(buf, "Sent to {s}, which works on it now. Do not call wait. Do any other work you have, then end your turn with a short status. Its report starts your next turn when the work ends.", .{agent}) catch "Sent.";
 }
+
+/// What a message's answer says of a subagent whose report rule is never
+/// (`reports.reportable`).
+const never_reports = model_contract.never_reports;
 
 test "a message's answer tells main not to wait and leaves a subagent free to" {
     var buf: [sent_result_bytes]u8 = undefined;
     try std.testing.expectEqualStrings(
         "Sent to tester, which works on it now. Do not call wait. Do any other work you have, then end your turn with a short status. Its report starts your next turn when the work ends.",
-        sentResult(&buf, "tester", false),
+        sentResult(&buf, "tester", false, .final),
     );
     try std.testing.expectEqualStrings(
         "Sent to tester, which works on it now. Its report arrives on its own when the work ends; keep working or end your turn.",
-        sentResult(&buf, "tester", true),
+        sentResult(&buf, "tester", true, .final),
     );
     const longest: [domain.max_agent_name_bytes]u8 = @splat('a');
-    try std.testing.expect(std.mem.endsWith(u8, sentResult(&buf, &longest, false), "when the work ends."));
+    try std.testing.expect(std.mem.endsWith(u8, sentResult(&buf, &longest, false, .final), "when the work ends."));
+    // every_turn still reports each work's end.
+    try std.testing.expectEqualStrings(sentResult(&buf, "tester", false, .final), sentResult(&buf, "tester", false, .every_turn));
+}
+
+test "FXC-4563: a message's answer under report never says only a failure reports back, for the longest name too" {
+    var buf: [sent_result_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "Sent to tester, which works on it now. Do not call wait. Do any other work you have, then end your turn with a short status. Its report rule is never, so only a failure reports back; call status when you need to know where it stands.",
+        sentResult(&buf, "tester", false, .never),
+    );
+    try std.testing.expectEqualStrings(
+        "Sent to tester, which works on it now. Its report rule is never, so only a failure reports back; keep working or end your turn.",
+        sentResult(&buf, "tester", true, .never),
+    );
+    const longest: [domain.max_agent_name_bytes]u8 = @splat('a');
+    try std.testing.expect(std.mem.endsWith(u8, sentResult(&buf, &longest, false, .never), "where it stands."));
+    try std.testing.expect(std.mem.endsWith(u8, queuedResult(&buf, &longest, .never), "only a failure reports back."));
 }
 
 const start_failed_result_bytes = 512 + domain.max_agent_name_bytes;
@@ -12673,8 +12778,10 @@ fn capacityResult(buf: []u8, agent: []const u8) []const u8 {
     return std.mem.print(buf, "{s} already has {d} unread messages from you. Its next step reads them; send this one again after that, or wait for its report.", .{ agent, managed_owner.max_unread_feedback }) catch "The subagent already has too many unread messages from you.";
 }
 
-/// `message`'s answer when the child is busy and the message waits.
-fn queuedResult(buf: []u8, agent: []const u8) []const u8 {
+/// `message`'s answer when the child is busy and the message waits, under
+/// the child's report `rule`.
+fn queuedResult(buf: []u8, agent: []const u8, rule: reports.Rule) []const u8 {
+    if (rule == .never) return std.mem.print(buf, "{s} is busy, so the message waits and starts its next turn. " ++ never_reports ++ ".", .{agent}) catch "Queued.";
     return std.mem.print(buf, "{s} is busy, so the message waits and starts its next turn. Its report arrives on its own.", .{agent}) catch "Queued.";
 }
 

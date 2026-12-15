@@ -2349,6 +2349,69 @@ test.skipIf(!tmuxAvailable())(
   4 * LARGE_OPEN_TIMEOUT_MS,
 );
 
+test.skipIf(!tmuxAvailable())(
+  "a session whose compaction failed opens from /resume at its newest turns, with one notice before them",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "fx-large-session-picker-"));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(home);
+    mkdirSync(workspace);
+    const gateway = startFakeGateway([]);
+    let session: TmuxSession | undefined;
+    try {
+      const saved = await saveLargeSession({
+        home: realpathSync(home),
+        workspace: realpathSync(workspace),
+        logBytes: 2.5 * OPEN_CYCLE_BYTES,
+        answer: "Done.",
+        fileLines: 400,
+      });
+      session = await TmuxSession.create({
+        cmd: FX_BIN,
+        cwd: realpathSync(workspace),
+        env: {
+          HOME: realpathSync(home),
+          AI_GATEWAY_API_KEY: "large-session-key",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 120,
+        height: 40,
+        minimumHistoryLines: 200_000,
+      });
+      await session.waitForComposer(LARGE_OPEN_TIMEOUT_MS);
+      await session.sendText("/resume");
+      await session.waitForPane((pane) => stripAnsi(pane).includes("enter resume"), LARGE_OPEN_TIMEOUT_MS);
+      await session.sendKeys("Enter");
+
+      // The screen shows the newest turns first; fx then writes the loaded
+      // turns to scrollback a slice a frame, the notice first.
+      const newestRow = `┃ ${largeSessionQuestion(saved.turns)}`;
+      await session.waitForScrollbackEscapes((escapes) => {
+        const text = stripAnsi(escapes);
+        return text.includes(newestRow) && text.includes(OPEN_CUT_NOTICE);
+      }, LARGE_OPEN_TIMEOUT_MS);
+      const scrollback = await session.captureFullScrollback();
+      const noticeAt = scrollback.indexOf(OPEN_CUT_NOTICE);
+      // Booleans and counts, not the scrollback itself: it holds thousands of rows.
+      expect({
+        notices: scrollback.split(OPEN_CUT_NOTICE).length - 1,
+        firstTurnAfterNotice: noticeAt >= 0 && scrollback.indexOf("┃ Question ") > noticeAt,
+        oldestAfterNotice: scrollback.slice(noticeAt).includes(largeSessionQuestion(1)),
+      }).toEqual({ notices: 1, firstTurnAfterNotice: true, oldestAfterNotice: false });
+    } finally {
+      await session?.kill();
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  4 * LARGE_OPEN_TIMEOUT_MS,
+);
+
 /// Opens the first of two instances' picker, starts the newer row's open,
 /// gives it up while its finalize is held, and closes that instance, which
 /// hands the still-running open off.
