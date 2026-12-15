@@ -2080,17 +2080,18 @@ const App = struct {
         return if (self.pacer.hasPending()) default_timeout_ms else loop_timeout.idle_wasm_ms;
     }
 
-    // Check for input without sleeping when this pass can paint. Leave the
-    // file picker's wait and the terminal's output queue to the commit step.
-    fn frameReadyForPoll(self: *App) bool {
+    // Only a reply needs the shorter poll. Command output and its footer
+    // can arrive separately, so keep batching those frames as before.
+    fn replyFrameReadyForPoll(self: *App) bool {
+        const agent = self.screenAgent();
+        if (!agent.stream.active and !self.pacer.hasPending() and !self.pacer.finished_this_tick) return false;
         if (self.shell.render_requests.attempt_active or self.input_runtime.picker.draft.file_completion.active) return false;
         if (self.terminal_input_runtime.native_clear_probe.active() or self.shell.sessionScrollbackHandoffPending()) return false;
         if (self.shell.terminal_dimensions_invalid or self.shell.layout.rows == 0 or self.shell.layout.cols == 0) return false;
         if (shell_runtime.resizeBlocksFrameCommit(&self.shell) or resize_interlock.resizePending()) return false;
         if (self.shell.owedOutputHandle() != null or self.shell.hasOwedBytes()) return false;
         // While events wait behind paced text, keep batching tool updates at the active rate.
-        const worker = &self.screenAgent().worker;
-        return !worker.hasPendingEvents() and worker.interactiveAdmissionSnapshot() == .open;
+        return !agent.worker.hasPendingEvents() and agent.worker.interactiveAdmissionSnapshot() == .open;
     }
 
     fn loopTimeoutFacts(self: *App) loop_timeout.Facts {
@@ -2099,7 +2100,7 @@ const App = struct {
         return .{
             .next_iteration_due = self.takeDrainContinuationDue() or
                 self.screenAgent().session_persistence.session_picker_open.replayDue() or
-                (render_pending and !listing_pending and self.frameReadyForPoll()),
+                (render_pending and !listing_pending and self.replyFrameReadyForPoll()),
             .first_frame_pending = self.shell.render_requests.hasReason(.first_frame),
             .auth_refresh_active = self.auth.sourceInventoryRefreshActive(),
             .skills_refresh_active = self.skills.refreshActive(),
@@ -6291,7 +6292,11 @@ test "a ready frame checks input without waiting, but a blocked frame still slee
     const app = &fixture.app;
     const requests = &app.shell.render_requests;
     try std.testing.expectEqual(loop_timeout.idle_ms, App.loopPollTimeoutMs(app, 8));
+    // A command can have transcript and footer work without a reply.
     requests.request(.transcript);
+    requests.request(.footer);
+    try std.testing.expectEqual(loop_timeout.active_ms, App.loopPollTimeoutMs(app, 8));
+    app.main_agent.stream.active = true;
     try std.testing.expectEqual(@as(i32, 0), App.loopPollTimeoutMs(app, 8));
     try std.testing.expect(requests.hasPending());
     {
@@ -6312,6 +6317,23 @@ test "a ready frame checks input without waiting, but a blocked frame still slee
     try std.testing.expectEqual(loop_timeout.active_ms, App.loopPollTimeoutMs(app, 8));
 }
 
+test "a ready frame with the last word of a reply skips only this poll's wait" {
+    var fixture: NullSinkApp = undefined;
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    defer fixture.app.lifecycle_runtime.deinit();
+    defer loop_wake.disarm();
+    const app = &fixture.app;
+    try app.pacer.enqueue(app.alloc, "done");
+    try std.testing.expect(app.pacer.deferFinish(.{ .is_assistant = true, .terminal_outcome = .completed }));
+    try app.pacer.tick(app.alloc, 0, app.pacerCallbacks());
+    try std.testing.expect(!app.pacer.hasPending());
+    app.shell.render_requests.request(.transcript);
+    try std.testing.expectEqual(@as(i32, 0), App.loopPollTimeoutMs(app, 8));
+    try app.pacer.tick(app.alloc, assistant_pacer.reveal_frame_ns, app.pacerCallbacks());
+    try std.testing.expectEqual(loop_timeout.active_ms, App.loopPollTimeoutMs(app, 8));
+}
+
 test "polling for a frame does not start the file picker's wait before input" {
     var fixture: NullSinkApp = undefined;
     try fixture.init(std.testing.allocator);
@@ -6319,6 +6341,7 @@ test "polling for a frame does not start the file picker's wait before input" {
     defer fixture.app.lifecycle_runtime.deinit();
     defer loop_wake.disarm();
     const app = &fixture.app;
+    app.main_agent.stream.active = true;
     const picker = &app.input_runtime.picker;
     app.shell.render_requests.request(.footer);
     picker.draft.file_completion.active = true;
