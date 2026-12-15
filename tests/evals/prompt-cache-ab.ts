@@ -10,6 +10,9 @@
  *
  * - prefix breaks: agent requests that do not repeat the previous one byte for
  *   byte before adding to it, so the provider cannot reuse its cache;
+ * - tool and setting changes: agent requests whose tool definitions or other
+ *   request fields, such as reasoning, differ from the previous one's, a risk
+ *   to reuse that is counted apart from the breaks;
  * - new tokens (uncached input plus cache writes) and cache reads;
  * - whether the answers are right for the scenario.
  *
@@ -35,10 +38,42 @@ export interface RecordedRequest {
   usage: StreamUsage | null;
 }
 
+/**
+ * The input token counts a stream's `finish` part reported. A count it left
+ * out is null, never 0, so a missing counter never reads as a cache miss.
+ */
 export interface StreamUsage {
-  noCache: number;
-  cacheRead: number;
-  cacheWrite: number;
+  total: number | null;
+  noCache: number | null;
+  cacheRead: number | null;
+  cacheWrite: number | null;
+}
+
+/** A token count as fx's own Gateway parser takes one: a non-negative integer. Anything else is unknown. */
+export function reportedCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+/** The sum of `counts`, or null when one of them is unknown. */
+export function sumOrUnknown(counts: Array<number | null>): number | null {
+  let sum = 0;
+  for (const count of counts) {
+    if (count === null) return null;
+    sum += count;
+  }
+  return sum;
+}
+
+/** Uncached input plus cache writes, or the total less cache reads; null when the counts cannot tell. */
+export function newTokensOf(usage: StreamUsage): number | null {
+  if (usage.noCache !== null && usage.cacheWrite !== null) return usage.noCache + usage.cacheWrite;
+  if (usage.total !== null && usage.cacheRead !== null) return usage.total - usage.cacheRead;
+  return null;
+}
+
+/** All input tokens: the reported total, or the sum of its parts. */
+export function inputTotalOf(usage: StreamUsage): number | null {
+  return usage.total ?? sumOrUnknown([usage.noCache, usage.cacheRead, usage.cacheWrite]);
 }
 
 interface PromptMessage {
@@ -73,7 +108,65 @@ export function prefixBreaks(prompts: PromptMessage[][]): Array<{ from: number; 
   return breaks;
 }
 
-/** The usage the stream's `finish` part reports, or null. */
+export interface RequestChange {
+  from: number;
+  to: number;
+  why: string;
+}
+
+type RequestBody = Record<string, unknown>;
+
+function differs(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) !== JSON.stringify(b);
+}
+
+function toolsByName(tools: unknown): Map<string, string> {
+  const byName = new Map<string, string>();
+  (Array.isArray(tools) ? tools : []).forEach((tool, index) => byName.set(String(tool?.name ?? index), JSON.stringify(tool)));
+  return byName;
+}
+
+/**
+ * Pairs of consecutive agent requests whose tool definitions differ. A
+ * provider can cache the tools ahead of the messages, so this is a risk to
+ * reuse even when the messages extend the previous request; it is not a
+ * measured miss.
+ */
+export function toolChanges(bodies: RequestBody[]): RequestChange[] {
+  const changes: RequestChange[] = [];
+  for (let i = 1; i < bodies.length; i++) {
+    if (!differs(bodies[i - 1].tools, bodies[i].tools)) continue;
+    const prev = toolsByName(bodies[i - 1].tools);
+    const next = toolsByName(bodies[i].tools);
+    const parts: string[] = [];
+    for (const [name, tool] of next) {
+      if (!prev.has(name)) parts.push(`${name} added`);
+      else if (prev.get(name) !== tool) parts.push(`${name} differs`);
+    }
+    for (const name of prev.keys()) if (!next.has(name)) parts.push(`${name} removed`);
+    changes.push({ from: i - 1, to: i, why: parts.length > 0 ? parts.join(", ") : "order differs" });
+  }
+  return changes;
+}
+
+/**
+ * Pairs of consecutive agent requests whose other fields differ, such as
+ * `reasoning` or `providerOptions`: also a risk to reuse, not a measured miss.
+ */
+export function settingChanges(bodies: RequestBody[]): RequestChange[] {
+  const changes: RequestChange[] = [];
+  for (let i = 1; i < bodies.length; i++) {
+    const { prompt: _prevPrompt, tools: _prevTools, ...prev } = bodies[i - 1];
+    const { prompt: _nextPrompt, tools: _nextTools, ...next } = bodies[i];
+    if (!differs(prev, next)) continue;
+    const fields = [...new Set([...Object.keys(prev), ...Object.keys(next)])].filter((key) => differs(prev[key], next[key]));
+    const why = fields.length === 0 ? "field order differs" : `${fields.join(", ")} ${fields.length === 1 ? "differs" : "differ"}`;
+    changes.push({ from: i - 1, to: i, why });
+  }
+  return changes;
+}
+
+/** The usage the stream's last `finish` part reports, or null when it reports no input count. */
 export function parseStreamUsage(stream: string): StreamUsage | null {
   let usage: StreamUsage | null = null;
   for (const line of stream.split("\n")) {
@@ -81,14 +174,22 @@ export function parseStreamUsage(stream: string): StreamUsage | null {
     try {
       const part = JSON.parse(line.slice(6));
       if (part.type !== "finish") continue;
-      const input = part.usage?.inputTokens ?? {};
-      const cacheRead = Number(input.cacheRead ?? 0);
-      const cacheWrite = Number(input.cacheWrite ?? 0);
-      const noCache = Number(input.noCache ?? Math.max(0, Number(input.total ?? 0) - cacheRead - cacheWrite));
-      usage = { noCache, cacheRead, cacheWrite };
+      usage = inputUsage(part.usage?.inputTokens);
     } catch {}
   }
   return usage;
+}
+
+function inputUsage(input: unknown): StreamUsage | null {
+  if (!input || typeof input !== "object") return null;
+  const counts = input as Record<string, unknown>;
+  const usage: StreamUsage = {
+    total: reportedCount(counts.total),
+    noCache: reportedCount(counts.noCache),
+    cacheRead: reportedCount(counts.cacheRead),
+    cacheWrite: reportedCount(counts.cacheWrite),
+  };
+  return Object.values(usage).every((count) => count === null) ? null : usage;
 }
 
 export interface RecordingProxy {
@@ -401,14 +502,21 @@ export interface RunSummary {
   exitedCleanly: boolean;
   agentRequests: number;
   prefixBreaks: number;
-  newTokens: number;
-  cacheRead: number;
+  toolChanges: number;
+  settingChanges: number;
+  /** Uncached input plus cache writes; null when an agent request did not report its part. */
+  newTokens: number | null;
+  /** Cache reads; null when an agent request did not report its reads. */
+  cacheRead: number | null;
+  /** Agent requests whose stream reported no usage. */
   usageMissing: number;
   answersRight: boolean | null;
 }
 
 export function summarize(run: ScenarioRun, scenario: Scenario): RunSummary {
   const agent = run.requests.filter((r) => agentPrompt(r.body) !== null);
+  const bodies = agent.map((r) => r.body as RequestBody);
+  const usages = agent.map((r) => r.usage);
   return {
     scenario: run.scenario,
     side: run.side,
@@ -416,11 +524,46 @@ export function summarize(run: ScenarioRun, scenario: Scenario): RunSummary {
     exitedCleanly: run.turns.every((t) => t.exit === 0),
     agentRequests: agent.length,
     prefixBreaks: prefixBreaks(agent.map((r) => agentPrompt(r.body)!)).length,
-    newTokens: agent.reduce((sum, r) => sum + (r.usage ? r.usage.noCache + r.usage.cacheWrite : 0), 0),
-    cacheRead: agent.reduce((sum, r) => sum + (r.usage?.cacheRead ?? 0), 0),
-    usageMissing: agent.filter((r) => r.usage === null).length,
+    toolChanges: toolChanges(bodies).length,
+    settingChanges: settingChanges(bodies).length,
+    newTokens: sumOrUnknown(usages.map((usage) => (usage ? newTokensOf(usage) : null))),
+    cacheRead: sumOrUnknown(usages.map((usage) => usage?.cacheRead ?? null)),
+    usageMissing: usages.filter((usage) => usage === null).length,
     answersRight: scenario.check ? scenario.check(run) : null,
   };
+}
+
+/**
+ * Why the comparison of `summaries` cannot stand; empty when it can. A run
+ * on either side that did not exit cleanly, answered wrong, sent no agent
+ * request, or left a usage count unknown voids the comparison, so nothing is
+ * compared. Otherwise the candidate may not break the message prefix, change
+ * its tools, or change its request settings more often than the baseline.
+ */
+export function comparisonProblems(summaries: RunSummary[]): string[] {
+  const problems: string[] = [];
+  for (const s of summaries) {
+    const run = `${s.model} ${s.scenario} ${s.side}`;
+    if (!s.exitedCleanly) problems.push(`${run}: a turn did not exit cleanly`);
+    if (s.answersRight === false) problems.push(`${run}: the answers are wrong`);
+    if (s.agentRequests === 0) problems.push(`${run}: no agent request`);
+    if (s.usageMissing > 0) problems.push(`${run}: ${s.usageMissing} agent requests reported no usage`);
+    else if (s.cacheRead === null) problems.push(`${run}: an agent request did not report its cache reads`);
+    else if (s.newTokens === null) problems.push(`${run}: an agent request did not report its new tokens`);
+  }
+  if (problems.length > 0) return problems;
+  const counts = [
+    ["prefixBreaks", "breaks the message prefix"],
+    ["toolChanges", "changes its tools"],
+    ["settingChanges", "changes its request settings"],
+  ] as const;
+  for (const [count, what] of counts) {
+    const total = (side: string) => summaries.filter((s) => s.side === side).reduce((n, s) => n + s[count], 0);
+    if (total("candidate") > total("baseline")) {
+      problems.push(`the candidate ${what} ${total("candidate")} times, the baseline ${total("baseline")}`);
+    }
+  }
+  return problems;
 }
 
 export interface CacheAbConfig {
