@@ -3132,13 +3132,20 @@ fn runNonInteractiveWithDeps(
             }
         },
         .session => |rest| {
-            // While the experiment is off, `info` is a session id, as `current` is.
+            // While the experiment is off, `info` and `status` are session ids, as `current` is.
             if (rest.len > 0 and std.mem.eql(u8, rest[0], "info") and experiments.on(.child_cooperation)) {
                 const json = parseSessionInfoArgs(rest[1..]) catch |err| {
                     try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .session, "session", err, rest[1..]);
                     return usage_failure;
                 };
                 return runSessionInfo(alloc, deps, json);
+            }
+            if (rest.len > 0 and std.mem.eql(u8, rest[0], "status") and experiments.on(.child_cooperation)) {
+                const text = parseSessionStatusArgs(rest[1..]) catch |err| {
+                    try writeUsageOrJsonError(alloc, cfg.command_catalog, deps, .session, "session", err, rest[1..]);
+                    return usage_failure;
+                };
+                return runSessionStatus(alloc, deps, text);
             }
             if (rest.len > 0 and std.mem.eql(u8, rest[0], "fork")) {
                 var fork = parseSessionForkArgs(alloc, rest[1..]) catch |err| {
@@ -6195,6 +6202,7 @@ fn commandFailureMessage(err: anyerror) ?[]const u8 {
         error.InvalidSessionRecoveryArgs,
         error.InvalidSessionForkArgs,
         error.InvalidSessionInfoArgs,
+        error.InvalidSessionStatusArgs,
         error.InvalidResumeArgs,
         error.InvalidUpgradeArgs,
         error.InvalidConfigArgs,
@@ -7768,6 +7776,28 @@ fn runSessionInfo(alloc: Allocator, deps: RunDeps, json: bool) !RunResult {
     return .{ .handled_exit = code };
 }
 
+/// `fx session status`'s one TEXT, which may be empty to clear the line. A
+/// TEXT that starts with `-` follows `--`, so a mistyped option is a usage
+/// error and never a status.
+fn parseSessionStatusArgs(args: []const [:0]const u8) error{InvalidSessionStatusArgs}![]const u8 {
+    const words = if (args.len > 0 and std.mem.eql(u8, args[0], "--")) args[1..] else args;
+    if (words.len != 1) return error.InvalidSessionStatusArgs;
+    if (words.len == args.len and std.mem.startsWith(u8, words[0], "-")) return error.InvalidSessionStatusArgs;
+    return words[0];
+}
+
+/// Runs `fx session status TEXT` through the client `fx mcp call` uses, and
+/// writes what it printed, with its exit code.
+fn runSessionStatus(alloc: Allocator, deps: RunDeps, text: []const u8) !RunResult {
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var err: std.Io.Writer.Allocating = .init(arena);
+    const code = try mcp_call_client.runSessionStatus(arena, io_mod.getIo(), &err.writer, text);
+    if (err.written().len > 0) try writeStderr(deps, err.written());
+    return .{ .handled_exit = code };
+}
+
 fn parseSessionForkArgs(
     alloc: Allocator,
     args: []const [:0]const u8,
@@ -8711,6 +8741,7 @@ test "with experimental.child_cooperation off, current is a session id, and help
     defer alloc.free(on_help);
     try std.testing.expect(std.mem.find(u8, on_help, "FX_SESSION_ID") != null);
     try std.testing.expect(std.mem.find(u8, on_help, "info [--json]") != null);
+    try std.testing.expect(std.mem.find(u8, on_help, "status TEXT") != null);
 
     experiments.forceForTest(.child_cooperation, false);
     defer experiments.forceForTest(.child_cooperation, true);
@@ -8728,8 +8759,19 @@ test "with experimental.child_cooperation off, current is a session id, and help
     try std.testing.expect(std.mem.find(u8, help, "FX_SESSION_ID") == null);
     try std.testing.expect(std.mem.find(u8, help, "  current ") == null);
     try std.testing.expect(std.mem.find(u8, help, "info [--json]") == null);
+    try std.testing.expect(std.mem.find(u8, help, "status TEXT") == null);
     // Completion reads the same subcommand list (`completion.zig`'s test of
     // `withoutChildCooperation`).
+}
+
+test "fx session status takes one TEXT, an empty one too, and a TEXT that starts with a dash only after --" {
+    try std.testing.expectEqualStrings("linking 3/7", try parseSessionStatusArgs(&.{"linking 3/7"}));
+    try std.testing.expectEqualStrings("", try parseSessionStatusArgs(&.{""}));
+    try std.testing.expectEqualStrings("--json", try parseSessionStatusArgs(&.{ "--", "--json" }));
+    try std.testing.expectEqualStrings("-3 left", try parseSessionStatusArgs(&.{ "--", "-3 left" }));
+    for ([_][]const [:0]const u8{ &.{}, &.{"--"}, &.{ "a", "b" }, &.{"--json"}, &.{"-"}, &.{ "--", "a", "b" } }) |args| {
+        try std.testing.expectError(error.InvalidSessionStatusArgs, parseSessionStatusArgs(args));
+    }
 }
 
 test "session target flags keep the last --id and reject two targets" {
