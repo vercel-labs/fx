@@ -1,19 +1,21 @@
 const std = @import("std");
+const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const types = @import("../core/shared/types.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
-const tool_result_errors = @import("../core/tooling/tool_result_errors.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const tool_call_ids = @import("tool_call_ids.zig");
 const sse = @import("sse.zig");
 const function_tools = @import("function_tools.zig");
 const json_depth = @import("../core/shared/json_depth.zig");
 const configured_provider = @import("../core/config/configured_provider.zig");
+const served_model = @import("../core/config/served_model.zig");
 const request_fragment = @import("../core/config/request_fragment.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
+const secret_wipe = @import("../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -120,8 +122,19 @@ fn check_json_depth(text: []const u8) Error!void {
 /// `body` itself.
 pub fn redactOwnedErrorBody(alloc: Allocator, body: []u8, credential: ?[]const u8) Allocator.Error![]u8 {
     const secret = credential orelse return body;
-    defer alloc.free(body);
-    return redact_error_detail(alloc, body, secret);
+    defer secret_wipe.zeroAndFree(alloc, body);
+    return redact_error_detail(alloc, body, &.{secret});
+}
+
+/// Masks `credential` in the provider failure detail that `completion` owns,
+/// as `redactOwnedErrorBody` masks an error body: an error event in a reply
+/// can quote the key as an error body can, and the detail reaches the
+/// transcript, the trace, and `fx ask --json`. The unmasked detail goes back
+/// wiped, on failure too, which leaves the completion without one.
+pub fn redactCompletionFailureDetail(alloc: Allocator, completion: *types.ModelCompletion, credential: ?[]const u8) Allocator.Error!void {
+    const detail = completion.provider_failure_detail orelse return;
+    completion.provider_failure_detail = null;
+    completion.provider_failure_detail = try redactOwnedErrorBody(alloc, @constCast(detail), credential);
 }
 
 test "an owned error body loses the credential it quotes, and stays bounded" {
@@ -149,29 +162,181 @@ test "an owned error body loses the credential it quotes, and stays bounded" {
     try std.testing.expectEqualStrings("", empty);
 }
 
-/// Caller owns the bounded diagnostic. Normalize JSON before masking so later
-/// diagnostic decoding cannot restore an escaped credential.
-pub fn redact_error_detail(alloc: Allocator, raw: []const u8, credential: []const u8) Allocator.Error![]u8 {
-    if (raw.len > 64 * 1024 or credential.len > 16 * 1024) return alloc.dupe(u8, "Provider error details exceeded the local limit");
+/// The longest provider error detail fx decodes and masks; a longer one
+/// becomes a fixed message.
+const max_error_detail_bytes: usize = 64 * 1024;
+/// The longest held secret fx masks in an error detail; with a longer one the
+/// detail becomes a fixed message.
+const max_masked_secret_bytes: usize = 16 * 1024;
+
+/// Caller owns the bounded diagnostic, which holds none of `secrets` and no
+/// secret of a shape `text_utils.maskSecrets` knows. Each JSON string and key
+/// is masked after it is decoded, so later diagnostic decoding cannot restore
+/// an escaped secret, and the detail stays valid JSON; the parse reads the
+/// whole text and cuts none of it. `secrets` are masked with asterisks first,
+/// then the other shapes, and once more over the whole detail.
+pub fn redact_error_detail(alloc: Allocator, raw: []const u8, secrets: []const []const u8) Allocator.Error![]u8 {
+    if (raw.len > max_error_detail_bytes) return alloc.dupe(u8, "Provider error details exceeded the local limit");
+    for (secrets) |value| if (value.len > max_masked_secret_bytes) return alloc.dupe(u8, "Provider error details exceeded the local limit");
     check_json_depth(raw) catch return alloc.dupe(u8, "Provider error details exceeded the nesting limit");
+    // Built through Wiping: the parse tree and the growing writers give back blocks that hold the credential.
+    var wiping: secret_wipe.Wiping = .init(alloc);
+    const wiped = wiping.allocator();
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     const json_shaped = trimmed.len != 0 and (trimmed[0] == '{' or trimmed[0] == '[' or trimmed[0] == '"');
-    var parsed: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
+    var parsed: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, wiped, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => if (json_shaped) return alloc.dupe(u8, "Provider error details could not be decoded") else null,
     };
     defer if (parsed) |*value| value.deinit();
-    const detail = if (parsed) |value| try std.json.Stringify.valueAlloc(alloc, value.value, .{}) else try alloc.dupe(u8, raw);
-    if (detail.len > 64 * 1024) {
-        defer alloc.free(detail);
+    const detail = if (parsed) |*value| detail: {
+        try maskJsonSecrets(value.arena.allocator(), &value.value, secrets);
+        break :detail try std.json.Stringify.valueAlloc(wiped, value.value, .{});
+    } else detail: {
+        var masked_arena: std.heap.ArenaAllocator = .init(wiped);
+        defer masked_arena.deinit();
+        break :detail try alloc.dupe(u8, try maskSecretText(masked_arena.allocator(), raw, secrets));
+    };
+    if (detail.len > max_error_detail_bytes) {
+        secret_wipe.zeroAndFree(alloc, detail);
         return alloc.dupe(u8, "Provider error details exceeded the local limit");
     }
-    errdefer alloc.free(detail);
-    const encoded = try std.json.Stringify.valueAlloc(alloc, credential, .{});
-    defer alloc.free(encoded);
-    text_utils.maskLiteral(detail, encoded[1 .. encoded.len - 1]);
-    text_utils.maskLiteral(detail, credential);
+    errdefer secret_wipe.zeroAndFree(alloc, detail);
+    try maskHeldSecrets(alloc, detail, secrets);
     return detail;
+}
+
+/// Masks each of `secrets` and every other secret in every string of
+/// `value`, object keys included, in place. `arena` owns the masked strings
+/// and the rebuilt objects.
+fn maskJsonSecrets(arena: Allocator, value: *std.json.Value, secrets: []const []const u8) Allocator.Error!void {
+    switch (value.*) {
+        .string => |text| value.* = .{ .string = try maskSecretText(arena, text, secrets) },
+        .array => |*items| for (items.items) |*item| try maskJsonSecrets(arena, item, secrets),
+        .object => |*fields| {
+            var masked: std.json.ObjectMap = .empty;
+            for (fields.keys(), fields.values()) |key, *field| {
+                try maskJsonSecrets(arena, field, secrets);
+                try masked.put(arena, try maskSecretText(arena, key, secrets), field.*);
+            }
+            value.* = .{ .object = masked };
+        },
+        else => {},
+    }
+}
+
+/// `text` with each of `secrets` masked first, as `maskHeldSecrets` masks
+/// them, with asterisks of their length, then every secret
+/// `text_utils.maskSecrets` knows. `arena` owns the result.
+fn maskSecretText(arena: Allocator, text: []const u8, secrets: []const []const u8) Allocator.Error![]const u8 {
+    const copy = try arena.dupe(u8, text);
+    try maskHeldSecrets(arena, copy, secrets);
+    return text_utils.maskSecrets(arena, copy);
+}
+
+/// Masks each of `secrets`, the keys a request sent, in the whole of `text`,
+/// in place, in both forms a server can quote one: as sent and JSON-escaped.
+/// This is the one way error text is masked before it is bounded, trimmed,
+/// parsed, decoded or cut (RULES.md R4.8): a cut made first can split a key
+/// and leave its first bytes, which no mask finds after.
+///
+/// Every form is found in an unmasked copy of `text`, so a secret that holds
+/// a shorter one, or overlaps another, is masked whole in any order.
+fn maskHeldSecrets(alloc: Allocator, text: []u8, secrets: []const []const u8) Allocator.Error!void {
+    if (text.len == 0 or secrets.len == 0) return;
+    // Built through Wiping: the growing writers give back blocks that hold a secret.
+    var wiping: secret_wipe.Wiping = .init(alloc);
+    const quoted = try alloc.alloc([]u8, secrets.len);
+    defer alloc.free(quoted);
+    var quoted_count: usize = 0;
+    defer for (quoted[0..quoted_count]) |form| secret_wipe.zeroAndFree(alloc, form);
+    for (secrets) |value| {
+        quoted[quoted_count] = try std.json.Stringify.valueAlloc(wiping.allocator(), value, .{});
+        quoted_count += 1;
+    }
+    const forms = try alloc.alloc([]const u8, 2 * secrets.len);
+    defer alloc.free(forms);
+    for (secrets, quoted, 0..) |value, form, index| {
+        forms[2 * index] = value;
+        forms[2 * index + 1] = form[1 .. form.len - 1];
+    }
+    const unmasked = try alloc.dupe(u8, text);
+    defer secret_wipe.zeroAndFree(alloc, unmasked);
+    for (forms) |form| {
+        if (form.len == 0) continue;
+        var start: usize = 0;
+        while (std.mem.findPos(u8, unmasked, start, form)) |at| : (start = at + 1) {
+            @memset(text[at..][0..form.len], '*');
+        }
+    }
+}
+
+/// A copy of `text` with each of `secrets` masked in the whole of it, as
+/// `maskHeldSecrets` masks them, for a caller that bounds, trims or cuts it
+/// next: a cut of this copy shows only asterisks of a secret it splits. The
+/// caller frees it with `zeroAndFree`.
+pub fn maskedForCut(alloc: Allocator, text: []const u8, secrets: []const []const u8) Allocator.Error![]u8 {
+    const copy = try alloc.dupe(u8, text);
+    errdefer secret_wipe.zeroAndFree(alloc, copy);
+    try maskHeldSecrets(alloc, copy, secrets);
+    return copy;
+}
+
+/// `key` as a list of one secret, held in `slot`, or no secrets without a key.
+pub fn secretList(slot: *[1][]const u8, key: ?[]const u8) []const []const u8 {
+    slot[0] = key orelse return &.{};
+    return slot;
+}
+
+test "a copy for a cut masks a secret the cut splits, and leaves text without one as it is" {
+    const alloc = std.testing.allocator;
+    const filler: [20]u8 = @splat('x');
+    const text: []const u8 = &filler ++ " refused SECRET_MARK, then more";
+    // The key starts at byte 29, so a cut at 33 lands in it: the copy masks
+    // it whole, and the cut shows no byte of it.
+    const masked = try maskedForCut(alloc, text, &.{"SECRET_MARK"});
+    defer secret_wipe.zeroAndFree(alloc, masked);
+    try std.testing.expectEqualStrings(&filler ++ " refused ****", masked[0..33]);
+    try std.testing.expectEqualStrings(&filler ++ " refused ***********, then more", masked);
+    // A rendered JSON value quotes the key JSON-escaped.
+    const escaped = try maskedForCut(alloc, "refused \"SECRET\\\\MARK\"", &.{"SECRET\\MARK"});
+    defer secret_wipe.zeroAndFree(alloc, escaped);
+    try std.testing.expectEqualStrings("refused \"************\"", escaped);
+    // With no secret in it, the copy is the text.
+    const plain = try maskedForCut(alloc, text, &.{"OTHER_KEY"});
+    defer secret_wipe.zeroAndFree(alloc, plain);
+    try std.testing.expectEqualStrings(text, plain);
+    const none = try maskedForCut(alloc, text, &.{});
+    defer secret_wipe.zeroAndFree(alloc, none);
+    try std.testing.expectEqualStrings(text, none);
+}
+
+test "held secrets are masked whole when one sits inside another or overlaps it, in any order" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { secrets: []const []const u8, text: []const u8, masked: []const u8 }{
+        .{ .secrets = &.{ "inner", "outer-inner-tail" }, .text = "x outer-inner-tail y", .masked = "x **************** y" },
+        .{ .secrets = &.{ "outer-inner-tail", "inner" }, .text = "x outer-inner-tail y inner", .masked = "x **************** y *****" },
+        .{ .secrets = &.{ "abcd", "cdef" }, .text = "x abcdef y", .masked = "x ****** y" },
+        // A secret that overlaps itself, and one with no bytes.
+        .{ .secrets = &.{ "aa", "" }, .text = "aaa b", .masked = "*** b" },
+        // The JSON-escaped form of one secret holds another.
+        .{ .secrets = &.{ "a\"b", "\\\"" }, .text = "x a\\\"b y", .masked = "x **** y" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.text});
+        const text = try alloc.dupe(u8, case.text);
+        defer alloc.free(text);
+        try maskHeldSecrets(alloc, text, case.secrets);
+        try std.testing.expectEqualStrings(case.masked, text);
+    }
+}
+
+test "maskHeldSecrets wipes its unmasked copy and the escaped forms it builds" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var text = "refused SECRET_MARK and SECRET\\\\MARK_TWO".*;
+    try maskHeldSecrets(scan.allocator(), &text, &.{ "SECRET_MARK", "SECRET\\MARK_TWO" });
+    try std.testing.expectEqualStrings("refused *********** and ****************", &text);
+    try scan.expectWiped();
 }
 
 test "chat completions error masking survives JSON and recovery decoding" {
@@ -183,31 +348,93 @@ test "chat completions error masking survives JSON and recovery decoding" {
         .{ .raw = "rejected alpha/beta", .key = "alpha/beta" },
     };
     for (cases) |case| {
-        const detail = try redact_error_detail(alloc, case.raw, case.key);
+        errdefer std.debug.print("failed case: {s}\n", .{case.raw});
+        const detail = try redact_error_detail(alloc, case.raw, &.{case.key});
         defer alloc.free(detail);
         const message = try @import("../core/shared/gateway_error_format.zig").formatHttpRecoveryDiagnostic(alloc, .bad_request, detail);
         defer alloc.free(message);
         try std.testing.expect(std.mem.find(u8, message, case.key) == null);
         try std.testing.expect(std.mem.find(u8, message, "rejected") != null);
     }
-    const duplicate = try redact_error_detail(alloc, "{\"error\":{\"message\":\"alpha\\/beta\"},\"alpha/beta\":0,\"alpha\\/beta\":1}", "alpha/beta");
+    const duplicate = try redact_error_detail(alloc, "{\"error\":{\"message\":\"alpha\\/beta\"},\"alpha/beta\":0,\"alpha\\/beta\":1}", &.{"alpha/beta"});
     defer alloc.free(duplicate);
     try std.testing.expectEqualStrings("Provider error details could not be decoded", duplicate);
     const nested = text_utils.repeat("[", 65) ++ "0" ++ text_utils.repeat("]", 65);
-    const bounded = try redact_error_detail(alloc, nested, "alpha");
+    const bounded = try redact_error_detail(alloc, nested, &.{"alpha"});
     defer alloc.free(bounded);
     try std.testing.expectEqualStrings("Provider error details exceeded the nesting limit", bounded);
+}
+
+test "redact_error_detail masks every known token shape, in JSON strings and keys and in plain text" {
+    const alloc = std.testing.allocator;
+    const github = "ghp_" ++ text_utils.repeat("Fk0", 12);
+    const json_detail = try redact_error_detail(
+        alloc,
+        "{\"error\":{\"message\":\"rejected \\u0076ck_fxsentinel0d7shapes00000001 and " ++ github ++ "\",\"sk-fxsentinel0d7shape0002\":1}}",
+        &.{"credential-not-quoted"},
+    );
+    defer alloc.free(json_detail);
+    for ([_][]const u8{ "ck_fxsentinel0d7shapes00000001", github, "sk-fxsentinel0d7shape0002" }) |token| {
+        try std.testing.expect(std.mem.find(u8, json_detail, token) == null);
+    }
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_detail, .{});
+    defer parsed.deinit();
+    const error_object = parsed.value.object.get("error").?.object;
+    try std.testing.expectEqualStrings("rejected [redacted] and [redacted]", error_object.get("message").?.string);
+    try std.testing.expect(error_object.get("[redacted]") != null);
+
+    const plain = try redact_error_detail(alloc, "rejected AIzaSyD-fake0fake1fake2fake3fake4fake56 here", &.{"credential-not-quoted"});
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings("rejected [redacted] here", plain);
+}
+
+test "redact_error_detail wipes its JSON-quoted credential copy before it is freed" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const detail = try redact_error_detail(scan.allocator(), "{\"error\":{\"message\":\"bad key\"}}", &.{"SECRET_MARK"});
+    scan.allocator().free(detail);
+    try scan.expectWiped();
+}
+
+test "redactOwnedErrorBody wipes the body it replaces, echoed credential included" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const alloc = scan.allocator();
+    const plain = try redactOwnedErrorBody(alloc, try alloc.dupe(u8, "refused SECRET_MARK"), "SECRET_MARK");
+    alloc.free(plain);
+    const escaped = try redactOwnedErrorBody(alloc, try alloc.dupe(u8, "{\"error\":{\"message\":\"refused \\u0053ECRET_MARK\"}}"), "SECRET_MARK");
+    alloc.free(escaped);
+    const filler: [3000]u8 = @splat('x');
+    const long_text = try std.testing.allocator.print("{{\"error\":{{\"message\":\"refused SECRET_MARK {s}\"}}}}", .{filler[0..]});
+    defer std.testing.allocator.free(long_text);
+    const long = try redactOwnedErrorBody(alloc, try alloc.dupe(u8, long_text), "SECRET_MARK");
+    alloc.free(long);
+    try scan.expectWiped();
+}
+
+test "redact_error_detail wipes an echoed credential it builds and frees" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const filler: [3000]u8 = @splat('x');
+    const long_text = try std.testing.allocator.print("{{\"error\":{{\"message\":\"rejected SECRET_MARK {s}\"}}}}", .{filler[0..]});
+    defer std.testing.allocator.free(long_text);
+    const long = try redact_error_detail(scan.allocator(), long_text, &.{"SECRET_MARK"});
+    scan.allocator().free(long);
+    const escaped = try redact_error_detail(scan.allocator(), "{\"error\":{\"message\":\"rejected \\u0053ECRET_MARK\"}}", &.{"SECRET_MARK"});
+    const escaped_has_secret = std.mem.find(u8, escaped, "SECRET_MARK") != null;
+    scan.allocator().free(escaped);
+    try std.testing.expect(!escaped_has_secret);
+    try scan.expectWiped();
 }
 
 test "chat completions error masking releases partial allocations" {
     const Probe = struct {
         fn run(alloc: Allocator) !void {
-            const detail = try redact_error_detail(alloc, "{\"error\":{\"message\":\"alpha\\/beta\"}}", "alpha/beta");
+            const detail = try redact_error_detail(alloc, "{\"error\":{\"message\":\"alpha\\/beta\"}}", &.{"alpha/beta"});
             defer alloc.free(detail);
-            const invalid = try redact_error_detail(alloc, "{\"x\":0,\"x\":1}", "alpha/beta");
+            const invalid = try redact_error_detail(alloc, "{\"x\":0,\"x\":1}", &.{"alpha/beta"});
             defer alloc.free(invalid);
-            const plain = try redact_error_detail(alloc, "rejected alpha/beta", "alpha/beta");
+            const plain = try redact_error_detail(alloc, "rejected alpha/beta", &.{ "alpha/beta", "beta" });
             defer alloc.free(plain);
+            var text = "rejected alpha/beta".*;
+            try maskHeldSecrets(alloc, &text, &.{ "alpha", "alpha/beta" });
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Probe.run, .{});
@@ -219,7 +446,7 @@ fn validate_arguments(alloc: Allocator, text: []const u8) Error!void {
 }
 
 fn validate_history(alloc: Allocator, messages: []const types.ChatMessage) Error!void {
-    var pending: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var pending: collections.StringArrayMap([]const u8) = .empty;
     defer pending.deinit(alloc);
     for (messages) |message| {
         if (message.role == .tool) {
@@ -311,9 +538,9 @@ fn write_replay(writer: *std.Io.Writer, alloc: Allocator, message: types.ChatMes
     while (fields.next()) |entry| {
         if (std.mem.eql(u8, entry.key_ptr.*, association_field)) continue;
         try writer.writeByte(',');
-        try std.json.Stringify.value(entry.key_ptr.*, .{}, writer);
+        try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
         try writer.writeByte(':');
-        try std.json.Stringify.value(entry.value_ptr.*, .{}, writer);
+        try text_utils.writeJsonCompact(entry.value_ptr.*, writer);
     }
 }
 
@@ -368,7 +595,7 @@ fn write_image_url_part_raw(writer: *std.Io.Writer, media_type: []const u8, byte
     var offset: usize = 0;
     while (offset < bytes.len) {
         const end = @min(offset + 3 * 1024, bytes.len);
-        try std.base64.standard.Encoder.encodeWriter(writer, bytes[offset..end]);
+        try std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encodeWriter(writer, bytes[offset..end]);
         offset = end;
     }
     try writer.writeAll("\"}}");
@@ -388,7 +615,7 @@ fn write_user_content_parts(
     if (message.content) |content| {
         if (content.len > 0) {
             try writer.writeAll("{\"type\":\"text\",\"text\":");
-            try std.json.Stringify.value(content, .{}, writer);
+            try text_utils.writeJsonCompact(content, writer);
             try writer.writeByte('}');
             wrote_part = true;
         }
@@ -419,7 +646,7 @@ fn write_tool_image_follow_up(writer: *std.Io.Writer, alloc: Allocator, tool_nam
         try alloc.print("Tool results returned {d} image(s).", .{images.len});
     defer alloc.free(label);
     try writer.writeAll("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":");
-    try std.json.Stringify.value(label, .{}, writer);
+    try text_utils.writeJsonCompact(label, writer);
     try writer.writeByte('}');
     for (images) |image| {
         try writer.writeByte(',');
@@ -445,7 +672,7 @@ fn flush_tool_image_follow_up(
 
 fn write_request(writer: *std.Io.Writer, alloc: Allocator, request: stream_provider.RequestData, options: Options, functions: []const function_tools.Function, projection: *const tool_call_ids.Projection) !void {
     try writer.writeAll("{\"model\":");
-    try std.json.Stringify.value(request.model, .{}, writer);
+    try text_utils.writeJsonCompact(request.model, writer);
     try writer.writeAll(",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[");
     var count: usize = 0;
     // Images from tool results buffer across each contiguous tool-message run
@@ -467,28 +694,28 @@ fn write_request(writer: *std.Io.Writer, alloc: Allocator, request: stream_provi
             if (count != 0) try writer.writeByte(',');
             count += 1;
             try writer.writeAll("{\"role\":");
-            try std.json.Stringify.value(@tagName(message.role), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(message.role), writer);
             try writer.writeAll(",\"content\":");
             if (message.role == .user and (message.images.len != 0 or carries_verified)) {
                 try write_user_content_parts(writer, alloc, message, if (carries_verified) verified else &.{});
             } else {
-                try std.json.Stringify.value(message.content, .{}, writer);
+                try text_utils.writeJsonCompact(message.content, writer);
             }
             try write_replay(writer, alloc, message);
             if (message.role == .tool) {
                 try writer.writeAll(",\"tool_call_id\":");
-                try std.json.Stringify.value(projection.resolve(message.tool_call_id.?), .{}, writer);
+                try text_utils.writeJsonCompact(projection.resolve(message.tool_call_id.?), writer);
             }
             if (message.tool_calls.len != 0) {
                 try writer.writeAll(",\"tool_calls\":[");
                 for (message.tool_calls, 0..) |call, index| {
                     if (index != 0) try writer.writeByte(',');
                     try writer.writeAll("{\"id\":");
-                    try std.json.Stringify.value(projection.resolve(call.id), .{}, writer);
+                    try text_utils.writeJsonCompact(projection.resolve(call.id), writer);
                     try writer.writeAll(",\"type\":\"function\",\"function\":{\"name\":");
-                    try std.json.Stringify.value(call.name, .{}, writer);
+                    try text_utils.writeJsonCompact(call.name, writer);
                     try writer.writeAll(",\"arguments\":");
-                    try std.json.Stringify.value(call.arguments_json, .{}, writer);
+                    try text_utils.writeJsonCompact(call.arguments_json, writer);
                     try writer.writeAll("}}");
                 }
                 try writer.writeByte(']');
@@ -511,13 +738,13 @@ fn write_request(writer: *std.Io.Writer, alloc: Allocator, request: stream_provi
         for (functions, 0..) |function, index| {
             if (index != 0) try writer.writeByte(',');
             try writer.writeAll("{\"type\":\"function\",\"function\":{\"name\":");
-            try std.json.Stringify.value(function.name, .{}, writer);
+            try text_utils.writeJsonCompact(function.name, writer);
             try writer.writeAll(",\"description\":");
             try model_tool_schema.writeCappedDescriptionJsonString(alloc, writer, function.description);
             try writer.writeAll(",\"parameters\":");
             switch (function.schema) {
                 .builtin => |schema| try model_tool_schema.writeObjectSchema(alloc, writer, schema),
-                .dynamic => |schema| try std.json.Stringify.value(schema, .{}, writer),
+                .dynamic => |schema| try text_utils.writeJsonCompact(schema, writer),
             }
             try writer.writeAll("}}");
         }
@@ -527,23 +754,23 @@ fn write_request(writer: *std.Io.Writer, alloc: Allocator, request: stream_provi
         if (options.tool_choice_mode == .send) {
             const choice: types.ToolChoice = if (request.vision_mode == .required) .required else request.tool_choice;
             try writer.writeAll(",\"tool_choice\":");
-            try std.json.Stringify.value(@tagName(choice), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(choice), writer);
         }
         if (request.provider_options.parallel_tool_calls) |parallel| {
             try writer.writeAll(",\"parallel_tool_calls\":");
-            try std.json.Stringify.value(parallel, .{}, writer);
+            try text_utils.writeJsonCompact(parallel, writer);
         }
     }
     if (request.max_output_tokens) |limit| try writer.print(",\"{s}\":{d}", .{ @tagName(options.output_limit_field), limit });
     if (request.response_format) |format| {
         try writer.writeAll(",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":");
-        try std.json.Stringify.value(format.name, .{}, writer);
+        try text_utils.writeJsonCompact(format.name, writer);
         if (format.description.len != 0) {
             try writer.writeAll(",\"description\":");
-            try std.json.Stringify.value(format.description, .{}, writer);
+            try text_utils.writeJsonCompact(format.description, writer);
         }
         try writer.writeAll(",\"schema\":");
-        try std.json.Stringify.value(format.schema, .{}, writer);
+        try text_utils.writeJsonCompact(format.schema, writer);
         try writer.writeAll("}}");
     }
     // Last, so every field above is fx's own: the settings cannot name one.
@@ -570,6 +797,8 @@ const ReasoningPart = struct {
 
 const Deltas = struct {
     content: ?[]const u8 = null,
+    /// This chunk holds the reply's first reasoning text or detail.
+    reasoning_started: bool = false,
     reasoning: [2]?[]const u8 = @splat(null),
 };
 
@@ -586,13 +815,15 @@ const Tool = struct {
 };
 
 /// Single-owner, request-local state machine. No I/O, callbacks, tool execution,
-/// or hidden cancellation reads. Owns all retained input until deinit. Any
-/// accept/finish failure poisons the reducer; deinit remains mandatory. A
-/// successful finish transfers independent owned results.
+/// or hidden cancellation reads. Owns all retained input until deinit, and
+/// borrows the request's model. Any accept/finish failure poisons the reducer;
+/// deinit remains mandatory. A successful finish transfers independent owned
+/// results.
 pub const Reducer = struct {
     alloc: Allocator,
     limits: Limits,
     choice: types.ToolChoice,
+    requested_model: []const u8,
     call_ids: tool_call_ids.ReplyIds,
     tools: std.ArrayList(Tool) = .empty,
     content: std.ArrayList(u8) = .empty,
@@ -608,6 +839,9 @@ pub const Reducer = struct {
     reasoning: [2]ReasoningPart = @splat(.{}),
     reasoning_details: ReasoningPart = .{},
     reasoning_bytes: usize = 0,
+    /// A reasoning text or detail of this reply arrived. Chat Completions has
+    /// no start event, so the first one is the start.
+    reasoning_seen: bool = false,
     refusal_seen: bool = false,
     finish_reason: ?types.ProviderFinishReason = null,
     phase: enum { receiving, finished, done, closed } = .receiving,
@@ -618,7 +852,7 @@ pub const Reducer = struct {
         // The reply answers a request `build_request` already let through, so
         // an effort it carries was declared.
         try validate_request(request, true);
-        return .{ .alloc = alloc, .limits = limits, .choice = request.tool_choice, .call_ids = try tool_call_ids.ReplyIds.init(alloc, .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages }) };
+        return .{ .alloc = alloc, .limits = limits, .choice = request.tool_choice, .requested_model = request.model, .call_ids = try tool_call_ids.ReplyIds.init(alloc, .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages }) };
     }
 
     pub fn deinit(self: *Reducer) void {
@@ -651,7 +885,10 @@ pub const Reducer = struct {
             return .{};
         }
         try check_json_depth(data);
-        var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, data, .{ .duplicate_field_behavior = .@"error", .parse_numbers = false }) catch |err| switch (err) {
+        // The parse decodes every string, escapes too, before the chunk says
+        // it is an error that can quote the key, so its blocks go back wiped.
+        var wiping: secret_wipe.Wiping = .init(self.alloc);
+        var parsed = std.json.parseFromSlice(std.json.Value, wiping.allocator(), data, .{ .duplicate_field_behavior = .@"error", .parse_numbers = false }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // Valid JSON that fx refuses ends the turn. Text that is not JSON
             // at all was damaged on the way, so the request is resent.
@@ -662,7 +899,10 @@ pub const Reducer = struct {
         const root = try object(parsed.value);
         if (non_null(root, "error") != null) return error.ProviderError;
         try self.accept_identity(&self.generation_id, non_null(root, "id"), self.limits.identity_bytes);
-        try self.accept_identity(&self.response_model, non_null(root, "model"), configured_provider.max_model_bytes);
+        // An empty model carries no identity, like an omitted or null model.
+        if (non_null(root, "model")) |model| {
+            if ((try string(model)).len != 0) try self.accept_identity(&self.response_model, model, configured_provider.max_model_bytes);
+        }
         const choices_value = root.get("choices") orelse return error.InvalidChunk;
         if (choices_value != .array) return error.InvalidChunk;
         const choices = choices_value.array.items;
@@ -676,23 +916,37 @@ pub const Reducer = struct {
         if (try index_value(choice.get("index") orelse return error.InvalidChunk) != 0) return error.InvalidChunk;
         const delta = try object(choice.get("delta") orelse return error.InvalidChunk);
         if (self.phase == .finished) {
-            const reason = try string(non_null(choice, "finish_reason") orelse return error.InconsistentFinishReason);
-            if (!std.mem.eql(u8, reason, @tagName(self.finish_reason.?))) return error.InconsistentFinishReason;
+            // Some proxies send the usage trailer as the finished choice
+            // again without its finish_reason. A reason that is present must
+            // still match.
+            if (non_null(choice, "finish_reason")) |value| {
+                if (!std.mem.eql(u8, try string(value), @tagName(self.finish_reason.?))) return error.InconsistentFinishReason;
+            }
             var fields = delta.iterator();
             while (fields.next()) |field| {
                 if (std.mem.eql(u8, field.key_ptr.*, "role")) {
                     if (field.value_ptr.* != .string or !std.mem.eql(u8, field.value_ptr.string, "assistant")) return error.InconsistentFinishReason;
                 } else if (std.mem.eql(u8, field.key_ptr.*, "content")) {
                     if (field.value_ptr.* != .null and (field.value_ptr.* != .string or field.value_ptr.string.len != 0)) return error.InconsistentFinishReason;
+                } else if (std.mem.eql(u8, field.key_ptr.*, "function_call")) {
+                    if (field.value_ptr.* != .null and !empty_function_call(field.value_ptr.*)) return error.InconsistentFinishReason;
                 } else return error.InconsistentFinishReason;
             }
             try self.accept_usage(non_null(root, "usage") orelse return error.InconsistentFinishReason, true);
             return .{};
         }
         if (non_null(delta, "role")) |role| if (!std.mem.eql(u8, try string(role), "assistant")) return error.InvalidChunk;
-        // These fields carry semantics outside this codec's text/function subset.
-        for ([_][]const u8{ "function_call", "audio" }) |key| if (non_null(delta, key) != null) return error.InvalidChunk;
+        // These fields carry semantics outside this codec's text/function
+        // subset. Some servers put an all-empty legacy function_call on every
+        // chunk; it says nothing, so it counts as absent.
+        if (non_null(delta, "function_call")) |value| if (!empty_function_call(value)) return error.InvalidChunk;
+        if (non_null(delta, "audio") != null) return error.InvalidChunk;
+        const details_start = self.reasoning_details.bytes.items.len;
         const reasoning_delta = try self.accept_reasoning(delta);
+        const reasoned = reasoning_delta[0] != null or reasoning_delta[1] != null or
+            self.reasoning_details.bytes.items.len > details_start;
+        const reasoning_started = reasoned and !self.reasoning_seen;
+        self.reasoning_seen = self.reasoning_seen or reasoned;
         const content_start = self.content.items.len;
         if (non_null(delta, "content")) |value| try append_bounded(self.alloc, &self.content, try string(value), self.limits.content_bytes, error.ContentTooLarge);
         if (non_null(delta, "refusal")) |value| {
@@ -708,6 +962,7 @@ pub const Reducer = struct {
         }
         return .{
             .content = if (self.content.items.len > content_start) self.content.items[content_start..] else null,
+            .reasoning_started = reasoning_started,
             .reasoning = reasoning_delta,
         };
     }
@@ -763,9 +1018,9 @@ pub const Reducer = struct {
         try out.writer.writeByte('{');
         for (reasoning_fields, self.reasoning) |key, part| {
             if (part.presence == .absent) continue;
-            try std.json.Stringify.value(key, .{}, &out.writer);
+            try text_utils.writeJsonCompact(key, &out.writer);
             try out.writer.writeByte(':');
-            try std.json.Stringify.value(if (part.presence == .value) part.bytes.items else @as(?[]const u8, null), .{}, &out.writer);
+            try text_utils.writeJsonCompact(if (part.presence == .value) part.bytes.items else @as(?[]const u8, null), &out.writer);
             try out.writer.writeByte(',');
         }
         const details = self.reasoning_details;
@@ -783,7 +1038,7 @@ pub const Reducer = struct {
         try out.writer.writeAll("\"" ++ association_field ++ "\":[");
         for (self.tools.items, 0..) |tool, index| {
             if (index != 0) try out.writer.writeByte(',');
-            try std.json.Stringify.value(tool.id.?, .{}, &out.writer);
+            try text_utils.writeJsonCompact(tool.id.?, &out.writer);
         }
         try out.writer.writeAll("]}");
         if (out.written().len > @min(self.limits.reasoning_bytes, types.ProviderReplay.max_bytes)) return error.ReplayTooLarge;
@@ -849,11 +1104,25 @@ pub const Reducer = struct {
 
     fn accept_usage(self: *Reducer, value: std.json.Value, final: bool) Error!void {
         const fields = try object(value);
-        const incoming = types.Usage{
+        var incoming = types.Usage{
             .input_tokens = try token_count(fields, "prompt_tokens"),
             .output_tokens = try token_count(fields, "completion_tokens"),
         };
         const incoming_total = try token_count(fields, "total_tokens");
+        // A model that thinks before it answers, such as Gemini on Google's and
+        // Vertex's OpenAI-compatible endpoints, counts its thinking in
+        // total_tokens but not in completion_tokens. Those tokens are output
+        // the server left out, so a chunk whose total is more than its prompt
+        // and completion makes the rest output, and reasoning unless it counts
+        // reasoning itself. A total below them is still refused below.
+        var uncounted_reasoning: ?u64 = null;
+        if (incoming.input_tokens) |input| if (incoming.output_tokens) |output| if (incoming_total) |tokens| {
+            const counted = std.math.add(u64, input, output) catch return error.InvalidChunk;
+            if (tokens > counted) {
+                incoming.output_tokens = tokens - input;
+                uncounted_reasoning = tokens - counted;
+            }
+        };
         var usage = types.Usage{
             .input_tokens = incoming.input_tokens orelse self.usage.input_tokens,
             .output_tokens = incoming.output_tokens orelse self.usage.output_tokens,
@@ -862,7 +1131,7 @@ pub const Reducer = struct {
         // more tokens, so one that is malformed or larger than its count is
         // left out and the reply stands.
         usage.cache_read_tokens = detail_count(fields, "prompt_tokens_details", "cached_tokens", usage.input_tokens) orelse self.usage.cache_read_tokens;
-        usage.reasoning_tokens = detail_count(fields, "completion_tokens_details", "reasoning_tokens", usage.output_tokens) orelse self.usage.reasoning_tokens;
+        usage.reasoning_tokens = detail_count(fields, "completion_tokens_details", "reasoning_tokens", usage.output_tokens) orelse uncounted_reasoning orelse self.usage.reasoning_tokens;
         const total = incoming_total orelse self.usage_total;
         var final_fields = self.usage_final_fields;
         if (final) {
@@ -892,8 +1161,9 @@ pub const Reducer = struct {
         self.usage_final_fields = final_fields;
     }
 
-    /// Requires finish_reason followed by [DONE]. Filter and refusal are
-    /// explicit errors. A reply the output limit cut off returns with the
+    /// Requires finish_reason followed by [DONE], or by the end of the stream
+    /// when consume_stream reads it. Filter and refusal are explicit errors.
+    /// A reply the output limit cut off returns with the
     /// `length` reason, as the Gateway and Responses providers return it, so
     /// the agent loop can resend it; it never runs that reply's partial calls.
     /// Results use stream_provider.Result.deinit with this reducer's allocator.
@@ -954,10 +1224,12 @@ pub const Reducer = struct {
         const generation_id = self.generation_id;
         self.generation_id = null;
         errdefer if (generation_id) |id| self.alloc.free(id);
+        const served = try served_model.fromReply(self.alloc, self.requested_model, self.response_model);
+        errdefer if (served) |model| self.alloc.free(model);
         const owned_calls = try calls.toOwnedSlice(self.alloc);
         self.phase = .closed;
         return .{ .completed = .{
-            .completion = .{ .content = content, .tool_calls = owned_calls, .generation_id = generation_id, .finish_reason = reason, .usage = self.usage, .provider_state_json = provider_state },
+            .completion = .{ .content = content, .tool_calls = owned_calls, .generation_id = generation_id, .served_model = served, .finish_reason = reason, .usage = self.usage, .provider_state_json = provider_state },
             .ownership = .owned,
         } };
     }
@@ -965,6 +1237,22 @@ pub const Reducer = struct {
 
 fn object(value: std.json.Value) Error!std.json.ObjectMap {
     return if (value == .object) value.object else error.InvalidChunk;
+}
+
+/// A legacy function_call placeholder: an object whose only fields, name and
+/// arguments, are absent, null, or empty.
+fn empty_function_call(value: std.json.Value) bool {
+    if (value != .object) return false;
+    var fields = value.object.iterator();
+    while (fields.next()) |field| {
+        if (!std.mem.eql(u8, field.key_ptr.*, "name") and !std.mem.eql(u8, field.key_ptr.*, "arguments")) return false;
+        switch (field.value_ptr.*) {
+            .null => {},
+            .string => |text| if (text.len != 0) return false,
+            else => return false,
+        }
+    }
+    return true;
 }
 
 fn string(value: std.json.Value) Error![]const u8 {
@@ -1014,6 +1302,8 @@ fn append_bounded(alloc: Allocator, destination: *std.ArrayList(u8), text: []con
 /// Thin stream consumer, not a network transport. The source owns blocking-I/O
 /// cancellation. EventSink receives synchronous presentation-only text. Stops
 /// exactly at framed [DONE], without waiting for EOF or consuming another event.
+/// A stream that ends after the finished choice without [DONE] also completes;
+/// one that ends before any finish_reason is IncompleteStream.
 /// event_bytes also bounds all wire between dispatched data events (including
 /// ignored fields/comments); total_wire_bytes bounds the entire consumed stream.
 /// `progress`, when set, is told about each data event.
@@ -1031,9 +1321,19 @@ pub fn consume_stream(alloc: Allocator, source: *std.Io.Reader, request: stream_
             error.StreamTooLarge => return if (event_limited) error.EventTooLarge else error.StreamTooLarge,
             else => return err,
         };
-        const chunk = data orelse return error.IncompleteStream;
+        const chunk = data orelse {
+            // Some servers close the stream after the finished choice without
+            // [DONE]. That reply is whole; one that ends before it is not.
+            if (reducer.phase != .finished) return error.IncompleteStream;
+            reducer.phase = .done;
+            return reducer.finish(cancel_flag.load(.seq_cst));
+        };
         const deltas = try reducer.accept(chunk, cancel_flag.load(.seq_cst));
         if (events) |sink| {
+            if (deltas.reasoning_started) {
+                if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+                sink.emit(.reasoning_started);
+            }
             for (deltas.reasoning) |delta| if (delta) |text| {
                 if (cancel_flag.load(.seq_cst)) return error.Cancelled;
                 sink.emit(.{ .reasoning_delta = text });
@@ -1048,17 +1348,17 @@ pub fn consume_stream(alloc: Allocator, source: *std.Io.Reader, request: stream_
 }
 
 const test_functions = [_]model_tool_schema.FunctionSchema{
-    .{ .name = "read_file", .description = "Read a file.", .input_schema = .{
+    .{ .name = "read_file", .description = "Read a file.", .input_schema = model_tool_schema.ObjectSchema.pack(.{
         .properties = &.{.{ .name = "path", .json_type = .string }},
         .required = &.{"path"},
         .additional_properties = false,
-    } },
-    .{ .name = "shell", .description = "Run a command.", .input_schema = .{
+    }) },
+    .{ .name = "shell", .description = "Run a command.", .input_schema = model_tool_schema.ObjectSchema.pack(.{
         .properties = &.{.{ .name = "request", .json_type = .object, .shape = &.{ .object = &.{
             .properties = &.{.{ .name = "command", .json_type = .string }},
             .required = &.{"command"},
         } } }},
-    } },
+    }) },
 };
 
 fn test_request() stream_provider.RequestData {
@@ -1095,6 +1395,7 @@ fn test_finish(reducer: *Reducer, terminal: []const u8) Error!stream_provider.Re
 test "chat completions reasoning fields survive a completed response" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "reasoning", "reasoning_content" }) |field| {
+        errdefer std.debug.print("failed case: {s}\n", .{field});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         for ([_][]const u8{ "think ", "carefully" }) |fragment| {
@@ -1236,6 +1537,7 @@ test "chat completions stripped replay-only rows are omitted without changing ca
         .{ .provider = changed, .model = replay.source.model },
         .{ .provider = provider, .model = "another-model" },
     }) |target| for ([_]bool{ false, true }) |with_instructions| {
+        errdefer std.debug.print("failed case: model={s} with_instructions={}\n", .{ target.model, with_instructions });
         var request = test_request();
         request.model = target.model;
         if (!with_instructions) request.instructions = &.{};
@@ -1272,15 +1574,16 @@ test "chat completions replay-only input rejects missing malformed over-limit or
     const oversized = try alloc.alloc(u8, types.ProviderReplay.max_bytes + 1);
     defer alloc.free(oversized);
     @memset(oversized, ' ');
-    for ([_]struct { raw: []const u8, failure: Error }{
-        .{ .raw = "{", .failure = error.InvalidProviderState },
-        .{ .raw = "{}", .failure = error.InvalidProviderState },
-        .{ .raw = "{\"reasoning\":[],\"_tool_call_ids\":[]}", .failure = error.InvalidProviderState },
-        .{ .raw = "{\"reasoning\":\"text\",\"_tool_call_ids\":[\"missing-call\"]}", .failure = error.InvalidProviderState },
-        .{ .raw = "{\"reasoning\":\"text\",\"_tool_call_ids\":[],\"role\":\"system\"}", .failure = error.InvalidProviderState },
-        .{ .raw = "{\"reasoning_details\":[" ++ text_utils.repeat("{\"nested\":", 64) ++ "0" ++ text_utils.repeat("}", 64) ++ "],\"_tool_call_ids\":[]}", .failure = error.JsonTooDeep },
-        .{ .raw = oversized, .failure = error.ReplayTooLarge },
+    for ([_]struct { name: []const u8, raw: []const u8, failure: Error }{
+        .{ .name = "unclosed JSON", .raw = "{", .failure = error.InvalidProviderState },
+        .{ .name = "an empty object", .raw = "{}", .failure = error.InvalidProviderState },
+        .{ .name = "reasoning as a list", .raw = "{\"reasoning\":[],\"_tool_call_ids\":[]}", .failure = error.InvalidProviderState },
+        .{ .name = "a tool call id with no call", .raw = "{\"reasoning\":\"text\",\"_tool_call_ids\":[\"missing-call\"]}", .failure = error.InvalidProviderState },
+        .{ .name = "a system role", .raw = "{\"reasoning\":\"text\",\"_tool_call_ids\":[],\"role\":\"system\"}", .failure = error.InvalidProviderState },
+        .{ .name = "nesting too deep", .raw = "{\"reasoning_details\":[" ++ text_utils.repeat("{\"nested\":", 64) ++ "0" ++ text_utils.repeat("}", 64) ++ "],\"_tool_call_ids\":[]}", .failure = error.JsonTooDeep },
+        .{ .name = "over the size limit", .raw = oversized, .failure = error.ReplayTooLarge },
     }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         request.messages = &.{.{ .role = .assistant, .provider_replay = .{
             .source = .{ .provider = provider, .model = request.model },
             .parts_json = case.raw,
@@ -1326,7 +1629,8 @@ test "chat completions replay preserves sequence protected IDs affinity and cano
     try std.testing.expect(std.mem.find(u8, body, "\"number\":0.12345678901234567890,\"large\":18446744073709551616") != null);
     var changed = provider;
     changed.configured.binding.?[0] ^= 1;
-    for ([_]model_provider.ProviderId{ changed, model_provider.parse("local").?, .gateway }) |other| {
+    for ([_]model_provider.ProviderId{ changed, model_provider.parse("local").?, .gateway }, [_][]const u8{ "changed binding", "unbound local", "gateway" }) |other, name| {
+        errdefer std.debug.print("failed case: {s}\n", .{name});
         const stripped = try build_request(alloc, request, .{ .provider = &other });
         defer alloc.free(stripped);
         try std.testing.expect(std.mem.find(u8, stripped, "reasoning") == null);
@@ -1373,6 +1677,7 @@ test "chat completions recovered replay rejects injection malformed associations
         "{\"reasoning\":null,\"_tool_call_ids\":[\"x\",\"x\"]}",        "{\"reasoning\":null,\"_tool_call_ids\":[\"\"]}",                          "{\"reasoning\":\"one\",\"reasoning\":\"two\",\"_tool_call_ids\":[]}", "{\"reasoning\":null,\"_tool_call_ids\":[],\"role\":\"system\"}",
         "{\"reasoning\":null,\"_tool_call_ids\":[],\"tool_calls\":[]}", "{\"reasoning\":null,\"_tool_call_ids\":[],\"tool_choice\":\"required\"}",
     }) |raw| {
+        errdefer std.debug.print("failed case: {s}\n", .{raw});
         var request = test_request();
         const replay: types.ProviderReplay = .{ .source = .{ .provider = provider, .model = request.model }, .parts_json = raw };
         request.messages = &.{.{ .role = .assistant, .content = "answer", .provider_replay = replay }};
@@ -1407,6 +1712,7 @@ test "chat completions replay accepts exactly the byte and nesting limits" {
 test "chat completions reasoning rejects malformed deltas and enforces aggregate and final bounds" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "\"reasoning\":{}", "\"reasoning_content\":1", "\"reasoning_details\":{}", "\"reasoning_details\":[null]", "\"reasoning_details\":[[]]" }) |field| {
+        errdefer std.debug.print("failed case: {s}\n", .{field});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         const chunk = try alloc.print("{{\"choices\":[{{\"index\":0,\"delta\":{{{s}}}}}]}}", .{field});
@@ -1421,6 +1727,7 @@ test "chat completions reasoning rejects malformed deltas and enforces aggregate
     defer result.deinit(alloc);
     const size = result.completed.completion.provider_state_json.?.len;
     for ([_]usize{ size, size - 1 }) |limit| {
+        errdefer std.debug.print("failed case: {d}\n", .{limit});
         var reducer = try Reducer.init(alloc, test_request(), .{ .reasoning_bytes = limit });
         defer reducer.deinit();
         try test_accept(&reducer, test_reasoning);
@@ -1486,6 +1793,7 @@ test "chat completions reasoning presentation checks cancellation before content
     };
     const wire = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"think\\n\",\"content\":\"answer\"}}]}\n\ndata: " ++ test_stop ++ "\n\ndata: [DONE]\n\n";
     for ([_]bool{ false, true }) |cancel| {
+        errdefer std.debug.print("failed case: {}\n", .{cancel});
         var flag = std.atomic.Value(bool).init(false);
         var observer: Observer = .{ .flag = &flag, .cancel_on_reasoning = cancel };
         var source = std.Io.Reader.fixed(wire);
@@ -1498,6 +1806,40 @@ test "chat completions reasoning presentation checks cancellation before content
         }
         try std.testing.expectEqual(@as(usize, 1), observer.reasoning_count);
         try std.testing.expectEqual(@as(usize, if (cancel) 0 else 1), observer.content_count);
+    }
+}
+
+test "chat completions reasoning start: the first reasoning item of a reply says so once, also an encrypted one, and an empty field does not" {
+    const Kinds = struct {
+        names: std.ArrayList(u8) = .empty,
+        failed: bool = false,
+        fn emit(raw: *anyopaque, event: stream_provider.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.names.print(std.testing.allocator, "{s};", .{@tagName(event)}) catch {
+                self.failed = true;
+            };
+        }
+    };
+    const encrypted = "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.encrypted\",\"data\":\"opaque\",\"index\":0}]}}]}";
+    const cases = [_]struct { name: []const u8, chunks: []const []const u8, kinds: []const u8 }{
+        .{ .name = "encrypted details", .chunks = &.{ encrypted, encrypted, test_text }, .kinds = "reasoning_started;content_delta;" },
+        .{ .name = "reasoning text", .chunks = &.{ "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"think \"}}]}", "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"more\"}}]}", test_text }, .kinds = "reasoning_started;reasoning_delta;reasoning_delta;content_delta;" },
+        .{ .name = "empty and null fields", .chunks = &.{ "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"\",\"reasoning_content\":null,\"reasoning_details\":null}}]}", test_text }, .kinds = "content_delta;" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(std.testing.allocator);
+        for (case.chunks) |chunk| try wire.print(std.testing.allocator, "data: {s}\n\n", .{chunk});
+        try wire.print(std.testing.allocator, "data: {s}\n\ndata: [DONE]\n\n", .{test_stop});
+        var kinds: Kinds = .{};
+        defer kinds.names.deinit(std.testing.allocator);
+        var flag = std.atomic.Value(bool).init(false);
+        var source = std.Io.Reader.fixed(wire.items);
+        var result = try consume_stream(std.testing.allocator, &source, test_request(), .{}, .{ .context = &kinds, .emit_fn = Kinds.emit }, &flag, null);
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expect(!kinds.failed);
+        try std.testing.expectEqualStrings(case.kinds, kinds.names.items);
     }
 }
 
@@ -1515,13 +1857,14 @@ test "chat completions progress usage can finalize in a trailer but cannot decre
     var result = try reducer.finish(false);
     defer result.deinit(alloc);
     try std.testing.expectEqual(@as(?u64, 3), result.completed.completion.usage.output_tokens);
-    for ([_]struct { usage: []const u8, failure: Error }{
-        .{ .usage = "{\"prompt_tokens\":9,\"completion_tokens\":2,\"total_tokens\":11}", .failure = error.ConflictingIdentity },
-        .{ .usage = "{\"prompt_tokens\":10,\"completion_tokens\":0,\"total_tokens\":10}", .failure = error.ConflictingIdentity },
-        .{ .usage = "{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":11}", .failure = error.InvalidChunk },
-        .{ .usage = "{\"prompt_tokens\":10,\"completion_tokens\":-1}", .failure = error.InvalidChunk },
-        .{ .usage = "{\"prompt_tokens\":10,\"total_tokens\":9}", .failure = error.InvalidChunk },
+    for ([_]struct { name: []const u8, usage: []const u8, failure: Error }{
+        .{ .name = "a different prompt count", .usage = "{\"prompt_tokens\":9,\"completion_tokens\":2,\"total_tokens\":11}", .failure = error.ConflictingIdentity },
+        .{ .name = "a lower completion count", .usage = "{\"prompt_tokens\":10,\"completion_tokens\":0,\"total_tokens\":10}", .failure = error.ConflictingIdentity },
+        .{ .name = "a total that misses its parts", .usage = "{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":11}", .failure = error.InvalidChunk },
+        .{ .name = "a negative completion count", .usage = "{\"prompt_tokens\":10,\"completion_tokens\":-1}", .failure = error.InvalidChunk },
+        .{ .name = "a total below the prompt", .usage = "{\"prompt_tokens\":10,\"total_tokens\":9}", .failure = error.InvalidChunk },
     }) |case| for ([_]bool{ false, true }) |final| {
+        errdefer std.debug.print("failed case: {s}, final: {}\n", .{ case.name, final });
         var invalid = try Reducer.init(alloc, test_request(), .{});
         defer invalid.deinit();
         try test_accept(&invalid, progress);
@@ -1547,19 +1890,20 @@ fn test_usage_snapshot(reducer: *Reducer, usage: []const u8) Error!void {
 
 test "chat completions usage details report cached and reasoning tokens, and a bad detail is left out" {
     const alloc = std.testing.allocator;
-    const cases = [_]struct { usage: []const u8, cached: ?u64, reasoning: ?u64 }{
-        .{ .usage = "{\"prompt_tokens\":36,\"prompt_tokens_details\":{\"cached_tokens\":24},\"completion_tokens\":9,\"completion_tokens_details\":{\"reasoning_tokens\":7},\"total_tokens\":45}", .cached = 24, .reasoning = 7 },
-        .{ .usage = "{\"prompt_tokens\":36,\"prompt_tokens_details\":{\"cached_tokens\":0},\"completion_tokens\":2,\"total_tokens\":38}", .cached = 0, .reasoning = null },
-        .{ .usage = "{\"prompt_tokens\":36,\"prompt_tokens_details\":{\"cached_tokens\":36},\"completion_tokens\":2,\"completion_tokens_details\":{\"reasoning_tokens\":2}}", .cached = 36, .reasoning = 2 },
-        .{ .usage = "{\"prompt_tokens\":36,\"completion_tokens\":2}", .cached = null, .reasoning = null },
+    const cases = [_]struct { name: []const u8, usage: []const u8, cached: ?u64, reasoning: ?u64 }{
+        .{ .name = "cached and reasoning", .usage = "{\"prompt_tokens\":36,\"prompt_tokens_details\":{\"cached_tokens\":24},\"completion_tokens\":9,\"completion_tokens_details\":{\"reasoning_tokens\":7},\"total_tokens\":45}", .cached = 24, .reasoning = 7 },
+        .{ .name = "zero cached, no reasoning detail", .usage = "{\"prompt_tokens\":36,\"prompt_tokens_details\":{\"cached_tokens\":0},\"completion_tokens\":2,\"total_tokens\":38}", .cached = 0, .reasoning = null },
+        .{ .name = "all of the prompt cached", .usage = "{\"prompt_tokens\":36,\"prompt_tokens_details\":{\"cached_tokens\":36},\"completion_tokens\":2,\"completion_tokens_details\":{\"reasoning_tokens\":2}}", .cached = 36, .reasoning = 2 },
+        .{ .name = "no details", .usage = "{\"prompt_tokens\":36,\"completion_tokens\":2}", .cached = null, .reasoning = null },
         // More cached than sent, negative, not a whole number, or the wrong shape.
-        .{ .usage = "{\"prompt_tokens\":36,\"prompt_tokens_details\":{\"cached_tokens\":37},\"completion_tokens\":2,\"completion_tokens_details\":{\"reasoning_tokens\":3}}", .cached = null, .reasoning = null },
-        .{ .usage = "{\"prompt_tokens\":36,\"prompt_tokens_details\":{\"cached_tokens\":-1},\"completion_tokens\":2,\"completion_tokens_details\":{\"reasoning_tokens\":1.5}}", .cached = null, .reasoning = null },
-        .{ .usage = "{\"prompt_tokens\":36,\"prompt_tokens_details\":null,\"completion_tokens\":2,\"completion_tokens_details\":[]}", .cached = null, .reasoning = null },
-        .{ .usage = "{\"prompt_tokens\":36,\"prompt_tokens_details\":{\"cached_tokens\":null},\"completion_tokens\":2,\"completion_tokens_details\":{\"reasoning_tokens\":\"3\"}}", .cached = null, .reasoning = null },
-        .{ .usage = "{\"prompt_tokens_details\":{\"cached_tokens\":1},\"completion_tokens\":2}", .cached = null, .reasoning = null },
+        .{ .name = "more cached than sent", .usage = "{\"prompt_tokens\":36,\"prompt_tokens_details\":{\"cached_tokens\":37},\"completion_tokens\":2,\"completion_tokens_details\":{\"reasoning_tokens\":3}}", .cached = null, .reasoning = null },
+        .{ .name = "negative cached, fractional reasoning", .usage = "{\"prompt_tokens\":36,\"prompt_tokens_details\":{\"cached_tokens\":-1},\"completion_tokens\":2,\"completion_tokens_details\":{\"reasoning_tokens\":1.5}}", .cached = null, .reasoning = null },
+        .{ .name = "details of the wrong shape", .usage = "{\"prompt_tokens\":36,\"prompt_tokens_details\":null,\"completion_tokens\":2,\"completion_tokens_details\":[]}", .cached = null, .reasoning = null },
+        .{ .name = "null cached, reasoning as a string", .usage = "{\"prompt_tokens\":36,\"prompt_tokens_details\":{\"cached_tokens\":null},\"completion_tokens\":2,\"completion_tokens_details\":{\"reasoning_tokens\":\"3\"}}", .cached = null, .reasoning = null },
+        .{ .name = "details with no prompt count", .usage = "{\"prompt_tokens_details\":{\"cached_tokens\":1},\"completion_tokens\":2}", .cached = null, .reasoning = null },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, test_text);
@@ -1587,6 +1931,7 @@ test "chat completions final usage allows optional total metadata in either orde
     const counts = "{\"prompt_tokens\":10,\"completion_tokens\":3}";
     const with_total = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13}";
     for ([_]bool{ false, true }) |total_first| {
+        errdefer std.debug.print("failed case: {}\n", .{total_first});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         const terminal = try alloc.print("{{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{s}}}", .{if (total_first) with_total else counts});
@@ -1607,6 +1952,7 @@ test "chat completions final usage allows optional total metadata in either orde
 test "chat completions partial usage snapshots enrich without erasing known counters" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |final| {
+        errdefer std.debug.print("failed case: {}\n", .{final});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         if (final) try test_accept(&reducer, test_stop);
@@ -1663,6 +2009,7 @@ test "chat completions partial final fields do not freeze carried progress obser
         "{}",
         "{\"prompt_tokens\":null,\"completion_tokens\":null,\"total_tokens\":null}",
     }) |initial_final| {
+        errdefer std.debug.print("failed case: {s}\n", .{initial_final});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         try test_usage_snapshot(&reducer, "{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}");
@@ -1717,28 +2064,83 @@ test "chat completions progress totals constrain current assertions rather than 
     try std.testing.expectEqual(@as(?u64, 2), result.completed.completion.usage.output_tokens);
 }
 
+// A model that thinks before it answers, such as Gemini on Google's and
+// Vertex's OpenAI-compatible endpoints, counts its thinking in total_tokens
+// but not in completion_tokens.
+test "chat completions usage counts the total's tokens beyond prompt and completion as output and reasoning" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { name: []const u8, usage: []const u8, output: u64, reasoning: ?u64 }{
+        // Google's form: one thought token is only in the total.
+        .{ .name = "one thought token only in the total", .usage = "{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":5}", .output = 2, .reasoning = 1 },
+        .{ .name = "one thought token in a larger total", .usage = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":14}", .output = 4, .reasoning = 1 },
+        // A chunk that counts its reasoning keeps that count.
+        .{ .name = "reasoning in its detail", .usage = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"completion_tokens_details\":{\"reasoning_tokens\":5},\"total_tokens\":20}", .output = 10, .reasoning = 5 },
+        .{ .name = "zero reasoning in its detail", .usage = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"completion_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":20}", .output = 10, .reasoning = 0 },
+        // A reasoning count above the new output is left out, so the rest counts.
+        .{ .name = "reasoning above the new output", .usage = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"completion_tokens_details\":{\"reasoning_tokens\":11},\"total_tokens\":20}", .output = 10, .reasoning = 7 },
+        // A reply that is all thinking.
+        .{ .name = "a reply that is all thinking", .usage = "{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":5}", .output = 5, .reasoning = 5 },
+        // A total that matches its parts is unchanged.
+        .{ .name = "a total that matches its parts", .usage = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13}", .output = 3, .reasoning = null },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var reducer = try Reducer.init(alloc, test_request(), .{});
+        defer reducer.deinit();
+        try test_accept(&reducer, test_text);
+        const terminal = try alloc.print("{{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{s}}}", .{case.usage});
+        defer alloc.free(terminal);
+        var result = try test_finish(&reducer, terminal);
+        defer result.deinit(alloc);
+        const usage = result.completed.completion.usage;
+        try std.testing.expectEqualStrings("hello", result.completed.completion.content.?);
+        try std.testing.expect(usage.input_tokens != null);
+        try std.testing.expectEqual(@as(?u64, case.output), usage.output_tokens);
+        try std.testing.expectEqual(case.reasoning, usage.reasoning_tokens);
+    }
+
+    // The same usage again in a trailer agrees with itself.
+    var repeated = try Reducer.init(alloc, test_request(), .{});
+    defer repeated.deinit();
+    try test_accept(&repeated, test_text);
+    try test_usage_snapshot(&repeated, "{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":5}");
+    try test_accept(&repeated, test_stop);
+    try test_usage_snapshot(&repeated, "{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":5}");
+    try test_accept(&repeated, "[DONE]");
+    var result = try repeated.finish(false);
+    defer result.deinit(alloc);
+    try std.testing.expectEqual(@as(?u64, 2), result.completed.completion.usage.output_tokens);
+    try std.testing.expectEqual(@as(?u64, 1), result.completed.completion.usage.reasoning_tokens);
+
+    // A total below its prompt and completion is still refused.
+    var below = try Reducer.init(alloc, test_request(), .{});
+    defer below.deinit();
+    try test_accept(&below, test_text);
+    try std.testing.expectError(error.InvalidChunk, test_usage_snapshot(&below, "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":12}"));
+}
+
 test "chat completions partial usage rejects conflicts against merged observations" {
     const alloc = std.testing.allocator;
-    for ([_]struct { first: []const u8, next: []const u8, final: bool = false, failure: Error }{
-        .{ .first = "{\"prompt_tokens\":10}", .next = "{\"completion_tokens\":3,\"total_tokens\":12}", .failure = error.InvalidChunk },
-        .{ .first = "{\"total_tokens\":13}", .next = "{\"prompt_tokens\":10,\"completion_tokens\":2}", .failure = error.InvalidChunk },
-        .{ .first = "{\"prompt_tokens\":10}", .next = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":14}", .failure = error.InvalidChunk },
-        .{ .first = "{\"prompt_tokens\":10}", .next = "{\"completion_tokens\":3,\"total_tokens\":14}", .final = true, .failure = error.InvalidChunk },
-        .{ .first = "{\"prompt_tokens\":10,\"total_tokens\":13}", .next = "{\"completion_tokens\":2}", .final = true, .failure = error.InvalidChunk },
-        .{ .first = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13}", .next = "{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}", .final = true, .failure = error.ConflictingIdentity },
-        .{ .first = "{\"prompt_tokens\":9223372036854775807}", .next = "{\"completion_tokens\":9223372036854775807,\"total_tokens\":9223372036854775807}", .failure = error.InvalidChunk },
-        .{ .first = "{\"prompt_tokens\":10,\"total_tokens\":13}", .next = "{\"completion_tokens\":4}", .final = true, .failure = error.InvalidChunk },
-        .{ .first = "{\"prompt_tokens\":10}", .next = "{\"prompt_tokens\":9}", .failure = error.ConflictingIdentity },
-        .{ .first = "{\"completion_tokens\":3}", .next = "{\"completion_tokens\":2}", .failure = error.ConflictingIdentity },
-        .{ .first = "{\"total_tokens\":13}", .next = "{\"total_tokens\":12}", .failure = error.ConflictingIdentity },
-        .{ .first = "{\"prompt_tokens\":10}", .next = "{\"prompt_tokens\":11}", .final = true, .failure = error.ConflictingIdentity },
-        .{ .first = "{\"completion_tokens\":3}", .next = "{\"completion_tokens\":4}", .final = true, .failure = error.ConflictingIdentity },
-        .{ .first = "{\"total_tokens\":13}", .next = "{\"total_tokens\":14}", .final = true, .failure = error.ConflictingIdentity },
-        .{ .first = "{\"prompt_tokens\":10}", .next = "{\"completion_tokens\":-1}", .failure = error.InvalidChunk },
-        .{ .first = "{\"prompt_tokens\":10}", .next = "{\"total_tokens\":-1}", .final = true, .failure = error.InvalidChunk },
-        .{ .first = "{\"prompt_tokens\":10}", .next = "{\"completion_tokens\":1.5}", .final = true, .failure = error.InvalidChunk },
-        .{ .first = "{\"prompt_tokens\":10}", .next = "{\"total_tokens\":\"13\"}", .failure = error.InvalidChunk },
+    for ([_]struct { name: []const u8, first: []const u8, next: []const u8, final: bool = false, failure: Error }{
+        .{ .name = "a total below the merged parts", .first = "{\"prompt_tokens\":10}", .next = "{\"completion_tokens\":3,\"total_tokens\":12}", .failure = error.InvalidChunk },
+        .{ .name = "parts that miss the merged total", .first = "{\"total_tokens\":13}", .next = "{\"prompt_tokens\":10,\"completion_tokens\":2}", .failure = error.InvalidChunk },
+        .{ .name = "a final total above the merged parts", .first = "{\"prompt_tokens\":10}", .next = "{\"completion_tokens\":3,\"total_tokens\":14}", .final = true, .failure = error.InvalidChunk },
+        .{ .name = "a final completion that misses the merged total", .first = "{\"prompt_tokens\":10,\"total_tokens\":13}", .next = "{\"completion_tokens\":2}", .final = true, .failure = error.InvalidChunk },
+        .{ .name = "a changed final usage", .first = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13}", .next = "{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}", .final = true, .failure = error.ConflictingIdentity },
+        .{ .name = "counts that overflow", .first = "{\"prompt_tokens\":9223372036854775807}", .next = "{\"completion_tokens\":9223372036854775807,\"total_tokens\":9223372036854775807}", .failure = error.InvalidChunk },
+        .{ .name = "a final completion above the merged total", .first = "{\"prompt_tokens\":10,\"total_tokens\":13}", .next = "{\"completion_tokens\":4}", .final = true, .failure = error.InvalidChunk },
+        .{ .name = "a lower prompt count", .first = "{\"prompt_tokens\":10}", .next = "{\"prompt_tokens\":9}", .failure = error.ConflictingIdentity },
+        .{ .name = "a lower completion count", .first = "{\"completion_tokens\":3}", .next = "{\"completion_tokens\":2}", .failure = error.ConflictingIdentity },
+        .{ .name = "a lower total", .first = "{\"total_tokens\":13}", .next = "{\"total_tokens\":12}", .failure = error.ConflictingIdentity },
+        .{ .name = "a changed final prompt count", .first = "{\"prompt_tokens\":10}", .next = "{\"prompt_tokens\":11}", .final = true, .failure = error.ConflictingIdentity },
+        .{ .name = "a changed final completion count", .first = "{\"completion_tokens\":3}", .next = "{\"completion_tokens\":4}", .final = true, .failure = error.ConflictingIdentity },
+        .{ .name = "a changed final total", .first = "{\"total_tokens\":13}", .next = "{\"total_tokens\":14}", .final = true, .failure = error.ConflictingIdentity },
+        .{ .name = "a negative completion count", .first = "{\"prompt_tokens\":10}", .next = "{\"completion_tokens\":-1}", .failure = error.InvalidChunk },
+        .{ .name = "a negative final total", .first = "{\"prompt_tokens\":10}", .next = "{\"total_tokens\":-1}", .final = true, .failure = error.InvalidChunk },
+        .{ .name = "a fractional final completion count", .first = "{\"prompt_tokens\":10}", .next = "{\"completion_tokens\":1.5}", .final = true, .failure = error.InvalidChunk },
+        .{ .name = "a total as a string", .first = "{\"prompt_tokens\":10}", .next = "{\"total_tokens\":\"13\"}", .failure = error.InvalidChunk },
     }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         if (case.final) try test_accept(&reducer, test_stop);
@@ -1757,6 +2159,7 @@ test "chat completions partial usage rejects conflicts against merged observatio
 test "chat completions opaque number preservation does not relax index or usage validation" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "-1", "0.0", "1e0", "9223372036854775808", "\"0\"", "null" }) |number| {
+        errdefer std.debug.print("failed case: {s}\n", .{number});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         const chunk = try alloc.print("{{\"choices\":[{{\"index\":{s},\"delta\":{{}}}}]}}", .{number});
@@ -1764,6 +2167,7 @@ test "chat completions opaque number preservation does not relax index or usage 
         try std.testing.expectError(error.InvalidChunk, reducer.accept(chunk, false));
     }
     for ([_][]const u8{ "-1", "0.0", "1e0", "9223372036854775808", "\"0\"" }) |number| {
+        errdefer std.debug.print("failed case: {s}\n", .{number});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, test_stop);
@@ -1864,6 +2268,7 @@ test "chat completions history correlation preserves canonical IDs and JSON stri
 test "chat completions tool choice controls and deliberate basic option mapping" {
     const alloc = std.testing.allocator;
     for ([_]types.ToolChoice{ .auto, .none, .required }) |choice| for ([_]ToolChoiceMode{ .omit, .send }) |mode| {
+        errdefer std.debug.print("failed case: {t}, mode: {t}\n", .{ choice, mode });
         var request = test_tool_request();
         request.tool_choice = choice;
         request.max_output_tokens = 73;
@@ -2131,6 +2536,7 @@ test "chat completions rejects unmatched native malformed and duplicate history 
 test "chat completions accepts matching empty terminal usage choices" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |with_tools| {
+        errdefer std.debug.print("failed case: {}\n", .{with_tools});
         var reducer = try Reducer.init(alloc, test_tool_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, if (with_tools) test_call else test_text);
@@ -2149,15 +2555,16 @@ test "chat completions accepts matching empty terminal usage choices" {
 
 test "chat completions terminal usage cannot introduce content tools or a different finish" {
     const alloc = std.testing.allocator;
-    const cases = [_]struct { delta: []const u8, reason: []const u8 }{
-        .{ .delta = "{\"content\":\"late\"}", .reason = "stop" },
-        .{ .delta = "{\"tool_calls\":[{}]}", .reason = "stop" },
-        .{ .delta = "{\"refusal\":\"blocked\"}", .reason = "stop" },
-        .{ .delta = "{\"reasoning\":\"late\"}", .reason = "stop" },
-        .{ .delta = "{\"role\":\"user\"}", .reason = "stop" },
-        .{ .delta = "{}", .reason = "tool_calls" },
+    const cases = [_]struct { name: []const u8, delta: []const u8, reason: []const u8 }{
+        .{ .name = "late content", .delta = "{\"content\":\"late\"}", .reason = "stop" },
+        .{ .name = "late tool calls", .delta = "{\"tool_calls\":[{}]}", .reason = "stop" },
+        .{ .name = "a late refusal", .delta = "{\"refusal\":\"blocked\"}", .reason = "stop" },
+        .{ .name = "late reasoning", .delta = "{\"reasoning\":\"late\"}", .reason = "stop" },
+        .{ .name = "a role change", .delta = "{\"role\":\"user\"}", .reason = "stop" },
+        .{ .name = "a different finish reason", .delta = "{}", .reason = "tool_calls" },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var reducer = try Reducer.init(alloc, test_tool_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, test_stop);
@@ -2173,15 +2580,118 @@ test "chat completions terminal usage cannot introduce content tools or a differ
     try std.testing.expectError(error.IncompleteStream, reducer.finish(false));
 }
 
+test "chat completions usage trailers may omit the repeated finish reason" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |with_tools| {
+        for ([_][]const u8{ "", ",\"finish_reason\":null" }) |reason| {
+            errdefer std.debug.print("failed case: with tools {}, finish reason \"{s}\"\n", .{ with_tools, reason });
+            var reducer = try Reducer.init(alloc, test_tool_request(), .{});
+            defer reducer.deinit();
+            try test_accept(&reducer, if (with_tools) test_call else test_text);
+            try test_accept(&reducer, if (with_tools) test_tools_finish else test_stop);
+            const trailer = try alloc.print("{{\"choices\":[{{\"index\":0,\"delta\":{{}}{s}}}],\"usage\":{{\"prompt_tokens\":16,\"completion_tokens\":6,\"total_tokens\":22}}}}", .{reason});
+            defer alloc.free(trailer);
+            try std.testing.expect((try reducer.accept(trailer, false)).content == null);
+            try test_accept(&reducer, "[DONE]");
+            var result = try reducer.finish(false);
+            defer result.deinit(alloc);
+            try std.testing.expectEqual(@as(?u64, 16), result.completed.completion.usage.input_tokens);
+            try std.testing.expectEqual(@as(?u64, 6), result.completed.completion.usage.output_tokens);
+            try std.testing.expectEqual(@as(usize, if (with_tools) 1 else 0), result.completed.completion.tool_calls.len);
+        }
+    }
+    // Without its reason the trailer is held to the same rules: no late
+    // content, tools, or refusal, and usage is still required.
+    for ([_][]const u8{
+        "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"late\"}}],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":6,\"total_tokens\":22}}",
+        "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{}]},\"finish_reason\":null}],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":6,\"total_tokens\":22}}",
+        "{\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"blocked\"}}],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":6,\"total_tokens\":22}}",
+        "{\"choices\":[{\"index\":0,\"delta\":{}}]}",
+        "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}",
+    }) |trailer| {
+        errdefer std.debug.print("failed case: {s}\n", .{trailer});
+        var reducer = try Reducer.init(alloc, test_tool_request(), .{});
+        defer reducer.deinit();
+        try test_accept(&reducer, test_text);
+        try test_accept(&reducer, test_stop);
+        try std.testing.expectError(error.InconsistentFinishReason, reducer.accept(trailer, false));
+        try std.testing.expectError(error.StreamClosed, reducer.finish(false));
+    }
+}
+
+test "chat completions treats an empty legacy function_call as absent" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "{\"name\":\"\",\"arguments\":\"\"}",
+        "{}",
+        "{\"name\":null,\"arguments\":null}",
+        "{\"name\":\"\"}",
+    }) |function_call| {
+        errdefer std.debug.print("failed case: {s}\n", .{function_call});
+        var reducer = try Reducer.init(alloc, test_request(), .{});
+        defer reducer.deinit();
+        try test_accept(&reducer, "{\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}");
+        try test_accept(&reducer, "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}");
+        const finish = try alloc.print("{{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"\",\"role\":\"assistant\",\"function_call\":{s}}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15}}}}", .{function_call});
+        defer alloc.free(finish);
+        try test_accept(&reducer, finish);
+        // A repeated terminal choice may carry the same placeholder.
+        const trailer = try alloc.print("{{\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"function_call\":{s}}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15}}}}", .{function_call});
+        defer alloc.free(trailer);
+        try test_accept(&reducer, trailer);
+        try test_accept(&reducer, "[DONE]");
+        var result = try reducer.finish(false);
+        defer result.deinit(alloc);
+        try std.testing.expectEqualStrings("ok", result.completed.completion.content.?);
+        try std.testing.expectEqual(@as(usize, 0), result.completed.completion.tool_calls.len);
+        try std.testing.expectEqual(@as(?u64, 12), result.completed.completion.usage.input_tokens);
+    }
+    // A legacy call that says anything, or is not an object, is still refused,
+    // and so is audio.
+    for ([_][]const u8{
+        "\"function_call\":{\"name\":\"read_file\",\"arguments\":\"\"}",
+        "\"function_call\":{\"name\":\"\",\"arguments\":\"{}\"}",
+        "\"function_call\":{\"name\":\"\",\"arguments\":\"\",\"id\":\"\"}",
+        "\"function_call\":{\"name\":1}",
+        "\"function_call\":\"\"",
+        "\"function_call\":[]",
+        "\"audio\":{}",
+    }) |field| {
+        errdefer std.debug.print("failed case: {s}\n", .{field});
+        var reducer = try Reducer.init(alloc, test_request(), .{});
+        defer reducer.deinit();
+        try test_accept(&reducer, test_text);
+        const finish = try alloc.print("{{\"choices\":[{{\"index\":0,\"delta\":{{{s}}},\"finish_reason\":\"stop\"}}]}}", .{field});
+        defer alloc.free(finish);
+        try std.testing.expectError(error.InvalidChunk, reducer.accept(finish, false));
+    }
+    for ([_][]const u8{
+        "{\"name\":\"read_file\",\"arguments\":\"\"}",
+        "{\"name\":\"\",\"arguments\":\"{}\"}",
+        "\"\"",
+    }) |function_call| {
+        errdefer std.debug.print("failed case: {s}\n", .{function_call});
+        var reducer = try Reducer.init(alloc, test_request(), .{});
+        defer reducer.deinit();
+        try test_accept(&reducer, test_text);
+        try test_accept(&reducer, test_stop);
+        const trailer = try alloc.print("{{\"choices\":[{{\"index\":0,\"delta\":{{\"function_call\":{s}}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15}}}}", .{function_call});
+        defer alloc.free(trailer);
+        try std.testing.expectError(error.InconsistentFinishReason, reducer.accept(trailer, false));
+    }
+}
+
 test "chat completions repeated terminal choices reject invalid or conflicting usage" {
     const alloc = std.testing.allocator;
-    const cases = [_]struct { usage: []const u8, seed_usage: bool = false, expected: Error = error.InvalidChunk }{
-        .{ .usage = "{\"prompt_tokens\":-1}" },
-        .{ .usage = "{\"prompt_tokens\":1.5}" },
-        .{ .usage = "{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":3}" },
-        .{ .usage = "{\"prompt_tokens\":2,\"completion_tokens\":1,\"total_tokens\":3}", .seed_usage = true, .expected = error.ConflictingIdentity },
+    const cases = [_]struct { name: []const u8, usage: []const u8, seed_usage: bool = false, expected: Error = error.InvalidChunk }{
+        .{ .name = "a negative prompt count", .usage = "{\"prompt_tokens\":-1}" },
+        .{ .name = "a fractional prompt count", .usage = "{\"prompt_tokens\":1.5}" },
+        // A total below its prompt and completion.
+        .{ .name = "a total below its parts", .usage = "{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":1}" },
+        .{ .name = "usage that conflicts with earlier usage", .usage = "{\"prompt_tokens\":2,\"completion_tokens\":1,\"total_tokens\":3}", .seed_usage = true, .expected = error.ConflictingIdentity },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var reducer = try Reducer.init(alloc, test_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, test_stop);
@@ -2231,14 +2741,15 @@ test "chat completions returns unadvertised names and invalid arguments as sent"
         .{ .name = "read_file", .arguments = "{\"x\":1,\"x\":2}" },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: tool {s}, arguments {s}\n", .{ case.name, case.arguments });
         var reducer = try Reducer.init(alloc, test_tool_request(), .{});
         defer reducer.deinit();
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
         try out.writer.writeAll("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":");
-        try std.json.Stringify.value(case.name, .{}, &out.writer);
+        try text_utils.writeJsonCompact(case.name, &out.writer);
         try out.writer.writeAll(",\"arguments\":");
-        try std.json.Stringify.value(case.arguments, .{}, &out.writer);
+        try text_utils.writeJsonCompact(case.arguments, &out.writer);
         try out.writer.writeAll("}}]}}]}");
         try test_accept(&reducer, out.written());
         var result = try test_finish(&reducer, test_tools_finish);
@@ -2280,6 +2791,7 @@ test "chat completions terminal evidence and finish reasons are strict" {
     // for the agent loop to resend; the loop never runs its calls.
     const test_length = "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}";
     for ([_]?[]const u8{ test_call, null }) |call| {
+        errdefer std.debug.print("failed case: {?s}\n", .{call});
         var reducer = try Reducer.init(alloc, test_tool_request(), .{});
         defer reducer.deinit();
         if (call) |chunk| try test_accept(&reducer, chunk);
@@ -2292,6 +2804,7 @@ test "chat completions terminal evidence and finish reasons are strict" {
         .{ .reason = "content_filter", .failure = error.ContentFiltered },
         .{ .reason = "stop", .failure = error.InconsistentFinishReason },
     }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.reason});
         var reducer = try Reducer.init(alloc, test_tool_request(), .{});
         defer reducer.deinit();
         try test_accept(&reducer, test_call);
@@ -2315,23 +2828,24 @@ test "chat completions terminal evidence and finish reasons are strict" {
 
 test "chat completions rejects malformed chunks contradictory identities and extra choices" {
     const alloc = std.testing.allocator;
-    const cases = [_]struct { first: ?[]const u8 = null, chunk: []const u8, failure: Error }{
-        .{ .chunk = "not JSON", .failure = error.MalformedChatCompletionsChunk },
-        .{ .chunk = "{\"choices\":[],\"choices\":[]}", .failure = error.InvalidChunk },
-        .{ .chunk = "{\"error\":{\"message\":\"bad request\"}}", .failure = error.ProviderError },
-        .{ .chunk = "{\"choices\":[{\"index\":1,\"delta\":{}}]}", .failure = error.InvalidChunk },
-        .{ .chunk = "{\"choices\":[{\"index\":0,\"delta\":{}},{\"index\":1,\"delta\":{}}]}", .failure = error.InvalidChunk },
-        .{ .chunk = "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"unknown\"}]}", .failure = error.InvalidFinishReason },
-        .{ .first = test_stop, .chunk = test_stop, .failure = error.InconsistentFinishReason },
-        .{ .first = test_text, .chunk = "{\"id\":\"other\",\"choices\":[]}", .failure = error.ConflictingIdentity },
-        .{ .first = test_text, .chunk = "{\"model\":\"other\",\"choices\":[]}", .failure = error.ConflictingIdentity },
-        .{ .first = test_call, .chunk = "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"other\"}]}}]}", .failure = error.ConflictingIdentity },
-        .{ .chunk = "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":-1}]}}]}", .failure = error.InvalidChunk },
-        .{ .chunk = "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0},{\"index\":0}]}}]}", .failure = error.ConflictingIdentity },
-        .{ .chunk = "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"type\":\"web_search\"}]}}]}", .failure = error.InvalidChunk },
-        .{ .chunk = "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":{}}}]}", .failure = error.InvalidChunk },
+    const cases = [_]struct { name: []const u8, first: ?[]const u8 = null, chunk: []const u8, failure: Error }{
+        .{ .name = "not JSON", .chunk = "not JSON", .failure = error.MalformedChatCompletionsChunk },
+        .{ .name = "choices twice", .chunk = "{\"choices\":[],\"choices\":[]}", .failure = error.InvalidChunk },
+        .{ .name = "an error object", .chunk = "{\"error\":{\"message\":\"bad request\"}}", .failure = error.ProviderError },
+        .{ .name = "a choice index that skips 0", .chunk = "{\"choices\":[{\"index\":1,\"delta\":{}}]}", .failure = error.InvalidChunk },
+        .{ .name = "a second choice", .chunk = "{\"choices\":[{\"index\":0,\"delta\":{}},{\"index\":1,\"delta\":{}}]}", .failure = error.InvalidChunk },
+        .{ .name = "an unknown finish reason", .chunk = "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"unknown\"}]}", .failure = error.InvalidFinishReason },
+        .{ .name = "a second finish", .first = test_stop, .chunk = test_stop, .failure = error.InconsistentFinishReason },
+        .{ .name = "a different response id", .first = test_text, .chunk = "{\"id\":\"other\",\"choices\":[]}", .failure = error.ConflictingIdentity },
+        .{ .name = "a different model", .first = test_text, .chunk = "{\"model\":\"other\",\"choices\":[]}", .failure = error.ConflictingIdentity },
+        .{ .name = "a different tool call id", .first = test_call, .chunk = "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"other\"}]}}]}", .failure = error.ConflictingIdentity },
+        .{ .name = "a negative tool call index", .chunk = "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":-1}]}}]}", .failure = error.InvalidChunk },
+        .{ .name = "a tool call index twice", .chunk = "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0},{\"index\":0}]}}]}", .failure = error.ConflictingIdentity },
+        .{ .name = "a tool call of another type", .chunk = "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"type\":\"web_search\"}]}}]}", .failure = error.InvalidChunk },
+        .{ .name = "reasoning content as an object", .chunk = "{\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":{}}}]}", .failure = error.InvalidChunk },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var reducer = try Reducer.init(alloc, test_tool_request(), .{});
         defer reducer.deinit();
         if (case.first) |first| try test_accept(&reducer, first);
@@ -2361,8 +2875,9 @@ test "chat completions usage trailers preserve observations" {
     for ([_][]const u8{
         "{\"choices\":[],\"usage\":{\"prompt_tokens\":-1}}",
         "{\"choices\":[],\"usage\":{\"completion_tokens\":1.5}}",
-        "{\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3,\"total_tokens\":8}}",
+        "{\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3,\"total_tokens\":4}}",
     }) |invalid| {
+        errdefer std.debug.print("failed case: {s}\n", .{invalid});
         var bad = try Reducer.init(alloc, test_request(), .{});
         defer bad.deinit();
         try test_accept(&bad, test_stop);
@@ -2375,6 +2890,7 @@ test "chat completions stream framing handles chunks trailers truncation and wir
     const wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n";
     const cancelled = std.atomic.Value(bool).init(false);
     for ([_]usize{ 1, 2, 7, 31, 1024 }) |size| {
+        errdefer std.debug.print("failed case: {d}\n", .{size});
         const buffer = try alloc.alloc(u8, size);
         defer alloc.free(buffer);
         var fixed = std.Io.Reader.fixed(wire);
@@ -2384,8 +2900,41 @@ test "chat completions stream framing handles chunks trailers truncation and wir
         try std.testing.expectEqualStrings("hello", result.completed.completion.content.?);
         try std.testing.expectEqual(@as(?u64, 5), result.completed.completion.usage.input_tokens);
     }
-    for ([_][]const u8{ "", "data: [DONE]\n\n", "data: " ++ test_stop ++ "\n\n", "data: " ++ test_stop ++ "\n\ndata: [DONE]", "data: " ++ test_stop ++ "\n\ndata: [DONE]\n" }) |truncated| {
-        var source = std.Io.Reader.fixed(truncated);
+    // A stream that ends after the finished choice completes without [DONE],
+    // with the usage of any trailer that arrived whole. A [DONE] cut short
+    // is dropped at EOF like any other unterminated event.
+    for ([_]struct { name: []const u8, wire: []const u8, input_tokens: ?u64 }{
+        .{ .name = "no usage trailer", .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\n", .input_tokens = null },
+        .{ .name = "a whole usage trailer", .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1}}\n\n", .input_tokens = 5 },
+        .{ .name = "a usage trailer cut short", .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1}}", .input_tokens = null },
+        .{ .name = "a [DONE] with no newline", .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\ndata: [DONE]", .input_tokens = null },
+        .{ .name = "a [DONE] with one newline", .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n\ndata: [DONE]\n", .input_tokens = null },
+    }) |case| {
+        for ([_]usize{ 1, 7, 1024 }) |size| {
+            errdefer std.debug.print("failed case: {s}, read size: {d}\n", .{ case.name, size });
+            const buffer = try alloc.alloc(u8, size);
+            defer alloc.free(buffer);
+            var fixed = std.Io.Reader.fixed(case.wire);
+            var source = fixed.limited(.unlimited, buffer);
+            var result = try consume_stream(alloc, &source.interface, test_request(), .{}, null, &cancelled, null);
+            defer result.deinit(alloc);
+            try std.testing.expectEqualStrings("hello", result.completed.completion.content.?);
+            try std.testing.expectEqual(types.ProviderFinishReason.stop, result.completed.completion.finish_reason.?);
+            try std.testing.expectEqual(case.input_tokens, result.completed.completion.usage.input_tokens);
+        }
+    }
+    // A stream that ends before any finish_reason is still cut off, including
+    // one whose finish event never got its blank line.
+    for ([_]struct { name: []const u8, wire: []const u8 }{
+        .{ .name = "no bytes", .wire = "" },
+        .{ .name = "only [DONE]", .wire = "data: [DONE]\n\n" },
+        .{ .name = "text with no finish", .wire = "data: " ++ test_text ++ "\n\n" },
+        .{ .name = "text and a [DONE] with no finish", .wire = "data: " ++ test_text ++ "\n\ndata: [DONE]" },
+        .{ .name = "a finish event with no line end", .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop },
+        .{ .name = "a finish event with no blank line", .wire = "data: " ++ test_text ++ "\n\ndata: " ++ test_stop ++ "\n" },
+    }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var source = std.Io.Reader.fixed(case.wire);
         try std.testing.expectError(error.IncompleteStream, consume_stream(alloc, &source, test_request(), .{}, null, &cancelled, null));
     }
     {
@@ -2408,6 +2957,47 @@ test "chat completions stream framing handles chunks trailers truncation and wir
     defer result.deinit(alloc);
 }
 
+test "chat completions consume_stream wipes the framing of an error event that quotes the key, cut off and read in small pieces" {
+    // The stream ends inside the event, so no parse sees it: only the
+    // framing's lines hold the key, and they grow as the pieces arrive.
+    const wire = "data: " ++ test_text ++ "\n\n" ++
+        "data: {\"error\":{\"message\":\"refused SECRET_MARK" ++ text_utils.repeat("x", 512) ++ "\",\n" ++
+        "data: \"code\":\"invalid_api_key\"}}\n";
+    for ([_]usize{ 1, 7, 64 }) |size| {
+        errdefer std.debug.print("failed case: {d}\n", .{size});
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var buffer: [64]u8 = undefined;
+        var fixed = std.Io.Reader.fixed(wire);
+        var source = fixed.limited(.unlimited, buffer[0..size]);
+        const cancelled = std.atomic.Value(bool).init(false);
+        try std.testing.expectError(error.IncompleteStream, consume_stream(scan.allocator(), &source.interface, test_request(), .{}, null, &cancelled, null));
+        try scan.expectWiped();
+    }
+}
+
+test "chat completions consume_stream wipes the parse of an error chunk that quotes the key, plain or as a JSON escape" {
+    // The framing holds an escaped key only as `\u0053ECRET_MARK`, so only
+    // the parse, which decodes it, can give the key back.
+    for ([_][]const u8{
+        "{\"error\":{\"message\":\"refused SECRET_MARK\",\"code\":\"invalid_api_key\"}}",
+        "{\"error\":{\"message\":\"refused \\u0053ECRET_MARK\",\"code\":\"invalid_api_key\"}}",
+    }) |event| {
+        for ([_]usize{ 1, 7, 64 }) |size| {
+            errdefer std.debug.print("failed case: {s}, read size: {d}\n", .{ event, size });
+            var wire: std.ArrayList(u8) = .empty;
+            defer wire.deinit(std.testing.allocator);
+            try wire.print(std.testing.allocator, "data: {s}\n\ndata: {s}\n\n", .{ test_text, event });
+            var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+            var buffer: [64]u8 = undefined;
+            var fixed = std.Io.Reader.fixed(wire.items);
+            var source = fixed.limited(.unlimited, buffer[0..size]);
+            const cancelled = std.atomic.Value(bool).init(false);
+            try std.testing.expectError(error.ProviderError, consume_stream(scan.allocator(), &source.interface, test_request(), .{}, null, &cancelled, null));
+            try scan.expectWiped();
+        }
+    }
+}
+
 const stream_fuzz = @import("stream_fuzz_testing.zig");
 
 fn fuzzChunkedStream(_: void, smith: *std.testing.Smith) !void {
@@ -2422,6 +3012,21 @@ fn fuzzChunkedStream(_: void, smith: *std.testing.Smith) !void {
     const with_tool = smith.boolWeighted(1, 1);
     var arguments: stream_fuzz.Text = .{};
     try arguments.generate(arena, smith, "{\"path\":\"", "\"}", true);
+    // The benign shapes some servers send: an empty model, an empty legacy
+    // function_call on the finish, a usage trailer with or without the
+    // finished choice, and no [DONE].
+    const empty_model = smith.boolWeighted(1, 1);
+    const with_placeholder = smith.boolWeighted(1, 1);
+    const trailer = smith.valueRangeAtMost(u8, 0, 2);
+    // The trailer's usage: a total that may count thinking the completion
+    // leaves out, and a reasoning count that may be listed, and may be larger
+    // than the output.
+    const prompt_tokens = smith.valueRangeAtMost(u16, 0, 1000);
+    const completion_tokens = smith.valueRangeAtMost(u16, 0, 1000);
+    const with_total = smith.boolWeighted(1, 1);
+    const uncounted: u16 = if (with_total) smith.valueRangeAtMost(u16, 0, 1000) else 0;
+    const listed_reasoning: ?u16 = if (smith.boolWeighted(1, 1)) smith.valueRangeAtMost(u16, 0, 2000) else null;
+    const without_done = smith.boolWeighted(1, 1);
 
     var wire_buffer: std.Io.Writer.Allocating = .init(arena);
     const wire = &wire_buffer.writer;
@@ -2431,7 +3036,9 @@ fn fuzzChunkedStream(_: void, smith: *std.testing.Smith) !void {
         }
     }
     for (try content.pieces(arena), 0..) |piece, index| {
-        if (index == 0) {
+        if (index == 0 and empty_model) {
+            try stream_fuzz.appendEvent(wire, smith, "{{\"id\":\"chat-1\",\"model\":\"\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":{f}}},\"finish_reason\":null}}]}}", piece);
+        } else if (index == 0) {
             try stream_fuzz.appendEvent(wire, smith, "{{\"id\":\"chat-1\",\"model\":\"resolved-model\",\"choices\":[{{\"index\":0,\"delta\":{{\"role\":\"assistant\",\"content\":{f}}},\"finish_reason\":null}}]}}", piece);
         } else {
             try stream_fuzz.appendEvent(wire, smith, "{{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{f}}}}}]}}", piece);
@@ -2446,7 +3053,17 @@ fn fuzzChunkedStream(_: void, smith: *std.testing.Smith) !void {
             }
         }
     }
-    try wire.print("data: {s}\n\ndata: [DONE]\n\n", .{if (with_tool) test_tools_finish else test_stop});
+    const reason = if (with_tool) "tool_calls" else "stop";
+    const placeholder = if (with_placeholder) "\"function_call\":{\"name\":\"\",\"arguments\":\"\"}" else "";
+    try wire.print("data: {{\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{{s}}},\"finish_reason\":\"{s}\"}}]}}\n\n", .{ if (empty_model) "" else "resolved-model", placeholder, reason });
+    if (trailer != 0) {
+        const choices = if (trailer == 1) "[]" else "[{\"index\":0,\"delta\":{}}]";
+        try wire.print("data: {{\"choices\":{s},\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d}", .{ choices, prompt_tokens, completion_tokens });
+        if (with_total) try wire.print(",\"total_tokens\":{d}", .{@as(u32, prompt_tokens) + completion_tokens + uncounted});
+        if (listed_reasoning) |count| try wire.print(",\"completion_tokens_details\":{{\"reasoning_tokens\":{d}}}", .{count});
+        try wire.writeAll("}}\n\n");
+    }
+    if (!without_done) try wire.writeAll("data: [DONE]\n\n");
 
     const read_buffer = try stream_fuzz.readBuffer(arena, smith);
     var fixed = std.Io.Reader.fixed(wire_buffer.written());
@@ -2461,12 +3078,75 @@ fn fuzzChunkedStream(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expectEqualStrings(content.text.items, completion.content orelse "");
     try deltas.expectEqual(content.text.items, reasoning.text.items);
     try stream_fuzz.expectToolCall(completion.tool_calls, with_tool, "call-1", arguments.text.items);
+    const usage = completion.usage;
+    if (trailer == 0) {
+        try std.testing.expectEqual(@as(?u64, null), usage.input_tokens);
+        try std.testing.expectEqual(@as(?u64, null), usage.output_tokens);
+        try std.testing.expectEqual(@as(?u64, null), usage.reasoning_tokens);
+        return;
+    }
+    // Tokens only the total counts are output, and reasoning unless the
+    // trailer lists a reasoning count that fits in the output.
+    const output: u64 = @as(u64, completion_tokens) + uncounted;
+    const kept_listed: ?u64 = if (listed_reasoning) |count| (if (count <= output) count else null) else null;
+    const reasoning_tokens: ?u64 = kept_listed orelse (if (uncounted > 0) @as(u64, uncounted) else null);
+    try std.testing.expectEqual(@as(?u64, prompt_tokens), usage.input_tokens);
+    try std.testing.expectEqual(@as(?u64, output), usage.output_tokens);
+    try std.testing.expectEqual(reasoning_tokens, usage.reasoning_tokens);
 }
 
 test "chat completions streams give the same result however they are cut into events and reads" {
     try std.testing.fuzz({}, fuzzChunkedStream, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").chat_completions_stream.*),
     });
+}
+
+test "chat completions streams that end after the finished choice keep every finish rule" {
+    const alloc = std.testing.allocator;
+    const cancelled = std.atomic.Value(bool).init(false);
+    {
+        var source = std.Io.Reader.fixed("data: " ++ test_call ++ "\n\ndata: " ++ test_tools_finish ++ "\n\n");
+        var result = try consume_stream(alloc, &source, test_tool_request(), .{}, null, &cancelled, null);
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), result.completed.completion.tool_calls.len);
+        try std.testing.expectEqualStrings("{\"path\":\"x\"}", result.completed.completion.tool_calls[0].arguments_json);
+    }
+    {
+        var source = std.Io.Reader.fixed("data: " ++ test_text ++ "\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n");
+        var result = try consume_stream(alloc, &source, test_request(), .{}, null, &cancelled, null);
+        defer result.deinit(alloc);
+        try std.testing.expectEqual(types.ProviderFinishReason.length, result.completed.completion.finish_reason.?);
+    }
+    for ([_]struct { name: []const u8, wire: []const u8, failure: Error }{
+        // A call delivered without its finish never runs.
+        .{ .name = "a call with no finish", .wire = "data: " ++ test_call ++ "\n\n", .failure = error.IncompleteStream },
+        .{ .name = "a call whose tools finish has no line end", .wire = "data: " ++ test_call ++ "\n\ndata: " ++ test_tools_finish, .failure = error.IncompleteStream },
+        .{ .name = "a content filter finish", .wire = "data: " ++ test_text ++ "\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n", .failure = error.ContentFiltered },
+        .{ .name = "a call with a stop finish", .wire = "data: " ++ test_call ++ "\n\ndata: " ++ test_stop ++ "\n\n", .failure = error.InconsistentFinishReason },
+        .{ .name = "a refusal", .wire = "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"no\"},\"finish_reason\":\"stop\"}]}\n\n", .failure = error.Refused },
+    }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var source = std.Io.Reader.fixed(case.wire);
+        try std.testing.expectError(case.failure, consume_stream(alloc, &source, test_tool_request(), .{}, null, &cancelled, null));
+    }
+}
+
+test "chat completions accepts every benign stream variant in one reply" {
+    const alloc = std.testing.allocator;
+    // An empty model in every chunk, an empty legacy function_call on the
+    // finish, a usage trailer without its finish_reason, and no [DONE].
+    const wire = "data: {\"id\":\"chat-1\",\"model\":\"\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n" ++
+        "data: {\"id\":\"chat-1\",\"model\":\"\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n" ++
+        "data: {\"id\":\"chat-1\",\"model\":\"\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\",\"role\":\"assistant\",\"function_call\":{\"name\":\"\",\"arguments\":\"\"}},\"finish_reason\":\"stop\"}]}\n\n" ++
+        "data: {\"id\":\"chat-1\",\"model\":\"\",\"choices\":[{\"index\":0,\"delta\":{}}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15}}\n\n";
+    const cancelled = std.atomic.Value(bool).init(false);
+    var source = std.Io.Reader.fixed(wire);
+    var result = try consume_stream(alloc, &source, test_request(), .{}, null, &cancelled, null);
+    defer result.deinit(alloc);
+    try std.testing.expectEqualStrings("hello", result.completed.completion.content.?);
+    try std.testing.expectEqualStrings("chat-1", result.completed.completion.generation_id.?);
+    try std.testing.expectEqual(@as(?u64, 12), result.completed.completion.usage.input_tokens);
+    try std.testing.expectEqual(@as(?u64, 3), result.completed.completion.usage.output_tokens);
 }
 
 test "chat completions reducer caps events content identities arguments tools and nesting" {
@@ -2480,7 +3160,8 @@ test "chat completions reducer caps events content identities arguments tools an
         .{ .limits = .{ .arguments_bytes = 2 }, .chunk = test_call, .failure = error.ArgumentsTooLarge },
         .{ .limits = .{ .tool_calls = 0 }, .chunk = test_call, .failure = error.TooManyTools },
         .{ .limits = .{}, .chunk = text_utils.repeat("[", 65) ++ text_utils.repeat("]", 65), .failure = error.JsonTooDeep },
-    }) |case| {
+    }, 0..) |case, index| {
+        errdefer std.debug.print("failed case: {d}, {t}\n", .{ index, case.failure });
         var reducer = try Reducer.init(alloc, test_tool_request(), case.limits);
         defer reducer.deinit();
         try std.testing.expectError(case.failure, reducer.accept(case.chunk, false));
@@ -2569,6 +3250,58 @@ test "chat completions accepts empty name fragments without losing arguments" {
     try std.testing.expectEqualStrings("{\"path\":\"x\"}", result.completed.completion.tool_calls[0].arguments_json);
 }
 
+test "chat completions empty models carry no identity" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |with_model| {
+        errdefer std.debug.print("failed case: {}\n", .{with_model});
+        var reducer = try Reducer.init(alloc, test_request(), .{});
+        defer reducer.deinit();
+        try test_accept(&reducer, "{\"id\":\"a\",\"model\":\"\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}");
+        try std.testing.expectEqual(null, reducer.response_model);
+        if (with_model) try test_accept(&reducer, "{\"id\":\"a\",\"model\":\"served-model\",\"choices\":[{\"index\":0,\"delta\":{}}]}");
+        try test_accept(&reducer, "{\"id\":\"a\",\"model\":\"\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}");
+        try test_accept(&reducer, "{\"id\":\"a\",\"model\":\"\",\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15}}");
+        if (with_model) {
+            try std.testing.expectEqualStrings("served-model", reducer.response_model.?);
+        } else try std.testing.expectEqual(null, reducer.response_model);
+        try test_accept(&reducer, "[DONE]");
+        var result = try reducer.finish(false);
+        defer result.deinit(alloc);
+        try std.testing.expectEqualStrings("ok", result.completed.completion.content.?);
+        try std.testing.expectEqual(@as(?u64, 12), result.completed.completion.usage.input_tokens);
+        try std.testing.expectEqual(@as(?u64, 3), result.completed.completion.usage.output_tokens);
+    }
+}
+
+test "chat completions reply model reaches the completion as a bounded, safe served_model" {
+    const alloc = std.testing.allocator;
+    var reducer = try Reducer.init(alloc, test_request(), .{});
+    defer reducer.deinit();
+    var result = try test_finish(&reducer, "{\"id\":\"a\",\"model\":\"llama3\\u001b[2J\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}");
+    defer result.deinit(alloc);
+    const served = result.completed.completion.served_model.?;
+    try std.testing.expect(std.mem.startsWith(u8, served, "llama3"));
+    try std.testing.expect(std.mem.findScalar(u8, served, 0x1b) == null);
+    try std.testing.expect(types.validModelCallText(served));
+}
+
+test "chat completions empty models keep identity validation" {
+    const alloc = std.testing.allocator;
+    for ([_]struct { name: []const u8, chunk: []const u8, failure: Error }{
+        .{ .name = "a model that is not a string", .chunk = "{\"model\":7,\"choices\":[{\"index\":0,\"delta\":{}}]}", .failure = error.InvalidChunk },
+        .{ .name = "an empty id and model", .chunk = "{\"id\":\"\",\"model\":\"\",\"choices\":[{\"index\":0,\"delta\":{}}]}", .failure = error.InvalidChunk },
+        .{ .name = "a model past the size limit", .chunk = "{\"model\":\"" ++ text_utils.repeat("m", configured_provider.max_model_bytes + 1) ++ "\",\"choices\":[{\"index\":0,\"delta\":{}}]}", .failure = error.IdentityTooLarge },
+        .{ .name = "another model", .chunk = "{\"model\":\"other\",\"choices\":[{\"index\":0,\"delta\":{}}]}", .failure = error.ConflictingIdentity },
+    }) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
+        var reducer = try Reducer.init(alloc, test_request(), .{});
+        defer reducer.deinit();
+        try test_accept(&reducer, test_text);
+        try test_accept(&reducer, "{\"model\":\"\",\"choices\":[{\"index\":0,\"delta\":{}}]}");
+        try std.testing.expectError(case.failure, reducer.accept(case.chunk, false));
+    }
+}
+
 test "chat completions accepts echoed models up to the request model limit" {
     const alloc = std.testing.allocator;
     var request = test_request();
@@ -2586,10 +3319,26 @@ test "chat completions accepts echoed models up to the request model limit" {
     try std.testing.expectEqualStrings("ok", result.completed.completion.content.?);
 }
 
+test "chat completions keeps no served model when the reply echoes a requested model longer than the bound" {
+    const alloc = std.testing.allocator;
+    const long_model = text_utils.repeat("m", 300);
+    var request = test_request();
+    request.model = long_model;
+    var reducer = try Reducer.init(alloc, request, .{});
+    defer reducer.deinit();
+    try test_accept(&reducer, "{\"model\":\"" ++ long_model ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}");
+    try test_accept(&reducer, "[DONE]");
+    var result = try reducer.finish(false);
+    defer result.deinit(alloc);
+    try std.testing.expectEqualStrings("ok", result.completed.completion.content.?);
+    try std.testing.expect(result.completed.completion.served_model == null);
+}
+
 test "chat completions model bounds and serializer ignore external cancellation state" {
     const alloc = std.testing.allocator;
     var request = test_request();
     for ([_][]const u8{ " leading", "trailing ", "bad\xff", text_utils.repeat("m", configured_provider.max_model_bytes + 1) }) |invalid| {
+        errdefer std.debug.print("failed case: {s}\n", .{invalid});
         request.model = invalid;
         try std.testing.expectError(error.InvalidModel, build_request(alloc, request, .{}));
     }
@@ -2606,17 +3355,18 @@ test "chat completions model bounds and serializer ignore external cancellation 
 
 test "chat completions missing tool fields sparse indexes and invalid identities fail closed" {
     const alloc = std.testing.allocator;
-    const cases = [_]struct { delta: []const u8, failure: Error, at_finish: bool = false }{
-        .{ .delta = "{\"index\":0,\"id\":\"x\",\"function\":{\"arguments\":\"{}\"}}", .failure = error.InvalidToolName, .at_finish = true },
-        .{ .delta = "{\"index\":0,\"id\":\"x\",\"function\":{\"name\":\"read file\",\"arguments\":\"{}\"}}", .failure = error.InvalidToolName, .at_finish = true },
+    const cases = [_]struct { name: []const u8, delta: []const u8, failure: Error, at_finish: bool = false }{
+        .{ .name = "a call with no name", .delta = "{\"index\":0,\"id\":\"x\",\"function\":{\"arguments\":\"{}\"}}", .failure = error.InvalidToolName, .at_finish = true },
+        .{ .name = "a name with a space", .delta = "{\"index\":0,\"id\":\"x\",\"function\":{\"name\":\"read file\",\"arguments\":\"{}\"}}", .failure = error.InvalidToolName, .at_finish = true },
         // The skipped index 0 is a call with no name.
-        .{ .delta = "{\"index\":1,\"id\":\"x\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{}\"}}", .failure = error.InvalidToolName, .at_finish = true },
-        .{ .delta = "{\"index\":0,\"id\":7}", .failure = error.InvalidChunk },
-        .{ .delta = "{\"index\":0,\"function\":{\"name\":3}}", .failure = error.InvalidChunk },
-        .{ .delta = "{\"index\":0,\"function\":{\"arguments\":{}}}", .failure = error.InvalidChunk },
-        .{ .delta = "{\"index\":999999999}", .failure = error.TooManyTools },
+        .{ .name = "a skipped call index", .delta = "{\"index\":1,\"id\":\"x\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{}\"}}", .failure = error.InvalidToolName, .at_finish = true },
+        .{ .name = "an id as a number", .delta = "{\"index\":0,\"id\":7}", .failure = error.InvalidChunk },
+        .{ .name = "a name as a number", .delta = "{\"index\":0,\"function\":{\"name\":3}}", .failure = error.InvalidChunk },
+        .{ .name = "arguments as an object", .delta = "{\"index\":0,\"function\":{\"arguments\":{}}}", .failure = error.InvalidChunk },
+        .{ .name = "a call index past the limit", .delta = "{\"index\":999999999}", .failure = error.TooManyTools },
     };
     for (cases) |case| {
+        errdefer std.debug.print("failed case: {s}\n", .{case.name});
         var reducer = try Reducer.init(alloc, test_tool_request(), .{});
         defer reducer.deinit();
         const chunk = try std.mem.concat(alloc, u8, &.{ "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[", case.delta, "]}}]}" });
@@ -2781,7 +3531,8 @@ test "chat completions exact wire and aggregate delta bounds include the termina
         .{ .limits = .{ .total_wire_bytes = test_text.len }, .failure = error.StreamTooLarge },
         .{ .limits = .{ .events = 1 }, .failure = error.TooManyEvents },
         .{ .limits = .{ .content_bytes = 9 }, .failure = error.ContentTooLarge },
-    }) |case| {
+    }, 0..) |case, index| {
+        errdefer std.debug.print("failed case: {d}, {t}\n", .{ index, case.failure });
         var reducer = try Reducer.init(alloc, test_request(), case.limits);
         defer reducer.deinit();
         try test_accept(&reducer, test_text);

@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { endedLogLines } from "../e2e/saved-sessions";
 import {
   assertCommandSucceeds,
   cleanupIsolatedTestHome,
@@ -66,9 +67,7 @@ function subagentCalls(fxHome: string, sessionId: string): SubagentCall[] {
   const log = join(fxHome, ".fx", "sessions", "v2", sessionId, "log.jsonl");
   if (!existsSync(log)) throw new Error(`no saved log for ${sessionId}`);
   const calls: SubagentCall[] = [];
-  for (const line of readFileSync(log, "utf8").split("\n")) {
-    if (!line) continue;
-    const entry = JSON.parse(line);
+  for (const entry of endedLogLines(fxHome, sessionId) as any[]) {
     if (entry.kind !== "item" || entry.type !== "tool_call" || entry.data?.tool_name !== "subagent") continue;
     const args = JSON.parse(entry.data.arguments_json ?? "{}");
     calls.push(args.request ?? args);

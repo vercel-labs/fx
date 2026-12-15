@@ -1,0 +1,20 @@
+[
+  {
+    "description": "The nap is always the idle one",
+    "old": "    /\\ nap' = IF retiring = 1 \\/ (Hold /\\ held) THEN 50 ELSE 1000",
+    "new": "    /\\ nap' = 1000",
+    "invariant": "HeldStartLooksAgainSoon"
+  },
+  {
+    "description": "A posted start does not ring the bell, so a sleeping owner takes it a second later",
+    "old": "    /\\ queue' = TRUE /\\ bell' = TRUE",
+    "new": "    /\\ queue' = TRUE /\\ bell' = bell",
+    "invariant": "HeldStartLooksAgainSoon"
+  },
+  {
+    "description": "A start held for a retired runtime is dropped when the owner drains it",
+    "old": "       THEN /\\ held' = TRUE\n            /\\ UNCHANGED <<queue, started>>",
+    "new": "       THEN /\\ held' = TRUE\n            /\\ queue' = FALSE /\\ UNCHANGED started",
+    "property": "HeldStartRuns"
+  }
+]

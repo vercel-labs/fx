@@ -18,8 +18,10 @@
 // three with a window small enough to compact. Planted changes to a kept run
 // must be rejected, and a run without decisions is no evidence at all. With
 // FX_TLA_BASE_BIN set, the long turn and the compacting turn also run on that
-// binary, untraced: the report compares the CPU time both spent, and both
-// must leave the same log.
+// binary, untraced: the report compares the CPU time both spent, and the
+// compacting turn must leave the same log on both. A base binary from before
+// the log saved the steps a cut summarized (D87) writes the turn again after
+// each cut, so its log has superseded markers and that check fails there.
 import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -191,6 +193,9 @@ function randomWalk(seed: number, walk: number): Scenario {
 type Run = {
   scenario: string;
   code: number;
+  /// fx was killed with SIGKILL (by the timer below, or by another sender), so its log may end torn. `proc.exited` gives
+  /// 128 plus the signal, never null, so the kill is read from `proc.signalCode`.
+  killed: boolean;
   stdout: string;
   stderr: string;
   result: any;
@@ -253,8 +258,12 @@ async function runTurn(scenario: Scenario, bin: string, traced: boolean): Promis
       const sent = JSON.parse(text);
       // About four bytes a token, as a provider would count the request.
       const inputTokens = Math.ceil(text.length / 4);
-      // A compaction asks for a summary with no tools; it is not a step.
-      if (sent.tools?.length === 0 && sent.toolChoice?.type === "none") {
+      // A compaction asks for a summary with no tools, or with the turn's
+      // tools kept for the cache and fx's note that the request is its own
+      // (`from_fx` in `src/core/compactor/ledger.zig`); it is not a step, and
+      // fx runs no call from its reply.
+      const summaryAsked = text.includes("This request comes from fx, not from the user");
+      if ((sent.tools?.length === 0 && sent.toolChoice?.type === "none") || summaryAsked) {
         summaries += 1;
         return sse([{ type: "text-delta", id: "summary", delta: `Summary ${summaries}: the files were read.` }], "stop", inputTokens);
       }
@@ -292,7 +301,11 @@ async function runTurn(scenario: Scenario, bin: string, traced: boolean): Promis
   const proc = Bun.spawn([bin, "ask", "--json", "--yolo", "Read the files until the fixture finishes."], {
     cwd: workspace, env, stdout: "pipe", stderr: "pipe",
   });
-  const timer = setTimeout(() => proc.kill("SIGKILL"), TIMEOUT - 60_000);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    proc.kill("SIGKILL");
+  }, TIMEOUT - 60_000);
   const [stdout, stderr, code] = await Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
@@ -309,7 +322,7 @@ async function runTurn(scenario: Scenario, bin: string, traced: boolean): Promis
     result = JSON.parse(stdout);
   } catch {}
   const trace = traced ? readFileSync(tracePath, "utf8") : "";
-  const run: Run = { scenario: scenario.name, code, stdout, stderr, result, issued, summaries, progress, trace, folder: sessionFolder(home), cpuMs, wallMs };
+  const run: Run = { scenario: scenario.name, code, killed: timedOut || proc.signalCode === "SIGKILL", stdout, stderr, result, issued, summaries, progress, trace, folder: sessionFolder(home), cpuMs, wallMs };
   writeJson(join(root, "run.json"), { ...run, trace: undefined, stdout: undefined });
   return run;
 }
@@ -327,7 +340,7 @@ function expectFinishedTurn(run: Run) {
   expect(calls.length).toBe(run.issued.length);
   const failed = (list: boolean[]) => list.filter(Boolean).length;
   expect(failed(calls.map((call: any) => call.status === "error"))).toBe(failed(run.issued.map((call) => call.fails)));
-  const disk = diskTurn(run.folder);
+  const disk = diskTurn(run.folder, run.killed);
   expect(disk.ended).toBe(true);
   expect(disk.superseded).toBe(0);
   expect(disk.calls).toEqual(run.issued.map((call) => call.id));
@@ -338,7 +351,7 @@ function expectFinishedTurn(run: Run) {
 /// its call, and before fx wrote the result's line.
 function expectStampsAreMadeTimes(run: Run) {
   const sent = new Map(run.issued.map((call) => [call.id, call.at]));
-  const disk = diskTurn(run.folder);
+  const disk = diskTurn(run.folder, run.killed);
   disk.calls.forEach((id, index) => {
     const at = sent.get(id);
     expect(at).toBeDefined();
@@ -349,9 +362,8 @@ function expectStampsAreMadeTimes(run: Run) {
 
 /// What a turn's log holds, for comparing two binaries on the same turn.
 function logShape(run: Run) {
-  const disk = diskTurn(run.folder);
-  const compacted = readFileSync(join(run.folder, "log.jsonl"), "utf8").split("\n").filter((line) => line.includes('"kind":"compacted"')).length;
-  return { superseded: disk.superseded, calls: disk.calls, ended: disk.ended, compacted, summaries: run.summaries, tools: run.result?.tool_calls?.length, final: run.result?.final_output };
+  const disk = diskTurn(run.folder, run.killed);
+  return { superseded: disk.superseded, calls: disk.calls, ended: disk.ended, compacted: disk.compacted, summaries: run.summaries, tools: run.result?.tool_calls?.length, final: run.result?.final_output };
 }
 
 /// The run's decisions, then the session log fx left. fx sends a request
@@ -364,7 +376,7 @@ function observationsOf(run: Run): Observation[] {
     least: Math.max(0, ...run.progress.filter((point) => point.decisions <= index).map((point) => point.issued)),
     arrived: run.progress.find((point) => point.decisions > index)?.issued ?? run.issued.length,
   }));
-  const disk = diskObservation(run.folder);
+  const disk = diskObservation(run.folder, run.killed);
   return [...decided, { ...disk, least: 0, arrived: run.issued.length }];
 }
 
@@ -446,46 +458,30 @@ test(`a ${STRESS_STEPS}-step turn is a behavior of TurnStream, and no rebuild re
   console.log(JSON.stringify(report));
 }, TIMEOUT);
 
-// A turn that compacts: TLC replays it with each compaction as a hidden
-// step, and fx's own trace must also show that a stream stops standing only
-// right after a compaction cut the turn's tool steps, each of those leaves one
-// superseded marker, the live turn holds the newest results in order, and
-// nothing is reparsed. With FX_TLA_BASE_BIN set, that binary must leave the
-// same log.
-test("a turn that compacts mid-turn supersedes only where a cut shifted it, and never reparses", async () => {
+// A turn that compacts: a compaction takes results out of fx's view, not out
+// of the session log (D87). fx's own trace must show that every stream still
+// stood across the cuts and nothing was reparsed, and the turn must end with
+// every result in order and no superseded marker. TLC replays it too. With
+// FX_TLA_BASE_BIN set, that binary must leave the same log, which a binary
+// from before D87 does not (see the top of this file).
+test("a turn that compacts mid-turn keeps every result in its log, supersedes nothing, and never reparses", async () => {
   const run = await runTurn(compaction, binary, true);
-  expect(run.code).toBe(0);
-  expect(run.stderr).not.toMatch(/panic|reached unreachable|Segmentation fault|error\(/);
-  expect(run.result?.final_output).toBe(DONE);
-  let cut = false;
+  expectFinishedTurn(run);
   let cuts = 0;
-  let mismatches = 0;
   for (const line of run.trace.split("\n")) {
-    if (line.includes("event=sessions_v2_compaction_cut")) {
-      cut = true;
-      cuts += 1;
-    }
+    if (line.includes("event=sessions_v2_compaction_cut ")) cuts += 1;
     const [decision] = decisions(line);
     if (!decision) continue;
-    if (!decision.stood) {
-      mismatches += 1;
-      expect(cut).toBe(true);
-    }
+    expect(decision.stood).toBe(true);
     expect(decision.reparsed).toBe(0);
-    cut = false;
   }
   expect(cuts).toBeGreaterThan(0);
   const shape = logShape(run);
-  expect(shape.ended).toBe(true);
   expect(shape.compacted).toBeGreaterThan(0);
-  expect(shape.superseded).toBe(mismatches);
   const ids = run.issued.map((call) => call.id);
-  expect(shape.calls.length).toBeGreaterThan(0);
-  expect(ids.slice(ids.length - shape.calls.length)).toEqual(shape.calls);
-  expectStampsAreMadeTimes(run);
   const verdict = await checkTrace(observationsOf(run), ids, join(artifacts, "compaction-tlc"));
   expect({ verdict: verdict.verdict, detail: verdict.detail }).toMatchObject({ verdict: "ACCEPTED" });
-  writeJson(join(artifacts, "compaction.json"), { cuts, mismatches, shape });
+  writeJson(join(artifacts, "compaction.json"), { cuts, shape });
 
   const baseBin = process.env.FX_TLA_BASE_BIN;
   if (baseBin) {
@@ -502,9 +498,7 @@ for (let walk = 1; walk <= WALKS; walk++) {
     expect(run.code).toBe(0);
     expect(run.stderr).not.toMatch(/panic|reached unreachable|Segmentation fault|error\(/);
     expect(run.result?.final_output).toBe(DONE);
-    // A compacting walk may lose the call that was running at a compaction.
-    if (scenario.contextWindow === undefined) expectFinishedTurn(run);
-    else expectStampsAreMadeTimes(run);
+    expectFinishedTurn(run);
     const observations = observationsOf(run);
     expect(observations.reduce((sum, o) => sum + o.reparsed, 0)).toBe(0);
     const verdict = await checkTrace(observations, run.issued.map((call) => call.id), join(artifacts, `${scenario.name}-tlc`));

@@ -1,7 +1,8 @@
 # shellcheck shell=sh
 # Shared TLC helpers for the check.sh scripts under tests/tla/. Source it:
 #
-#   . "$(dirname "$0")/../lib/tlc.sh"
+#   CDPATH='' cd -- "$(dirname -- "$0")/."
+#   . ../lib/tlc.sh
 #
 # tlc_find sets $tlc_java and $tlc_jar, or exits 2 with a message. It uses
 # TLA2TOOLS_JAR, or ~/.local/share/tla/tla2tools.jar, and the first working
@@ -23,6 +24,8 @@
 # argument names no config. Logs go to $tlc_work, a new private folder that
 # mktemp -d makes under TMPDIR for each run, so another user cannot plant a
 # file or link where a log will be written.
+#
+# TLC_WORKERS sets TLC's worker count for every check; it defaults to auto.
 
 tlc_find() {
     tlc_jar="${TLA2TOOLS_JAR:-$HOME/.local/share/tla/tla2tools.jar}"
@@ -50,7 +53,7 @@ tlc_find() {
 
 tlc_verdicts() {
     tlc_find
-    tlc_work="$(mktemp -d "${TMPDIR:-/tmp}/fx-tla-$(basename "$(pwd)").XXXXXX")" || {
+    tlc_work="$(mktemp -d "${TMPDIR:-/tmp}/fx-tla-$(basename -- "$(pwd)").XXXXXX")" || {
         echo "cannot create a private folder under ${TMPDIR:-/tmp}" >&2
         exit 2
     }
@@ -70,7 +73,7 @@ tlc_verdicts() {
         # A private java.io.tmpdir per run: TLC unpacks its standard modules
         # there, and concurrent runs sharing one folder can lose them.
         if "$tlc_java" -XX:+UseParallelGC -Xss4m "-Djava.io.tmpdir=$tlc_work/$config.tmp" -cp "$tlc_jar" tlc2.TLC \
-            -workers auto -cleanup -metadir "$tlc_work/$config.states" \
+            -workers "${TLC_WORKERS:-auto}" -cleanup -metadir "$tlc_work/$config.states" \
             $flags -config "$config.cfg" "$spec.tla" >"$log" 2>&1; then
             code=0
         else

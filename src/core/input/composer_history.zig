@@ -400,17 +400,29 @@ pub const State = struct {
         }
     }
 
-    /// Transfers ownership of the latest entry's image snapshot files when it
-    /// describes the same accepted image set. Metadata remains independently
-    /// owned by the history entry.
-    pub fn claimLatestImageSnapshots(
+    /// Transfers ownership of the image snapshot files to the newest entry
+    /// that describes the same accepted image set. That entry need not be the
+    /// latest: prompts sent after it, such as ones held behind it, are newer.
+    /// Metadata remains independently owned by the history entry.
+    pub fn claimImageSnapshots(
         self: *State,
         expected: []const types.ImageAttachment,
     ) bool {
-        if (expected.len == 0 or self.entries.items.len == 0) return false;
-        const latest = &self.entries.items[self.entries.items.len - 1];
-        if (latest.images.items.len != expected.len) return false;
-        for (latest.images.items, expected) |recorded, pending| {
+        if (expected.len == 0) return false;
+        var index = self.entries.items.len;
+        while (index > 0) {
+            index -= 1;
+            const entry = &self.entries.items[index];
+            if (!sameImages(entry.images.items, expected)) continue;
+            entry.owns_image_snapshots = true;
+            return true;
+        }
+        return false;
+    }
+
+    fn sameImages(recorded_images: []const types.ImageAttachment, expected: []const types.ImageAttachment) bool {
+        if (recorded_images.len != expected.len) return false;
+        for (recorded_images, expected) |recorded, pending| {
             if (recorded.id != pending.id or
                 !std.mem.eql(u8, recorded.path, pending.path) or
                 !std.mem.eql(u8, recorded.media_type, pending.media_type) or
@@ -420,7 +432,6 @@ pub const State = struct {
                 return false;
             }
         }
-        latest.owns_image_snapshots = true;
         return true;
     }
 
@@ -470,6 +481,11 @@ pub const State = struct {
             if (self.draft) |*draft| draft.deinit(alloc);
             self.* = .{};
         }
+
+        pub fn draftView(self: *const NavigationSnapshot) ?EntryView {
+            const draft = self.draft orelse return null;
+            return draft.view();
+        }
     };
 
     pub fn takeNavigation(self: *State) NavigationSnapshot {
@@ -502,7 +518,24 @@ pub const State = struct {
         first_image_id: usize,
         max_len: usize,
     ) !NavigationResult {
-        const target = navigationTarget(self.index, self.entries.items.len, delta);
+        return self.moveTo(alloc, navigationTarget(self.index, self.entries.items.len, delta), active, first_image_id, max_len);
+    }
+
+    /// Ends history browsing by bringing back the draft it set aside, as
+    /// Down past the newest entry does. `.unchanged` when not browsing.
+    pub fn returnToDraft(self: *State, alloc: Allocator, active: ActiveComposer, max_len: usize) !NavigationResult {
+        if (self.index == null) return .unchanged;
+        return self.moveTo(alloc, .draft, active, 1, max_len);
+    }
+
+    fn moveTo(
+        self: *State,
+        alloc: Allocator,
+        target: NavigationTarget,
+        active: ActiveComposer,
+        first_image_id: usize,
+        max_len: usize,
+    ) !NavigationResult {
         if (target == .unchanged) return .unchanged;
 
         const entering_history = self.index == null;
@@ -616,8 +649,7 @@ fn replaceActiveComposer(
             .{dropped_bytes},
         );
     }
-    active.picker.clearModelPickerFlow();
-    active.picker.clearProviderPickerFlow();
+    active.picker.forgetMovedHighlights();
 
     var previous_text: std.ArrayList(u8) = .empty;
     active.edit.swapInput(&previous_text);
@@ -630,8 +662,6 @@ fn replaceActiveComposer(
     );
     previous_text.deinit(alloc);
 
-    active.picker.model_completion_index = 0;
-    active.picker.model_completion_window_start = 0;
     active.picker.resetFilePickerIndex();
     active.input_limit_rejection.* = input_limit_rejection.clear();
 }
@@ -659,6 +689,39 @@ test "record deduplicates adjacent entries and prunes the oldest" {
     try std.testing.expectEqual(@as(usize, 2), state.count());
     try std.testing.expectEqualStrings("two", state.entryText(0).?);
     try std.testing.expectEqualStrings("three", state.entryText(1).?);
+}
+
+test "an entry that is not the latest claims the image snapshots it names" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "first.snapshot", .{});
+    file.close(std.testing.io);
+    const snapshot_path = try @import("../shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, "first.snapshot");
+    defer alloc.free(snapshot_path);
+    const image: types.ImageAttachment = .{
+        .id = 1,
+        .path = @constCast("/tmp/first.png"),
+        .media_type = @constCast("image/png"),
+        .snapshot_path = snapshot_path,
+    };
+    {
+        var state: State = .{};
+        defer state.deinit(alloc);
+        try state.record(alloc, 8, "[Image #1]", &.{}, &.{image}, &.{.{ .id = 1, .span = .{ .raw_start = 0, .raw_end = 10 } }}, &.{});
+        try state.record(alloc, 8, "a later prompt", &.{}, &.{}, &.{}, &.{});
+
+        var other = image;
+        other.snapshot_path = @constCast("/nonexistent/other.snapshot");
+        try std.testing.expect(!state.claimImageSnapshots(&.{other}));
+        try std.testing.expect(!state.claimImageSnapshots(&.{}));
+
+        try std.testing.expect(state.claimImageSnapshots(&.{image}));
+        try std.testing.expect(state.entries.items[0].owns_image_snapshots);
+        try std.testing.expect(!state.entries.items[1].owns_image_snapshots);
+    }
+    // The entry that claimed the file deletes it when it goes.
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(std.testing.io, "first.snapshot", .{}));
 }
 
 test "navigation recalls entries and restores the unsent draft" {
@@ -772,19 +835,19 @@ test "history recall suppresses slash queries until edit and restores draft elig
         try state.navigate(alloc, -1, active, 1, 4096),
     );
     try std.testing.expectEqualStrings("/hel", edit.input.items);
-    try std.testing.expect(picker.isInlinePickerSuppressed(.slash));
-    try std.testing.expect(!picker.isInlinePickerDismissed(.slash));
+    try std.testing.expect(picker.isInlinePickerHidden(&edit));
+    try std.testing.expect(!picker.isInlinePickerDismissed(&edit));
 
     try edit.setText(alloc, "/he");
     picker.reconcileInlinePickerAfterEdit(&edit);
-    try std.testing.expect(!picker.isInlinePickerSuppressed(.slash));
+    try std.testing.expect(!picker.isInlinePickerHidden(&edit));
 
     try std.testing.expectEqual(
         NavigationResult{ .moved = 0 },
         try state.navigate(alloc, 1, active, 1, 4096),
     );
     try std.testing.expectEqualStrings("/he", edit.input.items);
-    try std.testing.expect(!picker.isInlinePickerSuppressed(.slash));
+    try std.testing.expect(!picker.isInlinePickerHidden(&edit));
 }
 
 test "oversized recall leaves active composer and history position unchanged" {

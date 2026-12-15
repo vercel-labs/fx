@@ -28,7 +28,7 @@
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 set -eu
 
-cd "$(dirname "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/."
 # shellcheck source=../lib/tlc.sh
 . ../lib/tlc.sh
 
@@ -44,6 +44,7 @@ ShellContract current-history HistoryFidelity
 ShellContract current-zsh ZshForgiving
 ShellContract mutant-admission-raw AdmissionConsistency
 ShellContract mutant-guess Exactness
+ShellContract mutant-repair-word Exactness
 FailureStreak failure-streak - -deadlock
 FailureStreak failure-streak-current EditedRetryContinues -deadlock
 FailureStreak failure-streak-mutant-any-write BlindLoopBounded -deadlock
