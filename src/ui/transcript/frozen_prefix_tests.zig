@@ -755,6 +755,7 @@ test "output into the running command keeps every action and refreshes only its 
     // `expectSameAsFull` projects in full itself, so only each frame counts.
     var built: usize = 0;
     var refreshed: usize = 0;
+    const maps = source_preparation.override_index_maps_for_test;
     for ([_][]const u8{ "four\nfive\n", "si", "x\n", "seven\rSEVEN\n" }) |chunk| {
         try runtime.writeCommandOutputChunkForLifecycle(alloc, &metrics, .{}, running, .stdout, chunk, true);
         const builds = Builds.start();
@@ -766,6 +767,8 @@ test "output into the running command keeps every action and refreshes only its 
     }
     try std.testing.expectEqual(@as(usize, 0), built);
     try std.testing.expectEqual(@as(usize, 4), refreshed);
+    // The command's rows went in in order, so no frame mapped them.
+    try std.testing.expectEqual(maps, source_preparation.override_index_maps_for_test);
 
     // The command's end changes its row's status, so the step projects again.
     _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
@@ -891,6 +894,26 @@ test "a pruned command block dropped after a kept memo takes its anchors with it
     // its anchor entries.
     try std.testing.expect(try runtime.pruneOrphanedCommandStateAndReport(alloc));
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.command_output_blocks.items.len);
+    try prepare(alloc, &runtime);
+    _ = try expectSameAsFull(alloc, &runtime);
+}
+
+test "a trimmed output line whose entry had another class reaches its tool group" {
+    const alloc = std.testing.allocator;
+    var runtime = testRuntime();
+    defer runtime.deinit(alloc);
+    var metrics: types.Metrics = .{};
+    _ = try longTurn(alloc, &runtime, &metrics, 3);
+    _ = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, "● Ran printf trimmed\n");
+    try runtime.writeCommandOutputChunk(alloc, &metrics, .{}, .stdout, "trimmed-0\ntrimmed-1\n", true);
+    try runtime.flushCommandOutputSummary(alloc, &metrics, .{}, true);
+    const anchor = runtime.notebook.command_output_blocks.items[0].lines.items[0].entry_id.?;
+    try std.testing.expect(transcript_store.setRawEntryClass(&runtime, anchor, .tool_status));
+    try prepare(alloc, &runtime);
+    // The trim makes the entry command output again, which compact mode
+    // hides, so the kept actions no longer hold.
+    try std.testing.expect(try command_output_runtime.trimRetainedCommandOutputLine(&runtime, alloc, 0, 0));
+    try std.testing.expectEqual(.command_output, transcript_store.rawEntryClass(&runtime, anchor).?);
     try prepare(alloc, &runtime);
     _ = try expectSameAsFull(alloc, &runtime);
 }
