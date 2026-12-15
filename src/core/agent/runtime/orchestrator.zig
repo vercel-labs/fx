@@ -8968,8 +8968,13 @@ const provider_failure_notice_cut_marker = " …";
 /// `provider_failure_notice_max_bytes` is cut between words, so a link in it
 /// is never cut in half. Lives in `arena`.
 fn providerFailureNotice(arena: Allocator, completion: types.ModelCompletion, fallback: []const u8) ![]const u8 {
-    const masked = try maskedExternalFailure(arena, completion.provider_failure_detail orelse "", fallback);
-    const kept = wholeWordsPrefix(masked, provider_failure_notice_max_bytes - provider_failure_notice_cut_marker.len);
+    const raw = completion.provider_failure_detail orelse "";
+    const masked = try maskedExternalFailure(arena, raw, fallback);
+    const room = provider_failure_notice_max_bytes - provider_failure_notice_cut_marker.len;
+    // A detail as long as the Gateway client keeps was cut there, maybe
+    // inside a word, however short masking made it: its last word goes too.
+    const client_cut = raw.len >= types.provider_failure_detail_max_bytes;
+    const kept = wholeWordsPrefix(masked, if (client_cut) @min(room, masked.len -| 1) else room);
     // `kept` already fits in source bytes; an escape that makes a control
     // byte visible may lengthen it, and must not cut it again.
     const encoded = try text_utils.encodeTerminalSafe(arena, kept, std.math.maxInt(usize));
@@ -8978,7 +8983,9 @@ fn providerFailureNotice(arena: Allocator, completion: types.ModelCompletion, fa
 }
 
 /// The longest start of `text`, at most `max_bytes`, that ends between
-/// words. Text with no space in that room is cut at a UTF-8 boundary.
+/// words, so a link is never cut in half. When its last space would keep
+/// less than half the room, as in a long run with no spaces, it is cut at a
+/// UTF-8 boundary instead.
 fn wholeWordsPrefix(text: []const u8, max_bytes: usize) []const u8 {
     if (text.len <= max_bytes) return text;
     const whitespace = " \t\r\n";
@@ -8986,7 +8993,7 @@ fn wholeWordsPrefix(text: []const u8, max_bytes: usize) []const u8 {
     if (std.mem.findScalar(u8, whitespace, text[room.len]) != null) return std.mem.trimEnd(u8, room, whitespace);
     const space = std.mem.findLastAny(u8, room, whitespace) orelse return room;
     const words = std.mem.trimEnd(u8, room[0..space], whitespace);
-    return if (words.len == 0) room else words;
+    return if (words.len * 2 < room.len) room else words;
 }
 
 test "a provider's refusal reaches the turn's notice whole, with its link" {
@@ -9024,6 +9031,41 @@ test "a provider failure message longer than the notice is cut between words, ne
     const exact_notice = try providerFailureNotice(arena, .{ .provider_failure_detail = exact.items }, "provider_error");
     const last_tail = "word last" ++ provider_failure_notice_cut_marker;
     try std.testing.expectEqualStrings(last_tail, exact_notice[exact_notice.len -| last_tail.len..]);
+
+    // A key masked before a link that crosses the limit doesn't let the
+    // link through cut: the cut still falls between words, with its marker.
+    const key = "ghp_" ++ text_utils.repeat("A", 36);
+    var keyed: std.ArrayList(u8) = .empty;
+    try keyed.appendSlice(arena, "policy: " ++ key);
+    while (keyed.items.len + " word".len + " see ".len < provider_failure_notice_max_bytes) try keyed.appendSlice(arena, " word");
+    try keyed.appendSlice(arena, " see https://platform.example.com/settings/organization/status-and-access before retrying.");
+    const keyed_notice = try providerFailureNotice(arena, .{ .provider_failure_detail = keyed.items }, "provider_error");
+    try std.testing.expectEqualStrings(see_tail, keyed_notice[keyed_notice.len -| see_tail.len..]);
+    try std.testing.expect(std.mem.find(u8, keyed_notice, "https://") == null);
+
+    // A detail the Gateway client cut at its limit, inside a link, ends
+    // before that link even when masking made it short.
+    var cut_detail: std.ArrayList(u8) = .empty;
+    try cut_detail.appendSlice(arena, "policy:");
+    for (0..180) |_| try cut_detail.appendSlice(arena, " " ++ key);
+    while (cut_detail.items.len + " word".len + " see ".len < types.provider_failure_detail_max_bytes - 40) try cut_detail.appendSlice(arena, " word");
+    try cut_detail.appendSlice(arena, " see https://platform.example.com/settings/organization/status-and-access");
+    const client_cut = cut_detail.items[0..types.provider_failure_detail_max_bytes];
+    const cut_notice = try providerFailureNotice(arena, .{ .provider_failure_detail = client_cut }, "provider_error");
+    try std.testing.expect(cut_notice.len < provider_failure_notice_max_bytes);
+    try std.testing.expectEqualStrings(see_tail, cut_notice[cut_notice.len -| see_tail.len..]);
+    try std.testing.expect(std.mem.find(u8, cut_notice, "https://") == null);
+
+    // A long run with no spaces keeps the room's worth of its words, cut
+    // between whole characters, not only the code before it.
+    var run: std.ArrayList(u8) = .empty;
+    try run.appendSlice(arena, "policy_block: ");
+    for (0..3000) |_| try run.appendSlice(arena, "中");
+    const run_notice = try providerFailureNotice(arena, .{ .provider_failure_detail = run.items }, "provider_error");
+    try std.testing.expect(run_notice.len > provider_failure_notice_max_bytes - 8);
+    try std.testing.expect(run_notice.len <= provider_failure_notice_max_bytes);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(run_notice));
+    try std.testing.expect(std.mem.endsWith(u8, run_notice, "中" ++ provider_failure_notice_cut_marker));
 
     // A control byte stays a visible escape.
     const escaped = try providerFailureNotice(arena, .{ .provider_failure_detail = "bad_request: stop\x1b[2Jnow" }, "provider_error");

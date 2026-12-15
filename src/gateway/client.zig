@@ -278,7 +278,7 @@ const pool_drain_budget_ms: i64 = 2_000;
 const gateway_connection_setup_timeout_ms: i64 = 30_000;
 const gateway_retry_after_max_ns: u64 = 5 * std.time.ns_per_s;
 const gateway_transfer_buffer_bytes: usize = 256 * 1024;
-const provider_failure_detail_max_bytes: usize = types.provider_failure_message_max_bytes;
+const provider_failure_detail_max_bytes: usize = types.provider_failure_detail_max_bytes;
 // Covers a 4 MiB string at worst-case JSON escaping plus SSE framing.
 const max_sse_event_line_bytes: usize = 32 * 1024 * 1024;
 const e2e_gateway_chat_url_env = "FX_TEST_GATEWAY_CHAT_URL";

@@ -1055,7 +1055,7 @@ test "a Gateway reply's detail cut inside the key it quotes shows none of the ke
     const alloc = std.testing.allocator;
     const key = "SECRET_MARK_0123456789";
     // The Gateway client's cut of a failure detail (`client.zig` `provider_failure_detail_max_bytes`).
-    const cut = @import("../core/shared/types.zig").provider_failure_message_max_bytes;
+    const cut = @import("../core/shared/types.zig").provider_failure_detail_max_bytes;
     const before_cut = 9;
     const message = try raw_answer_testing.messageQuotingAt(alloc, key, cut - before_cut - "invalid_api_key: ".len, false, 40);
     defer alloc.free(message);

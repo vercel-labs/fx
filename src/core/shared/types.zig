@@ -598,12 +598,15 @@ pub const ModelFailureDiagnostic = struct {
     }
 };
 
-/// The most of a provider's failure message fx keeps and shows, in bytes
-/// (R3.7): the Gateway client keeps at most this much of an error event's
-/// detail, and the notice that ends the turn shows at most this much. A
-/// provider's own words, such as a refusal that links to where to ask for
-/// access, fit whole.
+/// The most of a provider's failure message the notice that ends the turn
+/// shows, in bytes (R3.7). A provider's own words, such as a refusal that
+/// links to where to ask for access, fit whole.
 pub const provider_failure_message_max_bytes: usize = 4096;
+
+/// The most of an error event's detail the Gateway client keeps: more than
+/// the notice shows, so masking a key can't shrink a detail the client cut
+/// below the notice's limit, and the notice makes the one cut, between words.
+pub const provider_failure_detail_max_bytes: usize = 2 * provider_failure_message_max_bytes;
 
 /// A request the provider refused with an error that sending it again cannot
 /// change, such as a policy classifier's block. It holds the model the

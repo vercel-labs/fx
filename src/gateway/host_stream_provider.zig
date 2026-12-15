@@ -451,7 +451,7 @@ test "a host-managed completed reply keeps the detail its error event sent, whic
 
 /// The Gateway client's cut of a failure detail (`client.zig`
 /// `provider_failure_detail_max_bytes`); the tests below check that it stays.
-const test_gateway_detail_cut = @import("../core/shared/types.zig").provider_failure_message_max_bytes;
+const test_gateway_detail_cut = @import("../core/shared/types.zig").provider_failure_detail_max_bytes;
 const test_cut_key = "SECRET_MARK_0123456789";
 
 /// The detail of a completed reply whose error event's message is `message`,
