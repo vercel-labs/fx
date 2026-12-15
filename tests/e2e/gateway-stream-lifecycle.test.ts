@@ -1205,6 +1205,8 @@ async function waitForMcpServerReady(
   fixture: { pidPath: string; readyPath: string },
   timeoutMs = 15_000,
 ) {
+  // A launch starts no server; the first /mcp command starts it.
+  await session.sendText("/mcp list");
   const deadline = Date.now() + timeoutMs;
   let pid: number | null = null;
   while (Date.now() < deadline) {

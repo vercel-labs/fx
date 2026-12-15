@@ -931,9 +931,15 @@ fn isCompleteSgr(sequence: []const u8) bool {
 /// resets and `38;05;0` is a color, and with a color's own parameters only
 /// after a `5` or a `2` that as many parameters follow, so the 0 of `38;5;0`
 /// is no reset, but the 0 of `38;0` is, and a bare `38` or `38;2;0;0` sets
-/// no color. A mode with a colon is no such `5` or `2`, so `38;5:1;0` ends
-/// styles, as tmux reads it. `ESC[1;0m` ends styles; `ESC[0;1m` starts
-/// bold. A sequence with a private marker, such as `ESC[>4;0m`, is no SGR.
+/// no color. A mode or an operand with a colon is no such `5`, `2`, or
+/// operand, so `38;5:1;0` and `38;2;1:2;0;0` end styles, as tmux 3.6 reads
+/// them (`theme.semicolonColorOperands`). A parameter with a colon is read as
+/// tmux 3.6 reads one (`theme.colonParameter`): `4:0` ends the underline, and
+/// any other starts something, even a form tmux reads as nothing, such as
+/// `0:1` or `:1`, since what a colon means is not settled (FXC-3602). So
+/// `38;2;1;2;0:1` starts dim and bold. `ESC[1;0m` ends styles; `ESC[0;1m`
+/// starts bold. A sequence with a private marker, such as `ESC[>4;0m`, is no
+/// SGR.
 pub fn sgrEndsStyles(sequence: []const u8) bool {
     if (!isCompleteSgr(sequence)) return false;
     const parameters = sequence[2 .. sequence.len - 1];
@@ -950,23 +956,22 @@ pub fn sgrEndsStyles(sequence: []const u8) bool {
             color_operands -= 1;
             continue;
         }
+        if (std.mem.findScalar(u8, group, ':') != null) {
+            if (shared_theme.colonParameter(group) != .underline_off) ends = false;
+            continue;
+        }
         switch (sgrParameterValue(group)) {
             0 => ends = true,
             22, 23, 24, 25, 27, 28, 29, 39, 49, 59 => {},
             38, 48, 58 => {
-                // The colon form holds its own operands. `38;5;N` and
-                // `38;2;R;G;B` take theirs when that many follow with no
-                // colon in them; any other form is the introducer alone,
-                // which sets no color, and the parameters after it count on
-                // their own.
-                if (std.mem.findScalar(u8, group, ':') != null) {
+                // `38;5;N` and `38;2;R;G;B` take their operands when that
+                // many follow with no colon in them; any other form is the
+                // introducer alone, which sets no color, and the parameters
+                // after it count on their own.
+                const operands = shared_theme.semicolonColorOperands(groups.rest());
+                if (operands > 0) {
                     ends = false;
-                } else {
-                    const operands = shared_theme.semicolonColorOperands(groups.rest());
-                    if (operands > 0) {
-                        ends = false;
-                        color_operands = operands;
-                    }
+                    color_operands = operands;
                 }
             },
             else => ends = false,
@@ -975,12 +980,11 @@ pub fn sgrEndsStyles(sequence: []const u8) bool {
     return ends;
 }
 
-/// The value of an SGR parameter, before any colon: an empty one is 0, and one
+/// The value of an SGR parameter with no colon: an empty one is 0, and one
 /// too large to read is no style fx knows.
 fn sgrParameterValue(group: []const u8) u16 {
-    const head = group[0 .. std.mem.findScalar(u8, group, ':') orelse group.len];
-    if (head.len == 0) return 0;
-    return std.fmt.parseUnsigned(u16, head, 10) catch std.math.maxInt(u16);
+    if (group.len == 0) return 0;
+    return std.fmt.parseUnsigned(u16, group, 10) catch std.math.maxInt(u16);
 }
 
 /// Appends the SGR sequences in `trailing`, the sequences a cut takes off a
@@ -6245,11 +6249,33 @@ test "an SGR ends styles when it resets them or only turns them off" {
         errdefer std.debug.print("{s}\n", .{sequence[1..]});
         try std.testing.expect(sgrEndsStyles(sequence));
     }
-    // There the 5 of a 38 that takes no operands turns on blink, and the 1
-    // of `1:0` bold.
+    // There the 38 or 58 takes no operands, so the parameters after it count
+    // on their own: the 5 turns on blink, the `2;1;2` dim and bold, and the
+    // colon group resets nothing.
     for ([_][]const u8{ "\x1b[38;5;1:0m", "\x1b[58;2;1;2;3:4m" }) |sequence| {
         errdefer std.debug.print("{s}\n", .{sequence[1..]});
         try std.testing.expect(!sgrEndsStyles(sequence));
+    }
+    // From #6620's deep review (FXC-4832): a colon group was read by the
+    // value before its colon, so `0:1` and `:1` reset the styles the
+    // parameters before them started. tmux 3.6 reads them as nothing.
+    for ([_][]const u8{
+        "\x1b[38;2;1;2;0:1m",
+        "\x1b[48;2;1;2;0:1m",
+        "\x1b[58;2;1;2;0:1m",
+        "\x1b[38;2;1;2;:1m",
+        "\x1b[48;2;1;2;:1m",
+        "\x1b[38;5;0:1m",
+        "\x1b[1;0:1m",
+        "\x1b[1;:m",
+    }) |sequence| {
+        errdefer std.debug.print("{s}\n", .{sequence[1..]});
+        try std.testing.expect(!sgrEndsStyles(sequence));
+    }
+    // `4:0` ends an underline, so it ends styles, as a 24 does.
+    for ([_][]const u8{ "\x1b[4:0m", "\x1b[0;4:0m", "\x1b[1;0;4:0m" }) |sequence| {
+        errdefer std.debug.print("{s}\n", .{sequence[1..]});
+        try std.testing.expect(sgrEndsStyles(sequence));
     }
     // A private marker makes it no SGR. A 38 that too few parameters follow
     // sets no color, but the parameters after it count on their own, so the
@@ -7638,6 +7664,14 @@ test "tool status cuts keep the style ends right before their marker" {
         const out = try formatCompactCommandStatus(alloc, text, 6);
         defer alloc.free(out);
         try expectToolStatusMarkerPlain(out, 6, 1, true);
+    }
+    // From #6620's deep review (FXC-4832): the colon group `0:1` read as a
+    // reset, so the SGR that turns on bold and dim stayed before the marker.
+    for ([_][]const u8{ "hello\x1b[38;2;1;2;0:1mworld", "hello\x1b[38;2;1;2;:1mworld", "hello\x1b[1;0:1mworld" }) |text| {
+        errdefer std.debug.print("compact row of {any}\n", .{text});
+        const out = try formatCompactCommandStatus(alloc, text, 6);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("hello\u{2026}", out);
     }
 }
 
@@ -11455,7 +11489,7 @@ const sgr_ends_fuzz_semicolon_tokens = [_][]const u8{
 };
 
 /// `sgr_ends_fuzz_semicolon_tokens` with colons, for colon forms.
-const sgr_ends_fuzz_colon_tokens = sgr_ends_fuzz_semicolon_tokens ++ [_][]const u8{ ":", ":", "38:5:1", "38:2::1:2:3", "4:3" };
+const sgr_ends_fuzz_colon_tokens = sgr_ends_fuzz_semicolon_tokens ++ [_][]const u8{ ":", ":", "38:5:1", "38:2::1:2:3", "4:3", "4:0", "0:1", "1:0" };
 
 /// The longest SGR the fuzz target builds.
 const sgr_ends_fuzz_sequence_bytes = longest: {
@@ -11464,7 +11498,7 @@ const sgr_ends_fuzz_sequence_bytes = longest: {
     break :longest "\x1b[m".len + max_sgr_ends_fuzz_bytes * token_bytes;
 };
 
-test "sgrEndsStyles reads any bytes, and reads semicolon parameters by the rule it states" {
+test "sgrEndsStyles reads any bytes, and reads its parameters by the rule it states" {
     try std.testing.fuzz({}, fuzzSgrEndsStyles, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "",
@@ -11485,6 +11519,10 @@ test "sgrEndsStyles reads any bytes, and reads semicolon parameters by the rule 
             "\x1b[65536m",
             "\x1b[38;5:1;0m",
             "\x1b[38:2::1:2:3m",
+            "\x1b[38;2;1;2;0:1m",
+            "\x1b[38;2;1:2;0;0m",
+            "\x1b[1;:1m",
+            "\x1b[4:0m",
             "\x1b[>4;0m",
             "\x1b[1;0",
             "\x1b]8;;\x1b\\",
@@ -11500,8 +11538,7 @@ test "every saved input of the sgr_ends_styles fuzz target starts with the lengt
 /// Reads fuzzed bytes as an SGR, as they come and as the parameters they
 /// pick, one token for each byte, and checks `sgrEndsStyles` on each: it
 /// never fails, and its answer depends only on the bytes and, for an SGR of
-/// digits and semicolons, follows `sgrEndsStylesBySemicolonRule`. A colon
-/// form is only read, since what a colon means is not settled (FXC-3602).
+/// digits, semicolons, and colons, follows `sgrEndsStylesByRule`.
 fn fuzzSgrEndsStyles(_: void, smith: *std.testing.Smith) !void {
     var input: [max_sgr_ends_fuzz_bytes]u8 = undefined;
     const bytes = input[0..smith.slice(&input)];
@@ -11514,7 +11551,9 @@ fn fuzzSgrEndsStyles(_: void, smith: *std.testing.Smith) !void {
     try expectSgrEndsStylesOf(semicolon);
 
     var colon_buf: [sgr_ends_fuzz_sequence_bytes]u8 = undefined;
-    _ = sgrEndsStyles(sgrOfFuzzTokens(&colon_buf, bytes, &sgr_ends_fuzz_colon_tokens));
+    const colon = sgrOfFuzzTokens(&colon_buf, bytes, &sgr_ends_fuzz_colon_tokens);
+    errdefer std.debug.print("colon SGR: \"{f}\"\n", .{@import("fuzz_seed").preview(colon)});
+    try expectSgrEndsStylesOf(colon);
 }
 
 /// An SGR in `buf` whose parameters are the tokens that `bytes` pick, one for each byte.
@@ -11531,8 +11570,8 @@ fn sgrOfFuzzTokens(buf: *[sgr_ends_fuzz_sequence_bytes]u8, bytes: []const u8, to
 }
 
 /// Fails unless `sgrEndsStyles` gives a copy of `sequence` with other bytes
-/// around it the same answer and, when it is an SGR of digits and
-/// semicolons, the answer of `sgrEndsStylesBySemicolonRule`.
+/// around it the same answer and, when it is an SGR of digits, semicolons,
+/// and colons, the answer of `sgrEndsStylesByRule`.
 fn expectSgrEndsStylesOf(sequence: []const u8) !void {
     const answer = sgrEndsStyles(sequence);
     var copy: [sgr_ends_fuzz_sequence_bytes + 2]u8 = undefined;
@@ -11540,55 +11579,88 @@ fn expectSgrEndsStylesOf(sequence: []const u8) !void {
     @memcpy(copy[1..][0..sequence.len], sequence);
     copy[1 + sequence.len] = ';';
     try std.testing.expectEqual(answer, sgrEndsStyles(copy[1..][0..sequence.len]));
-    if (semicolonSgrParameters(sequence)) |parameters| {
-        try std.testing.expectEqual(sgrEndsStylesBySemicolonRule(parameters), answer);
+    if (sgrParametersOfDigits(sequence)) |parameters| {
+        try std.testing.expectEqual(sgrEndsStylesByRule(parameters), answer);
     }
 }
 
-/// The parameters of `sequence` when it is an SGR of only digits and semicolons.
-fn semicolonSgrParameters(sequence: []const u8) ?[]const u8 {
+/// The parameters of `sequence` when it is an SGR of only digits, semicolons, and colons.
+fn sgrParametersOfDigits(sequence: []const u8) ?[]const u8 {
     if (sequence.len < 3 or sequence[0] != 0x1b or sequence[1] != '[' or sequence[sequence.len - 1] != 'm') return null;
     const parameters = sequence[2 .. sequence.len - 1];
-    for (parameters) |byte| if (byte != ';' and !std.ascii.isDigit(byte)) return null;
+    for (parameters) |byte| if (byte != ';' and byte != ':' and !std.ascii.isDigit(byte)) return null;
     return parameters;
 }
 
-/// The rule `sgrEndsStyles` states, for an SGR of digits and semicolons,
-/// written apart from it for its tests. Each parameter is read by value, an
-/// empty one as 0. A 0 ends styles; 22 to 25, 27 to 29, 39, 49, and 59 leave
-/// the answer as it was; a 38, 48, or 58 with `5;N` or `2;R;G;B` after it
-/// starts a color and takes those parameters, and one with fewer after it
-/// leaves the answer as it was; any other value starts something.
-/// `parameters` holds at most `max_sgr_ends_fuzz_bytes + 1` parameters.
-fn sgrEndsStylesBySemicolonRule(parameters: []const u8) bool {
-    var values: [max_sgr_ends_fuzz_bytes + 1]u32 = undefined;
+/// One parameter as `sgrEndsStylesByRule` reads it: its value, or for a
+/// parameter with a colon what tmux 3.6 does with it.
+const RuleParameter = union(enum) {
+    value: u32,
+    colon: shared_theme.ColonParameter,
+};
+
+/// The rule `sgrEndsStyles` states, for an SGR of digits, semicolons, and
+/// colons, written apart from it for its tests. A parameter with no colon is
+/// read by value, an empty one as 0. A 0 ends styles; 22 to 25, 27 to 29, 39,
+/// 49, and 59 leave the answer as it was; a 38, 48, or 58 with `5;N` or
+/// `2;R;G;B` after it, none of them with a colon, starts a color and takes
+/// those parameters, and one with fewer after it leaves the answer as it
+/// was; any other value starts something. A parameter with a colon is never
+/// a color's mode or operand: `4:0` leaves the answer as it was, and any
+/// other starts something. `parameters` holds at most
+/// `max_sgr_ends_fuzz_bytes + 1` parameters.
+fn sgrEndsStylesByRule(parameters: []const u8) bool {
+    var rule_parameters: [max_sgr_ends_fuzz_bytes + 1]RuleParameter = undefined;
     var count: usize = 0;
     var groups = std.mem.splitScalar(u8, parameters, ';');
     while (groups.next()) |group| : (count += 1) {
+        if (std.mem.findScalar(u8, group, ':') != null) {
+            rule_parameters[count] = .{ .colon = shared_theme.colonParameter(group) };
+            continue;
+        }
         var value: u32 = 0;
         for (group) |digit| value = @min(value * 10 + (digit - '0'), 1_000_000);
-        values[count] = value;
+        rule_parameters[count] = .{ .value = value };
     }
+    const all = rule_parameters[0..count];
     var ends = true;
     var index: usize = 0;
-    while (index < count) : (index += 1) switch (values[index]) {
-        0 => ends = true,
-        22, 23, 24, 25, 27, 28, 29, 39, 49, 59 => {},
-        38, 48, 58 => {
-            const after = count - index - 1;
-            const operands: usize = if (after >= 2 and values[index + 1] == 5) 2 else if (after >= 4 and values[index + 1] == 2) 4 else 0;
-            if (operands > 0) {
-                ends = false;
-                index += operands;
-            }
+    while (index < count) : (index += 1) switch (all[index]) {
+        .colon => |colon| if (colon != .underline_off) {
+            ends = false;
         },
-        else => ends = false,
+        .value => |value| switch (value) {
+            0 => ends = true,
+            22, 23, 24, 25, 27, 28, 29, 39, 49, 59 => {},
+            38, 48, 58 => {
+                const operands = ruleColorOperands(all[index + 1 ..]);
+                if (operands > 0) {
+                    ends = false;
+                    index += operands;
+                }
+            },
+            else => ends = false,
+        },
     };
     return ends;
 }
 
-test "sgrEndsStyles reads every short SGR of digits and semicolons by the rule it states" {
-    const values = [_][]const u8{ "", "0", "00", "1", "2", "5", "22", "26", "29", "38", "39", "48", "58", "59", "65536" };
+/// How many of `after`, the parameters after a 38, 48, or 58, are its
+/// color's: 2 for `5;N` and 4 for `2;R;G;B` when none of them has a colon.
+fn ruleColorOperands(after: []const RuleParameter) usize {
+    if (after.len == 0 or after[0] != .value) return 0;
+    const operands: usize = switch (after[0].value) {
+        5 => 2,
+        2 => 4,
+        else => return 0,
+    };
+    if (after.len < operands) return 0;
+    for (after[0..operands]) |parameter| if (parameter != .value) return 0;
+    return operands;
+}
+
+test "sgrEndsStyles reads every short SGR of digits, semicolons, and colons by the rule it states" {
+    const values = [_][]const u8{ "", "0", "00", "1", "2", "5", "22", "26", "29", "38", "39", "48", "58", "59", "65536", ":", "0:1", "1:0", "4:0", "4:1", "38:5:1" };
     var buf: [64]u8 = undefined;
     var count: usize = 1;
     while (count <= 4) : (count += 1) {
@@ -11607,7 +11679,7 @@ test "sgrEndsStyles reads every short SGR of digits and semicolons by the rule i
             buf[len] = 'm';
             const sequence = buf[0 .. len + 1];
             errdefer std.debug.print("sequence: \"{f}\"\n", .{@import("fuzz_seed").preview(sequence)});
-            try std.testing.expectEqual(sgrEndsStylesBySemicolonRule(sequence[2 .. sequence.len - 1]), sgrEndsStyles(sequence));
+            try std.testing.expectEqual(sgrEndsStylesByRule(sequence[2 .. sequence.len - 1]), sgrEndsStyles(sequence));
 
             var place: usize = 0;
             while (place < count) : (place += 1) {
