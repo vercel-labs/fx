@@ -85,6 +85,7 @@ from scripts.pgso.pipeline import (
     link_candidate,
     profile_use_argv,
     verify_candidate,
+    zeroext_i16_evidence,
 )
 from scripts.pgso.runner import emit_progress, run_checked
 from scripts.pgso.toolchain import Toolchain
@@ -655,6 +656,7 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
                 "mismatched": sorted(records.mismatched - records.exempt),
                 "missing": sorted(records.missing - records.exempt),
             },
+            "zeroext_i16": zeroext_i16_evidence(paths),
             "candidate": {
                 "sha256": candidate.sha256,
                 "size": dataclasses.asdict(candidate.artifact),
