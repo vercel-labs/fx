@@ -29,6 +29,7 @@ const process_provider = @import("../execution/process_provider.zig");
 const host = @import("../hosts/host.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const decision_line = @import("decision_line.zig");
 const process_group = @import("../shared/process_group.zig");
 const signal_disposition = @import("../shared/signal_disposition.zig");
 const diff_mod = @import("../output/diff.zig");
@@ -192,6 +193,9 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
     /// set, as at the normal end, then fx ends by the signal. Async-signal-safe,
     /// as both steps are (`tests/tla/theme/TerminalColors.tla` GivesBack).
     fn closeFinish(sig: std.posix.SIG) callconv(.c) void {
+        // A close waits for no paste's end (R2.5); its queued rest is dropped.
+        // On the closer thread this is plain code, and the drop is traced.
+        ask_presentation.dropOpenPasteAtClose(closer.onCloserThread());
         ask_presentation.giveBackTerminal();
         hooks_host.exitBySignal(sig);
     }
@@ -968,6 +972,10 @@ const AskContext = struct {
     /// so none is asked on the dead terminal, including one that a command asks on the bridge's task.
     mcp_terminal_hung_up: std.atomic.Value(bool) = .init(false),
     typed_error_code: ?[]const u8 = null,
+    /// The turn showed the text that ends it on an error
+    /// (`AgentRuntimeDeps.turn_failure_told`), so a text run ends on that
+    /// text and prints no error of its own after it.
+    turn_failure_told: bool = false,
     auth_failure: ?auth_runtime.FailureSnapshot = null,
     output_mode: OutputMode = .raw,
     prompt_permissions: bool = false,
@@ -1296,9 +1304,15 @@ const AskContext = struct {
         self.v2_store = session_adapter.Store.openFromEnv(self.alloc) catch |err| {
             if (err == error.OutOfMemory or self.requested_resume != null) return err;
             debug_trace.logf("session", "event=ask_session_store_unavailable backend=v2 error={s}", .{@errorName(err)});
-            try self.writeStderr("fx ask: warning: session persistence unavailable; error=");
-            try self.writeStderr(@errorName(err));
-            try self.writeStderr("; continuing without saving\n");
+            var warning_buf: [160]u8 = undefined;
+            const warning = std.mem.print(&warning_buf, "session persistence unavailable; error={s}; continuing without saving", .{@errorName(err)}) catch
+                "session persistence unavailable; continuing without saving";
+            try self.writeStderr("fx ask: warning: ");
+            try self.writeStderr(warning);
+            try self.writeStderr("\n");
+            // A script reads in `notices` that this run keeps no session to
+            // resume, as a person reads it on stderr.
+            recordNotice(self, "session", "warning", warning);
             return;
         };
         errdefer {
@@ -2592,8 +2606,12 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     if (options.provider_strict_override) |strict| {
         ctx.turn_settings.provider_strict = strict;
     }
+    ask_presentation.paste_marks.resetForRun();
     const run_paste_mode = beginRunPasteMode();
     defer if (run_paste_mode) ask_presentation.endPasteMode();
+    // Before the mode goes off: the shell gets no rest of a paste fx read
+    // part of (vercel-labs/fx/188).
+    defer if (run_paste_mode) ask_presentation.settleOpenPasteAtExit();
     if (options.output_mode.isTerminal()) {
         presenter = ask_presentation.Runtime.init(alloc, .{
             .model = ctx.model,
@@ -3015,6 +3033,7 @@ fn runAskTurn(
     const processing = marked or (ctx.subagent_host != null and ctx.worker.beginDirectProcessing(job.turn_id));
     defer if (processing) ctx.worker.finishProcessing();
     ctx.retry_budget_exhausted = false;
+    ctx.turn_failure_told = false;
     const processed = options.deps.process_queued_prompt(&ctx.session.agent, deps, semantic_presentation, ctx.lifecycleContext(), config, job);
     // The next turn starts the agent's usage over, so this one's is taken
     // now, whether the turn ended well or not.
@@ -3040,7 +3059,7 @@ fn runAskTurn(
             if (ctx.output_mode.streamsEvents() and !ctx.processInterruptRequested()) {
                 try flushUnclosedStreamToolEnds(ctx, .failed, @errorName(err));
             }
-            if (!options.output_mode.capturesJson()) return err;
+            if (!options.output_mode.capturesJson() and !ctx.turn_failure_told) return err;
             var failed_result = try takePromptRunResult(ctx, alloc);
             failed_result.exit_code = 1;
             failed_result.error_code = @errorName(err);
@@ -3371,6 +3390,7 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .push_tool_lifecycle = pushToolLifecycle,
         .push_diff_block = pushDiffBlock,
         .push_system_notice = pushSystemNotice,
+        .turn_failure_told = &ctx.turn_failure_told,
         .push_hook_notice = pushHookNotice,
         .push_context_notice = pushContextNotice,
         .push_session_notice = pushSessionNotice,
@@ -5633,7 +5653,10 @@ fn askTerminalMcpQuestionAnswers(
     };
     // The person answers one prompt at a time, and stdin has one reader: a
     // command's approval prompt lets the presentation go while it waits, so
-    // only this lock keeps a question from reading an answer meant for it.
+    // only this lock keeps a question from reading an answer meant for it,
+    // also with no presentation (vercel-labs/fx#5971 review B2). Taken before
+    // the presentation's lock, as the approval prompt takes it, and given
+    // back before the answers are freed.
     ctx.cli_prompt_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.cli_prompt_mutex.unlock(io_mod.getIo());
     // The prompt writes rows the presentation does not track, so the presentation
@@ -5712,7 +5735,7 @@ fn readAskMcpAnswers(
             return false;
         };
         defer alloc.free(line);
-        const pasted = ask_presentation.paste_marks.fx_ask_stdin.feedAll(line);
+        const pasted = decision_line.feedTakenLine(&ask_presentation.paste_marks.fx_ask_stdin, line);
         // The rest of a paste, such as its end marker after the line's end,
         // is read now, so the tracker sees it before anything else reads
         // the terminal, and no later prompt takes it.
@@ -5862,10 +5885,7 @@ fn readOwnedStdinLine(_: ?*anyopaque, alloc: Allocator) anyerror![]u8 {
 fn readOwnedLine(alloc: Allocator, file: std.Io.File) anyerror![]u8 {
     var read_buffer: [64 * 1024]u8 = undefined;
     var reader = file.reader(io_mod.getIo(), &read_buffer);
-    const line = reader.interface.takeDelimiter('\n') catch |err| {
-        if (terminal_hangup.lineReadGone(file.handle, err, reader.err)) return error.TerminalHungUp;
-        return err;
-    };
+    const line = try takeLineThroughTracker(&reader, file.handle);
     const text = line orelse {
         if (terminal_hangup.terminalInputGone(file.handle)) return error.TerminalHungUp;
         return error.EndOfStream;
@@ -6608,20 +6628,33 @@ fn promptRealPermissionApproval(
 
 /// One answer line from stdin, in `buffer`; null at the end of input.
 fn readApprovalLine(buffer: []u8) anyerror!?[]const u8 {
-    var reader = std.Io.File.stdin().reader(io_mod.getIo(), buffer);
-    const line = reader.interface.takeDelimiter('\n') catch |err| {
-        if (terminal_hangup.lineReadGone(std.posix.STDIN_FILENO, err, reader.err)) return error.TerminalHungUp;
-        return err;
-    };
-    if (line == null and terminal_hangup.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
-    if (line) |answer| if (ask_presentation.paste_marks.fx_ask_stdin.feedAll(answer)) {
+    return readApprovalLineFrom(std.posix.STDIN_FILENO, buffer);
+}
+
+/// `readApprovalLine` from fx ask's input `fd`.
+pub fn readApprovalLineFrom(fd: std.posix.fd_t, buffer: []u8) anyerror!?[]const u8 {
+    const input: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    var reader = input.reader(io_mod.getIo(), buffer);
+    const line = try takeLineThroughTracker(&reader, fd);
+    if (line == null and terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
+    if (line) |answer| if (decision_line.feedTakenLine(&ask_presentation.paste_marks.fx_ask_stdin, answer)) {
         // A paste never approves by itself: the line counts as the default
         // "N". Never its bytes: they may be a secret someone pasted.
         debug_trace.logf("cli_ask", "approval line came in a paste: bytes={d} counts as no", .{answer.len});
-        _ = dropWaitingDecisionInput("rest of a paste");
+        _ = dropWaitingDecisionInputFrom(fd, "rest of a paste");
         return "";
     };
     return line;
+}
+
+/// One line from `reader`, through fx ask's paste tracker
+/// (`decision_line.takeLine`).
+/// Whether it left a line open goes to `fx_ask_line_open`, for fx ask's end.
+fn takeLineThroughTracker(reader: *std.Io.File.Reader, fd: std.posix.fd_t) anyerror!?[]const u8 {
+    const marks = ask_presentation.paste_marks;
+    var line_open = marks.fx_ask_line_open.load(.acquire);
+    defer marks.fx_ask_line_open.store(line_open, .release);
+    return decision_line.takeLine(reader, fd, &marks.fx_ask_stdin, &marks.fx_ask_read_cut, &line_open);
 }
 
 /// fx ask's Ctrl+C flag (`headless_interrupt`), or null where it has none.
@@ -6630,86 +6663,24 @@ fn ctrlCFlag() ?*const std.atomic.Value(bool) {
     return &headless_interrupt.cancel_requested;
 }
 
-/// The most bytes one drop of a decision's waiting input reads, so input
-/// that never stops cannot hold the prompt.
-const decision_drop_max_bytes = 64 * 1024;
-
-/// Drops the input that waits when a decision prompt shows, or after a line
-/// from a paste, reading it through fx ask's paste tracker. Input that waits
-/// came before the person saw the prompt (vercel-labs/fx/160), or it is the
-/// rest of a paste, which may leave the paste open across prompts: then the
-/// tracker keeps it open, and its later lines decide nothing however long it
-/// pauses (vercel-labs/fx/166). It reads with line editing off, so a line
-/// the input left unfinished is read too, and it never waits, so no timer
-/// decides anything: input that comes later is a delivery of its own. The
-/// terminal's mode goes back on every path. Never its bytes in the trace.
-fn dropWaitingDecisionInput(reason: []const u8) DecisionDrop {
-    if (comptime host_target.is_wasm) return .{};
-    const fd = std.posix.STDIN_FILENO;
-    const own = io_mod.tcgetattr(fd) catch return .{};
-    var reading = own;
-    reading.lflag.ICANON = false;
-    reading.lflag.ECHO = false;
-    reading.cc[@backingInt(std.posix.V.MIN)] = 0;
-    reading.cc[@backingInt(std.posix.V.TIME)] = 0;
-    io_mod.tcsetattr(fd, .NOW, reading) catch return .{};
-    defer io_mod.tcsetattr(fd, .NOW, own) catch |err| {
-        debug_trace.logf("cli_ask", "terminal mode not put back after a decision's input drop err={s}", .{@errorName(err)});
-    };
-    const marks = &ask_presentation.paste_marks.fx_ask_stdin;
-    var dropped: usize = 0;
-    var result: DecisionDrop = .{};
-    var end_marker_seen = false;
-    while (true) {
-        if (dropped >= decision_drop_max_bytes) {
-            // Input that never stops: it may be a paste whose rest is still
-            // in transit (vercel-labs/fx/175).
-            if (inputWaits(fd)) result.tainted = true;
-            break;
-        }
-        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-        const ready = std.posix.poll(&fds, 0) catch break;
-        if (ready == 0 or fds[0].revents & std.posix.POLL.IN == 0) break;
-        var bytes: [4096]u8 = undefined;
-        const n = std.posix.read(fd, &bytes) catch break;
-        if (n == 0) break;
-        for (bytes[0..n]) |byte| {
-            const was_inside = marks.inside;
-            if (marks.feed(byte) != .marker) {
-                result.text_bytes += 1;
-                // Bytes after a paste's end marker, in the input that kept
-                // coming: a forged end marker's paste goes on here.
-                if (end_marker_seen) result.tainted = true;
-            }
-            if (was_inside and !marks.inside) end_marker_seen = true;
-        }
-        dropped += n;
-    }
-    if (dropped > 0) debug_trace.logf("cli_ask", "decision input dropped bytes={d} reason={s} tainted={}", .{ dropped, reason, result.tainted });
-    if (marks.inside) debug_trace.logf("cli_ask", "a paste is still open: its lines decide nothing until its end marker", .{});
-    return result;
+/// Drops the input that waits on fx ask's terminal when a decision prompt
+/// shows, or after a line from a paste, through fx ask's paste tracker
+/// (`decision_line.dropWaiting`).
+fn dropWaitingDecisionInput(reason: []const u8) decision_line.Drop {
+    return dropWaitingDecisionInputFrom(std.posix.STDIN_FILENO, reason);
 }
 
-/// What a decision's drop of waiting input found.
-const DecisionDrop = struct {
-    /// Dropped bytes that were no paste marker.
-    text_bytes: usize = 0,
-    /// The input may still hold a paste's rest: the drop stopped at its cap
-    /// with input still waiting, or bytes came after a paste's end marker.
-    /// Then the decision takes no line from the terminal: it counts as the
-    /// default, and the next prompt drops again.
-    tainted: bool = false,
-};
-
-/// Whether input waits on `fd` now.
-fn inputWaits(fd: std.posix.fd_t) bool {
-    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-    const ready = std.posix.poll(&fds, 0) catch return false;
-    return ready > 0 and fds[0].revents & std.posix.POLL.IN != 0;
+/// `dropWaitingDecisionInput` from fx ask's input `fd`.
+/// Whether the drop left a line open goes to `fx_ask_line_open`, so fx ask's
+/// end reads its rest (vercel-labs/fx/228).
+pub fn dropWaitingDecisionInputFrom(fd: std.posix.fd_t, reason: []const u8) decision_line.Drop {
+    const marks = ask_presentation.paste_marks;
+    const drop = decision_line.dropWaiting(fd, &marks.fx_ask_stdin, &marks.fx_ask_read_cut, reason);
+    if (drop.text_bytes > 0 or drop.ends_open_line) marks.fx_ask_line_open.store(drop.ends_open_line, .release);
+    return drop;
 }
 
-/// The line a decision prompt writes when its drop was tainted.
-const tainted_decision_notice = "Input from a paste was still arriving, so this counts as no.\n";
+const tainted_decision_notice = decision_line.tainted_notice;
 
 /// Turns bracketed paste mode on for fx ask's whole run on a terminal, so a
 /// paste comes between markers whenever it comes, and the paste tracker
@@ -6719,13 +6690,7 @@ const tainted_decision_notice = "Input from a paste was still arriving, so this 
 /// Returns whether it turned the mode on.
 fn beginRunPasteMode() bool {
     if (comptime host_target.is_wasm) return false;
-    if (!(std.Io.File.stdin().isTty(io_mod.getIo()) catch false)) return false;
-    const terminal: std.posix.fd_t = if (std.Io.File.stderr().isTty(io_mod.getIo()) catch false)
-        std.posix.STDERR_FILENO
-    else if (std.Io.File.stdout().isTty(io_mod.getIo()) catch false)
-        std.posix.STDOUT_FILENO
-    else
-        return false;
+    const terminal = decision_line.pasteModeTerminal() orelse return false;
     ask_presentation.beginPasteMode(terminal);
     return true;
 }
@@ -10911,6 +10876,52 @@ test "saved ask allocation failures keep managed borrows owned" {
     }
 }
 
+test "an ask whose session store is unavailable keeps its warning in the --json notices" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    var blocker = try tmp.dir.createFile(io_mod.getIo(), "home/.fx", .{});
+    blocker.close(io_mod.getIo());
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const test_home = try TestAskHome.install(alloc, home);
+    defer test_home.deinit();
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(
+        alloc,
+        testConfig(),
+        testPromptRunDeps(
+            &stdout_capture,
+            &stderr_capture,
+            testPresentKeyStartup,
+        ),
+        workspace,
+    );
+    defer ctx.deinit();
+    ctx.output_mode = .json;
+
+    try ctx.initializeSessionStores();
+
+    try std.testing.expectEqualStrings(
+        "fx ask: warning: session persistence unavailable; error=SessionPathUnsafe; continuing without saving\n",
+        stderr_capture.bytes.items,
+    );
+    try std.testing.expectEqual(@as(usize, 1), ctx.notice_log.items.items.len);
+    const notice = ctx.notice_log.items.items[0];
+    try std.testing.expectEqualStrings("session", notice.topic);
+    try std.testing.expectEqualStrings("warning", notice.tone);
+    try std.testing.expectEqualStrings("session persistence unavailable; error=SessionPathUnsafe; continuing without saving", notice.text);
+}
+
 test "saved ask classifies unsafe store failure by request mode" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -13705,6 +13716,8 @@ test "an answer write that finds the stdout terminal hung up sets the hang-up fl
     var stdout: TestCapture = .{};
     defer stdout.deinit(std.testing.allocator);
     var ctx: AskContext = undefined;
+    // An MCP question takes the prompt lock (vercel-labs/fx#5971 review B2).
+    ctx.cli_prompt_mutex = .init;
     ctx.deps = testPromptRunDeps(&stdout, &stdout, testPresentKeyStartup);
     ctx.deps.write_stdout = HungUpStdout.write;
     ctx.output_write_failed = false;
@@ -13982,6 +13995,8 @@ test "fx ask shows the turn's word for each phase update: Working, Thinking, and
     );
     defer presenter.deinit();
     var ctx: AskContext = undefined;
+    // An MCP question takes the prompt lock (vercel-labs/fx#5971 review B2).
+    ctx.cli_prompt_mutex = .init;
     ctx.presenter = &presenter;
     const Expected = @TypeOf(presenter.activity_row);
     const steps = [_]struct { types.TurnPhase, Expected }{
@@ -15411,6 +15426,8 @@ test "a cancel during an ask mid-turn Codex login refresh ends the refresh as a 
         .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
     });
     var ctx: AskContext = undefined;
+    // An MCP question takes the prompt lock (vercel-labs/fx#5971 review B2).
+    ctx.cli_prompt_mutex = .init;
     ctx.alloc = alloc;
     ctx.cfg = testConfig();
     ctx.worker = .{};

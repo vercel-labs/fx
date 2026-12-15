@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const loop_trace = @import("../../core/shared/loop_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const types = @import("../../core/shared/types.zig");
 const ui_terminal = @import("../terminal/terminal.zig");
@@ -550,8 +551,10 @@ pub fn failNextShadowFeedForTest() void {
 }
 
 pub fn flushFrame(input: FrameCommitInput) !FrameCommitResult {
+    const validate = loop_trace.span(.validate);
     try input.surface.plan.validate();
     try input.surface.validate();
+    validate.end();
 
     const alloc = input.surface.alloc;
     var target = try input.surface.copyToTargetGrid(alloc);

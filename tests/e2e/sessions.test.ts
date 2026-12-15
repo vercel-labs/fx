@@ -42,6 +42,7 @@ import {
   tmuxAvailable,
   turnSettled,
   hasEmptyComposer,
+  droppedPath,
   shellQuote,
   answeredToolRun,
   ProcessToolFailed,
@@ -1300,7 +1301,15 @@ test("fx ask under FX_HOME whose parent is a dangling link warns, answers, and e
     const result = await ask(fixture, gateway, ["Question under a dangling FX_HOME."], { FX_HOME: join(fixture.root, "dangling", "home") });
     expect(result.code).toBe(0);
     expect(result.stderr).toContain("fx ask: warning: session persistence unavailable; error=NotDir; continuing without saving");
-    expect(JSON.parse(result.stdout).output).toBe("DANGLING_ANSWER");
+    const answer = JSON.parse(result.stdout);
+    expect(answer.output).toBe("DANGLING_ANSWER");
+    // A script reads the warning in `notices` too, and has no session to resume.
+    expect(answer.session_id).toBe("");
+    expect(answer.notices).toContainEqual({
+      topic: "session",
+      tone: "warning",
+      text: "session persistence unavailable; error=NotDir; continuing without saving",
+    });
     expect(existsSync(join(fixture.root, "missing"))).toBe(false);
   } finally {
     gateway.stop();
@@ -3277,7 +3286,7 @@ async function waitForForkNotice(session: TmuxSession, source: string, prompt: s
 /// then the command alone on its line, so selecting that line copies it.
 function expectForkNoticeAfterReplay(lines: string[], lastReplayed: string, title: string, source: string) {
   const replayed = lines.findLastIndex((line) => line.includes(lastReplayed));
-  const notice = lines.lastIndexOf(`* session forked: ${title}`);
+  const notice = lines.lastIndexOf(`» session forked: ${title}`);
   const label = lines.lastIndexOf(FORK_RESUME_LABEL);
   expect(replayed).toBeGreaterThanOrEqual(0);
   expect(notice).toBeGreaterThan(replayed);
@@ -5320,12 +5329,6 @@ test("fx ask saves an image as its session's blob, names it to the model, and re
     rmSync(fixture.root, { recursive: true, force: true });
   }
 }, TIMEOUT * 2);
-
-/// `path` as a terminal pastes a dropped file, with a backslash before each
-/// space, quote, and backslash, so fx reads it as one word.
-function droppedPath(path: string): string {
-  return path.replace(/[\\ '"]/g, (char) => `\\${char}`);
-}
 
 test.skipIf(!tmuxAvailable())("an image pasted into the app is saved as its session's blob and named to the model (D89)", async () => {
   const fixture = createFixture("fx-v2-app-image-");

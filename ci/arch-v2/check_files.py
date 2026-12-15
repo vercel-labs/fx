@@ -145,10 +145,10 @@ def decode(path: str, data: bytes) -> str:
 def base_files(repo: pathlib.Path, base: str) -> dict[str, CheckFile]:
     """The check files at the base commit, keyed by path."""
     found = {}
-    listed = git_bytes(repo, "ls-tree", "--name-only", base, f"{CHECK_DIR}/")
+    listed = git_bytes(repo, "ls-tree", "--name-only", "--end-of-options", base, f"{CHECK_DIR}/")
     for path in listed.decode("utf-8", "surrogateescape").splitlines():
         if is_check_file(path):
-            found[path] = parse(path, decode(path, git_bytes(repo, "show", f"{base}:{path}")))
+            found[path] = parse(path, decode(path, git_bytes(repo, "show", "--end-of-options", f"{base}:{path}")))
     return found
 
 

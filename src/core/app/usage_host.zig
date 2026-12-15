@@ -233,9 +233,11 @@ pub const SignIns = struct {
 /// reads a provider's credential, but from storage only: it never refreshes a
 /// sign-in, starts a login, or uses the network, and it never changes the
 /// active provider. `active`, the credential in use, stands for its own
-/// provider. `preferred` is the profile's choice of AI Gateway source, so
-/// the Gateway account is the one fx would send with: an fx login's team or
-/// an API key, never both. A sign-in past its refresh deadline is unavailable
+/// provider. `preferred` is the profile's choice of credential source, and
+/// each provider that honors it reads only that source, so the account is
+/// the one fx would send with: for the AI Gateway an fx login's team or an
+/// API key, never both, and for Google a Google AI Ultra login or a Gemini
+/// API key, never both. A sign-in past its refresh deadline is unavailable
 /// until a message renews it. Reads files and the secret store, so call it
 /// off the input path. Caller owns the result.
 pub fn readSignIns(
@@ -265,8 +267,7 @@ fn readSignIn(
     if (active) |current| if (current.source != .host_managed and model_provider.authorizesCredential(id, current.source)) {
         return .{ .credential = try current.clone(alloc) };
     };
-    const gateway_preference = if (provider == .gateway) preferred else null;
-    const resolution = credentials.resolveForProvider(alloc, oauth_transport.unavailable_provider, secret_store, .stored, id, gateway_preference) catch |err| {
+    const resolution = credentials.resolveForProvider(alloc, oauth_transport.unavailable_provider, secret_store, .stored, id, preferred) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         debug_trace.logf("usage", "stored sign-in read failed provider={t} err={s}", .{ provider, @errorName(err) });
         return .{ .unavailable = unreadable(provider) };
@@ -527,39 +528,11 @@ test "Google subscription maps to scope .google and Gemini API key maps to unava
 }
 
 test "a refused Google /usage sign-in renews only to a newer stored token for the same account" {
-    const dpop = @import("../auth/dpop.zig");
-    const google_oauth = @import("../auth/google_oauth.zig");
-    const google_session = @import("../auth/google_session.zig");
-    const secret = @import("../auth/secret.zig");
-
     const alloc = std.testing.allocator;
     var home: stored_login_testing.StoredLoginHome = undefined;
     try home.install(alloc);
     defer home.deinit();
-
-    const now_s = @divFloor(io_mod.milliTimestamp(), std.time.ms_per_s);
-    const seed: [dpop.seed_bytes]u8 = @splat(0x21);
-    const kp = try dpop.keyPairFromSeed(seed);
-    const dpop_key = try dpop.encodeSecretKeyAlloc(alloc, kp);
-    defer secret.zeroAndFree(alloc, dpop_key);
-    {
-        var mutation = try google_session.beginMutation(alloc);
-        defer mutation.deinit(alloc);
-        var record = google_session.Record{};
-        defer record.deinit(alloc);
-        try record.upsertAccount(alloc, .{
-            .subject = "google_sub_1",
-            .email = "ultra@example.com",
-            .client_id = "test-client-id",
-            .refresh_token = "1//refresh-token",
-            .refresh_token_expires_at_s = now_s + 7 * std.time.s_per_day,
-            .access_token = "ya29.rotated-token",
-            .access_token_expires_at_s = now_s + 3600,
-            .dpop_private_key = dpop_key,
-            .granted_scopes = &.{google_oauth.required_scope},
-        }, true);
-        try mutation.save(alloc, record);
-    }
+    try storeGooglePlan(alloc, "ya29.rotated-token");
 
     const renewed = renewFromStore(null, alloc, .{
         .scope = .google,
@@ -644,6 +617,62 @@ test "every built-in provider's sign-in is read from storage, and the active one
     try std.testing.expectEqual(usage.SignIn{ .unavailable = .refresh_needed }, connections.built_in.get(.grok));
     try std.testing.expectEqual(usage.SignIn.not_connected, connections.built_in.get(.google));
     try std.testing.expectEqual(@as(usize, 2), connections.configured.len);
+}
+
+fn storeGooglePlan(alloc: Allocator, access_token: []const u8) !void {
+    const dpop = @import("../auth/dpop.zig");
+    const google_oauth = @import("../auth/google_oauth.zig");
+    const google_session = @import("../auth/google_session.zig");
+    const secret = @import("../auth/secret.zig");
+
+    const now_s = @divFloor(io_mod.milliTimestamp(), std.time.ms_per_s);
+    const seed: [dpop.seed_bytes]u8 = @splat(0x21);
+    const kp = try dpop.keyPairFromSeed(seed);
+    const dpop_key = try dpop.encodeSecretKeyAlloc(alloc, kp);
+    defer secret.zeroAndFree(alloc, dpop_key);
+    var mutation = try google_session.beginMutation(alloc);
+    defer mutation.deinit(alloc);
+    var record = google_session.Record{};
+    defer record.deinit(alloc);
+    try record.upsertAccount(alloc, .{
+        .subject = "google_sub_1",
+        .email = "ultra@example.com",
+        .client_id = "test-client-id",
+        .refresh_token = "1//refresh-token",
+        .refresh_token_expires_at_s = now_s + 7 * std.time.s_per_day,
+        .access_token = access_token,
+        .access_token_expires_at_s = now_s + 3600,
+        .dpop_private_key = dpop_key,
+        .granted_scopes = &.{google_oauth.required_scope},
+    }, true);
+    try mutation.save(alloc, record);
+}
+
+test "a preferred Gemini API key is the Google account even when a Google AI Ultra login is stored" {
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try storeGooglePlan(alloc, "ya29.ultra-token");
+    try home.map.put("GEMINI_API_KEY", "AIza-env-key");
+
+    var sign_ins = try readSignIns(alloc, host_api.unavailable_secret_store, null, .gemini_api_key, io_mod.milliTimestamp());
+    defer sign_ins.deinit(alloc);
+    const connections = sign_ins.connections(&.{});
+    try std.testing.expectEqual(usage.SignIn{ .unavailable = .google_api_key }, connections.built_in.get(.google));
+}
+
+test "a preferred Google AI Ultra login never falls back to a Gemini API key" {
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.map.put("GEMINI_API_KEY", "AIza-env-key");
+
+    var sign_ins = try readSignIns(alloc, host_api.unavailable_secret_store, null, .google_subscription, io_mod.milliTimestamp());
+    defer sign_ins.deinit(alloc);
+    const connections = sign_ins.connections(&.{});
+    try std.testing.expectEqual(usage.SignIn.not_connected, connections.built_in.get(.google));
 }
 
 test "a Gemini API key is connected but has no plan to read, and an API key is the Gateway account alone" {

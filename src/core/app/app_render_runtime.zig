@@ -23,6 +23,7 @@ const command_specs = @import("../slash_commands/command_specs.zig");
 const model_cache_runtime = @import("model_cache_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const loop_trace = @import("../shared/loop_trace.zig");
 const diff_mod = @import("../output/diff.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -1518,12 +1519,11 @@ pub fn Runtime(comptime App: type) type {
                     App.startPromptCredentialPrewarm(app);
                 }
             }
-            // MCP servers start once the first frame is on screen, never before.
-            if (comptime @hasDecl(App, "startMcpHostServers")) {
-                if (snapshot.reasons.contains(.first_frame)) App.startMcpHostServers(app);
-            }
             if (comptime @hasDecl(App, "noteFirstFrameForModelCache")) {
                 if (snapshot.reasons.contains(.first_frame)) App.noteFirstFrameForModelCache(app);
+            }
+            if (comptime @hasDecl(App, "noteFirstFrameForMcp")) {
+                if (snapshot.reasons.contains(.first_frame)) App.noteFirstFrameForMcp(app);
             }
             noteApprovalOnTerminal(app, result.approval_receipt);
             if (comptime @hasDecl(App, "notePendingFrameCommitted")) {
@@ -1555,6 +1555,7 @@ pub fn Runtime(comptime App: type) type {
                     app.shell.resize_history_row_delta = null;
                 }
             }
+            loop_trace.noteFrame();
             debug_trace.logf(
                 "frame_schedule",
                 "attempt_end outcome=committed reasons={s} reason_count={d} invalidations={d} pending_reason_count={d} animation_phase={d} animation_deadline_ms={d}",
@@ -1847,6 +1848,8 @@ pub fn Runtime(comptime App: type) type {
                     .none, .turn_thinking => null,
                 } else null;
                 if (!presentation_shell.fullTranscriptActive()) {
+                    const prepare = loop_trace.span(.prepare);
+                    defer prepare.end();
                     if (omitted_entry_id) |entry_id| {
                         owned_transcript_source = try presentation_shell.prepareTranscriptSourceForFrameInterruptible(
                             app.alloc,
@@ -2818,6 +2821,7 @@ fn FixedPointTranscriptContext(comptime App: type) type {
                 self.pending_tail_rows,
             );
 
+            const prepare = loop_trace.span(.prepare);
             self.prepared_transcript.* = try self.presentation_shell.prepareTranscriptSurfacePaintFromSourceForFrame(
                 self.app.alloc,
                 &self.app.metrics,
@@ -2832,6 +2836,7 @@ fn FixedPointTranscriptContext(comptime App: type) type {
                 self.footer_reservation_changed,
                 self.replay_displaced_footer_history,
             );
+            prepare.end();
             self.scroll_facts = scroll_facts;
             const occupied_rows = occupiedTranscriptRowsWithPendingTail(
                 canonical_area.top,

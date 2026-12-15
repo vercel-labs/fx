@@ -14,6 +14,7 @@ const transcript_runtime = @import("transcript/runtime.zig");
 const frame_layout = @import("render_engine/frame_layout.zig");
 const cursor_probe = @import("terminal/cursor_probe.zig");
 const cooked_typeahead = @import("terminal/cooked_typeahead.zig");
+const paste_marks = @import("terminal/paste_marks.zig");
 pub const launch_cursor = @import("terminal/launch_cursor.zig");
 const ready_read = @import("terminal/ready_read.zig");
 const resize_runtime = @import("resize_runtime.zig");
@@ -80,7 +81,7 @@ const queued_bytes_request: c_int = switch (builtin.target.os.tag) {
 };
 
 /// How many bytes wait to be read on the tty `fd`.
-fn queuedInputBytes(fd: std.posix.fd_t) error{QueueUnreadable}!usize {
+pub fn queuedInputBytes(fd: std.posix.fd_t) error{QueueUnreadable}!usize {
     var queued: c_int = 0;
     if (std.c.ioctl(fd, queued_bytes_request, &queued) != 0 or queued < 0) return error.QueueUnreadable;
     return @intCast(queued);
@@ -166,6 +167,17 @@ pub const TerminalState = struct {
     /// The keys typed before raw mode turned on that `read` has not
     /// returned yet (`cooked_typeahead.zig`).
     typeahead: cooked_typeahead.Typeahead = .{},
+    /// This terminal hands every byte it reads on to its reader for as long as
+    /// fx runs, as the shell does, so the type-ahead's paste may read the
+    /// bytes that wait in the tty as it ends (`joinTypeahead`). A short probe,
+    /// such as `fx ask`'s cursor probe, leaves it off: it drops its terminal
+    /// once it has its answer, so it reads only the bytes it asks for, and a
+    /// paste after its answer stays whole in the tty for the next reader.
+    joins_typeahead_tail: bool = false,
+    /// fx ask's paste tracker, which must see every byte fx ask reads from
+    /// its terminal, the probe's included: a paste's end marker that a probe
+    /// read unseen would leave the paste open (vercel-labs/fx/188).
+    paste_seen: ?*paste_marks.Tracker = null,
 
     const TtyWriter = struct {
         shell: *transcript_runtime.TranscriptRuntime,
@@ -272,6 +284,22 @@ pub const TerminalState = struct {
         if (!self.raw_enabled) return;
         if (comptime builtin.target.os.tag != .wasi) {
             io_mod.setTerminalMode(self.stdin_fd, self.original_termios) catch {};
+        }
+        self.raw_enabled = false;
+    }
+
+    /// `disableRawMode` without dropping unread input: fx ask's probe keeps
+    /// what waits for its paste tracker and its prompts, since a paste's
+    /// start marker that a drop deleted unseen would leave the paste's rest
+    /// unmarked (vercel-labs/fx#6281 review B2).
+    pub fn disableRawModeKeepingInput(self: *TerminalState) void {
+        if (!self.raw_enabled) return;
+        if (comptime builtin.target.os.tag != .wasi) {
+            // A terminal that takes no mode back has hung up or gone; the
+            // close or the next read finds that.
+            io_mod.tcsetattr(self.stdin_fd, .NOW, self.original_termios) catch |err| {
+                debug_trace.logf("terminal", "terminal mode not put back after the probe err={s}", .{@errorName(err)});
+            };
         }
         self.raw_enabled = false;
     }
@@ -384,7 +412,10 @@ pub const TerminalState = struct {
             }
             var byte: [1]u8 = undefined;
             switch (ready_read.afterReady(self.read(&byte))) {
-                .bytes => launch.feed(byte[0]),
+                .bytes => {
+                    launch.feed(byte[0]);
+                    if (self.takeTypeaheadEnd() and self.nothingWaits()) launch.endDelivery();
+                },
                 // Past the deadline, nothing waits after all.
                 .again => if (remaining_ms == 0) return launch.giveUp(.no_answer),
                 .ended, .failed => return launch.giveUp(.terminal_closed),
@@ -410,6 +441,7 @@ pub const TerminalState = struct {
             const n = self.read(&byte) catch return;
             if (n == 0) return;
             launch.feed(byte[0]);
+            if (self.takeTypeaheadEnd() and self.nothingWaits()) launch.endDelivery();
         }
     }
 
@@ -584,6 +616,7 @@ pub const TerminalState = struct {
         // escape sequences (`cooked_typeahead.zig`): its markers and held
         // bytes wait in fx, the rest in the tty.
         while (true) {
+            if (self.joins_typeahead_tail and self.typeahead.ending()) self.joinTypeahead();
             if (self.typeahead.waiting()) return self.typeahead.handOn(out);
             if (self.typeahead.holding()) {
                 const n = try self.readTty(self.typeahead.holdSpace());
@@ -602,6 +635,33 @@ pub const TerminalState = struct {
         }
     }
 
+    /// Right before the type-ahead's paste ends, reads the bytes that wait in
+    /// the tty now: they came while it was read, with no pause, and their
+    /// text joins the paste (`Typeahead.join`). A key typed right after raw
+    /// mode is then no suffix of the paste, which drops it, and a tail of a
+    /// paste that raw mode cut sends nothing (`RULES.md` R3.8). A tty whose
+    /// queue can't be read joins nothing.
+    fn joinTypeahead(self: *TerminalState) void {
+        const space = self.typeahead.joinSpace();
+        const queued = queuedInputBytes(self.stdin_fd) catch {
+            self.typeahead.join(0, false);
+            return;
+        };
+        if (queued == 0) return self.typeahead.join(0, true);
+        const n = self.readTty(space[0..@min(space.len, queued)]) catch 0;
+        self.typeahead.join(n, n == queued);
+    }
+
+    /// True once, right after a read handed on the end marker of a type-ahead
+    /// paste whose end may be a delivery's: nothing waited in the tty but its
+    /// text (`Typeahead.takeEnd`). Its reader ends the delivery there only
+    /// when nothing waits right after that read either, so a key typed later
+    /// is a delivery of its own, never the paste's suffix, which would drop it
+    /// (`RULES.md` R3.8), and a byte that already waits stays the suffix.
+    pub fn takeTypeaheadEnd(self: *TerminalState) bool {
+        return self.typeahead.takeEnd();
+    }
+
     /// Says, once the type-ahead was read, how many escape sequences it
     /// dropped, terminal replies among them, by count and never by content.
     fn traceTypeaheadSequences(self: *TerminalState) void {
@@ -611,16 +671,25 @@ pub const TerminalState = struct {
     }
 
     fn readTty(self: TerminalState, out: []u8) !usize {
-        return std.posix.read(self.stdin_fd, out) catch |err| {
+        const n = std.posix.read(self.stdin_fd, out) catch |err| {
             if (terminal_hangup.terminalGone(self.stdin_fd, err)) return 0;
             return err;
         };
+        if (self.paste_seen) |marks| _ = marks.feedAll(out[0..n]);
+        return n;
     }
 
     /// Whether terminal bytes wait to be read now (`peekInput`).
     pub fn inputWaiting(self: TerminalState) bool {
         const state = self.peekInput() catch return false;
         return state.readable;
+    }
+
+    /// Whether no terminal byte waits now, as far as fx can tell: a peek that
+    /// fails says a byte may wait.
+    pub fn nothingWaits(self: TerminalState) bool {
+        const state = self.peekInput() catch return false;
+        return !state.readable;
     }
 
     /// What stdin holds now, without waiting. It polls stdin alone, so a
@@ -1086,21 +1155,50 @@ test "lines typed before raw mode read as one paste that sends nothing, and keys
     // The type-ahead went to its hold at once, and its paste waits in fx.
     try std.testing.expect(terminal.typeahead.waiting());
 
-    // Typed after raw mode turned on: Enter, Ctrl+J, then a paste.
+    // The inner line break stays text; the final one, the Enter that ended
+    // the typed line, is dropped. One byte a read, as the startup readers read.
+    var got: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("\x1b[200~hello\n/new\x1b[201~", try readTestBytes(&terminal, got[0.."\x1b[200~hello\n/new\x1b[201~".len]));
+    // Typed after raw mode turned on, once the paste ended: Enter, Ctrl+J,
+    // then a paste, as they came.
     const later = "\r\n\x1b[200~p\nq\x1b[201~";
     try writeTestBytes(pty.master, later);
-    // The inner line break stays text; the final one, the Enter that ended
-    // the typed line, is dropped.
-    const expected = "\x1b[200~hello\n/new\x1b[201~" ++ later;
-    // One byte a read, as the startup readers read: the paste's end marker
-    // waits in fx while the tty holds the later keys or nothing.
-    var got: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(later, try readTestBytes(&terminal, got[0..later.len]));
+}
+
+/// Reads `out.len` bytes from `terminal`, one byte a read, as the startup readers read.
+fn readTestBytes(terminal: *TerminalState, out: []u8) ![]const u8 {
     var len: usize = 0;
-    while (len < expected.len) {
+    while (len < out.len) {
         try std.testing.expect((try terminal.pollInput(5_000)).readable);
-        len += try terminal.read(got[len..][0..1]);
+        len += try terminal.read(out[len..][0..1]);
     }
-    try std.testing.expectEqualStrings(expected, got[0..len]);
+    return out;
+}
+
+test "keys typed right after raw mode, waiting as the type-ahead's paste ends, join it as text, and what is no text comes after it" {
+    if (comptime !test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = test_pty.TestPty.open() catch return error.SkipZigTest;
+    defer pty.close();
+    var terminal = TerminalState{ .stdin_fd = pty.slave, .joins_typeahead_tail = true };
+    try terminal.captureOriginalTermios();
+    try writeTestBytes(pty.master, "one\r");
+    try waitTestInput(pty.slave);
+    try terminal.enableRawMode();
+    defer terminal.disableRawMode();
+    try std.testing.expect(terminal.typeahead.waiting());
+
+    // Before fx read the type-ahead: a key, the tail of a paste with its carriage
+    // returns, and a cursor position report that answers a launch query.
+    try writeTestBytes(pty.master, "two\rrm -rf ~\r\x1b[5;1R");
+    try waitTestInput(pty.slave);
+    // The text joined the paste, so no carriage return of it is an Enter that
+    // sends, and no key of it is lost as the paste's suffix; the report comes
+    // right after the end marker, as it came.
+    const expected = "\x1b[200~one\ntwo\rrm -rf ~\x1b[201~\x1b[5;1R";
+    var got: [64]u8 = undefined;
+    try std.testing.expectEqualStrings(expected, try readTestBytes(&terminal, got[0..expected.len]));
+    try std.testing.expect(!(try terminal.pollInput(0)).readable);
 }
 
 test "terminal replies and other escape sequences queued before raw mode are dropped whole, and the typed text reads as one paste" {
@@ -1119,16 +1217,11 @@ test "terminal replies and other escape sequences queued before raw mode are dro
     defer terminal.disableRawMode();
     try std.testing.expect(terminal.typeahead.waiting());
 
+    var got: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("\x1b[200~hixy\x1b[201~", try readTestBytes(&terminal, got[0.."\x1b[200~hixy\x1b[201~".len]));
     const later = "\r";
     try writeTestBytes(pty.master, later);
-    const expected = "\x1b[200~hixy\x1b[201~" ++ later;
-    var got: [64]u8 = undefined;
-    var len: usize = 0;
-    while (len < expected.len) {
-        try std.testing.expect((try terminal.pollInput(5_000)).readable);
-        len += try terminal.read(got[len..][0..1]);
-    }
-    try std.testing.expectEqualStrings(expected, got[0..len]);
+    try std.testing.expectEqualStrings(later, try readTestBytes(&terminal, got[0..later.len]));
 }
 
 test "replies queued while fx was stopped hand on nothing when it resumes, so no digit of theirs answers an approval" {
@@ -1426,6 +1519,44 @@ test "a launch cursor wait that ends at the answer holds the bytes ready after i
         try std.testing.expectEqualStrings(if (after.len == 0) "~" else "\r", testDeliveryEnds(&launch, &ends));
         try std.testing.expectEqual(@as(usize, 0), testBytesLeft(stdin_pipe[0]));
     }
+}
+
+test "a launch cursor wait takes a key that waited as the type-ahead's paste ended into the paste, and ends a delivery at its end marker" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    // "ab" waited in the cooked tty when raw mode turned on; "e" came right after.
+    const bytes = "ab\ne";
+    try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(stdin_pipe[1], bytes, bytes.len));
+    var terminal = TerminalState{ .stdin_fd = stdin_pipe[0], .joins_typeahead_tail = true };
+    terminal.typeahead = cooked_typeahead.Typeahead.start(.{ .canonical = true, .cr_to_nl = true }, 3);
+
+    var launch: launch_cursor.LaunchCursor = .{};
+    launch.noteAsked(io_mod.milliTimestamp() - launch_cursor.cursor_reply_deadline_ms);
+    terminal.awaitLaunchCursorAnswer(&launch);
+    try std.testing.expectEqualStrings("\x1b[200~ab\ne\x1b[201~", launch.heldBytes());
+    var ends: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("~", testDeliveryEnds(&launch, &ends));
+}
+
+test "a terminal that does not join the type-ahead's tail reads only the bytes asked for, so a paste after them stays whole in the tty" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    // "ab" waited in the cooked tty when raw mode turned on; a key and a paste came right after.
+    const bytes = "ab\ne\x1b[200~rm -rf ~\r";
+    try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(stdin_pipe[1], bytes, bytes.len));
+    var terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
+    terminal.typeahead = cooked_typeahead.Typeahead.start(.{ .canonical = true, .cr_to_nl = true }, 3);
+
+    const paste = "\x1b[200~ab\x1b[201~";
+    var got: [paste.len]u8 = undefined;
+    for (&got) |*byte| try std.testing.expectEqual(@as(usize, 1), try terminal.read(byte[0..1]));
+    try std.testing.expectEqualStrings(paste, &got);
+    // Every byte after the type-ahead is still the tty's, the paste's start marker with it.
+    var rest: [32]u8 = undefined;
+    const n = std.c.read(stdin_pipe[0], &rest, rest.len);
+    try std.testing.expectEqualStrings("e\x1b[200~rm -rf ~\r", rest[0..@intCast(n)]);
 }
 
 test "a launch cursor wait whose hold fills ends the last delivery only when no byte waits after it" {
@@ -2025,4 +2156,19 @@ test "a terminal title a busy terminal cannot take gives way to the newer one" {
     var wire: [32]u8 = undefined;
     const n = try file.readPositionalAll(std.testing.io, &wire, 0);
     try std.testing.expectEqualStrings("\x1b]0;3599 fx\x1b\\", wire[0..n]);
+}
+
+test "every byte read from the terminal reaches fx ask's paste tracker, a probe's read included" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    var marks: paste_marks.Tracker = .{};
+    var terminal = TerminalState{ .stdin_fd = stdin_pipe[0], .paste_seen = &marks };
+    const bytes = "\x1b[200~ab\x1b[201~";
+    try std.testing.expectEqual(@as(isize, bytes.len), std.c.write(stdin_pipe[1], bytes, bytes.len));
+    var out: [64]u8 = undefined;
+    var read: usize = 0;
+    while (read < bytes.len) read += try terminal.read(out[read..]);
+    try std.testing.expectEqual(@as(usize, 2), marks.markers);
+    try std.testing.expect(!marks.inside);
 }

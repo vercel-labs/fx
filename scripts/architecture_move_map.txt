@@ -1,7 +1,8 @@
 # The move map: today's paths that the fx-architect v2 work moves to its new
 # folders (src/libfx/, src/host/, src/protocol/, src/frontend/, src/bindings/).
 # Only a pull request with the `architecture` label may move a file on it;
-# scripts/check-architecture-lane.sh enforces this. One path per line, from the
+# scripts/check-architecture-lane.sh enforces this. src/protocol/ exists
+# already, so the check refuses a new folder only in the other four. One path per line, from the
 # repository root; a folder ends with `/` and holds every file under it.
 
 # To src/libfx/.

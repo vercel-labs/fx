@@ -234,12 +234,7 @@ pub const ArgsDecoder = struct {
         comptime fields: []const []const u8,
         comptime required_strings: []const []const u8,
     ) Error!void {
-        var problems: FieldProblems = .{};
-        var entries = args.iterator();
-        while (entries.next()) |entry| {
-            if (entry.value_ptr.* == .null or isOneOf(entry.key_ptr.*, fields)) continue;
-            problems.unknown.add(entry.key_ptr.*);
-        }
+        var problems: FieldProblems = .{ .unknown = unknownFields(args, fields) };
         inline for (required_strings) |key| {
             if (args.get(key)) |value| {
                 if (value != .string) problems.not_strings.add(key);
@@ -280,24 +275,52 @@ pub const ArgsDecoder = struct {
 /// The most field names one failure lists in each group; it counts the rest.
 const max_named_fields = 8;
 
-const FieldNames = struct {
+/// The field names one group of a failure lists: the first
+/// `max_named_fields`, borrowed, and how many there are in all.
+pub const FieldNames = struct {
     names: [max_named_fields][]const u8 = undefined,
     count: usize = 0,
 
-    fn add(self: *FieldNames, name: []const u8) void {
+    pub fn add(self: *FieldNames, name: []const u8) void {
         if (self.count < max_named_fields) self.names[self.count] = name;
         self.count += 1;
     }
 
+    /// The names a failure lists; it counts the rest with `unnamedCount`.
+    pub fn named(self: *const FieldNames) []const []const u8 {
+        return self.names[0..@min(self.count, max_named_fields)];
+    }
+
+    pub fn unnamedCount(self: *const FieldNames) usize {
+        return self.count - self.named().len;
+    }
+
+    /// "has no field" or "has no fields", for the names that follow it.
+    pub fn hasNoText(self: *const FieldNames) []const u8 {
+        return if (self.count == 1) "has no field" else "has no fields";
+    }
+
     /// The names as JSON text, such as `"a", "b", and 3 more`.
-    fn write(self: *const FieldNames, out: *std.Io.Writer) std.Io.Writer.Error!void {
-        for (self.names[0..@min(self.count, max_named_fields)], 0..) |name, index| {
+    pub fn format(self: FieldNames, out: *std.Io.Writer) std.Io.Writer.Error!void {
+        for (self.named(), 0..) |name, index| {
             if (index > 0) try out.writeAll(", ");
             try out.print("{f}", .{std.json.fmt(name, .{})});
         }
-        if (self.count > max_named_fields) try out.print(", and {d} more", .{self.count - max_named_fields});
+        if (self.unnamedCount() > 0) try out.print(", and {d} more", .{self.unnamedCount()});
     }
 };
+
+/// Every field of `args` outside `fields` that asks for something. A null
+/// asks for nothing, so it never counts. Borrows the names from `args`.
+pub fn unknownFields(args: std.json.ObjectMap, fields: []const []const u8) FieldNames {
+    var unknown: FieldNames = .{};
+    var entries = args.iterator();
+    while (entries.next()) |entry| {
+        if (entry.value_ptr.* == .null or isOneOf(entry.key_ptr.*, fields)) continue;
+        unknown.add(entry.key_ptr.*);
+    }
+    return unknown;
+}
 
 /// Every field problem of one call, as `ArgsDecoder.checkFields` finds them.
 const FieldProblems = struct {
@@ -315,20 +338,19 @@ const FieldProblems = struct {
         try out.writeAll(tool);
         var separator: []const u8 = " ";
         if (self.unknown.count > 0) {
-            try out.writeAll(if (self.unknown.count == 1) " has no field " else " has no fields ");
-            try self.unknown.write(out);
+            try out.print(" {s} {f}", .{ self.unknown.hasNoText(), self.unknown });
             separator = "; ";
         }
         if (self.missing.count > 0) {
             try out.writeAll(separator);
             try out.writeAll(if (self.missing.count == 1) "requires string field " else "requires string fields ");
-            try self.missing.write(out);
+            try self.missing.format(out);
             separator = "; ";
         }
         if (self.not_strings.count > 0) {
             try out.writeAll(separator);
             try out.writeAll(if (self.not_strings.count == 1) "field " else "fields ");
-            try self.not_strings.write(out);
+            try self.not_strings.format(out);
             try out.writeAll(if (self.not_strings.count == 1) " must be a string" else " must be strings");
         }
         if (self.unknown.count > 0) try out.print("; its fields are {s}", .{field_list});
@@ -340,18 +362,6 @@ pub fn isOneOf(name: []const u8, names: []const []const u8) bool {
         if (std.mem.eql(u8, name, candidate)) return true;
     }
     return false;
-}
-
-/// The first field of `args` outside `fields` that asks for something, or
-/// null when there is none. A null asks for nothing, so it never counts.
-pub fn firstUnknownField(args: std.json.ObjectMap, fields: []const []const u8) ?[]const u8 {
-    var entries = args.iterator();
-    while (entries.next()) |entry| {
-        if (entry.value_ptr.* == .null) continue;
-        if (isOneOf(entry.key_ptr.*, fields)) continue;
-        return entry.key_ptr.*;
-    }
-    return null;
 }
 
 /// `fields` as the text a refusal lists them in, such as "path, count".
@@ -399,6 +409,38 @@ test "FXC-4152: onlyFields names every field a tool does not take, and counts pa
         "probe has no fields \"a\", \"b\", \"c\", \"d\", \"e\", \"f\", \"g\", \"h\", and 2 more; requires string field \"path\"; its fields are path, count",
         try args.takeFailure(error.InvalidArguments),
     );
+
+    // Eight names fit with nothing counted; the ninth is counted, not named.
+    parsed = try args.parse("{\"a\":1,\"b\":1,\"c\":1,\"d\":1,\"e\":1,\"f\":1,\"g\":1,\"h\":1}");
+    try std.testing.expectError(error.InvalidArguments, args.onlyFields(parsed.value.object, &fields));
+    try std.testing.expectEqualStrings(
+        "probe has no fields \"a\", \"b\", \"c\", \"d\", \"e\", \"f\", \"g\", \"h\"; its fields are path, count",
+        try args.takeFailure(error.InvalidArguments),
+    );
+    parsed = try args.parse("{\"a\":1,\"b\":1,\"c\":1,\"d\":1,\"e\":1,\"f\":1,\"g\":1,\"h\":1,\"i\":1}");
+    try std.testing.expectError(error.InvalidArguments, args.onlyFields(parsed.value.object, &fields));
+    try std.testing.expectEqualStrings(
+        "probe has no fields \"a\", \"b\", \"c\", \"d\", \"e\", \"f\", \"g\", \"h\", and 1 more; its fields are path, count",
+        try args.takeFailure(error.InvalidArguments),
+    );
+}
+
+fn decodeEveryWrongFieldAllocation(alloc: std.mem.Allocator) !void {
+    var decoder: ArgsDecoder = .{ .alloc = alloc, .scratch = alloc, .tool = "demo_tool" };
+    var parsed = decoder.parse("{\"pth\":\"a\",\"count\":[],\"x\\u001b\":1,\"skip\":null}") catch |err| {
+        alloc.free(try decoder.takeFailure(err));
+        return;
+    };
+    defer parsed.deinit();
+    decoder.checkFields(parsed.value.object, &.{ "path", "count", "name" }, &.{ "path", "count", "name" }) catch |err| {
+        alloc.free(try decoder.takeFailure(err));
+        return;
+    };
+    return error.TestExpectedFailure;
+}
+
+test "FXC-4866: checkFields keeps allocation failures as errors and leaks nothing" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, decodeEveryWrongFieldAllocation, .{});
 }
 
 test "parseToolArgsObject parses object roots" {
