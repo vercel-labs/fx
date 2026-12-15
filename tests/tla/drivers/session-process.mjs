@@ -203,6 +203,15 @@ const methods = {
   },
   liveWorkers: () => walk.agent[durableInternals].liveWorkers(),
   leaseStands: ({ sessionId }) => walk.agent[durableInternals].leaseStands(sessionId),
+  // How long the lease that stands on the session has left, or 0 when none
+  // stands. The newest lease is read first, so a renewal that lands between
+  // the two reads only makes the answer shorter.
+  async leaseLeftMs({ sessionId }) {
+    const internals = walk.agent[durableInternals];
+    const lease = await internals.lastLease(sessionId);
+    if (!lease || !(await internals.leaseStands(sessionId))) return 0;
+    return lease.expiresAt - Date.now();
+  },
   stopAtDeadline({ sessionId }) {
     walk.agent[durableInternals].stopAtDeadline(sessionId);
   },
