@@ -1,4 +1,6 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
+const collections = @import("../shared/collections.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const io_mod = @import("../shared/io.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
@@ -19,7 +21,7 @@ const discovery_model_notice = "<skill_discovery_warning details=\"context_notic
 /// How a skill's text starts when a call opens the skill.
 pub const content_name_prefix = "<skill_content name=\"";
 const test_workspace_roots = [_]skill_contract.RootSpec{
-    .{ .source = .workspace_shared, .path = "skills" },
+    .{ .source = .workspace_fx, .path = "skills" },
 };
 const test_root_policy: skill_contract.RootPolicy = .{
     .workspace_roots = &test_workspace_roots,
@@ -174,9 +176,9 @@ pub fn buildExplicitPromptSection(
 
     const failed = binding_plan.len - loaded;
     const summary = if (failed == 0)
-        try alloc.print("{d} requested skill{s} loaded{s}", .{ loaded, if (loaded == 1) "" else "s", load_rows.written() })
+        try fmt_rt.allocPrint(alloc, "{d} requested skill{s} loaded{s}", .{ loaded, if (loaded == 1) "" else "s", load_rows.written() })
     else
-        try alloc.print("Requested skills · {d} loaded · {d} failed (ctrl+o for details){s}", .{ loaded, failed, load_rows.written() });
+        try fmt_rt.allocPrint(alloc, "Requested skills · {d} loaded · {d} failed (ctrl+o for details){s}", .{ loaded, failed, load_rows.written() });
     errdefer alloc.free(summary);
     const details = if (load_details.written().len > 0) try load_details.toOwnedSlice() else null;
     errdefer if (details) |value| alloc.free(value);
@@ -206,11 +208,11 @@ pub const skill_used_open_tag = "<" ++ model_context_encoding.skill_used_tag ++ 
 fn appendExplicitLoadRow(alloc: Allocator, out: *std.Io.Writer, name: []const u8, failure: ?[]const u8) !void {
     const row = if (failure) |detail|
         if (detail.len > 0)
-            try alloc.print("Could not load {s}: {s}", .{ name, detail })
+            try fmt_rt.allocPrint(alloc, "Could not load {s}: {s}", .{ name, detail })
         else
-            try alloc.print("Could not load {s}", .{name})
+            try fmt_rt.allocPrint(alloc, "Could not load {s}", .{name})
     else
-        try alloc.print("Loaded skill {s}", .{name});
+        try fmt_rt.allocPrint(alloc, "Loaded skill {s}", .{name});
     defer alloc.free(row);
     const sanitized = try tool_result_limits.prepareSanitizedOutput(alloc, row);
     defer alloc.free(sanitized);
@@ -476,19 +478,19 @@ fn buildExplicitBindingPlan(
 
     var plan: std.ArrayList(PlannedSkill) = .empty;
     defer plan.deinit(alloc);
-    var loaded_paths = std.StringHashMap(void).init(alloc);
-    defer loaded_paths.deinit();
+    var loaded_paths: collections.StringArrayMap(void) = .empty;
+    defer loaded_paths.deinit(alloc);
 
     for (bindings) |binding| {
         if (loaded_paths.contains(binding.path)) continue;
-        try loaded_paths.put(binding.path, {});
+        try loaded_paths.put(alloc, binding.path, {});
         try plan.append(alloc, .{ .bound = binding });
     }
     for (selections) |selection| switch (selection) {
         .skill => |index| {
             const skill = skills[index];
             if (loaded_paths.contains(skill.path)) continue;
-            try loaded_paths.put(skill.path, {});
+            try loaded_paths.put(alloc, skill.path, {});
             try plan.append(alloc, .{ .bound = .{ .name = skill.name, .path = skill.path } });
         },
         .ambiguous => |name| {
@@ -875,7 +877,7 @@ fn loadByIdentityWithOptions(
             return attachOwnedDiscoveryNotice(alloc, .{ .failure = .{ .model_output = try boundedSkillError(alloc, message, primary_budget) } }, &discovery_notice, max_tool_result_bytes);
         }
         const notice = if (!std.mem.eql(u8, output, full.written()))
-            alloc.dupe(u8, "[context] Skill content was sanitized before delivery.\n") catch |err| {
+            alloc.dupe(u8, "fx removed unsafe characters from the skill before the model read it\n") catch |err| {
                 alloc.free(output);
                 return err;
             }
@@ -1450,14 +1452,7 @@ fn formatSkillFileBlockedNotice(
 ) error{OutOfMemory}![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    out.writer.writeAll("[context] skill resource \"") catch return error.OutOfMemory;
-    model_context_encoding.writeScalar(&out.writer, skill_name) catch return error.OutOfMemory;
-    out.writer.writeByte('/') catch return error.OutOfMemory;
-    model_context_encoding.writeScalar(&out.writer, resource) catch return error.OutOfMemory;
-    out.writer.print(
-        "\" remainder blocked: observed={d} bytes effective={d} bytes source={s}; override with --context-limit skill_file_bytes=BYTES|off",
-        .{ observed_bytes, limit.effectiveBytes(), limit.source.label() },
-    ) catch return error.OutOfMemory;
+    writeSkillFileNotice(&out.writer, "The rest of skill file \"", skill_name, resource, observed_bytes, limit, .skill_file_bytes, "\" was not loaded") catch return error.OutOfMemory;
     return out.toOwnedSlice() catch return error.OutOfMemory;
 }
 
@@ -1471,15 +1466,30 @@ fn formatSkillChunkNotice(
 ) error{OutOfMemory}![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    out.writer.writeAll("[context] skill resource \"") catch return error.OutOfMemory;
-    model_context_encoding.writeScalar(&out.writer, skill_name) catch return error.OutOfMemory;
-    out.writer.writeByte('/') catch return error.OutOfMemory;
-    model_context_encoding.writeScalar(&out.writer, resource) catch return error.OutOfMemory;
-    out.writer.print(
-        "\" truncated: observed={d} bytes effective={d} bytes source={s}; continue with offset={d} or override with --context-limit skill_chunk_bytes=BYTES|off",
-        .{ observed_bytes, limit.effectiveBytes(), limit.source.label(), next_offset },
-    ) catch return error.OutOfMemory;
+    writeSkillFileNotice(&out.writer, "Skill file \"", skill_name, resource, observed_bytes, limit, .skill_chunk_bytes, "\" was cut") catch return error.OutOfMemory;
+    out.writer.print("; the model can read the rest from byte {d}", .{next_offset}) catch return error.OutOfMemory;
     return out.toOwnedSlice() catch return error.OutOfMemory;
+}
+
+/// `<lead><skill>/<resource><what>: it is N bytes, over <limit>; change it
+/// with --context-limit <name>=BYTES|off`.
+fn writeSkillFileNotice(
+    writer: *std.Io.Writer,
+    lead: []const u8,
+    skill_name: []const u8,
+    resource: []const u8,
+    observed_bytes: usize,
+    limit: context_limits.Resolved,
+    limit_name: context_limits.Name,
+    what: []const u8,
+) std.Io.Writer.Error!void {
+    try writer.writeAll(lead);
+    try model_context_encoding.writeScalar(writer, skill_name);
+    try writer.writeByte('/');
+    try model_context_encoding.writeScalar(writer, resource);
+    try writer.print("{s}: it is {f}, over ", .{ what, context_limits.byteAmount(observed_bytes) });
+    try context_limits.writeLimit(writer, limit_name, limit.effectiveBytes(), "bytes", limit.source);
+    try context_limits.writeChangeHint(writer, limit_name);
 }
 
 test "skill limit notices encode untrusted names and resource paths" {
@@ -1494,6 +1504,32 @@ test "skill limit notices encode untrusted names and resource paths" {
     defer alloc.free(blocked);
     try expectContains(blocked, "bad&quot;&#x1b;/asset&#x0a;.txt");
     try expectNotContains(blocked, "\x1b");
+
+    const plain_chunk = try formatSkillChunkNotice(alloc, "review", "notes.md", 20, limit, 4);
+    defer alloc.free(plain_chunk);
+    try std.testing.expectEqualStrings(
+        "Skill file \"review/notes.md\" was cut: it is 20 bytes, over 4 bytes, the skill_chunk_bytes limit set on the command line; " ++
+            "change it with --context-limit skill_chunk_bytes=BYTES|off; the model can read the rest from byte 4",
+        plain_chunk,
+    );
+    const plain_blocked = try formatSkillFileBlockedNotice(alloc, "review", "notes.md", 20, limit);
+    defer alloc.free(plain_blocked);
+    try std.testing.expectEqualStrings(
+        "The rest of skill file \"review/notes.md\" was not loaded: it is 20 bytes, over 4 bytes, the skill_file_bytes limit set on the command line; " ++
+            "change it with --context-limit skill_file_bytes=BYTES|off",
+        plain_blocked,
+    );
+}
+
+test "a skill file of one byte over its limit reads in the singular" {
+    const limit = context_limits.Resolved{ .value = .{ .bytes = 0 }, .source = .command_line };
+    const blocked = try formatSkillFileBlockedNotice(std.testing.allocator, "review", "notes.md", 1, limit);
+    defer std.testing.allocator.free(blocked);
+    try std.testing.expectEqualStrings(
+        "The rest of skill file \"review/notes.md\" was not loaded: it is 1 byte, over 0 bytes, the skill_file_bytes limit set on the command line; " ++
+            "change it with --context-limit skill_file_bytes=BYTES|off",
+        blocked,
+    );
 }
 
 test "skill results carry context notices without inspecting model output" {
@@ -1523,7 +1559,7 @@ fn openTestSkillCandidate(
         .name = name,
         .description = "",
         .path = root,
-        .source = .workspace_shared,
+        .source = .workspace_fx,
     })) {
         .current => |candidate| candidate,
         .missing, .name_mismatch, .skipped => error.InvalidTestSkillCandidate,
@@ -1687,28 +1723,28 @@ test "skill resource read refuses FIFO resource and FIFO SKILL.md without blocki
         .name = "demo",
         .description = "demo",
         .path = demo_path,
-        .source = .workspace_shared,
+        .source = .workspace_agents,
     }};
     const demo_catalog: Catalog = .{ .skills = &demo_skills };
 
     try std.testing.expectError(
-        error.SkillResourceNotRegularFile,
+        error.InvalidSkillResource,
         loadWholeRawByLocation(alloc, demo_catalog, demo_path, "pipe", .{}, null),
     );
     try std.testing.expectError(
-        error.SkillResourceNotRegularFile,
+        error.InvalidSkillResource,
         loadWholeByLocation(alloc, demo_catalog, demo_path, "pipe", .{}, null, null),
     );
     try std.testing.expectError(
-        error.SkillResourceNotRegularFile,
+        error.InvalidSkillResource,
         loadByIdentity(alloc, demo_catalog, "demo", demo_path, "pipe", 0, .{}, null),
     );
     try std.testing.expectError(
-        error.SkillResourceNotRegularFile,
+        error.InvalidSkillResource,
         loadWholeRawByLocation(alloc, demo_catalog, demo_path, "nested/pipe", .{}, null),
     );
     try std.testing.expectError(
-        error.SkillResourceNotRegularFile,
+        error.InvalidSkillResource,
         loadWholeByLocation(alloc, demo_catalog, demo_path, "nested/pipe", .{}, null, null),
     );
 
@@ -1718,7 +1754,7 @@ test "skill resource read refuses FIFO resource and FIFO SKILL.md without blocki
         .name = "fifo-main",
         .description = "fifo",
         .path = fifo_main_path,
-        .source = .workspace_shared,
+        .source = .workspace_agents,
     }};
     const fifo_catalog: Catalog = .{ .skills = &fifo_skills };
 
@@ -1741,7 +1777,7 @@ test "skill resource read refuses FIFO resource and FIFO SKILL.md without blocki
     );
     // Directory resource is refused as a non-regular file.
     try std.testing.expectError(
-        error.SkillResourceNotRegularFile,
+        error.IsDir,
         loadWholeRawByLocation(alloc, demo_catalog, demo_path, "nested", .{}, null),
     );
     // Replacing SKILL.md with a FIFO after candidate validation still refuses openResource("SKILL.md").
@@ -1749,7 +1785,7 @@ test "skill resource read refuses FIFO resource and FIFO SKILL.md without blocki
     defer opened.deinit();
     try tmp.dir.deleteFile(io_mod.getIo(), "skills/demo/SKILL.md");
     try createSkillFifoOrSkip(alloc, &tmp, "skills/demo/SKILL.md");
-    try std.testing.expectError(error.SkillResourceNotRegularFile, opened.openResource("SKILL.md"));
+    try std.testing.expectError(error.InvalidSkillResource, opened.openResource("SKILL.md"));
 }
 
 test "skill resource read preserves regular files and symlink rejection" {
@@ -1782,7 +1818,7 @@ test "skill resource read preserves regular files and symlink rejection" {
         .name = "demo",
         .description = "demo",
         .path = demo_path,
-        .source = .workspace_shared,
+        .source = .workspace_agents,
     }};
     const catalog: Catalog = .{ .skills = &demo_skills };
 
@@ -1812,7 +1848,7 @@ test "skill resource read preserves regular files and symlink rejection" {
     defer regular_file.close(io_mod.getIo());
     try std.testing.expect(!regular_file.flags.nonblocking);
 
-    try std.testing.expectError(error.SkillResourceNotRegularFile, loadWholeRawByLocation(alloc, catalog, demo_path, "alias.md", .{}, null));
+    try std.testing.expectError(error.SymLinkLoop, loadWholeRawByLocation(alloc, catalog, demo_path, "alias.md", .{}, null));
     if (loadWholeRawByLocation(alloc, catalog, demo_path, "nested/link-dir/item.txt", .{}, null)) |loaded| {
         freeExecuteResult(alloc, loaded);
         return error.TestUnexpectedResult;
@@ -1831,7 +1867,7 @@ fn checkSkillErrorFormattingAllocationFailures(alloc: Allocator) !void {
     alloc.free(mismatch);
 
     const duplicates = [_]skill_runtime.Skill{
-        .{ .name = "workflow", .description = "A", .path = "/tmp/a/workflow", .source = .workspace_shared },
+        .{ .name = "workflow", .description = "A", .path = "/tmp/a/workflow", .source = .workspace_fx },
         .{ .name = "workflow", .description = "B", .path = "/tmp/b/workflow", .source = .global_fx },
     };
     const ambiguous = try formatAmbiguousSkill(alloc, &duplicates, "workflow", tool_result_limits.default_max_tool_result_bytes);
@@ -2244,7 +2280,7 @@ test "explicit invocation reports user byte ceilings without partial success" {
 test "explicit binding plan preserves supplied order and adds prompt matches once" {
     const alloc = std.testing.allocator;
     const skills = [_]skill_runtime.Skill{
-        .{ .name = "review", .description = "Review changes", .path = "/skills/review", .source = .workspace_shared },
+        .{ .name = "review", .description = "Review changes", .path = "/skills/review", .source = .workspace_fx },
         .{ .name = "release", .description = "Prepare a release", .path = "/skills/release", .source = .global_fx },
     };
     const bindings = [_]ExplicitBinding{
@@ -2781,7 +2817,7 @@ test "ambiguous skill failure uses configured bound and exact omitted count" {
     @memcpy(long_location[long_location.len - tail.len ..], tail);
 
     const duplicates = [_]skill_runtime.Skill{
-        .{ .name = "workflow", .description = "A", .path = long_location, .source = .workspace_shared },
+        .{ .name = "workflow", .description = "A", .path = long_location, .source = .workspace_fx },
         .{ .name = "workflow", .description = "B", .path = long_location, .source = .global_fx },
     };
     const output = try formatAmbiguousSkill(alloc, &duplicates, "workflow", 1024);

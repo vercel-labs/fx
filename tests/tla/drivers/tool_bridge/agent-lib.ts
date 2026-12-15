@@ -3,7 +3,7 @@
 // one harness event, and the build of the harness in a work folder. The work
 // folder holds a copy of src/ and of build.zig, where a planted bug is written
 // before the build; the product tree is never changed.
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { REPO_ROOT, TLA_ROOT } from "../lib/tlc.ts";
 import { parseValue } from "../graph.mjs";
@@ -119,8 +119,7 @@ export function loadAgentGraph(path: string): AgentGraph {
 }
 
 /// The environment of every harness process: no sound, and a steering yield
-/// that needs no grace, so a yield the walk asks for lands at once. The bridge
-/// grace is not touched: it is the 1,000 ms the code defines.
+/// that needs no grace, so a yield the walk asks for lands at once.
 export function harnessEnv(): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) if (value !== undefined) env[key] = value;
@@ -140,6 +139,7 @@ const HARNESS_BUILD_BLOCK = `    const agent_harness_mod = b.createModule(.{
         .link_libc = true,
     });
     _ = addSessionManager(b, agent_harness_mod, target, optimize, null, fuzz_corpora);
+    attachColdBlobs(b, agent_harness_mod);
     agent_harness_mod.addImport("build_options", build_options.createModule());
     const agent_harness_exe = b.addExecutable(.{ .name = "agent-harness", .root_module = agent_harness_mod });
     const agent_harness_install = b.addInstallArtifact(agent_harness_exe, .{});
@@ -154,6 +154,10 @@ export async function buildAgentHarness(work: string, plant?: { file: string; fi
   cpSync(join(REPO_ROOT, "tests", "fuzz"), join(work, "tests", "fuzz"), { recursive: true });
   copyFileSync(join(REPO_ROOT, "build.zig"), join(work, "build.zig"));
   copyFileSync(join(REPO_ROOT, "build.zig.zon"), join(work, "build.zig.zon"));
+  // build.zig imports build_test_env.zig and other root files, so the copy takes every root .zig file.
+  for (const name of readdirSync(REPO_ROOT)) {
+    if (name.endsWith(".zig") && name !== "build.zig") copyFileSync(join(REPO_ROOT, name), join(work, name));
+  }
   copyFileSync(HARNESS_SOURCE, join(work, "harness.zig"));
   const build = readFileSync(join(work, "build.zig"), "utf8");
   if (build.split(HARNESS_BUILD_ANCHOR).length !== 2) throw new Error("build.zig: the harness anchor must occur exactly once");

@@ -13,6 +13,8 @@ import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewayToolCall,
+  fxChildEnv,
+  plainEnv,
   startFakeGateway,
 } from "../tmux-helpers";
 
@@ -128,8 +130,7 @@ if (authScenario) {
     writeFileSync(join(fakeBin, name), opener, { mode: 0o755 });
   }
 }
-const fxEnv = {
-  ...process.env,
+const fxEnv = fxChildEnv({
   HOME: home,
   PATH: authScenario ? `${fakeBin}:${process.env.PATH ?? ""}` : process.env.PATH,
   ...(authScenario ? { DISPLAY: process.env.DISPLAY || ":0" } : {}),
@@ -147,12 +148,12 @@ const fxEnv = {
   FX_TEST_SKIP_ONBOARDING: "1",
   FX_SOUND: "0",
   NO_COLOR: "1",
-};
+});
 
 async function runFx(args: string[], extraEnv: Record<string, string> = {}) {
   const child = Bun.spawn([fxBin, ...args], {
     cwd: workspace,
-    env: { ...fxEnv, ...extraEnv },
+    env: plainEnv({ ...fxEnv, ...extraEnv }),
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -198,7 +199,7 @@ async function askOverAcp() {
   const gateway = startFakeGateway(gatewaySteps());
   const child = Bun.spawn([fxBin, "acp"], {
     cwd: workspace,
-    env: { ...fxEnv, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl },
+    env: plainEnv({ ...fxEnv, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl }),
     stdin: "pipe",
     stdout: "pipe",
     stderr: "inherit",

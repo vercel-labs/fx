@@ -640,7 +640,7 @@ const FakeBridge = struct {
             .write => |write| self.written = write.content,
             .web_fetch => |value| self.fetched = value,
             .web_search => |value| self.searched = value,
-            .call, .list, .search, .help, .skill_list, .skill_open, .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close => {},
+            else => {},
         }
         return self.reply;
     }

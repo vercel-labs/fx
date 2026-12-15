@@ -64,6 +64,8 @@ Every change to fx keeps these rules. They win over `AGENTS.md`. Cite the IDs in
 - **R6.3** Do the smallest change that solves the problem. No daemon, setting, layer, or helper for a need that does not exist yet. Name limits and durations as constants with their unit.
 - **R6.4** Code explains itself through names and types. A comment says only what the code cannot show: why a rule holds, who owns returned memory, why a `catch {}` is safe, or which test or model pins the behavior.
 - **R6.5** When one caller needs different behavior from a shared helper, add a focused helper. Widen the shared helper only when the new behavior is right for every caller, and then delete the old variants.
+- **R6.6** Build and think from first principles.
+  Start from the facts of the problem, not from the code that is there today. First say what must be true for the person in every case. Then build the simplest design that makes those facts always true. Use today's code only where it fits that design. Keep no part only because it exists, and add no patch on top of a part that is wrong. A patch like "this line is wrong, so add one more check here" fixes one case and often breaks another.
 
 ## 7. Tests
 

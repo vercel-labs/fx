@@ -1,0 +1,28 @@
+%% HangupClose.tla as the person sees it (hangup-design-a.cfg).
+%% Left out: signals (TuiClose.tla), the session across launches (Resume.tla),
+%% and a turn that holds for Ctrl+G (RestartWait.tla).
+stateDiagram-v2
+    [*] --> Idle
+    Idle: No agent runs a turn
+    Busy: Main, an instance, or a subagent runs a turn
+    Finished: A turn ended, and the main loop has not committed it yet
+    Closed: fx saved every running request and ended by SIGHUP
+    ShutDown: fx ran its normal shutdown
+
+    Idle --> Busy: an agent starts a turn
+    Busy --> Finished: a turn ends
+    Finished --> Idle: the main loop commits it
+    Busy --> Closed: you close the window
+    Idle --> ShutDown: you close the window
+    Finished --> ShutDown: you close the window, and the shutdown commits the turn
+    Closed --> [*]
+    ShutDown --> [*]
+
+    %% Rule broken by fx before this change (hangup-current.cfg, RunningResumes):
+    %% an instance or a subagent runs, main is idle, you close the window, and
+    %% the normal shutdown cancels that turn instead of saving it.
+    Cancelled: A running instance or subagent turn was cancelled at the close (fx before this change)
+    Busy --> Cancelled: you close the window while main is idle
+    %% Known limit (hangup-limit-finished.cfg, FinishedCommitted): one agent
+    %% runs while another's ended turn waits for the main loop; the close
+    %% saves the running request but cannot commit the ended turn.

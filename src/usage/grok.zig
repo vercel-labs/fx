@@ -5,7 +5,9 @@
 //! credits as negative cents. `/settings` adds the plan's name.
 
 const std = @import("std");
+const collections = @import("../core/shared/collections.zig");
 const report = @import("report.zig");
+const secret = @import("../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -38,6 +40,16 @@ pub const Settings = struct {
     on_demand_enabled: ?bool = null,
     /// Where a team manages its usage instead of fx showing it.
     usage_url: ?[]const u8 = null,
+
+    /// A deep copy into `alloc`.
+    pub fn clone(self: Settings, alloc: Allocator) Allocator.Error!Settings {
+        // check_alloc_literals: every caller passes an arena, directly or through `Usage.clone`.
+        return .{
+            .plan = if (self.plan) |p| try alloc.dupe(u8, p) else null,
+            .on_demand_enabled = self.on_demand_enabled,
+            .usage_url = if (self.usage_url) |u| try alloc.dupe(u8, u) else null,
+        };
+    }
 };
 
 pub const Usage = struct {
@@ -72,11 +84,7 @@ pub const Usage = struct {
         for (products, self.products) |*to, from| to.* = .{ .name = try alloc.dupe(u8, from.name), .used_percent = from.used_percent };
         var copy = self;
         copy.products = products;
-        if (self.settings) |s| copy.settings = .{
-            .plan = if (s.plan) |p| try alloc.dupe(u8, p) else null,
-            .on_demand_enabled = s.on_demand_enabled,
-            .usage_url = if (s.usage_url) |u| try alloc.dupe(u8, u) else null,
-        };
+        if (self.settings) |s| copy.settings = try s.clone(alloc);
         return copy;
     }
 
@@ -130,13 +138,24 @@ pub const ParseError = error{ InvalidResponse, OutOfMemory };
 /// monthly shape it replaced. `config: null` is a plan without billing data.
 /// Caller owns the result; it copies every string.
 pub fn parseBilling(gpa: Allocator, body: []const u8) ParseError!Owned {
+    var wiping: secret.Wiping = .init(gpa);
+    var scratch = std.heap.ArenaAllocator.init(wiping.allocator());
+    defer scratch.deinit();
+    const usage = try billingIn(scratch.allocator(), body);
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
-    const alloc = arena.allocator();
+    const kept = try usage.clone(arena.allocator());
+    return .{ .arena = arena, .usage = kept };
+}
+
+/// The usage in a `/billing?format=credits` body. Every string points into
+/// `alloc`, a scratch arena that gives its blocks back wiped: the answer can
+/// quote the bearer the request sent, and the parse copies every string.
+fn billingIn(alloc: Allocator, body: []const u8) ParseError!Usage {
     const root = try parseObject(alloc, body);
     var usage: Usage = .{};
     const config = switch (root.get("config") orelse .null) {
-        .null => return .{ .arena = arena, .usage = usage },
+        .null => return usage,
         .object => |o| o,
         else => return error.InvalidResponse,
     };
@@ -175,7 +194,7 @@ pub fn parseBilling(gpa: Allocator, body: []const u8) ParseError!Owned {
     if (config.get("productUsage")) |value| switch (value) {
         .null => {},
         .array => |items| {
-            var products: std.ArrayList(Product) = .empty;
+            var products: collections.List(Product) = .empty;
             for (items.items) |item| {
                 if (item != .object) return error.InvalidResponse;
                 if (products.items.len == max_products) break;
@@ -195,16 +214,27 @@ pub fn parseBilling(gpa: Allocator, body: []const u8) ParseError!Owned {
     usage.on_demand_used_cents = try cents(config.get("onDemandUsed"));
     usage.on_demand_cap_cents = try cents(config.get("onDemandCap"));
     if (!usage.valid()) return error.InvalidResponse;
-    return .{ .arena = arena, .usage = usage };
+    return usage;
 }
 
 /// Parses `/settings`, keeping only the plan's name, pay-as-you-go and a
 /// team's usage page. Caller owns the result.
 pub fn parseSettings(gpa: Allocator, body: []const u8) ParseError!SettingsOwned {
+    var wiping: secret.Wiping = .init(gpa);
+    var scratch = std.heap.ArenaAllocator.init(wiping.allocator());
+    defer scratch.deinit();
+    const settings = try settingsIn(scratch.allocator(), body);
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
-    const root = try parseObject(arena.allocator(), body);
-    const settings: Settings = .{
+    const kept = try settings.clone(arena.allocator());
+    return .{ .arena = arena, .settings = kept };
+}
+
+/// The settings in a `/settings` body, with their strings in `alloc`, a
+/// scratch arena that gives its blocks back wiped, as for `billingIn`.
+fn settingsIn(alloc: Allocator, body: []const u8) ParseError!Settings {
+    const root = try parseObject(alloc, body);
+    return .{
         .plan = try shortText(root.get("subscription_tier_display")) orelse try shortText(root.get("subscription_tier")),
         .on_demand_enabled = switch (root.get("on_demand_enabled") orelse .null) {
             .null => null,
@@ -216,7 +246,6 @@ pub fn parseSettings(gpa: Allocator, body: []const u8) ParseError!SettingsOwned 
             else => null,
         },
     };
-    return .{ .arena = arena, .settings = settings };
 }
 
 fn parseObject(alloc: Allocator, body: []const u8) ParseError!std.json.ObjectMap {

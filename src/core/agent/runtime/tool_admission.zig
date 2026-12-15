@@ -1,9 +1,10 @@
 const std = @import("std");
+const fmt_rt = @import("../../shared/fmt_rt.zig");
+const text_utils = @import("../../shared/text_utils.zig");
 const builtin = @import("builtin");
 const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
 const permissions = @import("../../permissions/permissions.zig");
-const shell_snapshot = @import("../../terminal/shell_snapshot.zig");
 const types = @import("../../shared/types.zig");
 const pathing = @import("../../workspace/pathing.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
@@ -16,6 +17,7 @@ const test_builtin_tools = if (builtin.is_test)
 else
     struct {};
 const io_mod = @import("../../shared/io.zig");
+const testing_allocator = @import("../../shared/testing_allocator.zig");
 
 const runtime_deps = @import("deps.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
@@ -32,7 +34,7 @@ const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
 const TerminalValidationDigest = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 const PermissionActionId = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 const max_turn_review_holds: usize = 64;
-const max_turn_unavailable_attempts: usize = 64;
+const max_turn_unavailable_reviews: usize = 64;
 const max_consecutive_malformed_argument_batches: usize = 3;
 
 const CachedReviewHold = struct {
@@ -48,10 +50,12 @@ const CachedReviewHold = struct {
 
 pub const TurnReviewCache = struct {
     holds: std.ArrayList(CachedReviewHold) = .empty,
-    /// Exact actions that already spent one unavailable reviewer attempt this
-    /// turn. This is an I/O budget, not a cached security decision.
-    unavailable_attempts: std.ArrayList(PermissionActionId) = .empty,
-    unavailable_budget_exhausted: bool = false,
+    /// Unavailable reviews this turn. An unavailable review is no security
+    /// judgment, and a reviewer that was down can be back, so the same
+    /// action may be reviewed again later in the turn. Each one spent I/O,
+    /// so the turn stops reviewing after `max_turn_unavailable_reviews`
+    /// (`tests/tla/auto_classifier/ReviewWait.tla` ReviewsAgain, TurnBounded).
+    unavailable_reviews: usize = 0,
 
     pub fn deinit(self: *TurnReviewCache, alloc: Allocator) void {
         for (self.holds.items) |entry| switch (entry.detail) {
@@ -59,7 +63,6 @@ pub const TurnReviewCache = struct {
             .evidence_incomplete => {},
         };
         self.holds.deinit(alloc);
-        self.unavailable_attempts.deinit(alloc);
         self.* = .{};
     }
 
@@ -74,15 +77,7 @@ pub const TurnReviewCache = struct {
             .review_caution, .review_evidence_incomplete => {},
             .review_unavailable => {
                 if (outcome.auto_review_failure == null) return;
-                if (self.unavailable_budget_exhausted) return;
-                const exact_id = permissionActionId(call);
-                for (self.unavailable_attempts.items) |entry| {
-                    if (std.mem.eql(u8, &entry, &exact_id)) return;
-                }
-                if (self.unavailable_attempts.items.len == max_turn_unavailable_attempts) return;
-                try self.unavailable_attempts.append(alloc, exact_id);
-                self.unavailable_budget_exhausted =
-                    self.unavailable_attempts.items.len == max_turn_unavailable_attempts;
+                if (self.unavailable_reviews < max_turn_unavailable_reviews) self.unavailable_reviews += 1;
                 return;
             },
             .user_denied, .auto_denied, .policy_denied, .permission_required => return,
@@ -115,13 +110,9 @@ pub const TurnReviewCache = struct {
         }
     }
 
-    pub fn reviewAttemptAvailable(self: *const TurnReviewCache, call: ToolCall) bool {
-        if (self.unavailable_budget_exhausted) return false;
-        const exact_id = permissionActionId(call);
-        for (self.unavailable_attempts.items) |entry| {
-            if (std.mem.eql(u8, &entry, &exact_id)) return false;
-        }
-        return true;
+    /// Whether the turn may still send an action to the reviewer.
+    pub fn reviewAttemptAvailable(self: *const TurnReviewCache) bool {
+        return self.unavailable_reviews < max_turn_unavailable_reviews;
     }
 
     pub fn cached(
@@ -148,6 +139,34 @@ pub const TurnReviewCache = struct {
             };
         }
         return null;
+    }
+};
+
+/// Shows on the host's status line that a safety review waits to try again
+/// (`permission_auto_classifier.WaitStatus`), where a model request's
+/// recovery shows its own waits. The review runs on the turn's thread.
+pub const ReviewWaitLine = struct {
+    deps: *const AgentRuntimeDeps,
+
+    pub fn status(self: *ReviewWaitLine) permission_auto_classifier.WaitStatus {
+        return .{ .context = self, .show_fn = show, .clear_fn = clear };
+    }
+
+    /// Shows the module's status as a model request's is shown: a wait as a
+    /// warning with its countdown, and the resend as a live line whose
+    /// bullet blinks (`types.RouteRecoveryStatus.fromRecovery`).
+    fn show(raw: *anyopaque, planned: permission_auto_classifier.ReviewStatus, attempt: usize) void {
+        const self: *ReviewWaitLine = @ptrCast(@alignCast(raw));
+        var line = types.RouteRecoveryStatus.fromRecovery(planned, attempt) orelse return clear(raw);
+        line.safety_review = true;
+        self.deps.push_route_recovery_status(self.deps.ctx, line) catch |err|
+            debug_trace.logf("permission", "event=auto_review_wait_status_dropped attempt={d} err={s}", .{ attempt, @errorName(err) });
+    }
+
+    fn clear(raw: *anyopaque) void {
+        const self: *ReviewWaitLine = @ptrCast(@alignCast(raw));
+        self.deps.push_event(self.deps.ctx, .clear_route_recovery_status) catch |err|
+            debug_trace.logf("permission", "event=auto_review_wait_status_clear_dropped err={s}", .{@errorName(err)});
     }
 };
 
@@ -210,7 +229,6 @@ pub const TerminalValidationRetryState = struct {
     ) Allocator.Error!void {
         if (!std.mem.eql(u8, call.name, "shell")) return;
         if (try tool_result_errors.inspectTerminalActionFieldCorrection(
-            alloc,
             model_output,
         ) == null) return;
 
@@ -372,7 +390,8 @@ pub fn appendIdenticalFailureEscalation(
     model_output: []const u8,
     failure_count: u32,
 ) Allocator.Error![]const u8 {
-    return alloc.print(
+    return fmt_rt.allocPrint(
+        alloc,
         "{s}\n\nThis exact call has already failed {d} times this turn with the same arguments. Do not retry it unchanged.",
         .{ model_output, failure_count },
     );
@@ -712,15 +731,11 @@ test "turn review cache reuses only exact deterministic holds" {
         .name = wrapped.name,
         .arguments_json = wrapped.arguments_json,
     };
+    // An unavailable review is not kept: the same action is reviewed again.
     try std.testing.expect(cache.cached(repeated_unavailable) == null);
-    try std.testing.expect(!cache.reviewAttemptAvailable(repeated_unavailable));
-    try std.testing.expect(cache.reviewAttemptAvailable(.{
-        .id = "changed-unavailable",
-        .name = wrapped.name,
-        .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\"}",
-    }));
+    try std.testing.expect(cache.reviewAttemptAvailable());
     try std.testing.expectEqual(@as(usize, 1), cache.holds.items.len);
-    try std.testing.expectEqual(@as(usize, 1), cache.unavailable_attempts.items.len);
+    try std.testing.expectEqual(@as(usize, 1), cache.unavailable_reviews);
 
     const incomplete = ToolCall{
         .id = "incomplete",
@@ -781,40 +796,34 @@ test "turn review cache reuses only exact deterministic holds" {
     }) == null);
 }
 
-test "turn review cache closes after the unavailable transport budget" {
+test "the same action is reviewed again after an unavailable review until the turn's budget ends" {
     const alloc = std.testing.allocator;
     var cache: TurnReviewCache = .{};
     defer cache.deinit(alloc);
 
-    var arguments_buffer: [128]u8 = undefined;
-    for (0..max_turn_unavailable_attempts) |index| {
-        const arguments = try std.mem.print(
-            &arguments_buffer,
-            "{{\"action\":\"run\",\"command\":\"unknown-{d}\"}}",
-            .{index},
-        );
-        const call = ToolCall{
-            .id = "unavailable",
-            .name = "shell",
-            .arguments_json = arguments,
-        };
-        try std.testing.expect(cache.reviewAttemptAvailable(call));
+    const call = ToolCall{
+        .id = "unavailable",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"npm publish\"}",
+    };
+    for (0..max_turn_unavailable_reviews) |_| {
+        try std.testing.expect(cache.reviewAttemptAvailable());
+        try std.testing.expect(cache.cached(call) == null);
         try cache.remember(alloc, call, .{
             .decision = .deny,
             .denial_reason = .review_unavailable,
-            .auto_review_failure = .transport_timed_out,
+            .auto_review_failure = .transport_transient,
         });
     }
-
-    try std.testing.expectEqual(
-        max_turn_unavailable_attempts,
-        cache.unavailable_attempts.items.len,
-    );
-    try std.testing.expect(!cache.reviewAttemptAvailable(.{
-        .id = "after-budget",
-        .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\"}",
-    }));
+    try std.testing.expectEqual(max_turn_unavailable_reviews, cache.unavailable_reviews);
+    try std.testing.expect(!cache.reviewAttemptAvailable());
+    // A spent budget's own holds count no further.
+    try cache.remember(alloc, call, .{
+        .decision = .deny,
+        .denial_reason = .review_unavailable,
+        .auto_review_failure = .turn_review_budget_exhausted,
+    });
+    try std.testing.expectEqual(max_turn_unavailable_reviews, cache.unavailable_reviews);
 }
 
 /// Human denials retained only for the current agent turn. Entries use the
@@ -909,6 +918,28 @@ test "auto permission lifecycle deferral applies only to shell run" {
     ));
 }
 
+/// The review schema for the advertised dynamic tool named `name`, or null
+/// when none has that name. The caller owns the returned slice.
+fn dynamicToolReviewSchema(
+    arena: Allocator,
+    advertised_dynamic_tools: []const @import("../stream_provider.zig").DynamicFunctionTool,
+    name: []const u8,
+) Allocator.Error!?[]u8 {
+    for (advertised_dynamic_tools) |tool| {
+        if (!std.mem.eql(u8, tool.name, name)) continue;
+        var input: std.Io.Writer.Allocating = .init(arena);
+        defer input.deinit();
+        text_utils.writeJsonCompact(tool.input_schema, &input.writer) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+        };
+        const schema_json = @import("../../tooling/model_tool_schema.zig").dynamicFunctionSchemaJsonAlloc(arena, tool.name, tool.description, input.written()) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        };
+        return schema_json;
+    }
+    return null;
+}
+
 pub fn requestToolPermissionTraced(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -925,16 +956,7 @@ pub fn requestToolPermissionTraced(
 ) !command_admission.PermissionOutcome {
     const target_class = classifyPermissionTarget(hooks, arena, call, advertised_dynamic_tool_names, workspace_root);
     tracePermissionRequest(call, mode, local_grants.len, target_class, ctx);
-    const review_schema = schema: {
-        for (advertised_dynamic_tools) |tool| {
-            if (!std.mem.eql(u8, tool.name, call.name)) continue;
-            var input: std.Io.Writer.Allocating = .init(arena);
-            defer input.deinit();
-            try std.json.Stringify.value(tool.input_schema, .{}, &input.writer);
-            break :schema try @import("../../tooling/model_tool_schema.zig").dynamicFunctionSchemaJsonAlloc(arena, tool.name, tool.description, input.written());
-        }
-        break :schema null;
-    };
+    const review_schema = try dynamicToolReviewSchema(arena, advertised_dynamic_tools, call.name);
     if (hooks.observer) |observer| observer.emit(.{ .permission_start = call });
     var observed_review = review_turn;
     observed_review.observer = hooks.observer;
@@ -1003,9 +1025,9 @@ fn permissionErrorOutcome(
     target_class: []const u8,
     ctx: TraceContext,
 ) anyerror!command_admission.PermissionOutcome {
-    if (try tooling_tool_admission.permissionTargetResolutionFailureMessage(arena, call, err)) |failure| {
+    if (try tooling_tool_admission.permissionTargetResolutionFailureMessageTexts(arena, call, err)) |failure| {
         debug_trace.eventf("permission", "permission_target_resolution_error", ctx, "call_id={s} tool_name={s} permission_mode={s} err={s} outside_workspace={s} approval_source=tool_layer", .{ call.id, call.name, @tagName(mode), @errorName(err), target_class });
-        return .{ .tool_failure = failure };
+        return .{ .tool_failure = failure.model, .display_output = failure.display };
     }
     debug_trace.eventf("permission", "permission_error", ctx, "call_id={s} tool_name={s} permission_mode={s} err={s} outside_workspace={s}", .{ call.id, call.name, @tagName(mode), @errorName(err), target_class });
     return err;
@@ -1081,42 +1103,61 @@ fn permissionDecisionName(decision: ToolPermissionDecision) []const u8 {
     return @tagName(decision);
 }
 
+/// Adds `grant` unless one already there covers it. An MCP tool's grant, and
+/// an open's (`mcp_select_tool`), names an exact identity, and a server or
+/// tool name can hold any byte, so it is covered only by the same grant
+/// (`permissions.mcpGrantMatch`), never by one read as a pattern.
 fn appendLocalGrant(arena: Allocator, grants: *std.ArrayList(PermissionGrant), grant: PermissionGrant) !void {
-    if (permissions.sessionGrantAllowed(grants.items, grant.tool_name, grant.target_path)) return;
+    const covered = if (types.isMcpToolName(grant.tool_name))
+        permissions.mcpGrantMatch(grants.items, grant.tool_name, grant.target_path) != null
+    else
+        permissions.sessionGrantAllowed(grants.items, grant.tool_name, grant.target_path);
+    if (covered) return;
     try grants.append(arena, grant);
 }
 
+test "an MCP grant is kept beside another whose identity would match it as a pattern" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var grants: std.ArrayList(PermissionGrant) = .empty;
+    // Server `s`'s tools `*` and `_` share the permission name mcp_s__; `1:s*` would match `1:s_` as a pattern.
+    try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("mcp_s__"), .target_path = @constCast("1:s*"), .shell_epoch = 0 });
+    try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("mcp_s__"), .target_path = @constCast("1:s_"), .shell_epoch = 0 });
+    try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("mcp_s__"), .target_path = @constCast("1:s_"), .shell_epoch = 0 });
+    try std.testing.expectEqual(@as(usize, 2), grants.items.len);
+    try std.testing.expect(permissions.mcpGrantMatch(grants.items, "mcp_s__", "1:s_") != null);
+    // Opens are kept the same way.
+    try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("mcp_select_tool"), .target_path = @constCast("1:s*"), .shell_epoch = 0 });
+    try appendLocalGrant(arena, &grants, .{ .tool_name = @constCast("mcp_select_tool"), .target_path = @constCast("1:s_"), .shell_epoch = 0 });
+    try std.testing.expectEqual(@as(usize, 4), grants.items.len);
+}
+
+/// The grants keep `shell_epoch`, the epoch the answer was given in, not the
+/// epoch current when they are recorded.
 pub fn applyInitialSessionGrants(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
     local_grants: *std.ArrayList(PermissionGrant),
     workspace_root: []const u8,
-    call: ToolCall,
+    asked_call: ToolCall,
+    mcp_permission: ?types.McpPermission,
     target_path: []const u8,
+    shell_epoch: u64,
 ) !void {
-    const command_call = try tooling_tool_admission.callUsesCommandAuthority(
+    // The grant names an MCP tool by the permission name admission judged
+    // it by (`PermissionOutcome.mcp_permission`), never its alias.
+    var call = asked_call;
+    if (call.mcp_permission == null) call.mcp_permission = mcp_permission;
+    const grants = try tooling_tool_admission.suggestedSessionGrantsForCall(
+        workspace_root,
         hooks.tool_registry,
         arena,
         call,
-    );
-    const permission_name = if (command_call) "run_command" else call.name;
-    const target_kind = if (command_call)
-        tool_dispatch.PermissionTargetKind.command_cwd
-    else if (hooks.tool_registry.lookup(call.name)) |tool|
-        tool.permission_target_kind
-    else
-        .none;
-    const grants = try permissions.suggestedSessionGrants(
-        arena,
-        workspace_root,
-        permission_name,
         target_path,
-        target_kind,
+        shell_epoch,
     );
     for (grants) |grant| {
-        if (std.mem.eql(u8, permissions.permissionNameForTool(grant.tool_name), "bash")) {
-            shell_snapshot.processOwner().recordShellGrant(grant.target_path);
-        }
         try appendLocalGrant(arena, local_grants, grant);
         try propagateGrant(hooks, grant);
     }
@@ -1127,8 +1168,11 @@ pub fn applyFrozenFileMutationSessionGrants(
     hooks: *const AgentRuntimeDeps,
     local_grants: *std.ArrayList(PermissionGrant),
     frozen_grants: []const PermissionGrant,
+    shell_epoch: u64,
 ) !void {
-    for (frozen_grants) |grant| {
+    for (frozen_grants) |frozen| {
+        var grant = frozen;
+        grant.shell_epoch = shell_epoch;
         const existed = permissions.sessionGrantAllowed(
             local_grants.items,
             grant.tool_name,
@@ -1139,7 +1183,7 @@ pub fn applyFrozenFileMutationSessionGrants(
     }
 }
 
-pub fn appendFrozenFileMutationGrants(
+fn appendFrozenFileMutationGrants(
     arena: Allocator,
     grants: *std.ArrayList(PermissionGrant),
     frozen_grants: []const PermissionGrant,
@@ -1149,30 +1193,105 @@ pub fn appendFrozenFileMutationGrants(
     }
 }
 
-fn propagateGrant(hooks: *const AgentRuntimeDeps, grant: PermissionGrant) !void {
-    try hooks.propagate_grant(hooks.ctx, grant.tool_name, grant.target_path);
-    try hooks.push_event(hooks.ctx, .{ .session_grant = .{
-        .tool_name = try std.heap.c_allocator.dupe(u8, grant.tool_name),
-        .target_path = try std.heap.c_allocator.dupe(u8, grant.target_path),
-    } });
+pub fn appendOnceFileMutationExecutionGrants(
+    arena: Allocator,
+    grants: *std.ArrayList(PermissionGrant),
+    file_auth: file_mutation_contract.FileExecutionAuthorization,
+    shell_epoch: u64,
+) !void {
+    // Prefer exact recorded approved_once_grants first (defense-in-depth so a
+    // .once execution never falls through to a wider directory grant_offer).
+    const once_grants: []const PermissionGrant = if (file_auth.approved_once_grants.len > 0)
+        file_auth.approved_once_grants
+    else if (file_auth.read_disclosure_required and
+        file_auth.approval_intent == .equality_disclosure)
+        try tooling_tool_admission.exactTargetReadGrants(
+            arena,
+            file_auth.policy_targets,
+            shell_epoch,
+        )
+    else if (file_auth.grant_offer) |offer| blk: {
+        debug_trace.logf(
+            "permission",
+            "event=file_once_grants_fallback tool_name={s} exact_grants=0 offer_grants={d} reason=no_exact_grants_recorded",
+            .{ fileMutationToolName(file_auth.input), offer.grants.len },
+        );
+        break :blk offer.grants;
+    } else return;
+    try appendFrozenFileMutationGrants(arena, grants, once_grants);
 }
 
-pub fn registeredToolValidationFailure(hooks: *const AgentRuntimeDeps, arena: Allocator, call: ToolCall) !?ToolExecutionResult {
-    return switch (try toolCallValidation(hooks, arena, call)) {
-        .not_registered => null,
-        .valid => null,
-        .failure => |reason| .{ .model_output = reason, .status = .failure },
+fn fileMutationToolName(input: file_mutation_contract.FileMutationInput) []const u8 {
+    return switch (input) {
+        .write => "write_file",
+        .edit => "edit_file",
     };
 }
 
-pub fn toolCallValidation(
+fn propagateGrant(hooks: *const AgentRuntimeDeps, grant: PermissionGrant) !void {
+    try hooks.propagate_grant(hooks.ctx, grant.tool_name, grant.target_path, grant.shell_epoch);
+    try pushGrantEvent(hooks, std.heap.c_allocator, grant);
+}
+
+/// Pushes a copy of `grant` as a worker event. `alloc` is the allocator
+/// `push_event` frees the event with.
+fn pushGrantEvent(hooks: *const AgentRuntimeDeps, alloc: Allocator, grant: PermissionGrant) !void {
+    try hooks.push_event(hooks.ctx, .{ .session_grant = try types.dupePermissionGrant(alloc, grant) });
+}
+
+test "a grant event frees what it copied when an allocation fails" {
+    // From #5517's and #5767's deep reviews: when the target path's copy
+    // failed, the tool name's copy was never freed, and no test drove the
+    // push itself.
+    const support = @import("tests/support.zig");
+    const worker_runtime = @import("../worker_runtime.zig");
+    const Sweep = struct {
+        var event_alloc: Allocator = undefined;
+        var pushes: usize = 0;
+
+        fn push(_: *anyopaque, event: worker_runtime.WorkerEvent) anyerror!void {
+            defer worker_runtime.freeWorkerEvent(event_alloc, event);
+            pushes += 1;
+            try std.testing.expectEqualStrings("read_file", event.session_grant.tool_name);
+            try std.testing.expectEqualStrings("/tmp/a", event.session_grant.target_path);
+            try std.testing.expectEqual(@as(u64, 3), event.session_grant.shell_epoch);
+        }
+
+        fn run(alloc: Allocator) !void {
+            event_alloc = alloc;
+            pushes = 0;
+            var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+            defer fake.deinit();
+            var deps = fake.deps();
+            deps.push_event = push;
+            const grant: PermissionGrant = .{ .tool_name = @constCast("read_file"), .target_path = @constCast("/tmp/a"), .shell_epoch = 3 };
+            try pushGrantEvent(&deps, alloc, grant);
+            try std.testing.expectEqual(@as(usize, 1), pushes);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
+}
+
+pub fn registeredToolValidationFailure(hooks: *const AgentRuntimeDeps, arena: Allocator, call: ToolCall) !?ToolExecutionResult {
+    const texts = try toolCallValidationTexts(hooks, arena, call);
+    return switch (texts.result) {
+        .not_registered, .valid => null,
+        .failure => |reason| .{
+            .model_output = reason,
+            .display_output = texts.display_output,
+            .status = .failure,
+        },
+    };
+}
+
+pub fn toolCallValidationTexts(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
     call: ToolCall,
-) !runtime_tool_contracts.ToolCallValidationResult {
-    if (call.provider_result != null) return .{ .valid = .{} };
-    const validate = hooks.validate_tool_call orelse return .{ .valid = .{} };
-    return validate(hooks.ctx, arena, call);
+) !runtime_tool_contracts.ToolCallValidationTexts {
+    if (call.provider_result != null) return .{ .result = .{ .valid = .{} } };
+    const validate_texts = hooks.validate_tool_call_texts orelse return .{ .result = .{ .valid = .{} } };
+    return validate_texts(hooks.ctx, arena, call);
 }
 
 pub fn toolAvailabilityFailure(hooks: *const AgentRuntimeDeps, arena: Allocator, call: ToolCall) !?ToolExecutionResult {
@@ -1187,10 +1306,11 @@ pub noinline fn recordRejectedToolCall(
     arena: Allocator,
     call: ToolCall,
     model_output: []const u8,
+    display_output: ?[]const u8,
     command_result_json: ?[]const u8,
 ) !void {
     const record = deps.record_tool_call_rejected orelse return;
-    try record(deps.ctx, arena, call, model_output, command_result_json);
+    try record(deps.ctx, arena, call, model_output, display_output, command_result_json);
 }
 
 /// Records a call that failed the tool's own preflight or content checks
@@ -1201,10 +1321,11 @@ pub noinline fn recordFailedToolCall(
     arena: Allocator,
     call: ToolCall,
     model_output: []const u8,
+    display_output: ?[]const u8,
     command_result_json: ?[]const u8,
 ) !void {
     const record = deps.record_tool_call_failed orelse return;
-    try record(deps.ctx, arena, call, model_output, command_result_json);
+    try record(deps.ctx, arena, call, model_output, display_output, command_result_json);
 }
 
 test "turn file mutation denial follows canonical action rather than call identity" {
@@ -1362,12 +1483,12 @@ test "turn file mutation denial state is local and does not retain approvals" {
     try root_denials.rememberHumanDenial(
         std.testing.allocator,
         action_a,
-        .{ .decision = .once, .human_approval = .once },
+        .{ .decision = .once, .human_approval = .{ .kind = .once, .shell_epoch = 0 } },
     );
     try root_denials.rememberHumanDenial(
         std.testing.allocator,
         action_a,
-        .{ .decision = .always, .human_approval = .always },
+        .{ .decision = .always, .human_approval = .{ .kind = .always, .shell_epoch = 0 } },
     );
     try root_denials.rememberHumanDenial(
         std.testing.allocator,
@@ -1390,4 +1511,197 @@ test "turn file mutation denial state is local and does not retain approvals" {
     try std.testing.expect(root_denials.preservedOutcome(action_b) == null);
     try std.testing.expect(child_denials.preservedOutcome(action_a) == null);
     try std.testing.expect(child_denials.preservedOutcome(action_b) != null);
+}
+
+test "FXC-2336_U2: an equality-disclosure once with no recorded grants falls back to exact read grants" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const target_path = "/workspace/secret.txt";
+    const items = [_]file_mutation_contract.EvaluatedPermissionTarget{.{
+        .kind = .target,
+        .disposition = .target_entry,
+        .path_end = target_path.len,
+        .expected_identity = null,
+        .rule = .none,
+        .session_grant_allowed = false,
+    }};
+    // The folder offer is set, so the test fails if the offer branch runs before the equality-disclosure fallback.
+    var folder_grant_tool = "edit".*;
+    var folder_grant_target = "/workspace/**".*;
+    const folder_grants = [_]PermissionGrant{.{
+        .shell_epoch = 0,
+        .tool_name = &folder_grant_tool,
+        .target_path = &folder_grant_target,
+    }};
+    const file_auth: file_mutation_contract.FileExecutionAuthorization = .{
+        .input = .{ .write = .{
+            .path = @constCast(@as([]const u8, target_path)),
+            .content = @constCast(&[_]u8{}),
+        } },
+        .policy_targets = .{
+            .canonical_target_path = target_path,
+            .anchor = .{
+                .scope = .workspace,
+                .path_end = "/workspace".len,
+                .identity = .{ .device = 0, .inode = 0, .kind = .directory },
+                .relative_components = &.{},
+            },
+            .traversal_directories = &.{},
+            .items = &items,
+            .prompt_required = true,
+        },
+        .grant_offer = .{ .grants = &folder_grants, .scope = .workspace_files },
+        .read_disclosure_required = true,
+        .approval_intent = .equality_disclosure,
+    };
+    var grants: std.ArrayList(PermissionGrant) = .empty;
+    try appendOnceFileMutationExecutionGrants(arena_state.allocator(), &grants, file_auth, 7);
+    try std.testing.expectEqual(@as(usize, 1), grants.items.len);
+    try std.testing.expectEqualStrings("read", grants.items[0].tool_name);
+    try std.testing.expectEqualStrings(target_path, grants.items[0].target_path);
+    try std.testing.expectEqual(@as(u64, 7), grants.items[0].shell_epoch);
+}
+
+test "FXC-2592: a grant offer fallback traces write_file without the target path" {
+    try expectGrantOfferFallbackTrace(
+        .{ .write = .{
+            .path = @constCast(@as([]const u8, "/workspace/secret.txt")),
+            .content = @constCast(&[_]u8{}),
+        } },
+        "write_file",
+        "edit_file",
+    );
+}
+
+test "FXC-2592: a grant offer fallback traces edit_file without the target path" {
+    try expectGrantOfferFallbackTrace(
+        .{ .edit = .{
+            .path = @constCast(@as([]const u8, "/workspace/secret.txt")),
+            .edits = @constCast(&[_]file_mutation_contract.Replacement{.{
+                .old_string = @constCast(@as([]const u8, "before")),
+                .new_string = @constCast(@as([]const u8, "after")),
+            }}),
+        } },
+        "edit_file",
+        "write_file",
+    );
+}
+
+/// Runs the folder offer fallback for one file mutation. It checks that the
+/// offer's grants are appended, and that the trace names the tool and holds no path.
+fn expectGrantOfferFallbackTrace(
+    input: file_mutation_contract.FileMutationInput,
+    tool_name: []const u8,
+    other_tool_name: []const u8,
+) !void {
+    const target_path = "/workspace/secret.txt";
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ root, "trace.log" });
+
+    const items = [_]file_mutation_contract.EvaluatedPermissionTarget{.{
+        .kind = .target,
+        .disposition = .target_entry,
+        .path_end = target_path.len,
+        .expected_identity = null,
+        .rule = .none,
+        .session_grant_allowed = false,
+    }};
+    var folder_grant_tool = "edit".*;
+    var folder_grant_target = "/workspace/**".*;
+    const folder_grants = [_]PermissionGrant{.{
+        .shell_epoch = 0,
+        .tool_name = &folder_grant_tool,
+        .target_path = &folder_grant_target,
+    }};
+    // No exact grants are recorded and no read disclosure is needed, so the
+    // only grants available are the folder offer's.
+    const file_auth: file_mutation_contract.FileExecutionAuthorization = .{
+        .input = input,
+        .policy_targets = .{
+            .canonical_target_path = target_path,
+            .anchor = .{
+                .scope = .workspace,
+                .path_end = "/workspace".len,
+                .identity = .{ .device = 0, .inode = 0, .kind = .directory },
+                .relative_components = &.{},
+            },
+            .traversal_directories = &.{},
+            .items = &items,
+            .prompt_required = true,
+        },
+        .grant_offer = .{ .grants = &folder_grants, .scope = .workspace_files },
+    };
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(std.testing.allocator, trace_path, "permission");
+
+    var grants: std.ArrayList(PermissionGrant) = .empty;
+    try appendOnceFileMutationExecutionGrants(arena, &grants, file_auth, 0);
+    debug_trace.shutdown();
+
+    try std.testing.expectEqual(@as(usize, 1), grants.items.len);
+    try std.testing.expectEqualStrings("edit", grants.items[0].tool_name);
+    try std.testing.expectEqualStrings("/workspace/**", grants.items[0].target_path);
+
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", arena, .limited(1 << 16));
+    const line = try arena.print(
+        "event=file_once_grants_fallback tool_name={s} exact_grants=0 offer_grants=1 reason=no_exact_grants_recorded",
+        .{tool_name},
+    );
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, line));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, other_tool_name));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, target_path));
+}
+
+test "FXC-2434: dynamicToolReviewSchema returns OutOfMemory on allocation failure" {
+    const DynamicFunctionTool = @import("../stream_provider.zig").DynamicFunctionTool;
+    const tools = [_]DynamicFunctionTool{.{
+        .name = "mcp_tool",
+        .description = "Runs the tool",
+        .input_schema = .{ .integer = 1 },
+    }};
+    const Sweep = struct {
+        fn run(alloc: Allocator, advertised: []const DynamicFunctionTool) !void {
+            const schema = dynamicToolReviewSchema(alloc, advertised, "mcp_tool") catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                return err;
+            };
+            defer if (schema) |text| alloc.free(text);
+            try std.testing.expect(std.mem.find(u8, schema.?, "\"name\":\"mcp_tool\"") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{tools[0..]});
+}
+
+test "a safety review's wait shows as a warning and its resend as a live line that blinks" {
+    const support = @import("tests/support.zig");
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var line: ReviewWaitLine = .{ .deps = &deps };
+    const wait_status = line.status();
+    wait_status.show_fn(wait_status.context, .{
+        .kind = .waiting,
+        .text = types.testRecoveryText("Waiting for safety review · retrying in 3s (try 2)"),
+    }, 1);
+    wait_status.show_fn(wait_status.context, .{
+        .kind = .retrying,
+        .text = types.testRecoveryText("Waiting for safety review · retrying (try 2)"),
+    }, 2);
+    const shown = fake.route_recovery_statuses.items;
+    try std.testing.expectEqual(@as(usize, 2), shown.len);
+    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.waiting, shown[0].kind);
+    try std.testing.expectEqual(types.RouteRecoveryStatusTone.warning, shown[0].tone());
+    try std.testing.expectEqualStrings("Waiting for safety review · retrying in 3s (try 2)", shown[0].text.slice());
+    try std.testing.expectEqual(@as(usize, 1), shown[0].attempt);
+    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.retrying, shown[1].kind);
+    try std.testing.expectEqual(types.RouteRecoveryStatusTone.live, shown[1].tone());
+    try std.testing.expectEqualStrings("Waiting for safety review · retrying (try 2)", shown[1].text.slice());
+    try std.testing.expectEqual(@as(usize, 2), shown[1].attempt);
 }
