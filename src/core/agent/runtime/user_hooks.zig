@@ -60,6 +60,90 @@ pub const PostToolApplied = struct {
     replaced: bool = false,
 };
 
+pub const HookNoticeTone = deps_mod.HookNoticeTone;
+
+/// Inputs needed to run `PreToolUse` hooks for a bridged tool call as a direct call runs them.
+pub const NestedPreToolUseContext = struct {
+    lifecycle: runtime_lifecycle.LifecycleContext,
+    turn_id: ?u64 = null,
+    cancel_flag: ?*std.atomic.Value(bool) = null,
+    permission_mode: types.PermissionMode = .ask,
+    notice_ctx: ?*anyopaque = null,
+    push_hook_notice: ?*const fn (ctx: *anyopaque, tone: HookNoticeTone, text: []const u8) anyerror!void = null,
+};
+
+/// Result of running lifecycle and user `PreToolUse` hooks for a bridged call.
+pub const NestedPreToolUseResult = union(enum) {
+    allow: struct {
+        permission: PermissionHint = .none,
+        updated_call: types.ToolCall,
+    },
+    deny: []const u8,
+};
+
+var nested_ignored_notice_ctx: u8 = 0;
+
+fn ignoreNestedHookNotice(_: *anyopaque, _: HookNoticeTone, _: []const u8) anyerror!void {}
+fn ignoreNestedSystemNotice(_: *anyopaque, _: []const u8) anyerror!void {}
+
+/// Runs lifecycle and user `PreToolUse` hooks for one bridged call, returning any
+/// updated call input or hook permission hint, or the hook's block reason.
+pub fn runNestedPreToolUse(
+    arena: std.mem.Allocator,
+    hook_ctx: NestedPreToolUseContext,
+    call: types.ToolCall,
+) !NestedPreToolUseResult {
+    var prepared = try runtime_lifecycle.prepareToolCallForLifecycle(
+        arena,
+        hook_ctx.lifecycle,
+        hook_ctx.cancel_flag,
+        hook_ctx.turn_id orelse 0,
+        0,
+        call,
+    );
+    switch (prepared) {
+        .blocked => |blocked| return .{ .deny = if (blocked.model_output) |msg| try arena.dupe(u8, msg) else "A hook blocked this call." },
+        .ready, .provider_executed => {},
+    }
+    if (comptime host_target.is_wasm) {
+        return .{ .allow = .{ .updated_call = prepared.call() } };
+    }
+    var subject: ?types.ToolCall = if (call.toolbox_lookup != null) blk: {
+        var marked = prepared.call();
+        marked.toolbox_lookup = call.toolbox_lookup;
+        break :blk marked;
+    } else null;
+    var deps: AgentRuntimeDeps = undefined;
+    deps.live_tool_authority = null;
+    deps.snapshot_root_permission_mode = null;
+    deps.ctx = hook_ctx.notice_ctx orelse &nested_ignored_notice_ctx;
+    deps.push_system_notice = ignoreNestedSystemNotice;
+    deps.push_hook_notice = if (hook_ctx.notice_ctx != null and hook_ctx.push_hook_notice != null)
+        hook_ctx.push_hook_notice.?
+    else
+        ignoreNestedHookNotice;
+
+    var turn_hooks = TurnHooks.init(
+        hook_ctx.lifecycle,
+        &deps,
+        hook_ctx.turn_id,
+        hook_ctx.cancel_flag,
+        hook_ctx.permission_mode,
+    );
+    const applied = try turn_hooks.preToolUse(arena, &prepared, &subject);
+    if (applied.stop_reason != null or prepared == .blocked) {
+        const reason = switch (prepared) {
+            .blocked => |blocked| if (blocked.model_output) |msg| try arena.dupe(u8, msg) else "A hook blocked this call.",
+            .ready, .provider_executed => "A hook stopped this call.",
+        };
+        return .{ .deny = reason };
+    }
+    return .{ .allow = .{
+        .permission = applied.permission,
+        .updated_call = subject orelse prepared.call(),
+    } };
+}
+
 pub const TurnHooks = struct {
     deps: *const AgentRuntimeDeps,
     runtime: ?*runtime_lifecycle.UserHooksRuntime,

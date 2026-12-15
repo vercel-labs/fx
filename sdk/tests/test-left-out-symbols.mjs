@@ -57,17 +57,19 @@ const leftOut = [
   "core.skills.skill_runtime.discoveryWarningMarker",
   "core.skills.skill_runtime.skillListBudget",
   "core.skills.skill_runtime.writeListShortened",
-  // Only a bash tool program sends a bridged file change (fx tool edit and
-  // write), and libfx runs only its host's tools, so it leaves the bridge's
-  // file handler out (`bridge_file_changes` in src/core/tooling/tool_runtime.zig).
+  // Only a bash tool program sends a bridged file change or skill/agent call
+  // (fx tool edit, write, skill, agent), and libfx runs only its host's
+  // tools, so it leaves those bridge handlers out (`bridge_file_changes` in
+  // src/core/tooling/tool_runtime.zig).
   "core.tooling.tool_runtime.authorizeBridgeFile",
   "core.tooling.tool_runtime.runBridgeFileCall",
   "core.tooling.tool_runtime.failedBridgeFileRow",
   "core.tooling.tool_runtime.publishBridgeFileChange",
   // Only a bash tool program sends the bridge's other bash-tool operations (skill, agent,
   // web, view, and ask), so libfx leaves their handlers out too, under the same condition
-  // as the file handler (`bridge_bash_tool_operations` in src/core/tooling/tool_runtime.zig).
+  // as the file handler (`bridge_file_changes` in src/core/tooling/tool_runtime.zig).
   "core.tooling.tool_runtime.authorizeBridgeBashTool",
+  "core.tooling.tool_runtime.bashToolAvailabilityRefusal",
   "core.tooling.tool_runtime.bridgeBashToolCall",
   "core.tooling.tool_runtime.bridgeRequestRefusal",
   "core.tooling.tool_runtime.runBridgeBashToolCall",

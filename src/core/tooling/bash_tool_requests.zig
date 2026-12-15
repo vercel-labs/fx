@@ -195,6 +195,10 @@ fn skillOpenField(arena: Allocator, raw: []const u8) Allocator.Error![]const u8 
     return (try text_utils.encodeTerminalSafe(arena, raw, skill_open_field_bytes)).bytes;
 }
 
+/// The text for a skill read that failed after the skill was chosen. Each named
+/// error says what is wrong and what to do next. The last arm names an
+/// unexpected error, so no failure is shown as a bare error name. The text has
+/// no command name: `fx tool` writes `fx tool skill open:` before it.
 pub fn skillOpenFailureText(arena: Allocator, raw_name: []const u8, raw_resource: ?[]const u8, err: anyerror) Allocator.Error![]const u8 {
     const name = try skillOpenField(arena, raw_name);
     const resource = if (raw_resource) |raw| try skillOpenField(arena, raw) else null;
