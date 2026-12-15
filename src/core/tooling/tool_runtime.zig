@@ -68,7 +68,6 @@ const mcp_call_capability = @import("../tool_bridge/tool_bridge.zig").capability
 const model_tool_schema = @import("model_tool_schema.zig");
 const auto_classifier_context = @import("../permissions/auto_classifier_context.zig");
 const capability_retrieval = @import("capability_retrieval.zig");
-const sort_utils = @import("../shared/sort_utils.zig");
 const lexical_relevance = @import("../shared/lexical_relevance.zig");
 const mcp_tool_lookup = @import("../mcp/tool_lookup.zig");
 const tool_presentation = @import("tool_presentation.zig");
@@ -1373,30 +1372,30 @@ fn describeToolboxTool(raw: *anyopaque, arena: Allocator, tool: []const u8) anye
 }
 
 /// The built-in tools behind toolbox that match `query`, best first, by
-/// name and description, as the menu lists them.
+/// name and description, as the menu lists them. They match by the rules
+/// skills and MCP tools match by (`capability_retrieval.rankAll`), with
+/// every word of four or more letters as evidence: fx writes these
+/// descriptions without the words an MCP catalog repeats in every tool's,
+/// and a list this short can't show that a word is in every entry because
+/// it is generic.
 fn searchToolboxBuiltins(raw: *anyopaque, arena: Allocator, query: *const lexical_relevance.PreparedQuery) anyerror![]const tool_dispatch.ToolboxMatch {
     const state: *ToolboxRunState = @ptrCast(@alignCast(raw));
-    const Scored = struct {
-        match: tool_dispatch.ToolboxMatch,
-        score: lexical_relevance.Score,
-
-        fn better(_: void, a: @This(), b: @This()) bool {
-            return lexical_relevance.order(a.score, b.score) == .gt;
-        }
-    };
-    var scored: std.ArrayList(Scored) = .empty;
+    var listed: std.ArrayList(tool_dispatch.ToolboxMatch) = .empty;
+    var documents: std.ArrayList(capability_retrieval.Document) = .empty;
     for (state.runtime.toolbox_behind) |name| {
         const spec = state.runtime.tool_registry.lookup(name) orelse continue;
-        const score = lexical_relevance.score(query, &.{name}, &.{name}, &.{spec.description}) orelse continue;
-        try scored.append(arena, .{
-            .match = .{ .name = name, .description = toolbox.shortLine(spec.description, 100).text },
-            .score = score,
+        try listed.append(arena, .{ .name = name, .description = toolbox.shortLine(spec.description, 100).text });
+        try documents.append(arena, .{
+            .identities = .{ name, "" },
+            .stable_key = name,
+            .primary = .{ name, "", "", "" },
+            .secondary = .{ spec.description, "", "" },
         });
     }
-    sort_utils.sort(Scored, scored.items, {}, Scored.better);
-    debug_trace.logf("toolbox", "search builtins behind={d} matches={d}", .{ state.runtime.toolbox_behind.len, scored.items.len });
-    const matches = try arena.alloc(tool_dispatch.ToolboxMatch, scored.items.len);
-    for (scored.items, matches) |item, *match| match.* = item.match;
+    const found = try capability_retrieval.rankAll(arena, query, .compatible, documents.items);
+    debug_trace.logf("toolbox", "search builtins behind={d} matches={d}", .{ state.runtime.toolbox_behind.len, found.len });
+    const matches = try arena.alloc(tool_dispatch.ToolboxMatch, found.len);
+    for (found, matches) |index, *match| match.* = listed.items[index];
     return matches;
 }
 

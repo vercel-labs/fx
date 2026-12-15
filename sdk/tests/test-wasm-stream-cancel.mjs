@@ -6,6 +6,10 @@
 // cancelled. Bytes the core did not read yet, a read that landed after the
 // core stopped waiting, and a failure the host recorded are all dropped. Each
 // case also runs without the cancel, where the core reads them as before.
+// Once the core closes a stream, the host cancels its response body, as the
+// native host does (`sdk/node.js` `pumpFetch`): a body the core stopped
+// reading, and a response that a fetch which ignores the signal gives after
+// the close.
 import { strict as assert } from "node:assert";
 import { instantiate } from "../wasm-runtime.js";
 
@@ -42,7 +46,7 @@ const i32Params = (count) => Array(count).fill(i32Type);
 const i32 = (value) => [0x41, ...sleb(value)];
 const storeI32 = (address, value) => [...i32(address), ...i32(value), 0x36, 0x02, 0x00];
 const loadI32 = (address) => [...i32(address), 0x28, 0x02, 0x00];
-const funcType = (params) => [0x60, ...uleb(params.length), ...params, 1, i32Type];
+const funcType = ([params, results]) => [0x60, ...vector(params), ...vector(results)];
 
 const text = {
   method: { at: 16, value: "GET" },
@@ -60,14 +64,17 @@ const firstIovec = 2310;
 const secondIovec = 2330;
 const written = 2320;
 
-// The imports, in function index order, with their parameter types.
+// The imports, in function index order, with their parameter types and,
+// when it is not one i32, their result types.
 const imports = [
   ["wasi_snapshot_preview1", "fd_read", i32Params(4)],
   ["wasi_snapshot_preview1", "fd_write", i32Params(4)],
   ["fx", "fx_http_stream_open", i32Params(8)],
   ["fx", "fx_http_stream_status", i32Params(2)],
   ["fx", "fx_http_stream_next", i32Params(3)],
+  ["fx", "fx_http_stream_close", i32Params(1), []],
 ];
+const typeOf = ([, , params, results = [i32Type]]) => JSON.stringify([params, results]);
 const call = (importName) => [0x10, imports.findIndex(([, entry]) => entry === importName)];
 const resultAt = (index, code) => [...i32(results + index * 4), ...code, 0x36, 0x02, 0x00];
 const waitForHost = [...i32(0), ...i32(stdinIovec), ...i32(1), ...i32(written), ...call("fd_read"), 0x1a];
@@ -77,8 +84,8 @@ const report = (iovec) => [...i32(1), ...i32(iovec), ...i32(1), ...i32(written),
 
 // `_start` opens one stream, waits for the host, reads its status and up to
 // two bytes, and reports both. Then it waits for the host again, reads the
-// status and two bytes once more, and reports all four results as
-// little-endian i32s.
+// status and two bytes once more, reports all four results as
+// little-endian i32s, and closes the stream.
 function streamModule() {
   const body = [
     0x00,
@@ -94,15 +101,15 @@ function streamModule() {
     ...resultAt(2, status),
     ...resultAt(3, next),
     ...report(secondIovec),
+    ...loadI32(handleSlot), ...call("fx_http_stream_close"),
     0x0b,
   ];
-  const signature = (params) => params.join(",");
-  const types = [...new Set(imports.map(([, , params]) => signature(params)))];
+  const types = [...new Set(imports.map(typeOf))];
   const startType = types.length;
   return new Uint8Array([
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-    ...section(1, vector([...types.map((key) => funcType(key.split(",").map(Number))), [0x60, 0, 0]])),
-    ...section(2, vector(imports.map(([module, entry, params]) => [...name(module), ...name(entry), 0x00, types.indexOf(signature(params))]))),
+    ...section(1, vector([...types.map((key) => funcType(JSON.parse(key))), funcType([[], []])])),
+    ...section(2, vector(imports.map((entry) => [...name(entry[0]), ...name(entry[1]), 0x00, types.indexOf(typeOf(entry))]))),
     ...section(3, vector([[startType]])),
     ...section(5, vector([[0x00, 1]])),
     ...section(7, vector([[...name("memory"), 0x02, 0x00], [...name("_start"), 0x00, imports.length]])),
@@ -140,9 +147,16 @@ function lateReadResponse(stream) {
   return { status: 200, headers: new Headers(), body: { getReader: () => reader } };
 }
 
+// A response whose body settles `stream.released` when the host cancels it.
+function releasedResponse(stream, start) {
+  stream.released = new Promise((resolve) => { stream.release = resolve; });
+  return new Response(new ReadableStream({ start, cancel: () => stream.release() }), { status: 200 });
+}
+
 // Each case gives the host's answer and, between the module's two rounds,
 // what the host does before the cancel. `first` is the first round's status
 // and read, and `uncancelled` the second round's without the cancel.
+// `afterExit` is what the host must do once the module closed the stream.
 const cases = [
   {
     name: "bytes the core did not read",
@@ -172,7 +186,38 @@ const cases = [
     first: [1, -1],
     uncancelled: [1, -1],
   },
+  {
+    name: "a body the core stopped reading",
+    respond: (stream) => releasedResponse(stream, (controller) => controller.enqueue(encoder.encode("PART"))),
+    first: [1, 2],
+    uncancelled: [1, 2],
+    afterExit: (stream) => stream.released,
+  },
+  {
+    name: "a response that arrived after the core closed the stream",
+    respond: (stream) => new Promise((resolve) => {
+      stream.arrive = () => resolve(releasedResponse(stream, (controller) => controller.enqueue(encoder.encode("LATE"))));
+    }),
+    first: [0, 0],
+    uncancelled: [0, 0],
+    afterExit: (stream) => {
+      stream.arrive();
+      return stream.released;
+    },
+  },
 ];
+
+async function within(promise, label) {
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out: ${label}`)), 5000);
+  });
+  try {
+    return await Promise.race([promise, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 async function run(testCase, cancel) {
   const stream = {};
@@ -199,17 +244,12 @@ async function run(testCase, cancel) {
     },
   });
   runtime.write("x");
-  let timer;
-  const deadline = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${testCase.name}: the module never reported`)), 5000);
-  });
-  try {
-    const rounds = await Promise.race([Promise.all([first, second]), deadline]);
-    assert.equal(await runtime.exited, 0, `${testCase.name}: the module exits 0`);
-    return rounds;
-  } finally {
-    clearTimeout(timer);
+  const rounds = await within(Promise.all([first, second]), `${testCase.name}: the module reports both rounds`);
+  assert.equal(await within(runtime.exited, `${testCase.name}: the module exits`), 0, `${testCase.name}: the module exits 0`);
+  if (testCase.afterExit) {
+    await within(testCase.afterExit(stream), `${testCase.name}: the host cancels the body once the core closed the stream`);
   }
+  return rounds;
 }
 
 for (const testCase of cases) {
@@ -222,4 +262,4 @@ for (const testCase of cases) {
   assert.deepEqual(cancelled, [-2, -2], `${testCase.name}: after the cancel the status and the read give the cancel`);
 }
 
-console.log(`wasm stream cancel passed: after a cancel the status and every read give the cancel, for ${cases.map(({ name }) => name).join(", ")}`);
+console.log(`wasm stream cancel passed: after a cancel the status and every read give the cancel, and a closed stream's body is cancelled, for ${cases.map(({ name }) => name).join(", ")}`);
