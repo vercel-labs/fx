@@ -34,7 +34,8 @@ def release_body_line() -> int:
     """Returns Release's first line that sets a variable, below a two-line coverage note."""
     lines = SPEC.read_text().splitlines()
     head = lines.index("Release(k, v, next) ==")
-    assert lines[head - 2].startswith("\\* coverage:"), "Release lost its coverage note"
+    if not lines[head - 2].startswith("\\* coverage:"):
+        raise ValueError("Release lost its two-line coverage note")
     return next(i for i in range(head, len(lines)) if "lock' =" in lines[i]) + 1
 
 
