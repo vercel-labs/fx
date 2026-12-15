@@ -193,6 +193,7 @@ fn postCommitResolutionError(
             .invalid_auto_compact_percent_override,
             => return error.InvalidSettingsFormat,
             .invalid_shortcuts,
+            .invalid_intercom,
             .older_tool_placement_words,
             .ignored_project_user_only_setting,
             .legacy_workspace_preferences,
