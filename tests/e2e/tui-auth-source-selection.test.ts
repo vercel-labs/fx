@@ -7865,7 +7865,7 @@ tmuxTest(
   60_000,
 );
 
-test("Codex refresh save failure retires the consumed session", async () => {
+test("Codex refresh save failure keeps the saved login and says it could not be saved", async () => {
   home = mkdtempSync(join(tmpdir(), "fx-chatgpt-refresh-save-failure-"));
   gateway = startFakeGateway([]);
   const authPath = join(home, ".fx", "chatgpt-auth.json");
@@ -7898,7 +7898,12 @@ test("Codex refresh save failure retires the consumed session", async () => {
     result.code,
     `signal: ${result.signal}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
   ).toBe(1);
-  expect(existsSync(authPath)).toBe(false);
+  expect(JSON.parse(result.stdout).error).toBe("CredentialRefreshPersistenceUncertain");
+  // The read-only file refused the refreshed login and the kept one with the
+  // rotated token, so the saved login is as it was.
+  const saved = JSON.parse(readFileSync(authPath, "utf8"));
+  expect(saved.refresh_token).toBe("chatgpt-refresh");
+  expect(saved.access_token).toBe(chatgptOauth.accessToken);
   expect(gateway.requests).toHaveLength(0);
 });
 
