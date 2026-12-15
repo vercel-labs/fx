@@ -680,15 +680,22 @@ pub fn SubmitRuntime(comptime App: type) type {
         fn writeRefusedPromptsNotice(app: *App, which: RefusedPrompts, kept: usize, lost: usize, err: anyerror) void {
             var plain_buf: [96]u8 = undefined;
             const reason = types.plainErrorText(@errorName(err), &plain_buf);
-            var body_buf: [320]u8 = undefined;
+            var body_buf: [512]u8 = undefined;
             var w = std.Io.Writer.fixed(&body_buf);
-            writeRefusedPart(&w, which, kept, reason, true) catch {};
-            if (kept > 0 and lost > 0) w.writeByte(' ') catch {};
-            writeRefusedPart(&w, which, lost, reason, false) catch {};
-            const body = if (w.end > 0) w.buffered() else "Queued prompts were not sent.";
+            const fallback = "Queued prompts were not sent.";
+            const body = if (writeRefusedBody(&w, which, kept, lost, reason)) |_|
+                (if (w.end > 0) w.buffered() else fallback)
+            else |_|
+                fallback;
             app.writeDomainNotice(.{ .topic = "prompt", .tone = .@"error", .body = body }, true) catch |notice_err| {
                 debug_trace.logf("input", "refused prompt notice output failed err={s}", .{@errorName(notice_err)});
             };
+        }
+
+        fn writeRefusedBody(w: *std.Io.Writer, which: RefusedPrompts, kept: usize, lost: usize, reason: []const u8) !void {
+            try writeRefusedPart(w, which, kept, reason, true);
+            if (kept > 0 and lost > 0) try w.writeByte(' ');
+            try writeRefusedPart(w, which, lost, reason, false);
         }
 
         fn writeRefusedPart(w: *std.Io.Writer, which: RefusedPrompts, count: usize, reason: []const u8, comes_back: bool) !void {
