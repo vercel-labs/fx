@@ -513,9 +513,11 @@ test "each ask sends a request of its own with the Talker's model, effort, routi
     for (seen) |*request_seen| {
         if (request_seen.input == 1) {
             try testing.expectEqualStrings("minimal", request_seen.effort.?.label());
+            try testing.expect(std.mem.find(u8, request_seen.wire.?, "\"reasoning\":\"minimal\"") != null);
             try testing.expect(std.mem.startsWith(u8, request_seen.message, "{\"input\":1,\"text\":\"Use Postgres instead.\""));
         } else {
             try testing.expectEqual(@as(?types.ReasoningEffort, null), request_seen.effort);
+            try testing.expect(std.mem.find(u8, request_seen.wire.?, "\"reasoning\"") == null);
         }
     }
     const status = try reportOf(reports, 1);
