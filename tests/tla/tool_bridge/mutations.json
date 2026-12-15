@@ -1,10 +1,10 @@
 [
   {
     "id": "no-recheck",
-    "breaks": "The prompt re-check passes for a request that left, so a prompt opens for it (bridge.zig authorizeGated, through awaitingPermission).",
+    "breaks": "The prompt re-check passes for a request that left, so a prompt opens for it (bridge.zig gatedCheck, through core.zig stageOf).",
     "file": "src/core/tool_bridge/core.zig",
-    "find": "    return state.slots[index].?.stage == .authorizing;",
-    "replace": "    _ = index;\n    return true;",
+    "find": "    return state.slots[index].?.stage;",
+    "replace": "    _ = index;\n    return .authorizing;",
     "expect": "NoAskAfterGone"
   },
   {
@@ -27,8 +27,8 @@
     "id": "double-push",
     "breaks": "One committed change is pushed twice to the change tracker, so the transcript shows it twice (change_tracker.zig pushOperation).",
     "file": "src/core/workspace/change_tracker.zig",
-    "find": "        try self.stack.append(alloc, op);\n    }\n\n    pub fn undoLast",
-    "replace": "        try self.stack.append(alloc, op);\n        try self.stack.append(alloc, op);\n    }\n\n    pub fn undoLast",
+    "find": "        try self.stack.append(alloc, op);\n",
+    "replace": "        try self.stack.append(alloc, op);\n        try self.stack.append(alloc, op);\n",
     "expect": "ShownOnce"
   }
 ]

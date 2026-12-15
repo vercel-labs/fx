@@ -6047,7 +6047,7 @@ describe("fx tool and fx mcp call without MCP servers", () => {
     expect(result.code).toBe(0);
     const shown = toolResultText(gateway.requests[1]!.body, "run_call");
     expect(shown).toContain("socket=[] token=[]");
-    expect(shown).toContain("no running fx shell call to reach");
+    expect(shown).toContain("no running fx shell command to reach");
     expect(shown).toContain("exit=3");
   }, TIMEOUT);
 
