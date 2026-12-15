@@ -4003,6 +4003,12 @@ pub const Runtime = struct {
         return self.approvals.withdrawChild(child_id);
     }
 
+    /// Whether `child_id`'s worker request `request_id` waits on this host's
+    /// owner, who was told of it and has not answered it.
+    pub fn approvalWaitsNoted(self: *Runtime, child_id: []const u8, request_id: u64) bool {
+        return self.approvals.waitsNoted(child_id, request_id);
+    }
+
     /// Tells the owner, as child `child_id`'s own message, that it waits on
     /// the owner's approval for `label`, so a parent that would otherwise
     /// wait hears of it. A note for a child that is closing or gone, or one

@@ -267,6 +267,18 @@ fx builds without unwind tables, and newer Apple linkers otherwise emit about
 transformed unit-test links emit `-data-sections` and `--addrsig` on objects and
 link with `--icf=safe`.
 
+Before arm64 code generation, `zeroext-i16` lets callers test a 16-bit return
+value without masking off the upper bits. It changes a private or internal
+`fastcc` definition and all its calls together. It leaves hot functions and
+their direct callees alone, and skips a function if its address escapes, a
+call has a different signature, or a return attribute or `musttail` call
+prevents the change. This runs on fx, measured benchmarks, and transformed
+unit tests. If the pass, verification, or link fails, the build retries with
+the original bitcode. `logs/zeroext-i16.json` and the candidate manifest's
+`zeroext_i16` entry record the reason. If the summary file isn't writable,
+`logs/zeroext-i16-fallback.json` takes precedence until the next successful
+summary write.
+
 `python3 -m scripts.pgso.distributed plan` emits deterministic, non-empty
 GitHub Actions matrices. The remaining distributed subcommands are workflow
 phase interfaces: `train-shard`, `candidate`, `behavior-shard`, `measure`, and
