@@ -4573,7 +4573,7 @@ test "interruptible compact preparation checks inside one oversized assistant en
     const alloc = std.testing.allocator;
     var entries = [_]TranscriptEntry{.{ .assistant_turn = .{ .id = 1, .segments = .{} } }};
     defer entries[0].assistant_turn.segments.deinit(alloc);
-    try entries[0].assistant_turn.segments.text.appendNTimes(alloc, 'x', 16 * 1024);
+    try entries[0].assistant_turn.segments.text.appendNTimes(alloc, 'x', 4 * build_checkpoint.work_quota);
 
     const Probe = struct {
         fn pending(_: *anyopaque) bool {
