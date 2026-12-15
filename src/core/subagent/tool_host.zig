@@ -10020,7 +10020,9 @@ test "a wait with a cancel flag ends with error.Cancelled once the flag is set, 
     defer WaitBlocking.disarm();
     const Canceler = struct {
         fn run(flag: *std.atomic.Value(bool)) void {
-            WaitBlocking.blocked.waitTimeout(io_mod.getIo(), test_wait_limit) catch {};
+            WaitBlocking.blocked.waitTimeout(io_mod.getIo(), test_wait_limit) catch {
+                // Timed out waiting for the waiter to block; cancelling anyway lets the elapsed check fail instead of hanging.
+            };
             flag.store(true, .seq_cst);
         }
     };
@@ -10079,7 +10081,9 @@ test "a wait with a cancel flag leaves the mail it returns for, in the queue" {
     defer WaitBlocking.disarm();
     const Releaser = struct {
         fn run(target: *MailboxFixture) void {
-            WaitBlocking.blocked.waitTimeout(io_mod.getIo(), test_wait_limit) catch {};
+            WaitBlocking.blocked.waitTimeout(io_mod.getIo(), test_wait_limit) catch {
+                // Timed out waiting for the waiter to block; releasing anyway lets the test finish instead of hanging.
+            };
             target.release.set(io_mod.getIo());
         }
     };

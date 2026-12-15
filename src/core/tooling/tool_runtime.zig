@@ -1829,10 +1829,8 @@ fn runBridgeSkillOpen(
     }
 }
 
-/// The text for a skill read that failed after the skill was chosen. Each named
-/// error says what is wrong and what to do next. The last arm names an
-/// unexpected error, so no failure is shown as a bare error name. The text has
-/// no command name: `fx tool` writes `fx tool skill open:` before it.
+/// Runs a bridged `agent` operation through `tool_dispatch`, enforcing the
+/// session's `subagent` registry entry.
 fn runBridgeAgentCall(
     ctx: Context,
     arena: Allocator,
@@ -3854,7 +3852,9 @@ test "bridged agent wait ends when the bridge request cancel flag is set while a
         }
 
         fn cancelOnceBlocked(flag: *std.atomic.Value(bool)) void {
-            blocked.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch {};
+            blocked.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch {
+                // Timed out waiting for the wait call to block; cancelling anyway avoids hanging the test.
+            };
             flag.store(true, .seq_cst);
         }
     };
