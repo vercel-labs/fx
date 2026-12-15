@@ -132,7 +132,7 @@ const Lab = struct {
         self.main_finished = false;
         self.settings = try settingsOf(self.alloc, codex, grok);
         self.attempts = try talker.Attempts.create(self.alloc, self.io, self.collector.sink());
-        self.main = try self.io.concurrent(runMain, .{ self.alloc, self.transports[0].provider(), self.credential(.codex, 0) });
+        self.main = try self.io.concurrent(runMain, .{ self.alloc, self.transports[0].provider(), try self.credential(.codex, 0) });
         self.transports[0].waitHeld(main_input);
     }
 
@@ -153,13 +153,12 @@ const Lab = struct {
 
     /// The active sign-in of `provider`, kept in the input's own buffers
     /// (slot 0 for the main request), which outlive the call.
-    fn credential(self: *Lab, provider: Provider, slot: usize) types.CredentialLease {
+    fn credential(self: *Lab, provider: Provider, slot: usize) !types.CredentialLease {
         const number = self.account[@backingInt(provider)];
         var secret_writer: std.Io.Writer = .fixed(&self.secrets[slot]);
         var account_writer: std.Io.Writer = .fixed(&self.accounts[slot]);
-        // Both texts fit their 32-byte buffers: a provider name and a count.
-        secret_writer.print("token-{t}-{d}", .{ provider, number }) catch {};
-        account_writer.print("acct-{t}-{d}", .{ provider, number }) catch {};
+        secret_writer.print("token-{t}-{d}", .{ provider, number }) catch return fail("sign-in {d} is too long", .{number});
+        account_writer.print("acct-{t}-{d}", .{ provider, number }) catch return fail("sign-in {d} is too long", .{number});
         const secret = secret_writer.buffered();
         const account = account_writer.buffered();
         return .{ .direct = .{
@@ -192,7 +191,7 @@ const Lab = struct {
             .connection = .{
                 .provider = self.transports[index].provider(),
                 .provider_id = provider_id,
-                .credential = self.credential(provider, input),
+                .credential = try self.credential(provider, input),
                 .session_id = "session-1",
             },
             .route = route,
