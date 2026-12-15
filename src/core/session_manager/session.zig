@@ -7361,7 +7361,52 @@ const session_tests = struct {
         const after = s.synced_seq;
         s.sync_mutex.unlock(io);
         try testing.expect(after >= started);
-        try closeAndDestroy(s);
+        // A closed session has no log to sync, and says so.
+        try s.close();
+        try testing.expectError(error.SessionClosed, s.syncWritten());
+        s.destroy();
+    }
+
+    test "syncWritten does not sync lines already synced, and a failed session reports its fault without a sync (D40)" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item });
+        try s.syncWritten();
+        // Nothing new since: no sync runs, so an armed sync failure stays armed.
+        t.fault.fail_next_sync = true;
+        try s.syncWritten();
+        try testing.expect(t.fault.fail_next_sync);
+        // A line written since: its sync fails, and the session keeps the cause.
+        _ = try s.append(&.{item});
+        t.fault.fail_error = error.ReadOnly;
+        try testing.expectError(error.ReadOnlyFileSystem, s.syncWritten());
+        // The failed sync's bytes stay unknown, so the next call reports that
+        // cause and does not sync them again.
+        t.fault.fail_next_sync = true;
+        try testing.expectError(error.ReadOnlyFileSystem, s.syncWritten());
+        try testing.expect(t.fault.fail_next_sync);
+        t.fault.fail_next_sync = false;
+        try testing.expect(!(try s.closeReport()));
+        s.destroy();
+        try testing.expectEqual(@as(usize, 1), t.fault.closed_unsynced);
+        t.fault.closed_unsynced = 0;
+
+        // A failed write fails the session: its fault comes back, with no sync.
+        const f = try newRoot(&t);
+        _ = try f.append(&.{ .turn_started, item });
+        t.fault.fail_error = error.NoSpace;
+        t.fault.next_write = .{ .keep = 0, .then = .fail };
+        try testing.expectError(error.NoSpaceLeft, f.append(&.{item}));
+        try testing.expect(f.phase == .failed);
+        t.fault.fail_next_sync = true;
+        try testing.expectError(error.NoSpaceLeft, f.syncWritten());
+        try testing.expect(t.fault.fail_next_sync);
+        t.fault.fail_next_sync = false;
+        try closeAndDestroy(f);
     }
 
     test "input records are held before turn 1, published on turn 1, and do not sync" {
