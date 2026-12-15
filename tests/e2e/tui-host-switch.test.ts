@@ -9887,6 +9887,64 @@ describe("a subagent's wait shows in the view the person is on", () => {
     TIMEOUT,
   );
 
+  // The card offers Sign in on a refused request too. The subagent's request
+  // sends nothing until the person answers, so its wait is not active work
+  // that holds the sign-in back. The sign-in is the view's own prompt while it
+  // is open, so its code shows in place of the card, and the card comes back
+  // once it closes (`tests/tla/subagent/ViewWaits.tla` OneAtATime,
+  // ShownWhenFree).
+  test(
+    "S3b: Sign in on a refused request's card opens the sign-in for that subagent",
+    async () => {
+      const issuer = startFakeIssuer({ pendingDeviceSignIn: true });
+      const childWaits = held();
+      const busy = "sign-in is unavailable until active and queued work finishes";
+      try {
+        await withFx(
+          async (body) => {
+            if (!isMainRequest(body)) {
+              await childWaits.promise;
+              return refused();
+            }
+            if (!body.includes('"main_s3b"')) {
+              return toolCall("main_s3b", "subagent", { request: { action: "message", agent: "signer", message: "WAIT_S3B_CHILD" } });
+            }
+            return text("main_s3b_done", "WAIT_S3B_MAIN_DONE");
+          },
+          async (session) => {
+            await session.sendText("SWITCH_USER WAIT_S3B_TASK");
+            await session.waitForText("WAIT_S3B_MAIN_DONE", 30_000);
+            childWaits.release();
+            const card = await session.waitForPane(
+              (pane) => pane.includes("signer: The provider rejected this request") && pane.includes("Sign in") && pane.includes("Open signer's screen"),
+              30_000,
+            );
+            await session.sendKeys(cardDigit(card, "Sign in"));
+            const answered = await session.waitForPane((pane) => pane.includes("TEST-CODE") || pane.includes(busy), 30_000);
+            expect(answered).not.toContain(busy);
+            expect(answered).toContain("TEST-CODE");
+            expect(answered).not.toContain("Open signer's screen");
+            // Esc closes the sign-in, and the subagent still waits, so its
+            // card is lent again.
+            await session.sendKeys("Escape");
+            const back = await session.waitForPane((pane) => pane.includes("Open signer's screen"), 15_000);
+            expect(back).not.toContain("TEST-CODE");
+          },
+          (home) => writeFxLogin(home, issuer.issuerUrl, "seeded-token"),
+          false,
+          {
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+            AI_GATEWAY_API_KEY: undefined as unknown as string,
+          },
+        );
+      } finally {
+        issuer.stop();
+      }
+    },
+    TIMEOUT,
+  );
+
   test(
     "S4: two waits show one at a time, the older first",
     async () => {

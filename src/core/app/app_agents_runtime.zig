@@ -1629,6 +1629,7 @@ pub fn Runtime(comptime App: type) type {
             if (alternateScreenOwned(app)) return;
             const borrower = instanceOnScreen(app) orelse return;
             if (viewPickerHoldsItem(app)) return;
+            if (viewAuthPickerOpen(app)) return;
             if (viewHookHoldsPick(app, borrower)) return;
             if (borrower.approval_prompt.isActive() or borrower.question_prompt.isActive() or borrower.wait_card_prompt.isActive()) return;
             var oldest: ?struct { child: *ChildAgent, kind: PromptKind, asked: u64 } = null;
@@ -1746,6 +1747,17 @@ pub fn Runtime(comptime App: type) type {
             return modelPickerHolds(app);
         }
 
+        /// Whether the view shows an auth picker, such as the sign-in a card's
+        /// Sign in opens and the team choice that follows it. It is the view's
+        /// own prompt: nothing is lent over it, a lent card goes back, and the
+        /// card comes back once it closes, so the person sees the sign-in's
+        /// code (`tests/tla/subagent/ViewWaits.tla` OwnPrompt, OneAtATime).
+        fn viewAuthPickerOpen(app: *const App) bool {
+            if (comptime !@hasField(App, "auth")) return false;
+            if (comptime !@hasField(@TypeOf(app.auth), "picker_active")) return false;
+            return app.auth.picker_active;
+        }
+
         /// Whether a hook check holds a pick the person submitted in this view:
         /// for the view's own agent, or for a subagent whose items it shows.
         /// The pick stands where its picker stood, so it is the view's one
@@ -1832,6 +1844,7 @@ pub fn Runtime(comptime App: type) type {
             // The picker takes the footer, and the card comes back after it
             // closes, oldest item first.
             if (viewPickerHoldsItem(app)) return false;
+            if (viewAuthPickerOpen(app)) return false;
             const borrower = rootInstance(app, child);
             // So does a pick its hook check still holds.
             if (viewHookHoldsPick(app, borrower)) return false;

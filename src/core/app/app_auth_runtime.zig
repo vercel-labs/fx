@@ -2481,9 +2481,22 @@ pub fn Runtime(comptime App: type) type {
                 .intent = .post_oauth,
                 // A request that waits for the person's answer sends nothing
                 // until they answer, and the switch ends that wait.
-                .stream_active = turnBlocksProviderSwitch(app, agent),
+                .stream_active = turnBlocksProviderSwitch(app, agent) and !renewsOwnAnswerWait(app, agent, provider),
                 .queued_prompts = agent.worker.queuedPromptCount(),
             }) == .busy;
+        }
+
+        /// `agent`'s request, a subagent's too, waits for the person's answer
+        /// on `provider`, as after a refusal whose card offers Sign in. A
+        /// sign-in to that provider switches nothing: it renews the login the
+        /// request reads again when the person retries. A subagent's wait
+        /// does not end on a provider switch, so a sign-in to another
+        /// provider still waits for it (`tests/e2e/tui-host-switch.test.ts`
+        /// "S3b: Sign in on a refused request's card opens the sign-in for
+        /// that subagent").
+        fn renewsOwnAnswerWait(app: *App, agent: *AppAgent, provider: model_provider.ProviderId) bool {
+            if (comptime !provider_runtime.supported(App)) return false;
+            return provider_runtime.providerOf(app, agent).eql(provider) and waitsForPersonAnswer(app, agent);
         }
 
         fn signInLabel(provider: model_provider.ProviderId) []const u8 {
@@ -3632,11 +3645,19 @@ pub fn Runtime(comptime App: type) type {
         /// (`tests/tla/subagent/ViewWaits.tla` ModelChosen). The provider
         /// picker shows and takes keys during the turn only then.
         pub fn requestWaitsForAnswer(app: *App, agent: *const AppAgent) bool {
-            if (comptime !@hasField(AppAgent, "worker")) return false;
-            if (comptime !@hasDecl(@TypeOf(agent.worker), "requestRecoveryEnd")) return false;
             if (comptime agents.hasAgentField(App, "role")) {
                 if (agent.role == .subagent) return false;
             }
+            return waitsForPersonAnswer(app, agent);
+        }
+
+        /// Whether `agent`'s request, a subagent's too, waits for the
+        /// person's answer after a failure other than an expired sign-in,
+        /// with no answer given yet. Such a request sends nothing until they
+        /// answer.
+        fn waitsForPersonAnswer(app: *App, agent: *const AppAgent) bool {
+            if (comptime !@hasField(AppAgent, "worker")) return false;
+            if (comptime !@hasDecl(@TypeOf(agent.worker), "requestRecoveryEnd")) return false;
             // The status row may still show a wait the person answered.
             if (agent.worker.recoveryAnswerUnread()) return false;
             if (comptime @hasDecl(App, "agentWaitsForAnswer")) return app.agentWaitsForAnswer(agent);
