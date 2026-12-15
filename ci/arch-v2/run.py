@@ -37,6 +37,7 @@ REPO_ROOT = HERE.parents[1]
 DEFAULT_SIZE_WAIT_SECONDS = 60 * 60
 # GitHub takes at most 1 MiB of summary from one step.
 SUMMARY_MAX_BYTES = 256 * 1024
+LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
 def check_file_report(repo: pathlib.Path, base: str) -> tuple[list[str], list[str]]:
@@ -104,6 +105,9 @@ def show(lines: list[str], failures: list[str]) -> None:
     text = "\n".join(lines)
     if failures:
         text += "\n\nFailures:\n" + "\n".join(f"- {failure}" for failure in failures)
+    # A path that is not UTF-8 reads as lone surrogates, which no UTF-8
+    # writer takes.
+    text = LONE_SURROGATE.sub("\ufffd", text)
     print(text)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
@@ -116,8 +120,8 @@ def summary_section(text: str) -> str:
     longer than any run of backticks in it, so the text cannot close it, cut
     to SUMMARY_MAX_BYTES."""
     data = text.encode("utf-8", "replace")
+    text = data[:SUMMARY_MAX_BYTES].decode("utf-8", "ignore")
     if len(data) > SUMMARY_MAX_BYTES:
-        text = data[:SUMMARY_MAX_BYTES].decode("utf-8", "ignore")
         text += f"\n... (cut at {SUMMARY_MAX_BYTES:,} bytes; the rest is in the job log)"
     longest = max((len(run) for run in re.findall(r"`+", text)), default=0)
     fence = "`" * max(3, longest + 1)

@@ -3,6 +3,7 @@ fail, next to a fixture that must pass. Run with `run.py --self-test`."""
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import pathlib
@@ -491,6 +492,23 @@ class SizeTests(unittest.TestCase):
         self.assertIsNone(size.delta_bytes)
         self.assertIn("not a number of bytes", size.line())
 
+    def test_planted_report_with_float_string_or_infinite_sizes_is_unknown(self) -> None:
+        for sizes in ((100.5, 90.5, -10.0), (100.0, 90.0, -10.0), ("100", "90", "-10"), (float("inf"), 90, -10)):
+            with self.subTest(sizes):
+                size = size_report.read_report("x86_64-linux", self.report(*sizes), self.main_did_not_move)
+                self.assertIsNone(size.delta_bytes)
+                self.assertIn("not a number of bytes", size.line())
+
+    def test_a_gh_reply_that_is_not_utf8_is_read(self) -> None:
+        bin_dir = self.folder / "bin"
+        bin_dir.mkdir()
+        reply = self.folder / "reply.json"
+        reply.write_bytes(b'{"workflow_runs": [{"run_number": 1, "status": "completed", "id": 5, "name": "bad \xff"}]}')
+        (bin_dir / "gh").write_text(f"#!/bin/sh\nexec cat '{reply}'\n", encoding="utf-8")
+        (bin_dir / "gh").chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}):
+            self.assertEqual((5, ""), size_report.find_run("o/r", "0" * 40, 0))
+
     def test_planted_report_with_a_bad_commit_is_unknown_and_never_asked_for(self) -> None:
         def never(sha: str) -> str:
             raise AssertionError(f"asked GitHub for {sha!r}")
@@ -657,6 +675,17 @@ class CiTests(RepoTestCase):
         self.assertEqual("`" * 5, fence)
         self.assertEqual(2, lines.count(fence))
         self.assertEqual(fence, lines[-2])
+
+    def test_planted_failure_with_a_name_that_is_not_utf8_is_shown(self) -> None:
+        # pr_rules reads git's paths with surrogateescape, so a name that is
+        # not UTF-8 reaches show() as lone surrogates.
+        stdout = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        with mock.patch("sys.stdout", stdout):
+            run.show(["ok"], ["docs/bad\udcff.txt: a docs PR changes only Markdown files"])
+            stdout.flush()
+        expected = "docs/bad\ufffd.txt: a docs PR changes only Markdown files"
+        self.assertIn(expected, stdout.buffer.getvalue().decode("utf-8"))
+        self.assertIn(expected, self.summary.read_text(encoding="utf-8"))
 
     def test_planted_huge_check_output_is_cut_in_the_summary(self) -> None:
         with mock.patch("sys.stdout"):
