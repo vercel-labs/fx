@@ -2212,8 +2212,14 @@ const PendingCall = struct {
     reply: ?client.Reply = null,
     err: ?anyerror = null,
     done: std.atomic.Value(bool) = .init(false),
+    /// Set once every call of its `startCalls` has its thread, or once a
+    /// spawn failed; `aborted` then says that the call never runs.
+    start: std.Io.Event = .unset,
+    aborted: std.atomic.Value(bool) = .init(false),
 
     fn run(self: *PendingCall) void {
+        self.start.waitUncancelable(io_mod.getIo());
+        if (self.aborted.load(.acquire)) return;
         defer {
             self.done.store(true, .release);
             // Wakes a test that waits on the bridge for a call to end.
@@ -2770,14 +2776,27 @@ test "the turn-wait limit is two minutes unless a positive number of millisecond
 const v0_0_18_reasons = [_][]const u8{ "closed", "unauthorized", "unsupported_version", "busy", "malformed", "too_large" };
 
 /// Starts one call per entry of `calls`, each on its own thread, as the
-/// command of `registration`.
+/// command of `registration`. No call starts until every thread does, so a
+/// failed spawn joins the started threads before any of them calls.
 fn startCalls(calls: []PendingCall, threads: []std.Thread, registration: *Registration) !void {
+    const io = io_mod.getIo();
     for (calls) |*pending| pending.* = .{
         .arena_state = .init(std.testing.allocator),
         .socket_path = registration.environment()[0].value,
         .token = wire.parseToken(registration.environment()[1].value).?,
     };
-    for (calls, threads) |*pending, *thread| thread.* = try std.Thread.spawn(.{}, PendingCall.run, .{pending});
+    errdefer for (calls) |*pending| pending.arena_state.deinit();
+    var started: usize = 0;
+    errdefer for (calls[0..started], threads[0..started]) |*pending, thread| {
+        pending.aborted.store(true, .release);
+        pending.start.set(io);
+        thread.join();
+    };
+    for (calls, threads) |*pending, *thread| {
+        thread.* = try std.Thread.spawn(.{}, PendingCall.run, .{pending});
+        started += 1;
+    }
+    for (calls) |*pending| pending.start.set(io);
 }
 
 fn finishCalls(calls: []PendingCall, threads: []std.Thread) void {

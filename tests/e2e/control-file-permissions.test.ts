@@ -66,8 +66,9 @@ function createRoot(settings: object = SETTINGS) {
 }
 type Root = ReturnType<typeof createRoot>;
 
-// The person's own terminal.
+// The person's own terminal, not a command of an fx agent's, which `fx hook trust` refuses.
 const personEnv = (root: Root) => ({
+  AI_AGENT: undefined,
   HOME: root.home,
   FX_AUTO_UPGRADE: "0",
   FX_DISABLE_KEYCHAIN: "1",
@@ -191,6 +192,58 @@ describe("an agent's change to fx's control files needs the person", () => {
     expect(saw).toContain(`~/.fx/agents/loose/profile.json ${CONTROL_FILE_REFUSAL}`);
   }, TIMEOUT * 2);
 
+  test("a settings.json nested 30,000 levels deep does not crash fx: an edit of it counts as a change and is refused", async () => {
+    const root = createRoot();
+    const settingsPath = join(root.fxDir, "settings.json");
+    const settings = JSON.stringify(SETTINGS);
+    // Under fx's 64 KiB limit for a settings file.
+    const deep = `${settings.slice(0, -1)},"hooks":${"[".repeat(30_000)}${"]".repeat(30_000)}}`;
+    writeFileSync(settingsPath, deep);
+    const gateway = gatewayOf([
+      () => fakeGatewayToolCall("theme", "edit_file", { path: settingsPath, old_string: '"sandbox":"none"', new_string: '"sandbox":"none","theme":"light"' }),
+      () => fakeGatewayFinalText("EDIT_DONE"),
+    ]);
+    const { result, out } = await ask(root, gateway);
+    expect(result.signal, result.stderr).toBeNull();
+    expect(result.code, result.stderr).toBe(0);
+    expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["edit_file:error"]);
+    expect(readFileSync(settingsPath, "utf8")).toBe(deep);
+    expect(modelSaw(gateway)).toContain(`~/.fx/settings.json ${CONTROL_FILE_REFUSAL}`);
+  }, TIMEOUT * 2);
+
+  test("/189: under fx ask, a subagent's edit of a read-denied ~/.fx/mcp.json stops before fx reads it, so a wrong guess tells it nothing", async () => {
+    const root = createRoot({ ...SETTINGS, permission: { read: "deny" } });
+    const mcpPath = join(root.fxDir, "mcp.json");
+    const original = JSON.stringify({ mcpServers: {}, note: "SECRET_MCP_TEXT" });
+    writeFileSync(mcpPath, original);
+    const childTask = "CHILD_TASK_CONTROL_FILE_GUESS";
+    let childResult: string | null = null;
+    let releaseParent: (response: Response) => void = () => {};
+    const parentHold = new Promise<Response>((resolve) => {
+      releaseParent = resolve;
+    });
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes("Subagent report (untrusted agent output")) return fakeGatewayFinalText("PARENT_DONE");
+      const isParent = !body.includes(childTask) || body.includes('"toolCallId":"start_child"');
+      if (isParent) {
+        if (body.includes('"toolCallId":"start_child"')) return parentHold;
+        return fakeGatewayToolCall("start_child", "subagent", { request: { action: "message", agent: "helper", message: childTask } });
+      }
+      childResult = toolResultText(body, "child_guess");
+      if (childResult === null) {
+        return fakeGatewayToolCall("child_guess", "edit_file", { path: mcpPath, old_string: "NOT_IN_THE_FILE", new_string: "x" });
+      }
+      releaseParent(fakeGatewayFinalText("PARENT_SENT"));
+      return fakeGatewayFinalText("CHILD_DONE");
+    }, { classifierResponses: Array.from({ length: 16 }, () => fakeGatewayPermissionDecision("clear")) });
+    gateways.push(gateway);
+    const { result } = await ask(root, gateway);
+    expect(result.code, result.stderr).toBe(0);
+    expect(childResult).toContain(`~/.fx/mcp.json ${CONTROL_FILE_REFUSAL}`);
+    expect(childResult).not.toContain("old_string not found");
+    expect(readFileSync(mcpPath, "utf8")).toBe(original);
+    expect(gateway.classifierRequests).toHaveLength(0);
+  }, TIMEOUT * 2);
   // env_allow puts secrets back in the agent's commands while experimental.remove_env_secrets is on, so it is trust.
   test("[dev-experiment:remove_env_secrets] auto and full access refuse an env_allow change at the top level and under a workspace", async () => {
     for (const mode of [["--auto"], ["--full-access"]]) {
@@ -215,6 +268,18 @@ describe("an agent's change to fx's control files needs the person", () => {
     }
   }, TIMEOUT * 4);
 });
+
+// The text of tool call `callId`'s result in a model request, or null when the request holds none.
+function toolResultText(body: string, callId: string): string | null {
+  const parsed = JSON.parse(body) as { prompt?: Array<{ content?: unknown }> };
+  const part = (parsed.prompt ?? [])
+    .flatMap((message) => (Array.isArray(message.content) ? message.content : []) as Array<Record<string, unknown>>)
+    .find((item) => item.type === "tool-result" && item.toolCallId === callId);
+  if (!part) return null;
+  const output = part.output as { value?: unknown } | undefined;
+  if (!output) return JSON.stringify(part);
+  return typeof output.value === "string" ? output.value : JSON.stringify(output);
+}
 
 // A control file reached through a symlink, as in a dotfiles setup, is the same control file: the target resolves to
 // the file outside fx's folder, and fx resolves each control location the same way (review item B3 of #4589).

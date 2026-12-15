@@ -221,6 +221,9 @@ jobs:
       - name: Check live steering boundary
         run: ./scripts/check-live-steering-boundary.sh
 
+      - name: Check session usage boundary
+        run: ./scripts/check-session-usage-boundary.sh
+
       - name: Check child environment boundary
         run: ./scripts/check-child-env-boundary.sh
 
@@ -425,6 +428,9 @@ jobs:
 
       - name: Model-check live steering and its planted bugs
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/live_steering/check.sh
+
+      - name: Model-check who billed each request of a session and its planted bugs
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/session_usage/check.sh
       - name: Model-check one turn with user hooks and its planted bugs
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/hooks/check.sh
 
@@ -456,6 +462,9 @@ jobs:
 
       - name: Walk the live steering module along its model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/live_steering/driver.ts --self-check
+
+      - name: Walk the session usage record along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/session_usage/walk.ts --self-check
 
       - name: Save Zig cache
         uses: ./.github/actions/save-zig-cache
@@ -876,6 +885,7 @@ jobs:
           node --experimental-wasm-jspi sdk/tests/test-skills-adapter.mjs host wasm
           node --experimental-wasm-jspi sdk/tests/test-wasm-stderr.mjs
           node --experimental-wasm-jspi sdk/tests/test-wasm-abort-effects.mjs
+          node --experimental-wasm-jspi sdk/tests/test-wasm-stream-cancel.mjs
 
       - name: Test durable sessions on Wasm
         run: |
@@ -2029,6 +2039,7 @@ jobs:
             scripts/check-request-door-boundary.sh
             scripts/check-session-log-writer-boundary.sh
             scripts/check-session-store-boundary.sh
+            scripts/check-session-usage-boundary.sh
             scripts/check-team-readiness-boundary.sh
             scripts/check-thread-start-boundary.sh
             scripts/check-tmux-door-boundary.sh
@@ -2071,6 +2082,7 @@ jobs:
             tests/tla/sdk/check.sh
             tests/tla/session/check.sh
             tests/tla/session_title/check.sh
+            tests/tla/session_usage/check.sh
             tests/tla/subagent/check.sh
             tests/tla/team_readiness/check.sh
             tests/tla/terminal/check.sh

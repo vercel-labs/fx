@@ -4844,8 +4844,16 @@ test "tools and calls go through the owner thread, from several threads at once"
     };
     var ok: std.atomic.Value(u32) = .init(0);
     var threads: [4]std.Thread = undefined;
-    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Caller.run, .{ &r, &ok });
-    for (threads) |t| t.join();
+    {
+        // Joins every started thread, a failed spawn included, before the
+        // runtime they call goes away.
+        var started: usize = 0;
+        defer for (threads[0..started]) |t| t.join();
+        for (&threads) |*t| {
+            t.* = try std.Thread.spawn(.{}, Caller.run, .{ &r, &ok });
+            started += 1;
+        }
+    }
     try testing.expectEqual(@as(u32, 4), ok.load(.acquire));
 }
 
