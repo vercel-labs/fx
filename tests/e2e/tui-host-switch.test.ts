@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { processAlive } from "./process-alive";
+import { capturePaneScreens, mainScreenText } from "./pane-screens";
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
@@ -765,6 +766,14 @@ function expectCommittedBeforeNextTurn(traceText: string, completedTurnsBeforeRe
 // once the writer's request arrived. Whichever the case, the report's request
 // has to carry the turns main finished before it: the report was posted before
 // the loop committed them.
+/// The screen the person sees, with the main screen's history: the
+/// alternate screen while a full-screen view such as an approval screen
+/// holds it, else the main screen.
+function shownScreenText(session: TmuxSession): string {
+  const screens = capturePaneScreens(session);
+  return screens.alternate ?? mainScreenText(screens);
+}
+
 async function reportWhilePromptStaysOpen(prompt: "approval" | "out_of_credits" | "none", reportDelayMs = 0, secondReport = false) {
   const promptShown = held();
   const turnStarted = held();
@@ -872,9 +881,11 @@ async function reportWhilePromptStaysOpen(prompt: "approval" | "out_of_credits" 
       const open = await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_ONE") && pane.includes(promptText), 15_000);
 
       // The first turn shows above the open prompt, once, and the prompt stays.
-      // The report turn's answer waits behind the prompt.
+      // The report turn's answer waits behind the prompt. An approval screen
+      // holds the alternate screen, so it shows the turn there; a question
+      // shows it on the main screen.
       expect(open).not.toContain("SWITCH_MAIN_REPORT_1");
-      expect((await session.captureFullScrollback()).split("SWITCH_MAIN_ONE").length - 1).toBe(1);
+      expect(shownScreenText(session).split("SWITCH_MAIN_ONE").length - 1).toBe(1);
     }
 
     if (secondReport) {
@@ -896,7 +907,7 @@ async function reportWhilePromptStaysOpen(prompt: "approval" | "out_of_credits" 
       expectCommittedBeforeNextTurn(trace(), 2);
       const second = await session.waitForPane((pane) => pane.includes("SWITCH_MAIN_REPORT_1") && pane.includes(promptText), 15_000);
       expect(second).not.toContain("SWITCH_MAIN_REPORT_2");
-      expect((await session.captureFullScrollback()).split("SWITCH_MAIN_REPORT_1").length - 1).toBe(1);
+      expect(shownScreenText(session).split("SWITCH_MAIN_REPORT_1").length - 1).toBe(1);
     }
 
     if (prompt === "none") writerReleased.release();
@@ -7567,9 +7578,11 @@ describe.skipIf(!tmuxAvailable())("TUI subagent approvals go to main", () => {
           await showAgent(session, "main");
           arrival.release();
           await session.waitForText("The approval screen could not open", 30_000);
-          // The hook fails one screen, and the notice appears once.
-          const scrollback = await session.captureFullScrollback();
-          expect(scrollback.split("The approval screen could not open").length - 1).toBe(1);
+          // The hook fails one screen, and the notice appears once in main's
+          // transcript, also when the subagent's next approval screen already
+          // covers it and shows the notice again above its prompt.
+          const transcript = mainScreenText(capturePaneScreens(session));
+          expect(transcript.split("The approval screen could not open").length - 1).toBe(1);
           // The subagent reads the reason and asks again. The person answers
           // that second request with the key, and it is answered normally.
           await session.waitForPane((pane) => pane.includes("spike-e6b.txt"), 30_000);

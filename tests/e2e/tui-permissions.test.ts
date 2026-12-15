@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { capturePaneScreens, everyScreenText } from "./pane-screens";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -879,9 +880,11 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       expect(completeSgrApproval).not.toContain("Cancelled file");
 
       await session.sendFragmentedHexBytes(fragmentedWheel, fragmentedWheelDelayMs, injectionLogPath);
-      const fragmentedScrollback = await session.captureFullScrollbackEscapes();
-      expect(fragmentedScrollback).not.toContain("Cancelled file");
-      expect(fragmentedScrollback).not.toContain("4;79;12M");
+      // The approval screen holds the alternate screen, so the main screen's
+      // rows stay behind it, where a full scrollback capture cannot see them.
+      const fragmentedScreens = everyScreenText(capturePaneScreens(session, true));
+      expect(fragmentedScreens).not.toContain("Cancelled file");
+      expect(fragmentedScreens).not.toContain("4;79;12M");
       expect(readFileSync(injectionLogPath, "utf8")).toBe(
         fragmentedWheel.map((byte, index) =>
           `write=${index + 1}/12 byte=${byte} delay_before_ms=${

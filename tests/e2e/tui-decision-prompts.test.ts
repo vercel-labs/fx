@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { capturePaneScreens, everyScreenText } from "./pane-screens";
 import {
   existsSync,
   mkdirSync,
@@ -2146,9 +2147,11 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
         TIMEOUT,
       );
       expect(fragmentedPane).not.toContain("Cancelled");
-      const fragmentedScrollback = await ctx.session.captureFullScrollbackEscapes();
-      expect(fragmentedScrollback).not.toContain("Cancelled");
-      expect(fragmentedScrollback).not.toContain("4;79;12M");
+      // The approval screen holds the alternate screen, so the main screen's
+      // rows stay behind it, where a full scrollback capture cannot see them.
+      const fragmentedScreens = everyScreenText(capturePaneScreens(ctx.session, true));
+      expect(fragmentedScreens).not.toContain("Cancelled");
+      expect(fragmentedScreens).not.toContain("4;79;12M");
       const approvalFrames = Buffer.concat((await readWholeStdoutFrames(tapePath, TIMEOUT)).map((frame) => frame.payload));
       expect(approvalFrames.includes(Buffer.from("\x1b[?1000h\x1b[?1006h"))).toBe(true);
       expect(readFileSync(ctx.tracePath, "utf8")).not.toContain("discard pending mouse report");
