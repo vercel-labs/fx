@@ -95,8 +95,8 @@ class StrictSizeTests(test_run.CiCase):
         self.assertEqual(1, self.size_ci([], BODY, reports))
         self.assertIn("aarch64-linux grows 8 bytes", self.shown())
 
-    def test_planted_empty_or_two_reason_lines_fail(self) -> None:
-        for body in (BODY + "Size reason:   \n", BODY + REASON + REASON):
+    def test_planted_empty_two_or_commented_reason_lines_fail(self) -> None:
+        for body in (BODY + "Size reason:   \n", BODY + REASON + REASON, BODY + "<!-- Size reason: x -->\n"):
             with self.subTest(body=body):
                 self.assertEqual(1, self.size_ci([], body, self.both(100)))
 
