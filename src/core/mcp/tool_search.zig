@@ -1021,6 +1021,23 @@ fn searchWithArguments(f: *const SearchFixture, alloc: Allocator, limits: contex
     return rank(alloc, &f.candidates, .{ .query = &query, .kind = .mcp, .server = "srv", .load_schemas = false, .schemas_in_result = true }, limits, null);
 }
 
+test "a page with room for no row offers no cursor, so a search never hands back its own page" {
+    const alloc = std.testing.allocator;
+    var f: SearchFixture = .{};
+    f.init(.{ 100, 100, 100 });
+    var limits: context_limits.Values = .{};
+    limits.mcp_search_result_bytes = .{ .value = .{ .bytes = 64 }, .source = .command_line };
+    var result = try searchWithArguments(&f, alloc, limits);
+    defer result.deinit(alloc);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, result.model_output, .{});
+    defer parsed.deinit();
+    const page = parsed.value.object;
+    try std.testing.expectEqual(@as(usize, 0), page.get("tools").?.array.items.len);
+    try std.testing.expectEqual(@as(i64, 3), page.get("total_matches").?.integer);
+    try std.testing.expect(page.get("next_cursor").? == .null);
+    try std.testing.expectEqual(@as(i64, 3), page.get("context_limit").?.object.get("omitted_count").?.integer);
+}
+
 test "a search with arguments in its result gives each row its tool's input schema and loads none" {
     const alloc = std.testing.allocator;
     var f: SearchFixture = .{};
