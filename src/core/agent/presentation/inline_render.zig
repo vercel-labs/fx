@@ -95,8 +95,16 @@ pub const Mode = union(enum) {
 
 /// Where an inline run renders. A terminal link cannot hold another link, so
 /// a link label shows a nested link or URL as its text, and an image
-/// description shows as plain text, as CommonMark's alt text does.
-const Nesting = enum { top, link_label, image_description };
+/// description shows as plain text, as CommonMark's alt text does. A label
+/// holds the run around its link, which draws again the styles that a code
+/// span's close in the label ends.
+const Nesting = union(enum) { top, link_label: *const LinkAround, image_description };
+
+/// The run around a link: its options and the styles it drew on its base.
+const LinkAround = struct {
+    options: InlineOptions,
+    drawn: *DrawnStyles,
+};
 
 const InlineOptions = struct {
     suppress_bold: bool = false,
@@ -1042,17 +1050,17 @@ fn emitTokens(
                 try emitCodeSpan(alloc, out, content, link_id);
                 try restoreAfterSpan(alloc, out, code_close_ends, &drawn, depth, options);
             },
-            .link_label => {
+            .link_label => |around| {
                 try out.appendSlice(alloc, ansi.inline_code_open);
                 try out.appendSlice(alloc, content);
                 try out.appendSlice(alloc, ansi.inline_code_close);
-                try restoreAfterSpan(alloc, out, code_close_ends, &drawn, depth, options);
+                try restoreInLinkLabel(alloc, out, &drawn, depth_start, base, around);
             },
             .image_description => try out.appendSlice(alloc, content),
         },
         .link => |item| switch (options.nesting) {
             .top => {
-                try emitInlineLink(alloc, out, item.link, options, item.visible_prefix, depth, link_id);
+                try emitInlineLink(alloc, out, item.link, .{ .options = options, .drawn = &drawn }, item.visible_prefix, depth, link_id);
                 try restoreAfterSpan(alloc, out, link_close_ends, &drawn, depth, options);
             },
             .link_label, .image_description => try appendLinkText(alloc, out, item.link),
@@ -1172,7 +1180,10 @@ const footnote_close_ends = ansi.dim_close;
 /// close can hold in any theme, not in the current one, so a live switch to
 /// another theme draws the line as a render in it does (`block_render.zig`
 /// "a link in an underlined heading or inside emphasis leaves the heading
-/// and the emphasis on after it").
+/// and the emphasis on after it"). When it draws the context again, each
+/// emphasis it draws again closes first, so the context stays under it and
+/// a live switch closes each span in order (`block_render.zig` "a table
+/// header cell stays bold around links and emphasis").
 fn restoreAfterSpan(
     alloc: Allocator,
     out: *std.ArrayList(u8),
@@ -1183,11 +1194,55 @@ fn restoreAfterSpan(
 ) !void {
     const context = if (endsAttributeOf(close_ends, options.context_open)) options.context_open else "";
     if (options.restore_after_close.len != 0) return drawn.redrawBase(alloc, out, context, options.restore_after_close);
+    var ended: [all_styles.len]bool = @splat(false);
+    for (all_styles) |style| {
+        const slot = @backingInt(style);
+        ended[slot] = depth[slot] > 0 and styleVisible(style, options) and endsAttributeOf(close_ends, styleOpen(style));
+    }
+    var index = all_styles.len;
+    while (context.len != 0 and index > 0) {
+        index -= 1;
+        if (ended[index]) try out.appendSlice(alloc, styleClose(all_styles[index]));
+    }
     try out.appendSlice(alloc, context);
     for (all_styles) |style| {
-        const open = styleOpen(style);
-        if (depth[@backingInt(style)] > 0 and styleVisible(style, options) and endsAttributeOf(close_ends, open)) try out.appendSlice(alloc, open);
+        if (ended[@backingInt(style)]) try out.appendSlice(alloc, styleOpen(style));
     }
+}
+
+/// After a code span in a link label, whose close can end the styles around
+/// the link too: closes the label's drawn styles and the link's, lets the
+/// run around the link draw again what a link's close can end, then opens
+/// the link's styles and the drawn ones again. `outer_depth` is the styles
+/// open around the link (`block_render.zig` "a code span in a link label
+/// keeps the emphasis and the heading around the link on after it").
+fn restoreInLinkLabel(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    drawn: *DrawnStyles,
+    outer_depth: [3]usize,
+    link_style: []const u8,
+    around: *const LinkAround,
+) !void {
+    const kept = drawn.*;
+    try drawn.closeAll(alloc, out);
+    try closeLinkStyle(alloc, out, link_style);
+    try restoreAfterSpan(alloc, out, link_close_ends, around.drawn, outer_depth, around.options);
+    try openLinkStyle(alloc, out, link_style);
+    for (kept.styles[0..kept.len]) |style| try drawn.open(alloc, out, style);
+}
+
+/// The link color opens inside the underline, so drawing it again after a
+/// code span in the label stays the innermost span, as a live theme switch
+/// reads spans (`theme_retint.OpenSpans`).
+fn openLinkStyle(alloc: Allocator, out: *std.ArrayList(u8), link_style: []const u8) !void {
+    try out.appendSlice(alloc, ansi.underline_open);
+    try out.appendSlice(alloc, link_style);
+}
+
+fn closeLinkStyle(alloc: Allocator, out: *std.ArrayList(u8), link_style: []const u8) !void {
+    try out.appendSlice(alloc, shared_theme.closingFor(link_style));
+    try out.appendSlice(alloc, ansi.underline_close);
 }
 
 const Attribute = struct { open: []const u8, close: []const u8 };
@@ -1329,7 +1384,7 @@ fn emitInlineLink(
     alloc: Allocator,
     out: *std.ArrayList(u8),
     link: InlineLink,
-    options: InlineOptions,
+    around: LinkAround,
     visible_prefix: ?[]const u8,
     outer_depth: [3]usize,
     link_id: *u32,
@@ -1342,25 +1397,20 @@ fn emitInlineLink(
     try out.appendSlice(alloc, link.destination_prefix);
     try out.appendSlice(alloc, link.url);
     try out.appendSlice(alloc, "\x1b\\");
-    // The link color opens inside the underline, so drawing it again after a
-    // code span in the label stays the innermost span, as a live theme switch
-    // reads spans (`theme_retint.OpenSpans`).
     const link_style = shared_theme.current().link_style;
-    try out.appendSlice(alloc, ansi.underline_open);
-    try out.appendSlice(alloc, link_style);
+    try openLinkStyle(alloc, out, link_style);
     if (visible_prefix) |prefix| try out.appendSlice(alloc, prefix);
     const visible_text = if (link.text.len == 0 and visible_prefix != null) "image" else link.text;
     switch (link.label_mode) {
         .markdown => try renderLinkLabel(alloc, visible_text, out, .{
-            .suppress_bold = options.suppress_bold,
+            .suppress_bold = around.options.suppress_bold,
             .restore_after_close = link_style,
-            .nesting = if (visible_prefix == null) .link_label else .image_description,
+            .nesting = if (visible_prefix == null) .{ .link_label = &around } else .image_description,
         }, outer_depth, link_id),
         .escaped => try tu.appendEscapedPunctuation(alloc, out, visible_text),
         .literal => try out.appendSlice(alloc, visible_text),
     }
-    try out.appendSlice(alloc, shared_theme.closingFor(link_style));
-    try out.appendSlice(alloc, ansi.underline_close);
+    try closeLinkStyle(alloc, out, link_style);
     try out.appendSlice(alloc, "\x1b]8;;\x1b\\");
 }
 
@@ -1926,7 +1976,16 @@ test "a code span in a link label shows as code, and the link color comes back a
     const shown = try shownTextForTest(alloc, out);
     defer alloc.free(shown);
     try std.testing.expectEqualStrings("PR #536 merged", shown);
-    const code = try std.mem.concat(alloc, u8, &.{ ansi.inline_code_open, "PR #536", ansi.inline_code_close, link_style, " merged" });
+    const code = try std.mem.concat(alloc, u8, &.{
+        ansi.inline_code_open,
+        "PR #536",
+        ansi.inline_code_close,
+        shared_theme.closingFor(link_style),
+        ansi.underline_close,
+        ansi.underline_open,
+        link_style,
+        " merged",
+    });
     defer alloc.free(code);
     try std.testing.expect(std.mem.find(u8, out, code) != null);
 }
