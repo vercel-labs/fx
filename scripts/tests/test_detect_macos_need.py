@@ -413,6 +413,16 @@ class DetectMacosNeedTests(unittest.TestCase):
                 self.assertIn(path, self.assert_needed())
                 self.base = self.git("rev-parse", "HEAD")
 
+    def test_the_size_report_action_the_build_job_tests_needs_macos(self) -> None:
+        # The deep review of #6503: the build job's CompareStepShellTests run
+        # this action's script with /bin/bash 3.2. The test reads it as data,
+        # so the job-file guard below, which follows imports, cannot find it.
+        path = ".github/actions/binary-size-report/action.yml"
+        self.write(path, f"# {path}\n")
+        self.commit(path)
+
+        self.assertIn(path, self.assert_needed())
+
     def test_every_file_a_macos_job_runs_starts_the_macos_check(self) -> None:
         runs = files_each_macos_job_runs()
         self.assertIn("scripts/zig_platform_code.py", runs["detect"][1])
