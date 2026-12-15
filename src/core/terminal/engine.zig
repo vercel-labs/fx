@@ -9,6 +9,7 @@ const display_width = @import("../shared/display_width.zig");
 const link_rows = @import("../shared/link_rows.zig");
 const contracts = @import("contracts.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const theme = @import("../shared/theme.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -3924,16 +3925,8 @@ fn writeSgrWithoutColors(out: *std.Io.Writer, params: []const u8) !usize {
             30...37, 39, 40...47, 49, 59, 90...97, 100...107 => continue,
             38, 48, 58 => {
                 // `38;5;N` and `38;2;R;G;B`; the colon form holds its own
-                // operands. The mode is read by value, as `applySgr` reads
-                // it, so the `05;1` of `38;05;1` goes with its color.
-                if (head.len == group.len) {
-                    const mode = std.fmt.parseUnsigned(u16, groups.peek() orelse "", 10) catch 0;
-                    color_operands = switch (mode) {
-                        5 => 2,
-                        2 => 4,
-                        else => 0,
-                    };
-                }
+                // operands, and one cut short takes only itself.
+                if (head.len == group.len) color_operands = theme.semicolonColorOperands(groups.rest());
                 continue;
             },
             else => {},
@@ -3970,6 +3963,25 @@ test "with colors off, raw bytes keep their text and emphasis and lose every col
     }
 }
 
+test "with colors off, a 38, 48, or 58 cut short takes only itself, as applySgr reads it" {
+    const cases = [_]struct { in: []const u8, out: []const u8 }{
+        .{ .in = "\x1b[58;2;1;2mx", .out = "\x1b[2;1;2mx" },
+        .{ .in = "\x1b[38;2;1;2mx", .out = "\x1b[2;1;2mx" },
+        .{ .in = "\x1b[48;2;1;2mx", .out = "\x1b[2;1;2mx" },
+        .{ .in = "\x1b[38;5mx", .out = "\x1b[5mx" },
+        // An empty operand is there, so `58;5;` takes it.
+        .{ .in = "\x1b[4;58;5;mx", .out = "\x1b[4mx" },
+        // An operand with a colon is no semicolon operand.
+        .{ .in = "\x1b[38;2;1:2;3;4mx", .out = "\x1b[2;1:2;3;4mx" },
+    };
+    for (cases) |case| {
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        _ = try writeRawStyles(&out.writer, .no_colors, case.in, case.in.len);
+        try testing.expectEqualStrings(case.out, out.written());
+    }
+}
+
 // From #6048's review (FXC-4316): an OSC 8 with no second `;` links
 // nothing on the terminal, but the neutral writer dropped it as a link.
 test "with styles off, an OSC 8 that the terminal reads as no link passes as any other sequence" {
@@ -3979,6 +3991,10 @@ test "with styles off, an OSC 8 that the terminal reads as no link passes as any
         .{ .in = "a\x1b]8;\x07b", .none = "a\x1b]8;\x07b" },
         .{ .in = "a\x1b]8;;https://a.example\x07b\x1b]8;;\x07c", .none = "abc" },
         .{ .in = "a\x1b]8;id=1;https://a.example/b;c\x1b\\b\x1b]8;;\x1b\\c", .none = "abc" },
+        // From #6516's deep review (FXC-4757): a whole OSC 8 that opens no
+        // link must not stop the links after it from being taken out.
+        .{ .in = "a\x1b]8;id=1\x07b\x1b]8;;https://a.example\x07c\x1b]8;;\x07d", .none = "a\x1b]8;id=1\x07bcd" },
+        .{ .in = "a\x1b]8;id=1\x1b\\b\x1b]8;;https://a.example\x1b\\c\x1b]8;;\x1b\\d", .none = "a\x1b]8;id=1\x1b\\bcd" },
     };
     for (cases) |case| {
         for ([_]RawStyles{ .none, .no_colors }) |styles| {

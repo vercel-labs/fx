@@ -74,6 +74,9 @@ pub const LateRest = struct {
     /// A quiet stall passed before the first byte of the event the decoder
     /// makes now: an Esc or a Ctrl+C in it is the person's.
     event_after_gap: bool = false,
+    /// A quiet stall passed before the last byte. When the decoder makes
+    /// that byte the first of an event of its own, the event takes it.
+    last_byte_after_gap: bool = false,
     /// When the last byte came, from the caller's clock.
     last_byte_ms: i64 = 0,
     /// Bytes that came since the last event the decoder made of them.
@@ -158,7 +161,8 @@ pub const LateRest = struct {
     /// A byte came at `now_ms`, before the decoder makes it into an event.
     pub fn noteByte(self: *LateRest, now_ms: i64) void {
         if (!self.active()) return;
-        if (self.undecided_bytes == 0) self.event_after_gap = now_ms - self.last_byte_ms >= paste_stall_ms;
+        self.last_byte_after_gap = now_ms - self.last_byte_ms >= paste_stall_ms;
+        if (self.undecided_bytes == 0) self.event_after_gap = self.last_byte_after_gap;
         self.last_byte_ms = @max(self.last_byte_ms, now_ms);
         self.undecided_bytes +|= 1;
     }
@@ -180,6 +184,7 @@ pub const LateRest = struct {
     /// as an event of its own.
     pub fn keepEventBeforeLastByte(self: *LateRest) void {
         self.undecided_bytes = @min(self.undecided_bytes, 1);
+        self.event_after_gap = self.last_byte_after_gap;
     }
 
     /// The decoder dropped every byte since the last event but the last one
@@ -189,6 +194,19 @@ pub const LateRest = struct {
         const dropped = self.undecided_bytes -| 1;
         self.dropped_bytes +|= dropped;
         self.undecided_bytes -= dropped;
+        self.event_after_gap = self.last_byte_after_gap;
+    }
+
+    /// How long the decoder may wait for the rest of an unfinished
+    /// sequence before it ends it, when it waits `escape_timeout_ms`
+    /// otherwise. After the late end marker, in its delivery, a sequence
+    /// that `may_start_paste` may be the start marker of the paste's next
+    /// block, which a read cut: it waits a stall's time, as a paste that
+    /// did not stall waits for its next block (`State.continuationStalled`),
+    /// so the block never runs as keys.
+    pub fn sequenceTimeoutMs(self: *const LateRest, may_start_paste: bool, escape_timeout_ms: i64) i64 {
+        if (!self.endsAtDelivery() or !may_start_paste) return escape_timeout_ms;
+        return @max(escape_timeout_ms, paste_stall_ms);
     }
 
     /// Whether no byte came for `paste_stall_ms` up to `now_ms`. A decision's
@@ -1589,6 +1607,50 @@ test "a late rest's next block takes every key until its own end marker or a can
     }
 }
 
+test "in a late rest's next block, an event whose first byte came right behind other bytes is no cancel, after a quiet gap too" {
+    var late: LateRest = .{};
+    late.begin(.decision_prompt, 0);
+    late.noteEndMarker();
+    try std.testing.expect(!late.noteStartMarker());
+    const gap = 10 + paste_stall_ms;
+    // After a gap, an unfinished sequence that a new Esc restarted: the new
+    // Esc came right behind it.
+    late.noteByte(gap);
+    late.noteByte(gap);
+    late.dropBeforeLastByte();
+    try std.testing.expect(!late.cancelActs());
+    late.dropEvent();
+    // After a gap, a bare Esc acts, and the byte it replays came right
+    // behind it.
+    late.noteByte(2 * gap);
+    late.noteByte(2 * gap);
+    try std.testing.expect(late.cancelActs());
+    late.keepEventBeforeLastByte();
+    try std.testing.expect(!late.cancelActs());
+    late.dropEvent();
+    // A restarting Esc that came after a gap of its own acts.
+    late.noteByte(3 * gap);
+    late.noteByte(4 * gap);
+    late.dropBeforeLastByte();
+    try std.testing.expect(late.cancelActs());
+    late.keepEvent();
+}
+
+test "after a late end marker, in its delivery, the cut start of a next block waits a stall's time, and nothing else waits longer" {
+    const escape_ms: i64 = 30;
+    var late: LateRest = .{};
+    try std.testing.expectEqual(escape_ms, late.sequenceTimeoutMs(true, escape_ms));
+    late.begin(.composer, 0);
+    // Before the end marker, a start marker starts a new paste.
+    try std.testing.expectEqual(escape_ms, late.sequenceTimeoutMs(true, escape_ms));
+    late.noteEndMarker();
+    try std.testing.expectEqual(paste_stall_ms, late.sequenceTimeoutMs(true, escape_ms));
+    try std.testing.expectEqual(escape_ms, late.sequenceTimeoutMs(false, escape_ms));
+    // Inside the next block, a start marker is pasted text.
+    try std.testing.expect(!late.noteStartMarker());
+    try std.testing.expectEqual(escape_ms, late.sequenceTimeoutMs(true, escape_ms));
+}
+
 test "a decision's hold ends only at its end marker's delivery or a new paste" {
     var late: LateRest = .{};
     for ([_]Owner{ .decision_prompt, .approval_amendment }) |owner| {
@@ -1904,6 +1966,63 @@ fn expectOwnerLawsOnInput(owner: Owner, buffer_limit: usize, input: []const u8) 
     try expectKeptBytesAccepted(owner, &ingested);
 }
 
+fn beginComposerPaste(state: *State, key_entry_held: bool) void {
+    state.begin(.composer, fuzz_composer_limit_bytes);
+    state.key_entry_held = key_entry_held;
+    state.noteStarted(0);
+}
+
+/// A held paste frames its bytes exactly as an open one, and no buffer ever
+/// holds one of them.
+fn expectHeldFramesAsOpen(held: *const State, open: *const State) !void {
+    try std.testing.expectEqual(@as(usize, 0), held.buffer.capacity);
+    try std.testing.expectEqual(open.boundary, held.boundary);
+    try std.testing.expectEqual(open.seen_bytes, held.seen_bytes);
+    try std.testing.expectEqual(open.carried_bytes, held.carried_bytes);
+    try std.testing.expectEqual(open.end_match_len, held.end_match_len);
+    try std.testing.expectEqual(open.continuation_match_len, held.continuation_match_len);
+    try std.testing.expectEqual(open.unsafe_suffix_bytes, held.unsafe_suffix_bytes);
+    try std.testing.expectEqual(open.settleDeliveryEpoch(), held.settleDeliveryEpoch());
+}
+
+/// A composer paste that began while a key entry held the composer
+/// (`key_entry_held`) may be the key: it keeps no byte, yet finds its end
+/// marker, settles, and stalls as any composer paste does.
+fn expectHeldComposerLawsOnInput(input: []const u8) !void {
+    const alloc = std.testing.allocator;
+
+    var empty: State = .{};
+    defer empty.deinit(alloc);
+    beginComposerPaste(&empty, true);
+    for (paste_end_marker) |byte| try empty.consumeByte(alloc, byte);
+    try std.testing.expectEqual(@as(usize, 0), empty.broughtBytes());
+    try std.testing.expectEqual(@as(usize, 0), empty.buffer.capacity);
+    try std.testing.expectEqual(BoundaryState.end_candidate, empty.boundary);
+
+    var held: State = .{};
+    defer held.deinit(alloc);
+    var open: State = .{};
+    defer open.deinit(alloc);
+    beginComposerPaste(&held, true);
+    beginComposerPaste(&open, false);
+    for (input) |byte| {
+        try held.consumeByte(alloc, byte);
+        try open.consumeByte(alloc, byte);
+        try expectHeldFramesAsOpen(&held, &open);
+    }
+    try expectOpenPasteStalls(&held);
+
+    var held_ingested: State = .{};
+    defer held_ingested.deinit(alloc);
+    var open_ingested: State = .{};
+    defer open_ingested.deinit(alloc);
+    beginComposerPaste(&held_ingested, true);
+    beginComposerPaste(&open_ingested, false);
+    try held_ingested.ingestDecodedSlice(alloc, input);
+    try open_ingested.ingestDecodedSlice(alloc, input);
+    try expectHeldFramesAsOpen(&held_ingested, &open_ingested);
+}
+
 fn fuzzPasteFraming(_: void, smith: *std.testing.Smith) anyerror!void {
     var input_buffer: [fuzz_input_bytes]u8 = undefined;
     const input = input_buffer[0..@intCast(smith.slice(&input_buffer))];
@@ -1914,6 +2033,7 @@ fn fuzzPasteFraming(_: void, smith: *std.testing.Smith) anyerror!void {
     }
     // A full key field has no room left.
     try expectOwnerLawsOnInput(.auth_picker, 0, input);
+    try expectHeldComposerLawsOnInput(input);
 }
 
 test "paste_framing keeps its laws on fuzzed bytes" {

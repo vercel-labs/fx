@@ -444,6 +444,18 @@ pub const Registry = struct {
         removed.deinit(self.alloc);
     }
 
+    /// Whether `child_id`'s worker request `worker_request_id` still waits
+    /// here with its note posted: its parent was told and has not answered.
+    pub fn waitsNoted(self: *Registry, child_id: []const u8, worker_request_id: u64) bool {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        for (self.bindings.items) |binding| {
+            if (binding.worker_request_id != worker_request_id or !std.mem.eql(u8, binding.child_id, child_id)) continue;
+            return binding.noted;
+        }
+        return false;
+    }
+
     /// Whether this root has at least one request waiting and every one of
     /// its requests has had its note posted. False for a request still being
     /// noted, so the fallback never counts one main was not told of.

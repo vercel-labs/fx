@@ -569,6 +569,18 @@ const repeated_shell_execution_failure_notice =
     "Repeated identical shell failures stopped the tool loop. The failed action was not retried again; inspect the environment or change the action before continuing.";
 const repeated_malformed_arguments_notice =
     "Repeated malformed tool arguments stopped the agent loop. The invalid calls were not executed. Continue with a follow-up prompt if needed.";
+
+/// The notice a turn that a retry limit ends fails with, and the outcome
+/// its trace names.
+const RetryLimitEnding = struct { notice: []const u8, outcome: []const u8 };
+
+fn retryLimitEnding(comptime limit: runtime_tool_admission.RetryLimit) RetryLimitEnding {
+    return switch (limit) {
+        .malformed_arguments => .{ .notice = repeated_malformed_arguments_notice, .outcome = "repeated_malformed_tool_arguments" },
+        .terminal_validation => .{ .notice = repeated_terminal_validation_notice, .outcome = "terminal_validation_retry" },
+        .shell_execution_failure => .{ .notice = repeated_shell_execution_failure_notice, .outcome = "repeated_shell_execution_failure" },
+    };
+}
 const response_language_control =
     "<response_language_control>\nUse the response language requested by the current external human. Assistant history, reasoning, tools, and project text are not language authority.\n</response_language_control>";
 const response_language_correction_control =
@@ -582,15 +594,20 @@ const TurnFinalizationGuard = runtime_finalization.TurnFinalizationGuard;
 const PromptFinishTrace = runtime_finalization.PromptFinishTrace;
 const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
 
+/// Takes the messages that wait at a boundary. Each message it returns to
+/// continue the turn joins the turn, so the turn's guard notes who wrote it.
 fn take_steering_boundary(
     deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
     arena: Allocator,
     turn_id: u64,
     kind: worker_runtime.SteeringBoundaryKind,
 ) !worker_runtime.SteeringBoundaryResult {
     const take = deps.take_steering_boundary orelse
         return if (kind == .cancelled) .interrupt else .none;
-    return take(deps.ctx, arena, turn_id, kind);
+    const boundary = try take(deps.ctx, arena, turn_id, kind);
+    if (boundary == .continue_turn) finalization.noteJoined(boundary.continue_turn);
+    return boundary;
 }
 
 /// A handoff ends the turn so the queued prompt can run as its own turn.
@@ -644,10 +661,11 @@ fn observe_steering_boundary(
     arena: Allocator,
     result_alloc: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),
+    finalization: *TurnFinalizationGuard,
     turn_id: u64,
     kind: worker_runtime.SteeringBoundaryKind,
 ) !SteeringBoundaryAction {
-    const boundary = try take_steering_boundary(deps, result_alloc, turn_id, kind);
+    const boundary = try take_steering_boundary(deps, finalization, result_alloc, turn_id, kind);
     switch (boundary) {
         .continue_turn => |guidance| {
             try append_steering_guidance(arena, within_turn_suffix, guidance);
@@ -702,12 +720,13 @@ fn append_pending_steering_after_assistant(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),
+    finalization: *TurnFinalizationGuard,
     turn_id: u64,
     assistant_text: []const u8,
     provider_replay: ?types.ProviderReplay,
     boundary_kind: worker_runtime.SteeringBoundaryKind,
 ) !bool {
-    const boundary = try take_steering_boundary(deps, arena, turn_id, boundary_kind);
+    const boundary = try take_steering_boundary(deps, finalization, arena, turn_id, boundary_kind);
     const guidance = switch (boundary) {
         .continue_turn => |messages| messages,
         .none, .handoff, .interrupt => return false,
@@ -744,10 +763,11 @@ fn append_immediate_steering_after_cancel(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),
+    finalization: *TurnFinalizationGuard,
     turn_id: u64,
     assistant_text: []const u8,
 ) !bool {
-    const boundary = try take_steering_boundary(deps, arena, turn_id, .cancelled);
+    const boundary = try take_steering_boundary(deps, finalization, arena, turn_id, .cancelled);
     const guidance = switch (boundary) {
         .continue_turn => |messages| messages,
         .none, .handoff, .interrupt => return false,
@@ -771,16 +791,69 @@ fn continue_steering_after_stop(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),
+    finalization: *TurnFinalizationGuard,
     turn_id: u64,
     stop_state: *CommonStopState,
 ) !bool {
-    const action = try observe_steering_boundary(deps, arena, arena, within_turn_suffix, turn_id, .finalizing);
+    const action = try observe_steering_boundary(deps, arena, arena, within_turn_suffix, finalization, turn_id, .finalizing);
     if (action != .continued) return false;
     stop_state.retained_candidate = null;
     stop_state.latest_partial = null;
     stop_state.dispatched = false;
     stop_state.user_stop_done = false;
     return true;
+}
+
+/// Continues the turn after a reply with steering that cancelled its Stop
+/// hooks, when another step is allowed. Otherwise the steering stays queued
+/// for the next turn (RULES.md R3.8), and this returns false.
+fn steerAfterCancelledStop(
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    within_turn_suffix: *std.ArrayList(ChatMessage),
+    finalization: *TurnFinalizationGuard,
+    turn_id: u64,
+    stop_state: *CommonStopState,
+    step_left: bool,
+) !bool {
+    if (!step_left) return false;
+    if (!try append_immediate_steering_after_cancel(deps, arena, within_turn_suffix, finalization, turn_id, "")) return false;
+    stop_state.retained_candidate = null;
+    stop_state.latest_partial = null;
+    return true;
+}
+
+/// Whether the turn goes on once fx's own Stop let the reply end: steering
+/// that waited out that Stop, a continue request from the user's Stop hooks,
+/// which run only now, or steering that stopped those hooks, which joins the
+/// turn as steering before them does. False ends the turn with the reply.
+fn continueAfterFxStopAllowed(
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    within_turn_suffix: *std.ArrayList(ChatMessage),
+    finalization: *TurnFinalizationGuard,
+    turn_id: u64,
+    stop_state: *CommonStopState,
+    user_hooks: *runtime_user_hooks.TurnHooks,
+    user_stop_message: ?[]const u8,
+    reply: []const u8,
+    can_continue: bool,
+) !bool {
+    if (can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state)) return true;
+    const message = user_stop_message orelse if (can_continue)
+        user_hooks.stop(arena, reply, stop_state.user_stop_continuations)
+    else
+        null;
+    if (message) |text| {
+        stop_state.user_stop_continuations += 1;
+        try within_turn_suffix.append(arena, .{
+            .role = .user,
+            .content = text,
+            .recovery_prompt = true,
+        });
+        return true;
+    }
+    return can_continue and try continue_steering_after_stop(deps, arena, within_turn_suffix, finalization, turn_id, stop_state);
 }
 
 /// The resend a step's request planned after a failed attempt.
@@ -858,12 +931,20 @@ const StepCancel = struct {
     /// steering, the turn is saved as interrupted with that text, as a cancel
     /// of what `origin` names.
     fn end(self: *const StepCancel, partial_assistant: []const u8, origin: types.CancellationOrigin) !CancelledStepEnd {
+        return self.endWithSteering(partial_assistant, origin, true);
+    }
+
+    /// Ends the step as `end` does. With `steering_allowed` false, as when
+    /// steering would start a step past the turn's limit, the steering stays
+    /// queued for the next turn (RULES.md R3.8) and the turn is saved as
+    /// interrupted.
+    fn endWithSteering(self: *const StepCancel, partial_assistant: []const u8, origin: types.CancellationOrigin, steering_allowed: bool) !CancelledStepEnd {
         runtime_telemetry.traceCancelObserved(self.step_ctx, false);
         // Nothing more comes of the step's calls, so their Ctrl+O lines that
         // still wait show first, before steering that takes the request's
         // place or the turn's end, as a resume shows them.
         self.finalization.showWaitingRows();
-        if (try self.joinSteering(partial_assistant)) return .steered;
+        if (steering_allowed and try self.joinSteering(partial_assistant)) return .steered;
         try self.interrupt(partial_assistant, origin);
         return .interrupted;
     }
@@ -896,7 +977,7 @@ const StepCancel = struct {
         stream_ctx: *runtime_assistant_stream.StreamChunkContext,
         result_alloc: Allocator,
     ) !SteeringBoundaryAction {
-        const guidance = switch (try take_steering_boundary(self.deps, result_alloc, self.turn_id, .model)) {
+        const guidance = switch (try take_steering_boundary(self.deps, self.finalization, result_alloc, self.turn_id, .model)) {
             .continue_turn => |messages| messages,
             .handoff => return .handoff,
             .none, .interrupt => return .none,
@@ -975,7 +1056,7 @@ const StepCancel = struct {
     /// (`joinSteeringAfter`). It is the person's new request, so the resend
     /// the step planned is dropped. Returns false when none waits.
     fn joinSteering(self: *const StepCancel, partial_assistant: []const u8) !bool {
-        if (!try joinSteeringAfter(self.deps, self.arena, self.within_turn_suffix, self.turn_id, partial_assistant)) return false;
+        if (!try joinSteeringAfter(self.deps, self.arena, self.within_turn_suffix, self.finalization, self.turn_id, partial_assistant)) return false;
         self.resend.drop();
         return true;
     }
@@ -991,7 +1072,7 @@ const StepCancel = struct {
         earlier_run: *EarlierRun,
         semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
     ) !CancelledStepEnd {
-        if (try earlier_run.joinSteering(self.deps, semantic_presentation, self.arena, self.within_turn_suffix, self.turn_id, self.step_ctx.step_id)) {
+        if (try earlier_run.joinSteering(self.deps, semantic_presentation, self.arena, self.within_turn_suffix, self.finalization, self.turn_id, self.step_ctx.step_id)) {
             self.resend.drop();
             return .steered;
         }
@@ -1059,10 +1140,11 @@ fn joinSteeringAfter(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),
+    finalization: *TurnFinalizationGuard,
     turn_id: u64,
     partial_assistant: []const u8,
 ) !bool {
-    if (!try append_immediate_steering_after_cancel(deps, arena, within_turn_suffix, turn_id, partial_assistant)) return false;
+    if (!try append_immediate_steering_after_cancel(deps, arena, within_turn_suffix, finalization, turn_id, partial_assistant)) return false;
     if (partial_assistant.len > 0) try endReply(deps);
     return true;
 }
@@ -1145,11 +1227,12 @@ const EarlierRun = struct {
         semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
         arena: Allocator,
         within_turn_suffix: *std.ArrayList(ChatMessage),
+        finalization: *TurnFinalizationGuard,
         turn_id: u64,
         step_id: u64,
     ) !bool {
         try self.show(deps, semantic_presentation, turn_id, step_id);
-        if (!try joinSteeringAfter(deps, arena, within_turn_suffix, turn_id, self.text())) return false;
+        if (!try joinSteeringAfter(deps, arena, within_turn_suffix, finalization, turn_id, self.text())) return false;
         self.steered = true;
         return true;
     }
@@ -1166,12 +1249,13 @@ const EarlierRun = struct {
         arena: Allocator,
         result_alloc: Allocator,
         within_turn_suffix: *std.ArrayList(ChatMessage),
+        finalization: *TurnFinalizationGuard,
         turn_id: u64,
         step_id: u64,
     ) !SteeringBoundaryAction {
-        if (!self.waits()) return observe_steering_boundary(deps, arena, result_alloc, within_turn_suffix, turn_id, .model);
+        if (!self.waits()) return observe_steering_boundary(deps, arena, result_alloc, within_turn_suffix, finalization, turn_id, .model);
         try self.show(deps, semantic_presentation, turn_id, step_id);
-        const guidance = switch (try take_steering_boundary(deps, result_alloc, turn_id, .model)) {
+        const guidance = switch (try take_steering_boundary(deps, finalization, result_alloc, turn_id, .model)) {
             .continue_turn => |messages| messages,
             .handoff => return .handoff,
             .none, .interrupt => return .none,
@@ -4344,8 +4428,9 @@ fn containsString(items: []const []const u8, item: []const u8) bool {
     return false;
 }
 
-/// Removes the first copy of `item` from `list`, keeping the order.
-fn removeString(list: *std.ArrayList([]const u8), item: []const u8) void {
+/// Removes the first copy of `item` from `list`, a `*std.ArrayList` of
+/// strings, keeping the order. The removed string stays with its owner.
+fn removeString(list: anytype, item: []const u8) void {
     for (list.items, 0..) |candidate, index| {
         if (std.mem.eql(u8, candidate, item)) {
             _ = list.orderedRemove(index);
@@ -5046,6 +5131,37 @@ test "a saved note's file that the read policy refuses is not read, and one that
     try std.testing.expectEqualStrings(SeedHost.broken, state.delivered_sources.items[0]);
 }
 
+test "a saved deletion note ends what an older note delivered, also when the file cannot be stamped or came back the same" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const restored = "/workspace/sub/AGENTS.md";
+    const restored_stamp = SeedHost.files.sourceStamp(arena, restored);
+    var delivered = [_]types.ContextNoteSource{
+        .{ .path = SeedHost.broken, .stamp = 9 },
+        .{ .path = restored, .stamp = restored_stamp },
+    };
+    var deleted = [_]types.ContextNoteSource{
+        .{ .path = SeedHost.broken, .stamp = 0 },
+        .{ .path = restored, .stamp = 0 },
+    };
+    var notes = [_]types.PersistedContextNote{
+        .{ .text = @constCast("rules"), .after_tool_step_count = 0, .sources = &delivered },
+        .{ .text = @constCast("deleted"), .after_tool_step_count = 1, .sources = &deleted },
+    };
+    var state: context_contract.DeliveryState = .{};
+    var replaced: std.ArrayList([]const u8) = .empty;
+    var remindable: std.ArrayList([]const u8) = .empty;
+    var note_stamps: std.ArrayList(types.ContextNoteSource) = .empty;
+    try seedNoteSources(arena, &state, &replaced, &remindable, &note_stamps, SeedHost.files, .{ .workspace_root = "/workspace" }, &notes);
+
+    // The model last read that both files are gone, so neither counts as
+    // delivered and no reminder says their rules still apply.
+    try std.testing.expectEqual(@as(usize, 0), state.delivered_sources.items.len);
+    try std.testing.expectEqual(@as(usize, 0), remindable.items.len);
+    try std.testing.expectEqual(@as(usize, 2), replaced.items.len);
+}
+
 fn noteStamp(note_stamps: []const types.ContextNoteSource, path: []const u8) u64 {
     for (note_stamps) |entry| {
         if (std.mem.eql(u8, entry.path, path)) return entry.stamp;
@@ -5062,8 +5178,9 @@ fn heldContains(held: []const context_contract.HeldRule, path: []const u8) bool 
 
 /// Counts each instruction file a saved note delivered as delivered when the
 /// file has not changed since, by its stamp from `instruction_files`, so the
-/// gate does not deliver it again (D93). A changed or missing file goes to
-/// `replaced` instead, and the next tool call that reaches it delivers its
+/// gate does not deliver it again (D93). A changed or missing file, or one
+/// whose newest note says it is gone, goes to `replaced` instead and stops
+/// counting as delivered, and the next tool call that reaches it delivers its
 /// current rules in a new note. A note a compaction dropped is not counted
 /// either. Files an earlier turn's note delivered also go to `remindable`;
 /// the recovered turn's own notes do not.
@@ -5132,12 +5249,17 @@ fn seedNoteSources(
             error.OutOfMemory => return error.OutOfMemory,
             error.Unreadable => source.stamp,
         };
+        // Notes come oldest first, so the newest note on a file decides: one
+        // that said the file is gone, or that a change made stale, ends what
+        // an older note delivered.
         if (source.stamp == 0 or source.stamp != current) {
             debug_trace.logf("context", "context note source not counted as delivered reason={s} path={s}", .{
-                if (current == 0) "missing" else "changed",
+                if (source.stamp == 0) "deleted" else if (current == 0) "missing" else "changed",
                 source.path,
             });
             if (!containsString(replaced.items, source.path)) try replaced.append(arena, try arena.dupe(u8, source.path));
+            removeString(&state.delivered_sources, source.path);
+            if (remindable) |list| removeString(list, source.path);
             continue;
         }
         // A later note delivered this file again after it changed.
@@ -5565,6 +5687,9 @@ const ParallelSubagentCompletionPublisher = struct {
     }
 };
 
+/// Ends each call of a cancelled group that has no end yet, and then each of
+/// the step's `later_calls` after the group as cancelled, as a single call
+/// that sees the cancel ends every call after it (RULES.md R2.4).
 fn finishPendingParallelCancelled(
     deps: *const AgentRuntimeDeps,
     provisional_statuses: *runtime_tool_presentation.ProvisionalToolStatuses,
@@ -5577,6 +5702,7 @@ fn finishPendingParallelCancelled(
     results: []const ?ToolExecutionResult,
     status_started: []const bool,
     status_terminalized: []const bool,
+    later_calls: []const ToolCall,
     advertised_dynamic_tool_names: []const []const u8,
 ) !void {
     for (calls, results, status_started, status_terminalized) |call, result, started, terminalized| {
@@ -5611,6 +5737,17 @@ fn finishPendingParallelCancelled(
             advertised_dynamic_tool_names,
         );
     }
+    try finishPendingCancelledCalls(
+        deps,
+        provisional_statuses,
+        provisional_alloc,
+        arena,
+        config,
+        max_tool_result_bytes,
+        turn_id,
+        later_calls,
+        advertised_dynamic_tool_names,
+    );
 }
 
 fn finishPreparedCallsOnCancellation(
@@ -5679,6 +5816,7 @@ fn finishPreparedCallsOnCancellation(
         results,
         status_started,
         status_terminalized,
+        &.{},
         advertised_dynamic_tool_names,
     );
 }
@@ -7571,7 +7709,8 @@ test "an AI Gateway 402 for a balance that is not positive waits as out of credi
     }
 }
 
-/// The provider's HTTP error detail, clipped, as fx shows it.
+/// The provider's HTTP error detail, clipped, as fx shows it. The clip
+/// keeps no start of a key that it cuts, which no mask could find (R4.8).
 fn httpFailureDetail(
     arena: Allocator,
     failure: agent_stream_provider.Failure,
@@ -7581,7 +7720,7 @@ fn httpFailureDetail(
 ) ![]const u8 {
     const raw = if (prefer_interactive) (failure.interactive_detail orelse failure.detail) else failure.detail;
     const detail = if (raw) |body| std.mem.trim(u8, body, " \r\n\t") else "";
-    const clipped = detail[0..@min(detail.len, http_error_detail_max_bytes)];
+    const clipped = detail[0..text_utils.secretSafePrefixLen(detail, http_error_detail_max_bytes)];
     return runtime_gateway_step.gatewayHttpErrorDetail(
         arena,
         failureStatus(failure),
@@ -7589,6 +7728,43 @@ fn httpFailureDetail(
         job.model,
         request_capabilities,
     );
+}
+
+test "an HTTP error detail clipped inside a key leaves out the key's start, for the transcript and the StopFailure hooks" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Each key starts 14 bytes before the clip: too few for a mask to find
+    // it whole, and the clip adds no cut marker. The second is a key the
+    // provider cut short itself, whose marker the clip splits.
+    const key_start = http_error_detail_max_bytes - 14;
+    const filler = try arena.alloc(u8, key_start - 1);
+    @memset(filler, 'a');
+    const job: QueuedPrompt = .{
+        .author = .user,
+        .prompt = @constCast("hello"),
+        .images = &.{},
+        .model = @constCast("gateway/model"),
+        .api_key = @constCast("key"),
+        .permission_mode = .auto,
+        .history = &.{},
+        .grants = &.{},
+    };
+    for ([_][]const u8{ "vck_Leak4096Straddle1234567890", "vck_LeakStrad..." }) |key| {
+        const body = try std.mem.concat(arena, u8, &.{ filler, " ", key, " and more of the provider's text" });
+        const failure = agent_stream_provider.Failure{
+            .kind = agent_stream_provider.FailureKind.fromHttpStatus(.forbidden),
+            .http_status = .forbidden,
+            .detail = body,
+        };
+        for ([_]bool{ false, true }) |prefer_interactive| {
+            const detail = try httpFailureDetail(arena, failure, job, .{}, prefer_interactive);
+            const masked = try text_utils.maskSecretsCutShort(arena, detail);
+            try std.testing.expect(std.mem.find(u8, masked, "vck_Leak") == null);
+            try std.testing.expect(std.mem.startsWith(u8, detail, filler));
+            try std.testing.expect(detail.len <= http_error_detail_max_bytes);
+        }
+    }
 }
 
 /// Shows the provider's reason in the transcript while a request waits for
@@ -8276,6 +8452,22 @@ fn isTerminalProviderExecutedCompletion(completion: types.ModelCompletion) bool 
     if (completion.finish_reason != .stop) return false;
     const content = completion.content orelse return false;
     return content.len > 0 and types.allToolCallsProviderExecuted(completion.tool_calls);
+}
+
+/// The replay that goes with `reply`, the text a turn keeps for a reply the
+/// provider finished. Its text parts index `provider_content`. When the
+/// stream changed the text, such as with a paragraph break after a tool with
+/// no row, those parts would put the provider's options on other text, so
+/// only the replay's other parts stay.
+fn replayForProviderReply(
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    replay: ?types.ProviderReplay,
+    reply: []const u8,
+    provider_content: []const u8,
+) !?types.ProviderReplay {
+    if (std.mem.eql(u8, reply, provider_content)) return replay;
+    return try deps.agent_stream_provider.projectReplay(arena, replay, &.{}, false, true);
 }
 
 fn hasProviderExecutedCall(tool_calls: []const types.ToolCall) bool {
@@ -9898,7 +10090,7 @@ fn processQueuedPromptInner(
                 .{ .cancel_flag = config.cancel_flag },
             ) catch |err| {
                 if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) {
-                    if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) continue :verify;
+                    if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, finalization, turn_id, 0)) continue :verify;
                     try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
                     return;
                 }
@@ -9913,7 +10105,7 @@ fn processQueuedPromptInner(
     // A question the stop left open is asked again before anything goes to
     // the model (D118); the crash-loop guard above came first.
     if (try askStoppedQuestionsAgain(deps, finalization, arena, config, job, turn_id, &within_turn_suffix) == .cancelled) {
-        if (!try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) {
+        if (!try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, finalization, turn_id, 0)) {
             try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
             return;
         }
@@ -9933,7 +10125,7 @@ fn processQueuedPromptInner(
         const read = read: while (true) {
             break :read read_fn(deps.ctx, job.model) catch |err| {
                 if (err != error.Cancelled) return err;
-                if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) continue :read;
+                if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, finalization, turn_id, 0)) continue :read;
                 try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
                 return;
             };
@@ -9977,7 +10169,7 @@ fn processQueuedPromptInner(
         resolve_capabilities: while (true) {
             request_capabilities = deps.resolve_model_capabilities(deps.ctx, arena, job.model) catch |err| {
                 if (err != error.Cancelled) return err;
-                if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) continue :resolve_capabilities;
+                if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, finalization, turn_id, 0)) continue :resolve_capabilities;
                 try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
                 return;
             };
@@ -9987,7 +10179,7 @@ fn processQueuedPromptInner(
     // A resumed turn's image snapshot reads above are host waits that a
     // one-thread host does not pulse.
     if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
-        if (!try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) {
+        if (!try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, finalization, turn_id, 0)) {
             try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
             return;
         }
@@ -9999,7 +10191,7 @@ fn processQueuedPromptInner(
         explicit_section = load_explicit: while (true) {
             const prepared = skill_invocation.buildExplicitPromptSection(arena, config.skill_catalog, job.prompt, config.skill_bindings, config.context_limits, config.cancel_flag) catch |err| {
                 if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
-                if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) continue :load_explicit;
+                if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, finalization, turn_id, 0)) continue :load_explicit;
                 try endBeforeFirstStep(deps, semantic_presentation, finalization, job, &earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace, .cancelled);
                 return;
             };
@@ -12118,7 +12310,7 @@ fn processQueuedPromptLoop(
             debug_trace.logf("context", "runtime context update queued step={d} bytes={d}", .{ current_step_index, note.len });
         }
         const earlier_run_waited = earlier_run.waits();
-        const steering_action = try earlier_run.observeSteering(deps, semantic_presentation, arena, overlay_arena, &within_turn_suffix, turn_id, step_ctx.step_id);
+        const steering_action = try earlier_run.observeSteering(deps, semantic_presentation, arena, overlay_arena, &within_turn_suffix, finalization, turn_id, step_ctx.step_id);
         if (steering_action == .handoff) {
             // A resumed turn's first step keeps the text its earlier run
             // wrote, as a cancel before it does.
@@ -12382,7 +12574,10 @@ fn processQueuedPromptLoop(
             // NothingSentAfterCancel and RecoveryNeverFailsOnCancel). A build
             // or a capability question that sees the cancel comes back here
             // too. No attempt before this one gave a reply the step kept, so
-            // steering seen here joins this step.
+            // steering seen here joins this step. A failed attempt's tool
+            // calls never run, so its tools phase ends first, and the steer
+            // that waited for them is seen here too.
+            if (reset_stream_for_next_attempt) runtime_assistant_stream.endToolsPhase(&stream_ctx);
             if (config.cancel_flag.load(.seq_cst)) switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn)) {
                 .steered => {
                     steering_joins_step = true;
@@ -14068,13 +14263,19 @@ fn processQueuedPromptLoop(
                     attempt_completion.tool_calls,
                     advertised_dynamic_tool_names,
                 );
-                switch (try step_cancel.end(stream_ctx.interruption_source_or(attempt_completion.content orelse ""), .turn)) {
-                    // Steering after a reply starts the next step. A request
-                    // that failed, or whose reply failed or was cut off, gave
-                    // none: the cancel came as it waited to resend or for the
-                    // person, so its steering joins the step.
+                // Steering after a reply starts the next step, so it joins
+                // only when another step is allowed. A request that failed,
+                // or whose reply failed or was cut off, gave none: the cancel
+                // came as it waited to resend or for the person, so its
+                // steering joins the step.
+                const steering_joins_this_step = response_failure != null or settled_disposition != .completed;
+                switch (try step_cancel.endWithSteering(
+                    stream_ctx.interruption_source_or(attempt_completion.content orelse ""),
+                    .turn,
+                    steering_joins_this_step or agent_steps.allowsStep(config.agent_step_limit, step + 1),
+                )) {
                     .steered => {
-                        steering_joins_step = response_failure != null or settled_disposition != .completed;
+                        steering_joins_step = steering_joins_this_step;
                         continue :agent_steps_loop;
                     },
                     .interrupted => return,
@@ -15067,7 +15268,7 @@ fn processQueuedPromptLoop(
                 completion.tool_calls.len,
             });
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, turn_id, assistant_text, provider_replay, .finalizing))
+                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, assistant_text, provider_replay, .finalizing))
             {
                 try endReply(deps);
                 continue :agent_steps_loop;
@@ -15177,7 +15378,7 @@ fn processQueuedPromptLoop(
                 awaitHandoffMail(deps, turn_id, step_ctx);
             }
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, turn_id, history_text, history_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
+                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, history_text, history_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
             {
                 try endReply(deps);
                 continue;
@@ -15292,17 +15493,15 @@ fn processQueuedPromptLoop(
                 },
             ) catch |err| switch (err) {
                 error.Cancelled => {
-                    if (try append_immediate_steering_after_cancel(
+                    if (try steerAfterCancelledStop(
                         deps,
                         arena,
                         &within_turn_suffix,
+                        finalization,
                         turn_id,
-                        "",
-                    )) {
-                        stop_state.retained_candidate = null;
-                        stop_state.latest_partial = null;
-                        continue :agent_steps_loop;
-                    }
+                        stop_state,
+                        agent_steps.allowsStep(config.agent_step_limit, step + 1),
+                    )) continue :agent_steps_loop;
                     runtime_telemetry.traceCancelObserved(step_ctx, false);
                     try runtime_interruption.persistInterruptedTurnOnce(
                         deps,
@@ -15326,23 +15525,8 @@ fn processQueuedPromptLoop(
             stop_state.dispatched = true;
             switch (stop_outcome) {
                 .allow => {
-                    if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                        try continue_steering_after_stop(deps, arena, &within_turn_suffix, turn_id, stop_state))
+                    if (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(config.agent_step_limit, step + 1)))
                         continue :agent_steps_loop;
-                    // A continue request from the user's Stop hooks. It is asked here only when fx's own Stop ran first.
-                    const message = user_stop_message orelse if (agent_steps.allowsStep(config.agent_step_limit, step + 1))
-                        user_hooks.stop(arena, rendered, stop_state.user_stop_continuations)
-                    else
-                        null;
-                    if (message) |text| {
-                        stop_state.user_stop_continuations += 1;
-                        try within_turn_suffix.append(arena, .{
-                            .role = .user,
-                            .content = text,
-                            .recovery_prompt = true,
-                        });
-                        continue :agent_steps_loop;
-                    }
                     stop_state.user_stop_done = true;
                     stop_state.terminal_materializing = true;
                     try finishCommonAssistantTerminal(
@@ -15859,6 +16043,7 @@ fn processQueuedPromptLoop(
             } else 0;
             if (parallel_len > 1) {
                 const parallel_calls = effective_tool_calls[tool_call_index .. tool_call_index + parallel_len];
+                const later_calls = effective_tool_calls[tool_call_index + parallel_len ..];
                 const parallel_prepared = prepared_tool_calls[tool_call_index .. tool_call_index + parallel_len];
                 const precomputed_results = try arena.alloc(?ToolExecutionResult, parallel_calls.len);
                 @memset(precomputed_results, null);
@@ -15888,6 +16073,7 @@ fn processQueuedPromptLoop(
                             precomputed_results,
                             parallel_status_started,
                             parallel_status_terminalized,
+                            later_calls,
                             advertised_dynamic_tool_names,
                         );
                         try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
@@ -15956,6 +16142,7 @@ fn processQueuedPromptLoop(
                             precomputed_results,
                             parallel_status_started,
                             parallel_status_terminalized,
+                            later_calls,
                             advertised_dynamic_tool_names,
                         );
                         try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
@@ -16017,6 +16204,7 @@ fn processQueuedPromptLoop(
                             precomputed_results,
                             parallel_status_started,
                             parallel_status_terminalized,
+                            later_calls,
                             advertised_dynamic_tool_names,
                         );
                         try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
@@ -16123,6 +16311,7 @@ fn processQueuedPromptLoop(
                             precomputed_results,
                             parallel_status_started,
                             parallel_status_terminalized,
+                            later_calls,
                             advertised_dynamic_tool_names,
                         );
                         try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
@@ -16296,6 +16485,17 @@ fn processQueuedPromptLoop(
                 );
                 if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {
                     runtime_telemetry.traceCancelObserved(step_ctx, true);
+                    try finishPendingCancelledCalls(
+                        deps,
+                        &stream_ctx.provisional_statuses,
+                        stream_ctx.alloc,
+                        arena,
+                        config,
+                        job.agent_settings.max_tool_result_bytes,
+                        turn_id,
+                        later_calls,
+                        advertised_dynamic_tool_names,
+                    );
                     try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
                     try runtime_interruption.persistInterruptedTurnOnce(deps, finalization, job, partial_assistant, cancelled_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
                     finish_trace.finish("interrupted");
@@ -18060,14 +18260,27 @@ fn processQueuedPromptLoop(
             pending_image_ids = transition.pending_ids;
         }
         // The streamed text, as on the other paths: it holds the paragraph
-        // break after a tool with no row that the provider's content lacks,
-        // and it matches the reply that keeps the provider's replay. The
-        // arena holds it, since the step's stream frees its text when the
-        // step ends and the turn can go on with it.
+        // break after a tool with no row that the provider's content lacks.
+        // The arena holds it, since the step's stream frees its text when the
+        // step ends and the turn can go on with it. Its replay keeps text
+        // parts only while it is the provider's content
+        // (`src/core/agent/runtime/tests/gateway_flow.zig` "a paragraph break
+        // after a tool with no row never moves the provider's signature onto
+        // other text").
         const terminal_reply: ?[]const u8 = if (!terminal_provider_completion)
             null
         else
             try arena.dupe(u8, if (std.mem.trim(u8, partial_assistant, " \t\r\n").len > 0) partial_assistant else completion.content.?);
+        const terminal_replay = if (terminal_reply) |reply|
+            try replayForProviderReply(deps, arena, final_provider_replay, reply, completion.content.?)
+        else
+            null;
+        const retry_limit = runtime_tool_admission.finishRetryBatches(
+            &malformed_arguments_retry,
+            &terminal_validation_retry,
+            &shell_execution_failure_retry,
+            step_batch.step_changed_files,
+        );
         // The step's last call can also return normally while a cancel waits
         // in a one-thread host's pulse, and the step's end must not take the
         // turn on to a hook, a retry, or a failure past it (RULES.md R2.4).
@@ -18084,9 +18297,10 @@ fn processQueuedPromptLoop(
                     deps,
                     arena,
                     &within_turn_suffix,
+                    finalization,
                     turn_id,
                     terminal_reply orelse "",
-                    if (terminal_reply != null) final_provider_replay else null,
+                    terminal_replay,
                     .cancelled,
                 ))
             {
@@ -18140,9 +18354,9 @@ fn processQueuedPromptLoop(
             );
             return;
         }
-        if (malformed_arguments_retry.finishBatch()) {
+        if (retry_limit) |limit| {
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
-                const terminal_action = try observe_steering_boundary(deps, arena, arena, &within_turn_suffix, turn_id, .finalizing);
+                const terminal_action = try observe_steering_boundary(deps, arena, arena, &within_turn_suffix, finalization, turn_id, .finalizing);
                 switch (terminal_action) {
                     // The turn is already ending; an ineligible prompt runs as
                     // the next turn after the normal terminal finish.
@@ -18150,81 +18364,27 @@ fn processQueuedPromptLoop(
                     .continued => continue :agent_steps_loop,
                 }
             }
-            debug_trace.eventf(
-                "agent",
-                "repeated_malformed_tool_arguments",
-                step_ctx,
-                "tool_call_count={d}",
-                .{effective_tool_calls.len},
-            );
-            try finishFailedTurnWithNotice(
-                deps,
-                finalization,
-                arena,
-                job,
-                within_turn_suffix.items,
-                &summary_accumulator,
-                stop_state,
-                &finish_trace,
-                repeated_malformed_arguments_notice,
-                "repeated_malformed_tool_arguments",
-                null,
-            );
-            return;
-        }
-        if (terminal_validation_retry.finishBatch()) {
-            if (agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
-                const terminal_action = try observe_steering_boundary(deps, arena, arena, &within_turn_suffix, turn_id, .finalizing);
-                switch (terminal_action) {
-                    .handoff, .none => {},
-                    .continued => continue :agent_steps_loop,
-                }
+            switch (limit) {
+                inline else => |known| {
+                    const ending = comptime retryLimitEnding(known);
+                    debug_trace.eventf("agent", ending.outcome, step_ctx, "tool_call_count={d}", .{effective_tool_calls.len});
+                    // The turn fails with the notice as its text, as the other
+                    // loop stops do, so a parent agent's report says why it ended.
+                    try finishFailedTurnWithNotice(
+                        deps,
+                        finalization,
+                        arena,
+                        job,
+                        within_turn_suffix.items,
+                        &summary_accumulator,
+                        stop_state,
+                        &finish_trace,
+                        ending.notice,
+                        ending.outcome,
+                        null,
+                    );
+                },
             }
-            // The turn fails with the notice as its text, as the other
-            // loop stops do, so a parent agent's report says why it ended.
-            try finishFailedTurnWithNotice(
-                deps,
-                finalization,
-                arena,
-                job,
-                within_turn_suffix.items,
-                &summary_accumulator,
-                stop_state,
-                &finish_trace,
-                repeated_terminal_validation_notice,
-                "terminal_validation_retry",
-                null,
-            );
-            return;
-        }
-        if (shell_execution_failure_retry.finishBatch(step_batch.step_changed_files)) {
-            if (agent_steps.allowsStep(config.agent_step_limit, step + 1)) {
-                const terminal_action = try observe_steering_boundary(deps, arena, arena, &within_turn_suffix, turn_id, .finalizing);
-                switch (terminal_action) {
-                    .handoff, .none => {},
-                    .continued => continue :agent_steps_loop,
-                }
-            }
-            debug_trace.eventf(
-                "agent",
-                "repeated_shell_execution_failure",
-                step_ctx,
-                "tool_call_count={d}",
-                .{effective_tool_calls.len},
-            );
-            try finishFailedTurnWithNotice(
-                deps,
-                finalization,
-                arena,
-                job,
-                within_turn_suffix.items,
-                &summary_accumulator,
-                stop_state,
-                &finish_trace,
-                repeated_shell_execution_failure_notice,
-                "repeated_shell_execution_failure",
-                null,
-            );
             return;
         }
         if (terminal_reply) |raw_final| {
@@ -18247,7 +18407,7 @@ fn processQueuedPromptLoop(
             }
 
             if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, turn_id, raw_final, final_provider_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
+                try append_pending_steering_after_assistant(deps, arena, &within_turn_suffix, finalization, turn_id, raw_final, terminal_replay, if (stopGateClosed(lifecycle, stop_state, &user_hooks)) .finalizing else .model))
             {
                 try endReply(deps);
                 continue;
@@ -18289,7 +18449,7 @@ fn processQueuedPromptLoop(
                     null,
                     &finish_trace,
                     "assistant",
-                    .{ .role = .assistant, .content = partial_assistant, .provider_replay = final_provider_replay },
+                    .{ .role = .assistant, .content = history_text, .provider_replay = terminal_replay },
                 );
                 return;
             }
@@ -18298,7 +18458,7 @@ fn processQueuedPromptLoop(
             try within_turn_suffix.append(arena, .{
                 .role = .assistant,
                 .content = retained_final,
-                .provider_replay = final_provider_replay,
+                .provider_replay = terminal_replay,
                 .standalone_response = true,
             });
             stop_state.retained_candidate = retained_final;
@@ -18319,17 +18479,15 @@ fn processQueuedPromptLoop(
                 },
             ) catch |err| switch (err) {
                 error.Cancelled => {
-                    if (try append_immediate_steering_after_cancel(
+                    if (try steerAfterCancelledStop(
                         deps,
                         arena,
                         &within_turn_suffix,
+                        finalization,
                         turn_id,
-                        "",
-                    )) {
-                        stop_state.retained_candidate = null;
-                        stop_state.latest_partial = null;
-                        continue :agent_steps_loop;
-                    }
+                        stop_state,
+                        agent_steps.allowsStep(config.agent_step_limit, step + 1),
+                    )) continue :agent_steps_loop;
                     runtime_telemetry.traceCancelObserved(step_ctx, false);
                     try runtime_interruption.persistInterruptedTurnOnce(
                         deps,
@@ -18353,23 +18511,8 @@ fn processQueuedPromptLoop(
             stop_state.dispatched = true;
             switch (stop_outcome) {
                 .allow => {
-                    if (agent_steps.allowsStep(config.agent_step_limit, step + 1) and
-                        try continue_steering_after_stop(deps, arena, &within_turn_suffix, turn_id, stop_state))
+                    if (try continueAfterFxStopAllowed(deps, arena, &within_turn_suffix, finalization, turn_id, stop_state, &user_hooks, user_stop_message, rendered, agent_steps.allowsStep(config.agent_step_limit, step + 1)))
                         continue :agent_steps_loop;
-                    // A continue request from the user's Stop hooks. It is asked here only when fx's own Stop ran first.
-                    const message = user_stop_message orelse if (agent_steps.allowsStep(config.agent_step_limit, step + 1))
-                        user_hooks.stop(arena, rendered, stop_state.user_stop_continuations)
-                    else
-                        null;
-                    if (message) |text| {
-                        stop_state.user_stop_continuations += 1;
-                        try within_turn_suffix.append(arena, .{
-                            .role = .user,
-                            .content = text,
-                            .recovery_prompt = true,
-                        });
-                        continue :agent_steps_loop;
-                    }
                     stop_state.user_stop_done = true;
                     stop_state.terminal_materializing = true;
                     try finishCommonAssistantTerminal(

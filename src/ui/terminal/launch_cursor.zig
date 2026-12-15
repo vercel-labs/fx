@@ -466,7 +466,7 @@ test "keys that fill the hold end the wait, and every key read is held" {
 }
 
 test "only a wait that stops at a full hold leaves the terminal owing the answer" {
-    for ([_]Miss{ .not_asked, .no_answer, .hold_full, .terminal_closed }) |miss| {
+    for (std.enums.values(Miss)) |miss| {
         var launch: LaunchCursor = .{};
         launch.noteAsked(0);
         launch.giveUp(miss);

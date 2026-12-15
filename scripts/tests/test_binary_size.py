@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,6 +15,7 @@ from scripts.tests.workflow_text import (
     first_code_line,
     has_line,
     permissions_entries,
+    run_script,
     step_index,
     workflow_job,
     workflow_step,
@@ -461,6 +464,80 @@ class ActionStepTests(unittest.TestCase):
         doc = "    - name: Doc\n      run: |\n        - name: Smoke\n"
         step = "    - name: Smoke\n      run: fx --version\n"
         self.assertEqual(step, action_step(f"runs:\n  steps:\n{doc}{step}", "Smoke"))
+
+
+COMPARE_STEP = "Compare binary sizes"
+# macOS runners run `shell: bash` steps with /bin/bash 3.2, where "${a[@]}" of
+# an empty array is an unbound variable under `set -u`. Only the guarded form
+# expands to nothing there.
+UNGUARDED_ARRAY = re.compile(r"\$\{\w+\[@\]\}")
+GUARDED_ARRAY = re.compile(r"\$\{(\w+)\[@\]\+\"\$\{\1\[@\]\}\"\}")
+FAKE_PYTHON = "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"$ARGS_FILE\"\n"
+
+
+def bash_shells() -> list[str]:
+    """Each distinct bash to run a step's script with: the one on PATH and
+    /bin/bash, which on a Mac is the 3.2 that macOS runners use."""
+    shells: dict[str, str] = {}
+    for shell in (shutil.which("bash"), "/bin/bash"):
+        if shell is not None and pathlib.Path(shell).is_file():
+            shells.setdefault(str(pathlib.Path(shell).resolve()), shell)
+    return list(shells.values())
+
+
+def run_compare_step(shell: str, tmp: pathlib.Path, event: str, label: str, changed_files: str) -> list[str]:
+    """Runs the action's comparison script with `shell` and a fake python3,
+    and returns the arguments the script passed to it."""
+    script = run_script(action_step(REPORT_ACTION_PATH.read_text(encoding="utf-8"), COMPARE_STEP), "      ")
+    bin_dir = tmp / "bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "python3"
+    fake.write_text(FAKE_PYTHON, encoding="utf-8")
+    fake.chmod(0o755)
+    args_file = tmp / "args"
+    env = {
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+        "ARGS_FILE": str(args_file),
+        "RUNNER_TEMP": str(tmp),
+        "GITHUB_OUTPUT": str(tmp / "output"),
+        "GITHUB_STEP_SUMMARY": str(tmp / "summary"),
+        "BASE_SHA": "base",
+        "HEAD_SHA": "head",
+        "TARGET": "x86_64-macos",
+        "EVENT_NAME": event,
+        "GROWTH_LABEL": label,
+        "CHANGED_FILES": changed_files,
+        "CEILINGS_PATH": "scripts/binary-size-ceilings.json",
+    }
+    result = subprocess.run([shell, "-c", script], env=env, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise AssertionError(f"{shell} exited {result.returncode}: {result.stderr}")
+    return args_file.read_text(encoding="utf-8").split("\0")[:-1]
+
+
+class CompareStepShellTests(unittest.TestCase):
+    def test_array_expansions_are_guarded_for_macos_bash(self) -> None:
+        action = REPORT_ACTION_PATH.read_text(encoding="utf-8")
+        script = run_script(action_step(action, COMPARE_STEP), "      ")
+        unguarded = UNGUARDED_ARRAY.findall(GUARDED_ARRAY.sub("", script))
+        self.assertEqual([], unguarded, 'write ${name[@]+"${name[@]}"} for macOS bash 3.2')
+
+    def test_push_without_extra_arguments_runs_in_every_bash(self) -> None:
+        for shell in bash_shells():
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory(prefix="fx-binary-size-") as tmp:
+                args = run_compare_step(shell, pathlib.Path(tmp), "push", "false", "")
+                self.assertEqual(["-m", "scripts.binary_size"], args[:2])
+                self.assertNotIn("--growth-label", args)
+                self.assertNotIn("--changed-files", args)
+                self.assertEqual("--output-json", args[args.index("push") + 1])
+
+    def test_pull_request_passes_the_label_and_the_changed_files(self) -> None:
+        for shell in bash_shells():
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory(prefix="fx-binary-size-") as tmp:
+                changed = str(pathlib.Path(tmp) / "changed files.txt")
+                args = run_compare_step(shell, pathlib.Path(tmp), "pull_request", "true", changed)
+                at = args.index("pull_request") + 1
+                self.assertEqual(["--growth-label", "--changed-files", changed, "--output-json"], args[at : at + 4])
 
 
 class BinarySizeWorkflowTests(unittest.TestCase):
