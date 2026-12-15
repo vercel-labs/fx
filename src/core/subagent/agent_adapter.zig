@@ -179,6 +179,9 @@ const Context = struct {
             .agent = self.turn.child_name,
         };
         result.agent_trace = .{ .kind = .subagent, .parent_session_id = self.admission.parent_id };
+        if (childProfile(self.turn.live_authority, self.turn.child_id)) |profile| {
+            result.profile_allows_skill = profiles.allowsTool(profile, "skill", self.config.toolbox_behind);
+        }
         // Never the parent's: the child's commands act for the child.
         result.mcp_call_agent = if (self.mcp_call.id != 0)
             .{ .context = @ptrCast(self), .id = self.mcp_call.id, .open_fn = openMcpCall }

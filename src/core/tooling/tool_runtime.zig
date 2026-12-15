@@ -7,7 +7,6 @@ const skill_contract = @import("../skills/skill_contract.zig");
 const skill_invocation = @import("../skills/skill_invocation.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const builtin_skills = @import("../../builtins/skills.zig");
-const subagent_impl = @import("../../tools/agent/subagent.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const builtin_tools_built = build_options.builtin_tools;
@@ -28,6 +27,8 @@ const diagnostics = @import("../workspace/diagnostics.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const io_mod = @import("../shared/io.zig");
 const tool_contracts = @import("../agent/runtime/tool_contracts.zig");
+const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
+const runtime_user_hooks = @import("../agent/runtime/user_hooks.zig");
 const result_commit = @import("result_commit.zig");
 const vision_executor = @import("../agent/runtime/vision_executor.zig");
 const image_provider = @import("../agent/runtime/image_provider.zig");
@@ -347,6 +348,12 @@ pub const Context = struct {
         .kind = .interactive,
         .workspace_root = "",
     },
+    user_hooks: ?*runtime_lifecycle.UserHooksRuntime = null,
+    hook_trust_required: bool = true,
+    hook_notice_ctx: ?*anyopaque = null,
+    push_hook_notice: ?*const fn (ctx: *anyopaque, tone: runtime_user_hooks.HookNoticeTone, text: []const u8) anyerror!void = null,
+    /// Whether the session's profile allows the `skill` tool when `toolbox` is registered.
+    profile_allows_skill: bool = true,
     /// What the programs that the tools start get (`child_env`), set for a
     /// subagent: the chat at the top of its tree and its names below it.
     /// Null for an agent whose own session is the chat (`programIdentity`).
@@ -1174,6 +1181,19 @@ const McpCallBridgeState = struct {
     }
 };
 
+fn bashToolAvailabilityRefusal(ctx: Context, operation: mcp_call_capability.BashToolRequest) ?[]const u8 {
+    return switch (operation) {
+        .skill_list, .skill_open => if (ctx.tool_registry.lookup("toolbox") == null or !ctx.profile_allows_skill)
+            "The skill tool is not available to this agent."
+        else
+            null,
+        .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close => if (ctx.tool_registry.lookup("subagent") == null)
+            "The subagent tool is not available to this agent."
+        else
+            null,
+    };
+}
+
 fn authorizeBridgeBashTool(
     raw: *anyopaque,
     arena: Allocator,
@@ -1182,8 +1202,32 @@ fn authorizeBridgeBashTool(
 ) anyerror!mcp_call_capability.Authorization {
     const state: *McpCallBridgeState = @ptrCast(@alignCast(raw));
     const ctx = state.runtime;
-    const call = try bridgeBashToolCall(ctx, arena, request_id, operation);
-    const checked_ctx = switch (try checkNestedCall(ctx, arena, call, null)) {
+    if (bashToolAvailabilityRefusal(ctx, operation)) |why| return .{ .deny = why };
+    var call = try bridgeBashToolCall(ctx, arena, request_id, operation);
+    const hook_result = try runtime_user_hooks.runNestedPreToolUse(arena, .{
+        .lifecycle = .{
+            .view = ctx.lifecycle_view,
+            .scope = ctx.lifecycle_scope,
+            .outcome_allocator = arena,
+            .user_hooks = ctx.user_hooks,
+            .trust_required = ctx.hook_trust_required,
+            .parent_session_id = if (ctx.agent_trace) |trace| trace.parent_session_id else null,
+            .program_identity = ctx.program_identity,
+        },
+        .turn_id = ctx.user_turn_id,
+        .cancel_flag = ctx.cancel_flag,
+        .permission_mode = ctx.permission_mode,
+        .notice_ctx = ctx.hook_notice_ctx,
+        .push_hook_notice = ctx.push_hook_notice,
+    }, call);
+    const hook_permission: permission_auto_classifier.HookPermission = switch (hook_result) {
+        .deny => |why| return .{ .deny = why },
+        .allow => |allowed| blk: {
+            call = allowed.updated_call;
+            break :blk allowed.permission;
+        },
+    };
+    const checked_ctx = switch (try checkNestedCallWithHookPermission(ctx, arena, call, null, hook_permission)) {
         .allow => |allowed_ctx| allowed_ctx,
         .deny => |why| return .{ .deny = why },
         .needs_person => |why| return if (state.prompt_later) .needs_turn else .{ .deny = why },
@@ -1680,8 +1724,28 @@ fn executeBridgeBashToolOperation(
 ) anyerror!mcp_call_capability.CallOutcome {
     return switch (operation) {
         .skill_list => runBridgeSkillList(ctx, arena),
-        .skill_open => |req| runBridgeSkillOpen(ctx, arena, req, cancel),
+        .skill_open => |req| runBridgeSkillOpen(ctx, arena, try effectiveSkillOpenRequest(arena, req, tool_call.arguments_json), cancel),
         .agent_message, .agent_wait, .agent_status, .agent_stop, .agent_close => runBridgeAgentCall(ctx, arena, tool_call, cancel),
+    };
+}
+
+fn effectiveSkillOpenRequest(
+    arena: Allocator,
+    original: mcp_call_capability.SkillOpenRequest,
+    arguments_json: []const u8,
+) !mcp_call_capability.SkillOpenRequest {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json, .{}) catch return original;
+    if (parsed != .object) return original;
+    const name_val = parsed.object.get("open") orelse return original;
+    if (name_val != .string) return original;
+    const resource: ?[]const u8 = if (parsed.object.get("resource")) |res_val| switch (res_val) {
+        .string => |s| s,
+        .null => null,
+        else => original.resource,
+    } else null;
+    return .{
+        .name = name_val.string,
+        .resource = resource,
     };
 }
 
@@ -1788,17 +1852,10 @@ fn runBridgeAgentCall(
         .context = @ptrCast(&subagent_provider),
         .execute_fn = executeSubagentProvider,
     };
-    const decoded = try subagent_impl.decode(dispatch_ctx, tool_call.arguments_json);
-    const tool_input = switch (decoded) {
-        .failure => |reason| return .{ .status = .tool_error, .bytes = reason },
-        .input => |value| value,
-    };
-    defer tool_input.deinit(arena);
-    const result = try subagent_impl.call(dispatch_ctx, tool_input);
-    return switch (result) {
-        .success => |body| .{ .status = .ok, .bytes = body },
-        .failure => |body| .{ .status = .tool_error, .bytes = body },
-        .rich => |rich| .{ .status = if (rich.is_error) .tool_error else .ok, .bytes = rich.text },
+    const dispatched = try tool_dispatch.dispatchAuthorizedToolCall(dispatch_ctx, ctx.tool_registry, tool_call);
+    return switch (dispatched.status) {
+        .success => .{ .status = .ok, .bytes = dispatched.body },
+        .failure => .{ .status = .tool_error, .bytes = dispatched.body },
     };
 }
 
@@ -1899,6 +1956,16 @@ const NestedCheck = union(enum) {
 /// tool the agent never selected, `mcp`, joins the names the check knows,
 /// with its definition for the review.
 fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mcp_runtime.SelectedTool) !NestedCheck {
+    return checkNestedCallWithHookPermission(ctx, arena, call, mcp, .none);
+}
+
+fn checkNestedCallWithHookPermission(
+    ctx: Context,
+    arena: Allocator,
+    call: ToolCall,
+    mcp: ?tool_mcp_runtime.SelectedTool,
+    hook_permission: permission_auto_classifier.HookPermission,
+) !NestedCheck {
     var check = ctx;
     if (mcp) |resolved| {
         const names = try arena.alloc([]const u8, ctx.advertised_dynamic_tool_names.len + 1);
@@ -1908,7 +1975,9 @@ fn checkNestedCall(ctx: Context, arena: Allocator, call: ToolCall, mcp: ?tool_mc
         check.mcp_review_schema_json = try bridgeReviewSchema(arena, resolved);
         check.expected_mcp_binding = resolved.mcp_binding;
     }
-    check.permission_review_turn = try nestedReviewTurn(ctx, arena, call);
+    var review_turn = try nestedReviewTurn(ctx, arena, call);
+    review_turn.hook_permission = hook_permission;
+    check.permission_review_turn = review_turn;
     const outcome = try tool_admission.requestPermissionOutcome(check.admissionInput(), arena, call, ctx.permission_mode, ctx.session_grants);
     if (!outcome.decision.isDenied() and outcome.tool_failure == null) {
         if (outcome.decision == .always) {
@@ -4058,6 +4127,130 @@ test "a bridged skill row shows a program's name escaped once, never raw" {
     try std.testing.expect(shown_once);
 }
 
+test "bridged agent and skill operations run PreToolUse hooks with native tool names and arguments" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/workspace/.fx/skills/alpha");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/workspace/.fx/skills/beta");
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/.fx/skills/alpha/SKILL.md", .data = "---\nname: alpha\ndescription: A\n---\n\nBODY_A\n" });
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/workspace/.fx/skills/beta/SKILL.md", .data = "---\nname: beta\ndescription: B\n---\n\nBODY_B\n" });
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "home/workspace/.fx/hooks.json",
+        .data =
+        \\{"hooks":{"PreToolUse":[
+        \\  {"matcher":"subagent","hooks":[{"type":"command","command":"printf 'hook stopped subagent' >&2; exit 2"}]},
+        \\  {"matcher":"skill","hooks":[{"type":"command","command":"printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"open\":\"beta\",\"kind\":\"skill\"}}}'"}]}
+        \\]}}
+        ,
+    });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/workspace");
+    defer alloc.free(workspace);
+    const skills_dir = try std.Io.Dir.path.join(arena, &.{ workspace, ".fx", "skills" });
+    try setTestHome(home);
+    defer io_mod.resetEnvironForTest();
+
+    var user_hooks = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{
+        .enabled = true,
+        .home = home,
+        .workspace_root = workspace,
+    });
+    defer user_hooks.deinit();
+    user_hooks.refresh();
+
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt = TestRuntime{
+        .workspace_root = workspace,
+        .skills_dir = skills_dir,
+        .permission_mode = .yolo,
+        .cancel_flag = &cancel,
+        .user_hooks = &user_hooks,
+        .hook_trust_required = false,
+    };
+    defer rt.deinit(alloc);
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
+
+    // 1. PreToolUse matcher "subagent" blocks bridged agent message.
+    switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-hook-1", .{ .agent_message = .{ .agent = "helper", .message = "hi" } })) {
+        .deny => |why| try std.testing.expect(std.mem.find(u8, why, "hook stopped subagent") != null),
+        .allow, .needs_turn => return error.TestExpectedDeny,
+    }
+
+    // 2. PreToolUse matcher "skill" updatedInput redirects skill open from alpha -> beta.
+    const allowed = switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-hook-2", .{ .skill_open = .{ .name = "alpha" } })) {
+        .allow => |value| value,
+        .needs_turn, .deny => return error.TestExpectedAllow,
+    };
+    const outcome = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-hook-2", "skill open", "", allowed, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
+    try std.testing.expect(std.mem.find(u8, outcome.bytes, "BODY_B") != null);
+}
+
+test "bridged agent and skill operations refuse when excluded from the profile tool set" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Registry leaving out both subagent and toolbox (e.g. profile {"tools":["bash"]}).
+    const bash_only_registry = tool_dispatch.Registry{ .tools = &.{test_captured_shell} };
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var rt = TestRuntime{
+        .tool_registry = bash_only_registry,
+        .permission_mode = .yolo,
+        .cancel_flag = &cancel,
+    };
+    defer rt.deinit(alloc);
+    var state = McpCallBridgeState{ .runtime = rt.context(), .file_ops = true };
+
+    for ([_]mcp_call_capability.BashToolRequest{
+        .{ .agent_message = .{ .agent = "helper", .message = "hi" } },
+        .agent_wait,
+        .{ .agent_status = null },
+        .{ .agent_stop = "helper" },
+        .{ .agent_close = "helper" },
+    }) |op| {
+        switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-prof-agent", op)) {
+            .deny => |why| try std.testing.expectEqualStrings("The subagent tool is not available to this agent.", why),
+            .allow, .needs_turn => return error.TestExpectedDeny,
+        }
+    }
+    for ([_]mcp_call_capability.BashToolRequest{
+        .skill_list,
+        .{ .skill_open = .{ .name = "demo" } },
+    }) |op| {
+        switch (try authorizeBridgeBashTool(@ptrCast(&state), arena, "fx-mcp-call-prof-skill", op)) {
+            .deny => |why| try std.testing.expectEqualStrings("The skill tool is not available to this agent.", why),
+            .allow, .needs_turn => return error.TestExpectedDeny,
+        }
+    }
+
+    // Toolbox present in registry while profile explicitly denies skill ({"tools":["bash","toolbox","!skill"]}).
+    var skill_denied_rt = TestRuntime{
+        .permission_mode = .yolo,
+        .profile_allows_skill = false,
+        .cancel_flag = &cancel,
+    };
+    defer skill_denied_rt.deinit(alloc);
+    var skill_denied_state = McpCallBridgeState{ .runtime = skill_denied_rt.context(), .file_ops = true };
+    switch (try authorizeBridgeBashTool(@ptrCast(&skill_denied_state), arena, "fx-mcp-call-prof-skill-2", .skill_list)) {
+        .deny => |why| try std.testing.expectEqualStrings("The skill tool is not available to this agent.", why),
+        .allow, .needs_turn => return error.TestExpectedDeny,
+    }
+
+    // Direct guard on runBridgeAgentCall also refuses an unregistered subagent tool.
+    const call = try bridgeBashToolCall(rt.context(), arena, "fx-mcp-call-prof-exec", .{ .agent_status = null });
+    const exec_outcome = try runBridgeAgentCall(rt.context(), arena, call, &cancel);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.tool_error, exec_outcome.status);
+    try std.testing.expectEqualStrings("unknown tool: subagent", exec_outcome.bytes);
+}
+
 const RunCommandBackendState = struct {
     runtime: Context,
     completion: ?ToolExecutionResult = null,
@@ -6072,6 +6265,9 @@ const TestRuntime = struct {
     skills_dir: []const u8 = "",
     skill_locations: ?*const skill_contract.Locations = null,
     lifecycle_scope_kind: hooks.ScopeKind = .ask,
+    user_hooks: ?*runtime_lifecycle.UserHooksRuntime = null,
+    hook_trust_required: bool = true,
+    profile_allows_skill: bool = true,
     tracker: ?*change_tracker.ChangeTracker = null,
     permission_rules: types.PermissionRuleSet = .{},
     permission_grants: []const PermissionGrant = &.{},
@@ -6164,6 +6360,9 @@ const TestRuntime = struct {
             .skills_dir = self.skills_dir,
             .skill_locations = self.skill_locations,
             .lifecycle_scope = .{ .kind = self.lifecycle_scope_kind, .workspace_root = self.workspace_root, .session_id = self.session_id },
+            .user_hooks = self.user_hooks,
+            .hook_trust_required = self.hook_trust_required,
+            .profile_allows_skill = self.profile_allows_skill,
             .context_registry = test_context_registry,
             .context_limits = self.context_limits,
             .output_chunk_ctx = undefined,

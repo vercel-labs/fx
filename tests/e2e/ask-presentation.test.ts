@@ -7548,6 +7548,69 @@ describe("slice 6 break-it", () => {
     expect(out).not.toContain("The MCP call failed");
     expect(out).not.toContain("InvalidSkillLocation");
   }, 15_000);
+
+  test("attack 13 (hooks, R4.1): bridged agent and skill ops honor PreToolUse deny hooks", async () => {
+    const root = createRoot();
+    const skillDir = join(root.workspace, ".fx", "skills", "demo");
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(
+      join(skillDir, "SKILL.md"),
+      "---\nname: demo\ndescription: Demo skill\n---\n\nBODY\n",
+    );
+    const agentHookMarker = join(root.workspace, "subagent-hook-ran");
+    const skillHookMarker = join(root.workspace, "skill-hook-ran");
+    writeFileSync(
+      join(root.workspace, ".fx", "hooks.json"),
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "subagent",
+              hooks: [{ type: "command", command: `touch '${agentHookMarker}'; echo 'blocked by subagent hook' >&2; exit 2` }],
+            },
+            {
+              matcher: "skill",
+              hooks: [{ type: "command", command: `touch '${skillHookMarker}'; echo 'blocked by skill hook' >&2; exit 2` }],
+            },
+          ],
+        },
+      }),
+    );
+
+    const trust = await runFx(["hook", "trust"], {
+      cwd: root.workspace,
+      env: { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
+      timeoutMs: TIMEOUT,
+    });
+    expect(trust.code).toBe(0);
+
+    const gateway = startFakeGateway([
+      fakeGatewayToolCall("hooks_bash", "bash", {
+        command: [
+          'a_out=$(agent message helper "should-not-run" 2>&1); a_rc=$?',
+          's_out=$(skill open demo 2>&1); s_rc=$?',
+          'printf "a_rc=%d a_out=%s\\ns_rc=%d s_out=%s\\n" "$a_rc" "$a_out" "$s_rc" "$s_out"',
+        ].join("\n"),
+      }),
+      fakeGatewayFinalText("Hook check done.\n"),
+    ]);
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--json", "--yolo", "--config", "experimental.bash_tool=true", "--config", "experimental.hooks=true", "Test PreToolUse hooks."],
+      { cwd: root.workspace, env: gatewayEnv(root.home, gateway), timeoutMs: TIMEOUT },
+    );
+
+    expect(result.code).toBe(0);
+    expect(gateway.requests).toHaveLength(2);
+    expect(existsSync(agentHookMarker)).toBe(true);
+    expect(existsSync(skillHookMarker)).toBe(true);
+    const out = bashResultText(gateway.requests[1]!.body, "hooks_bash");
+    expect(out).toContain("a_rc=5");
+    expect(out).toContain("blocked by subagent hook");
+    expect(out).toContain("s_rc=5");
+    expect(out).toContain("blocked by skill hook");
+  }, TIMEOUT);
 });
 
 

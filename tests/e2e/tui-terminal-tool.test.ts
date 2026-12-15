@@ -2378,3 +2378,65 @@ test.skipIf(!tmuxAvailable())(
   },
   60_000,
 );
+
+test.skipIf(!tmuxAvailable())(
+  "TUI bash attack 9 (profile): profile leaving out subagent and skill refuses bridged agent and skill ops in yolo and ask mode",
+  async () => {
+    for (const mode of ["yolo", "ask"] as const) {
+      const fixture = createFixture(`fx-tui-bash-profile-${mode}-`, {
+        permission_mode: mode,
+        experimental: { bash_tool: true },
+        permission: { bash: "allow" },
+      });
+      const profileDir = join(fixture.home, ".fx", "agents", "bashonly");
+      mkdirSync(profileDir, { recursive: true });
+      writeFileSync(
+        join(profileDir, "profile.json"),
+        JSON.stringify({ description: "Bash only", tools: ["bash"] }) + "\n",
+      );
+      const skillDir = join(fixture.workspace, ".fx", "skills", "demo");
+      mkdirSync(skillDir, { recursive: true });
+      writeFileSync(
+        join(skillDir, "SKILL.md"),
+        "---\nname: demo\ndescription: Demo skill\n---\n\nBODY\n",
+      );
+      writeFileSync(
+        join(fixture.workspace, "run-profile.sh"),
+        [
+          'a_out=$(agent message helper "child-should-not-start" 2>&1); a_rc=$?',
+          's_out=$(skill open demo 2>&1); s_rc=$?',
+          'printf "a_rc=%d a_out=%s\\ns_rc=%d s_out=%s\\n" "$a_rc" "$a_out" "$s_rc" "$s_out"',
+        ].join("\n") + "\n",
+      );
+
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall(`tui_prof_${mode}`, "bash", {
+          command: ". ./run-profile.sh",
+        }),
+        fakeGatewayFinalText(`PROFILE_${mode.toUpperCase()}_DONE`),
+      ]);
+      gateways.push(gateway);
+      const active = await launch(
+        fixture,
+        gateway,
+        `${shellQuote(FX_BIN)} --profile bashonly`,
+        { FX_PERMISSION_MODE: mode },
+      );
+
+      await active.sendText("Run profile test.");
+      await active.waitForText(`PROFILE_${mode.toUpperCase()}_DONE`, TIMEOUT);
+
+      expect(gateway.requests).toHaveLength(2); // No child request reached gateway; no prompt needed in ask mode
+      const out = toolResultText(gateway.requests[1]!.body, `tui_prof_${mode}`);
+      expect(out).toContain("a_rc=5");
+      expect(out).toContain("subagent tool is not available to this agent");
+      expect(out).toContain("s_rc=5");
+      expect(out).toContain("skill tool is not available to this agent");
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    }
+  },
+  90_000,
+);
