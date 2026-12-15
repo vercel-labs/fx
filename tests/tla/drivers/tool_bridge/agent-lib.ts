@@ -139,6 +139,7 @@ const HARNESS_BUILD_BLOCK = `    const agent_harness_mod = b.createModule(.{
         .link_libc = true,
     });
     _ = addSessionManager(b, agent_harness_mod, target, optimize, null, fuzz_corpora);
+    attachColdBlobs(b, agent_harness_mod);
     agent_harness_mod.addImport("build_options", build_options.createModule());
     const agent_harness_exe = b.addExecutable(.{ .name = "agent-harness", .root_module = agent_harness_mod });
     const agent_harness_install = b.addInstallArtifact(agent_harness_exe, .{});
