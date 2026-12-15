@@ -2361,7 +2361,7 @@ test "a handler's notice reaches the reply header, and its data follows" {
     const header = try wire.parseHeader(arena, line);
     try std.testing.expectEqual(wire.Status.ok, header.status);
     try std.testing.expectEqualStrings("fx could not read one line of the page.", header.notice orelse return error.TestUnexpectedResult);
-    const bytes = try reader.interface.readAlloc(arena, @intCast(header.bytes));
+    const bytes = try reader.interface.readAllocAll(arena, @intCast(header.bytes));
     try std.testing.expectEqualStrings("mcp_s_notice {}\n", bytes);
 }
 
