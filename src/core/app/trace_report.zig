@@ -24,6 +24,14 @@
 //!   "masked": obvious secrets in it are replaced with `[redacted]`. A byte that
 //!   is not valid UTF-8 in any string is written as the text `\xNN`.
 //! - Internal search tool names are written as `web_search`.
+//! - A trace covers the chat it was taken in. With several instances open
+//!   (`current_state.instances`), the records of model calls, tool calls,
+//!   subagent turns, compaction events, output limit stops, and auto reviews,
+//!   and their totals, are only that chat's. A record that names no chat,
+//!   such as the safety reviewer's own model call, is in every chat's trace
+//!   and totals. When fx keeps totals for more than 32 chats, a chat without
+//!   its own totals writes its `session` object as {`status`: `unavailable`,
+//!   `reason`: `too_many_chats`}.
 //!
 //! A reader skips record types and fields it does not know. Adding a type or a
 //! field keeps `format_version`; removing or renaming one, or changing what a
@@ -45,7 +53,8 @@
 //! - `summary`: `os`, `arch`, `build` (`Debug`, `ReleaseSafe`, `ReleaseFast`,
 //!   or `ReleaseSmall`), `model`, `fast_mode`, `permission_mode`, `workspace`.
 //! - `current_state`: `session_id`, `session_dir`, `agent_step_limit`,
-//!   `effort`, `input_tokens`, `output_tokens`, `web_search_requests`; `auth`
+//!   `effort`, `input_tokens`, `output_tokens`, `web_search_requests`,
+//!   `instances` (the open instances, each a chat); `auth`
 //!   {`source`, `refreshable`, `gateway_team`}; `process` {`pid`, `open_fds`,
 //!   and `memory` {`pid`, `ppid`, `rss_kib`, `vsz_kib`, `elapsed`, `stat`}, or
 //!   `memory_lines` with the `ps` output when it has another shape; `ps` gets
@@ -406,7 +415,8 @@
 //!   distinct secrets, or when the piece compare budget is spent while they are
 //!   masked.
 //! - `trace_log`, only when a debug trace log is set and not empty: `path`
-//!   (masked), `bytes` read from its end (at most 6 KiB), `older_lines_cut`,
+//!   (masked), `bytes` read from its end (at most 6 KiB), `older_lines_cut`
+//!   (true when the byte limit or the line limit left out an older line),
 //!   `lines`; then a `trace_log_line` per line, at most 80: `text` (masked).
 //! - `end`: `records`, the number of records before it.
 //!
@@ -4056,7 +4066,8 @@ fn writeTraceLog(r: *Records, path: []const u8) !void {
     try r.writeRecord("trace_log", .{
         .path = maskedVal(path),
         .bytes = n,
-        .older_lines_cut = offset > 0,
+        // Either limit leaves out older lines: the byte read that starts after the file's start, or the line cap.
+        .older_lines_cut = offset > 0 or start > 0,
         .lines = lines.items.len - start,
     });
     for (lines.items[start..]) |line| {
@@ -9467,6 +9478,59 @@ test "trace log tail leaves out a line its read starts inside" {
     try expectStartsWith(try testString(try trace.nth("trace_log_line", 0), "text"), "after line 0 ");
     try expectStartsWith(try testString(try trace.nth("trace_log_line", 76), "text"), "after line 76 ");
     try expectNotIn(w.out.written(), "AAAAAA");
+}
+
+test "trace log tail says older lines were cut when only the line cap drops them" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const short_path = try alloc.print("{s}/short.log", .{dir});
+    defer alloc.free(short_path);
+    const whole_path = try alloc.print("{s}/whole.log", .{dir});
+    defer alloc.free(whole_path);
+
+    // 120 short lines fit far inside the byte read, so only the line cap drops
+    // the oldest 40; `trace_max_lines` lines fit both limits and drop nothing.
+    const short_lines = trace_max_lines + 40;
+    var short: std.Io.Writer.Allocating = .init(alloc);
+    defer short.deinit();
+    for (0..short_lines) |index| try short.writer.print("marker {d}\n", .{index});
+    try std.testing.expect(short.written().len < trace_tail_bytes);
+    var whole: std.Io.Writer.Allocating = .init(alloc);
+    defer whole.deinit();
+    for (0..trace_max_lines) |index| try whole.writer.print("marker {d}\n", .{index});
+    inline for (.{ .{ "short.log", &short }, .{ "whole.log", &whole } }) |entry| {
+        var file = try tmp.dir.createFile(io_mod.getIo(), entry[0], .{});
+        defer file.close(io_mod.getIo());
+        try file.writeStreamingAll(io_mod.getIo(), entry[1].written());
+    }
+
+    {
+        const w = try TestWriter.create();
+        defer w.destroy();
+        try writeTraceLog(&w.records, short_path);
+        var trace = try w.trace();
+        defer trace.deinit();
+        const summary = try trace.one("trace_log");
+        try std.testing.expectEqual(@as(i64, @intCast(short.written().len)), try testInt(summary, "bytes"));
+        try std.testing.expect(try testBool(summary, "older_lines_cut"));
+        try std.testing.expectEqual(@as(i64, trace_max_lines), try testInt(summary, "lines"));
+        try std.testing.expectEqualStrings("marker 40", try testString(try trace.nth("trace_log_line", 0), "text"));
+        try std.testing.expectEqualStrings("marker 119", try testString(try trace.nth("trace_log_line", trace_max_lines - 1), "text"));
+    }
+    {
+        const w = try TestWriter.create();
+        defer w.destroy();
+        try writeTraceLog(&w.records, whole_path);
+        var trace = try w.trace();
+        defer trace.deinit();
+        const summary = try trace.one("trace_log");
+        try std.testing.expect(!try testBool(summary, "older_lines_cut"));
+        try std.testing.expectEqual(@as(i64, trace_max_lines), try testInt(summary, "lines"));
+        try std.testing.expectEqualStrings("marker 0", try testString(try trace.nth("trace_log_line", 0), "text"));
+    }
 }
 
 test "trace log tail keeps the newest lines, masked, and skips logs it cannot read" {
