@@ -25,10 +25,17 @@ BARE_FILE = re.compile(r"""(?:^|[\s"'])([\w-]+\.(?:ts|mjs|js|sh|py))\b""")
 # A script beside the one that runs or sources it: "$(dirname "$0")/x.sh" or
 # "${script%/*}/x.sh".
 SCRIPT_BESIDE = re.compile(r"""(?:\$\(dirname\b[^)]*\)|\$\{\w+(?:\[\w+\])?%/\*\})/([\w.-]+\.sh)""")
-BUN_RUN = re.compile(r"""\bbun\s+run\s+([\w:-]+)""")
+# A package.json script, run with bun or npm, maybe from another folder.
+PACKAGE_RUN = re.compile(r"""\b(?:bun|npm)\s+run\s+(?:--prefix\s+([\w./-]+)\s+)?([\w:-]+)""")
 PYTHON_MODULE_RUN = re.compile(r"""\bpython3?\s+-m\s+(scripts(?:\.\w+)+)""")
+# The arguments of `python3 -m unittest`: dotted module names and options.
+UNITTEST_RUN = re.compile(r"""\bpython3?\s+-m\s+unittest((?:[ \t]+[\w.-]+)+)""")
+DOTTED_MODULE = re.compile(r"""\w+(?:\.\w+)+""")
 WORKING_DIRECTORY = re.compile(r"""(?m)^\s*working-directory:\s*["']?([^"'\s]+)["']?\s*$""")
-STEP_START = re.compile(r"""(?m)^\s*- """)
+STEPS_KEY = re.compile(r"""(?m)^\s*steps:\s*$""")
+# The first item under `steps:`, whose indent every step's item shares; a
+# line in a step's run block sits deeper, even when it starts with "- ".
+FIRST_STEP = re.compile(r"""(?m)^( *)- """)
 # Only relative specifiers: a package such as bun:test or node:fs is not a
 # file of this repository.
 RELATIVE_IMPORT = re.compile(r"""(?:\bfrom\s+|\bimport\s*\(\s*|\bimport\s+)["'](\.\.?/[^"']+)["']""")
@@ -113,33 +120,45 @@ def python_module_files(root: pathlib.Path, module: str) -> set[str]:
 
 def files_shell_text_starts(root: pathlib.Path, folder: pathlib.Path, text: str) -> set[str]:
     """The files that shell `text` run from `folder` starts: scripts beside
-    it, run or sourced, and Python modules run with `python3 -m`."""
+    it, run or sourced, and Python modules run with `python3 -m`, also as
+    the tests of `python3 -m unittest`."""
     started = {found for name in SCRIPT_BESIDE.findall(text) if (found := repository_file(root, folder / name))}
-    for module in PYTHON_MODULE_RUN.findall(text):
+    modules = PYTHON_MODULE_RUN.findall(text)
+    for arguments in UNITTEST_RUN.findall(text):
+        modules += [word for word in arguments.split() if DOTTED_MODULE.fullmatch(word)]
+    for module in modules:
         started |= python_module_files(root, module)
     return started
 
 
 def files_shell_text_names(
-    root: pathlib.Path, folder: pathlib.Path, text: str, started: set[tuple[pathlib.Path, str]] | None = None,
+    root: pathlib.Path,
+    folder: pathlib.Path,
+    text: str,
+    started: set[tuple[pathlib.Path, str]] | None = None,
+    cwd: pathlib.Path | None = None,
 ) -> set[str]:
-    """The files that shell `text` run from `folder` names: paths from the
-    repository root or from `folder`, what it starts
-    (`files_shell_text_starts`), and the `package.json` scripts it starts
-    with `bun run`. `started` holds the scripts already read, so scripts that
-    start each other are read once."""
+    """The files that shell `text` run from `folder` names: paths from `cwd`,
+    the folder it runs in, which is the repository root unless given, or
+    from `folder` with ./ or ../, what it starts (`files_shell_text_starts`),
+    and the `package.json` scripts it starts with `bun run` or `npm run`,
+    from `folder` or the folder `--prefix` names there. A package script runs
+    in its package's folder. `started` holds the scripts already read, so
+    scripts that start each other are read once."""
     named = files_shell_text_starts(root, folder, text)
     for token in PATH_TOKEN.findall(text):
-        base = folder if token.startswith(".") else root
+        base = folder if token.startswith(".") else cwd or root
         named |= files_a_path_names(root, base, token)
-    package = folder / "package.json"
-    if package.is_file():
+    started = set() if started is None else started
+    for prefix, name in PACKAGE_RUN.findall(text):
+        package_folder = folder / prefix if prefix else folder
+        package = package_folder / "package.json"
+        if not package.is_file() or (package_folder, name) in started:
+            continue
         scripts = json.loads(package.read_text(encoding="utf-8")).get("scripts", {})
-        started = set() if started is None else started
-        for name in BUN_RUN.findall(text):
-            if name in scripts and (folder, name) not in started:
-                started.add((folder, name))
-                named |= files_shell_text_names(root, folder, scripts[name], started)
+        if name in scripts:
+            started.add((package_folder, name))
+            named |= files_shell_text_names(root, package_folder, scripts[name], started, cwd=package_folder)
     return named
 
 
@@ -158,6 +177,9 @@ def files_python_file_imports(root: pathlib.Path, path: str) -> set[str]:
         if isinstance(node, ast.Import):
             modules += [alias.name for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
+            # Python refuses a relative import above the top package.
+            if node.level > len(package):
+                continue
             base = package[: len(package) - node.level + 1] if node.level else []
             module = ".".join([*base, *([node.module] if node.module else [])])
             if module:
@@ -219,7 +241,10 @@ def files_job_steps_name(root: pathlib.Path, job: str) -> set[str]:
     plain file name there too. Comment lines and the working-directory key
     itself are left out."""
     text = "\n".join(line for line in job.splitlines() if not line.lstrip().startswith("#"))
-    starts = [match.start() for match in STEP_START.finditer(text)] or [0]
+    starts = [0]
+    if (steps := STEPS_KEY.search(text)) and (first := FIRST_STEP.search(text, steps.end())):
+        step_item = re.compile(rf"(?m)^{first.group(1)}- ")
+        starts = [match.start() for match in step_item.finditer(text, first.start())]
     named: set[str] = set()
     for start, end in zip(starts, [*starts[1:], len(text)]):
         step = text[start:end]

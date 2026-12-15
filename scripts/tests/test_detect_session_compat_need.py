@@ -94,19 +94,19 @@ class DetectSessionCompatNeedTests(unittest.TestCase):
         self.git("commit", "-q", "--allow-empty", "-m", message)
         return self.git("rev-parse", "HEAD")
 
-    def detect(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+    def detect(self, *args: str, shell: str = "bash", **env: str) -> subprocess.CompletedProcess[str]:
         self.output.write_text("", encoding="utf-8")
         self.summary.write_text("", encoding="utf-8")
         return subprocess.run(
-            ["bash", str(SCRIPT_PATH), *args],
+            [shell, str(SCRIPT_PATH), *args],
             cwd=self.root,
             env={**self.env, "GITHUB_OUTPUT": str(self.output), "GITHUB_STEP_SUMMARY": str(self.summary), **env},
             capture_output=True,
             text=True,
         )
 
-    def assert_needed(self, needed: bool, *args: str, **env: str) -> str:
-        result = self.detect(*(args or (self.base, "HEAD")), **env)
+    def assert_needed(self, needed: bool, *args: str, shell: str = "bash", **env: str) -> str:
+        result = self.detect(*(args or (self.base, "HEAD")), shell=shell, **env)
         text = result.stdout + result.stderr
         self.assertEqual(0, result.returncode, text)
         self.assertEqual(f"needed={str(needed).lower()}\n", self.output.read_text(encoding="utf-8"), text)
@@ -146,6 +146,19 @@ class DetectSessionCompatNeedTests(unittest.TestCase):
         self.commit("head")
         self.assert_needed(False)
         self.assertIn("nothing to run", self.summary.read_text(encoding="utf-8"))
+
+    def test_a_change_that_needs_nothing_runs_in_the_system_bash(self) -> None:
+        # macOS ships Bash 3.2 as /bin/bash, where set -u refuses an empty
+        # array's "${reasons[@]}", and a developer may run the detector there.
+        self.write("README.md", "fx docs\n")
+        self.commit("head")
+        for args in ((self.base, "HEAD"), ("HEAD", "HEAD")):
+            with self.subTest(args=args):
+                self.assertEqual("needed=false\n", self.assert_needed(False, *args, shell="/bin/bash"))
+                self.assertIn("nothing to run", self.summary.read_text(encoding="utf-8"))
+        self.write("build.zig", "// build\n")
+        self.commit("build")
+        self.assertIn("  build.zig\n", self.assert_needed(True, "HEAD~1", "HEAD", shell="/bin/bash"))
 
     def test_no_change_does_not_need_the_check(self) -> None:
         self.assert_needed(False, "HEAD", "HEAD")
