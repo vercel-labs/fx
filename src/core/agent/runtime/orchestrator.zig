@@ -6367,22 +6367,40 @@ fn appendTurnPiece(
 ) !void {
     const append = deps.append_turn_piece orelse return;
     try append(deps.ctx, piece);
+    // Every piece carries the prompt.
+    finalization.prompt_unsaved = false;
     if (deps.session_log_turns) finalization.turn_saved = true;
+}
+
+/// Every line the turn wrote, its prompt first, reaches the disk before its
+/// request leaves fx: a hard stop after the model has the prompt never loses
+/// it (`RULES.md` R3.4). Called after the last write before each send.
+fn syncBeforeSend(deps: *const AgentRuntimeDeps, step_ctx: TraceContext) !void {
+    const sync = deps.sync_session_log orelse return;
+    const sync_started_ns = io_mod.nanoTimestamp();
+    sync(deps.ctx) catch |err| {
+        debug_trace.eventf("session", "sync_before_send_failed", step_ctx, "err={s}", .{@errorName(err)});
+        return err;
+    };
+    debug_trace.eventf("session", "synced_before_send", step_ctx, "sync_us={d}", .{@divTrunc(io_mod.nanoTimestamp() - sync_started_ns, std.time.ns_per_us)});
 }
 
 /// Saves the turn's user message through `append_turn_piece` as the turn
 /// starts, before its compaction, its first request, and its start capture
 /// (D98). A resumed turn is already on disk, so callers skip it. A failed
 /// write is traced and left to the turn's later writes, which
-/// write every piece the session lacks, and never fails the turn.
+/// write every piece the session lacks, and never fails the turn; the first
+/// send writes it again when no checkpoint does (`prompt_unsaved`).
 fn persistPromptAtStart(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
     job: QueuedPrompt,
     current_turn_messages: []const ChatMessage,
 ) void {
-    persistTurnSoFar(deps, finalization, job, current_turn_messages) catch |err|
+    persistTurnSoFar(deps, finalization, job, current_turn_messages) catch |err| {
+        finalization.prompt_unsaved = true;
         debug_trace.logf("session", "event=prompt_at_start_unsaved err={s}", .{@errorName(err)});
+    };
 }
 
 /// Hands the turn as `current_turn_messages` hold it to `append_turn_piece`:
@@ -13340,17 +13358,15 @@ fn processQueuedPromptLoop(
                     request_recovery.sendRecord(),
                 );
             } else {
-                // No write goes before this send, so its record goes now.
+                // No checkpoint goes before this send, so a prompt the turn's
+                // start failed to write goes now, and fails the turn if it
+                // fails again: no request leaves before its prompt is in the
+                // log (`RULES.md` R3.4).
+                if (finalization.prompt_unsaved) try persistTurnSoFar(deps, finalization, job, within_turn_suffix.items);
+                // Its record goes on the turn that write opened.
                 request_recovery.flushRecord();
             }
-            // Every line the turn wrote, its prompt first, reaches the disk
-            // before the request leaves fx: a hard stop after the model has
-            // the prompt never loses it (`RULES.md` R3.4).
-            if (deps.sync_session_log) |sync| {
-                const sync_started_ns = io_mod.nanoTimestamp();
-                try sync(deps.ctx);
-                debug_trace.eventf("session", "synced_before_send", step_ctx, "sync_us={d}", .{@divTrunc(io_mod.nanoTimestamp() - sync_started_ns, std.time.ns_per_us)});
-            }
+            try syncBeforeSend(deps, step_ctx);
             // The write just made keeps the try of a resend of fx's own, so
             // the failed call before it shows now and a death from here on
             // leaves the same row after a resume.
@@ -13375,8 +13391,11 @@ fn processQueuedPromptLoop(
                 if (yieldTurn(deps, &request_recovery, step_ctx)) switch (holdForRestart(deps)) {
                     .stop => return error.TurnYielded,
                     // The restart was cancelled: the request goes out after
-                    // all, once its send's record is saved again.
-                    .go_on => try request_recovery.reopenAfterYield(),
+                    // all, once its send's record is saved again and synced.
+                    .go_on => {
+                        try request_recovery.reopenAfterYield();
+                        try syncBeforeSend(deps, step_ctx);
+                    },
                     .cancelled => {
                         // The request never went out, so its token count
                         // ends here; the rebuilt request opens its own.
