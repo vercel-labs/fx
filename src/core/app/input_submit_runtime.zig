@@ -614,8 +614,8 @@ pub fn SubmitRuntime(comptime App: type) type {
             for (held.items, 0..) |*draft, index| {
                 admitHeldPrompt(app, agent, draft) catch |err| {
                     const not_sent = held.items[index..];
-                    discardHeldDrafts(app, agent, not_sent, "admission_failed");
-                    writeHeldPromptsNotSentNotice(app, not_sent.len, err);
+                    const kept = keepRefusedDrafts(app, not_sent);
+                    writeRefusedPromptsNotice(app, .held, kept, not_sent.len - kept, err);
                     return;
                 };
                 if (draft.prompt.len > 0 and draft.images.len == 0) recordAcceptedInput(app, draft.prompt);
@@ -649,16 +649,59 @@ pub fn SubmitRuntime(comptime App: type) type {
             }
         }
 
-        fn writeHeldPromptsNotSentNotice(app: *App, count: usize, err: anyerror) void {
-            var body_buf: [160]u8 = undefined;
-            const printed = if (count == 1)
-                std.mem.print(&body_buf, "1 queued prompt was not sent ({s}).", .{@errorName(err)})
-            else
-                std.mem.print(&body_buf, "{d} queued prompts were not sent ({s}).", .{ count, @errorName(err) });
-            const body = printed catch "Queued prompts were not sent.";
+        /// Frees prompts the worker refused before it had them, and keeps each one's record, so the next launch of
+        /// the session gives it back in the composer (`tests/tla/submit_gate/SubmitRecord.tla` KeptAcrossCrash,
+        /// QueueRefuses). Its image snapshot files stay for that restore. A prompt with no record, in a session
+        /// that keeps no log, loses its files unless Up history names them. Returns how many kept a record.
+        fn keepRefusedDrafts(app: *App, drafts: []PendingPromptDraft) usize {
+            var kept: usize = 0;
+            for (drafts) |*draft| {
+                debug_trace.eventf(
+                    "input",
+                    "held_prompt_refused",
+                    .{ .turn_id = draft.turn_id },
+                    "kind=prompt prompt_bytes={d} images={d} record_kept={}",
+                    .{ draft.prompt.len, draft.images.len, draft.input_id != null },
+                );
+                if (draft.input_id != null) {
+                    kept += 1;
+                } else if (!historyClaimsSnapshots(app, draft.images)) {
+                    image_attachments.discardImageSnapshots(app.alloc, draft.images);
+                }
+                draft.deinit(app.alloc);
+            }
+            return kept;
+        }
+
+        const RefusedPrompts = enum { pending, held };
+
+        /// Says that prompts the worker refused were not sent, and why; those that `kept` a record come back when
+        /// the session opens again, as a session change's do.
+        fn writeRefusedPromptsNotice(app: *App, which: RefusedPrompts, kept: usize, lost: usize, err: anyerror) void {
+            var plain_buf: [96]u8 = undefined;
+            const reason = types.plainErrorText(@errorName(err), &plain_buf);
+            var body_buf: [320]u8 = undefined;
+            var w = std.Io.Writer.fixed(&body_buf);
+            writeRefusedPart(&w, which, kept, reason, true) catch {};
+            if (kept > 0 and lost > 0) w.writeByte(' ') catch {};
+            writeRefusedPart(&w, which, lost, reason, false) catch {};
+            const body = if (w.end > 0) w.buffered() else "Queued prompts were not sent.";
             app.writeDomainNotice(.{ .topic = "prompt", .tone = .@"error", .body = body }, true) catch |notice_err| {
-                debug_trace.logf("input", "held prompt failure notice output failed err={s}", .{@errorName(notice_err)});
+                debug_trace.logf("input", "refused prompt notice output failed err={s}", .{@errorName(notice_err)});
             };
+        }
+
+        fn writeRefusedPart(w: *std.Io.Writer, which: RefusedPrompts, count: usize, reason: []const u8, comes_back: bool) !void {
+            if (count == 0) return;
+            switch (which) {
+                .pending => try w.print("Your prompt was not sent ({s}).", .{reason}),
+                .held => if (count == 1)
+                    try w.print("1 queued prompt was not sent ({s}).", .{reason})
+                else
+                    try w.print("{d} queued prompts were not sent ({s}).", .{ count, reason }),
+            }
+            if (!comes_back) return;
+            try w.writeAll(if (count == 1) " It comes back when you reopen this session." else " They come back when you reopen this session.");
         }
 
         pub fn acceptPresentedPrompt(app: *App, agent: *AppAgent, turn_id: u64) !void {
@@ -1002,40 +1045,27 @@ pub fn SubmitRuntime(comptime App: type) type {
             );
         }
 
+        /// The worker refused the waiting prompt before it had it. Its record stays, with its image files, so the
+        /// next launch gives it back (`tests/tla/submit_gate/SubmitRecord.tla` PendingRefused), and the first held
+        /// prompt takes its place.
         fn finishPendingSubmissionFailure(app: *App, agent: *AppAgent, err: anyerror) void {
-            const turn_id = agent.submission.pending.?.draft.turn_id;
-            const body = app.alloc.print(
-                "failed to submit prompt after presentation ({s})",
-                .{@errorName(err)},
-            ) catch |notice_err| {
-                debug_trace.logf(
-                    "input",
-                    "pending prompt failure notice allocation failed err={s}",
-                    .{@errorName(notice_err)},
-                );
-                clearPendingSubmission(app, agent, "finalization_failure");
-                return;
-            };
-            defer app.alloc.free(body);
-            app.writeDomainNotice(.{
-                .topic = "prompt",
-                .tone = .@"error",
-                .body = body,
-            }, true) catch |notice_err| {
-                debug_trace.logf(
-                    "input",
-                    "pending prompt failure notice output failed err={s}",
-                    .{@errorName(notice_err)},
-                );
-            };
+            const pending = &agent.submission.pending.?;
+            const kept = pending.draft.input_id != null;
+            writeRefusedPromptsNotice(app, .pending, @intFromBool(kept), @intFromBool(!kept), err);
             debug_trace.eventf(
                 "input",
                 "pending_prompt_finalization_failed",
-                .{ .turn_id = turn_id },
-                "err={s}",
-                .{@errorName(err)},
+                .{ .turn_id = pending.draft.turn_id },
+                "err={s} record_kept={}",
+                .{ @errorName(err), kept },
             );
-            clearPendingSubmission(app, agent, "finalization_failure");
+            if (!kept) {
+                clearPendingSubmission(app, agent, "finalization_failure");
+                return;
+            }
+            pending.draft.input_id = null;
+            if (comptime agents.hasAgentField(App, "submission")) clear_context_compaction(app, agent, "finalization_failure");
+            clearPendingSubmissionWithSnapshots(app, agent, "finalization_failure", .preserve);
         }
 
         fn transferPendingImageSnapshotsToComposerHistory(app: *App, agent: *AppAgent) bool {
@@ -3793,7 +3823,7 @@ test "prompts held behind a waiting prompt reach the worker after it, in order, 
     try std.testing.expectEqual(@as(usize, 0), app.notice_count);
 }
 
-test "held prompts that the worker refuses are counted in a notice and freed" {
+test "held prompts that the worker refuses are counted in a notice that says they come back, and freed" {
     const Runtime = SubmitRuntime(PendingLifecycleFake);
     var app = try pendingLifecycleFake(std.testing.allocator, 602);
     defer app.deinit();
@@ -3810,7 +3840,7 @@ test "held prompts that the worker refuses are counted in a notice and freed" {
     try std.testing.expectEqual(second, app.held_admissions[0].turn_id);
     try std.testing.expectEqual(@as(usize, 0), app.agent().submission.held.items.len);
     try std.testing.expectEqual(@as(usize, 1), app.notice_count);
-    try std.testing.expectEqualStrings("2 queued prompts were not sent (InjectedHeldAdmissionFailure).", app.lastNotice());
+    try std.testing.expectEqualStrings("2 queued prompts were not sent (injected held admission failure). They come back when you reopen this session.", app.lastNotice());
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.release_count);
 }
 
@@ -4570,7 +4600,7 @@ test "FXC-4084: Ctrl+C on a waiting prompt withdraws its record, and the prompt 
 
 test "FXC-4084: every drop of prompts the worker never had withdraws each record once, so no resume gives them back" {
     const Runtime = SubmitRuntime(PendingLifecycleFake);
-    const Drop = enum { session_change, exit, close, sign_in_cancelled, queue_failed };
+    const Drop = enum { session_change, exit, close, sign_in_cancelled };
     for (std.enums.values(Drop)) |drop| {
         var app = try recordedPendingFake(std.testing.allocator, "first");
         defer app.deinit();
@@ -4585,15 +4615,6 @@ test "FXC-4084: every drop of prompts the worker never had withdraws each record
                 app.agent().submission.pending.?.phase = .awaiting_auth;
                 Runtime.cancelPromptRetryAfterAuth(&app, (&app).agent());
             },
-            .queue_failed => {
-                // The worker refused the waiting prompt, so its record is still the gate's; the held prompts
-                // then go on, each with its own.
-                app.finalization_error = true;
-                Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
-                app.finalization_error = false;
-                try std.testing.expectEqual(@as(usize, 1), app.agent().worker.log.records[0].withdrawn);
-                _ = Runtime.discardSubmissions(&app, (&app).agent(), "shutdown");
-            },
         }
         for (app.agent().worker.log.all()) |record| {
             try std.testing.expectEqual(@as(usize, 1), record.withdrawn);
@@ -4603,7 +4624,7 @@ test "FXC-4084: every drop of prompts the worker never had withdraws each record
     }
 }
 
-test "FXC-4084: held prompts the worker refuses withdraw their records, and the ones it took keep theirs" {
+test "FXC-4090: held prompts the worker refuses keep their records for the next launch, and the ones it took go on with theirs" {
     const Runtime = SubmitRuntime(PendingLifecycleFake);
     var app = try recordedPendingFake(std.testing.allocator, "first");
     defer app.deinit();
@@ -4620,10 +4641,54 @@ test "FXC-4084: held prompts the worker refuses withdraw their records, and the 
         try std.testing.expectEqual(@as(usize, 1), record.handed);
         try std.testing.expectEqual(@as(usize, 0), record.withdrawn);
     }
+    // `tests/tla/submit_gate/SubmitRecord.tla` QueueRefuses: still open, so a resume gives them back, in order.
+    var buf: [8]u64 = undefined;
+    try std.testing.expectEqual(@as(usize, 2), app.agent().worker.log.open(&buf).len);
     for (records[2..]) |record| {
         try std.testing.expectEqual(@as(usize, 0), record.handed);
-        try std.testing.expectEqual(@as(usize, 1), record.withdrawn);
+        try std.testing.expectEqual(@as(usize, 0), record.withdrawn);
     }
+}
+
+test "FXC-4090: a waiting prompt the worker refuses keeps its record and says it comes back, and the prompt held behind it goes on" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app = try recordedPendingFake(std.testing.allocator, "first");
+    defer app.deinit();
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    const second = try holdPrompt(&app, "second");
+    app.finalization_error = true;
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    app.finalization_error = false;
+
+    // `tests/tla/submit_gate/SubmitRecord.tla` PendingRefused: the refused prompt's record stays open.
+    const log = &app.agent().worker.log;
+    try std.testing.expectEqual(@as(usize, 0), log.records[0].withdrawn);
+    try std.testing.expectEqual(@as(usize, 0), log.records[0].handed);
+    try std.testing.expect(std.mem.startsWith(u8, app.lastNotice(), "Your prompt was not sent ("));
+    try std.testing.expect(std.mem.endsWith(u8, app.lastNotice(), "). It comes back when you reopen this session."));
+    try std.testing.expectEqual(second, app.agent().submission.pending.?.draft.turn_id);
+
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqual(@as(usize, 1), log.records[1].handed);
+    var buf: [8]u64 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), log.open(&buf).len);
+}
+
+test "FXC-4090: a refused prompt in a session that keeps no log says only that it was not sent" {
+    const Runtime = SubmitRuntime(PendingLifecycleFake);
+    var app: PendingLifecycleFake = .{ .alloc = std.testing.allocator };
+    defer app.deinit();
+    app.agent().worker.held = false;
+    app.agent().worker.log.saves = false;
+    try std.testing.expectEqual(Runtime.PromptAdmission.pending, try Runtime.enqueuePromptForSubmit(&app, app.agent(), "first", &.{}));
+    _ = try holdPrompt(&app, "second");
+    _ = try holdPrompt(&app, "third");
+    app.held_admission_fails_at = 0;
+
+    Runtime.noteCommittedFrame(&app, (&app).agent());
+    Runtime.collectPendingSubmissionFacts(&app, (&app).agent());
+    try std.testing.expectEqualStrings("2 queued prompts were not sent (injected held admission failure).", app.lastNotice());
 }
 
 test "FXC-4084: past the held prompt cap the prompt that stays in the composer gets no record" {
