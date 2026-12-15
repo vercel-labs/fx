@@ -680,7 +680,6 @@ test "a web request that is not one well-formed url or query is malformed" {
     }) |line| try std.testing.expectError(error.MalformedRequest, parseRequest(arena, line));
 }
 
-
 /// An arguments object nested `levels` deep: `{}` at the core, one `{"a":` around it per level.
 fn nestedArguments(comptime levels: usize) []const u8 {
     return text_utils.repeat("{\"a\":", levels - 1) ++ "{}" ++ text_utils.repeat("}", levels - 1);

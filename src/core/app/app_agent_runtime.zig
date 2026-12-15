@@ -2635,7 +2635,6 @@ test "the app's tool context carries the built-in registry for nested permission
     try std.testing.expect(testToolContext(&app).nested_tool_registry != null);
 }
 
-
 /// Holds a projection inside its snapshot until the test releases it.
 const ProjectionBarrier = struct {
     mutex: std.Io.Mutex = .init,
