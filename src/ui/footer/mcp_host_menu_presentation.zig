@@ -172,7 +172,10 @@ pub fn menuRowCount(alloc: Allocator, p: Projection, width: u16, budget: u16) !u
             const buf = try alloc.alloc(menu.Row, p.rows.len);
             defer alloc.free(buf);
             const shown = @max(listLines(menu.viewOf(&p.state, p.rows, "", p.tools, buf)), 1);
-            break :blk 1 + (if (p.rows.len == 0) 2 else shown) + @as(usize, @intFromBool(p.notes > 0)) + @as(usize, @intFromBool(p.reloading));
+            var arena: std.heap.ArenaAllocator = .init(alloc);
+            defer arena.deinit();
+            const empty = 1 + (try addServerRows(arena.allocator(), width)).len;
+            break :blk 1 + (if (p.rows.len == 0) empty else shown) + @as(usize, @intFromBool(p.notes > 0)) + @as(usize, @intFromBool(p.reloading));
         },
         .server => if (p.openRow()) |r| try serverRows(alloc, p, r, width) else 1,
         .confirm => if (p.openRow()) |r| (if (asksInPlace(p))
@@ -396,12 +399,12 @@ fn listRow(alloc: Allocator, arena: Allocator, p: Projection, view: menu.View, i
     }
     const tail = @as(u16, @intFromBool(has_note)) + @intFromBool(p.reloading);
     if (p.reloading and index == row_count -| (1 + @as(u16, @intFromBool(has_note)))) return reloadingRow(alloc, width, p.marker_phase);
-    if (p.rows.len == 0) return menu_frame.composeMessageRowAt(
-        alloc,
-        if (index == 1) "no MCP servers." else "add one with /mcp add NAME URL or /mcp add NAME -- COMMAND.",
-        width,
-        row_indent,
-    );
+    if (p.rows.len == 0) {
+        if (index == 1) return menu_frame.composeMessageRowAt(alloc, "no MCP servers.", width, row_indent);
+        const ways = try addServerRows(arena, width);
+        if (index - 2 >= ways.len) return .empty;
+        return menu_frame.composeMessageRowAt(alloc, ways[index - 2], width, row_indent);
+    }
     const body = row_count -| (1 + tail);
     if (rows.len == 0) return if (index == 1) menu_frame.composeMessageRowAt(alloc, "no matching servers.", width, row_indent) else .empty;
     const selected = p.state.selectedIndex(rows) orelse 0;
@@ -432,6 +435,25 @@ fn reloadingRow(alloc: Allocator, width: u16, marker_phase: i16) !Row {
 }
 
 const reloading_text = "loading the changed config…";
+
+/// The two ways to add a server, which the list shows when it has none.
+const add_server_ways = [_][]const u8{ "add one with /mcp add NAME URL", "or /mcp add NAME -- COMMAND." };
+
+/// The rows that say how to add a server, in `arena`: one row where both
+/// ways fit, else each way on rows of its own, wrapped at its spaces
+/// (`nextWrapped`), so a narrow terminal cuts neither. A message row leaves
+/// its last cell empty (`menu_frame.composeMessageRowAt`).
+fn addServerRows(arena: Allocator, width: u16) ![]const []const u8 {
+    const cols = @max((@as(usize, width) -| 1) -| row_indent, 1);
+    const whole = add_server_ways[0] ++ " " ++ add_server_ways[1];
+    if (whole.len <= cols) return arena.dupe([]const u8, &.{whole});
+    var rows: std.ArrayList([]const u8) = .empty;
+    for (add_server_ways) |way| {
+        var rest = way;
+        while (rest.len > 0) try rows.append(arena, nextWrapped(&rest, cols));
+    }
+    return rows.items;
+}
 
 /// The width of a row's name column.
 fn nameWidth(width: u16) usize {
@@ -2848,6 +2870,50 @@ test "no servers points to /mcp add" {
         \\
     , text);
     try testing.expectEqualStrings("esc close", hintVariants(p)[0]);
+}
+
+test "with no servers, both ways to add one show whole on a narrow terminal, each on rows of its own" {
+    var p: Projection = .{};
+    menu.open(&p.state);
+    const at_33 = try render(p, 33);
+    defer testing.allocator.free(at_33);
+    try testing.expectEqualStrings(
+        \\MCP servers
+        \\
+        \\  no MCP servers.
+        \\  add one with /mcp add NAME URL
+        \\  or /mcp add NAME -- COMMAND.
+        \\
+    , at_33);
+    const at_32 = try render(p, 32);
+    defer testing.allocator.free(at_32);
+    try testing.expectEqualStrings(
+        \\MCP servers
+        \\
+        \\  no MCP servers.
+        \\  add one with /mcp add NAME
+        \\  URL
+        \\  or /mcp add NAME -- COMMAND.
+        \\
+    , at_32);
+    // Narrower, each way wraps at its spaces and still loses no word.
+    const at_20 = try render(p, 20);
+    defer testing.allocator.free(at_20);
+    try testing.expectEqualStrings(
+        \\MCP servers
+        \\
+        \\  no MCP servers.
+        \\  add one with /mcp
+        \\  add NAME URL
+        \\  or /mcp add NAME
+        \\  -- COMMAND.
+        \\
+    , at_20);
+    // A config note still takes the last row.
+    p.notes = 1;
+    const noted = try render(p, 33);
+    defer testing.allocator.free(noted);
+    try testing.expect(std.mem.find(u8, noted, "  or /mcp add NAME -- COMMAND.\n  1 config note: ") != null);
 }
 
 test "while a changed config loads, the list shows the servers it has and a row with the marker that says so" {
