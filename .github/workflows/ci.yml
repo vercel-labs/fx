@@ -477,6 +477,9 @@ jobs:
       - name: Walk the Fast Talker attempts and live steering along their model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/talker/driver.ts
 
+      - name: Walk the Fast Talker route on the Codex and Grok serializers along its model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/talker/connection.ts
+
       - name: Walk the session usage record along its model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/session_usage/walk.ts --self-check
 
