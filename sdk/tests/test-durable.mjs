@@ -697,6 +697,19 @@ test("an early claim another worker took over before its check runs no tool and 
 });
 
 if (durabilityKind === "memory") {
+  // The drivers' --lease-lag counts on holdWrites' lag, held or not.
+  test("a lagged write lands only after its lag, also with landFirst", async () => {
+    for (const landFirst of [false, true]) {
+      const [lagged] = holdWrites(memory(), () => false, { landFirst, lag: () => 50 });
+      const log = await lagged.create().session("lagged");
+      const landing = log.append({ k: "lease", holder: "h", epoch: 1 });
+      await new Promise((next) => setImmediate(next));
+      assert.equal((await log.read()).length, 0, `landFirst ${landFirst}: the write has not landed during its lag`);
+      await landing;
+      assert.equal((await log.read()).length, 1, `landFirst ${landFirst}: the write lands after its lag`);
+    }
+  });
+
   test("an early claim whose log hid a competing claim runs no tool and writes nothing", async () => {
     const shared = await durabilityFor();
     const [held, writes] = holdWrites(shared, (entry) => entry.k === "lease", { unreported: true });

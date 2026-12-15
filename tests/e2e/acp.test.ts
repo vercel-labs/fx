@@ -3448,10 +3448,11 @@ function acpConversation(body: string): string {
   return JSON.stringify(first < 0 ? [] : prompt.slice(first));
 }
 
-// What an attached file's folder brings: the folder's rules, as a block or
-// as the reminder a later attachment from the same folder gets (D93).
+// What an attached file's folder brings: the folder's rules with fx's note
+// after them, as a block or as the reminder a later attachment from the same
+// folder gets (D93).
 function acpRulesBlock(folder: string, rules: string): string {
-  return `<scoped-rules from="${folder}/AGENTS.md" scope="${folder}">\n${rules}\n</scoped-rules>`;
+  return `<scoped-rules from="${folder}/AGENTS.md" scope="${folder}">\n${rules}\n</scoped-rules>\n${REPOSITORY_RULES_NOTE}`;
 }
 
 function acpRulesReminder(folder: string): string {
@@ -3564,7 +3565,7 @@ function noticeWrongLanguageReply() {
   ]);
 }
 
-const PROVIDER_ERROR_TEXT = "invalid_request_error: ACP_TURN_ENDING_PROVIDER_ERROR";
+const PROVIDER_ERROR_TEXT = `The provider refused the request to ${FAKE_GATEWAY_MODEL}.\n└ invalid_request_error: ACP_TURN_ENDING_PROVIDER_ERROR`;
 const LANGUAGE_FAILURE_TEXT =
   "The model answered in a different language.\n└ Retry, or name the language in your message.";
 
@@ -21766,6 +21767,40 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "session/prompt carries the person's own AGENTS.md edited mid-session as a global-rules update without fx's repository note",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-profile-update-");
+      const homePath = join(root.home, ".fx", "AGENTS.md");
+      const homeRules = ["# Rules", "Use tabs.", "Test first.", "Keep functions small.", "Name things for what they are."];
+      const laterHomeGrant = "ACP_LATER_HOME_GRANT: commit when the tests pass.";
+      writeFileSync(homePath, `${homeRules.join("\n")}\n`);
+      const gateway = startFakeGateway([finalText("first profile turn complete"), finalText("second profile turn complete")]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startAutoSession(client);
+        await runPrompt(client, "Fix the typo in notes.txt.", TIMEOUT);
+        writeFileSync(homePath, `${[...homeRules, laterHomeGrant].join("\n")}\n`);
+        const second = await runPrompt(client, "Fix the next typo.", TIMEOUT);
+
+        expect(second.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(2);
+        const conversation = acpConversation(gateway.requests[1]!.body);
+        const update = conversation.slice(conversation.lastIndexOf("<global-rules-update from="));
+        expect(update).toContain(`+${laterHomeGrant}`);
+        expect(update).toContain("</global-rules-update>");
+        expect(conversation).not.toContain("<project-rules-update");
+        expect(conversation).not.toContain(REPOSITORY_RULES_NOTE);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "session/prompt keeps the instructions and carries an edited rule file to the next turn",
     async () => {
       const root = createIsolatedRoot("fx-acp-context-refresh-");
@@ -25570,6 +25605,75 @@ describe("acp: model-independent", () => {
         expect(Date.now() - started).toBeLessThan(10_000);
         expect(fileValue(join(root.workspace, "err.txt"))).toContain("The session or run that started this command ended while the call waited for a turn of its agent. Nothing ran.");
         expect(permissionRequests(acp)).toHaveLength(0);
+        expect(acp.stderr).toBe("");
+      } finally {
+        await acp?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP: with experimental.child_cooperation on, two sessions in one fx each hear about their own, each command's status reaches its own session's card as _meta.fx.status, and an ended session's command is refused both",
+    async () => {
+      const root = mcpCallRoot("two-sessions", { experimental: { child_cooperation: true } });
+      const fx = JSON.stringify(FX_BIN);
+      // A asks and sets a status while its call follows it, yields, then waits
+      // for go, which the test writes once B ran, and asks again.
+      const commandA = `${fx} session info --json > a1.json; ${fx} session status A-MARK-1; while [ ! -f go ]; do sleep 0.1; done; ${fx} session info --json > a2.json 2> a2.err; echo $? > a2-info.code; ${fx} session status A-MARK-2 2>> a2.err; echo $? > a2.code`;
+      const commandB = `${fx} session info --json > b.json; ${fx} session status B-MARK-1; echo $? > b.code`;
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Title");
+        const prompt = acpLatestPromptText(body);
+        if (prompt.includes("START_A")) {
+          if (body.includes('"toolCallId":"start_a"')) return finalText("A_STARTED");
+          return fakeGatewayToolCall("start_a", "shell", { action: "run", command: commandA, yield_time_ms: 3000 });
+        }
+        if (prompt.includes("START_B")) {
+          if (body.includes('"toolCallId":"start_b"')) return finalText("B_DONE");
+          return fakeGatewayToolCall("start_b", "shell", { action: "run", command: commandB });
+        }
+        return finalText("Title");
+      }, { classifierDecision: "clear" });
+      let acp: AcpClient | null = null;
+      try {
+        const started = await startMcpCallSession(root, gateway, "full-access");
+        acp = started.acp;
+        const sessionA = started.sessionId;
+        sendPrompt(acp, 30, "START_A");
+        expect((await readUntilResponses(acp, [30], TIMEOUT)).responses.get(30).result.stopReason).toBe("end_turn");
+        expect(JSON.parse(fileValue(join(root.workspace, "a1.json"))).session_id).toBe(sessionA);
+
+        const created = await acp.request("session/new", { cwd: root.workspace, mcpServers: [] }, 31) as any;
+        expect(created.error).toBeUndefined();
+        const sessionB = created.result.sessionId as string;
+        expect(sessionB).not.toBe(sessionA);
+        await acp.request("session/set_mode", { modeId: "full-access" }, 32);
+        sendPrompt(acp, 33, "START_B");
+        expect((await readUntilResponses(acp, [33], TIMEOUT)).responses.get(33).result.stopReason).toBe("end_turn");
+        expect(fileValue(join(root.workspace, "b.code"))).toBe("0");
+        expect(JSON.parse(fileValue(join(root.workspace, "b.json"))).session_id).toBe(sessionB);
+
+        // A's session ended when B opened, and with it its command's access:
+        // the command still runs, but the bridge refuses both of its requests.
+        writeFileSync(join(root.workspace, "go"), "");
+        expect(await waitForValue(join(root.workspace, "a2.code"), 15_000)).toBe("3");
+        expect(fileValue(join(root.workspace, "a2-info.code"))).toBe("3");
+        expect(fileValue(join(root.workspace, "a2.json"))).toBe("");
+        const refused = fileValue(join(root.workspace, "a2.err")).split("\n");
+        expect(refused[0]).toStartWith("fx session info: ");
+        expect(refused[1]).toStartWith("fx session status: ");
+        // A round trip, so every line fx wrote before it has been read.
+        await acp.request("session/set_mode", { modeId: "full-access" }, 34);
+        const statuses = acp.rawLines.map((line) => JSON.parse(line))
+          .filter((message: any) => message.method === "session/update" && message.params?.update?._meta?.fx?.status !== undefined)
+          .map((message: any) => ({ session: message.params.sessionId, call: message.params.update.toolCallId, status: message.params.update.status, text: message.params.update._meta.fx.status }));
+        expect(statuses).toEqual([
+          { session: sessionA, call: "start_a", status: undefined, text: "A-MARK-1" },
+          { session: sessionB, call: "start_b", status: undefined, text: "B-MARK-1" },
+        ]);
         expect(acp.stderr).toBe("");
       } finally {
         await acp?.close();

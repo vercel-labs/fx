@@ -424,7 +424,9 @@ function writeFakeUrlOpeners(directory: string, script: string): void {
   }
 }
 
+/// The messages the fixture logged, none before it starts: a launch starts no server, the first prompt does.
 function readWire(path: string): WireEntry[] {
+  if (!existsSync(path)) return [];
   return readFileSync(path, "utf8")
     .trim()
     .split("\n")
@@ -1183,11 +1185,12 @@ describe("modern MCP stdio compatibility", () => {
     "after an idle stop, /mcp, /mcp list and /mcp show say idle with the tool count, and that it starts on demand",
     async () => {
       const root = createRoot("idle-words", MODERN_FIXTURE);
-      gateway = startFakeGateway([], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+      gateway = startFakeGateway([fakeGatewayFinalText("hello done")], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
       const env = { ...fixtureEnv(root, gateway), FX_TEST_MCP_IDLE_MS: "300" };
       tui = await TmuxSession.create({ isolated: true, cwd: root.workspace, width: 140, height: 40, env });
       await tui.waitForComposer(15_000);
-      // The server starts with the shell, lists its one tool, and stops once it has been idle for 300 ms.
+      // The server starts with the first prompt, lists its one tool, and stops once it has been idle for 300 ms.
+      await tui.sendText("Say hello.");
       await waitForTraceLine(root.traceLogPath, "MCP server stopped while idle server=fixture", 15_000);
       expect(readWire(root.wireLogPath).some((entry) => entry.message.method === "tools/list")).toBe(true);
       await expectFixtureProcessesExited(readWire(root.wireLogPath));
@@ -6697,6 +6700,46 @@ describe("fx mcp call", () => {
     expect(info.agent).toBeNull();
   }, 120_000);
 
+  test("with experimental.child_cooperation on, a command that speaks the protocol itself hears hello's answer, and another version or a forged token is refused", async () => {
+    const root = bridgeRoot("bridge-session-hello", { experimental: { child_cooperation: true } });
+    // Each request on its own connection, as the wire has it; each reply printed as one JSON string.
+    const speaker = [
+      "python3 - <<'PY' > replies.txt; echo \"speaker=$?\"",
+      "import json, os, socket",
+      "def ask(request):",
+      "    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)",
+      "    conn.connect(os.environ['FX_MCP_CALL_SOCKET'])",
+      "    conn.sendall((json.dumps(request) + chr(10)).encode())",
+      "    data = b''",
+      "    while True:",
+      "        chunk = conn.recv(65536)",
+      "        if not chunk:",
+      "            break",
+      "        data += chunk",
+      "    conn.close()",
+      "    return data.decode()",
+      "token = os.environ['FX_MCP_CALL_TOKEN']",
+      "for version, sent in ((1, token), (2, token), (1, '0' * 64)):",
+      "    print(json.dumps(ask({'v': version, 'token': sent, 'op': 'hello'})))",
+      "PY",
+    ].join("\n");
+    const seen = await runBridgeCommand(root, speaker);
+    expect(seen).toContain("speaker=0");
+    const replies = readFileSync(join(root.workspace, "replies.txt"), "utf8").trim().split("\n").map((line) => {
+      const raw: string = JSON.parse(line);
+      const end = raw.indexOf("\n");
+      return { header: JSON.parse(raw.slice(0, end)), bytes: raw.slice(end + 1) };
+    });
+    expect(replies.map((reply) => [reply.header.status, reply.header.reason])).toEqual([["ok", undefined], ["refused", "unsupported_version"], ["refused", "unauthorized"]]);
+    const hello = JSON.parse(replies[0]!.bytes);
+    expect(replies[0]!.header.bytes).toBe(Buffer.byteLength(replies[0]!.bytes));
+    expect(hello.protocol).toBe(1);
+    expect(hello.ops).toEqual(["hello", "info", "status", "call", "list", "search", "help"]);
+    expect(hello.limits.status_bytes).toBe(200);
+    // hello names no session or agent; info does.
+    expect(hello.session_id).toBeUndefined();
+  }, 120_000);
+
   // ---- a shell command's `fx mcp call` on a tool whose first answer is an input_required round ----
   // The round reaches the session's input responder, as any call's does. Without a terminal there is none, so the
   // host ends the call; with one, the user answers and the call finishes. fx mcp call itself never reports that the
@@ -8499,13 +8542,10 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       const live = compactRows(liveScreen);
       expect(live.some((line) => /^[├└] Cancelled /.test(line) && !line.includes(TOOL_NAME) && !line.includes(TOOL_ROW))).toBe(true);
       expect(live).toContain(`└ Cancelled using ${TOOL_ROW}`);
-      // The command's notice names no command, so no row holds the command
-      // line, its fx path, or its arguments; the call's own notice names its
-      // server and tool, as its row does.
-      const cancelledNotices = [
-        "▪ Cancelled · What can fx do differently?",
-        `▪ Cancelled using ${TOOL_ROW} · What can fx do differently?`,
-      ];
+      // The one cancel stopped both, so it shows one notice, which names
+      // neither: no row holds the command line, its fx path, or its
+      // arguments.
+      const cancelledNotices = ["▪ Cancelled · What can fx do differently?"];
       expect(live.filter((line) => line.startsWith("▪"))).toEqual(cancelledNotices);
       expect(live.filter((line) => line.includes(TOOL_NAME))).toEqual([]);
       expect(live.join("\n")).not.toContain("> out.txt");
@@ -8577,10 +8617,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     const command = `while [ ! -f go ]; do sleep 0.1; done; ${call} > out.txt 2> err.txt; echo $? > call.code${again}`;
     const activeGateway = startFakeGateway([
       fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
-      () => {
-        writeFileSync(join(root.workspace, "go"), "");
-        return fakeGatewayFinalText(finalText);
-      },
+      fakeGatewayFinalText(finalText),
     ], {
       models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
     });
@@ -8599,8 +8636,9 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     await tui.waitForText("Would you like to run the following command?", 20_000);
     await tui.sendKeys("1");
     await tui.waitForPane((screen) => screen.includes(finalText) && turnSettled(screen), 40_000);
-    // The turn has ended, and no shell call follows the command: the box
-    // shows at once all the same, and nothing runs before the answer.
+    // The turn has ended, and no shell call follows the command: once the command calls the tool, the box shows at
+    // once all the same, and nothing runs before the answer.
+    writeFileSync(join(root.workspace, "go"), "");
     const mcpPrompt = "Allow this MCP tool call?";
     const pane = await tui.waitForPane((screen) => screen.includes(mcpPrompt) || fileText(codePath) !== "", 20_000);
     const asked = pane.includes(mcpPrompt);

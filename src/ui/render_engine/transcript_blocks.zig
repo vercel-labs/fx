@@ -931,9 +931,15 @@ fn isCompleteSgr(sequence: []const u8) bool {
 /// resets and `38;05;0` is a color, and with a color's own parameters only
 /// after a `5` or a `2` that as many parameters follow, so the 0 of `38;5;0`
 /// is no reset, but the 0 of `38;0` is, and a bare `38` or `38;2;0;0` sets
-/// no color. A mode with a colon is no such `5` or `2`, so `38;5:1;0` ends
-/// styles, as tmux reads it. `ESC[1;0m` ends styles; `ESC[0;1m` starts
-/// bold. A sequence with a private marker, such as `ESC[>4;0m`, is no SGR.
+/// no color. A mode or an operand with a colon is no such `5`, `2`, or
+/// operand, so `38;5:1;0` and `38;2;1:2;0;0` end styles, as tmux 3.6 reads
+/// them (`theme.semicolonColorOperands`). A parameter with a colon is read as
+/// tmux 3.6 reads one (`theme.colonParameter`): `4:0` ends the underline, and
+/// any other starts something, even a form tmux reads as nothing, such as
+/// `0:1` or `:1`, since what a colon means is not settled (FXC-3602). So
+/// `38;2;1;2;0:1` starts dim and bold. `ESC[1;0m` ends styles; `ESC[0;1m`
+/// starts bold. A sequence with a private marker, such as `ESC[>4;0m`, is no
+/// SGR.
 pub fn sgrEndsStyles(sequence: []const u8) bool {
     if (!isCompleteSgr(sequence)) return false;
     const parameters = sequence[2 .. sequence.len - 1];
@@ -950,23 +956,22 @@ pub fn sgrEndsStyles(sequence: []const u8) bool {
             color_operands -= 1;
             continue;
         }
+        if (std.mem.findScalar(u8, group, ':') != null) {
+            if (shared_theme.colonParameter(group) != .underline_off) ends = false;
+            continue;
+        }
         switch (sgrParameterValue(group)) {
             0 => ends = true,
             22, 23, 24, 25, 27, 28, 29, 39, 49, 59 => {},
             38, 48, 58 => {
-                // The colon form holds its own operands. `38;5;N` and
-                // `38;2;R;G;B` take theirs when that many follow with no
-                // colon in them; any other form is the introducer alone,
-                // which sets no color, and the parameters after it count on
-                // their own.
-                if (std.mem.findScalar(u8, group, ':') != null) {
+                // `38;5;N` and `38;2;R;G;B` take their operands when that
+                // many follow with no colon in them; any other form is the
+                // introducer alone, which sets no color, and the parameters
+                // after it count on their own.
+                const operands = shared_theme.semicolonColorOperands(groups.rest());
+                if (operands > 0) {
                     ends = false;
-                } else {
-                    const operands = shared_theme.semicolonColorOperands(groups.rest());
-                    if (operands > 0) {
-                        ends = false;
-                        color_operands = operands;
-                    }
+                    color_operands = operands;
                 }
             },
             else => ends = false,
@@ -975,12 +980,11 @@ pub fn sgrEndsStyles(sequence: []const u8) bool {
     return ends;
 }
 
-/// The value of an SGR parameter, before any colon: an empty one is 0, and one
+/// The value of an SGR parameter with no colon: an empty one is 0, and one
 /// too large to read is no style fx knows.
 fn sgrParameterValue(group: []const u8) u16 {
-    const head = group[0 .. std.mem.findScalar(u8, group, ':') orelse group.len];
-    if (head.len == 0) return 0;
-    return std.fmt.parseUnsigned(u16, head, 10) catch std.math.maxInt(u16);
+    if (group.len == 0) return 0;
+    return std.fmt.parseUnsigned(u16, group, 10) catch std.math.maxInt(u16);
 }
 
 /// Appends the SGR sequences in `trailing`, the sequences a cut takes off a
@@ -1328,9 +1332,8 @@ pub fn reflowDiffBlockInterruptible(alloc: Allocator, text: []const u8, cols: u1
             // open at its start, as `reflowDiffRow` starts a line, but
             // without a close that closes nothing or an opener after its
             // last cell.
-            try build_checkpoint.consume(checkpoint, line.len);
             var held: ?[]const u8 = null;
-            try link_rows.appendRowText(alloc, &out, line, &held);
+            try appendRowTextCounted(alloc, &out, line, &held, checkpoint);
         }
         if (newline) |_| {
             try out.append(alloc, '\n');
@@ -1343,6 +1346,25 @@ pub fn reflowDiffBlockInterruptible(alloc: Allocator, text: []const u8, cols: u1
         return marked;
     }
     return out.toOwnedSlice(alloc);
+}
+
+/// `link_rows.appendRowText` that counts the bytes it reads as work for
+/// `checkpoint`, a step at a time while it looks for the row's last cell, so
+/// a pending key stops one long row (R2.1).
+fn appendRowTextCounted(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    bytes: []const u8,
+    held: *?[]const u8,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !void {
+    if (std.mem.find(u8, bytes, notice_osc8_prefix) == null) {
+        try build_checkpoint.consume(checkpoint, bytes.len);
+        return out.appendSlice(alloc, bytes);
+    }
+    var scan: link_rows.RowCellsScan = .{ .text = bytes };
+    while (scan.next()) |read| try build_checkpoint.consume(checkpoint, read);
+    try link_rows.appendRowTextBefore(alloc, out, bytes, scan.cells_end, held);
 }
 
 fn formatToolStatusPreview(alloc: Allocator, text: []const u8, cols: u16) ![]u8 {
@@ -1765,11 +1787,11 @@ fn renderTableForTranscriptInterruptible(
 fn drawnTable(arena: Allocator, table: assistant_presentation.TablePayload, checkpoint: ?*build_checkpoint.BuildCheckpoint) !assistant_presentation.TablePayload {
     const rows = try arena.alloc(assistant_presentation.TableRow, table.rows.len);
     for (rows, table.rows) |*row, source| {
-        try countTableRow(checkpoint, source);
+        try countTableRow(checkpoint, table.column_count, source);
         const cells = try arena.alloc([]u8, source.cells.len);
         for (cells, source.cells) |*cell, text| {
             var drawn: std.ArrayList(u8) = .empty;
-            try appendDrawnCell(arena, &drawn, text);
+            try appendDrawnCell(arena, &drawn, text, checkpoint);
             cell.* = drawn.items;
         }
         row.* = .{ .cells = cells };
@@ -1784,19 +1806,26 @@ fn drawnTable(arena: Allocator, table: assistant_presentation.TablePayload, chec
 /// the escape the markdown parser writes for a model's control (R4.6). A line
 /// break stays: it is the cell's own (`table_cell_line_break`), and the
 /// layouts start a new line of the cell there. So a cell draws the same
-/// whatever built it.
-fn appendDrawnCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8) !void {
+/// whatever built it. A long run of text goes out a piece at a time, each
+/// piece counted as work for `checkpoint`, so a pending key stops a huge cell
+/// (R2.1).
+fn appendDrawnCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8, checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
     var escape_ends: EscapeEnds = .{};
     var start: usize = 0;
     var index: usize = 0;
     while (index < cell.len) {
         const kept_escape_end = if (cell[index] == 0x1b) styleEscapeEnd(cell, index, escape_ends.at(cell, index)) else null;
         if (cell[index] != '\t' and cell[index] != line_break and kept_escape_end == null) {
+            if (drawnPieceEndsBefore(cell, start, index)) {
+                try appendDrawnText(alloc, out, cell[start..index], checkpoint);
+                start = index;
+            }
             index += 1;
             continue;
         }
-        try out.print(alloc, "{f}", .{text_utils.terminalSafeTextLine(cell[start..index])});
+        try appendDrawnText(alloc, out, cell[start..index], checkpoint);
         if (kept_escape_end) |end| {
+            try build_checkpoint.consume(checkpoint, end - index);
             try out.appendSlice(alloc, cell[index..end]);
             index = end;
         } else {
@@ -1805,7 +1834,29 @@ fn appendDrawnCell(alloc: Allocator, out: *std.ArrayList(u8), cell: []const u8) 
         }
         start = index;
     }
-    try out.print(alloc, "{f}", .{text_utils.terminalSafeTextLine(cell[start..])});
+    try appendDrawnText(alloc, out, cell[start..], checkpoint);
+}
+
+/// How many bytes of a cell's text `appendDrawnCell` writes at least between
+/// two counts of its work: one checkpoint quota.
+const drawn_cell_piece_bytes: usize = build_checkpoint.work_quota;
+
+/// The most UTF-8 continuation bytes one character holds.
+const utf8_max_continuation_bytes: usize = 3;
+
+/// Whether a piece of `appendDrawnCell`'s text that starts at `start` ends
+/// before `cell[index]`: it holds `drawn_cell_piece_bytes`, and no character
+/// that started in it goes on at `index`, so the terminal-safe text of the
+/// pieces is the text of the whole.
+fn drawnPieceEndsBefore(cell: []const u8, start: usize, index: usize) bool {
+    const continues_character = cell[index] & 0xc0 == 0x80;
+    const piece_bytes = drawn_cell_piece_bytes + if (continues_character) utf8_max_continuation_bytes else 0;
+    return index - start >= piece_bytes;
+}
+
+fn appendDrawnText(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
+    try build_checkpoint.consume(checkpoint, text.len);
+    try out.print(alloc, "{f}", .{text_utils.terminalSafeTextLine(text)});
 }
 
 /// Where each escape in one text ends (`display_width.ansiSequenceEnd`),
@@ -1878,7 +1929,7 @@ test "a table cell reads its escapes in linear time" {
             var drawn: std.ArrayList(u8) = .empty;
             defer drawn.deinit(std.testing.allocator);
             const before = test_escape_read_bytes;
-            try appendDrawnCell(std.testing.allocator, &drawn, cell.items);
+            try appendDrawnCell(std.testing.allocator, &drawn, cell.items, null);
             read[index] = test_escape_read_bytes - before;
             try std.testing.expect(std.mem.findScalar(u8, drawn.items, 0x1b) == null);
         }
@@ -1890,6 +1941,28 @@ test "a table cell reads its escapes in linear time" {
 /// How many bytes `appendDrawnCell` read to find where each escape ends.
 threadlocal var test_escape_read_bytes: usize = 0;
 
+// From #6570's deep review (FXC-4780): a drawn cell goes out in pieces now,
+// and a piece can end inside a character, or inside a run of bytes that
+// start no character.
+test "a table cell drawn in pieces is the same as drawn whole" {
+    const alloc = std.testing.allocator;
+    const piece = drawn_cell_piece_bytes;
+    const cell = try std.mem.concat(alloc, u8, &.{
+        text_utils.repeat("a", piece - 1), "\u{65e5}",
+        text_utils.repeat("b", piece - 2), "\u{1f680}",
+        text_utils.repeat("c", piece - 1), "\xf0\x9f\x9a\x80\x80\x80\x80\x80",
+        text_utils.repeat("d", piece),     "\x80\x80\x80\x80\x80\x80\x07e",
+    });
+    defer alloc.free(cell);
+    var whole: std.ArrayList(u8) = .empty;
+    defer whole.deinit(alloc);
+    try whole.print(alloc, "{f}", .{text_utils.terminalSafeTextLine(cell)});
+    var pieces: std.ArrayList(u8) = .empty;
+    defer pieces.deinit(alloc);
+    try appendDrawnCell(alloc, &pieces, cell, null);
+    try std.testing.expectEqualStrings(whole.items, pieces.items);
+}
+
 const line_break = assistant_presentation.table_cell_line_break;
 
 /// `text_utils.min_secret_cell_piece_bytes` is checked against it.
@@ -1898,18 +1971,19 @@ pub const table_min_column_width = table_layout.min_column_cells;
 fn measureTableColumns(table: assistant_presentation.TablePayload, columns: []table_layout.Column, checkpoint: ?*build_checkpoint.BuildCheckpoint) !void {
     @memset(columns, .{});
     for (table.rows, 0..) |row, row_index| {
-        try countTableRow(checkpoint, row);
+        try countTableRow(checkpoint, table.column_count, row);
         for (row.cells, 0..) |cell, col| {
             if (col >= columns.len) break;
-            columns[col].addCell(cell, row_index > 0);
+            try columns[col].addCell(cell, row_index > 0, checkpoint);
         }
     }
 }
 
-/// Counts a pass over `row` as work for `checkpoint`: its cells' bytes and
-/// one more, so a row of empty cells counts too.
-fn countTableRow(checkpoint: ?*build_checkpoint.BuildCheckpoint, row: assistant_presentation.TableRow) !void {
-    var bytes: usize = 1;
+/// Counts a pass over `row` as work for `checkpoint`: its cells' bytes, one
+/// for each of the table's columns, which every layout draws also where a
+/// short row holds no cell, and one more, so a row of empty cells counts too.
+fn countTableRow(checkpoint: ?*build_checkpoint.BuildCheckpoint, column_count: usize, row: assistant_presentation.TableRow) !void {
+    var bytes: usize = 1 + column_count;
     for (row.cells) |cell| bytes += cell.len;
     try build_checkpoint.consume(checkpoint, bytes);
 }
@@ -2249,13 +2323,13 @@ fn renderBoxedGrid(alloc: Allocator, table: assistant_presentation.TablePayload,
 
     try appendTableBorder(alloc, out, "┌", "┬", "┐", widths);
     for (table.rows, 0..) |row, row_index| {
-        try countTableRow(checkpoint, row);
-        const row_height = try wrapTableRow(alloc, row, widths, cell_lines);
+        try countTableRow(checkpoint, table.column_count, row);
+        const row_height = try wrapTableRow(alloc, row, widths, cell_lines, checkpoint);
         for (0..row_height) |line_index| {
             try ansi.writeMarked(alloc, out, shared_theme.current().rule_open, "│", .plain);
             for (widths, cell_lines, 0..) |width, lines, col| {
                 try out.append(alloc, ' ');
-                try appendGridCellLine(alloc, out, lines.items, line_index, width, cellAlignment(table, row_index, col), row_index == 0, .padded);
+                try appendGridCellLine(alloc, out, lines.items, line_index, width, cellAlignment(table, row_index, col), row_index == 0, .padded, checkpoint);
                 try out.append(alloc, ' ');
                 try ansi.writeMarked(alloc, out, shared_theme.current().rule_open, "│", .plain);
             }
@@ -2311,13 +2385,13 @@ fn appendBorderlessRow(
     cell_lines: []std.ArrayList(TableCellLine),
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !usize {
-    try countTableRow(checkpoint, table.rows[row_index]);
-    const row_height = try wrapTableRow(alloc, table.rows[row_index], widths, cell_lines);
+    try countTableRow(checkpoint, table.column_count, table.rows[row_index]);
+    const row_height = try wrapTableRow(alloc, table.rows[row_index], widths, cell_lines, checkpoint);
     for (0..row_height) |line_index| {
         for (widths, cell_lines, 0..) |width, lines, col| {
             if (col > 0) try out.appendSlice(alloc, borderless_gap);
             const padding: CellPadding = if (col + 1 == widths.len) .unpadded_right else .padded;
-            try appendGridCellLine(alloc, out, lines.items, line_index, width, cellAlignment(table, row_index, col), row_index == 0, padding);
+            try appendGridCellLine(alloc, out, lines.items, line_index, width, cellAlignment(table, row_index, col), row_index == 0, padding, checkpoint);
         }
         try out.append(alloc, '\n');
     }
@@ -2347,10 +2421,16 @@ fn freeCellLines(alloc: Allocator, cell_lines: []std.ArrayList(TableCellLine)) v
 }
 
 /// Wraps each cell of `row` into `cell_lines` and returns the row's height.
-fn wrapTableRow(alloc: Allocator, row: assistant_presentation.TableRow, widths: []const usize, cell_lines: []std.ArrayList(TableCellLine)) !usize {
+fn wrapTableRow(
+    alloc: Allocator,
+    row: assistant_presentation.TableRow,
+    widths: []const usize,
+    cell_lines: []std.ArrayList(TableCellLine),
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !usize {
     var row_height: usize = 1;
     for (widths, cell_lines, 0..) |width, *lines, col| {
-        try wrapTableCell(alloc, cellAt(row, col), width, lines);
+        try wrapTableCell(alloc, cellAt(row, col), width, lines, checkpoint);
         row_height = @max(row_height, lines.items.len);
     }
     return row_height;
@@ -2372,7 +2452,8 @@ const CellPadding = enum {
 };
 
 /// Writes line `line_index` of a wrapped cell, padded to `width`; a cell with
-/// fewer lines writes blank space.
+/// fewer lines writes blank space. Its text and padding count as work for
+/// `checkpoint`.
 fn appendGridCellLine(
     alloc: Allocator,
     out: *std.ArrayList(u8),
@@ -2382,7 +2463,10 @@ fn appendGridCellLine(
     alignment: assistant_presentation.TableColumnAlign,
     header: bool,
     padding: CellPadding,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !void {
+    const text_bytes = if (line_index < lines.len) lines[line_index].text.len else 0;
+    try build_checkpoint.consume(checkpoint, width + text_bytes);
     if (line_index >= lines.len) {
         if (padding == .padded) try out.appendNTimes(alloc, ' ', width);
         return;
@@ -2414,15 +2498,23 @@ const TableCellLine = struct {
 /// Splits a rendered cell into lines no wider than `width`: a new line at
 /// each of the cell's line breaks, then breaking at spaces where possible,
 /// then after a path mark, and inside a word only when no mark fits. Callers
-/// choose widths no narrower than the cell's widest display unit.
-fn wrapTableCell(alloc: Allocator, cell: []const u8, width: usize, lines: *std.ArrayList(TableCellLine)) !void {
+/// choose widths no narrower than the cell's widest display unit. The bytes
+/// each line takes count as work for `checkpoint`, so a pending key stops a
+/// huge cell (R2.1).
+fn wrapTableCell(
+    alloc: Allocator,
+    cell: []const u8,
+    width: usize,
+    lines: *std.ArrayList(TableCellLine),
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !void {
     lines.clearRetainingCapacity();
     var style: assistant_pacer.SgrState = .{};
     var hyperlink: ?[]const u8 = null;
     var cell_lines = std.mem.splitScalar(u8, cell, line_break);
     while (cell_lines.next()) |cell_line| {
         const first = lines.items.len;
-        const rest = try wrapTableCellLine(alloc, cell_line, width, lines, &style, &hyperlink);
+        const rest = try wrapTableCellLine(alloc, cell_line, width, lines, &style, &hyperlink, checkpoint);
         if (lines.items.len == first) {
             try lines.append(alloc, .{ .text = "", .width = 0, .style = style, .hyperlink = hyperlink, .close_style = style.isActive() });
         }
@@ -2441,9 +2533,17 @@ fn wrapTableCellLine(
     lines: *std.ArrayList(TableCellLine),
     style: *assistant_pacer.SgrState,
     hyperlink: *?[]const u8,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) ![]const u8 {
     var remaining = cell;
-    while (firstCodeGlyph(remaining)) |glyph| {
+    // Each step's cut reads up to `width` cells of the text, also for a short
+    // line, so a step counts that width and the bytes it took off
+    // `remaining` as work.
+    var remaining_len_counted = cell.len;
+    while (firstCodeGlyph(remaining)) |glyph| : ({
+        try build_checkpoint.consume(checkpoint, width + remaining_len_counted - remaining.len);
+        remaining_len_counted = remaining.len;
+    }) {
         var text = tableCellCut(remaining, width);
         if (!hasTableCellText(text)) {
             // A leading space is a break like any other, not a line of its own.
@@ -2657,18 +2757,18 @@ fn renderCards(alloc: Allocator, table: assistant_presentation.TablePayload, col
     defer lines.deinit(alloc);
     const header = table.rows[0];
     if (table.rows.len == 1) {
-        try countTableRow(checkpoint, header);
+        try countTableRow(checkpoint, table.column_count, header);
         // A table with no body rows still shows its labels.
-        for (0..table.column_count) |col| try appendWrappedLines(alloc, out, cellAt(header, col), width, 0, true, &lines);
+        for (0..table.column_count) |col| try appendWrappedLines(alloc, out, cellAt(header, col), width, 0, true, &lines, checkpoint);
         return;
     }
     for (table.rows[1..], 0..) |row, row_index| {
         // Each field draws its label again.
-        try countTableRow(checkpoint, header);
-        try countTableRow(checkpoint, row);
+        try countTableRow(checkpoint, table.column_count, header);
+        try countTableRow(checkpoint, table.column_count, row);
         if (row_index > 0) try appendCardRule(alloc, out, width);
         for (0..table.column_count) |col| {
-            try appendCardField(alloc, out, cellAt(header, col), cellAt(row, col), width, &lines);
+            try appendCardField(alloc, out, cellAt(header, col), cellAt(row, col), width, &lines, checkpoint);
         }
     }
 }
@@ -2680,13 +2780,14 @@ fn appendCardField(
     value: []const u8,
     width: usize,
     lines: *std.ArrayList(TableCellLine),
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !void {
-    const label_width = display_width.visibleWidthIgnoringAnsi(label);
-    const value_width = display_width.visibleWidthIgnoringAnsi(value);
+    const label_width = try table_layout.countedVisibleWidth(label, checkpoint);
+    const value_width = try table_layout.countedVisibleWidth(value, checkpoint);
     const separator = ": ";
     const one_line_label = std.mem.findScalar(u8, label, line_break) == null;
     if (one_line_label and label_width + separator.len + value_width <= width) inline_field: {
-        try wrapTableCell(alloc, value, @max(value_width, 1), lines);
+        try wrapTableCell(alloc, value, @max(value_width, 1), lines, checkpoint);
         if (lines.items.len != 1) break :inline_field;
         // The label is one line of its cell, as in the wrapped field below,
         // so it keeps the link-row rule and closes its link before the `:`.
@@ -2699,14 +2800,15 @@ fn appendCardField(
         try out.append(alloc, '\n');
         return;
     }
-    try appendWrappedLines(alloc, out, label, width, 0, true, lines);
+    try appendWrappedLines(alloc, out, label, width, 0, true, lines, checkpoint);
     if (value_width == 0) return;
     // A screen too narrow for the indent and a legible value drops the indent.
     const indent: usize = if (width >= card_value_indent + table_layout.min_column_cells) card_value_indent else 0;
-    try appendWrappedLines(alloc, out, value, width - indent, indent, false, lines);
+    try appendWrappedLines(alloc, out, value, width - indent, indent, false, lines, checkpoint);
 }
 
-/// Writes `text` wrapped at `width`, each line after `indent` spaces.
+/// Writes `text` wrapped at `width`, each line after `indent` spaces. Each
+/// line it writes counts as work for `checkpoint`.
 fn appendWrappedLines(
     alloc: Allocator,
     out: *std.ArrayList(u8),
@@ -2715,9 +2817,11 @@ fn appendWrappedLines(
     indent: usize,
     header: bool,
     lines: *std.ArrayList(TableCellLine),
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !void {
-    try wrapTableCell(alloc, text, width, lines);
+    try wrapTableCell(alloc, text, width, lines, checkpoint);
     for (lines.items) |line| {
+        try build_checkpoint.consume(checkpoint, indent + line.text.len + 1);
         try out.appendNTimes(alloc, ' ', indent);
         try appendTableCellLine(alloc, out, line, header);
         try out.append(alloc, '\n');
@@ -2738,7 +2842,7 @@ fn renderUnboxedTable(alloc: Allocator, table: assistant_presentation.TablePaylo
     const width: usize = cols;
     const header = table.rows[0];
     if (table.rows.len == 1) {
-        try countTableRow(checkpoint, header);
+        try countTableRow(checkpoint, table.column_count, header);
         for (0..table.column_count) |col| try appendCutLine(alloc, out, cellAt(header, col), width);
         return;
     }
@@ -2746,14 +2850,14 @@ fn renderUnboxedTable(alloc: Allocator, table: assistant_presentation.TablePaylo
     defer field.deinit(alloc);
     for (table.rows[1..]) |row| {
         // Each field draws its label again.
-        try countTableRow(checkpoint, header);
-        try countTableRow(checkpoint, row);
+        try countTableRow(checkpoint, table.column_count, header);
+        try countTableRow(checkpoint, table.column_count, row);
         for (0..table.column_count) |col| {
             field.clearRetainingCapacity();
             // The label keeps the link-row rule and closes its link before the
             // `:`, as the cards' inline field does (`appendCardField`).
             var held: ?[]const u8 = null;
-            try link_rows.appendRowText(alloc, &field, cellAt(header, col), &held);
+            try appendRowTextCounted(alloc, &field, cellAt(header, col), &held, checkpoint);
             if (held != null) try field.appendSlice(alloc, notice_osc8_close);
             try field.appendSlice(alloc, ": ");
             try field.appendSlice(alloc, cellAt(row, col));
@@ -2919,13 +3023,22 @@ fn appendBareUrlLink(out: *std.ArrayList(u8), alloc: Allocator, url: []const u8,
 /// Copies notice text and turns each bare http(s) URL outside an fx link into
 /// an OSC 8 link, labeled as appendBareUrlLink describes. In the full view, a
 /// link whose label is not its URL gets the URL after it, so the full
-/// transcript shows where the link goes.
-fn appendLinkedNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8, presentation: TranscriptPresentation) !void {
+/// transcript shows where the link goes. The bytes each step reads count as
+/// work for `checkpoint` (R2.1).
+fn appendLinkedNoticeText(
+    out: *std.ArrayList(u8),
+    alloc: Allocator,
+    text: []const u8,
+    presentation: TranscriptPresentation,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !void {
     var link: ?[]const u8 = null;
     var label_start: usize = 0;
     var copied: usize = 0;
     var index: usize = 0;
-    while (index < text.len) {
+    var step_start: usize = 0;
+    while (index < text.len) : (try build_checkpoint.consume(checkpoint, index - step_start)) {
+        step_start = index;
         if (text[index] == 0x1b) {
             const sequence_end = display_width.ansiSequenceEnd(text, index);
             if (sequence_end <= index or sequence_end > text.len) {
@@ -3139,16 +3252,25 @@ fn scanNoticeLine(text: []const u8, start: usize, max_width: usize, linked: bool
     return .{ .end = index, .next = index };
 }
 
-fn noticeLabelStyle(styles: Styles, tone: types.NoticeTone) []const u8 {
+/// The color of a notice's label, its glyph and "topic:", from its tone's
+/// theme slot: the label slot for neutral and information notices. The glyph
+/// draws bold (`notice_glyph_bold`) and the topic without (`notice_label_weight`).
+fn noticeGlyphStyle(styles: Styles, tone: types.NoticeTone) []const u8 {
     return switch (tone) {
         .information => styles.notice_information_style,
+        .neutral => styles.system_notice_label_style,
         .success => styles.notice_success_style,
         .warning => styles.notice_warning_style,
         .@"error" => styles.notice_error_style,
         .cancelled => styles.notice_cancelled_style,
-        .neutral => styles.system_notice_text_style,
     };
 }
+
+/// Turns bold off after a label's glyph, so a theme slot that is bold, as
+/// the label slot is by default, keeps a bold glyph but draws the topic at
+/// the normal weight.
+const notice_label_weight = "\x1b[22m";
+const notice_glyph_bold = "\x1b[1m";
 
 fn noticeContinuationIndent(text: []const u8, cursor: usize, cols: u16) usize {
     if (cols <= 2 or cursor >= text.len) return 0;
@@ -3228,6 +3350,7 @@ fn appendNoticeRow(
     out: *std.ArrayList(u8),
     alloc: Allocator,
     logical: []const u8,
+    glyph_end: usize,
     label_end: usize,
     start: usize,
     end: usize,
@@ -3254,11 +3377,25 @@ fn appendNoticeRow(
         }
     }
     if (start < @min(end, label_end)) {
-        const label_style = noticeLabelStyle(styles, tone);
-        const label = logical[start..@min(end, label_end)];
-        try out.appendSlice(alloc, label_style);
-        try link_rows.appendRowText(alloc, out, label, &on_row);
-        try out.appendSlice(alloc, noticeReset(styles, label_style.len > 0 or containsSgr(label)));
+        const label_row_end = @min(end, label_end);
+        const topic_start = @min(@max(start, glyph_end), label_row_end);
+        const label_style = noticeGlyphStyle(styles, tone);
+        if (start < topic_start) {
+            // The glyph carries the tone in its own slot and always draws
+            // bold; unstyled output, such as plain text, gets no escape.
+            try out.appendSlice(alloc, label_style);
+            if (label_style.len > 0) try out.appendSlice(alloc, notice_glyph_bold);
+            try out.appendSlice(alloc, logical[start..topic_start]);
+            try out.appendSlice(alloc, noticeReset(styles, label_style.len > 0));
+        }
+        if (topic_start < label_row_end) {
+            // The "topic:" draws in the glyph's color at the normal weight.
+            const topic = logical[topic_start..label_row_end];
+            try out.appendSlice(alloc, label_style);
+            if (label_style.len > 0) try out.appendSlice(alloc, notice_label_weight);
+            try link_rows.appendRowText(alloc, out, topic, &on_row);
+            try out.appendSlice(alloc, noticeReset(styles, label_style.len > 0 or containsSgr(topic)));
+        }
         // A link the topic opens ends with the label, as its styles do
         // (FXC-3836).
         if (end >= label_end and on_row != null) {
@@ -3310,10 +3447,31 @@ pub fn renderSemanticNoticeForPresentation(
     cols: u16,
     presentation: TranscriptPresentation,
 ) ![]u8 {
+    return renderSemanticNoticeForPresentationInterruptible(alloc, notice, styles, cols, presentation, null) catch |err| switch (err) {
+        // With no checkpoint it polls for no input.
+        error.InputPending => unreachable,
+        else => |other| other,
+    };
+}
+
+/// `renderSemanticNoticeForPresentation` that counts its work for
+/// `checkpoint`: the bytes its link pass reads, each row's bytes, and its
+/// pass for the characters no row holds, so a pending key stops a long notice
+/// (R2.1).
+fn renderSemanticNoticeForPresentationInterruptible(
+    alloc: Allocator,
+    notice: types.SemanticNotice,
+    styles: Styles,
+    cols: u16,
+    presentation: TranscriptPresentation,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) ![]u8 {
     var logical: std.ArrayList(u8) = .empty;
     defer logical.deinit(alloc);
     try logical.appendSlice(alloc, types.noticeGlyph(notice.tone));
     try logical.append(alloc, ' ');
+    // The glyph keeps its slot's weight; the "topic:" after it does not.
+    const glyph_end = logical.items.len;
     // An empty topic drops the "topic:" label and renders the body alone.
     if (notice.topic.len > 0) {
         try logical.appendSlice(alloc, notice.topic);
@@ -3323,7 +3481,7 @@ pub fn renderSemanticNoticeForPresentation(
     const body = std.mem.trimEnd(u8, notice.body, "\r\n");
     if (body.len > 0) {
         if (notice.topic.len > 0) try logical.append(alloc, ' ');
-        try appendLinkedNoticeText(&logical, alloc, body, presentation);
+        try appendLinkedNoticeText(&logical, alloc, body, presentation, checkpoint);
     }
     // The detail starts on its own row; rows from here on render dim.
     const detail = if (notice.detail_visibility == .compact_and_full or presentation == .full)
@@ -3333,7 +3491,7 @@ pub fn renderSemanticNoticeForPresentation(
     const detail_start = if (detail.len > 0) blk: {
         try logical.append(alloc, '\n');
         const start = logical.items.len;
-        try appendLinkedNoticeText(&logical, alloc, detail, presentation);
+        try appendLinkedNoticeText(&logical, alloc, detail, presentation, checkpoint);
         break :blk start;
     } else logical.items.len;
 
@@ -3368,6 +3526,7 @@ pub fn renderSemanticNoticeForPresentation(
             &out,
             alloc,
             logical.items,
+            glyph_end,
             label_end,
             cursor,
             line.end,
@@ -3389,11 +3548,12 @@ pub fn renderSemanticNoticeForPresentation(
         // which no row writes, still set the link the next row takes back.
         followNoticeTextLink(logical.items, label_end, line.end, line.next, &active_hyperlink);
         std.debug.assert(line.next > cursor);
+        try build_checkpoint.consume(checkpoint, line.next - cursor);
         cursor = line.next;
     }
     // A row takes one character when none fits, so at one column a wide
     // one gets a row of its own.
-    if (try markUnfitCharacters(alloc, out.items, cols)) |marked| {
+    if (try markUnfitCharactersInterruptible(alloc, out.items, cols, checkpoint)) |marked| {
         out.deinit(alloc);
         return marked;
     }
@@ -3465,7 +3625,7 @@ fn renderEntryToBlockForPresentationInterruptible(
         else
             try normalizeRenderedBlockTail(alloc, kind, e.bytes),
         .semantic_notice => |e| blk: {
-            const rendered = try renderSemanticNoticeForPresentation(
+            const rendered = try renderSemanticNoticeForPresentationInterruptible(
                 alloc,
                 .{
                     .topic = e.topic,
@@ -3478,6 +3638,7 @@ fn renderEntryToBlockForPresentationInterruptible(
                 styles,
                 cols,
                 presentation,
+                checkpoint,
             );
             break :blk try normalizeOwnedRenderedBlock(alloc, kind, rendered);
         },
@@ -5064,6 +5225,7 @@ fn appendWithoutAsciiWhitespace(out: *std.ArrayList(u8), alloc: Allocator, text:
 test "semantic notice renders every tone and resets before following content" {
     const alloc = std.testing.allocator;
     const styles: Styles = .{
+        .system_notice_label_style = "\x1b[35m",
         .system_notice_text_style = "\x1b[37m",
         .reset_style = "\x1b[0m",
         .notice_information_style = "\x1b[36m",
@@ -5073,10 +5235,10 @@ test "semantic notice renders every tone and resets before following content" {
         .notice_cancelled_style = "\x1b[90m",
     };
     const tones = [_]types.NoticeTone{ .information, .success, .warning, .@"error", .cancelled };
-    const label_styles = [_][]const u8{ "\x1b[36m", "\x1b[32m", "\x1b[33m", "\x1b[31m", "\x1b[90m" };
-    const glyphs = [_][]const u8{ "i", "✓", "⚠", "✗", "⊘" };
+    const glyph_styles = [_][]const u8{ "\x1b[36m", "\x1b[32m", "\x1b[33m", "\x1b[31m", "\x1b[90m" };
+    const glyphs = [_][]const u8{ "i", "✓", "!", "✗", "⊘" };
 
-    for (tones, label_styles, glyphs) |tone, label_style, glyph| {
+    for (tones, glyph_styles, glyphs) |tone, glyph_style, glyph| {
         const rendered = try renderSemanticNotice(alloc, .{
             .topic = "topic",
             .tone = tone,
@@ -5085,8 +5247,8 @@ test "semantic notice renders every tone and resets before following content" {
         defer alloc.free(rendered);
 
         const expected = try alloc.print(
-            "{s}{s} topic:\x1b[0m\x1b[37m body\x1b[0m",
-            .{ label_style, glyph },
+            "{s}\x1b[1m{s} \x1b[0m{s}\x1b[22mtopic:\x1b[0m\x1b[37m body\x1b[0m",
+            .{ glyph_style, glyph, glyph_style },
         );
         defer alloc.free(expected);
         try std.testing.expectEqualStrings(expected, rendered);
@@ -5109,6 +5271,7 @@ test "semantic notice renders every tone and resets before following content" {
 test "semantic notice glyph grid regression locks tone markers and lowercase topic" {
     const alloc = std.testing.allocator;
     const styles: Styles = .{
+        .system_notice_label_style = "\x1b[35m",
         .system_notice_text_style = "\x1b[37m",
         .reset_style = "\x1b[0m",
         .notice_information_style = "\x1b[36m",
@@ -5122,14 +5285,14 @@ test "semantic notice glyph grid regression locks tone markers and lowercase top
         topic: []const u8,
         body: []const u8,
         row_text: []const u8,
-        label_fg: u8,
+        glyph_fg: u8,
     }{
-        .{ .tone = .neutral, .topic = "session", .body = "renamed to \"custom models\"", .row_text = "* session: renamed to \"custom models\"", .label_fg = 7 },
-        .{ .tone = .information, .topic = "background", .body = "command #7 started", .row_text = "i background: command #7 started", .label_fg = 6 },
-        .{ .tone = .success, .topic = "update", .body = "fx has been updated to v9.9.9", .row_text = "✓ update: fx has been updated to v9.9.9", .label_fg = 2 },
-        .{ .tone = .warning, .topic = "skills", .body = "1 discovery issue", .row_text = "⚠ skills: 1 discovery issue", .label_fg = 3 },
-        .{ .tone = .@"error", .topic = "session", .body = "usage: /rename <title>", .row_text = "✗ session: usage: /rename <title>", .label_fg = 1 },
-        .{ .tone = .cancelled, .topic = "system", .body = "cancelled", .row_text = "⊘ system: cancelled", .label_fg = 8 },
+        .{ .tone = .neutral, .topic = "session", .body = "renamed to \"custom models\"", .row_text = "» session: renamed to \"custom models\"", .glyph_fg = 5 },
+        .{ .tone = .information, .topic = "background", .body = "command #7 started", .row_text = "i background: command #7 started", .glyph_fg = 6 },
+        .{ .tone = .success, .topic = "update", .body = "fx has been updated to v9.9.9", .row_text = "✓ update: fx has been updated to v9.9.9", .glyph_fg = 2 },
+        .{ .tone = .warning, .topic = "skills", .body = "1 discovery issue", .row_text = "! skills: 1 discovery issue", .glyph_fg = 3 },
+        .{ .tone = .@"error", .topic = "session", .body = "usage: /rename <title>", .row_text = "✗ session: usage: /rename <title>", .glyph_fg = 1 },
+        .{ .tone = .cancelled, .topic = "system", .body = "cancelled", .row_text = "⊘ system: cancelled", .glyph_fg = 8 },
     };
 
     for (cases) |case| {
@@ -5149,7 +5312,7 @@ test "semantic notice glyph grid regression locks tone markers and lowercase top
         try grid.rowTextTrimmed(1, &row);
         try std.testing.expectEqualStrings(case.row_text, row.items);
 
-        // The glyph and lowercase topic carry the tone color; the body is grey.
+        // The glyph and its topic carry the tone color; the body is grey.
         // Columns are 1-based: glyph, space, topic cells, then the colon.
         const colon_col: u16 = @intCast(3 + case.topic.len);
         const fg_index = struct {
@@ -5160,15 +5323,49 @@ test "semantic notice glyph grid regression locks tone markers and lowercase top
                 };
             }
         }.get;
-        try std.testing.expectEqual(case.label_fg, fg_index(grid.cellAt(1, 1).?));
-        try std.testing.expectEqual(case.label_fg, fg_index(grid.cellAt(1, colon_col).?));
+        try std.testing.expectEqual(case.glyph_fg, fg_index(grid.cellAt(1, 1).?));
+        try std.testing.expectEqual(case.glyph_fg, fg_index(grid.cellAt(1, 3).?));
+        try std.testing.expectEqual(case.glyph_fg, fg_index(grid.cellAt(1, colon_col).?));
         try std.testing.expectEqual(@as(u8, 7), fg_index(grid.cellAt(1, colon_col + 2).?));
     }
+}
+
+test "a notice glyph and its topic take the tone's theme slot, the glyph bold and the topic at the normal weight" {
+    const alloc = std.testing.allocator;
+    const styles: Styles = .{
+        .system_notice_label_style = "<L>",
+        .system_notice_text_style = "<T>",
+        .reset_style = "<R>",
+        .notice_information_style = "<I>",
+        .notice_success_style = "<S>",
+        .notice_warning_style = "<W>",
+        .notice_error_style = "<E>",
+        .notice_cancelled_style = "<C>",
+    };
+    const cases = [_]struct { tone: types.NoticeTone, row: []const u8 }{
+        .{ .tone = .neutral, .row = "<L>\x1b[1m» <R><L>\x1b[22mauth:<R><T> connected<R>" },
+        .{ .tone = .information, .row = "<I>\x1b[1mi <R><I>\x1b[22mauth:<R><T> connected<R>" },
+        .{ .tone = .success, .row = "<S>\x1b[1m✓ <R><S>\x1b[22mauth:<R><T> connected<R>" },
+        .{ .tone = .warning, .row = "<W>\x1b[1m! <R><W>\x1b[22mauth:<R><T> connected<R>" },
+        .{ .tone = .@"error", .row = "<E>\x1b[1m✗ <R><E>\x1b[22mauth:<R><T> connected<R>" },
+        .{ .tone = .cancelled, .row = "<C>\x1b[1m⊘ <R><C>\x1b[22mauth:<R><T> connected<R>" },
+    };
+    for (cases) |case| {
+        const rendered = try renderSemanticNotice(alloc, .{ .topic = "auth", .tone = case.tone, .body = "connected" }, styles, 40);
+        defer alloc.free(rendered);
+        try std.testing.expectEqualStrings(case.row, rendered);
+    }
+
+    // With no styles, as in plain output, the label gets no escape at all.
+    const plain = try renderSemanticNotice(alloc, .{ .topic = "auth", .tone = .warning, .body = "connected" }, .{}, 40);
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings("! auth: connected", plain);
 }
 
 test "semantic notice detail renders dim on its own indented rows" {
     const alloc = std.testing.allocator;
     const styles: Styles = .{
+        .system_notice_label_style = "<L>",
         .system_notice_text_style = "<T>",
         .dim_style = "<D>",
         .reset_style = "<R>",
@@ -5181,7 +5378,7 @@ test "semantic notice detail renders dim on its own indented rows" {
     }, styles, 20);
     defer alloc.free(rendered);
     try std.testing.expectEqualStrings(
-        "<T>* <R><T>Using Vercel team<R>\n  <T>Acme (acme).<R>\n  <D>Get more tokens<R>\n  <D>with a pass<R>",
+        "<L>\x1b[1m» <R><T>Using Vercel team<R>\n  <T>Acme (acme).<R>\n  <D>Get more tokens<R>\n  <D>with a pass<R>",
         rendered,
     );
 
@@ -5225,7 +5422,7 @@ test "a warning notice leads with the status line's warning sign" {
         .body = "x",
     }, .{}, 80);
     defer alloc.free(rendered);
-    try std.testing.expect(std.mem.startsWith(u8, rendered, "⚠ "));
+    try std.testing.expect(std.mem.startsWith(u8, rendered, "! "));
 }
 
 test "semantic notice topics never render the tool-activity bullet or forced capitalization" {
@@ -5264,7 +5461,7 @@ test "semantic notice keeps an OSC 8 target hidden, clickable, and underlined" {
     var row: std.ArrayList(u8) = .empty;
     defer row.deinit(alloc);
     try grid.rowTextTrimmed(1, &row);
-    try std.testing.expectEqualStrings("* feedback: Open feedback form.", row.items);
+    try std.testing.expectEqualStrings("» feedback: Open feedback form.", row.items);
 
     const link_cell = grid.cellAt(1, 13).?;
     try std.testing.expectEqual(@as(u21, 'O'), link_cell.codepoint);
@@ -5441,7 +5638,7 @@ test "a labeled notice link shows its URL only in the full transcript" {
     try compact_grid.feed(compact);
     const compact_row = try gridFirstRowText(alloc, &compact_grid);
     defer alloc.free(compact_row);
-    try std.testing.expectEqualStrings("⚠ Subscribe to Token Pass", compact_row);
+    try std.testing.expectEqualStrings("! Subscribe to Token Pass", compact_row);
     try expectLinkedText(alloc, &compact_grid, "Subscribe to Token Pass", "https://fx.sh/token-pass");
 
     const full = try renderSemanticNoticeForPresentation(alloc, .{
@@ -5455,7 +5652,7 @@ test "a labeled notice link shows its URL only in the full transcript" {
     try full_grid.feed(full);
     const full_row = try gridFirstRowText(alloc, &full_grid);
     defer alloc.free(full_row);
-    try std.testing.expectEqualStrings("⚠ Subscribe to Token Pass (https://fx.sh/token-pass)", full_row);
+    try std.testing.expectEqualStrings("! Subscribe to Token Pass (https://fx.sh/token-pass)", full_row);
 }
 
 test "a notice row that breaks after a slash keeps the end right after it" {
@@ -6052,11 +6249,33 @@ test "an SGR ends styles when it resets them or only turns them off" {
         errdefer std.debug.print("{s}\n", .{sequence[1..]});
         try std.testing.expect(sgrEndsStyles(sequence));
     }
-    // There the 5 of a 38 that takes no operands turns on blink, and the 1
-    // of `1:0` bold.
+    // There the 38 or 58 takes no operands, so the parameters after it count
+    // on their own: the 5 turns on blink, the `2;1;2` dim and bold, and the
+    // colon group resets nothing.
     for ([_][]const u8{ "\x1b[38;5;1:0m", "\x1b[58;2;1;2;3:4m" }) |sequence| {
         errdefer std.debug.print("{s}\n", .{sequence[1..]});
         try std.testing.expect(!sgrEndsStyles(sequence));
+    }
+    // From #6620's deep review (FXC-4832): a colon group was read by the
+    // value before its colon, so `0:1` and `:1` reset the styles the
+    // parameters before them started. tmux 3.6 reads them as nothing.
+    for ([_][]const u8{
+        "\x1b[38;2;1;2;0:1m",
+        "\x1b[48;2;1;2;0:1m",
+        "\x1b[58;2;1;2;0:1m",
+        "\x1b[38;2;1;2;:1m",
+        "\x1b[48;2;1;2;:1m",
+        "\x1b[38;5;0:1m",
+        "\x1b[1;0:1m",
+        "\x1b[1;:m",
+    }) |sequence| {
+        errdefer std.debug.print("{s}\n", .{sequence[1..]});
+        try std.testing.expect(!sgrEndsStyles(sequence));
+    }
+    // `4:0` ends an underline, so it ends styles, as a 24 does.
+    for ([_][]const u8{ "\x1b[4:0m", "\x1b[0;4:0m", "\x1b[1;0;4:0m" }) |sequence| {
+        errdefer std.debug.print("{s}\n", .{sequence[1..]});
+        try std.testing.expect(sgrEndsStyles(sequence));
     }
     // A private marker makes it no SGR. A 38 that too few parameters follow
     // sets no color, but the parameters after it count on their own, so the
@@ -6186,7 +6405,7 @@ test "a notice keeps a short bare URL whole and still links it" {
     try grid.feed(rendered);
     const row = try gridFirstRowText(alloc, &grid);
     defer alloc.free(row);
-    try std.testing.expectEqualStrings("⚠ Could not open https://fx.sh/feedback. Open it manually.", row);
+    try std.testing.expectEqualStrings("! Could not open https://fx.sh/feedback. Open it manually.", row);
     try expectLinkedText(alloc, &grid, url, url);
     try expectUnderlinedExactlyWhereLinked(&grid);
 }
@@ -6206,7 +6425,7 @@ test "a notice link shows the real host after userinfo" {
     try grid.feed(rendered);
     const row = try gridFirstRowText(alloc, &grid);
     defer alloc.free(row);
-    try std.testing.expectEqualStrings("⚠ Open evil.example now", row);
+    try std.testing.expectEqualStrings("! Open evil.example now", row);
     try expectLinkedText(alloc, &grid, "evil.example", url);
 }
 
@@ -6253,7 +6472,7 @@ test "a notice link stops before escaped outside bytes" {
     try grid.feed(rendered);
     const row = try gridFirstRowText(alloc, &grid);
     defer alloc.free(row);
-    try std.testing.expectEqualStrings("* Open https://evil.example\\x07fake now", row);
+    try std.testing.expectEqualStrings("» Open https://evil.example\\x07fake now", row);
     try std.testing.expectEqual(@as(u21, 'h'), grid.cellAt(1, 8).?.codepoint);
     try std.testing.expectEqualStrings("https://evil.example", grid.hyperlinkUrl(grid.cellAt(1, 8).?.style.hyperlink_id).?);
     try std.testing.expectEqual(@as(u21, 'f'), grid.cellAt(1, 32).?.codepoint);
@@ -6327,10 +6546,10 @@ test "background semantic notices render one topic for launch and failure" {
 test "semantic notice tree branches align with the header while wrapped prose stays indented" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { body: []const u8, cols: u16, expected: []const u8 }{
-        .{ .body = "2 skills loaded\n├ Loaded alpha\n└ Loaded beta", .cols = 40, .expected = "* 2 skills loaded\n├ Loaded alpha\n└ Loaded beta" },
-        .{ .body = "Ready\n└ alpha beta gamma", .cols = 12, .expected = "* Ready\n└ alpha beta\n  gamma" },
-        .{ .body = "alpha └ beta", .cols = 8, .expected = "* alpha\n  └ beta" },
-        .{ .body = "Ready\nordinary prose", .cols = 40, .expected = "* Ready\n  ordinary prose" },
+        .{ .body = "2 skills loaded\n├ Loaded alpha\n└ Loaded beta", .cols = 40, .expected = "» 2 skills loaded\n├ Loaded alpha\n└ Loaded beta" },
+        .{ .body = "Ready\n└ alpha beta gamma", .cols = 12, .expected = "» Ready\n└ alpha beta\n  gamma" },
+        .{ .body = "alpha └ beta", .cols = 8, .expected = "» alpha\n  └ beta" },
+        .{ .body = "Ready\nordinary prose", .cols = 40, .expected = "» Ready\n  ordinary prose" },
     };
     for (cases) |case| {
         const rendered = try renderSemanticNotice(alloc, .{ .topic = "", .tone = .neutral, .body = case.body }, .{}, case.cols);
@@ -6346,7 +6565,7 @@ test "semantic notice tree branches align with the header while wrapped prose st
     var grid = try vt_emulator.Grid.init(alloc, 40, 4);
     defer grid.deinit();
     try grid.feed(styled);
-    try std.testing.expectEqual(@as(u21, '*'), grid.cellAt(1, 1).?.codepoint);
+    try std.testing.expectEqual(@as(u21, '»'), grid.cellAt(1, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, '├'), grid.cellAt(2, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, '└'), grid.cellAt(3, 1).?.codepoint);
 }
@@ -7445,6 +7664,14 @@ test "tool status cuts keep the style ends right before their marker" {
         const out = try formatCompactCommandStatus(alloc, text, 6);
         defer alloc.free(out);
         try expectToolStatusMarkerPlain(out, 6, 1, true);
+    }
+    // From #6620's deep review (FXC-4832): the colon group `0:1` read as a
+    // reset, so the SGR that turns on bold and dim stayed before the marker.
+    for ([_][]const u8{ "hello\x1b[38;2;1;2;0:1mworld", "hello\x1b[38;2;1;2;:1mworld", "hello\x1b[1;0:1mworld" }) |text| {
+        errdefer std.debug.print("compact row of {any}\n", .{text});
+        const out = try formatCompactCommandStatus(alloc, text, 6);
+        defer alloc.free(out);
+        try std.testing.expectEqualStrings("hello\u{2026}", out);
     }
 }
 
@@ -9013,8 +9240,8 @@ test "compact presentation hides context notices while full presentation retains
     defer first_full.deinit(alloc);
     const second_full = try renderEntryToBlockForPresentation(alloc, entries.items[2], 80, .{}, .full);
     defer second_full.deinit(alloc);
-    try std.testing.expectEqualStrings("⚠ context: first warning", first_full.bytes);
-    try std.testing.expectEqualStrings("⚠ context: second warning", second_full.bytes);
+    try std.testing.expectEqualStrings("! context: first warning", first_full.bytes);
+    try std.testing.expectEqualStrings("! context: second warning", second_full.bytes);
     try std.testing.expectEqual(TranscriptEntryClass.context_notice, entryClassForEntry(entries.items[0]));
 }
 
@@ -9883,7 +10110,7 @@ test "wrapTableCell breaks at the column edge and never emits a blank line" {
     var lines: std.ArrayList(TableCellLine) = .empty;
     defer lines.deinit(alloc);
 
-    try wrapTableCell(alloc, "A very long header that wraps", 11, &lines);
+    try wrapTableCell(alloc, "A very long header that wraps", 11, &lines, null);
     try std.testing.expectEqual(@as(usize, 3), lines.items.len);
     try std.testing.expectEqualStrings("A very long", lines.items[0].text);
     try std.testing.expectEqualStrings("header that", lines.items[1].text);
@@ -9892,7 +10119,7 @@ test "wrapTableCell breaks at the column edge and never emits a blank line" {
     // A code span ending in a space breaks after its last word.
     const cell = try alloc.print("{s}foo \x1b[39m bar", .{shared_theme.current().inline_code_open});
     defer alloc.free(cell);
-    try wrapTableCell(alloc, cell, 3, &lines);
+    try wrapTableCell(alloc, cell, 3, &lines, null);
     try std.testing.expectEqual(@as(usize, 2), lines.items.len);
     try std.testing.expect(lines.items[0].close_style);
     try std.testing.expectEqualStrings("bar", lines.items[1].text);
@@ -9902,13 +10129,13 @@ test "wrapTableCell breaks at the column edge and never emits a blank line" {
     // keeps its style on every line.
     const leading = try alloc.print("{s}  configuration\x1b[39m", .{shared_theme.current().inline_code_open});
     defer alloc.free(leading);
-    try wrapTableCell(alloc, leading, 7, &lines);
+    try wrapTableCell(alloc, leading, 7, &lines, null);
     try std.testing.expectEqual(@as(usize, 2), lines.items.len);
     try std.testing.expectEqualStrings("configu", lines.items[0].text);
     try std.testing.expectEqualStrings("ration\x1b[39m", lines.items[1].text);
     for (lines.items) |line| try std.testing.expect(line.style.fg == .inline_code);
     for (1..17) |narrow| {
-        try wrapTableCell(alloc, leading, narrow, &lines);
+        try wrapTableCell(alloc, leading, narrow, &lines, null);
         for (lines.items) |line| try std.testing.expect(hasTableCellText(line.text));
     }
 }
@@ -9920,20 +10147,20 @@ test "a table cell line cut at a run of spaces ends at its last word" {
 
     // The run crosses the cut: the space after the last column is the break,
     // and the space before it stays off the line.
-    try wrapTableCell(alloc, "aaaa  bbbb", 5, &lines);
+    try wrapTableCell(alloc, "aaaa  bbbb", 5, &lines, null);
     try std.testing.expectEqual(@as(usize, 2), lines.items.len);
     try std.testing.expectEqualStrings("aaaa", lines.items[0].text);
     try std.testing.expectEqual(@as(usize, 4), lines.items[0].width);
     try std.testing.expectEqualStrings("bbbb", lines.items[1].text);
 
     // A tab right before that space has no width, and it stays off too.
-    try wrapTableCell(alloc, "aaaa\t bbbb", 4, &lines);
+    try wrapTableCell(alloc, "aaaa\t bbbb", 4, &lines, null);
     try std.testing.expectEqual(@as(usize, 2), lines.items.len);
     try std.testing.expectEqualStrings("aaaa", lines.items[0].text);
     try std.testing.expectEqualStrings("bbbb", lines.items[1].text);
 
     // The run comes before the last space that fits.
-    try wrapTableCell(alloc, "aa  bbbbbb", 7, &lines);
+    try wrapTableCell(alloc, "aa  bbbbbb", 7, &lines, null);
     try std.testing.expectEqual(@as(usize, 2), lines.items.len);
     try std.testing.expectEqualStrings("aa", lines.items[0].text);
     try std.testing.expectEqualStrings("bbbbbb", lines.items[1].text);
@@ -9944,7 +10171,7 @@ test "wrapTableCell advances past zero-width units at a break" {
     var lines: std.ArrayList(TableCellLine) = .empty;
     defer lines.deinit(alloc);
 
-    try wrapTableCell(alloc, "foo \u{200B} bar", 3, &lines);
+    try wrapTableCell(alloc, "foo \u{200B} bar", 3, &lines, null);
     try std.testing.expectEqual(@as(usize, 2), lines.items.len);
     try std.testing.expectEqualStrings("foo", lines.items[0].text);
     try std.testing.expectEqualStrings("bar", lines.items[1].text);
@@ -9956,7 +10183,7 @@ test "wrapTableCell advances past zero-width units at a break" {
         "a\u{200B} \u{200B} b",
     };
     for (cells) |cell| for (1..12) |width| {
-        try wrapTableCell(alloc, cell, width, &lines);
+        try wrapTableCell(alloc, cell, width, &lines, null);
         for (lines.items) |line| try std.testing.expect(line.width <= width);
     };
 }
@@ -9965,7 +10192,7 @@ fn expectTableCellLines(cell: []const u8, width: usize, expected: []const []cons
     const alloc = std.testing.allocator;
     var lines: std.ArrayList(TableCellLine) = .empty;
     defer lines.deinit(alloc);
-    try wrapTableCell(alloc, cell, width, &lines);
+    try wrapTableCell(alloc, cell, width, &lines, null);
     try std.testing.expectEqual(expected.len, lines.items.len);
     for (expected, lines.items) |text, line| {
         try std.testing.expectEqualStrings(text, line.text);
@@ -10072,14 +10299,14 @@ test "wrapTableCell resets a style it cannot restore before the padding" {
     defer lines.deinit(alloc);
 
     // The tracker keeps no overline.
-    try wrapTableCell(alloc, "\x1b[53mfoo bar\x1b[55m", 3, &lines);
+    try wrapTableCell(alloc, "\x1b[53mfoo bar\x1b[55m", 3, &lines, null);
     try std.testing.expectEqual(@as(usize, 2), lines.items.len);
     try std.testing.expect(!lines.items[1].style.isActive());
     try std.testing.expect(lines.items[0].close_style);
 
     // It keeps a background since #4835's review, and the next line opens
     // it again.
-    try wrapTableCell(alloc, "\x1b[48;5;236mfoo bar\x1b[49m", 3, &lines);
+    try wrapTableCell(alloc, "\x1b[48;5;236mfoo bar\x1b[49m", 3, &lines, null);
     try std.testing.expectEqual(@as(usize, 2), lines.items.len);
     var reopen: [assistant_pacer.SgrState.max_opens_bytes]u8 = undefined;
     try std.testing.expectEqualStrings("\x1b[48;5;236m", reopen[0..lines.items[1].style.writeOpens(&reopen)]);
@@ -11262,7 +11489,7 @@ const sgr_ends_fuzz_semicolon_tokens = [_][]const u8{
 };
 
 /// `sgr_ends_fuzz_semicolon_tokens` with colons, for colon forms.
-const sgr_ends_fuzz_colon_tokens = sgr_ends_fuzz_semicolon_tokens ++ [_][]const u8{ ":", ":", "38:5:1", "38:2::1:2:3", "4:3" };
+const sgr_ends_fuzz_colon_tokens = sgr_ends_fuzz_semicolon_tokens ++ [_][]const u8{ ":", ":", "38:5:1", "38:2::1:2:3", "4:3", "4:0", "0:1", "1:0" };
 
 /// The longest SGR the fuzz target builds.
 const sgr_ends_fuzz_sequence_bytes = longest: {
@@ -11271,7 +11498,7 @@ const sgr_ends_fuzz_sequence_bytes = longest: {
     break :longest "\x1b[m".len + max_sgr_ends_fuzz_bytes * token_bytes;
 };
 
-test "sgrEndsStyles reads any bytes, and reads semicolon parameters by the rule it states" {
+test "sgrEndsStyles reads any bytes, and reads its parameters by the rule it states" {
     try std.testing.fuzz({}, fuzzSgrEndsStyles, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "",
@@ -11292,6 +11519,10 @@ test "sgrEndsStyles reads any bytes, and reads semicolon parameters by the rule 
             "\x1b[65536m",
             "\x1b[38;5:1;0m",
             "\x1b[38:2::1:2:3m",
+            "\x1b[38;2;1;2;0:1m",
+            "\x1b[38;2;1:2;0;0m",
+            "\x1b[1;:1m",
+            "\x1b[4:0m",
             "\x1b[>4;0m",
             "\x1b[1;0",
             "\x1b]8;;\x1b\\",
@@ -11307,8 +11538,7 @@ test "every saved input of the sgr_ends_styles fuzz target starts with the lengt
 /// Reads fuzzed bytes as an SGR, as they come and as the parameters they
 /// pick, one token for each byte, and checks `sgrEndsStyles` on each: it
 /// never fails, and its answer depends only on the bytes and, for an SGR of
-/// digits and semicolons, follows `sgrEndsStylesBySemicolonRule`. A colon
-/// form is only read, since what a colon means is not settled (FXC-3602).
+/// digits, semicolons, and colons, follows `sgrEndsStylesByRule`.
 fn fuzzSgrEndsStyles(_: void, smith: *std.testing.Smith) !void {
     var input: [max_sgr_ends_fuzz_bytes]u8 = undefined;
     const bytes = input[0..smith.slice(&input)];
@@ -11321,7 +11551,9 @@ fn fuzzSgrEndsStyles(_: void, smith: *std.testing.Smith) !void {
     try expectSgrEndsStylesOf(semicolon);
 
     var colon_buf: [sgr_ends_fuzz_sequence_bytes]u8 = undefined;
-    _ = sgrEndsStyles(sgrOfFuzzTokens(&colon_buf, bytes, &sgr_ends_fuzz_colon_tokens));
+    const colon = sgrOfFuzzTokens(&colon_buf, bytes, &sgr_ends_fuzz_colon_tokens);
+    errdefer std.debug.print("colon SGR: \"{f}\"\n", .{@import("fuzz_seed").preview(colon)});
+    try expectSgrEndsStylesOf(colon);
 }
 
 /// An SGR in `buf` whose parameters are the tokens that `bytes` pick, one for each byte.
@@ -11338,8 +11570,8 @@ fn sgrOfFuzzTokens(buf: *[sgr_ends_fuzz_sequence_bytes]u8, bytes: []const u8, to
 }
 
 /// Fails unless `sgrEndsStyles` gives a copy of `sequence` with other bytes
-/// around it the same answer and, when it is an SGR of digits and
-/// semicolons, the answer of `sgrEndsStylesBySemicolonRule`.
+/// around it the same answer and, when it is an SGR of digits, semicolons,
+/// and colons, the answer of `sgrEndsStylesByRule`.
 fn expectSgrEndsStylesOf(sequence: []const u8) !void {
     const answer = sgrEndsStyles(sequence);
     var copy: [sgr_ends_fuzz_sequence_bytes + 2]u8 = undefined;
@@ -11347,55 +11579,88 @@ fn expectSgrEndsStylesOf(sequence: []const u8) !void {
     @memcpy(copy[1..][0..sequence.len], sequence);
     copy[1 + sequence.len] = ';';
     try std.testing.expectEqual(answer, sgrEndsStyles(copy[1..][0..sequence.len]));
-    if (semicolonSgrParameters(sequence)) |parameters| {
-        try std.testing.expectEqual(sgrEndsStylesBySemicolonRule(parameters), answer);
+    if (sgrParametersOfDigits(sequence)) |parameters| {
+        try std.testing.expectEqual(sgrEndsStylesByRule(parameters), answer);
     }
 }
 
-/// The parameters of `sequence` when it is an SGR of only digits and semicolons.
-fn semicolonSgrParameters(sequence: []const u8) ?[]const u8 {
+/// The parameters of `sequence` when it is an SGR of only digits, semicolons, and colons.
+fn sgrParametersOfDigits(sequence: []const u8) ?[]const u8 {
     if (sequence.len < 3 or sequence[0] != 0x1b or sequence[1] != '[' or sequence[sequence.len - 1] != 'm') return null;
     const parameters = sequence[2 .. sequence.len - 1];
-    for (parameters) |byte| if (byte != ';' and !std.ascii.isDigit(byte)) return null;
+    for (parameters) |byte| if (byte != ';' and byte != ':' and !std.ascii.isDigit(byte)) return null;
     return parameters;
 }
 
-/// The rule `sgrEndsStyles` states, for an SGR of digits and semicolons,
-/// written apart from it for its tests. Each parameter is read by value, an
-/// empty one as 0. A 0 ends styles; 22 to 25, 27 to 29, 39, 49, and 59 leave
-/// the answer as it was; a 38, 48, or 58 with `5;N` or `2;R;G;B` after it
-/// starts a color and takes those parameters, and one with fewer after it
-/// leaves the answer as it was; any other value starts something.
-/// `parameters` holds at most `max_sgr_ends_fuzz_bytes + 1` parameters.
-fn sgrEndsStylesBySemicolonRule(parameters: []const u8) bool {
-    var values: [max_sgr_ends_fuzz_bytes + 1]u32 = undefined;
+/// One parameter as `sgrEndsStylesByRule` reads it: its value, or for a
+/// parameter with a colon what tmux 3.6 does with it.
+const RuleParameter = union(enum) {
+    value: u32,
+    colon: shared_theme.ColonParameter,
+};
+
+/// The rule `sgrEndsStyles` states, for an SGR of digits, semicolons, and
+/// colons, written apart from it for its tests. A parameter with no colon is
+/// read by value, an empty one as 0. A 0 ends styles; 22 to 25, 27 to 29, 39,
+/// 49, and 59 leave the answer as it was; a 38, 48, or 58 with `5;N` or
+/// `2;R;G;B` after it, none of them with a colon, starts a color and takes
+/// those parameters, and one with fewer after it leaves the answer as it
+/// was; any other value starts something. A parameter with a colon is never
+/// a color's mode or operand: `4:0` leaves the answer as it was, and any
+/// other starts something. `parameters` holds at most
+/// `max_sgr_ends_fuzz_bytes + 1` parameters.
+fn sgrEndsStylesByRule(parameters: []const u8) bool {
+    var rule_parameters: [max_sgr_ends_fuzz_bytes + 1]RuleParameter = undefined;
     var count: usize = 0;
     var groups = std.mem.splitScalar(u8, parameters, ';');
     while (groups.next()) |group| : (count += 1) {
+        if (std.mem.findScalar(u8, group, ':') != null) {
+            rule_parameters[count] = .{ .colon = shared_theme.colonParameter(group) };
+            continue;
+        }
         var value: u32 = 0;
         for (group) |digit| value = @min(value * 10 + (digit - '0'), 1_000_000);
-        values[count] = value;
+        rule_parameters[count] = .{ .value = value };
     }
+    const all = rule_parameters[0..count];
     var ends = true;
     var index: usize = 0;
-    while (index < count) : (index += 1) switch (values[index]) {
-        0 => ends = true,
-        22, 23, 24, 25, 27, 28, 29, 39, 49, 59 => {},
-        38, 48, 58 => {
-            const after = count - index - 1;
-            const operands: usize = if (after >= 2 and values[index + 1] == 5) 2 else if (after >= 4 and values[index + 1] == 2) 4 else 0;
-            if (operands > 0) {
-                ends = false;
-                index += operands;
-            }
+    while (index < count) : (index += 1) switch (all[index]) {
+        .colon => |colon| if (colon != .underline_off) {
+            ends = false;
         },
-        else => ends = false,
+        .value => |value| switch (value) {
+            0 => ends = true,
+            22, 23, 24, 25, 27, 28, 29, 39, 49, 59 => {},
+            38, 48, 58 => {
+                const operands = ruleColorOperands(all[index + 1 ..]);
+                if (operands > 0) {
+                    ends = false;
+                    index += operands;
+                }
+            },
+            else => ends = false,
+        },
     };
     return ends;
 }
 
-test "sgrEndsStyles reads every short SGR of digits and semicolons by the rule it states" {
-    const values = [_][]const u8{ "", "0", "00", "1", "2", "5", "22", "26", "29", "38", "39", "48", "58", "59", "65536" };
+/// How many of `after`, the parameters after a 38, 48, or 58, are its
+/// color's: 2 for `5;N` and 4 for `2;R;G;B` when none of them has a colon.
+fn ruleColorOperands(after: []const RuleParameter) usize {
+    if (after.len == 0 or after[0] != .value) return 0;
+    const operands: usize = switch (after[0].value) {
+        5 => 2,
+        2 => 4,
+        else => return 0,
+    };
+    if (after.len < operands) return 0;
+    for (after[0..operands]) |parameter| if (parameter != .value) return 0;
+    return operands;
+}
+
+test "sgrEndsStyles reads every short SGR of digits, semicolons, and colons by the rule it states" {
+    const values = [_][]const u8{ "", "0", "00", "1", "2", "5", "22", "26", "29", "38", "39", "48", "58", "59", "65536", ":", "0:1", "1:0", "4:0", "4:1", "38:5:1" };
     var buf: [64]u8 = undefined;
     var count: usize = 1;
     while (count <= 4) : (count += 1) {
@@ -11414,7 +11679,7 @@ test "sgrEndsStyles reads every short SGR of digits and semicolons by the rule i
             buf[len] = 'm';
             const sequence = buf[0 .. len + 1];
             errdefer std.debug.print("sequence: \"{f}\"\n", .{@import("fuzz_seed").preview(sequence)});
-            try std.testing.expectEqual(sgrEndsStylesBySemicolonRule(sequence[2 .. sequence.len - 1]), sgrEndsStyles(sequence));
+            try std.testing.expectEqual(sgrEndsStylesByRule(sequence[2 .. sequence.len - 1]), sgrEndsStyles(sequence));
 
             var place: usize = 0;
             while (place < count) : (place += 1) {
@@ -11492,34 +11757,36 @@ test "a pending key stops a diff's reflow and a full tool status wrap, which dra
 // no checkpoint, and a diff's reflow counted a line before it drew it, so a
 // pending key waited for a long row, a large table, many answers, or one long
 // diff line (R2.1).
+/// Polls for input, and keeps the most display units read before a poll,
+/// between two polls, or after the last.
+const UnitReadProbe = struct {
+    pending: bool,
+    polls: usize = 0,
+    last_reads: usize,
+    widest_gap: usize = 0,
+
+    fn init(pending: bool) UnitReadProbe {
+        return .{ .pending = pending, .last_reads = display_width.unitReadsForTest() };
+    }
+
+    fn inputPending(context: *anyopaque) bool {
+        const self: *UnitReadProbe = @ptrCast(@alignCast(context));
+        self.polls += 1;
+        self.noteReads();
+        return self.pending;
+    }
+
+    fn noteReads(self: *UnitReadProbe) void {
+        const reads = display_width.unitReadsForTest();
+        self.widest_gap = @max(self.widest_gap, reads - self.last_reads);
+        self.last_reads = reads;
+    }
+};
+
 test "Ctrl+O's renders poll for input within a bounded number of reads, and draw the same rows with no key pending" {
     const alloc = std.testing.allocator;
     const quota = build_checkpoint.work_quota;
-    // Polls for input, and keeps the most display units read before a poll,
-    // between two polls, or after the last.
-    const Probe = struct {
-        pending: bool,
-        polls: usize = 0,
-        last_reads: usize,
-        widest_gap: usize = 0,
-
-        fn init(pending: bool) @This() {
-            return .{ .pending = pending, .last_reads = display_width.unitReadsForTest() };
-        }
-
-        fn inputPending(context: *anyopaque) bool {
-            const self: *@This() = @ptrCast(@alignCast(context));
-            self.polls += 1;
-            self.noteReads();
-            return self.pending;
-        }
-
-        fn noteReads(self: *@This()) void {
-            const reads = display_width.unitReadsForTest();
-            self.widest_gap = @max(self.widest_gap, reads - self.last_reads);
-            self.last_reads = reads;
-        }
-    };
+    const Probe = UnitReadProbe;
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -11605,4 +11872,164 @@ test "Ctrl+O's renders poll for input within a bounded number of reads, and draw
         defer alloc.free(unpolled);
         try std.testing.expectEqualStrings(unpolled, polled);
     };
+}
+
+const TestUrls = enum { with_urls, no_urls };
+
+/// Words, with a bare URL among them for `.with_urls`, at least `bytes` long,
+/// in `arena`.
+fn testWords(arena: Allocator, bytes: usize, urls: TestUrls) ![]u8 {
+    var text: std.ArrayList(u8) = .empty;
+    var index: usize = 0;
+    while (text.items.len < bytes) : (index += 1) {
+        if (urls == .with_urls and index % 16 == 15) {
+            try text.print(arena, "https://example.com/page{d} ", .{index});
+        } else {
+            try text.print(arena, "word{d} ", .{index});
+        }
+    }
+    return text.items;
+}
+
+// From #6570's deep review (FXC-4780): a notice drew with no checkpoint, also
+// in the compact transcript's build, which passes one, so a pending key
+// waited for a long notice (R2.1).
+test "a notice polls for input within a bounded number of reads, and draws the same rows with no key pending" {
+    const alloc = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const quota = build_checkpoint.work_quota;
+    const body = try testWords(arena, 16 * quota, .with_urls);
+    const detail = try testWords(arena, 16 * quota, .with_urls);
+    const entry: TranscriptEntry = .{ .semantic_notice = .{
+        .id = 1,
+        .topic = "Update",
+        .tone = .warning,
+        .body = body,
+        .detail = detail,
+        .visibility = .compact_and_full,
+    } };
+    for ([_]TranscriptPresentation{ .compact, .full }) |presentation| for ([_]u16{ 1, 24, 80 }) |cols| {
+        errdefer std.debug.print("{t} presentation, {d} columns\n", .{ presentation, cols });
+        // A pending key stops it at its first poll.
+        var pending = UnitReadProbe.init(true);
+        var stopping = build_checkpoint.BuildCheckpoint.init(&pending, UnitReadProbe.inputPending);
+        const stopped: anyerror!void = if (renderEntryToBlockForPresentationInterruptible(alloc, entry, cols, .{}, presentation, &stopping)) |block| block.deinit(alloc) else |err| err;
+        try std.testing.expectError(error.InputPending, stopped);
+        try std.testing.expectEqual(@as(usize, 1), pending.polls);
+        // With no key pending it polls within a bounded number of reads and
+        // draws what it draws with no checkpoint.
+        var idle = UnitReadProbe.init(false);
+        var polling = build_checkpoint.BuildCheckpoint.init(&idle, UnitReadProbe.inputPending);
+        const polled = try renderEntryToBlockForPresentationInterruptible(alloc, entry, cols, .{}, presentation, &polling);
+        defer polled.deinit(alloc);
+        idle.noteReads();
+        try std.testing.expect(idle.widest_gap <= 4 * quota);
+        const unpolled = try renderEntryToBlockForPresentation(alloc, entry, cols, .{}, presentation);
+        defer unpolled.deinit(alloc);
+        try std.testing.expectEqualStrings(unpolled.bytes, polled.bytes);
+    };
+}
+
+// From #6570's deep review (FXC-4780): Ctrl+O counted a table row, a Markdown
+// question, and a diff line it cannot fit before it read them, so one huge
+// cell, question, or linked line was read whole between two polls (R2.1).
+test "Ctrl+O polls for input within a bounded number of reads inside one huge table cell, Markdown question, or diff line" {
+    const alloc = std.testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const quota = build_checkpoint.work_quota;
+    const words = try testWords(arena, 16 * quota, .with_urls);
+    // One huge cell in a narrow table, and in a wide one that only cards fit.
+    const Shape = struct { column_count: usize };
+    var tables: [2]assistant_presentation.TablePayload = undefined;
+    for (&tables, [_]Shape{ .{ .column_count = 2 }, .{ .column_count = 12 } }) |*table, shape| {
+        const header = try arena.alloc([]u8, shape.column_count);
+        const body_row = try arena.alloc([]u8, shape.column_count);
+        for (header, body_row, 0..) |*label, *cell, col| {
+            label.* = try arena.print("column{d}", .{col});
+            cell.* = if (col == shape.column_count - 1) words else try arena.dupe(u8, "x");
+        }
+        const rows = try arena.alloc(assistant_presentation.TableRow, 2);
+        rows[0] = .{ .cells = header };
+        rows[1] = .{ .cells = body_row };
+        const alignments = try arena.alloc(assistant_presentation.TableColumnAlign, shape.column_count);
+        @memset(alignments, .left);
+        table.* = .{ .rows = rows, .alignments = alignments, .column_count = shape.column_count };
+    }
+    // A question of many lines, which the Markdown parser reads one at a
+    // time. Its links would take a new id in each render, so it has none.
+    const question = try std.mem.concat(arena, u8, &.{ "**Pick one**:\n", try testWords(arena, 16 * quota, .no_urls) });
+    var spaces: usize = 0;
+    for (question) |*byte| if (byte.* == ' ') {
+        spaces += 1;
+        if (spaces % 10 == 0) byte.* = '\n';
+    };
+    const answers = [_]types.QuestionAnswer{.{ .question = question, .answer = "yes" }};
+    // A line with no diff prefix goes out as it came, its link and all.
+    const diff_line = try std.mem.concat(arena, u8, &.{ link_rows.test_link_a, words, link_rows.link_close });
+
+    const Case = enum { narrow_table, wide_table, question, diff_line };
+    for (std.enums.values(Case)) |case| for ([_]u16{ 1, 24, 80 }) |cols| {
+        errdefer std.debug.print("case {t}, {d} columns\n", .{ case, cols });
+        const Run = struct {
+            fn run(entry: TranscriptEntry, run_cols: u16, checkpoint: ?*build_checkpoint.BuildCheckpoint) ![]u8 {
+                const test_alloc = std.testing.allocator;
+                if (entry == .raw_bytes) return reflowDiffBlockInterruptible(test_alloc, entry.raw_bytes.bytes, run_cols, checkpoint);
+                const block = try renderEntryToBlockForPresentationInterruptible(test_alloc, entry, run_cols, .{}, .full, checkpoint);
+                defer block.deinit(test_alloc);
+                return test_alloc.dupe(u8, block.bytes);
+            }
+        };
+        const entry: TranscriptEntry = switch (case) {
+            .narrow_table => .{ .assistant_table = .{ .id = 1, .table = tables[0] } },
+            .wide_table => .{ .assistant_table = .{ .id = 1, .table = tables[1] } },
+            .question => .{ .question_answers = .{ .id = 1, .answers = &answers } },
+            .diff_line => .{ .raw_bytes = .{ .id = 1, .bytes = diff_line, .class = .diff_block } },
+        };
+        // A pending key stops it at its first poll.
+        var pending = UnitReadProbe.init(true);
+        var stopping = build_checkpoint.BuildCheckpoint.init(&pending, UnitReadProbe.inputPending);
+        const stopped: anyerror!void = if (Run.run(entry, cols, &stopping)) |bytes| alloc.free(bytes) else |err| err;
+        try std.testing.expectError(error.InputPending, stopped);
+        try std.testing.expectEqual(@as(usize, 1), pending.polls);
+        // With no key pending it polls within a bounded number of reads,
+        // also inside the one huge part, and draws what it draws with no
+        // checkpoint.
+        var idle = UnitReadProbe.init(false);
+        var polling = build_checkpoint.BuildCheckpoint.init(&idle, UnitReadProbe.inputPending);
+        const polled = try Run.run(entry, cols, &polling);
+        defer alloc.free(polled);
+        idle.noteReads();
+        errdefer std.debug.print("widest gap {d} reads\n", .{idle.widest_gap});
+        try std.testing.expect(idle.widest_gap <= 4 * quota);
+        const unpolled = try Run.run(entry, cols, null);
+        defer alloc.free(unpolled);
+        try std.testing.expectEqualStrings(unpolled, polled);
+    };
+}
+
+// From #6570's deep review (FXC-4780): a table row counted its cells' bytes
+// and one more, but each layout draws every column of a row, also the ones a
+// short row holds no cell for, so a pending key waited for a table of many
+// columns and few cells (R2.1).
+test "a pending key stops a table of many columns whose rows hold no cells" {
+    const alloc = std.testing.allocator;
+    const column_count = 4 * build_checkpoint.work_quota;
+    var no_cells: [0][]u8 = .{};
+    var rows = [_]assistant_presentation.TableRow{ .{ .cells = &no_cells }, .{ .cells = &no_cells }, .{ .cells = &no_cells } };
+    const alignments = try alloc.alloc(assistant_presentation.TableColumnAlign, column_count);
+    defer alloc.free(alignments);
+    @memset(alignments, .left);
+    const entry: TranscriptEntry = .{ .assistant_table = .{ .id = 1, .table = .{ .rows = &rows, .alignments = alignments, .column_count = column_count } } };
+    for ([_]u16{ 1, 24, 80 }) |cols| {
+        errdefer std.debug.print("{d} columns\n", .{cols});
+        var pending = UnitReadProbe.init(true);
+        var stopping = build_checkpoint.BuildCheckpoint.init(&pending, UnitReadProbe.inputPending);
+        const stopped: anyerror!void = if (renderEntryToBlockForPresentationInterruptible(alloc, entry, cols, .{}, .full, &stopping)) |block| block.deinit(alloc) else |err| err;
+        try std.testing.expectError(error.InputPending, stopped);
+        try std.testing.expectEqual(@as(usize, 1), pending.polls);
+    }
 }

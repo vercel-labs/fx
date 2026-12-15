@@ -5024,11 +5024,11 @@ test "a cancelled look into saved output names what it read as its running row d
     const text = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(text);
     errdefer std.debug.print("cancelled:\n{s}\n", .{text});
-    // Each keeps its own row, and its notice names it as the row does.
+    // Each keeps its own row, and the one notice of the cancel that stopped
+    // both names neither.
     try std.testing.expect(std.mem.find(u8, text, "├ Cancelled github.com output for \"npx\"\n") != null);
     try std.testing.expect(std.mem.find(u8, text, "└ Cancelled github.com output for \"terminal\"\n") != null);
-    try std.testing.expect(std.mem.find(u8, text, "▪ Cancelled github.com output for \"npx\"" ++ cancellation_follow_up) != null);
-    try std.testing.expect(std.mem.find(u8, text, "▪ Cancelled github.com output for \"terminal\"" ++ cancellation_follow_up) != null);
+    try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, text, "\n"), "\n\n▪ Cancelled" ++ cancellation_follow_up));
     try std.testing.expect(std.mem.find(u8, text, "result-14acc") == null);
     try std.testing.expect(std.mem.find(u8, text, "https://") == null);
 
@@ -8321,32 +8321,80 @@ fn writeGroupBlock(
         try writeRowDetails(alloc, scratch, out, lines, row, if (last_static_row) "  " else "│ ", cols, style);
     }
 
+    const notice = try groupCancelNotice(scratch, entries, status_indices, details, detail_indices, rows.items) orelse return header;
+    const terminal = try transcript_blocks.renderEntryToBlock(scratch, notice, cols, styles);
+    defer terminal.deinit(scratch);
+    if (terminal.bytes.len > 0) {
+        try lines.append(alloc, .block_separator);
+        const count = std.mem.count(u8, std.mem.trimEnd(u8, terminal.bytes, "\n"), "\n") + 1;
+        try lines.appendNTimes(alloc, .{ .entry = .{ .entry_id = notice.id(), .entry_class = .tool_status, .projection_part = .group_cancel } }, count);
+        try out.writeAll("\n\n");
+        try out.writeAll(terminal.bytes);
+    }
+    return header;
+}
+
+const CancelledCall = struct {
+    entry: TranscriptEntry,
+    detail: *const ToolDetailRecord,
+};
+
+/// The notice under a group for the cancel that stopped its calls, as the
+/// status line of one of them; null when the group has no cancelled call.
+/// One cancel stops every call still running, so the group asks what fx can
+/// do differently once, however many calls it stopped
+/// (`tests/tla/cancel_notice/CancelNotice.tla` NoDoubleNotice). The
+/// notice's bytes live in `scratch`.
+fn groupCancelNotice(
+    scratch: std.mem.Allocator,
+    entries: []const TranscriptEntry,
+    status_indices: []const usize,
+    details: []const ToolDetailRecord,
+    detail_indices: *const std.AutoHashMapUnmanaged(u32, usize),
+    rows: []const StoryRow,
+) !?TranscriptEntry {
+    var cancelled: std.ArrayList(CancelledCall) = .empty;
     for (status_indices) |status_index| {
         const entry = entries[status_index];
         const entry_id = toolStatusEntryId(entry) orelse continue;
         const detail = detailForEntry(details, detail_indices, entry_id, null) orelse continue;
         if (detail.outcome != .cancelled) continue;
-
-        // A cancelled command's notice names no command, and a stopped
-        // wait's names no subagent; its row does. A call whose row names it
-        // in the compact row's words, such as a read of saved output or an
-        // MCP call, has a notice that names it so too.
-        var shown = entry;
-        const name = if (isShellCommandCall(scratch, detail) or isWaitAction(scratch, detail)) "" else try cancelledCallName(scratch, rows.items, entry_id);
-        if (name) |shown_name| if (try cancelledNotice(scratch, entry.raw_bytes.bytes, shown_name)) |notice| {
-            shown.raw_bytes.bytes = notice;
-        };
-        const terminal = try transcript_blocks.renderEntryToBlock(scratch, shown, cols, styles);
-        if (terminal.bytes.len > 0) {
-            try lines.append(alloc, .block_separator);
-            const count = std.mem.count(u8, std.mem.trimEnd(u8, terminal.bytes, "\n"), "\n") + 1;
-            try lines.appendNTimes(alloc, .{ .entry = .{ .entry_id = entry_id, .entry_class = .tool_status, .projection_part = .group_cancel } }, count);
-            try out.writeAll("\n\n");
-            try out.writeAll(terminal.bytes);
-        }
-        terminal.deinit(scratch);
+        try cancelled.append(scratch, .{ .entry = entry, .detail = detail });
     }
-    return header;
+    return switch (cancelled.items.len) {
+        0 => null,
+        1 => try loneCancelNotice(scratch, cancelled.items[0], rows),
+        else => try severalCancelNotice(scratch, cancelled.items),
+    };
+}
+
+/// A cancelled command's notice names no command, and a stopped wait's
+/// names no subagent; its row does. A call whose row names it in the compact
+/// row's words, such as a read of saved output or an MCP call, has a notice
+/// that names it so too.
+fn loneCancelNotice(scratch: std.mem.Allocator, call: CancelledCall, rows: []const StoryRow) !TranscriptEntry {
+    var shown = call.entry;
+    const name = if (isShellCommandCall(scratch, call.detail) or isWaitAction(scratch, call.detail)) "" else try cancelledCallName(scratch, rows, shown.id());
+    if (name) |shown_name| if (try cancelledNotice(scratch, shown.raw_bytes.bytes, shown_name)) |notice| {
+        shown.raw_bytes.bytes = notice;
+    };
+    return shown;
+}
+
+/// A notice for several cancelled calls names none of them, since each has
+/// its row, so it reads as a cancelled turn's own: the last line that reads
+/// `Cancelled …`, without its name, else the last line as it is.
+fn severalCancelNotice(scratch: std.mem.Allocator, calls: []const CancelledCall) !TranscriptEntry {
+    var index = calls.len;
+    while (index > 0) {
+        index -= 1;
+        var shown = calls[index].entry;
+        if (try cancelledNotice(scratch, shown.raw_bytes.bytes, "")) |notice| {
+            shown.raw_bytes.bytes = notice;
+            return shown;
+        }
+    }
+    return calls[calls.len - 1].entry;
 }
 
 /// What the row of the cancelled call `entry_id` names it by in the compact
@@ -13528,7 +13576,7 @@ test "a cancelled command's notice drops only the command and keeps the line's s
     try std.testing.expect(try cancelledNotice(a, "cancelled", "") == null);
 }
 
-test "only a cancelled command's notice leaves out its text, in a group with an MCP call" {
+test "a cancel's one notice under a command and an MCP call names neither, and no row shows the command's text" {
     const alloc = std.testing.allocator;
     const command = "fx mcp call mcp_fixture_echo '{\\\"text\\\":\\\"hello\\\"}' > out.txt; wc -c < out.txt";
     const entries = [_]TranscriptEntry{
@@ -13545,13 +13593,45 @@ test "only a cancelled command's notice leaves out its text, in a group with an 
     defer projection.deinit(alloc);
     const bytes = projection.entry_actions.items[0].override.bytes;
 
-    // Each command's notice names no command, and the MCP call's names its
-    // server and tool, as its row does.
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, bytes, "\n\n▪ Cancelled · What can fx do differently?"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\n\n▪ Cancelled using Fixture to echo · What can fx do differently?"));
+    // The rows name each call, the MCP call by its server and tool, so the
+    // one notice of the cancel that stopped them names none.
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "What can fx do differently?"));
+    try std.testing.expect(std.mem.endsWith(u8, bytes, "\n\n▪ Cancelled · What can fx do differently?"));
+    try std.testing.expect(std.mem.find(u8, bytes, "Cancelled using Fixture to echo") != null);
     try std.testing.expect(std.mem.find(u8, bytes, "Cancelled mcp_fixture_echo") == null);
     try std.testing.expect(std.mem.find(u8, bytes, "> out.txt") == null);
     try std.testing.expect(std.mem.find(u8, bytes, "Cancelled sleep 30 ·") == null);
+}
+
+fn cancelledCommandForTest(comptime entry_id: u32, comptime command: []const u8) ToolDetailRecord {
+    return .{ .entry_id = entry_id, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"command\":\"" ++ command ++ "\"}"), .outcome = .cancelled };
+}
+
+test "one cancel shows one notice under the group of every call it stopped" {
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "▪ Cancelled sleep 71 · What can fx do differently?\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "▪ Cancelled sleep 72 · What can fx do differently?\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "▪ Cancelled sleep 73 · What can fx do differently?\n", .class = .tool_status } },
+    };
+    const details = [_]ToolDetailRecord{
+        cancelledCommandForTest(1, "sleep 71"),
+        cancelledCommandForTest(2, "sleep 72"),
+        cancelledCommandForTest(3, "sleep 73"),
+    };
+    const text = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(text);
+    // Each call keeps its row, and the cancel that stopped them all asks
+    // once, as a turn's own cancel does.
+    try std.testing.expectEqualStrings(
+        "● 3 tool calls · 3 commands · 3 cancelled\n" ++
+            "├ Cancelled sleep 71\n" ++
+            "├ Cancelled sleep 72\n" ++
+            "└ Cancelled sleep 73\n" ++
+            "\n" ++
+            "▪ Cancelled · What can fx do differently?",
+        std.mem.trim(u8, text, "\n"),
+    );
 }
 
 test "a cancelled call clips its header to one row" {

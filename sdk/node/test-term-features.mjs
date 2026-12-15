@@ -408,7 +408,9 @@ async function runFastTerminal(scenario, sessionStore = createFastSessionStore()
     const start = output.length;
     runtime.write("/fast\r");
     const label = `fast: ${enabled ? "on" : "off"}`;
-    await waitFor(() => output.slice(start).includes(label) && grid().includes(label), label);
+    // The notice's topic and text are colored apart, so match the output's text.
+    const text = () => output.slice(start).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+    await waitFor(() => text().includes(label) && grid().includes(label), label);
   }
   function assertFast(body, enabled) {
     assert.equal(body.providerOptions?.gateway?.speed, enabled ? "fast" : undefined);
