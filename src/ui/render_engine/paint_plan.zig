@@ -151,18 +151,6 @@ pub const FrameInvalidationSet = struct {
         return null;
     }
 
-    /// Removes `range` when the set holds it as it was added; returns
-    /// whether it did. Every other range stays, in order.
-    pub fn remove(self: *FrameInvalidationSet, range: FrameInvalidationRange) bool {
-        for (self.ranges(), 0..) |held, index| {
-            if (!std.meta.eql(held, range)) continue;
-            @memmove(self.items[index .. self.len - 1], self.items[index + 1 .. self.len]);
-            self.len -= 1;
-            return true;
-        }
-        return false;
-    }
-
     pub fn ranges(self: *const FrameInvalidationSet) []const FrameInvalidationRange {
         return self.items[0..@as(usize, self.len)];
     }

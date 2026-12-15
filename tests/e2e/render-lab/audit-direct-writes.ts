@@ -631,15 +631,17 @@ function callsAcquirer(code: string, visible: VisibleStdio): boolean {
   return false;
 }
 
-// Every stdio name comes from one of these, in the file's code.
+// Every stdio name comes from one of these, in the file's code. A pointer to
+// an acquirer or a handle, such as `&std.Io.File.stdout`, holds what it holds.
 const stdioFile = String.raw`std\.Io\.File\.(?:stdout|stderr)`;
-const stdioAcquirer = new RegExp(`^${stdioFile}$`);
-const stdioHandle = new RegExp(String.raw`^${stdioFile}\s*\(\s*\)$`);
+const stdioAcquirer = new RegExp(`^&?${stdioFile}$`);
+const stdioHandle = new RegExp(String.raw`^&?${stdioFile}\s*\(\s*\)$`);
 // A name or a path, such as `out`, `self.stdout_file`, `out.?`, or `&out`,
 // that an assignment reads.
 const handlePath = /^&?[A-Za-z_][A-Za-z0-9_.?*]*$/;
-// A call of a name or a path with no arguments, such as `S.out()`.
-const pathCall = /^([A-Za-z_][A-Za-z0-9_.?*]*)\s*\(\s*\)$/;
+// A call of a name or a path with no arguments, such as `S.out()`, or a
+// pointer to its result, such as `&S.out()`.
+const pathCall = /^&?([A-Za-z_][A-Za-z0-9_.?*]*)\s*\(\s*\)$/;
 // The last name of a path that only a stdio handle has.
 const stdioOnlyName = String.raw`(?:stdout|stderr)(?:_file)?`;
 const stdioOnlyHandle = new RegExp(`^${stdioOnlyName}$`);
