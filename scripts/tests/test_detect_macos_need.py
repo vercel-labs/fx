@@ -20,6 +20,7 @@ DETECTOR_OUTPUT = re.compile(r"needs\.detect\.outputs\.(\w+) == 'true'")
 # Every workflow that a pull request `labeled` event starts, with the label that
 # starts its check. A new label-triggered workflow is added here on purpose.
 LABEL_WORKFLOW_LABELS = {
+    "arch-v2.yml": "architecture",
     "macos-label.yml": "ci:macos",
     "tla-configured-provider.yml": "ci:tla-configured-provider",
     "tla-mcp-call.yml": "ci:tla-mcp-call",
@@ -389,6 +390,7 @@ class DetectMacosNeedTests(unittest.TestCase):
             "scripts/clean_git.py",
             "scripts/clean-git.sh",
             "scripts/zig_facts.py",
+            "scripts/zig_facts.zig",
             "scripts/__init__.py",
             "scripts/ci-diff-base.sh",
             "scripts/smoke-binary.sh",
