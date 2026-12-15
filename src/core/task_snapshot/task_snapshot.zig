@@ -73,7 +73,8 @@ pub const Report = struct {
     source: Source,
     key: []const u8,
     result: Result,
-    /// A command's exit code: 0 with `confirmed`, and never 0 with `failed`.
+    /// A command's exit code: 0 with `confirmed`, never 0 with `failed`, and
+    /// none with an open or `unknown` result.
     exit_code: ?i64 = null,
     /// What the fact is. Empty keeps the text the board holds.
     text: []const u8 = "",
@@ -302,7 +303,7 @@ fn reportKeepsRules(report: Report) bool {
     return switch (report.result) {
         .confirmed => report.exit_code == @as(?i64, 0),
         .failed => report.exit_code != @as(?i64, 0),
-        else => true,
+        .proposed, .running, .unknown => report.exit_code == null,
     };
 }
 
@@ -389,6 +390,9 @@ test "a running test stays pending through silence, output, and a turn's end, an
     try std.testing.expectEqual(Outcome.invalid, board.record(command(4, "shell-1", .confirmed, null)));
     try std.testing.expectEqual(Outcome.invalid, board.record(command(4, "shell-1", .confirmed, 1)));
     try std.testing.expectEqual(Outcome.invalid, board.record(command(4, "shell-1", .failed, 0)));
+    // Only a command that ended has an exit code.
+    try std.testing.expectEqual(Outcome.invalid, board.record(command(4, "shell-1", .running, 0)));
+    try std.testing.expectEqual(Outcome.invalid, board.record(command(4, "shell-1", .unknown, 1)));
     try expectResult(&board, "shell-1", .running);
 
     try std.testing.expectEqual(Outcome.recorded, board.record(command(4, "shell-1", .confirmed, 0)));
