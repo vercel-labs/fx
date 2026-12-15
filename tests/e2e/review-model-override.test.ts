@@ -2,7 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { bunSpawnFx } from "./fx-spawn";
 import {
   fakeGatewayFinalText,
   fakeShellRun,
@@ -10,6 +11,8 @@ import {
 } from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
+/** How long fx ask may take to exit after a SIGINT. */
+const SIGINT_EXIT_BOUND_MS = 5_000;
 const MODEL = "openai/gpt-5";
 const EXECUTED_MARKER = "JEV_OVERRIDE_EXECUTED";
 
@@ -114,6 +117,33 @@ function startCutJevStub() {
   });
   const stub = {
     requests: () => requests,
+    url: `http://127.0.0.1:${server.port}/v1/systemone`,
+    stop() {
+      server.stop(true);
+    },
+  };
+  jevServers.push(stub);
+  return stub;
+}
+
+// A System One endpoint that reads the review request and never answers.
+// `requested` resolves once the first request arrives.
+function startStalledJevStub() {
+  let markRequested: () => void = () => {};
+  const requested = new Promise<void>((resolve) => {
+    markRequested = resolve;
+  });
+  const server = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: {
+      data() {
+        markRequested();
+      },
+    },
+  });
+  const stub = {
+    requested,
     url: `http://127.0.0.1:${server.port}/v1/systemone`,
     stop() {
       server.stop(true);
@@ -245,6 +275,46 @@ describe("review model override", () => {
       expect(withoutToolArguments(result.stdout)).not.toContain(EXECUTED_MARKER);
       // A cut-off answer is sent again until the retry budget ends.
       expect(jev.requests()).toBeGreaterThan(1);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a SIGINT ends fx ask while its Jev review waits on a server that never answers",
+    async () => {
+      const root = createIsolatedRoot();
+      const jev = startStalledJevStub();
+      const gateway = startFakeGateway([
+        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
+        fakeGatewayFinalText("Ran the command."),
+      ]);
+      gateways.push(gateway);
+      const ask = bunSpawnFx(["ask", "--auto", "--quiet", "--json", "Print the marker."], {
+        cwd: root.workspace,
+        env: fxChildEnv(
+          overrideEnv(root, gateway, {
+            FX_REVIEW_MODEL: JEV_MODEL_ID,
+            TYPESAFE_API_KEY: "e2e-typesafe-key",
+            TYPESAFE_BASE_URL: jev.url,
+          }),
+        ),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      try {
+        await jev.requested;
+        ask.kill("SIGINT");
+        // The review's own deadline is 30 seconds, so an exit within this
+        // bound comes from the cancel.
+        const exit = await Promise.race([
+          ask.exited,
+          Bun.sleep(SIGINT_EXIT_BOUND_MS).then(() => "still running" as const),
+        ]);
+        expect(exit).not.toBe("still running");
+        expect(await new Response(ask.stdout).text()).not.toContain(EXECUTED_MARKER);
+      } finally {
+        ask.kill("SIGKILL");
+      }
     },
     TIMEOUT,
   );
