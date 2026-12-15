@@ -49,6 +49,7 @@ const execution_router = @import("../execution/router.zig");
 const subagent_model_contract = @import("../subagent/model_contract.zig");
 const subagent_refusal = @import("../subagent/refusal.zig");
 const subagent_tool_host = @import("../subagent/tool_host.zig");
+const end_test_controls = @import("../subagent/end_test_controls.zig");
 const subagent_tool_provider = @import("../subagent/tool_provider.zig");
 const session_runtime = @import("../session/session.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
@@ -3768,7 +3769,24 @@ test "bridged agent wait ends when the bridge request cancel flag is set while a
         }
     };
     var done: std.Io.Event = .unset;
-    bridge_cancel.store(true, .seq_cst);
+    // The cancel comes once the wait is blocked, from the host's own test
+    // hook, so the test neither sleeps nor cancels before the wait starts.
+    const WaitBlocked = struct {
+        var blocked: std.Io.Event = .unset;
+
+        fn note() void {
+            blocked.set(io_mod.getIo());
+        }
+
+        fn cancelOnceBlocked(flag: *std.atomic.Value(bool)) void {
+            blocked.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch {};
+            flag.store(true, .seq_cst);
+        }
+    };
+    end_test_controls.test_wait_blocking = WaitBlocked.note;
+    defer end_test_controls.test_wait_blocking = null;
+    const canceler = try std.Thread.spawn(.{}, WaitBlocked.cancelOnceBlocked, .{&bridge_cancel});
+    defer canceler.join();
     const watchdog = try std.Thread.spawn(.{}, Watchdog.run, .{ &rt.worker, &done });
     defer watchdog.join();
     defer done.set(io_mod.getIo());
