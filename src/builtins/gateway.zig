@@ -823,6 +823,7 @@ fn streamAgentCompletion(
         },
         .conversation = .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages },
         .shared_pool = shared_pool,
+        .stopped_receipt = &request.attempt_evidence.stopped_receipt,
     };
     const result = (if (request.deadline) |deadline|
         gateway_client.streamGatewayCompletionBounded(
@@ -1095,8 +1096,8 @@ test "the Gateway stream says a reasoning start with no text before the answer" 
 test "a Gateway reply's detail cut inside the key it quotes shows none of the key's bytes" {
     const alloc = std.testing.allocator;
     const key = "SECRET_MARK_0123456789";
-    // The Gateway client's cut of a failure detail (`client.zig` `provider_failure_detail_max_bytes`).
-    const cut = 600;
+    // Where the Gateway client cuts a failure detail: its limit less the "..." that marks the cut.
+    const cut = shared_types.provider_failure_detail_max_bytes - "...".len;
     const before_cut = 9;
     const message = try raw_answer_testing.messageQuotingAt(alloc, key, cut - before_cut - "invalid_api_key: ".len, false, 40);
     defer alloc.free(message);
@@ -1141,8 +1142,7 @@ test "a Gateway reply's detail cut inside the key it quotes shows none of the ke
     var result = try streamed;
     defer result.deinit(alloc);
     const detail = result.completed.completion.provider_failure_detail.?;
-    try std.testing.expectEqual(@as(usize, cut), detail.len);
-    try std.testing.expectEqualStrings("*********", detail[cut - before_cut ..]);
+    try std.testing.expectEqualStrings("*********...", detail[cut - before_cut ..]);
 }
 
 fn fetchCredits(

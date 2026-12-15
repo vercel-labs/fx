@@ -154,6 +154,9 @@ test "a loop job runs its call off the calling thread and hands it over once it 
     var freed: u32 = 0;
     var job: Job(HeldCall) = .{};
     defer job.deinit();
+    // The call's wait ignores the deinit's cancel, so the release comes
+    // before it when a check fails first.
+    defer gate.release.set(io);
 
     try job.begin(testing.allocator, .{ .gate = &gate, .input = 21, .freed = &freed });
     gate.entered.waitUncancelable(io);
@@ -198,6 +201,8 @@ test "a loop job frees a call left at shutdown and one that ends before the exit
     var finished_gate: HeldCall.Gate = .{};
     var finished: Job(HeldCall) = .{};
     try finished.begin(testing.allocator, .{ .gate = &finished_gate, .input = 3, .freed = &freed });
+    // Frees the call when the exit did not; it is released, so this ends.
+    defer finished.deinit();
     finished_gate.release.set(io);
     finished.leaveForExit(io_mod.awakeMilliTimestamp() + 10_000);
     try testing.expect(!finished.running());

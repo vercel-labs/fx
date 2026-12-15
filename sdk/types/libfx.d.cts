@@ -953,7 +953,10 @@ export type FxSessionTurnEvent = FxTurnEvent & { epoch?: number };
 
 /** A view of one durable turn. It reads the session stream only once its events, `readable` or `result` are used. Dropping it cancels nothing; call `session.cancel()` to stop the turn. */
 export interface FxTurnView<Result> {
-  /** Resolves once the prompt is stored, or at once for a prompt whose signal had already aborted. */
+  /**
+   * Resolves once the prompt is stored. A prompt whose signal aborts before its send begins is never stored: `accepted`
+   * resolves with its ids all the same, and `result` resolves with `stopReason: "cancelled"`.
+   */
   readonly accepted: Promise<FxAccepted>;
   /** Resolves when the turn ends. */
   readonly result: Promise<Result>;
@@ -998,7 +1001,7 @@ export type FxStreamLine = (
 
 /** One durable conversation. Opening a session reads nothing; its first prompt does. */
 export interface FxSession {
-  /** The session's id; for a new session, null until its first prompt is accepted. */
+  /** The session's id; for a new session, null until the session is first used, as by its first prompt. */
   readonly id: string | null;
   /**
    * Queues `input` as the session's next turn and returns a view of that turn. Throws a
@@ -1013,10 +1016,14 @@ export interface FxSession {
   /**
    * Steers the running turn the way the fx CLI does: it cuts a streaming reply short, waits for a running tool, and
    * joins a turn waiting to start. When no turn runs or waits, it starts one. A steer with images or resources cannot
-   * join a turn: the running one ends at its next safe point and the steer runs next.
+   * join a turn: the running one ends at its next safe point and the steer runs next. A steer is guidance for the
+   * model, whatever it says: one such as "stop it" does not cancel the turn.
    */
   steer(input: FxSessionPromptInput, options?: FxSteerOptions): Promise<FxSteered>;
-  /** Cancels the running turn. */
+  /**
+   * Cancels the turn that runs when the cancel is stored, and only that turn: a prompt waiting behind it still runs
+   * next, once. A prompt's `signal` cancels that prompt whether it runs or waits.
+   */
   cancel(): Promise<void>;
   /** The session's history as opaque bytes, read without changing the session. */
   checkpoint(): Promise<Uint8Array>;
@@ -1026,7 +1033,7 @@ export interface FxSession {
 export interface FxAgent {
   /** The agent's name, `"default"` unless `createFxAgent()` gave one. */
   readonly name: string;
-  /** Opens the session `id`, or starts a new one without it. Any other value, `null` included, throws. */
+  /** Opens the session `id`, or starts a new one without it. Opening does no I/O; the session's first use does. Any other value, `null` included, throws. */
   session(id?: string, options?: FxSessionOptions): FxSession;
   /** An id for a new session, before its first prompt. */
   newSessionId(): Promise<string>;

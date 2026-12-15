@@ -1146,16 +1146,6 @@ pub const Runtime = struct {
         }
     }
 
-    /// Whether a request's read of the catalog for `model` would wait for a
-    /// fetch now (`resolveForRequest`), so the turn can say it waits for the
-    /// list.
-    pub fn fetchPending(self: *Self, model: []const u8) bool {
-        self.reapFetches();
-        self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
-        return self.requestWaitsLocked(model);
-    }
-
     /// A request waits a moment for a fetch in flight, the first load or a
     /// failed catalog's retry such as the one a submitted prompt starts, so
     /// a fetch that lands quickly gives it its limits. So does a request for
@@ -1170,17 +1160,9 @@ pub const Runtime = struct {
         };
     }
 
-    /// Whether `waitForLaunchEffort` would wait for the catalog now: a load
-    /// is due or running, or only the running fetch can name `model`. A
-    /// request's read does not wait for a load that has not started
-    /// (`fetchPending`).
-    pub fn launchEffortWaitPending(self: *Self, model: []const u8) bool {
-        self.reapFetches();
-        self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
-        return self.launchEffortWaitsLocked(model);
-    }
-
+    /// Whether `waitForLaunchEffort` waits for the catalog: a load is due or
+    /// running, or only the running fetch can name `model`. A request's read
+    /// does not wait for a load that has not started (`requestWaitsLocked`).
     fn launchEffortWaitsLocked(self: *const Self, model: []const u8) bool {
         return self.state == .idle or self.requestWaitsLocked(model);
     }
@@ -1976,6 +1958,20 @@ test "a model the saved copy does not list waits for the launch's fetch" {
     try std.testing.expectEqualStrings("new/model", runtime.catalog.items[0].id);
 }
 
+/// What a request's read and a launch effort's wait would do now, read under
+/// the lock while a test's fetch runs.
+fn requestWaits(runtime: *Runtime, model: []const u8) bool {
+    runtime.mutex.lockUncancelable(io_mod.getIo());
+    defer runtime.mutex.unlock(io_mod.getIo());
+    return runtime.requestWaitsLocked(model);
+}
+
+fn launchEffortWaits(runtime: *Runtime, model: []const u8) bool {
+    runtime.mutex.lockUncancelable(io_mod.getIo());
+    defer runtime.mutex.unlock(io_mod.getIo());
+    return runtime.launchEffortWaitsLocked(model);
+}
+
 test "a model the saved copy does not list reads the fetched list before the UI adopts it" {
     const alloc = std.testing.allocator;
     var saved = try SavedCopyHome.init(alloc, no_credential_access, "saved/model");
@@ -2009,15 +2005,15 @@ test "a launch effort, a request, and a launch's model wait for the launch's fet
 
     // The saved copy names its own model at once.
     var cancel: std.atomic.Value(bool) = .init(false);
-    try std.testing.expect(!runtime.fetchPending("saved/model"));
-    try std.testing.expect(!runtime.launchEffortWaitPending("saved/model"));
+    try std.testing.expect(!requestWaits(&runtime, "saved/model"));
+    try std.testing.expect(!launchEffortWaits(&runtime, "saved/model"));
     try std.testing.expectEqual(CopyAnswer.list_answers, runtime.copyAnswerFor("saved/model"));
     try std.testing.expect(try runtime.waitForLaunchEffort("saved/model", &cancel, launch_effort_catalog_wait_ms));
 
     // A model it does not list waits, shows the wait, and cannot be judged:
     // a wait the fetch does not end in time leaves the launch effort as it is.
-    try std.testing.expect(runtime.fetchPending("new/model"));
-    try std.testing.expect(runtime.launchEffortWaitPending("new/model"));
+    try std.testing.expect(requestWaits(&runtime, "new/model"));
+    try std.testing.expect(launchEffortWaits(&runtime, "new/model"));
     try std.testing.expectEqual(CopyAnswer.fetch_pending, runtime.copyAnswerFor("new/model"));
     try std.testing.expect(!try runtime.waitForLaunchEffort("new/model", &cancel, 0));
 
@@ -2029,7 +2025,7 @@ test "a launch effort, a request, and a launch's model wait for the launch's fet
     try std.testing.expectEqual(CopyAnswer.fetch_pending, runtime.copyAnswerFor("new/model"));
     _ = try runtime.pollLoadTransition("");
     try std.testing.expectEqual(CopyAnswer.list_answers, runtime.copyAnswerFor("new/model"));
-    try std.testing.expect(!runtime.fetchPending("new/model"));
+    try std.testing.expect(!requestWaits(&runtime, "new/model"));
 }
 
 test "a fetch a cancel retired saves no catalog copy" {
@@ -3792,7 +3788,7 @@ test "a launch effort's catalog wait ends when the catalog is ready, failed, or 
     runtime.state = .idle;
 }
 
-test "a launch effort's catalog wait shows for every state it waits in, an idle catalog's included, and a request's only for a load that runs" {
+test "a launch effort waits for a catalog whose load is due or runs, and a request's read only for a load that runs" {
     const alloc = std.testing.allocator;
     var runtime = Runtime.init(alloc, "/v1/models");
     defer runtime.deinit();
@@ -3811,8 +3807,8 @@ test "a launch effort's catalog wait shows for every state it waits in, an idle 
         runtime.state = case.state;
         runtime.fetch_in_flight = case.fetching;
         runtime.catalog_source = case.source;
-        try std.testing.expectEqual(case.launch_effort, runtime.launchEffortWaitPending("test/model"));
-        try std.testing.expectEqual(case.request, runtime.fetchPending("test/model"));
+        try std.testing.expectEqual(case.launch_effort, runtime.launchEffortWaitsLocked("test/model"));
+        try std.testing.expectEqual(case.request, runtime.requestWaitsLocked("test/model"));
     }
     runtime.state = .idle;
     runtime.fetch_in_flight = false;
