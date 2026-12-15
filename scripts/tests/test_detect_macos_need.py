@@ -22,9 +22,11 @@ DETECTOR_OUTPUT = re.compile(r"needs\.detect\.outputs\.(\w+) == 'true'")
 LABEL_WORKFLOW_LABELS = {
     "arch-v2.yml": "architecture",
     "macos-label.yml": "ci:macos",
+    "tla-bash-tool.yml": "ci:tla-bash-tool",
     "tla-configured-provider.yml": "ci:tla-configured-provider",
     "tla-mcp-call.yml": "ci:tla-mcp-call",
     "tla-mods.yml": "ci:tla-mods",
+    "tla-tool-bridge.yml": "ci:tla-tool-bridge",
 }
 
 
