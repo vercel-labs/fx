@@ -737,7 +737,7 @@ const App = struct {
     /// built any other way. `rebindAfterInit` checks that no field still
     /// points into that dead local (`checkNoPointerIntoInitLocal`).
     init_address: usize = 0,
-    terminal: TerminalState = .{},
+    terminal: TerminalState = .{ .joins_typeahead_tail = true },
 
     auth: auth_runtime.Runtime = auth_runtime.Runtime.init(
         app_api_key_validator,
@@ -6658,6 +6658,86 @@ test "/theme waits while a handed-off finalize reads the theme, and its last cho
     try std.testing.expectEqualStrings("dark", themes.activeValue());
 }
 
+// From #6627's deep review: a held `/theme` choice applied without the check
+// `/theme` makes, so a file that broke during the hold took the place of the
+// current theme and showed as a theme of the other mode. And a held choice
+// that applied with a warning left the held note in the footer.
+test "a held /theme choice whose file broke keeps the current theme and says why once, and the held note ends with the hold" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const shared_theme = @import("core/shared/theme.zig");
+    const themes = @import("core/themes/themes.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/themes");
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/holdme.json", .data = "{\"type\":\"dark\",\"background\":\"#0b3d0b\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/sunny.json", .data = "{\"type\":\"light\"}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer ui_render.initTheme(false, null);
+    defer shared_theme.setSource(null, .none);
+    defer ui_render.resetTerminalModeForTest();
+
+    const idle_stdin = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (idle_stdin) |fd| {
+        _ = std.c.close(fd);
+    };
+    var written_file = try tmp.dir.createFile(io, "written", .{ .truncate = true, .read = true });
+    defer written_file.close(io);
+    var app = App{ .alloc = alloc, .terminal = .{ .stdin_fd = idle_stdin[0] }, .shell = .{ .stdout_file = written_file, .layout = .{
+        .cols = 80,
+        .rows = 12,
+        .content_bottom = 8,
+        .divider_top_row = 9,
+        .input_row = 10,
+        .divider_bottom_row = 11,
+        .hint_row = 12,
+    } } };
+    defer app.deinit();
+    app.terminal.tty_writer = .{ .shell = &app.shell, .metrics = &app.metrics };
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    ui_render.resetTerminalModeForTest();
+    // A dark terminal, where sunny is a theme of the other mode.
+    ui_render.noteTerminalMode(false);
+    ui_render.applyTheme(shared_theme.off(false), null);
+    shared_theme.setSource(null, .off);
+    app.shell.render_requests.request(.first_frame);
+    try flushFrameForTest(&app);
+
+    // After `app.deinit`'s defer, so each hold ends before deinit awaits the
+    // handed-off tasks.
+    var broken_hold: session_persistence.ThemeHoldForTest = .{};
+    broken_hold.begin();
+    defer broken_hold.end();
+    for ("/theme holdme\r") |byte| try app.handleTerminalInputByte(byte);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".fx/themes/holdme.json", .data = "{\"type\":\"dark\",\"colors\":" });
+    broken_hold.end();
+    // The first check after the hold also reads the settings `/theme` saved.
+    try app.collectThemeFacts();
+    try std.testing.expectEqualStrings("off", themes.activeValue());
+    const notices = app.owed_notices.take();
+    try std.testing.expect(std.mem.find(u8, notices, "~/.fx/themes/holdme.json is not valid JSON, so fx keeps off · fix the file") != null);
+    try std.testing.expect(std.mem.find(u8, notices, "not a dark theme") == null);
+    try std.testing.expect(std.mem.find(u8, notices, "settings.json names holdme") == null);
+    try std.testing.expect(std.mem.find(u8, app.status_note.text(io_mod.milliTimestamp()), "applies once") == null);
+
+    var other_mode_hold: session_persistence.ThemeHoldForTest = .{};
+    other_mode_hold.begin();
+    defer other_mode_hold.end();
+    for ("/theme sunny\r") |byte| try app.handleTerminalInputByte(byte);
+    try std.testing.expect(std.mem.find(u8, app.status_note.text(io_mod.milliTimestamp()), "sunny · applies once the session open ends") != null);
+    other_mode_hold.end();
+    try app.collectThemeFacts();
+    try std.testing.expect(std.mem.find(u8, app.owed_notices.take(), "sunny · not a dark theme") != null);
+    try std.testing.expectEqualStrings("", app.status_note.text(io_mod.milliTimestamp()));
+}
+
 test "the /new scrollback handoff keeps the terminal's background while a switch's read waits to ask" {
     // From #5441's deep review: a settings change switched the theme during
     // a paste of /new, and the /new ran before the read's query went out.
@@ -7589,7 +7669,7 @@ test "deferred session input stops replay after quit" {
     try std.testing.expect(!app.screenAgent().worker.session_transition_held);
     try std.testing.expect(app.should_exit);
     try std.testing.expect(app.terminal_input_runtime.takeDeferredSessionInput() == null);
-    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "* status:") == null);
+    try std.testing.expect(std.mem.find(u8, app.shell.notebook.transcript.items, "» status:") == null);
 }
 
 /// Fills the native clear probe with `/exit` and a tail, so the next byte
@@ -9446,6 +9526,7 @@ fn testWaitStatus(need: @FieldType(types.RouteRecoveryStatus, "need"), comptime 
 /// Records `status` as `child`'s live wait: the row the card reads, the turn
 /// the wait belongs to, and the stamp that orders it.
 fn testLiveWait(app: *App, child: *app_agents_runtime.ChildAgent, status: types.RouteRecoveryStatus) void {
+    child.agent.worker.noteRecoveryStatusShown();
     child.screen.transcript.notebook.worker_status.set_route_recovery(status);
     child.agent.worker.worker_processing = true;
     // A running turn has an id, which a cancel of it names.
@@ -10103,8 +10184,8 @@ test "a close does not count the prompts the off-screen pass already queued as n
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, transcript, "had not started"));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: 2 queued prompts were not sent.") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "» session: 2 queued prompts were not sent.") != null);
     try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
 }
 
@@ -10139,7 +10220,7 @@ test "/new does not count the prompts the off-screen pass already queued for a s
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, transcript, "had not started"));
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: 2 queued subagent prompts were not sent.") != null);
+    try std.testing.expect(std.mem.find(u8, transcript, "» session: 2 queued subagent prompts were not sent.") != null);
     try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
 }
 
@@ -10606,7 +10687,7 @@ test "closing the first instance stops its worker before it joins its subagents,
     try std.testing.expect(Join.started == null);
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: 1 queued prompt was not sent.") != null);
+    try std.testing.expect(std.mem.find(u8, transcript, "» session: 1 queued prompt was not sent.") != null);
 }
 
 test "closing an instance counts the queued prompts its session could not save" {
@@ -10623,8 +10704,8 @@ test "closing an instance counts the queued prompts its session could not save" 
 
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: 2 queued prompts were not sent.") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "» session: 2 queued prompts were not sent.") != null);
 }
 
 test "closing an instance counts the queued prompts whose accepted-input write failed" {
@@ -10658,8 +10739,8 @@ test "closing an instance counts the queued prompts whose accepted-input write f
 
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: 2 queued prompts were not sent.") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "» session: 2 queued prompts were not sent.") != null);
 }
 
 test "/new says which of the main agent's queued prompts come back and which were not saved, in one notice" {
@@ -10679,8 +10760,8 @@ test "/new says which of the main agent's queued prompts come back and which wer
 
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: Your last prompt had not started, so it was not sent. " ++
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "» session: Your last prompt had not started, so it was not sent. " ++
         "1 queued prompt was not sent. It comes back when you reopen the session you left. " ++
         "2 more queued prompts were not sent. They were not saved, so they cannot come back. " ++
         "1 queued subagent prompt was not sent.") != null);
@@ -10700,7 +10781,7 @@ test "closing an instance says in one notice how many of its prompts had not sta
 
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
     try std.testing.expect(std.mem.find(u8, transcript, "Your last prompt had not started, so it was not sent. 2 queued prompts were not sent.") != null);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "queued prompt"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "had not started"));
@@ -10758,7 +10839,7 @@ test "a batch close of subagents says once how many prompts the whole batch drop
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
     try std.testing.expectEqual(@as(usize, 0), app.child_agents.items.len);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "had not started"));
     try std.testing.expect(std.mem.find(u8, transcript, "Your last 3 prompts had not started, so they were not sent. 1 queued prompt was not sent.") != null);
 }
@@ -10778,8 +10859,8 @@ test "/new says in the new session how many prompts its subagents' workers had q
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
     // A subagent's session does not come back, and its prompts are named as its own.
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: 2 queued subagent prompts were not sent.") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "» session: 2 queued subagent prompts were not sent.") != null);
     try std.testing.expect(std.mem.find(u8, transcript, "come back") == null);
 }
 
@@ -10799,8 +10880,8 @@ test "/new says in one notice the prompts that had not started, the root's queue
 
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: Your last prompt had not started, so it was not sent. 2 queued prompts were not sent. They come back when you reopen the session you left. 1 queued subagent prompt was not sent.") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "» session: Your last prompt had not started, so it was not sent. 2 queued prompts were not sent. They come back when you reopen the session you left. 1 queued subagent prompt was not sent.") != null);
 }
 
 test "/new with only the root's queued prompts says they come back" {
@@ -10816,8 +10897,8 @@ test "/new with only the root's queued prompts says they come back" {
 
     const transcript = try joinedLines(alloc, app.shell.notebook.transcript.items);
     defer alloc.free(transcript);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "* session:"));
-    try std.testing.expect(std.mem.find(u8, transcript, "* session: 1 queued prompt was not sent. It comes back when you reopen the session you left.") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, transcript, "» session:"));
+    try std.testing.expect(std.mem.find(u8, transcript, "» session: 1 queued prompt was not sent. It comes back when you reopen the session you left.") != null);
     try std.testing.expect(std.mem.find(u8, transcript, "subagent") == null);
 }
 
@@ -10900,7 +10981,7 @@ test "a batch close says the exact total of the prompts it dropped when an alloc
             var queued_buf: [64]u8 = undefined;
             const prompts_text = try std.mem.print(&prompts_buf, "prompts={d} ", .{unsent});
             const queued_text = try std.mem.print(&queued_buf, " queued={d} err=OutOfMemory", .{queued});
-            const said = std.mem.count(u8, transcript, expected) == 1 and std.mem.count(u8, transcript, "* session:") == 1;
+            const said = std.mem.count(u8, transcript, expected) == 1 and std.mem.count(u8, transcript, "» session:") == 1;
             const traced = std.mem.find(u8, trace, "unstarted prompt notice dropped") != null and
                 std.mem.find(u8, trace, prompts_text) != null and std.mem.find(u8, trace, queued_text) != null;
             if (!said and !traced) {
@@ -24272,6 +24353,46 @@ test "a subagent's wait still continues with the model a pick chose for it" {
         const selection = helper.agent.worker.takeContinueSelection() orelse return error.TestExpectedEqual;
         try std.testing.expectEqualStrings("openai/gpt-5-mini", selection.modelText());
     }
+}
+
+test "an answered subagent wait card is not lent again before the worker's next status drains" {
+    const alloc = std.testing.allocator;
+    var fixture: WorkerPickFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit();
+    const app = &fixture.app;
+    try app.provider_selection.replaceSelection(.gateway, "openai/gpt-5");
+    const helper = try addTestChildAgent(app, "helper");
+    try giveTestPreferences(alloc, helper, "openai/gpt-5");
+    const refused = testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc");
+    testLiveWait(app, helper, refused);
+
+    App.AgentsAppRuntime.lendPrompt(app);
+    try std.testing.expect(app.wait_card_lender == helper);
+    _ = try App.AgentsAppRuntime.answerWaitCard(app, .change_model);
+    try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(app, &helper.agent, "openai/gpt-5-mini", .auto, false, false);
+    App.AgentsAppRuntime.settleModelChoiceTarget(app);
+
+    // Before the worker's retry status drains, the status row still holds the
+    // old wait, but the answered card must not be lent back onto the screen.
+    try std.testing.expect(!app.requestWaitsForUser(&helper.agent));
+    App.AgentsAppRuntime.lendPrompt(app);
+    try std.testing.expect(app.wait_card_lender == null);
+    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+
+    // Once the worker's retry status drains and a later request fails again,
+    // the new wait lends its card normally.
+    helper.agent.worker.noteRecoveryStatusShown();
+    testLiveWait(app, helper, refused);
+    App.AgentsAppRuntime.lendPrompt(app);
+    try std.testing.expect(app.wait_card_lender == helper);
+
+    // Retry on the card hides it the same way until the worker's next status drains.
+    _ = try App.AgentsAppRuntime.answerWaitCard(app, .retry);
+    try std.testing.expect(!app.requestWaitsForUser(&helper.agent));
+    App.AgentsAppRuntime.lendPrompt(app);
+    try std.testing.expect(app.wait_card_lender == null);
+    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
 }
 
 test "a subagent's worker model picker still changes that subagent's model, and the first instance's changes the app's selection" {

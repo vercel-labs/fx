@@ -2349,6 +2349,69 @@ test.skipIf(!tmuxAvailable())(
   4 * LARGE_OPEN_TIMEOUT_MS,
 );
 
+test.skipIf(!tmuxAvailable())(
+  "a session whose compaction failed opens from /resume at its newest turns, with one notice before them",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "fx-large-session-picker-"));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(home);
+    mkdirSync(workspace);
+    const gateway = startFakeGateway([]);
+    let session: TmuxSession | undefined;
+    try {
+      const saved = await saveLargeSession({
+        home: realpathSync(home),
+        workspace: realpathSync(workspace),
+        logBytes: 2.5 * OPEN_CYCLE_BYTES,
+        answer: "Done.",
+        fileLines: 400,
+      });
+      session = await TmuxSession.create({
+        cmd: FX_BIN,
+        cwd: realpathSync(workspace),
+        env: {
+          HOME: realpathSync(home),
+          AI_GATEWAY_API_KEY: "large-session-key",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 120,
+        height: 40,
+        minimumHistoryLines: 200_000,
+      });
+      await session.waitForComposer(LARGE_OPEN_TIMEOUT_MS);
+      await session.sendText("/resume");
+      await session.waitForPane((pane) => stripAnsi(pane).includes("enter resume"), LARGE_OPEN_TIMEOUT_MS);
+      await session.sendKeys("Enter");
+
+      // The screen shows the newest turns first; fx then writes the loaded
+      // turns to scrollback a slice a frame, the notice first.
+      const newestRow = `┃ ${largeSessionQuestion(saved.turns)}`;
+      await session.waitForScrollbackEscapes((escapes) => {
+        const text = stripAnsi(escapes);
+        return text.includes(newestRow) && text.includes(OPEN_CUT_NOTICE);
+      }, LARGE_OPEN_TIMEOUT_MS);
+      const scrollback = await session.captureFullScrollback();
+      const noticeAt = scrollback.indexOf(OPEN_CUT_NOTICE);
+      // Booleans and counts, not the scrollback itself: it holds thousands of rows.
+      expect({
+        notices: scrollback.split(OPEN_CUT_NOTICE).length - 1,
+        firstTurnAfterNotice: noticeAt >= 0 && scrollback.indexOf("┃ Question ") > noticeAt,
+        oldestAfterNotice: scrollback.slice(noticeAt).includes(largeSessionQuestion(1)),
+      }).toEqual({ notices: 1, firstTurnAfterNotice: true, oldestAfterNotice: false });
+    } finally {
+      await session?.kill();
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  4 * LARGE_OPEN_TIMEOUT_MS,
+);
+
 /// Opens the first of two instances' picker, starts the newer row's open,
 /// gives it up while its finalize is held, and closes that instance, which
 /// hands the still-running open off.
@@ -2461,6 +2524,60 @@ test.skipIf(!tmuxAvailable())(
       await active.kill();
       active = null;
       expect(readFileSync(fixture.tracePath, "utf8")).not.toContain("blocking work on input loop");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      passed = true;
+    } finally {
+      writeFileSync(finalizeRelease, "");
+      if (active) await active.kill();
+      fixture.gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained resume-open artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+// From #6627's deep review: the held `/theme` choice applied without the
+// check `/theme` makes, so a theme file that broke while the choice waited
+// took the place of the current theme and showed as a theme of the other
+// mode, and the held note stayed in the footer.
+test.skipIf(!tmuxAvailable())(
+  "a held /theme choice whose file broke while it waited keeps the current theme and says why once",
+  async () => {
+    const fixture = setup();
+    let active: TmuxSession | null = null;
+    let passed = false;
+    const finalizeRelease = join(fixture.root, "finalize-release");
+    try {
+      writeFileSync(fixture.release, "");
+      const themeFile = join(fixture.home, ".fx", "themes", "holdme.json");
+      mkdirSync(join(fixture.home, ".fx", "themes"), { recursive: true });
+      writeFileSync(themeFile, JSON.stringify({ type: "dark", background: "#0b3d0b" }));
+      const finalizeHeld = join(fixture.root, "finalize-held");
+      Object.assign(fixture.env, {
+        FX_TEST_SESSION_FINALIZE_HELD: finalizeHeld,
+        FX_TEST_SESSION_FINALIZE_RELEASE: finalizeRelease,
+        FX_TRACE_SCOPES: "session,theme,input_loop",
+      });
+      active = await closeInstanceWhileFinalizing(fixture, finalizeHeld);
+
+      await active.sendText("/theme holdme");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("holdme · applies once the session open ends"), TIMEOUT);
+      writeFileSync(themeFile, '{"type":"dark","colors":');
+
+      writeFileSync(finalizeRelease, "");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("holdme.json is not valid JSON, so fx keeps"), TIMEOUT);
+      expect(readFileSync(fixture.tracePath, "utf8")).toContain("event=theme_choice_refused reason=does_not_load");
+      const pane = stripAnsi(await active.capturePane());
+      expect(pane).not.toContain("not a dark theme");
+      expect(pane).not.toContain("applies once the session open ends");
+      // The current theme stays, so nothing draws in another.
+      expect(readFileSync(fixture.tracePath, "utf8")).not.toContain("event=theme_change_redraw");
+
+      await active.sendText("/quit");
+      expect(await active.waitForSessionEnd()).toBe(true);
+      await active.kill();
+      active = null;
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       passed = true;
     } finally {
