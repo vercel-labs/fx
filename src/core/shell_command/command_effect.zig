@@ -120,7 +120,7 @@ fn reversibleAutoStage(raw_tokens: []const command_lex.ArgvToken) bool {
     if (std.mem.eql(u8, executable, "zig")) {
         return words.len > 0 and std.mem.eql(u8, words[0].value, "build");
     }
-    if (std.mem.eql(u8, executable, "fx")) return readsCurrentSession(words) or asksSessionInfo(words);
+    if (std.mem.eql(u8, executable, "fx")) return readsCurrentSession(words) or asksSessionInfo(words) or setsSessionStatus(words);
     return false;
 }
 
@@ -169,6 +169,24 @@ fn asksSessionInfo(words: []const command_lex.ArgvToken) bool {
         return false;
     }
     return words.len == 2 or std.mem.eql(u8, words[2].value, "--json");
+}
+
+/// `fx session status TEXT` with one TEXT that does not start with `-`: it
+/// sets the command's status line in the live session, which only shows it,
+/// and changes nothing else. A TEXT with an expansion, a glob, or a `(`
+/// failed above (`tokenHasDynamicShellSyntax`), so every shell passes the
+/// TEXT fx read. While the `child_cooperation` experiment is off, `fx
+/// session` reads `status` as a session id, so the command gets the review
+/// that any other `fx session` read gets.
+fn setsSessionStatus(words: []const command_lex.ArgvToken) bool {
+    if (!experiments.on(.child_cooperation)) return false;
+    if (words.len != 3 or
+        !std.mem.eql(u8, words[0].value, "session") or
+        !std.mem.eql(u8, words[1].value, "status"))
+    {
+        return false;
+    }
+    return !std.mem.startsWith(u8, words[2].value, "-");
 }
 
 /// A turn count that `fx session --tail` takes: a whole number from 1 to
@@ -513,6 +531,40 @@ test "fx session info runs in auto mode without review only in its two forms, an
     experiments.forceForTest(.child_cooperation, false);
     defer experiments.forceForTest(.child_cooperation, true);
     try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, "fx session info", false));
+}
+
+test "fx session status runs in auto mode without review only with one literal TEXT, and gets a review while the child_cooperation experiment is off" {
+    for ([_][]const u8{
+        "fx session status linking",
+        "fx session status 'linking 3/7'",
+        "fx session status \"112 passed, 3 failed\"",
+        "fx session status ''",
+        "git status && fx session status built",
+    }) |command| {
+        try std.testing.expect(try knownReversibleAutoCommand(std.testing.allocator, command, false));
+    }
+    for ([_][]const u8{
+        "fx session status",
+        "fx session status a b",
+        "fx session status --json",
+        "fx session status -- -x",
+        "fx session status \"$(cat secret)\"",
+        "fx session status \"$HOME\"",
+        "fx session status `id`",
+        "fx session status *",
+        "fx session status '(3/7)'",
+        "FX_MCP_CALL_TOKEN=x fx session status hi",
+        "fx session status hi > out.txt",
+        "fx session status hi; rm -rf x",
+    }) |command| {
+        try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, command, false));
+    }
+    // A command run in the background is never review-free.
+    try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, "fx session status hi", true));
+
+    experiments.forceForTest(.child_cooperation, false);
+    defer experiments.forceForTest(.child_cooperation, true);
+    try std.testing.expect(!try knownReversibleAutoCommand(std.testing.allocator, "fx session status hi", false));
 }
 
 test "fx session current gets a review while the child_cooperation experiment is off" {
@@ -2647,6 +2699,10 @@ const parity_review_free_commands = [_][]const u8{
     "fx session current --tail=3 --json",
     "fx session info",
     "fx session info --json",
+    "fx session status linking",
+    "fx session status 'linking 3/7'",
+    "fx session status \"112 passed, 3 failed\"",
+    "fx session status ''",
 };
 
 /// Near misses that fx may or may not run without review. When it does,

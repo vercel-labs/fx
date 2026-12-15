@@ -2338,8 +2338,16 @@ const api_tests = struct {
             }
         };
         var threads: [2]std.Thread = undefined;
-        for (&threads) |*thread| thread.* = try std.Thread.spawn(.{}, Run.turns, .{s});
-        for (threads) |thread| thread.join();
+        {
+            // Joins every started thread, a failed spawn included, before
+            // the session they append to is released.
+            var started: usize = 0;
+            defer for (threads[0..started]) |thread| thread.join();
+            for (&threads) |*thread| {
+                thread.* = try std.Thread.spawn(.{}, Run.turns, .{s});
+                started += 1;
+            }
+        }
 
         // The entry is built from one read of the session, so its count and
         // the stamp of the log it names cannot come from two moments and
