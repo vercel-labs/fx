@@ -175,6 +175,9 @@ while IFS= read -r -d '' path; do
       scripts/pgso/model.py | scripts/pgso/pipeline.py | scripts/pgso/platforms.py | scripts/pgso/profile_supplement.py | \
       scripts/pgso/qualify.py | scripts/pgso/runner.py | scripts/pgso/toolchain.py)
       require "$path: the macOS signing tests run it" ;;
+    # The size report's shell test the build job runs on macOS, and the script it tests.
+    scripts/binary_size.py | scripts/tests/test_binary_size.py)
+      require "$path: the macOS build job runs it" ;;
     build.zig | build.zig.zon)
       require "$path: build configuration changed" ;;
     scripts/sign-and-notarize-macos.sh)
