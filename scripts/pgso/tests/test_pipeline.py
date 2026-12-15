@@ -1664,13 +1664,14 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
             (self.paths.logs / "candidate-layout.json").read_text(),
         )
 
-    def zeroext_link(self, paths, target="aarch64-macos", *, production=False, fail=""):
+    def zeroext_link(self, paths, target="aarch64-macos", *, production=False, fail="", timeouts=None):
         from scripts.pgso import pipeline
 
         original = b"BC\xc0\xdeoriginal"
         changed = b"BC\xc0\xdechanged"
         paths.profile_use_bitcode.write_bytes(original)
         calls = []
+        timeouts = [] if timeouts is None else timeouts
         platform = types.SimpleNamespace(
             prepare_candidate_bitcode=lambda *_: calls.append("prepare"),
             candidate_object_flags=lambda _: (),
@@ -1681,6 +1682,7 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
         def run(argv, **kwargs):
             if "zeroext-i16" in argv:
                 calls.append("zeroext")
+                timeouts.append(("zeroext", kwargs["timeout_s"]))
                 self.assertEqual(original, pathlib.Path(argv[-2]).read_bytes())
                 pathlib.Path(argv[-1]).write_bytes(changed)
                 if fail == "transform":
@@ -1690,6 +1692,7 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
                 return types.SimpleNamespace(stdout=json.dumps({"pass": "zeroext-i16", "functions": 1, "calls": 2}))
             if "-passes=verify" in argv:
                 calls.append("verify")
+                timeouts.append(("verify", kwargs["timeout_s"]))
                 if fail == "verify":
                     raise PgsoError("verify failed")
                 return
@@ -1719,6 +1722,14 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
                 expected_calls = ["zeroext", "verify", b"BC\xc0\xdechanged"] if expected else [b"BC\xc0\xdeoriginal"]
                 self.assertEqual(["prepare", *expected_calls, "link"], calls)
                 self.assertEqual(expected, (paths.logs / "zeroext-i16.json").is_file())
+
+    def test_zeroext_pass_and_verify_share_the_named_time_limit(self) -> None:
+        from scripts.pgso import pipeline
+
+        timeouts = []
+        with mock.patch.object(pipeline, "ZEROEXT_I16_TIMEOUT_S", 7):
+            self.zeroext_link(self.paths, timeouts=timeouts)
+        self.assertEqual([("zeroext", 7), ("verify", 7)], timeouts)
 
     def test_zeroext_failure_preserves_the_input_and_records_the_reason(self) -> None:
         from scripts.pgso import pipeline

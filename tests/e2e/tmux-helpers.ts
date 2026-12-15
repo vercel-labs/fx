@@ -1393,7 +1393,7 @@ export class TmuxSession {
               "history-limit",
               String(serverHistoryLines!),
             ],
-            { stdio: "pipe", env: processEnv },
+            { ...TMUX_STOP_CALL_OPTIONS, env: processEnv },
           );
         } catch {}
         try {
@@ -2004,6 +2004,24 @@ export class TmuxSession {
         ? pane.includes(pattern)
         : pattern.test(pane),
       timeoutMs,
+    );
+  }
+
+  /**
+   * As `waitForText`, on the scrollback and the pane: for text that can leave
+   * the pane before a look finds it. After fx ask's prompt the reply starts
+   * at the screen's top (FXC-3850), so the line tmux writes for a dead pane
+   * can scroll a short reply into the scrollback.
+   */
+  async waitForScrollbackText(
+    pattern: string | RegExp,
+    timeoutMs = 15_000,
+  ): Promise<string> {
+    return this.waitForCapture(
+      () => this.captureFullScrollback(),
+      (captured) => typeof pattern === "string" ? captured.includes(pattern) : pattern.test(captured),
+      timeoutMs,
+      "scrollback text",
     );
   }
 
