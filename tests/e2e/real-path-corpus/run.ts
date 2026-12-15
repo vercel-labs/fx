@@ -14,6 +14,7 @@ import { execFileSync } from "node:child_process";
 import { appendFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { FX_BIN, REPO_ROOT } from "../../evals/eval-helpers";
+import { killLiveTmuxSessions } from "../tmux-helpers";
 import { cases } from "./cases";
 import type { Case, Evidence } from "./lib/case";
 import { Run } from "./lib/run";
@@ -160,4 +161,8 @@ async function main(): Promise<number> {
   return failed === 0 ? 0 : 1;
 }
 
-process.exit(await main());
+const status = await main();
+// A case that timed out or failed in its own cleanup can leave its tmux
+// session running: stop every session this process started.
+await killLiveTmuxSessions().catch((error) => console.error(`cleanup: ${error}`));
+process.exit(status);
