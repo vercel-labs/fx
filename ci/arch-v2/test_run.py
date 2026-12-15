@@ -17,6 +17,7 @@ import check_files
 import pr_rules
 import run
 import size_report
+from scripts import check_architecture_lane as lane
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
@@ -624,6 +625,7 @@ class CiTests(RepoTestCase):
             self.addCleanup(patch.stop)
         self.repo.write("docs/a.md", "a\n")
         self.repo.write(CheckFileTests.path, check_file("enforced", PASSING))
+        self.repo.write(lane.MOVE_MAP, "src/old/\n")
         self.base = self.repo.commit()
         self.repo.write("docs/a.md", "a\nb\n")
         self.head = self.repo.commit()
@@ -637,14 +639,40 @@ class CiTests(RepoTestCase):
         with mock.patch("sys.stdout"):
             return run.main(args)
 
-    def test_an_unlabeled_pull_request_runs_only_the_check_files(self) -> None:
+    def test_an_unlabeled_pull_request_runs_the_check_files_and_the_lane_check(self) -> None:
         with mock.patch.object(size_report, "fetch") as fetch:
             self.assertEqual(0, self.ci([], "no lines"))
         fetch.assert_not_called()
         summary = self.summary.read_text(encoding="utf-8")
         self.assertIn("## arch-v2\n", summary)
         self.assertIn("FXC-7 (enforced): 1/1 checks pass", summary)
-        self.assertIn("no `architecture` label: only the check files ran", summary)
+        self.assertIn("lane check: passes", summary)
+        self.assertIn("no `architecture` label: the check files and the lane check ran", summary)
+
+    def test_planted_unlabeled_pull_request_that_creates_src_host_fails_the_lane_check(self) -> None:
+        self.repo.write("src/host/x.zig", "const x = 1;\n")
+        self.head = self.repo.commit()
+        with mock.patch.object(size_report, "fetch") as fetch:
+            self.assertEqual(1, self.ci([], "no lines"))
+        fetch.assert_not_called()
+        summary = self.summary.read_text(encoding="utf-8")
+        self.assertIn("lane check: 1 problems", summary)
+        self.assertIn("- lane check: src/host/x.zig: creates src/host/, a new fx-architect v2 folder; keep the files", summary)
+
+    def test_the_same_change_with_the_architecture_label_skips_the_lane_check(self) -> None:
+        self.repo.write("src/host/x.zig", "const x = 1;\n")
+        self.head = self.repo.commit()
+        body = "Ticket: FXC-7\nKind: new code\nSize: 0 bytes\n"
+        with mock.patch.object(size_report, "fetch", return_value=[]):
+            self.assertEqual(0, self.ci(["architecture"], body))
+        self.assertNotIn("lane check", self.summary.read_text(encoding="utf-8"))
+
+    def test_planted_unlabeled_pull_request_on_a_base_with_no_move_map_fails(self) -> None:
+        self.repo.git("rm", "-q", lane.MOVE_MAP)
+        self.head = self.repo.commit()
+        self.base = self.head
+        self.assertEqual(1, self.ci([], "no lines"))
+        self.assertIn("- lane check: scripts/architecture_move_map.txt is missing", self.summary.read_text(encoding="utf-8"))
 
     def test_an_architecture_pull_request_shows_its_size(self) -> None:
         size = size_report.TargetSize("x86_64-linux", 0, 5, 5, "")
