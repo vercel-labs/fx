@@ -11554,7 +11554,7 @@ test "fx ask JSON records permission-denied tool calls as error status" {
         .id = "cmd",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"printf secret\"}",
-    }, "{\"error\":{\"type\":\"tool_permission_denied\"}}", null, "{\"kind\":\"command\"}");
+    }, "{\"error\":{\"type\":\"tool_permission_denied\"}}", null, "{\"kind\":\"command\"}", .{});
 
     try std.testing.expectEqual(@as(usize, 1), ctx.tool_call_records.items.len);
     try std.testing.expectEqualStrings("shell", ctx.tool_call_records.items[0].name);
@@ -11647,7 +11647,7 @@ test "fx ask JSON hides URL userinfo of a refused toolbox run of web_fetch" {
             .id = "toolbox-fetch",
             .name = "toolbox",
             .arguments_json = arguments,
-        }, "toolbox does not take the field \"note\"", null, null);
+        }, "toolbox does not take the field \"note\"", null, null, .{});
     }
 
     const records = try takeToolCallRecords(&ctx, alloc);
@@ -11699,7 +11699,7 @@ test "fx ask JSON preserves shell action and runtime error identity" {
         .id = "shell-invalid-action",
         .name = "shell",
         .arguments_json = "{\"action\":\"legacy\"}",
-    }, "Invalid shell action", null, null);
+    }, "Invalid shell action", null, null, .{});
 
     const records = try takeToolCallRecords(&ctx, alloc);
     const result = PromptRunResult{
@@ -11829,7 +11829,7 @@ test "fx ask JSON permission-denied capture is best effort under allocation fail
         .id = "cmd",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"printf secret\"}",
-    }, "{\"error\":{\"type\":\"tool_permission_denied\"}}", null, null);
+    }, "{\"error\":{\"type\":\"tool_permission_denied\"}}", null, null, .{});
 
     try std.testing.expectEqual(@as(usize, 0), ctx.tool_call_records.items.len);
 }
