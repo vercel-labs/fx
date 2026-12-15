@@ -1020,6 +1020,41 @@ describe("toolbox", () => {
     expectEveryRequestExtendsThePrevious(raws);
   }, 40_000);
 
+  test("a one-word search finds a skill and an MCP tool by a word only their descriptions hold, after a skill that word names", async () => {
+    const root = createRoot();
+    writeSkill(root.home, "changelog", "Write the notes for one version.", "Notes.");
+    const searches: Array<[string, Record<string, unknown>]> = [
+      ["skill_word", { search: "changelog" }],
+      ["tool_word", { search: "modern" }],
+      ["scoped_word", { search: "modern", server: "fixture" }],
+      // Only a longer word holds these.
+      ["longer_word", { search: "changelogs" }],
+      ["part_of_word", { search: "log" }],
+    ];
+    const active = start([...searches.map(([id, args]) => fakeGatewayToolCall(id, "toolbox", args)), fakeGatewayFinalText("TOOLBOX_ONE_WORD_DONE")]);
+    const result = await runFx(["ask", "--json", "--auto", "--no-save", "Find the release skill and the echo tool."], {
+      cwd: root.workspace,
+      env: env(root, active),
+      timeoutMs: 30_000,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("TOOLBOX_ONE_WORD_DONE");
+    const last = body(modelRequests(active).at(-1)!);
+    const found = (id: string) =>
+      JSON.parse(resultValue(last, id)) as { skills: Array<{ name: string }>; mcp_tools: Array<{ name: string }>; state?: string };
+
+    // The skill named by the word comes first, then the one whose description holds it.
+    expect(found("skill_word").skills.map((skill) => skill.name)).toEqual(["changelog", "demo-release"]);
+    expect(found("skill_word").mcp_tools).toEqual([]);
+    expect(found("tool_word").mcp_tools.map((tool) => tool.name)).toEqual([MCP_TOOL]);
+    expect(found("scoped_word").mcp_tools.map((tool) => tool.name)).toEqual([MCP_TOOL]);
+    for (const id of ["longer_word", "part_of_word"]) {
+      expect(found(id).skills).toEqual([]);
+      expect(found(id).mcp_tools).toEqual([]);
+      expect(found(id).state).toBe("no_match");
+    }
+  }, 40_000);
+
   test("a small MCP server opens with its tools' arguments, and a big one opens with its list and pages through search", async () => {
     const root = createRoot();
     const many = startManyMcpHttpServers({ servers: 1, toolsPerServer: 30 });
