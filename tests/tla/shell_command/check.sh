@@ -20,6 +20,10 @@
 # failure-streak.cfg must pass. failure-streak-current.cfg is fx before the
 # streak restarted on a file change, which breaks EditedRetryContinues, and
 # each failure-streak-mutant-*.cfg plants a bug that its property must catch.
+# failure-streak-key-order.cfg writes one command in two spellings, such as
+# its fields in another order, and must pass; failure-streak-key-order-
+# current.cfg is fx before its streaks read parsed arguments, which counts
+# each spelling apart and breaks BlindLoopBounded.
 #
 # Run the real binary through every modeled shell call and every failure
 # streak, and have TLC replay what it did:
@@ -50,4 +54,6 @@ FailureStreak failure-streak-current EditedRetryContinues -deadlock
 FailureStreak failure-streak-mutant-any-write BlindLoopBounded -deadlock
 FailureStreak failure-streak-mutant-late BlindLoopBounded -deadlock
 FailureStreak failure-streak-mutant-early StopsOnlyAfterLimit -deadlock
+FailureStreak failure-streak-key-order - -deadlock
+FailureStreak failure-streak-key-order-current BlindLoopBounded -deadlock
 EOF

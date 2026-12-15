@@ -199,8 +199,11 @@ pub fn retrieve(
             request.query.raw,
             document.primary[0..1],
         );
+        // A query holds up to `lexical_relevance.max_query_tokens` words, more
+        // than these counters hold, so they saturate.
         var primary_hits: u8 = 0;
         var secondary_hits: u8 = 0;
+        var held_tokens: u8 = 0;
         var score: f64 = 0;
         const primary_length = primaryLength(document);
         const secondary_length = secondaryLength(document);
@@ -208,7 +211,7 @@ pub fn retrieve(
             const token = request.query.tokenAt(token_index);
             const primary_tf = primaryTermFrequency(document, token);
             const secondary_tf = secondaryTermFrequency(document, token);
-            if (primary_tf > 0) primary_hits += 1;
+            if (primary_tf > 0) primary_hits +|= 1;
             if (secondary_tf > 0 and secondaryTokenProvidesEvidence(
                 token,
                 document_frequencies[token_index],
@@ -216,9 +219,10 @@ pub fn retrieve(
                 request.relevance_policy,
                 request.server != null,
             )) {
-                secondary_hits += 1;
+                secondary_hits +|= 1;
             }
             if (primary_tf == 0 and secondary_tf == 0) continue;
+            held_tokens +|= 1;
 
             const idf = inverseDocumentFrequency(
                 documents.len,
@@ -240,8 +244,8 @@ pub fn retrieve(
         const clear_match = clearMatch(
             request.query.token_count,
             exact_identity,
-            primary_hits,
-            secondary_hits,
+            held_tokens,
+            primary_hits +| secondary_hits,
         );
         if (!inventory and !clear_match) continue;
         ranked[ranked_count] = .{
@@ -354,15 +358,20 @@ fn secondaryTokenProvidesEvidence(
         document_frequency < document_count;
 }
 
+/// Whether a document matches a query: it names an identity the query
+/// holds, or it holds a one-word query's word whole, in a name or a
+/// description, since that word is the whole intent. A longer query needs
+/// two of its words as evidence (`secondaryTokenProvidesEvidence`), so one
+/// generic word that rides along with others never matches alone.
 fn clearMatch(
     query_token_count: usize,
     exact_identity: bool,
-    primary_hits: u8,
-    secondary_hits: u8,
+    held_tokens: u8,
+    evidence_hits: u8,
 ) bool {
-    return exact_identity or
-        (query_token_count == 1 and primary_hits > 0) or
-        primary_hits + secondary_hits >= 2;
+    if (exact_identity) return true;
+    if (query_token_count == 1) return held_tokens > 0;
+    return evidence_hits >= 2;
 }
 
 fn primaryLength(document: Document) usize {
@@ -703,6 +712,118 @@ test "intent relevance rejects corpus-wide procedural description terms" {
 
     try std.testing.expectEqual(@as(usize, 0), page.total_matches);
     try std.testing.expectEqual(@as(usize, 0), page.matches.len);
+}
+
+/// The indexes of `page`'s matches, in order.
+fn matchIndexes(buffer: []usize, page: Page) []const usize {
+    for (page.matches, buffer[0..page.matches.len]) |match, *index| index.* = match.document_index;
+    return buffer[0..page.matches.len];
+}
+
+test "one word finds each entry whose description holds it whole, after an entry named by it" {
+    const alloc = std.testing.allocator;
+    const query = try lexical_relevance.prepare("invoice");
+    const documents = [_]Document{
+        .{
+            .identities = .{ "get_receipt", "mcp_shop_get_receipt" },
+            .stable_key = "mcp_shop_get_receipt",
+            .primary = .{ "shop", "get_receipt", "mcp_shop_get_receipt", "" },
+            .secondary = .{ "Return a printable invoice for one order.", "", "" },
+        },
+        .{
+            .identities = .{ "invoice", "mcp_shop_invoice" },
+            .stable_key = "mcp_shop_invoice",
+            .primary = .{ "shop", "invoice", "mcp_shop_invoice", "" },
+            .secondary = .{ "Bill one customer.", "", "" },
+        },
+        // Only a longer word holds it, so it is no match.
+        .{
+            .identities = .{ "list_orders", "mcp_shop_list_orders" },
+            .stable_key = "mcp_shop_list_orders",
+            .primary = .{ "shop", "list_orders", "mcp_shop_list_orders", "" },
+            .secondary = .{ "List the invoices and orders of one customer.", "", "" },
+        },
+    };
+    for ([_]RelevancePolicy{ .compatible, .intent }) |policy| {
+        var page = try retrieve(alloc, .{ .query = &query, .kind = .mcp, .relevance_policy = policy }, .mcp, &documents);
+        defer page.deinit(alloc);
+        var indexes: [documents.len]usize = undefined;
+        try std.testing.expectEqualSlices(usize, &.{ 1, 0 }, matchIndexes(&indexes, page));
+        try std.testing.expectEqual(@as(usize, 2), page.total_matches);
+    }
+}
+
+test "one word finds the only entry, every entry that holds it, and a short word" {
+    const alloc = std.testing.allocator;
+    const only = [_]Document{.{
+        .identities = .{ "ledger-keeper", "" },
+        .stable_key = "skill:ledger-keeper",
+        .primary = .{ "ledger-keeper", "", "", "" },
+        .secondary = .{ "Keep quarterly bookkeeping tidy.", "", "" },
+    }};
+    const both = [_]Document{
+        .{
+            .identities = .{ "mcp_context7_query-docs", "" },
+            .stable_key = "mcp:context7:query-docs",
+            .primary = .{ "context7", "query-docs", "", "" },
+            .secondary = .{ "Query and list documentation", "", "" },
+        },
+        .{
+            .identities = .{ "mcp_context7_resolve-library-id", "" },
+            .stable_key = "mcp:context7:resolve-library-id",
+            .primary = .{ "context7", "resolve-library-id", "", "" },
+            .secondary = .{ "Query and list documentation", "", "" },
+        },
+        .{
+            .identities = .{ "mcp_files_convert", "" },
+            .stable_key = "mcp:files:convert",
+            .primary = .{ "files", "convert", "", "" },
+            .secondary = .{ "Turn a page into a PDF.", "", "" },
+        },
+    };
+    const Case = struct { query: []const u8, documents: []const Document, found: []const usize };
+    const cases = [_]Case{
+        .{ .query = "bookkeeping", .documents = &only, .found = &.{0} },
+        .{ .query = "documentation", .documents = both[0..2], .found = &.{ 0, 1 } },
+        .{ .query = "pdf", .documents = &both, .found = &.{2} },
+        .{ .query = "page", .documents = &both, .found = &.{2} },
+        .{ .query = "web", .documents = &both, .found = &.{} },
+    };
+    for (cases) |case| {
+        const query = try lexical_relevance.prepare(case.query);
+        var page = try retrieve(alloc, .{ .query = &query, .relevance_policy = .intent }, .mcp, case.documents);
+        defer page.deinit(alloc);
+        var indexes: [both.len]usize = undefined;
+        try std.testing.expectEqualSlices(usize, case.found, matchIndexes(&indexes, page));
+    }
+}
+
+test "a query of more words than a hit counter holds, each in a description, matches without overflow" {
+    const alloc = std.testing.allocator;
+    const words = 300;
+    var text_buffer: [words * "word000 ".len]u8 = undefined;
+    var text: std.Io.Writer = .fixed(&text_buffer);
+    for (0..words) |index| try text.print("word{d:0>3} ", .{index});
+    const query = try lexical_relevance.prepare(text.buffered());
+    try std.testing.expectEqual(@as(usize, words), query.token_count);
+    const documents = [_]Document{
+        .{
+            .identities = .{ "every-word", "" },
+            .stable_key = "skill:every-word",
+            .primary = .{ "every-word", "", "", "" },
+            .secondary = .{ text.buffered(), "", "" },
+        },
+        .{
+            .identities = .{ "other", "" },
+            .stable_key = "skill:other",
+            .primary = .{ "other", "", "", "" },
+            .secondary = .{ "Nothing alike.", "", "" },
+        },
+    };
+    var page = try retrieve(alloc, .{ .query = &query, .relevance_policy = .intent }, .skill, &documents);
+    defer page.deinit(alloc);
+    var indexes: [documents.len]usize = undefined;
+    try std.testing.expectEqualSlices(usize, &.{0}, matchIndexes(&indexes, page));
 }
 
 test "inventory cursor partitions twenty eight tools without gaps" {
