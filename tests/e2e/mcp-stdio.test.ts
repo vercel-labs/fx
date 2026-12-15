@@ -8539,13 +8539,10 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       const live = compactRows(liveScreen);
       expect(live.some((line) => /^[├└] Cancelled /.test(line) && !line.includes(TOOL_NAME) && !line.includes(TOOL_ROW))).toBe(true);
       expect(live).toContain(`└ Cancelled using ${TOOL_ROW}`);
-      // The command's notice names no command, so no row holds the command
-      // line, its fx path, or its arguments; the call's own notice names its
-      // server and tool, as its row does.
-      const cancelledNotices = [
-        "▪ Cancelled · What can fx do differently?",
-        `▪ Cancelled using ${TOOL_ROW} · What can fx do differently?`,
-      ];
+      // The one cancel stopped both, so it shows one notice, which names
+      // neither: no row holds the command line, its fx path, or its
+      // arguments.
+      const cancelledNotices = ["▪ Cancelled · What can fx do differently?"];
       expect(live.filter((line) => line.startsWith("▪"))).toEqual(cancelledNotices);
       expect(live.filter((line) => line.includes(TOOL_NAME))).toEqual([]);
       expect(live.join("\n")).not.toContain("> out.txt");
