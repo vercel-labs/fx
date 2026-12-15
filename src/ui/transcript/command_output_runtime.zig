@@ -800,7 +800,8 @@ fn requestDecodedOutputPaint(shell: anytype, first_entry_id: ?u32) void {
 /// the new bytes of the block's entries before it swaps them in, so a failed
 /// allocation leaves the notebook as it was
 /// (`tests/tla/incremental_transcript/IncrementalTranscript.tla` `Atomic`).
-/// The caller makes sure no assistant tail shows: an appended entry drops it.
+/// Appending `.command_output` entries preserves any shown assistant tail on
+/// both success and rollback.
 pub fn applyDecodedCommandOutputInPlace(
     shell: anytype,
     alloc: Allocator,

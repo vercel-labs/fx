@@ -13460,3 +13460,235 @@ test.skipIf(!tmuxAvailable())("a provider-run search after a call sent again und
     : [];
   expect(stored.filter((entry) => readFileSync(join(entry.parentPath, entry.name), "utf8").includes("s".repeat(1024)))).toEqual([]);
 }, 60_000);
+
+const COMMITTED_FRAME_RE = /attempt_end outcome=committed reasons=(\S+)/g;
+
+async function startLateCommandLiveReplySession(options: {
+  prefix: string;
+  width: number;
+  height: number;
+  emitLines: boolean;
+  heldText: string;
+  visiblePrefix: string;
+  extraResponses?: FakeGatewayResponse[];
+}) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), options.prefix)));
+  const home = join(dir, "home");
+  const workspace = join(dir, "workspace");
+  const trace = join(dir, "trace.log");
+  const tape = join(dir, "tape.fxtp");
+  const stderr = join(dir, "stderr.log");
+  const started = join(workspace, "started");
+  const gate = join(workspace, "gate");
+  const done = join(workspace, "done");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ model: MODEL }));
+
+  const body = options.emitLines ? "printf 'LATE_WARN_1\\nLATE_WARN_2\\nLATE_WARN_3\\n'" : ":";
+  const bgCmd =
+    `touch ${shellQuote(started)}; ` +
+    `i=0; while [ ! -f ${shellQuote(gate)} ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; ` +
+    `${body}; touch ${shellQuote(done)}`;
+
+  const held = heldFakeGatewayFinalText();
+  held.send(options.heldText);
+  const host = startFakeGateway([
+    fakeShellRun("bg_cmd_1", bgCmd, { profile: "clean", yield_time_ms: 100 }),
+    held.response,
+    ...(options.extraResponses ?? []),
+  ]);
+
+  let tmuxSession: TmuxSession | null = null;
+  const cleanup = async () => {
+    held.dispose();
+    if (tmuxSession) {
+      await tmuxSession.kill();
+      tmuxSession = null;
+    }
+    host.stop();
+    rmSync(dir, { recursive: true, force: true });
+  };
+
+  try {
+    tmuxSession = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath: stderr,
+      width: options.width,
+      height: options.height,
+      isolated: true,
+      env: {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "fake-late-cmd-live-reply",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_MODEL: MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_GATEWAY_BASE_URL: host.baseUrl,
+        FX_GATEWAY_CHAT_URL: host.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: host.chatUrl,
+        FX_RECORD: tape,
+        FX_DEBUG_RECORD_SILENT_BANNER: "1",
+        FX_TRACE_LOG: trace,
+        FX_TRACE_SCOPES: "frame_schedule",
+      },
+    });
+
+    await tmuxSession.waitForStableComposer(TIMEOUT);
+    await tmuxSession.sendText("run the background command and report");
+    await waitForPath(started, TIMEOUT);
+    await tmuxSession.waitForText(options.visiblePrefix, TIMEOUT);
+
+    // Wait for a non-transcript committed frame so earlier pacer reveals settle before opening the gate.
+    const settledStart = existsSync(trace) ? readFileSync(trace, "utf8").length : 0;
+    await waitForCondition(() => {
+      if (!existsSync(trace)) return false;
+      for (const match of readFileSync(trace, "utf8").slice(settledStart).matchAll(COMMITTED_FRAME_RE)) {
+        if (!match[1].includes("transcript")) return true;
+      }
+      return false;
+    }, "idle frame after held reply reveal", TIMEOUT);
+
+    const traceBeforeGate = readFileSync(trace, "utf8").length;
+    writeFileSync(gate, "");
+    await waitForPath(done, TIMEOUT);
+
+    if (options.emitLines) {
+      await waitForCondition(
+        () => /attempt_end outcome=committed reasons=\S*transcript/.test(readFileSync(trace, "utf8").slice(traceBeforeGate)),
+        "committed transcript frame for late command output",
+        TIMEOUT,
+      );
+    }
+    const traceAfterDone = readFileSync(trace, "utf8").length;
+    await waitForCondition(
+      () => /attempt_end outcome=committed/.test(readFileSync(trace, "utf8").slice(traceAfterDone)),
+      "committed frame after background command exit",
+      TIMEOUT,
+    );
+
+    return {
+      session: tmuxSession,
+      held,
+      tape,
+      closeSession: async () => {
+        if (!tmuxSession) return;
+        await tmuxSession.sendText("/quit");
+        expect(await tmuxSession.waitForSessionEnd(10_000)).toBe(true);
+        tmuxSession = null;
+      },
+      cleanup,
+    };
+  } catch (err) {
+    await cleanup();
+    throw err;
+  }
+}
+
+for (const size of [
+  { label: "80x24", width: 80, height: 24 },
+  { label: "155x79", width: 155, height: 79 },
+] as const) {
+  test.skipIf(!tmuxAvailable())(
+    `earlier yielded command output keeps held live reply visible on every frame at ${size.label} and matches silent completion`,
+    async () => {
+      const runVariant = async (variant: "three-lines" | "silent") => {
+        const run = await startLateCommandLiveReplySession({
+          prefix: `fx-late-cmd-live-reply-${variant}-`,
+          width: size.width,
+          height: size.height,
+          emitLines: variant === "three-lines",
+          heldText: "HELD_LIVE_REPLY_VISIBLE keeps reading while command runs and more ",
+          visiblePrefix: "HELD_LIVE_REPLY_VISIBLE keeps reading while command",
+        });
+        try {
+          expect(await run.session.capturePane()).toContain("HELD_LIVE_REPLY_VISIBLE");
+
+          run.held.release("FINAL_TAIL_MARKER\n");
+          await run.session.waitForReplyAndTurnEnd("FINAL_TAIL_MARKER", TIMEOUT);
+          const scrollback = await run.session.captureFullScrollback();
+          expect(scrollback.split("HELD_LIVE_REPLY_VISIBLE").length - 1).toBe(1);
+          expect(scrollback.split("FINAL_TAIL_MARKER").length - 1).toBe(1);
+
+          await run.closeSession();
+          const replay = bunSpawnFxSync(["replay", run.tape, "--frames"], { stdout: "pipe", stderr: "pipe" });
+          expect(replay.exitCode).toBe(0);
+          expect(new TextDecoder().decode(replay.stderr)).toBe("");
+          const frames = new TextDecoder()
+            .decode(replay.stdout)
+            .split(/^--- frame \d+ .*$/m)
+            .filter((chunk) => chunk.trim().length > 0);
+          const firstSeen = frames.findIndex((chunk) => chunk.includes("HELD_LIVE_REPLY_VISIBLE"));
+          const settledAt = frames.findIndex((chunk, idx) => idx >= firstSeen && chunk.includes("FINAL_TAIL_MARKER"));
+          expect(firstSeen).toBeGreaterThanOrEqual(0);
+          expect(settledAt).toBeGreaterThanOrEqual(firstSeen);
+          const windowFrames = frames.slice(firstSeen, settledAt + 1);
+          const missing = windowFrames.filter((chunk) => !chunk.includes("HELD_LIVE_REPLY_VISIBLE"));
+          const doubled = windowFrames.filter(
+            (chunk) => (chunk.match(/HELD_LIVE_REPLY_VISIBLE/g) ?? []).length !== 1,
+          );
+          expect({
+            variant,
+            size: size.label,
+            missingCount: missing.length,
+            doubledCount: doubled.length,
+            sample: missing[0] ?? doubled[0] ?? "",
+          }).toEqual({
+            variant,
+            size: size.label,
+            missingCount: 0,
+            doubledCount: 0,
+            sample: "",
+          });
+          return scrollback;
+        } finally {
+          await run.cleanup();
+        }
+      };
+
+      const withOutput = await runVariant("three-lines");
+      const silent = await runVariant("silent");
+      expect(withOutput).toContain("HELD_LIVE_REPLY_VISIBLE");
+      expect(silent).toContain("HELD_LIVE_REPLY_VISIBLE");
+      expect(withOutput).toContain("FINAL_TAIL_MARKER");
+      expect(silent).toContain("FINAL_TAIL_MARKER");
+    },
+    90_000,
+  );
+}
+
+test.skipIf(!tmuxAvailable())(
+  "cancelling a held reply after earlier command output preserves partial text and keeps the next turn clean",
+  async () => {
+    const run = await startLateCommandLiveReplySession({
+      prefix: "fx-late-cmd-cancel-",
+      width: 80,
+      height: 24,
+      emitLines: true,
+      heldText: "PARTIAL_HELD_BEFORE_ESC keeps visible while background emits and more ",
+      visiblePrefix: "PARTIAL_HELD_BEFORE_ESC keeps visible while background",
+      extraResponses: [fakeGatewayFinalText("NEXT_TURN_CLEAN_REPLY")],
+    });
+    try {
+      expect(await run.session.capturePane()).toContain("PARTIAL_HELD_BEFORE_ESC");
+
+      await run.session.sendInterruptEscapePair(TIMEOUT);
+      await run.session.waitForText("Cancelled", TIMEOUT);
+      const afterEsc = await run.session.captureFullScrollback();
+      expect(afterEsc.split("PARTIAL_HELD_BEFORE_ESC").length - 1).toBe(1);
+      expect(afterEsc).toContain("Cancelled");
+
+      run.held.release("STALE_AFTER_CANCEL\n");
+      await run.session.sendText("second turn");
+      await run.session.waitForReplyAndTurnEnd("NEXT_TURN_CLEAN_REPLY", TIMEOUT);
+      const finalScrollback = await run.session.captureFullScrollback();
+      expect(finalScrollback).toContain("PARTIAL_HELD_BEFORE_ESC");
+      expect(finalScrollback).toContain("NEXT_TURN_CLEAN_REPLY");
+      expect(finalScrollback).not.toContain("STALE_AFTER_CANCEL");
+    } finally {
+      await run.cleanup();
+    }
+  },
+  90_000,
+);
