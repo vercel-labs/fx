@@ -585,6 +585,7 @@ test {
     _ = @import("core/shared/local_address.zig");
     _ = @import("core/shared/local_time.zig");
     _ = @import("core/shared/loop_job.zig");
+    _ = @import("core/shared/loop_trace.zig");
     _ = @import("core/shared/mem_utils.zig");
     _ = @import("core/shared/message.zig");
     _ = @import("core/shared/mod_program.zig");

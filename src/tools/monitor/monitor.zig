@@ -66,7 +66,7 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     var parsed = decoder.parse(args_json) catch |err| return .{ .failure = try decoder.takeFailure(err) };
     defer parsed.deinit();
     const args = parsed.value.object;
-    decoder.onlyFields(args, &fields) catch |err| return .{ .failure = try decoder.takeFailure(err) };
+    decoder.checkFields(args, &fields, &.{"action"}) catch |err| return .{ .failure = try decoder.takeFailure(err) };
     const action_text = decoder.requiredString(args, "action") catch |err| return .{ .failure = try decoder.takeFailure(err) };
     const action = std.meta.stringToEnum(Action, action_text) orelse
         return .{ .failure = try ctx.allocator.dupe(u8, "monitor field \"action\" must be start, list, or stop") };
@@ -763,6 +763,12 @@ test "start and stop name what they need, and list needs nothing" {
     try expectRefused("{\"action\":\"start\",\"every\":\"\",\"command\":\"echo hi\"}", "30s and 30d");
     const long_prompt = text_utils.repeat("p", monitor.schedule.max_prompt_bytes + 1);
     try expectRefused("{\"action\":\"start\",\"every\":\"5m\",\"prompt\":\"" ++ long_prompt ++ "\"}", "longer than 4096 bytes");
+}
+
+test "FXC-4866: monitor names a field it does not take and a wrong action in one refusal" {
+    const fields_note = "; its fields are action, command, every, prompt, until, label, id";
+    try expectRefused("{\"mode\":\"list\"}", "monitor has no field \"mode\"; requires string field \"action\"" ++ fields_note);
+    try expectRefused("{\"action\":1,\"cmd\":\"x\"}", "monitor has no field \"cmd\"; field \"action\" must be a string" ++ fields_note);
 }
 
 test "a monitor without a registry says where it works" {
