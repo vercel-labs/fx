@@ -7843,7 +7843,8 @@ fn waitForAnswer(request_recovery: *runtime_request_recovery.RequestRecovery) !U
 /// runs with: the pick its worker holds for this one wait, taken so no later
 /// request can use it (`tests/tla/subagent/ViewWaits.tla` PickForItsWaitOnly).
 /// A root request keeps the copy it started with, so only a non-root origin
-/// calls this.
+/// calls this, and only for a send that a pick made
+/// (`RequestRecovery.takePickedModel`).
 fn applyContinuedSelection(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -7859,20 +7860,12 @@ fn applyContinuedSelection(
 
 /// A subagent's waiting request continues on the model the view's picker
 /// chose: true when the person picked one, so the caller runs the attempt
-/// again (`tests/tla/subagent/ViewWaits.tla` ModelChosen). False for a root
-/// request, which keeps its own prompt and model.
-fn continueOnPickedModel(
-    deps: *const AgentRuntimeDeps,
-    arena: Allocator,
-    job: *QueuedPrompt,
-    capabilities: *model_capabilities.Capabilities,
-    request_recovery: *runtime_request_recovery.RequestRecovery,
-    config: Config,
-) !bool {
+/// again, which takes the pick (`tests/tla/subagent/ViewWaits.tla`
+/// ModelChosen). False for a root request, which keeps its own prompt and
+/// model.
+fn continueOnPickedModel(request_recovery: *runtime_request_recovery.RequestRecovery, config: Config) !bool {
     if (config.origin == .root) return false;
-    if (try request_recovery.waitForSend() == null) return false;
-    try applyContinuedSelection(deps, arena, job, capabilities);
-    return true;
+    return try request_recovery.waitForSend() != null;
 }
 
 /// Reports a failure that needs the user and waits for their answer.
@@ -12686,6 +12679,12 @@ fn processQueuedPromptLoop(
                 call_rows.beginAttempt(&request_recovery);
             }
 
+            // A subagent's send that the person's model pick made, at once or
+            // after the resend it waited on failed, goes out on that model
+            // (`tests/tla/subagent/ViewWaits.tla` ModelChosen). A root request
+            // keeps its own model.
+            const picked_model = request_recovery.takePickedModel();
+            if (picked_model and config.origin != .root) try applyContinuedSelection(deps, arena, &job, &request_capabilities);
             gateway_model = job.model;
             // A resend without Fast keeps it off for the rest of this request.
             const attempt_fast_mode = route_fast_mode and !request_recovery.send.no_fast;
@@ -14291,10 +14290,6 @@ fn processQueuedPromptLoop(
                             google_sign_in_required = false;
                             // The resend uses the credential the sign-in stored.
                             if (kind == .sign_in) credential_reload_pending = true;
-                            // A subagent's request continues on the model the
-                            // person chose for it while it waited
-                            // (`ViewWaits.tla` ModelChosen).
-                            if (config.origin != .root) try applyContinuedSelection(deps, arena, &job, &request_capabilities);
                             recovery_strategy = resend_strategy.select(.definitely_unsent, .none);
                             reset_stream_for_next_attempt = true;
                             continue;
@@ -14313,7 +14308,7 @@ fn processQueuedPromptLoop(
                             // ModelChosen). Closing the picker without a choice
                             // leaves the wait open and the card comes back;
                             // only a cancel ends the turn.
-                            if (try continueOnPickedModel(deps, arena, &job, &request_capabilities, &request_recovery, config)) {
+                            if (try continueOnPickedModel(&request_recovery, config)) {
                                 stream_result.deinit(arena);
                                 stream_result_set = false;
                                 http_failure_notice_shown = false;
