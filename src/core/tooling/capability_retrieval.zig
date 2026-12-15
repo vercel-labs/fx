@@ -181,8 +181,67 @@ pub fn retrieve(
         break :cursor parsed.offset;
     } else 0;
 
+    const ranking = try rankMatches(alloc, request, documents);
+    defer ranking.deinit(alloc);
+    const ranked = ranking.matches();
+    if (start_offset > ranked.len) return error.InvalidCursor;
+    const end = @min(
+        std.math.add(usize, start_offset, request.limit) catch ranked.len,
+        ranked.len,
+    );
+    const page_matches = try alloc.alloc(Match, end - start_offset);
+    errdefer alloc.free(page_matches);
+    for (ranked[start_offset..end], 0..) |match, index| {
+        page_matches[index] = .{
+            .document_index = match.document_index,
+        };
+    }
+    return .{
+        .matches = page_matches,
+        .total_matches = ranked.len,
+        .start_offset = start_offset,
+        .fingerprint = fingerprint,
+        .request_hash = request_hash,
+        .domain = domain,
+    };
+}
+
+/// The indexes of the documents that match `query`, best first, by the rules
+/// `retrieve` ranks with, for a list too short to page, such as the built-in
+/// tools behind toolbox. The caller owns the result.
+pub fn rankAll(
+    alloc: Allocator,
+    query: *const lexical_relevance.PreparedQuery,
+    relevance_policy: RelevancePolicy,
+    documents: []const Document,
+) Allocator.Error![]usize {
+    const ranking = try rankMatches(alloc, .{ .query = query, .relevance_policy = relevance_policy }, documents);
+    defer ranking.deinit(alloc);
+    const indexes = try alloc.alloc(usize, ranking.count);
+    for (ranking.matches(), indexes) |match, *index| index.* = match.document_index;
+    return indexes;
+}
+
+/// The documents that match a query, best first: `buffer` has a slot for
+/// each document, and the first `count` hold the matches.
+const Ranking = struct {
+    buffer: []Ranked,
+    count: usize,
+
+    fn matches(self: Ranking) []const Ranked {
+        return self.buffer[0..self.count];
+    }
+
+    fn deinit(self: Ranking, alloc: Allocator) void {
+        alloc.free(self.buffer);
+    }
+};
+
+/// Every document that matches `request`'s query, best first; an empty query
+/// lists every document in stable-key order. The caller frees the result
+/// with `deinit`.
+fn rankMatches(alloc: Allocator, request: Request, documents: []const Document) Allocator.Error!Ranking {
     const ranked = try alloc.alloc(Ranked, documents.len);
-    defer alloc.free(ranked);
     var ranked_count: usize = 0;
     const stats = corpusStats(documents);
     var document_frequencies: [lexical_relevance.max_query_tokens]usize = undefined;
@@ -262,26 +321,7 @@ pub fn retrieve(
     } else {
         sort_utils.sort(Ranked, ranked[0..ranked_count], documents, lessRelevance);
     }
-    if (start_offset > ranked_count) return error.InvalidCursor;
-    const end = @min(
-        std.math.add(usize, start_offset, request.limit) catch ranked_count,
-        ranked_count,
-    );
-    const page_matches = try alloc.alloc(Match, end - start_offset);
-    errdefer alloc.free(page_matches);
-    for (ranked[start_offset..end], 0..) |match, index| {
-        page_matches[index] = .{
-            .document_index = match.document_index,
-        };
-    }
-    return .{
-        .matches = page_matches,
-        .total_matches = ranked_count,
-        .start_offset = start_offset,
-        .fingerprint = fingerprint,
-        .request_hash = request_hash,
-        .domain = domain,
-    };
+    return .{ .buffer = ranked, .count = ranked_count };
 }
 
 fn corpusStats(documents: []const Document) CorpusStats {
@@ -795,6 +835,39 @@ test "one word finds the only entry, every entry that holds it, and a short word
         defer page.deinit(alloc);
         var indexes: [both.len]usize = undefined;
         try std.testing.expectEqualSlices(usize, case.found, matchIndexes(&indexes, page));
+    }
+}
+
+test "rankAll lists a short list's matches by retrieve's rules, and none for an unrelated query" {
+    const alloc = std.testing.allocator;
+    const documents = [_]Document{
+        .{
+            .identities = .{ "install_skill", "" },
+            .stable_key = "install_skill",
+            .primary = .{ "install_skill", "", "", "" },
+            .secondary = .{ "Install a skill into fx's skill storage when the user asks.", "", "" },
+        },
+        .{
+            .identities = .{ "monitor", "" },
+            .stable_key = "monitor",
+            .primary = .{ "monitor", "", "", "" },
+            .secondary = .{ "Watch a background command and report each line it prints.", "", "" },
+        },
+    };
+    const Case = struct { query: []const u8, found: []const usize };
+    const cases = [_]Case{
+        .{ .query = "what is the weather", .found = &.{} },
+        .{ .query = "is it going to rain", .found = &.{} },
+        .{ .query = "install a skill", .found = &.{0} },
+        .{ .query = "storage", .found = &.{0} },
+        .{ .query = "monitor", .found = &.{1} },
+        .{ .query = "watch the background command", .found = &.{1} },
+    };
+    for (cases) |case| {
+        const query = try lexical_relevance.prepare(case.query);
+        const found = try rankAll(alloc, &query, .compatible, &documents);
+        defer alloc.free(found);
+        try std.testing.expectEqualSlices(usize, case.found, found);
     }
 }
 
