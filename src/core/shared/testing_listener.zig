@@ -143,6 +143,16 @@ fn acceptWaiting(server: *std.Io.net.Server, io: std.Io) AcceptError!Waiting {
     return .{ .stream = stream };
 }
 
+/// A test server on the IPv6 loopback address, `[::1]` in a URL, at a free
+/// port, or `error.SkipZigTest` on a host without IPv6.
+pub fn listenIpv6Loopback(io: std.Io) !std.Io.net.Server {
+    var address: std.Io.net.IpAddress = .{ .ip6 = .loopback(0) };
+    return address.listen(io, .{ .reuse_address = true }) catch |err| switch (err) {
+        error.AddressFamilyUnsupported, error.AddressUnavailable => error.SkipZigTest,
+        else => err,
+    };
+}
+
 /// Waits up to `limit_ms` for `flag` to be set and returns whether it was.
 pub fn waitFor(flag: *const std.atomic.Value(bool), limit_ms: u32) bool {
     const io = io_mod.getIo();
@@ -247,6 +257,8 @@ const Waiter = struct {
     serving: ServerThread = .{},
     /// Waits in a plain `accept`, which never reads the stop flag.
     ignores_stop: bool = false,
+    /// Listens on the IPv6 loopback address instead of `127.0.0.1`.
+    ipv6: bool = false,
     started: std.atomic.Value(bool) = .init(false),
     accepted: bool = false,
     failure: ?AcceptError = null,
@@ -255,8 +267,12 @@ const Waiter = struct {
     /// waiter must not move until `finish` returns.
     fn start(self: *Waiter) !void {
         const zio = self.backend.io();
-        var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
-        self.server = try address.listen(zio, .{ .reuse_address = true });
+        if (self.ipv6) {
+            self.server = try listenIpv6Loopback(zio);
+        } else {
+            var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+            self.server = try address.listen(zio, .{ .reuse_address = true });
+        }
         errdefer self.server.deinit(zio);
         self.serving.thread = try std.Thread.spawn(.{}, run, .{self});
     }
@@ -373,8 +389,7 @@ const Rivals = struct {
 fn connectOnce(server: *std.Io.net.Server) !void {
     var backend: std.Io.Threaded = .init_single_threaded;
     const zio = backend.io();
-    const address = std.Io.net.IpAddress{ .ip4 = .loopback(server.socket.address.getPort()) };
-    const stream = try address.connect(zio, .{ .mode = .stream });
+    const stream = try std.Io.net.IpAddress.connect(&server.socket.address, zio, .{ .mode = .stream });
     stream.close(zio);
 }
 
@@ -474,6 +489,22 @@ test "a stream the waiting accept returns blocks and is closed on exec" {
 test "a stop that the thread ignores fails within its limit" {
     const limit_ms = 300;
     var waiter: Waiter = .{ .ignores_stop = true };
+    try waiter.start();
+    waiter.waitUntilStarted();
+    const io = io_mod.getIo();
+    const started = std.Io.Clock.Timestamp.now(io, .awake);
+    waiter.serving.stopping.store(true, .seq_cst);
+    try std.testing.expectError(error.TestThreadStillWaiting, waiter.finish(limit_ms));
+    const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(io, .awake)).raw.toMilliseconds();
+    try std.testing.expect(elapsed_ms >= limit_ms);
+    try std.testing.expect(elapsed_ms < limit_ms + 1_000);
+    // The connection the stop opened to wake the thread is the one it took.
+    try std.testing.expect(waiter.accepted);
+}
+
+test "a stop that the thread ignores wakes an IPv6 listener within its limit" {
+    const limit_ms = 300;
+    var waiter: Waiter = .{ .ignores_stop = true, .ipv6 = true };
     try waiter.start();
     waiter.waitUntilStarted();
     const io = io_mod.getIo();

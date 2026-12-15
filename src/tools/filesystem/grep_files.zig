@@ -1,20 +1,25 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const build_options = @import("build_options");
 const glob_pattern = @import("../../core/workspace/glob_pattern.zig");
 const grep_search = @import("../../core/workspace/grep_search.zig");
 const tool_files = @import("../../core/workspace/tool_files.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const testing_fifo = @import("../../core/shared/testing_fifo.zig");
 const mem_utils = @import("../../core/shared/mem_utils.zig");
+const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 const pathing = @import("../../core/workspace/pathing.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
+const tool_repair = @import("../../core/tool_repair/tool_repair.zig");
 
 const Allocator = std.mem.Allocator;
 
 const output_cap = grep_search.output_cap;
-const context_lines_cap: usize = 5;
+pub const context_lines_cap: usize = 5;
 const context_file_byte_cap: usize = 200 * 1024;
 
 const OutputMode = enum {
@@ -51,12 +56,26 @@ pub const Input = struct {
     }
 };
 
+/// The fields grep_files takes, in the order its schema advertises them
+/// (`src/builtins/tools.zig` pins the two lists equal).
+pub const fields = [_][]const u8{ "pattern", "path", "include", "case_insensitive", "mode", "context_lines", "head_limit", "offset" };
+
+/// grep_files's rules for validate-then-repair at intake (`src/core/tool_repair/`).
+pub const input_rules: tool_repair.ToolRules = .{ .repair_fn = repairCountAlias };
+
+/// `limit`, the result count other search tools take, means head_limit.
+/// Nothing else is guessed: a typo gets decode's correction instead.
+fn repairCountAlias(_: ?*const anyopaque, arena: Allocator, object: *std.json.ObjectMap) Allocator.Error!?[]const u8 {
+    return tool_repair.moveAlias(arena, object, "limit", "head_limit");
+}
+
 /// Decodes grep_files JSON into an owned Input released by ToolInput.deinit.
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .tool = "grep_files" };
+    var args: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "grep_files" };
     var parsed = args.parse(args_json) catch |err| return .{ .failure = try args.takeFailure(err) };
     defer parsed.deinit();
     const object = parsed.value.object;
+    args.onlyFields(object, &fields) catch |err| return .{ .failure = try args.takeFailure(err) };
     const pattern = args.requiredString(object, "pattern") catch |err| return .{ .failure = try args.takeFailure(err) };
     const path_string = args.optionalString(object, "path") catch |err| return .{ .failure = try args.takeFailure(err) };
     const include_string = args.optionalString(object, "include") catch |err| return .{ .failure = try args.takeFailure(err) };
@@ -134,7 +153,7 @@ fn parseOptionalInteger(
 ) tool_dispatch.DispatchError!OptionalIntegerParse {
     const value = object.get(key) orelse return .missing;
     if (value != .integer or value.integer < min_value) {
-        return .{ .failure = try alloc.print("grep_files field \"{s}\" must be a {s} integer", .{ key, description }) };
+        return .{ .failure = try fmt_rt.allocPrint(alloc, "grep_files field \"{s}\" must be a {s} integer", .{ key, description }) };
     }
     return .{ .value = @intCast(value.integer) };
 }
@@ -150,10 +169,10 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     return result;
 }
 
-// Only `tests/e2e/tui-interrupt-recovery.test.ts` sets
-// `FX_TEST_GREP_RELEASE`: a finished search then waits until the file it
-// names exists, so the test can cancel the turn while the tool is still
-// running. The libfx artifacts leave it out.
+// Only tests set `FX_TEST_GREP_RELEASE`, such as
+// `tests/e2e/tui-interrupt-recovery.test.ts`: a finished search then waits
+// until the file it names exists, so the test can cancel the turn while the
+// tool is still running. The libfx artifacts leave it out.
 fn holdForTest() void {
     if (comptime build_options.libfx) return;
     const release_path = io_mod.getenvAbsolutePath("FX_TEST_GREP_RELEASE") orelse return;
@@ -230,14 +249,14 @@ fn callWithOps(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInp
         if (tool_result_errors.isFilesystemAccessDenied(err)) {
             return .{ .failure = try tool_result_errors.filesystemAccessDeniedJson(ctx.allocator, "grep_files", input.path, err) };
         }
-        return .{ .failure = try ctx.allocator.print("Unable to resolve grep search root: {s} ({s})", .{ input.path, @errorName(err) }) };
+        return tool_dispatch.failureWithScalar(ctx, "Unable to resolve grep search root: {f} ({s})", .{ model_context_encoding.scalar(input.path), @errorName(err) });
     };
 
     var include_pattern: ?glob_pattern.Pattern = null;
     if (input.include) |include| {
         include_pattern = glob_pattern.Pattern.compile(arena, include) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.PatternTooLong => return .{ .failure = try ctx.allocator.print("grep_files field \"include\" must be at most {d} bytes", .{glob_pattern.max_pattern_bytes}) },
+            error.PatternTooLong => return .{ .failure = try fmt_rt.allocPrint(ctx.allocator, "grep_files field \"include\" must be at most {d} bytes", .{glob_pattern.max_pattern_bytes}) },
         };
     }
 
@@ -245,7 +264,7 @@ fn callWithOps(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInp
         if (tool_result_errors.isFilesystemAccessDenied(err)) {
             return .{ .failure = try tool_result_errors.filesystemAccessDeniedJson(ctx.allocator, "grep_files", absolute_root, err) };
         }
-        return .{ .failure = try ctx.allocator.print("Unable to stat grep search root: {s} ({s})", .{ absolute_root, @errorName(err) }) };
+        return tool_dispatch.failureWithScalar(ctx, "Unable to stat grep search root: {f} ({s})", .{ model_context_encoding.scalar(absolute_root), @errorName(err) });
     };
 
     return switch (try searchGrepRoot(ctx, arena, input, absolute_root, root_stat, include_pattern, ops)) {
@@ -271,39 +290,39 @@ fn searchGrepRoot(
     return switch (root_stat.kind) {
         .directory => switch (input.mode) {
             .count => .{ .count = ops.count_directory(ctx.scratch_allocator, arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, ctx.ignored_list_entries, include_pattern) catch |err| {
-                return searchFailure(ctx.allocator, absolute_root, "walk grep search root", err);
+                return searchFailure(ctx, absolute_root, "walk grep search root", err);
             } },
             .matches, .files_with_matches => .{ .matches = ops.collect_directory(ctx.scratch_allocator, arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, ctx.ignored_list_entries, include_pattern) catch |err| {
-                return searchFailure(ctx.allocator, absolute_root, "walk grep search root", err);
+                return searchFailure(ctx, absolute_root, "walk grep search root", err);
             } },
         },
         .file => switch (input.mode) {
             .count => .{ .count = ops.count_file(arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, include_pattern) catch |err| {
-                return searchFailure(ctx.allocator, absolute_root, "scan grep file root", err);
+                return searchFailure(ctx, absolute_root, "scan grep file root", err);
             } },
             .matches, .files_with_matches => .{ .matches = ops.collect_file(arena, ctx.workspace_root, absolute_root, input.pattern, input.case_insensitive, include_pattern) catch |err| {
-                return searchFailure(ctx.allocator, absolute_root, "scan grep file root", err);
+                return searchFailure(ctx, absolute_root, "scan grep file root", err);
             } },
         },
-        else => .{ .failure = try ctx.allocator.print("Not a regular file or directory: {s}", .{absolute_root}) },
+        else => .{ .failure = (try tool_dispatch.failureWithScalar(ctx, "Not a regular file or directory: {f}", .{model_context_encoding.scalar(absolute_root)})).failure },
     };
 }
 
 fn searchFailure(
-    alloc: Allocator,
+    ctx: tool_dispatch.DispatchContext,
     absolute_root: []const u8,
     action: []const u8,
     err: anyerror,
 ) tool_dispatch.DispatchError!SearchOutcome {
     if (err == error.OutOfMemory) return error.OutOfMemory;
     if (tool_result_errors.isFilesystemAccessDenied(err)) {
-        return .{ .failure = try tool_result_errors.filesystemAccessDeniedJson(alloc, "grep_files", absolute_root, err) };
+        return .{ .failure = try tool_result_errors.filesystemAccessDeniedJson(ctx.allocator, "grep_files", absolute_root, err) };
     }
-    return .{ .failure = try alloc.print("Unable to {s}: {s} ({s})", .{ action, absolute_root, @errorName(err) }) };
+    return .{ .failure = (try tool_dispatch.failureWithScalar(ctx, "Unable to {s}: {f} ({s})", .{ action, model_context_encoding.scalar(absolute_root), @errorName(err) })).failure };
 }
 
 fn statRoot(absolute_root: []const u8) anyerror!std.Io.File.Stat {
-    return std.Io.Dir.cwd().statFile(io_mod.getIo(), absolute_root, .{});
+    return io_mod.statFile(std.Io.Dir.cwd(), absolute_root, .{});
 }
 
 fn formatMatches(
@@ -328,14 +347,14 @@ fn formatMatches(
     defer out.deinit();
 
     if (matches.len == 0) {
-        out.writer.print("[grep] no matches for {s}\n", .{pattern}) catch return error.OutOfMemory;
+        out.writer.print("[grep] no matches for {f}\n", .{text_utils.terminalSafe(pattern)}) catch return error.OutOfMemory;
     } else if (emitted == 0) {
-        out.writer.print("[grep] no matches for {s} at offset {d} ({d} total matches)\n", .{ pattern, offset, matches.len }) catch return error.OutOfMemory;
+        out.writer.print("[grep] no matches for {f} at offset {d} ({d} total matches)\n", .{ text_utils.terminalSafe(pattern), offset, matches.len }) catch return error.OutOfMemory;
     } else {
         if (start == 0 and end == matches.len) {
-            out.writer.print("[grep] {d} matches for {s}\n", .{ emitted, pattern }) catch return error.OutOfMemory;
+            out.writer.print("[grep] {d} matches for {f}\n", .{ emitted, text_utils.terminalSafe(pattern) }) catch return error.OutOfMemory;
         } else {
-            out.writer.print("[grep] {d} matches for {s} (showing {d}-{d} of {d})\n", .{ emitted, pattern, start + 1, end, matches.len }) catch return error.OutOfMemory;
+            out.writer.print("[grep] {d} matches for {f} (showing {d}-{d} of {d})\n", .{ emitted, text_utils.terminalSafe(pattern), start + 1, end, matches.len }) catch return error.OutOfMemory;
         }
         for (matches[start..end]) |match| {
             const display_path = displayPath(arena, workspace_root, match.absolute_path) catch |err| fallback: {
@@ -347,7 +366,7 @@ fn formatMatches(
     }
 
     if (end < matches.len) {
-        out.writer.print("... more matches available; use offset {d} to continue\n", .{end}) catch return error.OutOfMemory;
+        fmt_rt.print(&out.writer, "... more matches available; use offset {d} to continue\n", .{end}) catch return error.OutOfMemory;
     }
     try writeGrepResultNotes(&out.writer, result);
 
@@ -365,16 +384,18 @@ fn writeMatchWithContext(
     const content = if (context_lines > 0) try readContextContent(arena, match.absolute_path) else null;
     if (content) |text| {
         const first_line = if (match.line_number > context_lines) match.line_number - context_lines else 1;
-        try writeContextRange(writer, display_path, text, first_line, match.line_number, max_read_file_line_len);
+        try writeContextRange(arena, writer, display_path, text, first_line, match.line_number, max_read_file_line_len);
     }
-    try writeMatchLine(writer, display_path, match, max_read_file_line_len);
+    try writeMatchLine(arena, writer, display_path, match, max_read_file_line_len);
     if (content) |text| {
-        try writeContextRange(writer, display_path, text, match.line_number + 1, match.line_number + context_lines + 1, max_read_file_line_len);
+        try writeContextRange(arena, writer, display_path, text, match.line_number + 1, match.line_number + context_lines + 1, max_read_file_line_len);
     }
 }
 
 fn readContextContent(arena: Allocator, absolute_path: []const u8) !?[]const u8 {
-    var file = std.Io.Dir.openFileAbsolute(io_mod.getIo(), absolute_path, .{}) catch return null;
+    // Follow a final symlink as the match read does, but refuse a FIFO or other
+    // non-regular file swapped in after the match without a blocking open.
+    var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), absolute_path, .follow) catch return null;
     defer file.close(io_mod.getIo());
     const content = io_mod.readFileToEnd(arena, &file, context_file_byte_cap + 1) catch return null;
     if (content.len > context_file_byte_cap) return null;
@@ -383,6 +404,7 @@ fn readContextContent(arena: Allocator, absolute_path: []const u8) !?[]const u8 
 }
 
 fn writeContextRange(
+    arena: Allocator,
     writer: *std.Io.Writer,
     display_path: []const u8,
     content: []const u8,
@@ -395,8 +417,8 @@ fn writeContextRange(
     while (nextRealLine(content, &cursor)) |line| : (line_number += 1) {
         if (line_number < start_line) continue;
         if (line_number >= end_line_exclusive) break;
-        try writer.print("   {s}:{d}- ", .{ display_path, line_number });
-        try writeClippedLine(writer, line, max_read_file_line_len);
+        try writer.print("   {f}:{d}- ", .{ text_utils.terminalSafe(display_path), line_number });
+        try writeClippedLine(arena, writer, line, max_read_file_line_len);
     }
 }
 
@@ -415,18 +437,22 @@ fn nextRealLine(content: []const u8, cursor: *usize) ?[]const u8 {
 }
 
 fn writeMatchLine(
+    arena: Allocator,
     writer: *std.Io.Writer,
     display_path: []const u8,
     match: grep_search.Match,
     max_read_file_line_len: usize,
 ) !void {
-    try writer.print(" - {s}:{d}: ", .{ display_path, match.line_number });
-    try writeClippedLine(writer, match.line, max_read_file_line_len);
+    try writer.print(" - {f}:{d}: ", .{ text_utils.terminalSafe(display_path), match.line_number });
+    try writeClippedLine(arena, writer, match.line, max_read_file_line_len);
 }
 
-fn writeClippedLine(writer: *std.Io.Writer, line: []const u8, max_read_file_line_len: usize) !void {
-    const clipped_len = @min(line.len, max_read_file_line_len);
-    try writer.writeAll(line[0..clipped_len]);
+// File text can hold escape sequences that the terminal would act on (RULES.md R4.6).
+fn writeClippedLine(arena: Allocator, writer: *std.Io.Writer, line: []const u8, max_read_file_line_len: usize) !void {
+    const clipped_len = text_utils.utf8BackwardBoundary(line, max_read_file_line_len);
+    var safe_line: std.ArrayList(u8) = .empty;
+    try text_utils.appendTerminalSafeLine(arena, &safe_line, line[0..clipped_len]);
+    try writer.writeAll(safe_line.items);
     if (line.len > max_read_file_line_len) {
         try writer.writeAll("...");
     }
@@ -443,14 +469,14 @@ fn formatFilesWithMatches(
     offset: usize,
     max_list_entries: usize,
 ) tool_dispatch.DispatchError![]u8 {
-    var seen = std.StringHashMap(void).init(arena);
-    defer seen.deinit();
+    var seen: std.array_hash_map.String(void) = .empty;
+    defer seen.deinit(arena);
     var files: std.ArrayList([]const u8) = .empty;
     defer files.deinit(arena);
 
     for (result.matches) |match| {
         if (seen.contains(match.absolute_path)) continue;
-        try seen.put(match.absolute_path, {});
+        try seen.put(arena, match.absolute_path, {});
         const display_path = displayPath(arena, workspace_root, match.absolute_path) catch |err| fallback: {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             break :fallback match.absolute_path;
@@ -467,21 +493,21 @@ fn formatFilesWithMatches(
     defer out.deinit();
 
     if (files.items.len == 0) {
-        out.writer.print("[grep] no files with matches for {s}\n", .{pattern}) catch return error.OutOfMemory;
+        out.writer.print("[grep] no files with matches for {f}\n", .{text_utils.terminalSafe(pattern)}) catch return error.OutOfMemory;
     } else if (emitted == 0) {
-        out.writer.print("[grep] no files with matches for {s} at offset {d} ({d} total files)\n", .{ pattern, offset, files.items.len }) catch return error.OutOfMemory;
+        out.writer.print("[grep] no files with matches for {f} at offset {d} ({d} total files)\n", .{ text_utils.terminalSafe(pattern), offset, files.items.len }) catch return error.OutOfMemory;
     } else {
         if (start == 0 and end == files.items.len) {
-            out.writer.print("[grep] {d} files with matches for {s}\n", .{ emitted, pattern }) catch return error.OutOfMemory;
+            out.writer.print("[grep] {d} files with matches for {f}\n", .{ emitted, text_utils.terminalSafe(pattern) }) catch return error.OutOfMemory;
         } else {
-            out.writer.print("[grep] {d} files with matches for {s} (showing {d}-{d} of {d})\n", .{ emitted, pattern, start + 1, end, files.items.len }) catch return error.OutOfMemory;
+            out.writer.print("[grep] {d} files with matches for {f} (showing {d}-{d} of {d})\n", .{ emitted, text_utils.terminalSafe(pattern), start + 1, end, files.items.len }) catch return error.OutOfMemory;
         }
         for (files.items[start..end]) |path| {
-            out.writer.print(" - {s}\n", .{path}) catch return error.OutOfMemory;
+            out.writer.print(" - {f}\n", .{text_utils.terminalSafe(path)}) catch return error.OutOfMemory;
         }
     }
     if (end < files.items.len) {
-        out.writer.print("... more files available; use offset {d} to continue\n", .{end}) catch return error.OutOfMemory;
+        fmt_rt.print(&out.writer, "... more files available; use offset {d} to continue\n", .{end}) catch return error.OutOfMemory;
     }
     try writeGrepResultNotes(&out.writer, result);
 
@@ -494,7 +520,7 @@ fn writeGrepResultNotes(
 ) error{OutOfMemory}!void {
     if (result.truncated_reason) |reason| {
         switch (reason) {
-            .collection_cap => writer.print("... match collection cap reached at {d} matches before all candidate files were scanned\n", .{grep_search.collection_cap}) catch return error.OutOfMemory,
+            .collection_cap => fmt_rt.print(writer, "... match collection cap reached at {d} matches before all candidate files were scanned\n", .{grep_search.collection_cap}) catch return error.OutOfMemory,
         }
     }
     try candidateCompleteness(result).writeNotes(writer);
@@ -507,6 +533,7 @@ fn candidateCompleteness(result: anytype) tool_files.Completeness {
         .cap_reached = result.candidate_cap_reached,
         .candidate_cap = result.candidate_cap,
         .skipped_overlong = result.skipped_overlong,
+        .skipped_by_name = result.skipped_by_name,
     };
 }
 
@@ -518,7 +545,7 @@ fn formatCount(
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
 
-    out.writer.print("[grep] count {d} matching lines in {d} files for {s}\n", .{ result.matching_lines, result.matching_files, pattern }) catch return error.OutOfMemory;
+    out.writer.print("[grep] count {d} matching lines in {d} files for {f}\n", .{ result.matching_lines, result.matching_files, text_utils.terminalSafe(pattern) }) catch return error.OutOfMemory;
     try candidateCompleteness(result).writeNotes(&out.writer);
     return try out.toOwnedSlice();
 }
@@ -623,23 +650,23 @@ fn grepArgsJson(
     defer out.deinit();
 
     try out.writer.writeAll("{\"pattern\":");
-    try std.json.Stringify.value(pattern, .{}, &out.writer);
+    try text_utils.writeJsonCompact(pattern, &out.writer);
     if (maybe_path) |path| {
         try out.writer.writeAll(",\"path\":");
-        try std.json.Stringify.value(path, .{}, &out.writer);
+        try text_utils.writeJsonCompact(path, &out.writer);
     }
     if (maybe_include) |include| {
         try out.writer.writeAll(",\"include\":");
-        try std.json.Stringify.value(include, .{}, &out.writer);
+        try text_utils.writeJsonCompact(include, &out.writer);
     }
     if (case_insensitive) |value| {
         try out.writer.print(",\"case_insensitive\":{}", .{value});
     }
     if (head_limit) |value| {
-        try out.writer.print(",\"head_limit\":{d}", .{value});
+        try fmt_rt.print(&out.writer, ",\"head_limit\":{d}", .{value});
     }
     if (offset) |value| {
-        try out.writer.print(",\"offset\":{d}", .{value});
+        try fmt_rt.print(&out.writer, ",\"offset\":{d}", .{value});
     }
     try out.writer.writeByte('}');
     return try out.toOwnedSlice();
@@ -675,6 +702,19 @@ fn dispatchGrepFilesRaw(alloc: Allocator, workspace_root: []const u8, args_json:
     });
 }
 
+test "grep_files decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
+    // The null field's escaped name decodes to 8 KiB, which only the parse holds.
+    const arguments = "{\"pattern\":\"needle\",\"" ++ text_utils.repeat("\\u0070", 8 * 1024) ++ "\":null}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
+        .input => |value| value.as(Input),
+        .failure => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("needle", input.pattern);
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
 test "grep_files keeps only its result in the turn's allocator" {
     // fx passes the turn's arena as `allocator`, so a scan left there stays
     // until the turn ends and every search adds another.
@@ -708,6 +748,216 @@ test "grep_files keeps only its result in the turn's allocator" {
         // Searching 2,050 files takes far more than this; the result does not.
         try std.testing.expect(turn_state.queryCapacity() - before < 64 * 1024);
     }
+}
+
+fn expectNoRawEscapeBytes(body: []const u8) !void {
+    try std.testing.expect(std.mem.findScalar(u8, body, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, body, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, body, '\r') == null);
+}
+
+fn expectEscapedText(alloc: Allocator, body: []const u8, raw: []const u8) !void {
+    var escaped = try text_utils.encodeTerminalSafe(alloc, raw, std.math.maxInt(usize));
+    defer escaped.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, body, escaped.bytes) != null);
+}
+
+test "grep_files writes escape bytes in a match line as visible escapes" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    const path = try writeTempFile(alloc, &tmp, "a.txt", "needle \x1b[31mred\x07\tend\r\n");
+    defer alloc.free(path);
+
+    var result = try dispatchGrepFiles(alloc, workspace, "needle", null, null, null, null, null);
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqual(.success, result.status);
+    try expectNoRawEscapeBytes(result.body);
+    try std.testing.expect(std.mem.find(u8, result.body, "\tend\n") != null);
+    try expectEscapedText(alloc, result.body, "\x1b[31mred\x07");
+}
+
+test "grep_files writes escape bytes in context lines as visible escapes" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    const path = try writeTempFile(alloc, &tmp, "context.txt", "\x1b]0;title\x07\nneedle\n");
+    defer alloc.free(path);
+
+    var result = try dispatchGrepFilesRaw(alloc, workspace, "{\"pattern\":\"needle\",\"path\":\"context.txt\",\"context_lines\":1}");
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqual(.success, result.status);
+    try expectNoRawEscapeBytes(result.body);
+    try expectEscapedText(alloc, result.body, "\x1b]0;title\x07");
+}
+
+test "grep_files writes escape bytes in file names as visible escapes" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    const name = "esc\x1b[1mname.txt";
+    const path = try writeTempFile(alloc, &tmp, name, "needle\n");
+    defer alloc.free(path);
+
+    var files_result = try dispatchGrepFilesRaw(alloc, workspace, "{\"pattern\":\"needle\",\"mode\":\"files_with_matches\"}");
+    defer files_result.deinit(alloc);
+    try std.testing.expectEqual(.success, files_result.status);
+    try expectNoRawEscapeBytes(files_result.body);
+    try expectEscapedText(alloc, files_result.body, name);
+
+    var matches_result = try dispatchGrepFiles(alloc, workspace, "needle", null, null, null, null, null);
+    defer matches_result.deinit(alloc);
+    try std.testing.expectEqual(.success, matches_result.status);
+    try expectNoRawEscapeBytes(matches_result.body);
+    try expectEscapedText(alloc, matches_result.body, name);
+}
+
+test "grep_files writes escape bytes in the pattern as visible escapes" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    const path = try writeTempFile(alloc, &tmp, "a.txt", "needle\n");
+    defer alloc.free(path);
+
+    var result = try dispatchGrepFiles(alloc, workspace, "\x1b[2Jabsent", null, null, null, null, null);
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqual(.success, result.status);
+    try expectNoRawEscapeBytes(result.body);
+    try expectEscapedText(alloc, result.body, "\x1b[2Jabsent");
+}
+
+test "grep_files keeps tabs and plain text unchanged" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    const path = try writeTempFile(alloc, &tmp, "a.txt", "needle\there\n");
+    defer alloc.free(path);
+
+    var result = try dispatchGrepFiles(alloc, workspace, "needle", null, null, null, null, null);
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqual(.success, result.status);
+    try std.testing.expectEqualStrings("[grep] 1 matches for needle\n - a.txt:1: needle\there\n", result.body);
+}
+
+test "grep_files clips a long match line at a whole UTF-8 character" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    const path = try writeTempFile(alloc, &tmp, "a.txt", "needle éééé\n");
+    defer alloc.free(path);
+    const args = try grepArgsJson(alloc, "needle", null, null, null, null, null);
+    defer alloc.free(args);
+
+    const registry = tool_dispatch.Registry{ .tools = &.{grep_files_dispatch_tool} };
+    // "needle " is 7 bytes and each "é" is 2, so byte 12 splits the third "é".
+    var result = try tool_dispatch.dispatchToolCall(.{
+        .allocator = alloc,
+        .scratch_allocator = alloc,
+        .permission_mode = .auto,
+        .workspace_root = workspace,
+        .max_read_file_line_len = 12,
+    }, registry, .{ .id = "call_1", .name = "grep_files", .arguments_json = args });
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqual(.success, result.status);
+    try std.testing.expectEqualStrings("[grep] 1 matches for needle\n - a.txt:1: needle éé...\n", result.body);
+    try std.testing.expect(std.mem.find(u8, result.body, "\\x") == null);
+}
+
+test "FXC-2428: context read of a match swapped for a FIFO returns no context without hanging" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeTempFile(alloc, &tmp, "match.txt", "one\nneedle\nthree\n");
+    defer alloc.free(path);
+    try tmp.dir.deleteFile(io_mod.getIo(), "match.txt");
+    const path_z = try alloc.allocSentinel(u8, path.len, 0);
+    defer alloc.free(path_z);
+    @memcpy(path_z, path);
+    try testing_fifo.makeFifo(path_z.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(path_z.ptr);
+    defer guard.finish();
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const content = try readContextContent(arena_state.allocator(), path);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expect(content == null);
+}
+
+test "FXC-2533: context_lines shows the lines around a match in a workspace symlink to a regular file" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    const target = try writeTempFile(alloc, &tmp, "target.txt", "one\nneedle here\nthree\n");
+    defer alloc.free(target);
+    try tmp.dir.symLink(std.testing.io, "target.txt", "link.txt", .{ .is_directory = false });
+
+    var result = try dispatchGrepFilesRaw(alloc, workspace, "{\"pattern\":\"needle\",\"path\":\".\",\"include\":\"link.txt\",\"context_lines\":1}");
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqual(.success, result.status);
+    try std.testing.expectEqualStrings(
+        "[grep] 1 matches for needle\n" ++
+            "   link.txt:1- one\n" ++
+            " - link.txt:2: needle here\n" ++
+            "   link.txt:3- three\n",
+        result.body,
+    );
+}
+
+test "FXC-2533: a symlink to a FIFO gives no context lines and does not hang" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ workspace, "pipe" });
+    defer alloc.free(fifo);
+    try testing_fifo.makeFifo(fifo.ptr);
+    try tmp.dir.symLink(std.testing.io, "pipe", "trap.txt", .{ .is_directory = false });
+    const link = try std.Io.Dir.path.join(alloc, &.{ workspace, "trap.txt" });
+    defer alloc.free(link);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+
+    var result = try dispatchGrepFilesRaw(alloc, workspace, "{\"pattern\":\"needle\",\"path\":\".\",\"include\":\"trap.txt\",\"context_lines\":1}");
+    defer result.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const content = try readContextContent(arena_state.allocator(), link);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+
+    try std.testing.expectEqualStrings("[grep] no matches for needle\n", result.body);
+    try std.testing.expect(content == null);
 }
 
 fn writeTempFile(alloc: Allocator, tmp: *std.testing.TmpDir, sub_path: []const u8, content: []const u8) ![]u8 {
@@ -843,6 +1093,17 @@ test "grep_files decodes invalid argument shapes as failures" {
     try expectDecodeFailure("{\"pattern\":\"needle\",\"mode\":2}", "grep_files field \"mode\" must be a string");
 }
 
+test "grep_files refuses a field it does not take before searching, and names its fields" {
+    const fields_note = "; its fields are pattern, path, include, case_insensitive, mode, context_lines, head_limit, offset";
+    try expectDecodeFailure("{\"pattern\":\"needle\",\"head_limt\":1}", "grep_files has no field \"head_limt\"" ++ fields_note);
+    try expectDecodeFailure("{\"pattern\":\"needle\",\"limit\":1}", "grep_files has no field \"limit\"" ++ fields_note);
+    try expectDecodeFailure("{\"pattern\":\"needle\",\"head_limit\":2,\"limit\":1}", "grep_files has no field \"limit\"" ++ fields_note);
+    // grep's zero rule stays: head_limit has no zero-as-absent.
+    try expectDecodeFailure("{\"pattern\":\"needle\",\"head_limit\":0}", "grep_files field \"head_limit\" must be a positive integer");
+    // A null asks for nothing, so it changes no page.
+    try expectDecodeInput("{\"pattern\":\"needle\",\"limit\":null,\"head_limit\":2}", "needle", ".", null, false, 2, 0);
+}
+
 test "grep_files validate preserves active raw pattern and path values" {
     const alloc = std.testing.allocator;
     var empty = Input{
@@ -959,6 +1220,56 @@ test "grep_files reports stat failures after root resolution" {
     try std.testing.expect(std.mem.endsWith(u8, body, "(InjectedStatFailure)"));
 }
 
+test "grep_files encodes control bytes in resolve and stat failure paths" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+
+    const missing_path = "bad\x1b[31m\x07\npath";
+    var missing_result = try dispatchGrepFiles(alloc, workspace, "needle", missing_path, null, null, null, null);
+    defer missing_result.deinit(alloc);
+    try std.testing.expectEqual(.failure, missing_result.status);
+    try std.testing.expect(std.mem.findScalar(u8, missing_result.body, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, missing_result.body, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, missing_result.body, '\n') == null);
+    try std.testing.expectEqualStrings(
+        "Unable to resolve grep search root: bad&#x1b;[31m&#x07;&#x0a;path (FileNotFound)",
+        missing_result.body,
+    );
+
+    const existing_path = try writeTempFile(alloc, &tmp, "bad\x1b[31m\x07\nfile.txt", "needle\n");
+    defer alloc.free(existing_path);
+    const stat_body = try grepFilesFailureWithOps(alloc, workspace, existing_path, null, .{ .stat_root = failingStatRoot });
+    defer alloc.free(stat_body);
+    try std.testing.expect(std.mem.findScalar(u8, stat_body, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, stat_body, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, stat_body, '\n') == null);
+    try std.testing.expect(std.mem.find(u8, stat_body, "bad&#x1b;[31m&#x07;&#x0a;file.txt (InjectedStatFailure)") != null);
+}
+
+test "grep_files keeps plain paths unchanged in resolve and stat failures" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+
+    var missing_result = try dispatchGrepFiles(alloc, workspace, "needle", "missing.txt", null, null, null, null);
+    defer missing_result.deinit(alloc);
+    try std.testing.expectEqual(.failure, missing_result.status);
+    try std.testing.expectEqualStrings("Unable to resolve grep search root: missing.txt (FileNotFound)", missing_result.body);
+
+    const plain_path = try writeTempFile(alloc, &tmp, "plain.txt", "needle\n");
+    defer alloc.free(plain_path);
+    const stat_body = try grepFilesFailureWithOps(alloc, workspace, plain_path, null, .{ .stat_root = failingStatRoot });
+    defer alloc.free(stat_body);
+    const expected_stat = try alloc.print("Unable to stat grep search root: {s} (InjectedStatFailure)", .{plain_path});
+    defer alloc.free(expected_stat);
+    try std.testing.expectEqualStrings(expected_stat, stat_body);
+}
+
 test "grep_files access denial returns structured recovery" {
     const alloc = std.testing.allocator;
     const root = try alloc.print("/tmp/fx-grep-files-access-{d}", .{io_mod.nanoTimestamp()});
@@ -1071,6 +1382,63 @@ test "grep_files reports non-file non-directory roots" {
     try std.testing.expect(std.mem.startsWith(u8, body, "Not a regular file or directory: "));
 }
 
+test "grep_files encodes control bytes and quotes in non-file non-directory root failures" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    const path = try writeTempFile(alloc, &tmp, "bad\x1b[31m\x07\n\"pipe", "needle\n");
+    defer alloc.free(path);
+
+    const body = try grepFilesFailureWithOps(alloc, workspace, path, null, .{ .stat_root = namedPipeStatRoot });
+    defer alloc.free(body);
+
+    try std.testing.expect(std.mem.startsWith(u8, body, "Not a regular file or directory: "));
+    try std.testing.expect(std.mem.findScalar(u8, body, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, body, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, body, '\n') == null);
+    try std.testing.expect(std.mem.findScalar(u8, body, '"') == null);
+    try std.testing.expect(std.mem.find(u8, body, "bad&#x1b;[31m&#x07;&#x0a;&quot;pipe") != null);
+}
+
+test "grep_files encodes control bytes and quotes in walk and scan search failures" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+
+    const dir_path = try writeTempFile(alloc, &tmp, "bad\x1b[31m\x07\n\"dir/entry.txt", "needle\n");
+    defer alloc.free(dir_path);
+    const dir_only = std.Io.Dir.path.dirname(dir_path).?;
+    const walk_body = try grepFilesFailureWithOps(alloc, workspace, dir_only, null, .{
+        .stat_root = directoryStatRoot,
+        .collect_directory = failingCollectDirectory,
+    });
+    defer alloc.free(walk_body);
+    try std.testing.expect(std.mem.startsWith(u8, walk_body, "Unable to walk grep search root: "));
+    try std.testing.expect(std.mem.findScalar(u8, walk_body, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, walk_body, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, walk_body, '\n') == null);
+    try std.testing.expect(std.mem.findScalar(u8, walk_body, '"') == null);
+    try std.testing.expect(std.mem.find(u8, walk_body, "bad&#x1b;[31m&#x07;&#x0a;&quot;dir (InjectedWalkFailure)") != null);
+
+    const file_path = try writeTempFile(alloc, &tmp, "bad\x1b[31m\x07\n\"file.txt", "needle\n");
+    defer alloc.free(file_path);
+    const scan_body = try grepFilesFailureWithOps(alloc, workspace, file_path, null, .{
+        .stat_root = fileStatRoot,
+        .collect_file = failingCollectFile,
+    });
+    defer alloc.free(scan_body);
+    try std.testing.expect(std.mem.startsWith(u8, scan_body, "Unable to scan grep file root: "));
+    try std.testing.expect(std.mem.findScalar(u8, scan_body, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, scan_body, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, scan_body, '\n') == null);
+    try std.testing.expect(std.mem.findScalar(u8, scan_body, '"') == null);
+    try std.testing.expect(std.mem.find(u8, scan_body, "bad&#x1b;[31m&#x07;&#x0a;&quot;file.txt (InjectedScanFailure)") != null);
+}
+
 test "grep_files single-file search returns matching lines" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1135,6 +1503,41 @@ test "grep_files walks multiple files without sorting" {
     try std.testing.expect(std.mem.find(u8, result.body, "src/a.txt:1: needle a") != null);
     try std.testing.expect(std.mem.find(u8, result.body, "src/nested/b.txt:1: needle b") != null);
     try std.testing.expect(std.mem.find(u8, result.body, "src/c.txt") == null);
+}
+
+test "grep_files outside a repository names the entries it skipped by name" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try workspaceRoot(alloc, tmp);
+    defer alloc.free(workspace);
+    // The temporary folder sits below an ignored path, so the skipped names
+    // apply as they do outside a repository.
+    for ([_][]const u8{ "src/app.py", "build/config.py", "dist/old.py", "coverage/c.py", "app/build/gen.py" }) |sub_path| {
+        alloc.free(try writeTempFile(alloc, &tmp, sub_path, "MAX_RETRIES = 3\n"));
+    }
+    const note = "... skipped 4 entries named build, coverage, dist outside a git repository; pass path to search one\n";
+
+    var files = try dispatchGrepFilesRaw(alloc, workspace, "{\"pattern\":\"MAX_RETRIES\",\"mode\":\"files_with_matches\"}");
+    defer files.deinit(alloc);
+    try std.testing.expectEqual(.success, files.status);
+    try std.testing.expectEqualStrings("[grep] 1 files with matches for MAX_RETRIES\n - src/app.py\n" ++ note, files.body);
+
+    var lines = try dispatchGrepFiles(alloc, workspace, "MAX_RETRIES", null, null, null, null, null);
+    defer lines.deinit(alloc);
+    try std.testing.expect(std.mem.endsWith(u8, lines.body, note));
+
+    var count = try dispatchGrepFilesRaw(alloc, workspace, "{\"pattern\":\"MAX_RETRIES\",\"mode\":\"count\"}");
+    defer count.deinit(alloc);
+    try std.testing.expectEqualStrings("[grep] count 1 matching lines in 1 files for MAX_RETRIES\n" ++ note, count.body);
+
+    var app = try dispatchGrepFilesRaw(alloc, workspace, "{\"pattern\":\"MAX_RETRIES\",\"mode\":\"files_with_matches\",\"path\":\"app\"}");
+    defer app.deinit(alloc);
+    try std.testing.expectEqualStrings("[grep] no files with matches for MAX_RETRIES\n... skipped 1 entry named build outside a git repository; pass path to search one\n", app.body);
+
+    var inside = try dispatchGrepFilesRaw(alloc, workspace, "{\"pattern\":\"MAX_RETRIES\",\"mode\":\"files_with_matches\",\"path\":\"app/build\"}");
+    defer inside.deinit(alloc);
+    try std.testing.expectEqualStrings("[grep] 1 files with matches for MAX_RETRIES\n - app/build/gen.py\n", inside.body);
 }
 
 test "grep_files finds match beyond former traversal cap" {
@@ -1369,10 +1772,12 @@ test "grep_files files_with_matches mode returns unique paginated paths" {
 
 test "grep_files formatter uses active pagination cap" {
     const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
     const matches = try matchingLines(alloc, 3);
     defer alloc.free(matches);
 
-    const body = try formatMatches(alloc, alloc, "", "needle", .{ .matches = matches }, 2, 0, 0, 2, 2000);
+    const body = try formatMatches(alloc, arena_state.allocator(), "", "needle", .{ .matches = matches }, 2, 0, 0, 2, 2000);
     defer alloc.free(body);
 
     try std.testing.expectEqualStrings(
@@ -1386,10 +1791,12 @@ test "grep_files formatter uses active pagination cap" {
 
 test "grep_files formatter does not report output truncation for exactly active cap" {
     const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
     const matches = try matchingLines(alloc, tool_dispatch.default_max_list_entries);
     defer alloc.free(matches);
 
-    const body = try formatMatches(alloc, alloc, "", "needle", .{ .matches = matches }, output_cap, 0, 0, tool_dispatch.default_max_list_entries, 2000);
+    const body = try formatMatches(alloc, arena_state.allocator(), "", "needle", .{ .matches = matches }, output_cap, 0, 0, tool_dispatch.default_max_list_entries, 2000);
     defer alloc.free(body);
 
     try std.testing.expect(std.mem.startsWith(u8, body, "[grep] 100 matches for needle\n"));
@@ -1399,10 +1806,12 @@ test "grep_files formatter does not report output truncation for exactly active 
 
 test "grep_files formatter reports active truncation when cap hides matches" {
     const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
     const matches = try matchingLines(alloc, tool_dispatch.default_max_list_entries + 1);
     defer alloc.free(matches);
 
-    const body = try formatMatches(alloc, alloc, "", "needle", .{ .matches = matches }, output_cap, 0, 0, tool_dispatch.default_max_list_entries, 2000);
+    const body = try formatMatches(alloc, arena_state.allocator(), "", "needle", .{ .matches = matches }, output_cap, 0, 0, tool_dispatch.default_max_list_entries, 2000);
     defer alloc.free(body);
 
     try std.testing.expect(std.mem.startsWith(u8, body, "[grep] 100 matches for needle (showing 1-100 of 101)\n"));
@@ -1412,10 +1821,12 @@ test "grep_files formatter reports active truncation when cap hides matches" {
 
 test "grep_files formatter reports collection cap separately from output truncation" {
     const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
     const matches = try matchingLines(alloc, grep_search.collection_cap);
     defer alloc.free(matches);
 
-    const body = try formatMatches(alloc, alloc, "", "needle", .{
+    const body = try formatMatches(alloc, arena_state.allocator(), "", "needle", .{
         .matches = matches,
         .truncated_reason = .collection_cap,
     }, output_cap, 0, 0, tool_dispatch.default_max_list_entries, 2000);
@@ -1490,4 +1901,33 @@ test "grep_files classifiers are read-only and reversible" {
 
     try std.testing.expect(readsOnly(erased));
     try std.testing.expect(!isIrreversible(erased));
+}
+
+test "statRoot returns NotDir when parent or ancestor is a regular file" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "dir");
+    try tmp.dir.writeFile(io, .{ .sub_path = "dir/plain.txt", .data = "ok" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "blocker", .data = "x" });
+
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    const missing = try std.Io.Dir.path.join(alloc, &.{ root, "missing", "plain.txt" });
+    defer alloc.free(missing);
+    try std.testing.expectError(error.FileNotFound, statRoot(missing));
+
+    const present = try std.Io.Dir.path.join(alloc, &.{ root, "dir", "plain.txt" });
+    defer alloc.free(present);
+    try std.testing.expectEqual(std.Io.File.Kind.file, (try statRoot(present)).kind);
+
+    const parent_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "plain.txt" });
+    defer alloc.free(parent_blocked);
+    try std.testing.expectError(error.NotDir, statRoot(parent_blocked));
+
+    const ancestor_blocked = try std.Io.Dir.path.join(alloc, &.{ root, "blocker", "sub", "plain.txt" });
+    defer alloc.free(ancestor_blocked);
+    try std.testing.expectError(error.NotDir, statRoot(ancestor_blocked));
 }

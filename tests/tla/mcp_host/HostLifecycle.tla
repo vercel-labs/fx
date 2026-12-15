@@ -34,15 +34,22 @@
 \* status refresh, or a call using the host; a reload no longer waits for
 \* one. When the config empties, or was empty, the shell swaps hosts
 \* instead, and the new one also waits for every retired host's processes;
-\* that only narrows what the model allows, so it is left out (MaxHosts 1).
+\* that only narrows what the model allows, so it is left out here (Hosts == {1}).
+\* HostSwap.tla models the swap, with the leases an old host keeps.
 \*
 \* Server states per host (runtime.zig State, folded):
 \*   absent       not in the config (removed)
 \*   waiting      held: a project server waiting for approval
 \*   rejected     held: a project server the user rejected
 \*   idle         not needed yet
-\*   starting     connecting, or backing off (`connecting`, `retrying`)
-\*   ready, needs_login, failed
+\*   starting     connecting, in its first attempt since the host loaded its
+\*                config (`connecting`); it needs nothing from the person,
+\*                so the status line says nothing of it
+\*   ready, needs_login
+\*   failed       the engine gave up, or the server keeps failing: it backs
+\*                off and no attempt made it ready (`retrying` or a later
+\*                `connecting`, `Status.keeps_failing`); the status line names
+\*                it either way
 \* Processes: `procs` are live server processes the host runs, `stopping`
 \* those it let go of (stdin closed) that haven't exited yet, and `termed`
 \* those sent SIGTERM at quit. A server has at most one of each.
@@ -64,7 +71,7 @@ Hosts == {1}
 States == {"absent", "waiting", "rejected", "idle", "starting", "ready", "needs_login", "failed"}
 Decisions == {"ok", "pending", "approved", "rejected", "removed"}
 Changes == {"approved", "rejected", "removed", "ok"}
-Lines == [k : {"none", "attn", "many"}, who : Servers \cup {""}, why : {"", "waiting", "login", "failed"}, r : 0..10, e : 0..10]
+Lines == [k : {"none", "attn", "many", "conn"}, who : Servers \cup {""}, why : {"", "waiting", "login", "failed"}, r : 0..10, e : 0..10]
 NoLine == [k |-> "none", who |-> "", why |-> "", r |-> 0, e |-> 0]
 
 VARIABLES
@@ -99,8 +106,12 @@ Held(d) == {s \in Servers : Initial(d, s) \in {"absent", "waiting", "rejected"}}
 Started(x) == IF x = "idle" THEN "starting" ELSE x
 
 \* menu.zig statusLine, without news, a sign-in, or config notes: it names
-\* the servers that need attention, and says nothing about MCP otherwise.
+\* the servers that need attention, and says nothing about MCP otherwise, a
+\* server that only connects included. "conn" stays in `Lines` so that a run
+\* whose status line counts connecting servers ("MCP: connecting N") is read
+\* and refused.
 Needy(h) == {s \in Servers : st[h][s] \in {"waiting", "needs_login", "failed"}}
+Connecting(h) == {s \in Servers : st[h][s] = "starting"}
 Why(x) == CASE x = "waiting" -> "waiting" [] x = "needs_login" -> "login" [] OTHER -> "failed"
 Line(h) ==
     IF Cardinality(Needy(h)) = 1
@@ -308,6 +319,12 @@ StartedAfterFirstFrame == (framed /\ ~quit) => \A s \in Servers : st[cur][s] # "
 
 \* A refreshed status line is the current host's statuses in words.
 RefreshedLineAgrees == refreshed => shown = Line(cur)
+
+\* While no server needs the user, the refreshed status line says nothing about
+\* MCP, also while servers connect: a server that connects needs nothing from
+\* the person, at launch or on a send, and no activity row says it either.
+RefreshQuietWhileConnecting ==
+    (refreshed /\ Needy(cur) = {}) => shown = NoLine
 
 \* Quitting signals every live server of every host, and waits for none.
 QuitSignalsEveryServer == quit => Live \subseteq termed

@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const entity_spans = @import("../shared/entity_spans.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const Allocator = std.mem.Allocator;
@@ -59,7 +60,7 @@ pub fn shouldUsePlaceholder(bytes: []const u8) bool {
 /// Returns the slice of `buf` that was filled.
 pub fn formatPlaceholder(buf: []u8, id: usize, line_count: usize) ![]const u8 {
     const noun = if (line_count == 1) "line" else "lines";
-    return std.mem.print(buf, "[Pasted text #{d}, {d} {s}]", .{ id, line_count, noun });
+    return fmt_rt.bufPrint(buf, "[Pasted text #{d}, {d} {s}]", .{ id, line_count, noun });
 }
 
 /// Replace every registered pasted-text span with its matching block content.
@@ -96,6 +97,23 @@ pub fn expand(alloc: Allocator, text: []const u8, blocks: []const PastedBlock) !
         return .{ .text = text, .owned = false };
     }
     return .{ .text = try out.toOwnedSlice(alloc), .owned = true };
+}
+
+/// Whether `text` with its registered pastes expanded, as `expand` gives
+/// it, holds nothing but blanks (space, tab, CR, LF). It allocates nothing.
+pub fn expandsToBlank(text: []const u8, blocks: []const PastedBlock) bool {
+    const blank = " \t\r\n";
+    var i: usize = 0;
+    while (i < text.len) {
+        if (registeredBlockStartingAt(text, blocks, i)) |block| {
+            if (std.mem.trim(u8, block.text, blank).len > 0) return false;
+            i = block.span.raw_end;
+            continue;
+        }
+        if (std.mem.findScalar(u8, blank, text[i]) == null) return false;
+        i += 1;
+    }
+    return true;
 }
 
 /// Expands registered paste spans fully contained in `[range_start, range_end)`.
@@ -377,4 +395,32 @@ test "expand ignores typed lookalikes with a registered id" {
     const result = try expand(alloc, input, blocks.items);
     defer if (result.owned) alloc.free(result.text);
     try std.testing.expectEqualStrings("original typed [Pasted text #1, 999 lines]", result.text);
+}
+
+test "expandsToBlank agrees with the text expand gives" {
+    const alloc = std.testing.allocator;
+    const first = "[Pasted text #1, 2 lines]";
+    const second = "[Pasted text #2, 1 line]";
+    var blocks: std.ArrayList(PastedBlock) = .empty;
+    defer deinitBlocks(alloc, &blocks);
+    try blocks.append(alloc, .{ .id = 1, .text = try alloc.dupe(u8, " \n\t"), .line_count = 2, .span = .{ .raw_start = 1, .raw_end = 1 + first.len } });
+    try blocks.append(alloc, .{ .id = 2, .text = try alloc.dupe(u8, "x"), .line_count = 1, .span = .{ .raw_start = 2 + first.len, .raw_end = 2 + first.len + second.len } });
+
+    const cases = [_][]const u8{
+        "",
+        " \t\r\n",
+        " " ++ first ++ " ",
+        " " ++ first ++ " " ++ second,
+        "a",
+        // A typed lookalike is text, not a paste.
+        " [Pasted text #1, 9 lines]",
+    };
+    for (cases) |text| {
+        const result = try expand(alloc, text, blocks.items);
+        defer if (result.owned) alloc.free(result.text);
+        const blank = std.mem.trim(u8, result.text, " \t\r\n").len == 0;
+        try std.testing.expectEqual(blank, expandsToBlank(text, blocks.items));
+    }
+    try std.testing.expect(expandsToBlank(" " ++ first ++ " ", blocks.items));
+    try std.testing.expect(!expandsToBlank(" " ++ first ++ " " ++ second, blocks.items));
 }

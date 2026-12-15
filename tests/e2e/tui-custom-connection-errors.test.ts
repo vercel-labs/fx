@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { createConfiguredProviderFixture as fixture } from "./fixtures/chat-completions";
+import { completion, createConfiguredProviderFixture as fixture, neverAnswers } from "./fixtures/chat-completions";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
-import { TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { FAKE_GATEWAY_MODEL, TmuxSession, startFakeGateway, tmuxAvailable, shellQuote } from "./tmux-helpers";
 
 // The TUI reports a custom connection's wrong settings the way `fx ask` does:
 // the file, the setting's path, and what to do
@@ -19,6 +22,85 @@ async function waitForExit(tui: TmuxSession, message: string): Promise<string> {
   }
   return screen;
 }
+
+// A refused FX_GATEWAY_BASE_URL is named at startup as a warning note, and the TUI still opens. Every gateway
+// override points at the fake gateway or at a closed port, so no request leaves the machine.
+describe("TUI gateway base URL", () => {
+  function tuiEnv(
+    home: string,
+    gateway: ReturnType<typeof startFakeGateway>,
+    base: string | undefined,
+  ): Record<string, string | undefined> {
+    return {
+      HOME: home,
+      AI_GATEWAY_API_KEY: "fake-tui-gateway-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_PERMISSION_MODE: "auto",
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_GATEWAY_BASE_URL: base,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+    };
+  }
+
+  async function withHome(run: (home: string, gateway: ReturnType<typeof startFakeGateway>, workspace: string) => Promise<void>) {
+    const home = mkdtempSync(join(tmpdir(), "fx-tui-gateway-"));
+    const workspace = join(home, "workspace");
+    mkdirSync(workspace);
+    const gateway = startFakeGateway([]);
+    try {
+      await run(home, gateway, workspace);
+    } finally {
+      gateway.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  test.skipIf(!tmuxAvailable())("a refused FX_GATEWAY_BASE_URL is named at startup, and the TUI still opens", async () => {
+    await withHome(async (home, gateway, workspace) => {
+      let tui: TmuxSession | null = null;
+      try {
+        // The warning hides user info and credential values, and shows the rest of the URL.
+        const value = "https://user:tok_test_W0@example.com/v1?q=zig&token=tok_test_W1";
+        tui = await TmuxSession.create({ cwd: workspace, env: tuiEnv(home, gateway, value), width: 240, height: 30 });
+        await tui.waitForText(
+          "FX_GATEWAY_BASE_URL=https://[redacted]@example.com/v1?q=zig&token=[redacted] is ignored: it is not an http:// address",
+          20000,
+        );
+        await tui.waitForComposer(15000);
+        expect(await tui.captureFullScrollback()).not.toContain("tok_test_");
+      } finally {
+        await tui?.kill();
+      }
+    });
+  }, 60000);
+
+  async function expectNoGatewayWarning(base: (gateway: ReturnType<typeof startFakeGateway>) => string | undefined) {
+    await withHome(async (home, gateway, workspace) => {
+      let tui: TmuxSession | null = null;
+      try {
+        tui = await TmuxSession.create({ cwd: workspace, env: tuiEnv(home, gateway, base(gateway)), width: 240, height: 30 });
+        await tui.waitForComposer(15000);
+        expect(await tui.captureFullScrollback()).not.toContain("FX_GATEWAY_BASE_URL=");
+      } finally {
+        await tui?.kill();
+      }
+    });
+  }
+
+  test.skipIf(!tmuxAvailable())("a loopback FX_GATEWAY_BASE_URL shows no gateway warning at startup", async () => {
+    await expectNoGatewayWarning((gateway) => gateway.baseUrl);
+  }, 60000);
+
+  test.skipIf(!tmuxAvailable())("an unset FX_GATEWAY_BASE_URL shows no gateway warning at startup", async () => {
+    await expectNoGatewayWarning(() => undefined);
+  }, 60000);
+});
 
 describe("TUI custom connection errors", () => {
   test.skipIf(!tmuxAvailable())("startup with a refused setting names the setting and what to do", async () => {
@@ -61,11 +143,11 @@ describe("TUI custom connection errors", () => {
   // first frame; a changed or removed one stops fx with what to do.
   test.skipIf(!tmuxAvailable()).each([
     ["changed its protocol", (f: ReturnType<typeof fixture>) => { f.settings.providers.local.protocol = "anthropic-messages"; },
-      "fx: This session's custom connection changed in ~/.fx/settings.json after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session."],
+      "fx: This session's custom connection changed in ~/.fx/settings.json or its mod after the session was saved: its protocol, base_url, or auth. Change it back, or start a new session."],
     ["was removed", (f: ReturnType<typeof fixture>) => {
       delete (f.settings.providers as Record<string, unknown>).local;
       (f.settings as Record<string, unknown>).provider = "remote";
-    }, "fx: This session's custom connection is no longer in ~/.fx/settings.json. Add it back, or start a new session."],
+    }, "fx: This session's custom connection is no longer in ~/.fx/settings.json or an installed mod. Add it back, or start a new session."],
   ] as const)("resume: a session whose connection %s says so before the first frame", async (_name, edit, message) => {
     const f = fixture();
     let tui: TmuxSession | null = null;
@@ -75,7 +157,7 @@ describe("TUI custom connection errors", () => {
       const session = JSON.parse(first.stdout).session_id;
       edit(f);
       f.save();
-      tui = await TmuxSession.create({ cmd: `${FX_BIN} --resume ${session}`, cwd: f.workspace, env: f.env, width: 200, height: 20, remainOnExit: true });
+      tui = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${session}`, cwd: f.workspace, env: f.env, width: 200, height: 20, remainOnExit: true });
       expect(await waitForExit(tui, message)).toContain(message);
       expect(tui.recordedExitStatus()).toBe(1);
       expect(f.requests).toHaveLength(1);
@@ -98,13 +180,36 @@ describe("TUI custom connection errors", () => {
       await tui.sendText("/resume");
       // The only saved session is selected, so Enter opens it.
       await tui.sendKeys("Enter");
-      await tui.waitForText("This session's custom connection changed in ~/.fx/settings.json after the session was saved", 15000);
+      await tui.waitForText("This session's custom connection changed in ~/.fx/settings.json or its mod after the session was saved", 15000);
       expect(f.requests).toHaveLength(1);
     } finally {
       await tui?.kill();
       f.close();
     }
   }, 50000);
+
+  // The TUI keeps retrying a connection that stays silent, so its retry
+  // status, not a final failure, says which setting to raise.
+  test.skipIf(!tmuxAvailable())("a first response that never comes names the connection and its setting in the retry status", async () => {
+    const f = fixture(() => neverAnswers());
+    let tui: TmuxSession | null = null;
+    try {
+      f.settings.providers.local.timeouts = { first_response_ms: 500 };
+      f.save();
+      tui = await TmuxSession.create({ cwd: f.workspace, env: f.env, width: 200, height: 30 });
+      await tui.waitForComposer(15000);
+      await tui.sendText("hello");
+      await tui.sendKeys("Enter");
+      await tui.waitForText(/⚠ local did not send a first response within 500 ms; raise timeouts\.first_response_ms · retrying in \d+s \(try \d+\)/, 20000);
+      // A narrow row wraps the status and keeps all of it.
+      await tui.resizeWindow(60, 30);
+      await tui.waitForText(/⚠ local did not send a first response within 500 ms; raise\s*\n\s*timeouts\.first_response_ms · retrying in \d+s \(try \d+\)/, 20000);
+      expect(f.requests.length).toBeGreaterThan(0);
+    } finally {
+      await tui?.kill();
+      f.close();
+    }
+  }, 60000);
 
   test.skipIf(!tmuxAvailable())("a connection changed during a session says so on the next turn, without offering a retry", async () => {
     const f = fixture();
@@ -119,7 +224,7 @@ describe("TUI custom connection errors", () => {
       f.save();
       await tui.sendText("second turn");
       await tui.sendKeys("Enter");
-      const screen = await tui.waitForText("This session's custom connection changed in ~/.fx/settings.json after the session was saved", 15000);
+      const screen = await tui.waitForText("This session's custom connection changed in ~/.fx/settings.json or its mod after the session was saved", 15000);
       expect(screen).not.toContain("press enter to retry");
       expect(f.requests).toHaveLength(1);
     } finally {
@@ -127,4 +232,60 @@ describe("TUI custom connection errors", () => {
       f.close();
     }
   }, 50000);
+});
+
+// A custom connection's reply can name another model. The TUI shows the
+// notice once per session, under its own topic. The notice is a reply's
+// finding, not a settings error, so it is covered here with the other
+// custom-connection TUI checks.
+describe("TUI custom connection served model", () => {
+  const notice = `requested model "local-model", but the server answered with "served-model-AAA"`;
+
+  test.skipIf(!tmuxAvailable())("a reply naming another model shows the notice once, under the served model topic", async () => {
+    let calls = 0;
+    const f = fixture(() => completion("served-model-AAA", `reply ${++calls}`));
+    let tui: TmuxSession | null = null;
+    try {
+      tui = await TmuxSession.create({ cwd: f.workspace, env: f.env, width: 200, height: 40 });
+      await tui.waitForComposer(15000);
+      await tui.sendText("hello");
+      await tui.sendKeys("Enter");
+      await tui.waitForReplyAndTurnEnd("reply 1", 20000);
+      const first = await tui.captureFullScrollback();
+      expect(first.split("\n").find(line => line.includes(notice))).toContain("served model");
+
+      await tui.sendText("again");
+      await tui.sendKeys("Enter");
+      await tui.waitForReplyAndTurnEnd("reply 2", 20000);
+      const second = await tui.captureFullScrollback();
+      expect(second.split(notice).length - 1).toBe(1);
+      expect(f.requests).toHaveLength(2);
+    } finally {
+      await tui?.kill();
+      f.close();
+    }
+  }, 60000);
+
+  // The session's saved model calls already showed the notice.
+  test.skipIf(!tmuxAvailable())("a resumed session does not show the notice again", async () => {
+    let calls = 0;
+    const f = fixture(() => completion("served-model-AAA", `reply ${++calls}`));
+    let tui: TmuxSession | null = null;
+    try {
+      const first = await runFx(["ask", "--json", "first turn"], { cwd: f.workspace, env: f.env, timeoutMs: 15000 });
+      if (first.code !== 0) throw new Error(first.stdout + first.stderr);
+      expect(first.stderr.split(notice).length - 1).toBe(1);
+      const session = JSON.parse(first.stdout).session_id;
+      tui = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${session}`, cwd: f.workspace, env: f.env, width: 200, height: 40 });
+      await tui.waitForComposer(15000);
+      await tui.sendText("again");
+      await tui.sendKeys("Enter");
+      await tui.waitForReplyAndTurnEnd("reply 2", 20000);
+      expect(await tui.captureFullScrollback()).not.toContain(notice);
+      expect(f.requests).toHaveLength(2);
+    } finally {
+      await tui?.kill();
+      f.close();
+    }
+  }, 60000);
 });

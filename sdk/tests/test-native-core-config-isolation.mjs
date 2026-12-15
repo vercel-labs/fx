@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { strict as assert } from "node:assert";
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -14,8 +14,12 @@ const processWorkspace = await mkdtemp(join(tmpdir(), "libfx-process-workspace-"
 const runtimeHome = await mkdtemp(join(tmpdir(), "libfx-runtime-home-"));
 const runtimeWorkspace = await mkdtemp(join(tmpdir(), "libfx-runtime-workspace-"));
 const projectMcpMarker = join(runtimeWorkspace, "project-mcp-launched");
-await writeFile(join(processWorkspace, ".fx.json"), `${JSON.stringify({ context: false })}\n`);
-await writeFile(join(runtimeWorkspace, ".fx.json"), `${JSON.stringify({ context: true })}\n`);
+// Gateway routing in every settings file fx acp reads, which libfx reads none of.
+const routing = { provider_order: ["azure"], provider_strict: true };
+await writeFile(join(processWorkspace, ".fx.json"), `${JSON.stringify({ context: false, ...routing })}\n`);
+await writeFile(join(runtimeWorkspace, ".fx.json"), `${JSON.stringify({ context: true, ...routing })}\n`);
+await mkdir(join(runtimeHome, ".fx"));
+await writeFile(join(runtimeHome, ".fx", "settings.json"), `${JSON.stringify({ ...routing, review_model: "openai/test-review-model" })}\n`);
 await writeFile(join(runtimeWorkspace, "AGENTS.md"), `# Context\n\n${workspaceMarker}\n`);
 await writeFile(join(runtimeWorkspace, ".mcp.json"), `${JSON.stringify({
   mcpServers: {
@@ -27,6 +31,7 @@ await writeFile(join(runtimeWorkspace, ".mcp.json"), `${JSON.stringify({
 })}\n`);
 
 let requestBody = "";
+const chatBodies = [];
 let unexpectedRequests = 0;
 const server = createServer((request, response) => {
   if (request.method !== "POST") {
@@ -35,9 +40,14 @@ const server = createServer((request, response) => {
     response.writeHead(404).end();
     return;
   }
+  let body = "";
   request.setEncoding("utf8");
-  request.on("data", (chunk) => { requestBody += chunk; });
+  request.on("data", (chunk) => {
+    requestBody += chunk;
+    body += chunk;
+  });
   request.on("end", () => {
+    chatBodies.push(body);
     response.writeHead(200, { "content-type": "text/event-stream" });
     response.write('data: {"type":"text-delta","delta":"isolated"}\n\n');
     response.write('data: {"type":"finish","finishReason":{"unified":"stop","raw":"stop"},"usage":{"inputTokens":{"total":1},"outputTokens":{"total":1}},"providerMetadata":{"gateway":{"generationId":"gen_01ARZ3NDEKTSV4RRFFQ69G5FAV"}}}\n\n');
@@ -83,10 +93,16 @@ try {
   await turn.result;
   assert.match(requestBody, new RegExp(marker), "native startup omitted explicit host instructions");
   assert.doesNotMatch(requestBody, new RegExp(workspaceMarker), "minimal kernel scanned workspace context");
+  assert.ok(chatBodies.length > 0, "the prompt sent no model request");
+  for (const body of chatBodies) {
+    const gateway = JSON.parse(body).providerOptions?.gateway ?? {};
+    assert.equal(gateway.order, undefined, "minimal kernel sent a provider order from a settings file");
+    assert.equal(gateway.only, undefined, "minimal kernel sent a strict provider list from a settings file");
+  }
   await new Promise((resolveWait) => setTimeout(resolveWait, 100));
   assert.equal(await agent.close(), undefined);
   assert.equal(unexpectedRequests, 0, "kernel must not perform native billing lookups outside host fetch");
-  console.log("native config isolation passed: explicit instructions, no workspace scan, and no native billing lookup");
+  console.log("native config isolation passed: explicit instructions, no workspace scan, no settings routing, and no native billing lookup");
 } finally {
   await agent?.close();
   if (previousGatewayBase === undefined) delete process.env.FX_GATEWAY_BASE_URL;

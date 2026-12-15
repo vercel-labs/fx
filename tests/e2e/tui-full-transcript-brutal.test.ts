@@ -25,8 +25,12 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  turnSettled,
+  shellQuote,
 } from "./tmux-helpers";
-import { stdoutFrames } from "./render-lab/tape";
+import { bunSpawnFx } from "./fx-spawn";
+import { readWholeStdoutFrames } from "./render-lab/tape";
+import { writtenBytesHolding } from "./tape-writes";
 import { logLines, savedSessionIds, storeRoot } from "./saved-sessions";
 
 const TIMEOUT = 30_000;
@@ -409,19 +413,21 @@ done
   return { paths, gateway, totalTools };
 }
 
+/// The first capture of the pane's scrollback that holds every marker.
 async function waitForScrollback(
   session: TmuxSession,
-  marker: string,
+  marker: string | string[],
   timeout = TIMEOUT,
 ): Promise<string> {
+  const markers = typeof marker === "string" ? [marker] : marker;
   const deadline = Date.now() + timeout;
   let latest = "";
   while (Date.now() < deadline) {
     latest = await session.captureFullScrollback();
-    if (latest.includes(marker)) return latest;
+    if (markers.every((needle) => latest.includes(needle))) return latest;
     await Bun.sleep(100);
   }
-  throw new Error(`Timed out waiting for ${marker}.\nScrollback:\n${latest}`);
+  throw new Error(`Timed out waiting for ${markers.join(" and ")}.\nScrollback:\n${latest}`);
 }
 
 async function waitForMode(
@@ -457,6 +463,52 @@ async function waitForTraceAfter(
   );
 }
 
+/// Waits for the resumed fill to write its last owed row after `startByte`:
+/// a stable commit whose history offset reached its viewport offset. Each
+/// frame that writes rows asks for the next, so the fill ends with no key.
+async function waitForResumedFillDone(tracePath: string, startByte: number): Promise<void> {
+  const commit = /transcript_transition_commit state=stable [^\n]* visual_offset=(\d+) history_visual_offset=(\d+)/g;
+  const deadline = Date.now() + TIMEOUT * 2;
+  let last = "none";
+  while (Date.now() < deadline) {
+    const appended = readFileSync(tracePath).subarray(startByte).toString("utf8");
+    for (const match of appended.matchAll(commit)) {
+      if (match[1] === match[2]) return;
+      last = match[0];
+    }
+    await sleep(25);
+  }
+  throw new Error(`Timed out waiting for the resumed fill to write every owed row; last commit: ${last}`);
+}
+
+/// The resumed fill frames fx committed between its read of Ctrl+O and the
+/// open of the full transcript, in trace text that starts before the key was
+/// sent. A fill frame is a commit that wrote history rows, so its
+/// `history_visual_offset` passed the one before it; a frame drawn for the
+/// footer commits too, but writes none. fx traces its read of Ctrl+O as the
+/// open request. Fill frames that commit before that line ran before fx read
+/// the key, which tmux can deliver late. A pending open pauses the fill, so at
+/// most the frame already asked for commits after the read: the one whose
+/// damage the open waits for. Counting stops at the open, so a frame of the
+/// open screen never counts. With no commit before the read in `trace`, the
+/// first commit after it counts.
+function fillCommitsAfterKeyRead(trace: string): number {
+  const keyRead = trace.search(/open_request state=(?:ready|pending)/);
+  expect(keyRead).toBeGreaterThanOrEqual(0);
+  const opened = trace.indexOf("depth_transition from=inline to=full route=root trigger=ctrl_o", keyRead);
+  expect(opened).toBeGreaterThan(keyRead);
+  const commit = /transcript_transition_commit state=stable [^\n]*history_visual_offset=(\d+)/g;
+  let history = -1;
+  for (const match of trace.slice(0, keyRead).matchAll(commit)) history = Number(match[1]);
+  let fills = 0;
+  for (const match of trace.slice(keyRead, opened).matchAll(commit)) {
+    const next = Number(match[1]);
+    if (next > history) fills += 1;
+    history = next;
+  }
+  return fills;
+}
+
 async function waitForCommittedFrameAfter(
   tracePath: string,
   startByte: number,
@@ -480,16 +532,7 @@ async function waitForCommittedFrameAfter(
 }
 
 async function terminalOutputBytes(tapePath: string): Promise<number> {
-  const deadline = Date.now() + TIMEOUT;
-  while (true) {
-    try {
-      return stdoutFrames(tapePath).reduce((bytes, frame) => bytes + frame.payload.length, 0);
-    } catch (error) {
-      if (!(error instanceof Error) ||
-        !error.message.startsWith("truncated tape frame") || Date.now() >= deadline) throw error;
-      await sleep(25);
-    }
-  }
+  return (await readWholeStdoutFrames(tapePath, TIMEOUT)).reduce((bytes, frame) => bytes + frame.payload.length, 0);
 }
 
 async function measurePrimaryResize(
@@ -640,13 +683,13 @@ async function timeTransition(
 }
 
 function fxProcessId(session: TmuxSession): number {
-  const tty = execFileSync(
-    "tmux",
+  const tty = session.run(
     ["display-message", "-t", session.name, "-p", "#{pane_tty}"],
     { encoding: "utf8" },
   ).trim().replace(/^\/dev\//, "");
   const rows = execFileSync("ps", ["-t", tty, "-o", "pid=,comm="], {
     encoding: "utf8",
+    timeout: 10_000,
   }).trim().split("\n");
   const pid = findFxProcessId(rows);
   if (pid !== undefined) return pid;
@@ -673,6 +716,7 @@ test("fx process discovery accepts basename and path process names", () => {
 function residentKib(pid: number): number {
   const value = execFileSync("ps", ["-o", "rss=", "-p", String(pid)], {
     encoding: "utf8",
+    timeout: 10_000,
   }).trim();
   const parsed = Number.parseInt(value, 10);
   if (!Number.isFinite(parsed)) throw new Error(`Invalid RSS for pid ${pid}: ${value}`);
@@ -953,7 +997,7 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
   let passed = false;
   try {
     session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: realpathSync(paths.workspace),
       env: {
         ...gatewayEnv(paths.home, gateway),
@@ -975,6 +1019,7 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
       HISTORY_DONE,
       config.historyTimeoutMs ?? TIMEOUT * 4,
     );
+    await session.waitForPane(turnSettled, TIMEOUT);
     // Held transcript rows settle into native scrollback on the frames
     // right after the answer completes; wait for the settled markers
     // instead of asserting one racy snapshot.
@@ -1137,6 +1182,8 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
     writeMetrics();
     const finalScrollback = await waitForScrollback(session, LIVE_DONE, TIMEOUT * 2);
     expect(finalScrollback).toContain(LIVE_DONE);
+    // The reply's words show before its turn is saved.
+    await session.waitForPane(() => committedAssistantOccurrences(paths.home, LIVE_DONE) > 0, TIMEOUT * 2);
     // Terminal reset may duplicate a visible line in tmux; durable state must not.
     expect(committedAssistantOccurrences(paths.home, LIVE_DONE)).toBe(1);
     if ((config.settledCycles ?? 0) > 0) {
@@ -1168,9 +1215,16 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
       expect(profile).toContain("Call graph:");
     }
 
-    const altStats = alternateScreenStats(readFileSync(paths.tapePath));
+    // fx records a write after the terminal takes it, so the tape can still
+    // lack the last leave the screen already showed.
+    // Each cycle, settled ones too, opens the view once.
+    const viewerCycles = config.cycles + (config.settledCycles ?? 0);
+    const altStats = alternateScreenStats(await writtenBytesHolding(paths.tapePath, "every cycle's alternate screen and its leave", (bytes) => {
+      const stats = alternateScreenStats(bytes);
+      return stats.enters >= viewerCycles && stats.depth === 0;
+    }, TIMEOUT));
     expect(altStats.maximumDepth).toBe(1);
-    expect(altStats.enters).toBeGreaterThanOrEqual(config.cycles);
+    expect(altStats.enters).toBeGreaterThanOrEqual(viewerCycles);
     expect(altStats.leaves).toBe(altStats.enters);
     expect(altStats.depth).toBe(0);
     expect(readFileSync(paths.stderrPath, "utf8")).toBe("");
@@ -1210,13 +1264,13 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
     if (config.resumeCycles > 0) {
       resumedGateway = startFakeGateway([]);
       session = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume last`,
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
         cwd: realpathSync(paths.workspace),
         env: {
           ...gatewayEnv(paths.home, resumedGateway),
           FX_TRACE_LOG: paths.resumedTracePath,
           FX_TRACE_SCOPES:
-            "full_transcript_cache,full_transcript,scroll,frame_render,terminal_diff,frame_schedule,frame_plan,resize",
+            "full_transcript_cache,full_transcript,scroll,frame_render,terminal_diff,frame_schedule,frame_plan,resize,session",
         },
         stderrPath: paths.resumedStderrPath,
         width: 96,
@@ -1224,8 +1278,10 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
         minimumHistoryLines: config.minimumHistoryLines ?? 50_000,
         startupWaitMs: 0,
       });
+      // The resumed flow's first frame shows the live view and owes the
+      // history, which the next frames write a slice at a time.
       await waitForTraceAfter(paths.resumedTracePath, 0, [
-        "transcript_transition_commit state=recovering",
+        "unwritten flow owed rows=",
       ]);
       const resumeTraceStart = traceSize(paths.resumedTracePath);
       const resumeInputStarted = performance.now();
@@ -1237,9 +1293,7 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
           "depth_transition from=inline to=full route=root trigger=ctrl_o",
         ],
       );
-      expect(resumeInputTrace).not.toContain(
-        "transcript_transition_commit state=stable",
-      );
+      expect(fillCommitsAfterKeyRead(resumeInputTrace)).toBeLessThanOrEqual(1);
       await waitForMode(session, "full", RESUME_DRAFT);
       expect(performance.now() - resumeInputStarted).toBeLessThan(
         INPUT_SANITY_BUDGET_MS,
@@ -1312,7 +1366,7 @@ test.skipIf(!tmuxAvailable())(
     let active: TmuxSession | null = null;
     try {
       active = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: paths.workspace,
         env: { ...gatewayEnv(paths.home, savedGateway), FX_RECORD: paths.tapePath },
         stderrPath: paths.stderrPath,
@@ -1321,7 +1375,7 @@ test.skipIf(!tmuxAvailable())(
       });
       await active.waitForComposer(TIMEOUT);
       await active.sendText("Read saved.txt completely.");
-      await active.waitForText("Saved read complete.", TIMEOUT);
+      await active.waitForReplyAndTurnEnd("Saved read complete.", TIMEOUT);
       for (const width of [100, 80]) {
         await active.resizeWindow(width, 32);
         await active.sendHexBytes(CTRL_O);
@@ -1377,7 +1431,7 @@ test.skipIf(!tmuxAvailable())(
     let active: TmuxSession | null = null;
     try {
       active = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: realpathSync(paths.workspace),
         env: gatewayEnv(paths.home, tallGateway),
         stderrPath: paths.stderrPath,
@@ -1387,7 +1441,7 @@ test.skipIf(!tmuxAvailable())(
       });
       await active.waitForComposer(TIMEOUT);
       await active.sendText("Build a tall transcript.");
-      await active.waitForText(tallTail, TIMEOUT);
+      await active.waitForReplyAndTurnEnd(tallTail, TIMEOUT);
       await active.sendHexBytes(CTRL_O);
       const full = await active.waitForText(FULL_FOOTER, TIMEOUT);
       const rows = full.split("\n");
@@ -1409,6 +1463,59 @@ test.skipIf(!tmuxAvailable())(
   60_000,
 );
 
+// The full transcript covers the composer, so a click where the composer was
+// is not on the composer, and moves no caret behind the screen.
+test.skipIf(!tmuxAvailable())(
+  "a click on the old composer row behind Ctrl-O moves no caret in the draft",
+  async () => {
+    const paths = makeRoot("click-behind");
+    mkdirSync(join(paths.home, ".fx"), { recursive: true });
+    mkdirSync(paths.workspace);
+    writeFileSync(paths.stderrPath, "");
+    const gateway = startFakeGateway([fakeGatewayFinalText("CLICK_BEHIND_DONE")]);
+    const draft = "CLICK_BEHIND_DRAFT";
+    let session: TmuxSession | null = null;
+    try {
+      session = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: paths.workspace,
+        env: { ...gatewayEnv(paths.home, gateway), FX_TRACE_LOG: paths.tracePath, FX_TRACE_SCOPES: "input" },
+        stderrPath: paths.stderrPath,
+        width: 80,
+        height: 24,
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("CLICK_BEHIND_PROMPT");
+      await session.waitForReplyAndTurnEnd("CLICK_BEHIND_DONE", TIMEOUT);
+      await session.sendLiteralText(draft);
+      await waitForMode(session, "main", draft);
+      // Rows count from 1 at the top; column 3 is the draft's first character.
+      const composerRow = (await session.capturePaneGrid()).findLastIndex((line) => line.startsWith(`┃ ${draft}`)) + 1;
+      expect(composerRow).toBeGreaterThan(0);
+
+      await session.sendHexBytes(CTRL_O);
+      await waitForMode(session, "full", draft);
+      const click = `\x1b[<0;3;${composerRow}M\x1b[<0;3;${composerRow}m`;
+      await session.sendHexBytes(Array.from(Buffer.from(click), (b) => b.toString(16).padStart(2, "0")));
+      await session.sendKeys("Escape");
+      await waitForMode(session, "main", draft);
+      await session.sendLiteralText("Z");
+
+      const typed = await session.waitForPane((pane) => composerContains(pane, "Z"), TIMEOUT);
+      const composer = typed.split("\n").findLast((line) => line.startsWith("┃ ") && line.includes("Z"));
+      expect(composer?.trimEnd()).toBe(`┃ ${draft}Z`);
+      expect(readFileSync(paths.tracePath, "utf8")).toContain("composer press ignored reason=alternate_screen");
+      expect(session.isAlive()).toBe(true);
+      expect(readFileSync(paths.stderrPath, "utf8")).toBe("");
+    } finally {
+      await session?.kill();
+      gateway.stop();
+      rmSync(paths.root, { recursive: true, force: true });
+    }
+  },
+  60_000,
+);
+
 test.skipIf(!tmuxAvailable())(
   "Ctrl-O resized close preserves long history within ordinary resize cost",
   async () => {
@@ -1424,7 +1531,7 @@ test.skipIf(!tmuxAvailable())(
     let passed = false;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: paths.workspace,
         env: {
           ...gatewayEnv(paths.home, gateway),
@@ -1517,6 +1624,94 @@ test.skipIf(!tmuxAvailable())(
       cycles: 20,
       resumeCycles: 4,
     });
+  },
+  240_000,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "Ctrl-O on a resumed big transcript commits at most one fill frame after fx reads the key",
+  async () => {
+    // Ninety six tools and four thousand chat lines, saved by one `fx ask`:
+    // the full transcript's page takes longer to build than a fill frame.
+    const config: StressConfig = {
+      label: "resume-open",
+      batches: 8,
+      toolsPerBatch: 12,
+      chatLinesPerBatch: 500,
+      fileLines: 400,
+      liveLines: 0,
+      cycles: 0,
+      resumeCycles: 0,
+    };
+    const { paths, gateway } = prepareFixture(config);
+    let resumedGateway: ReturnType<typeof startFakeGateway> | null = null;
+    let session: TmuxSession | null = null;
+    let passed = false;
+    try {
+      const seed = bunSpawnFx(["ask", "--json", "Build the prepared mixed history."], {
+        cwd: realpathSync(paths.workspace),
+        env: gatewayEnv(paths.home, gateway),
+        keepCredentials: true,
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [seedCode, seedStderr] = await Promise.all([seed.exited, new Response(seed.stderr).text()]);
+      expect(seedCode, seedStderr).toBe(0);
+      resumedGateway = startFakeGateway([]);
+      // The default history slice, and a small one whose frames are many and
+      // quick, as a busy fill's are.
+      for (const sliceBytes of [undefined, 2048]) {
+        writeFileSync(paths.resumedTracePath, "");
+        session = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} --resume last`,
+          cwd: realpathSync(paths.workspace),
+          env: {
+            ...gatewayEnv(paths.home, resumedGateway),
+            FX_TRACE_LOG: paths.resumedTracePath,
+            FX_TRACE_SCOPES:
+              "full_transcript_cache,full_transcript,scroll,frame_render,terminal_diff,frame_schedule,frame_plan,resize,session",
+            ...(sliceBytes === undefined ? {} : { FX_TEST_HISTORY_SLICE_BYTES: String(sliceBytes) }),
+          },
+          stderrPath: paths.resumedStderrPath,
+          width: 96,
+          height: 28,
+          minimumHistoryLines: 50_000,
+          startupWaitMs: 0,
+        });
+        await waitForTraceAfter(paths.resumedTracePath, 0, ["unwritten flow owed rows="]);
+        const traceStart = traceSize(paths.resumedTracePath);
+        session.sendKeysImmediate(["C-o"]);
+        const trace = await waitForTraceAfter(paths.resumedTracePath, traceStart, [
+          "depth_transition from=inline to=full route=root trigger=ctrl_o",
+        ]);
+        expect(fillCommitsAfterKeyRead(trace), `slice bytes ${sliceBytes ?? "default"}`).toBeLessThanOrEqual(1);
+        await session.waitForPane((pane) => pane.includes(FULL_FOOTER), TIMEOUT);
+        // Closing the screen lets the fill write the rest, the oldest row too,
+        // with no key. A fill frame writes its rows over the screen before it
+        // draws the live view again, so one capture can land inside a frame:
+        // wait for the commit of the last owed row, then for a capture that
+        // holds both ends of the history.
+        await session.sendKeys("Escape");
+        await session.waitForComposer(TIMEOUT);
+        await waitForResumedFillDone(paths.resumedTracePath, traceStart);
+        const history = await waitForScrollback(session, [firstChatMarker(config), HISTORY_DONE], TIMEOUT * 2);
+        expect(countOccurrences(history, HISTORY_DONE)).toBe(1);
+        expect(readFileSync(paths.resumedStderrPath, "utf8")).toBe("");
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+        await session.kill();
+        session = null;
+      }
+      expect(resumedGateway.requests).toHaveLength(0);
+      passed = true;
+    } finally {
+      await session?.kill();
+      resumedGateway?.stop();
+      gateway.stop();
+      if (passed) rmSync(paths.root, { recursive: true, force: true });
+      else console.error(`retained resumed Ctrl-O artifacts at ${paths.root}`);
+    }
   },
   240_000,
 );

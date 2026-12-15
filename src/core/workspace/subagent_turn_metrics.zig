@@ -380,28 +380,41 @@ test "turns recorded from many threads stay bounded and each end lands on its st
             }
         }
     };
+    // The reader's buffer has one slot past the ring, so a ring that held
+    // more than its capacity shows it.
     const Reader = struct {
         fn run(done: *std.atomic.Value(bool), errors: *std.atomic.Value(u32), out: []Turn) void {
             while (!done.load(.acquire)) {
                 const n = snapshot(out);
                 if (n > ring_capacity) _ = errors.fetchAdd(1, .monotonic);
-                for (out[0..n]) |*turn| {
+                for (out[0..@min(n, ring_capacity)]) |*turn| {
                     if (!turnIsWhole(turn)) _ = errors.fetchAdd(1, .monotonic);
                 }
             }
         }
     };
 
-    const out = try testing.allocator.alloc(Turn, ring_capacity);
+    const out = try testing.allocator.alloc(Turn, ring_capacity + 1);
     defer testing.allocator.free(out);
     var done = std.atomic.Value(bool).init(false);
     var errors = std.atomic.Value(u32).init(0);
-    const reader = try std.Thread.spawn(.{}, Reader.run, .{ &done, &errors, out });
     var threads: [thread_count]std.Thread = undefined;
-    for (&threads, 0..) |*thread, index| thread.* = try std.Thread.spawn(.{}, Worker.run, .{@as(u64, index)});
-    for (threads) |thread| thread.join();
-    done.store(true, .release);
-    reader.join();
+    // Every thread joins once when this block ends, so a failing assertion
+    // below cannot join one twice. The reader's defer runs after the workers'
+    // because it is registered first, and it sets `done` before it joins.
+    {
+        const reader = try std.Thread.spawn(.{}, Reader.run, .{ &done, &errors, out });
+        defer {
+            done.store(true, .release);
+            reader.join();
+        }
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&threads, 0..) |*thread, index| {
+            thread.* = try std.Thread.spawn(.{}, Worker.run, .{@as(u64, index)});
+            started += 1;
+        }
+    }
 
     try testing.expectEqual(@as(u32, 0), errors.load(.monotonic));
     try testing.expectEqual(@as(u64, thread_count * per_thread), totalTurns());

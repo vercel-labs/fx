@@ -13,8 +13,8 @@ found=0
 if [ -d "$reports" ]; then
   for report in "$reports"/fx-*.ips "$reports"/fx-*.crash; do
     [ -f "$report" ] || continue
-    mkdir -p "$dest"
-    cp -p "$report" "$dest/"
+    mkdir -p -- "$dest"
+    cp -p -- "$report" "$dest/"
     found=$((found + 1))
   done
 fi

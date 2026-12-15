@@ -2,6 +2,7 @@
 // ChatGPT plan's credentials are checked and refreshed, and the headers that
 // carry them. `subscription.js` adds them at the fetch edge. TLA+ model:
 // `tests/tla/sdk/ProviderAuth.tla`.
+import { hostFetch } from "./oauth.js";
 import { normalizeCredentials } from "./subscription.js";
 
 export const chatgptIssuer = "https://auth.openai.com";
@@ -32,8 +33,7 @@ export function normalizeChatgptCredentials(value) {
  */
 export async function refreshChatgptCredentials(credentials, { fetch, signal } = {}) {
   if (credentials.refreshToken === undefined) throw new TypeError("ChatGPT credentials have no refreshToken");
-  const doFetch = fetch ?? globalThis.fetch?.bind(globalThis);
-  const response = await doFetch(`${chatgptIssuer}/oauth/token`, {
+  const response = await hostFetch(fetch)(`${chatgptIssuer}/oauth/token`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ client_id: chatgptClientId, grant_type: "refresh_token", refresh_token: credentials.refreshToken }),

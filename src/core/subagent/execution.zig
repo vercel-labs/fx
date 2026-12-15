@@ -1,11 +1,12 @@
+const builtin = @import("builtin");
 const std = @import("std");
 const managed_execution = @import("../execution/managed_execution.zig");
 const bash_session = @import("../bash_session/bash_session.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const permission_prompter = @import("../permissions/permission_prompter.zig");
+const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const runtime_deps = @import("../agent/runtime/deps.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
-const agents = @import("../agents/agents.zig");
 const authority_mod = @import("authority.zig");
 const approval_registry_mod = @import("approval_registry.zig");
 const child_state = @import("child_state.zig");
@@ -17,33 +18,47 @@ const session = @import("../session/session.zig");
 const session_adapter = @import("../session/session_adapter.zig");
 const turn_capture = @import("../workspace/turn_capture.zig");
 const session_child_store = @import("../session/session_child_store.zig");
-const session_codec = @import("../session/session_codec.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
-const session_store = @import("../session/session_store.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
-const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
-const mcp_access = @import("../mcp/access_policy.zig");
 const types = @import("../shared/types.zig");
 const history_range = @import("../shared/history_range.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The MCP view a subagent may use now, taken from its freshly resolved live
-/// authority, which this consumes. The subagent engine and child agents both
-/// use it.
-pub fn liveMcpViewFrom(
+/// What a child reads when its approval request could not be announced.
+const unannounced_approval_feedback = "fx could not tell your parent about this request, so it was refused.";
+
+/// What a child reads when fx could not hold the request for an answer.
+const unheld_approval_feedback = "fx could not hold this request for your parent's answer, so it was refused.";
+
+/// What a child reads when the approval screen for its request could not
+/// open, so fx denied the request without asking (`failApprovalScreen` in
+/// `src/core/app/app_render_runtime.zig`).
+pub const unshown_approval_feedback = "fx could not show this request, so it was refused.";
+
+/// The permission mode child `child_id`'s tool calls are decided in now, as
+/// `resolveLiveToolActionFor` resolves it, so its hooks report the mode its
+/// actions run under. Keeps nothing in `alloc`.
+pub fn livePermissionModeFor(
+    resolver: *authority_mod.Resolver,
+    child_id: []const u8,
+    user_mode: ?types.PermissionMode,
     alloc: Allocator,
-    authority: *authority_mod.Snapshot,
-) !tool_mcp_runtime.ResolvedLiveView {
-    defer authority.deinit(alloc);
-    const view = authority.mcp_view orelse return error.McpRuntimeUnavailable;
-    authority.mcp_view = null;
-    return .{
-        .authority_generation = mcp_access.authorityGeneration(view),
-        .action_authority_generation = authority.generation,
-        .view = view,
-    };
+) !types.PermissionMode {
+    return resolver.liveMode(alloc, child_id, user_mode);
+}
+
+fn liveSnapshot(
+    resolver: *authority_mod.Resolver,
+    child_id: []const u8,
+    user_mode: ?types.PermissionMode,
+    alloc: Allocator,
+) !authority_mod.Snapshot {
+    return if (user_mode) |mode|
+        try resolver.resolveForUser(alloc, child_id, mode)
+    else
+        try resolver.resolve(alloc, child_id);
 }
 
 /// Decides one tool call against a subagent's live authority, resolved fresh
@@ -62,10 +77,7 @@ pub fn resolveLiveToolActionFor(
     target: []const u8,
     target_kind: tool_dispatch.PermissionTargetKind,
 ) !runtime_deps.ResolvedLiveToolAuthority {
-    const snapshot = if (user_mode) |mode|
-        try resolver.resolveForUser(alloc, child_id, mode)
-    else
-        try resolver.resolve(alloc, child_id);
+    const snapshot = try liveSnapshot(resolver, child_id, user_mode, alloc);
     const decision = try authority_mod.decideToolAuthority(
         alloc,
         snapshot.view(),
@@ -185,6 +197,10 @@ pub const ServiceError = error{
     AdmissionFailed,
     ProviderFailed,
     Cancelled,
+    /// The child's worker refused the run's message before its turn began,
+    /// as it refuses another agent's message while fx waits to restart for
+    /// an upgrade. The work's report names this cause.
+    ReceiverRestarting,
 };
 
 pub const Services = struct {
@@ -248,6 +264,9 @@ pub const CommitError = error{
 pub const HostedRelease = struct {
     count: std.atomic.Value(u32) = .init(0),
     released: std.Io.Event = .unset,
+    /// Tests only: set once `waitReleased` waits for a hold, for a test that
+    /// lets go only after the waiter waits.
+    waiting: if (builtin.is_test) std.Io.Event else void = if (builtin.is_test) .unset else {},
 
     pub fn hold(self: *HostedRelease) void {
         _ = self.count.fetchAdd(1, .acq_rel);
@@ -274,6 +293,7 @@ pub const HostedRelease = struct {
             self.released.reset();
             // A release between the check and the reset is not lost.
             if (!self.held()) return true;
+            if (comptime builtin.is_test) self.waiting.set(io_mod.getIo());
             self.released.waitTimeout(io_mod.getIo(), .{ .duration = .{
                 .raw = .fromMilliseconds(50),
                 .clock = .awake,
@@ -287,15 +307,31 @@ test "a hosted agent's waiter wakes when the last hold lets go, or times out" {
     try std.testing.expect(hosted.waitReleased(0));
     hosted.hold();
     try std.testing.expect(!hosted.waitReleased(20));
+    // That wait set `waiting`: the releaser lets go only once the next wait
+    // waits. Its own limit is longer than the waiter's, so a waiter that never
+    // says it waits fails the test at the waiter's limit.
+    hosted.waiting.reset();
     const Releaser = struct {
         fn run(target: *HostedRelease) void {
-            io_mod.sleep(10 * std.time.ns_per_ms);
+            // A timeout lets go anyway: by then the waiter's own, shorter
+            // limit has failed the test, and the release lets it end.
+            target.waiting.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } }) catch {};
             target.release();
         }
     };
     const thread = try std.Thread.spawn(.{}, Releaser.run, .{&hosted});
     defer thread.join();
     try std.testing.expect(hosted.waitReleased(5_000));
+}
+
+/// The grant a subagent's approval offers when the call offers none: its tool
+/// and target, under the shell approval epoch it was made in.
+fn offeredChildGrant(call_name: []const u8, target: []const u8) types.PermissionGrant {
+    return .{
+        .tool_name = @constCast(call_name),
+        .target_path = @constCast(target),
+        .shell_epoch = shell_snapshot.processOwner().approvalEpoch(),
+    };
 }
 
 pub const TurnContext = struct {
@@ -340,7 +376,29 @@ pub const TurnContext = struct {
     /// Null where no slot owns the turn.
     begin_context: ?*anyopaque = null,
     begin_fn: ?*const fn (*anyopaque) bool = null,
+    /// Called by that host as it builds the hosted turn's prompt, before
+    /// the child's worker can take it, with the prompt's turn: from then on
+    /// a stop of the work stops that turn alone. Shares `begin_context`;
+    /// null where no slot owns the turn.
+    named_fn: ?*const fn (*anyopaque, u64) void = null,
+    /// Called by that host once the child's worker took the hosted turn, and
+    /// never for a start that failed: from then on the turn has begun.
+    /// Shares `begin_context`; null where no slot owns the turn.
+    taken_fn: ?*const fn (*anyopaque) void = null,
+    /// Called once a child's approval request is registered, so its parent
+    /// hears that the child waits on it. Null when nothing listens.
+    approval_note_context: ?*anyopaque = null,
+    approval_note_fn: ?*const fn (*anyopaque, []const u8, []const u8, []const u8) bool = null,
     live_metrics: ?*live_metrics.LiveMetrics = null,
+    /// The record in which a stop, a cancel, or a close of this turn's work
+    /// asks for the mark of turn `host_turn`, never a shutdown. The child's
+    /// log keeps the cancel by it (D108). Borrowed from the work's slot,
+    /// which outlives the turn and the child's session; null where no slot
+    /// owns the turn.
+    turn_marks: ?*session_adapter.TurnMarks = null,
+    /// This work's turn id in `turn_marks`: each work of the slot takes the
+    /// next (`Owner.markNext`).
+    host_turn: u64 = 0,
     /// This child's event queue, which only the main loop drains.
     /// Borrowed from the subagent host for the turn.
     failure_diagnostic: ?types.ModelFailureDiagnostic = null,
@@ -443,6 +501,19 @@ pub const TurnContext = struct {
         return begin(self.begin_context orelse return true);
     }
 
+    /// The hosted turn's prompt is built as turn `prompt_turn_id`, and the
+    /// child's worker does not have it yet (`named_fn`).
+    pub fn hostedPromptNamed(self: *TurnContext, prompt_turn_id: u64) void {
+        const named = self.named_fn orelse return;
+        named(self.begin_context orelse return, prompt_turn_id);
+    }
+
+    /// The child's worker took the hosted turn (`taken_fn`).
+    pub fn hostedTurnTaken(self: *TurnContext) void {
+        const taken = self.taken_fn orelse return;
+        taken(self.begin_context orelse return);
+    }
+
     pub fn deinit(self: *TurnContext) void {
         if (self.hosted_release) |hosted| hosted.release();
         debug_trace.logf("bash", "bash state reset at the end of a subagent run", .{});
@@ -516,15 +587,23 @@ pub const TurnContext = struct {
     pub fn liveToolAuthorityProvider(
         self: *TurnContext,
     ) runtime_deps.LiveToolAuthorityProvider {
-        return .{ .context = self, .resolve_fn = resolveLiveToolAction };
+        return .{ .context = self, .resolve_fn = resolveLiveToolAction, .permission_mode_fn = livePermissionMode };
+    }
+
+    fn livePermissionMode(raw: *anyopaque, alloc: Allocator) anyerror!types.PermissionMode {
+        const self: *TurnContext = @ptrCast(@alignCast(raw));
+        const resolver = self.live_authority orelse return error.HostAuthorityUnavailable;
+        return livePermissionModeFor(resolver, self.child_id orelse return error.ChildNotAttached, null, alloc);
     }
 
     pub fn toolActivityRecorder(self: *TurnContext) runtime_deps.ToolActivityRecorder {
         return .{ .context = self, .record_fn = recordToolActivity };
     }
 
+    /// The parent answers, and its approval only runs the exact call through
+    /// its own permission check (`tests/tla/subagent/ParentApproval.tla`).
     pub fn permissionPrompter(self: *TurnContext) permission_prompter.Prompter {
-        return .{ .context = self, .request_fn = requestChildPermission };
+        return .{ .context = self, .request_fn = requestChildPermission, .parent_checks = true };
     }
 
     fn requestChildPermission(
@@ -539,10 +618,7 @@ pub const TurnContext = struct {
         const child_id = self.child_id orelse return error.ChildNotAttached;
         const work_id = self.active_work_id orelse return error.StaleRequest;
         const prepared = approval_registry_mod.preparedRequestFingerprint(request);
-        const grant = types.PermissionGrant{
-            .tool_name = @constCast(call.name),
-            .target_path = @constCast(request.command orelse call.name),
-        };
+        const grant = offeredChildGrant(call.name, request.command orelse call.name);
         var context = PermissionObservation{
             .turn = self,
             .stable_id = approval_registry_mod.stableApprovalId(
@@ -550,6 +626,7 @@ pub const TurnContext = struct {
                 work_id,
                 prepared,
             ),
+            .call = call,
             .grants = grant_offer orelse &.{grant},
         };
         return self.workerRuntime().requestPermissionBlockingObserved(
@@ -557,12 +634,27 @@ pub const TurnContext = struct {
             request,
             review,
             .{ .context = &context, .observe_fn = PermissionObservation.observe },
-        );
+        ) catch |err| switch (err) {
+            // A request whose note went nowhere, or that fx could not hold for
+            // an answer, is refused at once with the reason the subagent reads
+            // (RULES.md R4.2): waiting would be for ever.
+            error.PermissionRegistrationFailed, error.PermissionCapacityExceeded => return permission_request.OwnedPermissionResponse.init(
+                alloc,
+                .deny,
+                try alloc.dupe(u8, if (context.note_failed) unannounced_approval_feedback else unheld_approval_feedback),
+            ),
+            else => return err,
+        };
     }
 
     const PermissionObservation = struct {
         turn: *TurnContext,
         stable_id: [64]u8,
+        /// The exact call the request is for, which the parent's answer checks.
+        call: types.ToolCall,
+        /// Set when the note to the parent could not be posted, so the refusal
+        /// names that reason instead of a request fx could not hold.
+        note_failed: bool = false,
         grants: []const types.PermissionGrant,
 
         fn observe(
@@ -579,12 +671,31 @@ pub const TurnContext = struct {
                 self.turn.alloc,
                 &self.stable_id,
                 request,
+                self.call,
                 self.grants,
             ) catch |err| return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 error.CapacityExceeded => error.PermissionCapacityExceeded,
                 else => error.PermissionRegistrationFailed,
             };
+            // The request is registered first, so the parent's answer finds it.
+            // Only a posted note counts as noted (`ParentApproval.tla` `Note`),
+            // and a note that could not be posted refuses the request at once
+            // (RULES.md R4.2), so the subagent never waits on a note nobody got.
+            if (self.turn.approval_note_fn) |note| {
+                const child_id = self.turn.child_id orelse return;
+                const context = self.turn.approval_note_context orelse return;
+                if (!note(context, child_id, self.turn.child_name orelse child_id, request.label)) {
+                    // Not `resolve` here: withdrawing and failing clears the
+                    // worker's request before it waits, and
+                    // `requestChildPermission` answers it with the refusal the
+                    // subagent reads.
+                    self.note_failed = true;
+                    if (self.turn.approval_registry) |registry| registry.withdraw(&self.stable_id);
+                    return error.PermissionRegistrationFailed;
+                }
+                if (self.turn.approval_registry) |registry| registry.markNoted(&self.stable_id);
+            }
         }
     };
 
@@ -622,6 +733,7 @@ pub const TurnContext = struct {
         alloc: Allocator,
         stable_request_id: []const u8,
         request: permission_request.PermissionRequest,
+        call: types.ToolCall,
         grants: []const types.PermissionGrant,
     ) (approval_registry_mod.Error || authority_mod.Error)!void {
         const registry = self.approval_registry orelse
@@ -639,6 +751,7 @@ pub const TurnContext = struct {
             authority.root_id,
             work_id,
             request,
+            call,
             grants,
             worker_route,
             io_mod.milliTimestamp(),
@@ -834,4 +947,627 @@ test "a subagent's tool calls are decided against its admission, whichever engin
         error.ChildNotAttached,
         resolveLiveToolActionFor(&resolver, "missing-child", null, arena.allocator(), .{ .id = "call-2", .name = "read_file", .arguments_json = "{}" }, home, "", .none),
     );
+}
+
+test "FXC-2119: resolveLiveToolActionFor distinguishes subagent shell run from interact and stop" {
+    const alloc = std.testing.allocator;
+    const Host = struct {
+        var current_rules: []types.PermissionRule = &.{};
+        fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority_mod.HostResolveError!authority_mod.HostAuthority {
+            return authority_mod.HostAuthority.capture(a, &.{"shell"}, &.{}, .{ .rules = current_rules }, &.{}) catch
+                return error.OutOfMemory;
+        }
+    };
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const home = parent.home;
+    const store = parent.stateStore();
+    {
+        var lock = store.acquireLock();
+        defer lock.release();
+        var registry = try store.load(alloc);
+        defer registry.deinit(alloc);
+        var work = child_state.ActiveWork{
+            .id = try alloc.dupe(u8, "work-1"),
+            .message = try alloc.dupe(u8, "run shell"),
+            .permission_mode = .ask,
+            .created_at_ms = 1,
+        };
+        defer work.deinit(alloc);
+        try registry.appendPersistent(alloc, "shell-child", "worker", "", work);
+        try store.save(alloc, registry);
+    }
+    var resolver = authority_mod.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{ .resolve_fn = Host.resolve },
+    };
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+
+    var rules_allow_term_deny_cmd = [_]types.PermissionRule{
+        .{ .permission = @constCast("terminal"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("run_command"), .pattern = @constCast("*"), .action = .deny },
+    };
+    Host.current_rules = &rules_allow_term_deny_cmd;
+    const run_target = try arena.allocator().print("{s}::echo hi", .{home});
+    const run_denied = try resolveLiveToolActionFor(
+        &resolver,
+        "shell-child",
+        null,
+        arena.allocator(),
+        .{ .id = "c-run", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\"}" },
+        home,
+        run_target,
+        .command_cwd,
+    );
+    try std.testing.expectEqual(runtime_deps.LiveToolAuthorityDecision.deny, run_denied.decision);
+    const interact_allowed = try resolveLiveToolActionFor(
+        &resolver,
+        "shell-child",
+        null,
+        arena.allocator(),
+        .{ .id = "c-int", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"s1\",\"chars\":\"x\\n\"}" },
+        home,
+        "",
+        .none,
+    );
+    try std.testing.expectEqual(runtime_deps.LiveToolAuthorityDecision.allow, interact_allowed.decision);
+    const stop_allowed = try resolveLiveToolActionFor(
+        &resolver,
+        "shell-child",
+        null,
+        arena.allocator(),
+        .{ .id = "c-stop", .name = "shell", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"s1\"}" },
+        home,
+        "",
+        .none,
+    );
+    try std.testing.expectEqual(runtime_deps.LiveToolAuthorityDecision.allow, stop_allowed.decision);
+
+    var rules_deny_term_allow_cmd = [_]types.PermissionRule{
+        .{ .permission = @constCast("terminal"), .pattern = @constCast("*"), .action = .deny },
+        .{ .permission = @constCast("run_command"), .pattern = @constCast("*"), .action = .allow },
+    };
+    Host.current_rules = &rules_deny_term_allow_cmd;
+    const run_allowed = try resolveLiveToolActionFor(
+        &resolver,
+        "shell-child",
+        null,
+        arena.allocator(),
+        .{ .id = "c-run-2", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\"}" },
+        home,
+        run_target,
+        .command_cwd,
+    );
+    try std.testing.expectEqual(runtime_deps.LiveToolAuthorityDecision.allow, run_allowed.decision);
+    const interact_denied = try resolveLiveToolActionFor(
+        &resolver,
+        "shell-child",
+        null,
+        arena.allocator(),
+        .{ .id = "c-int-2", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"s1\",\"chars\":\"x\\n\"}" },
+        home,
+        "",
+        .none,
+    );
+    try std.testing.expectEqual(runtime_deps.LiveToolAuthorityDecision.deny, interact_denied.decision);
+    const stop_denied = try resolveLiveToolActionFor(
+        &resolver,
+        "shell-child",
+        null,
+        arena.allocator(),
+        .{ .id = "c-stop-2", .name = "shell", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"s1\"}" },
+        home,
+        "",
+        .none,
+    );
+    try std.testing.expectEqual(runtime_deps.LiveToolAuthorityDecision.deny, stop_denied.decision);
+}
+
+test "a request whose note cannot be posted is refused at once and withdrawn" {
+    const alloc = std.testing.allocator;
+    const Host = struct {
+        fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority_mod.HostResolveError!authority_mod.HostAuthority {
+            return authority_mod.HostAuthority.capture(a, &.{ "read_file", "shell" }, &.{}, .{}, &.{}) catch
+                return error.OutOfMemory;
+        }
+    };
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var child_registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer child_registry.deinit(alloc);
+    var work = child_state.ActiveWork{
+        .id = try alloc.dupe(u8, "work-1"),
+        .message = try alloc.dupe(u8, "task"),
+        .permission_mode = .ask,
+        .created_at_ms = 1,
+    };
+    defer work.deinit(alloc);
+    try child_registry.appendPersistent(alloc, "child-1", "worker", "", work);
+    try parent.stateStore().save(alloc, child_registry);
+    var resolver = authority_mod.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{ .resolve_fn = Host.resolve },
+    };
+    var approvals = approval_registry_mod.Registry{ .alloc = alloc };
+    defer approvals.deinit();
+    const Route = struct {
+        fn submit(
+            _: *anyopaque,
+            _: u64,
+            response: permission_request.OwnedPermissionResponse,
+            _: ?worker_runtime.WorkerRuntime.PermissionCommit,
+        ) worker_runtime.WorkerRuntime.PermissionCommitError!worker_runtime.PermissionSubmissionResult {
+            var owned = response;
+            owned.deinit();
+            return .accepted;
+        }
+
+        fn cancel(_: *anyopaque) void {}
+
+        fn pin(_: *anyopaque) bool {
+            return true;
+        }
+
+        fn release(_: *anyopaque) void {}
+    };
+    const Phase = struct {
+        fn apply(_: *anyopaque, _: []const u8, _: []const u8, _: child_state.Phase) anyerror!void {}
+    };
+    const NoNote = struct {
+        fn note(_: *anyopaque, _: []const u8, _: []const u8, _: []const u8) bool {
+            return false;
+        }
+    };
+    var context: u8 = 0;
+    var turn = TurnContext{
+        .alloc = alloc,
+        .runtime = undefined,
+        .managed_executions = undefined,
+        .bash_session = undefined,
+        .child = null,
+        .child_id = "child-1",
+        .active_work_id = "work-1",
+        .approval_registry = &approvals,
+        .approval_worker_route = .{
+            .context = &context,
+            .submit_fn = Route.submit,
+            .cancel_fn = Route.cancel,
+            .pin_fn = Route.pin,
+            .release_fn = Route.release,
+        },
+        .live_authority = &resolver,
+        .phase_context = &context,
+        .phase_fn = Phase.apply,
+        .approval_note_context = &context,
+        .approval_note_fn = NoNote.note,
+    };
+
+    var response = try turn.permissionPrompter().request(
+        alloc,
+        .{ .label = "Allow?" },
+        .{ .id = "call-1", .name = "shell", .arguments_json = "{}" },
+        null,
+        null,
+    );
+    defer response.deinit();
+    // The worker's request was cleared before it waited, and the binding is
+    // gone, so the parent's answer can never find a request nobody was told of.
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, response.decision);
+    try std.testing.expect(std.mem.find(u8, response.feedback.?, "could not tell your parent") != null);
+    try std.testing.expect((try approvals.firstPendingForChild(alloc, "child-1")) == null);
+}
+
+test "a request the registry cannot hold is refused with its own reason" {
+    const alloc = std.testing.allocator;
+    const Host = struct {
+        fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority_mod.HostResolveError!authority_mod.HostAuthority {
+            return authority_mod.HostAuthority.capture(a, &.{"shell"}, &.{}, .{}, &.{}) catch
+                return error.OutOfMemory;
+        }
+    };
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var child_registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer child_registry.deinit(alloc);
+    var work = child_state.ActiveWork{
+        .id = try alloc.dupe(u8, "work-1"),
+        .message = try alloc.dupe(u8, "task"),
+        .permission_mode = .ask,
+        .created_at_ms = 1,
+    };
+    defer work.deinit(alloc);
+    try child_registry.appendPersistent(alloc, "child-1", "worker", "", work);
+    try parent.stateStore().save(alloc, child_registry);
+    var resolver = authority_mod.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{ .resolve_fn = Host.resolve },
+    };
+    var approvals = approval_registry_mod.Registry{ .alloc = alloc };
+    defer approvals.deinit();
+    const Route = struct {
+        fn submit(
+            _: *anyopaque,
+            _: u64,
+            response: permission_request.OwnedPermissionResponse,
+            _: ?worker_runtime.WorkerRuntime.PermissionCommit,
+        ) worker_runtime.WorkerRuntime.PermissionCommitError!worker_runtime.PermissionSubmissionResult {
+            var owned = response;
+            owned.deinit();
+            return .accepted;
+        }
+
+        fn cancel(_: *anyopaque) void {}
+
+        fn pin(_: *anyopaque) bool {
+            return true;
+        }
+
+        fn release(_: *anyopaque) void {}
+    };
+    const Phase = struct {
+        fn apply(_: *anyopaque, _: []const u8, _: []const u8, _: child_state.Phase) anyerror!void {}
+    };
+    var context: u8 = 0;
+    const route = approval_registry_mod.WorkerRoute{
+        .context = &context,
+        .submit_fn = Route.submit,
+        .cancel_fn = Route.cancel,
+        .pin_fn = Route.pin,
+        .release_fn = Route.release,
+    };
+    // `max_pending` is 64: fill it so the next registration cannot be held.
+    var slot: [16]u8 = undefined;
+    for (0..approval_registry_mod.max_pending) |index| {
+        const id = try std.mem.print(&slot, "fill-{d}", .{index});
+        try approvals.registerTool(id, "child-fill", parent.parent.id(), "work", .{ .id = index + 1, .label = "fill" }, .{ .id = "call-fill", .name = "shell", .arguments_json = "{}" }, &.{}, route, 1);
+    }
+    var turn = TurnContext{
+        .alloc = alloc,
+        .runtime = undefined,
+        .managed_executions = undefined,
+        .bash_session = undefined,
+        .child = null,
+        .child_id = "child-1",
+        .active_work_id = "work-1",
+        .approval_registry = &approvals,
+        .approval_worker_route = route,
+        .live_authority = &resolver,
+        .phase_context = &context,
+        .phase_fn = Phase.apply,
+    };
+
+    var response = try turn.permissionPrompter().request(
+        alloc,
+        .{ .label = "Allow?" },
+        .{ .id = "call-1", .name = "shell", .arguments_json = "{}" },
+        null,
+        null,
+    );
+    defer response.deinit();
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, response.decision);
+    try std.testing.expect(std.mem.find(u8, response.feedback.?, "could not hold this request") != null);
+}
+
+test "a request is not counted as noted while its note is being posted" {
+    const alloc = std.testing.allocator;
+    const Host = struct {
+        fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority_mod.HostResolveError!authority_mod.HostAuthority {
+            return authority_mod.HostAuthority.capture(a, &.{ "read_file", "shell" }, &.{}, .{}, &.{}) catch
+                return error.OutOfMemory;
+        }
+    };
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var child_registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer child_registry.deinit(alloc);
+    var work = child_state.ActiveWork{
+        .id = try alloc.dupe(u8, "work-1"),
+        .message = try alloc.dupe(u8, "task"),
+        .permission_mode = .ask,
+        .created_at_ms = 1,
+    };
+    defer work.deinit(alloc);
+    try child_registry.appendPersistent(alloc, "child-1", "worker", "", work);
+    try parent.stateStore().save(alloc, child_registry);
+    var resolver = authority_mod.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{ .resolve_fn = Host.resolve },
+    };
+    var approvals = approval_registry_mod.Registry{ .alloc = alloc };
+    defer approvals.deinit();
+    const Route = struct {
+        fn submit(
+            raw: *anyopaque,
+            request_id: u64,
+            response: permission_request.OwnedPermissionResponse,
+            commit: ?worker_runtime.WorkerRuntime.PermissionCommit,
+        ) worker_runtime.WorkerRuntime.PermissionCommitError!worker_runtime.PermissionSubmissionResult {
+            // The answer reaches the turn's own worker, which is what wakes it.
+            const worker: *worker_runtime.WorkerRuntime = @ptrCast(@alignCast(raw));
+            return worker.submitPermissionResponseAfterCommit(request_id, response, commit);
+        }
+
+        fn cancel(_: *anyopaque) void {}
+
+        fn pin(_: *anyopaque) bool {
+            return true;
+        }
+
+        fn release(_: *anyopaque) void {}
+    };
+    const Phase = struct {
+        fn apply(_: *anyopaque, _: []const u8, _: []const u8, _: child_state.Phase) anyerror!void {}
+    };
+    // The note reads the registry from inside its own post, before the mark.
+    // `allPendingNoted` takes only the registry mutex, which the observer does
+    // not hold, so this cannot deadlock.
+    const Posting = struct {
+        approvals: *approval_registry_mod.Registry,
+        root_id: []const u8,
+        noted_while_posting: ?bool = null,
+
+        fn note(raw: *anyopaque, _: []const u8, _: []const u8, _: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.noted_while_posting = self.approvals.allPendingNoted(self.root_id);
+            return true;
+        }
+    };
+    var note_context = Posting{ .approvals = &approvals, .root_id = parent.parent.id() };
+    var context: u8 = 0;
+    var turn = TurnContext{
+        .alloc = alloc,
+        .runtime = undefined,
+        .managed_executions = undefined,
+        .bash_session = undefined,
+        .child = null,
+        .child_id = "child-1",
+        .active_work_id = "work-1",
+        .approval_registry = &approvals,
+        .live_authority = &resolver,
+        .phase_context = &context,
+        .phase_fn = Phase.apply,
+        .approval_note_context = &note_context,
+        .approval_note_fn = Posting.note,
+    };
+    // The route answers through the turn's own worker, so the request wakes.
+    turn.approval_worker_route = .{
+        .context = &turn.worker,
+        .submit_fn = Route.submit,
+        .cancel_fn = Route.cancel,
+        .pin_fn = Route.pin,
+        .release_fn = Route.release,
+    };
+
+    // The request waits for its answer, so it runs on its own thread, as it
+    // does on the subagent's.
+    const Runner = struct {
+        fn run(prompter: permission_prompter.Prompter, out: *?permission_request.OwnedPermissionResponse, done: *std.Io.Event) void {
+            out.* = prompter.request(
+                std.testing.allocator,
+                .{ .label = "Allow?" },
+                .{ .id = "call-1", .name = "shell", .arguments_json = "{}" },
+                null,
+                null,
+            ) catch null;
+            done.set(io_mod.getIo());
+        }
+    };
+    // An answer is accepted only while the worker runs a turn.
+    _ = turn.worker.beginDirectProcessing(1);
+    defer turn.worker.finishProcessing();
+    var response: ?permission_request.OwnedPermissionResponse = null;
+    var done: std.Io.Event = .unset;
+    const thread = try std.Thread.spawn(.{}, Runner.run, .{ turn.permissionPrompter(), &response, &done });
+
+    // Once the note returned, its mark is visible to the fallback.
+    var marked_seen = false;
+    var attempts: usize = 0;
+    while (attempts < 500) : (attempts += 1) {
+        if (approvals.allPendingNoted(parent.parent.id())) {
+            marked_seen = true;
+            break;
+        }
+        io_mod.sleep(10 * std.time.ns_per_ms);
+    }
+    var pending = (try approvals.firstPendingForChild(alloc, "child-1")) orelse {
+        thread.join();
+        return error.TestUnexpectedResult;
+    };
+    defer pending.deinit(alloc);
+    _ = try approvals.resolve(pending.request_id, pending.child_id, .once, null, io_mod.milliTimestamp());
+    done.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch {
+        thread.join();
+        return error.Timeout;
+    };
+    thread.join();
+
+    var answered = response orelse return error.TestUnexpectedResult;
+    defer answered.deinit();
+    // The note's post never saw its own request counted as noted.
+    try std.testing.expectEqual(false, note_context.noted_while_posting.?);
+    try std.testing.expect(marked_seen);
+    try std.testing.expectEqual(types.ToolPermissionDecision.once, answered.decision);
+}
+
+test "a refused stop answer ends a child's permission wait with the reason" {
+    const alloc = std.testing.allocator;
+    const Host = struct {
+        fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority_mod.HostResolveError!authority_mod.HostAuthority {
+            return authority_mod.HostAuthority.capture(a, &.{ "read_file", "shell" }, &.{}, .{}, &.{}) catch
+                return error.OutOfMemory;
+        }
+    };
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var child_registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer child_registry.deinit(alloc);
+    var work = child_state.ActiveWork{
+        .id = try alloc.dupe(u8, "work-1"),
+        .message = try alloc.dupe(u8, "task"),
+        .permission_mode = .ask,
+        .created_at_ms = 1,
+    };
+    defer work.deinit(alloc);
+    try child_registry.appendPersistent(alloc, "child-1", "worker", "", work);
+    try parent.stateStore().save(alloc, child_registry);
+    var resolver = authority_mod.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{ .resolve_fn = Host.resolve },
+    };
+    var approvals = approval_registry_mod.Registry{ .alloc = alloc };
+    defer approvals.deinit();
+    const Route = struct {
+        fn submit(
+            raw: *anyopaque,
+            request_id: u64,
+            response: permission_request.OwnedPermissionResponse,
+            commit: ?worker_runtime.WorkerRuntime.PermissionCommit,
+        ) worker_runtime.WorkerRuntime.PermissionCommitError!worker_runtime.PermissionSubmissionResult {
+            const worker: *worker_runtime.WorkerRuntime = @ptrCast(@alignCast(raw));
+            return worker.submitPermissionResponseAfterCommit(request_id, response, commit);
+        }
+
+        fn cancel(_: *anyopaque) void {}
+
+        fn pin(_: *anyopaque) bool {
+            return true;
+        }
+
+        fn release(_: *anyopaque) void {}
+    };
+    const Phase = struct {
+        fn apply(_: *anyopaque, _: []const u8, _: []const u8, _: child_state.Phase) anyerror!void {}
+    };
+    // The note signals that the request is registered, so the refusal below
+    // meets it without polling.
+    const Note = struct {
+        registered: *std.Io.Event,
+
+        fn post(raw: *anyopaque, _: []const u8, _: []const u8, _: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.registered.set(io_mod.getIo());
+            return true;
+        }
+    };
+    var context: u8 = 0;
+    var registered: std.Io.Event = .unset;
+    var note = Note{ .registered = &registered };
+    var turn = TurnContext{
+        .alloc = alloc,
+        .runtime = undefined,
+        .managed_executions = undefined,
+        .bash_session = undefined,
+        .child = null,
+        .child_id = "child-1",
+        .active_work_id = "work-1",
+        .approval_registry = &approvals,
+        .live_authority = &resolver,
+        .phase_context = &context,
+        .phase_fn = Phase.apply,
+        .approval_note_context = &note,
+        .approval_note_fn = Note.post,
+    };
+    turn.approval_worker_route = .{
+        .context = &turn.worker,
+        .submit_fn = Route.submit,
+        .cancel_fn = Route.cancel,
+        .pin_fn = Route.pin,
+        .release_fn = Route.release,
+    };
+    _ = turn.worker.beginDirectProcessing(1);
+    defer turn.worker.finishProcessing();
+
+    const Runner = struct {
+        fn run(prompter: permission_prompter.Prompter, out: *?permission_request.OwnedPermissionResponse, done: *std.Io.Event) void {
+            out.* = prompter.request(
+                std.testing.allocator,
+                .{ .label = "Allow?" },
+                .{ .id = "call-1", .name = "shell", .arguments_json = "{}" },
+                null,
+                null,
+            ) catch null;
+            done.set(io_mod.getIo());
+        }
+    };
+    var response: ?permission_request.OwnedPermissionResponse = null;
+    var done: std.Io.Event = .unset;
+    const thread = try std.Thread.spawn(.{}, Runner.run, .{ turn.permissionPrompter(), &response, &done });
+    registered.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch {
+        thread.join();
+        return error.Timeout;
+    };
+
+    const refused = approvals.refuseChild("child-1", "Your parent stopped you before answering this request. Do not retry it.");
+    try std.testing.expectEqual(@as(usize, 1), refused.accepted);
+    done.waitTimeout(io_mod.getIo(), .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } }) catch {
+        thread.join();
+        return error.Timeout;
+    };
+    thread.join();
+
+    var answered = response orelse return error.TestUnexpectedResult;
+    defer answered.deinit();
+    try std.testing.expectEqual(types.ToolPermissionDecision.deny, answered.decision);
+    try std.testing.expect(std.mem.find(u8, answered.feedback.?, "Your parent stopped you before answering this request") != null);
+}
+
+test "a subagent's approval offer records the shell epoch it was made under" {
+    shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    shell_snapshot.processOwner().markDirty(.user_reload);
+
+    const grant = offeredChildGrant("run_command", "npm test");
+    try std.testing.expectEqual(@as(u64, 1), grant.shell_epoch);
+    try std.testing.expectEqualStrings("npm test", grant.target_path);
+}
+
+test "a child's live permission mode is read without a leak and follows its parent, its screen, and a typed turn" {
+    const Host = struct {
+        fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority_mod.HostResolveError!authority_mod.HostAuthority {
+            return authority_mod.HostAuthority.capture(alloc, &.{ "read_file", "write_file" }, &.{}, .{}, &.{}) catch
+                return error.OutOfMemory;
+        }
+        fn parentMode(context: ?*anyopaque, _: Allocator, _: []const u8) ?types.PermissionMode {
+            const mode: *const ?types.PermissionMode = @ptrCast(@alignCast(context.?));
+            return mode.*;
+        }
+    };
+    // std.testing.allocator, so a snapshot the lookup left behind fails the test.
+    const alloc = std.testing.allocator;
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var registry = try child_state.Registry.init(alloc, parent.parent.id());
+    defer registry.deinit(alloc);
+    var work = child_state.ActiveWork{ .id = try alloc.dupe(u8, "work-1"), .message = try alloc.dupe(u8, "look"), .permission_mode = .ask, .created_at_ms = 1 };
+    defer work.deinit(alloc);
+    try registry.appendOneOff(alloc, "child", work);
+    try parent.stateStore().save(alloc, registry);
+
+    var parent_mode: ?types.PermissionMode = .auto;
+    var resolver = authority_mod.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{ .context = &parent_mode, .resolve_fn = Host.resolve, .parent_permission_mode_fn = Host.parentMode },
+    };
+
+    try std.testing.expectEqual(types.PermissionMode.auto, try livePermissionModeFor(&resolver, "child", null, alloc));
+    // Where the host can't say the parent's mode, a typed turn keeps the user's
+    // and the work keeps the mode it was sent under.
+    parent_mode = null;
+    try std.testing.expectEqual(types.PermissionMode.yolo, try livePermissionModeFor(&resolver, "child", .yolo, alloc));
+    try std.testing.expectEqual(types.PermissionMode.ask, try livePermissionModeFor(&resolver, "child", null, alloc));
+    try std.testing.expectError(error.ChildNotAttached, livePermissionModeFor(&resolver, "missing", null, alloc));
 }

@@ -1,0 +1,48 @@
+{
+  "covers": [
+    "AC-2"
+  ],
+  "title": "No rules, no floor, no runner field: the command runs on this machine and the fake API sees nothing.",
+  "setup": {
+    "calls": {
+      "c1": {
+        "req": "none",
+        "rule": "none",
+        "floor": "none",
+        "sub": false,
+        "repo": "A"
+      }
+    },
+    "surface": "interactive",
+    "login": "valid",
+    "configured": false,
+    "configValid": true,
+    "destOk": true,
+    "sandbox": true,
+    "records": {
+      "A": "none"
+    },
+    "answers": [],
+    "cancels": {},
+    "retries": {},
+    "newTurns": 0,
+    "loginChange": null,
+    "outcomes": {
+      "c1": [
+        "local"
+      ]
+    },
+    "prompts": 0,
+    "writes": 0,
+    "sandboxAfter": true,
+    "recordsAfter": {
+      "A": "none"
+    }
+  },
+  "tamper": {
+    "setup": "local-as-remote"
+  },
+  "drive": {
+    "command": "uname"
+  }
+}

@@ -17,7 +17,7 @@
 //  11. traceability: DESIGN.md, the configs, the tests, and the bugs agree;
 //  12. binary to spec: the built fx binary through three compaction cycles,
 //      Ctrl+O, and a resume, its traced window steps replayed on the core and
-//      checked by TLC (binary-to-spec.ts). FX_BIN picks the binary.
+//      checked by TLC (binary-to-spec.ts). FX_TLA_BIN picks the binary.
 //
 // With --ci, CI's TLA+ transcript window job leaves out steps 9, 10, and 12:
 // the planted bugs measure the checks rather than the code, and the binary
@@ -50,8 +50,10 @@ function stage(name: string, ok: boolean, summary: string) {
   if (!ok) failures.push(name);
 }
 
-/// Everything the core may not do, by the text that would do it.
-const IMPURE = [/@import\("(?!std")/, /std\.time/, /std\.Io/, /std\.fs/, /std\.process/, /std\.posix/, /std\.os/, /std\.Thread/, /@cImport/, /std\.crypto\.random/, /^var /m];
+/// Everything the core may not do, by the text that would do it. Zig allows
+/// space, a line break, or a line comment between @import and its bracket,
+/// and zig fmt keeps them, so the first pattern skips them too.
+const IMPURE = [/@import(?![A-Za-z0-9_])(?:\s|\/\/[^\n]*(?:\n|$))*\((?:\s|\/\/[^\n]*(?:\n|$))*"(?!std")/, /std\.time/, /std\.Io/, /std\.fs/, /std\.process/, /std\.posix/, /std\.os/, /std\.Thread/, /@cImport/, /std\.crypto\.random/, /^var /m];
 
 function sweepConfig(cfg: string): { config: Config; none: number } {
   const constants = configConstants(specFiles()[`${cfg}.cfg`]!);
@@ -139,7 +141,7 @@ try {
 
   if (!ci) {
     at = performance.now();
-    const fx = process.env.FX_BIN ?? join(REPO_ROOT, "zig-out", "bin", "fx");
+    const fx = process.env.FX_TLA_BIN ?? join(REPO_ROOT, "zig-out", "bin", "fx");
     const binary = await binaryToSpec({ bin: fx, dir: join(out, "binary-to-spec") });
     report.binaryToSpec = { ...binary, tlc: binary.tlc ? { verdict: binary.tlc.verdict, property: binary.tlc.property, distinct: binary.tlc.distinct } : null };
     stage("binary to spec", binary.problem === null,
